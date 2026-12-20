@@ -11216,46 +11216,34 @@ pub const DataServer = struct {
 
     fn attestNativeBinding(self: *DataServer, a: std.mem.Allocator, source: *antfly.public_api.ProvisionedKernelOwnerSource, request: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request {
         try context.ensureActive();
-        if (request.command == .claim) return source.attestRelationBoot(request, root);
         const proof = request.bindingProof();
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = request.identity.node_id }, context.deadline_ns);
-        const boot = observed.record orelse return error.SqlRelationOwnerChanged;
-        if (!observed.registration_current or (proof != null and boot.generation != proof.?.boot_generation) or
-            boot.reporter_incarnation != request.reporter_incarnation or !std.meta.eql(boot.identity, request.identity) or
-            !std.mem.eql(u8, &boot.instance, &request.native_instance)) return error.SqlRelationOwnerChanged;
+        // A first claim has no boot to look up yet. Sign with the prepared
+        // physical root and let metadata verify its enrollment on admission.
+        const expected = if (request.command == .claim) null else blk: {
+            const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = request.identity.node_id }, context.deadline_ns);
+            const boot = observed.record orelse return error.SqlRelationOwnerChanged;
+            if (!observed.registration_current or (proof != null and boot.generation != proof.?.boot_generation) or
+                boot.reporter_incarnation != request.reporter_incarnation or !std.meta.eql(boot.identity, request.identity) or
+                !std.mem.eql(u8, &boot.instance, &request.native_instance)) return error.SqlRelationOwnerChanged;
+            break :blk observed.sql_binding_pq_key_id orelse return error.StoreRootEnrollmentChanged;
+        };
+        const runtime = try self.ensureBackendRuntime();
+        const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        if (expected) |id| if (!std.mem.eql(u8, &id, &pq.key_id)) return error.StoreRootEnrollmentChanged;
         var outgoing = request;
-        if (observed.sql_binding_pq_key_id) |id| {
-            const runtime = try self.ensureBackendRuntime();
-            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-            var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            if (!std.mem.eql(u8, &id, &pq.key_id)) return error.StoreRootEnrollmentChanged;
-            if (proof != null) try outgoing.countersign(root, &pq);
-            try context.ensureActive();
-            var signed = try source.attestRelationBoot(outgoing, root);
-            try signed.countersignBoot(&pq);
-            return signed;
-        }
+        if (proof != null) try outgoing.countersign(root, &pq);
         try context.ensureActive();
-        return source.attestRelationBoot(outgoing, root);
+        var signed = try source.attestRelationBoot(outgoing, root);
+        try signed.countersignBoot(&pq);
+        return signed;
     }
 
     fn submitNativeRelationBoot(self: *DataServer, a: std.mem.Allocator, source: *antfly.public_api.ProvisionedKernelOwnerSource, request: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
-        var signed = try self.attestNativeBinding(a, source, request, root, context);
-        return self.sendNativeRelationBoot(a, signed, context) catch |err| {
-            // There is no current registration to query on the first claim.
-            // Retry only an explicit preflight denial, never an unknown outcome.
-            if (request.command != .claim or err != error.Forbidden) return err;
-            try context.ensureActive();
-            const runtime = try self.ensureBackendRuntime();
-            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-            var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            try signed.countersignBoot(&pq);
-            return self.sendNativeRelationBoot(a, signed, context);
-        };
+        const signed = try self.attestNativeBinding(a, source, request, root, context);
+        return self.sendNativeRelationBoot(a, signed, context);
     }
 
     fn sendNativeRelationBoot(self: *DataServer, a: std.mem.Allocator, signed: @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
@@ -16894,13 +16882,13 @@ pub const DataServer = struct {
         const policy: httpx.tls.KeyExchangePolicy = if (platform.env.getenvSlice("ANTFLY_STANDBY_TLS_KEY_EXCHANGE")) |raw|
             std.meta.stringToEnum(httpx.tls.KeyExchangePolicy, raw) orelse return error.InvalidStandbyTlsKeyExchange
         else
-            .compatible;
+            .hybrid_on_tls;
         const ca_file = platform.env.getenvSlice("ANTFLY_STANDBY_TLS_CA_FILE");
         if (ca_file) |path| {
             if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
         }
         if (cfg.executor) |executor| {
-            if (policy != .compatible or ca_file != null) return error.StandbyTlsPolicyRequiresNativeExecutor;
+            if (policy.requiresTls() or ca_file != null) return error.StandbyTlsPolicyRequiresNativeExecutor;
             return executor;
         }
         if (self.hot_standby_standby_replication_http_executor == null) {
@@ -21201,7 +21189,8 @@ pub const DataServer = struct {
             !std.meta.eql(boot.identity, proof.identity)) return error.SqlRelationOwnerChanged;
         try signed_boot.requireCurrent(boot);
         try context.ensureActive();
-        if (observed.fk_generation_pq_key_id) |id| {
+        {
+            const id = observed.fk_generation_pq_key_id orelse return error.StoreRootEnrollmentChanged;
             const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
             var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, proof.identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
             defer std.crypto.secureZero(u8, &pq.seed);
@@ -22298,7 +22287,8 @@ pub const DataServer = struct {
             const current_scope = try self.raftIndexLocalScope(group_id, rooted, context);
             result.raft_closed.proof = try permission.value.signRaftClosure(lookup, result.raft_closed.owned.data, current_scope, root);
             const signing_view = permission.value.raft_signing orelse return error.IndexOwnerReceiptChanged;
-            if (signing_view.ack_pq_key_id) |expected| {
+            {
+                const expected = signing_view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
                 var pq = try self.loadIndexPqSigner(alloc, io, signing_view.identity.root_incarnation, expected);
                 defer std.crypto.secureZero(u8, &pq.seed);
                 try result.raft_closed.owned.countersign(result.raft_closed.proof.?, &pq);
@@ -22339,7 +22329,8 @@ pub const DataServer = struct {
         const proof = try decision.signRaftConsumption(request, binding, record, try self.raftIndexLocalScope(group_id, rooted, context), root);
         var signed = try @import("../metadata/relational_index/delivery_journal.zig").Consumed.fromRecord(record, proof);
         const view = decision.raft_signing orelse return error.IndexOwnerReceiptChanged;
-        if (view.ack_pq_key_id) |expected| {
+        {
+            const expected = view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
             var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
             defer std.crypto.secureZero(u8, &pq.seed);
             try signed.countersign(std.heap.page_allocator, &pq);
@@ -22362,7 +22353,8 @@ pub const DataServer = struct {
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
         var signed: @import("../metadata/relational_index/publication.zig").SignedClaimDelivery = .{ .outcome = outcome, .proof = try decision.signRaftClaims(request, command, outcome, scope, root) };
         const view = decision.raft_signing orelse return error.IndexOwnerReceiptChanged;
-        if (view.ack_pq_key_id) |expected| {
+        {
+            const expected = view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
             var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
             defer std.crypto.secureZero(u8, &pq.seed);
             try signed.countersign(std.heap.page_allocator, &pq);
@@ -22859,7 +22851,7 @@ pub const DataServer = struct {
     ) !@import("../metadata/relational_index/publication.zig").Ack {
         var ack = try result;
         const view = signing_view orelse return error.IndexOwnerReceiptChanged;
-        const expected = view.ack_pq_key_id orelse return ack;
+        const expected = view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
         if (!std.meta.eql(ack.signed.proof.identity, view.identity)) return error.IndexOwnerReceiptChanged;
         var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
         defer std.crypto.secureZero(u8, &pq.seed);
@@ -22875,7 +22867,8 @@ pub const DataServer = struct {
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
         result.signed_source = try decision.signRaftSource(request, result.wire.value, scope, root);
         const view = try decision.raftSigningView(request);
-        if (view.ack_pq_key_id) |expected| {
+        {
+            const expected = view.ack_pq_key_id orelse return error.IndexOwnerReceiptChanged;
             var pq = try self.loadIndexPqSigner(alloc, io, view.identity.root_incarnation, expected);
             defer std.crypto.secureZero(u8, &pq.seed);
             result.source_mldsa87 = try result.response().countersign(result.wire.arena.allocator(), &pq);
@@ -22956,9 +22949,9 @@ pub const DataServer = struct {
             };
             return;
         };
-        result.signNative(root, registration.node_id, registration.store_id, reporter) catch |err| {
-            result.signingFailed(if (err == error.IndexOwnerReceiptChanged or err == error.InvalidGenerationPublication) .authority_changed else .signing_failed);
-        };
+        // Historical receipts can still be verified. A fresh receipt must
+        // carry the enrolled root's ML-DSA-87 countersignature.
+        result.signingFailed(.authority_changed);
     }
 
     fn installRowPolicyControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.row_policy_install.Request, context: antfly.public_api.operation.RequestContext) !antfly.public_api.row_policy_install.Response {
@@ -44277,7 +44270,7 @@ const RemoteMetadataSource = struct {
             // limit; the outer JSON string can escape every source byte.
             .max_response_bytes = @import("../metadata/restore_staging.zig").max_encoded_bytes * 2 + 4096,
         });
-        executor_config.reuse_resolved_connections = executor_config.tls_key_exchange != .compatible;
+        executor_config.reuse_resolved_connections = executor_config.tls_key_exchange.requiresTls();
         const http_executors = try alloc.alloc(
             antfly.raft.transport.std_http_executor.StdHttpExecutor,
             remote_metadata_http_executor_pool_size,
@@ -67122,7 +67115,7 @@ fn consumerTests() type {
                 .reported_term = 2,
                 .reported_applied_index = 5,
             };
-            try std.testing.expect((try server.finishRaftIndexAck(a, io, view, ack)).owner_mldsa87 == null);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, server.finishRaftIndexAck(a, io, view, ack));
             view.ack_pq_key_id = @splat(1);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, server.finishRaftIndexAck(a, io, view, ack));
             try std.testing.expect(try signing.loadPqIdentity(a, io, path, root.root_incarnation) == null);

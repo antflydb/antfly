@@ -757,11 +757,11 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             "policy_id": _policy_hex(policy["id"]),
             "file_wrapping_key_id": "key",
             "field_wrapping_key_id": "key",
-            "file_cipher": "xchacha20-poly1305",
-            "file_envelope_cipher": "xchacha20-poly1305",
-            "file_scope_cipher": "xchacha20-poly1305",
-            "field_envelope_cipher": "xchacha20-poly1305",
-            "field_value_cipher": "xchacha20-poly1305",
+            "file_cipher": "aes256-gcm",
+            "file_envelope_cipher": "aes256-gcm",
+            "file_scope_cipher": "aes256-gcm",
+            "field_envelope_cipher": "aes256-gcm",
+            "field_value_cipher": "aes256-gcm",
         }
         with pytest.raises(af.errors.AntflyError):
             table.key_dependencies(operator_secret=secrets.token_bytes(32))
@@ -1344,11 +1344,11 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         before = table.key_dependencies(operator_secret=secret)
         # The outer Lite envelope keeps its own suite as each inner key
         # record moves to AES, independently of the data page cipher.
-        assert before["file_cipher"] == (file_cipher or "xchacha20-poly1305")
-        assert before["file_envelope_cipher"] == "xchacha20-poly1305"
-        assert before["file_scope_cipher"] == "xchacha20-poly1305"
-        assert before["field_envelope_cipher"] == "xchacha20-poly1305"
-        assert before["field_value_cipher"] == "xchacha20-poly1305"
+        assert before["file_cipher"] == (file_cipher or "aes256-gcm")
+        assert before["file_envelope_cipher"] == "aes256-gcm"
+        assert before["file_scope_cipher"] == "aes256-gcm"
+        assert before["field_envelope_cipher"] == "aes256-gcm"
+        assert before["field_value_cipher"] == "aes256-gcm"
         expected = dict(before)
         for scope in keys:
             # The keys used for the preceding write are cached. The custody
@@ -1413,7 +1413,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert table.key_dependencies(operator_secret=secret) == {
             **expected,
             "file_wrapping_key_id": "old",
-            "file_scope_cipher": "xchacha20-poly1305",
+            "file_scope_cipher": "aes256-gcm",
         }
         first, second = table.policy()["retired_generations"]["files"]
         assert first == predecessor
@@ -1639,7 +1639,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             assert public == {"patient": {"visits": 1}}
         db.backup_to_file(prior_archive, keyring=archive_key, tables=["reports"])
         original = table.key_dependencies(operator_secret=secret)
-        assert original["file_cipher"] == (file_cipher or "xchacha20-poly1305")
+        assert original["file_cipher"] == (file_cipher or "aes256-gcm")
         request = dict(
             operation_id=secrets.token_hex(16),
             expected_file_id=original["file_id"],

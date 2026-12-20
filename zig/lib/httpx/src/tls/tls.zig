@@ -103,7 +103,7 @@ pub const VerifyMode = enum {
 /// - `cipher_suites`: cipher selection is not configurable.
 pub const TlsConfig = struct {
     allocator: Allocator,
-    key_exchange_policy: KeyExchangePolicy = .compatible,
+    key_exchange_policy: KeyExchangePolicy = .hybrid_on_tls,
     handshake_observer: ?HandshakeObserver = null,
     /// Unimplemented: stdlib negotiates version automatically.
     min_version: TlsVersion = .tls_1_2,

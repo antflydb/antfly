@@ -18,7 +18,6 @@
 //! patchable prefix until finish. The owner binds the key to its namespace.
 const std = @import("std");
 const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
-const ChaCha = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const tag_len = 16;
 const Nonce = [12]u8;
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -35,12 +34,10 @@ const footer_slot = std.math.maxInt(u64);
 
 pub const Suite = enum(u8) {
     aes_256_gcm = 0,
-    chacha20_poly1305 = 1,
 
     fn algorithm(comptime self: Suite) type {
         return switch (self) {
             .aes_256_gcm => Aes,
-            .chacha20_poly1305 => ChaCha,
         };
     }
 
@@ -57,7 +54,7 @@ pub const Suite = enum(u8) {
     }
 };
 
-pub const default_suite: Suite = if (std.crypto.core.aes.has_hardware_support) .aes_256_gcm else .chacha20_poly1305;
+pub const default_suite: Suite = .aes_256_gcm;
 
 pub const Protection = struct {
     key: Key,
@@ -77,7 +74,6 @@ pub const Protection = struct {
         var mac = Hmac.init(&self.key);
         mac.update(switch (suite) {
             .aes_256_gcm => "antfly/directory-runs/publication/v1",
-            .chacha20_poly1305 => "antfly/directory-runs/chacha20-poly1305/publication/v1",
         });
         var id: [8]u8 = undefined;
         std.mem.writeInt(u64, &id, run_id, .little);

@@ -715,8 +715,8 @@ The Lite key envelope uses `file_envelope_cipher`. Its nested record
 binds the key to the managed table and uses `file_scope_cipher`.
 The field key record uses `field_envelope_cipher`. Rewrapping can
 change the key records independently of the page cipher. The managed
-field format requires XChaCha20-Poly1305 for values (`field_value_cipher`),
-even with AES key records. This is a format dependency, so it applies to
+field format requires AES-256-GCM for values (`field_value_cipher`).
+This is a format dependency, so it applies to
 empty tables too. The call does not scan individual values.
 Keep this evidence with the digest and version of the archive used in the
 recovery drill. A separately retained copy or predecessor file has its own

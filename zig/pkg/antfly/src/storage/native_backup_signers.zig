@@ -36,17 +36,12 @@ pub fn requiredPolicyFromEnvironment(alloc: std.mem.Allocator, io: std.Io, envir
     return try attestation.PublicationPolicy.load(alloc, io, path);
 }
 
-fn selectPublicationCipher(policy: ?attestation.PublicationPolicy, launch: ?archive.Cipher) !?archive.Cipher {
-    const enrolled = policy orelse return launch;
-    const cipher = enrolled.write_cipher orelse return launch;
-    if (launch) |requested| {
-        if (requested != cipher) return error.InvalidBackupWriteCipherPolicy;
+pub fn requiredWriteCipher(policy: ?attestation.PublicationPolicy) !archive.Cipher {
+    const launch = try archive.requiredWriteCipher();
+    if (policy) |enrolled| {
+        if (enrolled.write_cipher != launch) return error.InvalidBackupWriteCipherPolicy;
     }
-    return cipher;
-}
-
-pub fn requiredWriteCipher(policy: ?attestation.PublicationPolicy) !?archive.Cipher {
-    return selectPublicationCipher(policy, try archive.requiredWriteCipher());
+    return launch;
 }
 
 pub fn requireSigning(required: bool, pin: ?attestation.PolicyPin, configured: ?*const attestation.Policy) !void {
@@ -265,7 +260,8 @@ test "backup signer requires the independently pinned repository generation and 
     const mldsa_hex = std.fmt.bytesToHex(policy.mldsa_public_key, .lower);
     const slhdsa_hex = std.fmt.bytesToHex(policy.slhdsa_public_key, .lower);
     const encoded = try std.json.Stringify.valueAlloc(a, .{
-        .version = 1,
+        .version = 2,
+        .write_cipher = "aes256-gcm",
         .repository_id = repository_hex[0..],
         .generation = policy.generation,
         .mldsa_public_key = mldsa_hex[0..],
@@ -281,12 +277,7 @@ test "backup signer requires the independently pinned repository generation and 
     const required = (try requiredPolicyFromEnvironment(a, io, &environment)).?;
     const pin = required.signers;
     try std.testing.expectEqual(policy.pin(), pin);
-    try std.testing.expectEqual(@as(?archive.Cipher, null), required.write_cipher);
-    try std.testing.expectEqual(@as(?archive.Cipher, .xchacha20_poly1305), try selectPublicationCipher(required, .xchacha20_poly1305));
-    const enrolled: attestation.PublicationPolicy = .{ .signers = pin, .write_cipher = .aes256_gcm };
-    try std.testing.expectEqual(@as(?archive.Cipher, .aes256_gcm), try selectPublicationCipher(enrolled, null));
-    try std.testing.expectEqual(@as(?archive.Cipher, .aes256_gcm), try selectPublicationCipher(enrolled, .aes256_gcm));
-    try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectPublicationCipher(enrolled, .xchacha20_poly1305));
+    try std.testing.expectEqual(archive.Cipher.aes256_gcm, required.write_cipher);
     try requireSigning(false, null, null);
     try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(true, null, null));
     try std.testing.expectError(error.NativeBackupManifestSigningRequired, requireSigning(false, pin, null));

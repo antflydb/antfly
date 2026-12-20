@@ -515,7 +515,7 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
     const before = try verify(a, io, source, 72, 4, old);
     const after = try rewrap(a, io, source, staged, 72, 4, old, next);
     try std.testing.expect(after.changed);
-    try std.testing.expectEqualStrings("xchacha20-poly1305", before.envelope_cipher.name());
+    try std.testing.expectEqualStrings("aes256-gcm", before.envelope_cipher.name());
     try std.testing.expectEqualStrings("aes256-gcm", after.envelope_cipher.name());
     const staged_path = try tmp.dir.realPathFileAlloc(io, "staged", a);
     defer a.free(staged_path);

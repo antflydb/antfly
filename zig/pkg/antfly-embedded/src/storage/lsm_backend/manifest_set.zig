@@ -264,7 +264,6 @@ pub fn verifyJournalCiphertext(input: *std.Io.Reader, size: u64, scope: *const P
         }
         switch (frame.suite) {
             .aes_256_gcm => result.aes256_gcm_frames += 1,
-            .chacha20_poly1305 => result.chacha20_poly1305_frames += 1,
         }
         remaining -= frame.wire_len;
         sequence = std.math.add(u64, sequence, 1) catch return error.InvalidManifest;
@@ -282,7 +281,7 @@ pub fn verifyCheckpointCiphertext(allocator: Allocator, source: @import("../../s
     return .{
         .sha256 = verified.sha256,
         .aes256_gcm_frames = @intFromBool(verified.suite == .aes_256_gcm),
-        .chacha20_poly1305_frames = @intFromBool(verified.suite == .chacha20_poly1305),
+        .chacha20_poly1305_frames = 0,
     };
 }
 
@@ -300,7 +299,7 @@ pub fn verifySealedManifestCipher(allocator: Allocator, scope: *const Protection
         allocator.free(plain);
     }
     if (!std.mem.startsWith(u8, plain, manifest.magic)) return error.InvalidManifest;
-    return if (sealed_manifest.isAesVersion(encoding)) .aes256_gcm else .xchacha20_poly1305;
+    return .aes256_gcm;
 }
 
 fn writeHeader(allocator: Allocator, storage: Storage, path: []const u8, comptime plain_magic: *const [8]u8, comptime keyed_magic: *const [8]u8, id: u64, sequence: u64, protection: ?*const Protection) !void {

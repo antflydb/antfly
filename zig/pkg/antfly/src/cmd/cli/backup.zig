@@ -116,7 +116,7 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
                 .rewrap => cli.output.notice("usage: antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW\n", .{}),
                 .rekey => cli.output.notice("usage: antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER]\n", .{}),
             }
-            if (command != .rewrap) cli.output.notice("Ciphers: aes256-gcm, xchacha20-poly1305\n", .{});
+            if (command != .rewrap) cli.output.notice("Cipher: aes256-gcm\n", .{});
             return;
         }
         if (command != .rewrap and std.mem.eql(u8, arg, "--cipher")) {

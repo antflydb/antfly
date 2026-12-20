@@ -26,7 +26,7 @@ const max_blob = 6144;
 pub const Options = struct {
     endpoint: ?[]const u8 = null,
     ca_file: ?[]const u8 = null,
-    tls_key_exchange: httpx.tls.KeyExchangePolicy = .compatible,
+    tls_key_exchange: httpx.tls.KeyExchangePolicy = .require_hybrid,
 };
 const Key = struct { region: []const u8, suffix: []const u8 };
 

@@ -98,7 +98,7 @@ pub const Keyring = struct {
     /// Optional host-selected key for new envelopes. Reads still use each
     /// authenticated envelope's stored key ID.
     wrapping_key_id: ?[]const u8 = null,
-    const Cipher = enum { @"xchacha20-poly1305", @"aes256-gcm" };
+    const Cipher = enum { @"aes256-gcm" };
     const Entry = struct {
         id: []const u8,
         key: ?[]const u8 = null,
@@ -205,41 +205,25 @@ pub const Keyring = struct {
         defer alloc.free(associated);
         const owned_id = try alloc.dupe(u8, loaded.entry.id);
         errdefer alloc.free(owned_id);
-        const cipher = loaded.entry.cipher orelse .@"xchacha20-poly1305";
-        const record_cipher: record.Cipher = switch (cipher) {
-            .@"xchacha20-poly1305" => .xchacha20_poly1305,
-            .@"aes256-gcm" => .aes256_gcm,
-        };
         if (loaded.entry.aws_kms) |options| {
             if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
-            return .{ .key_id = owned_id, .bytes = try kms.wrap(alloc, self.io, options, owned_id, associated, key), .cipher = record_cipher };
+            return .{ .key_id = owned_id, .bytes = try kms.wrap(alloc, self.io, options, owned_id, associated, key), .cipher = .aes256_gcm };
         }
         var local: record.DataKey = undefined;
         defer std.crypto.secureZero(u8, &local);
         _ = try std.fmt.hexToBytes(&local, loaded.entry.key.?);
-        const out = try alloc.alloc(u8, switch (cipher) {
-            .@"xchacha20-poly1305" => legacy_wrapped_len,
-            .@"aes256-gcm" => aes_wrapped_len,
-        });
+        const out = try alloc.alloc(u8, aes_wrapped_len);
         errdefer alloc.free(out);
-        switch (cipher) {
-            .@"xchacha20-poly1305" => {
-                try self.io.randomSecure(out[0..24]);
-                XChaCha.encrypt(out[24..56], out[56..72], key, associated, out[0..24].*, local);
-            },
-            .@"aes256-gcm" => {
-                @memcpy(out[0..aes_prefix.len], aes_prefix);
-                const salt = out[aes_prefix.len..aes_header_len];
-                try self.io.randomSecure(salt);
-                var derived = aesWrappingKey(salt, &local);
-                defer std.crypto.secureZero(u8, &derived);
-                Aes.encrypt(out[aes_header_len..aes_cipher_end], out[aes_cipher_end..aes_wrapped_len], key, associated, aes_nonce, derived);
-            },
-        }
+        @memcpy(out[0..aes_prefix.len], aes_prefix);
+        const salt = out[aes_prefix.len..aes_header_len];
+        try self.io.randomSecure(salt);
+        var derived = aesWrappingKey(salt, &local);
+        defer std.crypto.secureZero(u8, &derived);
+        Aes.encrypt(out[aes_header_len..aes_cipher_end], out[aes_cipher_end..aes_wrapped_len], key, associated, aes_nonce, derived);
         return .{
             .key_id = owned_id,
             .bytes = out,
-            .cipher = record_cipher,
+            .cipher = .aes256_gcm,
         };
     }
 
@@ -282,7 +266,7 @@ pub const Keyring = struct {
     }
 };
 
-test "local keyring rotates to AES wrappers and retains legacy recovery" {
+test "local keyring defaults to AES wrappers and retains legacy recovery" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -297,13 +281,21 @@ test "local keyring rotates to AES wrappers and retains legacy recovery" {
     const key: record.DataKey = @splat(7);
     var old = try Keyring.wrap(&ring, a, identity, &key);
     defer old.deinit(a);
-    try std.testing.expectEqual(legacy_wrapped_len, old.bytes.len);
+    try std.testing.expectEqual(aes_wrapped_len, old.bytes.len);
+    // The local keyring shipped before storage envelopes. Retain secret recovery.
+    var released: [legacy_wrapped_len]u8 = @splat(0);
+    const associated = try Keyring.aad(a, identity, old.key_id);
+    defer a.free(associated);
+    XChaCha.encrypt(released[24..56], released[56..72], &key, associated, released[0..24].*, @splat(0xaa));
+    var recovered: record.DataKey = undefined;
+    try Keyring.unwrap(&ring, identity, old.key_id, &released, &recovered);
+    try std.testing.expectEqual(key, recovered);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
         \\{"active":"new","keys":[
         \\ {"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cipher":"aes256-gcm"},
         \\ {"id":"new","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"aes256-gcm"},
-        \\ {"id":"alias","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"xchacha20-poly1305"}
+        \\ {"id":"alias","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
         \\]}
     });
     try ring.validate();
@@ -312,7 +304,6 @@ test "local keyring rotates to AES wrappers and retains legacy recovery" {
     try std.testing.expectEqualStrings("new", current.key_id);
     try std.testing.expectEqual(aes_wrapped_len, current.bytes.len);
     try std.testing.expectEqualSlices(u8, aes_prefix, current.bytes[0..aes_prefix.len]);
-    var recovered: record.DataKey = undefined;
     try Keyring.unwrap(&ring, identity, old.key_id, old.bytes, &recovered);
     try std.testing.expectEqual(key, recovered);
     try Keyring.unwrap(&ring, identity, current.key_id, current.bytes, &recovered);

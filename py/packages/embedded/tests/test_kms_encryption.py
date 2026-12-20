@@ -238,7 +238,7 @@ def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatc
     assert ("TrentService.Encrypt", BACKUP) in calls
     assert ("TrentService.Encrypt", WRITER) in calls
     for file, offset, scope, arn in (
-        (path, 8, "antfly/lite-file-key/v1", WRITER),
+        (path, 8, "antfly/lite-file-key/aes256-gcm/v1", WRITER),
         (archive, 10, "antfly/backup-stream-key/v1", BACKUP),
     ):
         stored = file.read_bytes()

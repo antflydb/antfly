@@ -1017,7 +1017,7 @@ test "relational index system online snapshot locator resumes immutable rows and
                 try std.testing.expectEqualStrings("a", fields.get("key_dependency").?.object.get("key_reference").?.string);
                 try std.testing.expectEqual(@as(i64, @intCast(descriptor.total_bytes)), fields.get("logical_bytes").?.integer);
                 try std.testing.expectEqual(@as(i64, @intCast(stored.len)), fields.get("size_bytes").?.integer);
-                try std.testing.expectEqualStrings(if (replica == 0) "xchacha20-poly1305" else "aes256-gcm", fields.get("source_cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", fields.get("source_cipher").?.string);
                 if (replica == 0) continue;
                 try std.testing.expectError(error.BackupInputLimitExceeded, backups.verifyDirectorySourceArtifact(alloc, io, request, stored.len));
                 request.source_pin[0] ^= 1;

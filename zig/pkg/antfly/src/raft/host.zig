@@ -1653,7 +1653,7 @@ pub const HttpHost = struct {
     pub fn init(alloc: std.mem.Allocator, configured: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
         var cfg = configured;
         cfg.executor = try peerHttpExecutorConfig(cfg.executor);
-        if (deps.request_executor != null and (cfg.executor.tls_key_exchange != .compatible or cfg.executor.tls_ca_file != null))
+        if (deps.request_executor != null and (cfg.executor.tls_key_exchange.requiresTls() or cfg.executor.tls_ca_file != null))
             return error.RaftTlsPolicyRequiresNativeExecutor;
         var worker_leases: [5]?backend_runtime_mod.BackendRuntime.WorkerLease = @splat(null);
         errdefer for (&worker_leases) |*slot| {
@@ -1746,7 +1746,7 @@ pub const HttpHost = struct {
         // canceled request cannot interrupt another lane's connect syscall.
         transport_config.driver.isolated_worker_executors = executor != null;
         transport_config.driver.isolated_worker_executor_config = cfg.executor;
-        if (transport_config.driver.isolated_worker_executors and cfg.executor.tls_key_exchange != .compatible) {
+        if (transport_config.driver.isolated_worker_executors and cfg.executor.tls_key_exchange.requiresTls()) {
             // Each sender owns its own client. Retain its authenticated peer
             // connections so each batch does not start a fresh handshake.
             transport_config.driver.isolated_worker_executor_config.keep_alive = true;
@@ -3402,6 +3402,7 @@ test "http host starts listener and serves health route" {
 test "raft peer TLS policy protects the owned transport and isolated workers" {
     const alloc = std.testing.allocator;
     const ca_file = if (@import("builtin").os.tag == .windows) "C:\\antfly\\raft-ca.pem" else "/antfly/raft-ca.pem";
+    try std.testing.expectEqual(.hybrid_on_tls, (try configurePeerTls(.{}, null, null)).tls_key_exchange);
     const configured = try configurePeerTls(.{}, "require_mlkem1024", ca_file);
     try std.testing.expectError(error.InvalidRaftTlsKeyExchange, configurePeerTls(.{}, "invalid", null));
     try std.testing.expectError(error.InvalidCaFilePath, configurePeerTls(.{}, null, "relative.pem"));

@@ -190,9 +190,11 @@ class AwsEncryptionTest(unittest.TestCase):
         self.assertEqual(archive_ciphers(legacy, require_envelope=False), legacy)
         with self.assertRaises(VerificationError):
             archive_ciphers(legacy, require_envelope=True)
-        mixed = {**legacy, "envelope_cipher": "xchacha20-poly1305"}
+        complete = {**legacy, "envelope_cipher": "aes256-gcm"}
         for required in (True, False):
-            self.assertEqual(archive_ciphers(mixed, require_envelope=required), mixed)
+            self.assertEqual(
+                archive_ciphers(complete, require_envelope=required), complete
+            )
             for invalid in (None, "unknown"):
                 with self.assertRaises(VerificationError):
                     archive_ciphers(
@@ -1745,7 +1747,7 @@ class AwsEncryptionTest(unittest.TestCase):
                             object_id=archive["stream_id"],
                             wrapping_key_id="archive",
                             cipher="aes256-gcm",
-                            envelope_cipher="xchacha20-poly1305",
+                            envelope_cipher="aes256-gcm",
                             key_dependency=archive["key_dependency"],
                         )
                     ],
@@ -1775,7 +1777,7 @@ class AwsEncryptionTest(unittest.TestCase):
                         "revision": 1,
                         "key_reference": "archive",
                         "key_version": None,
-                        "cipher": "xchacha20-poly1305",
+                        "cipher": "aes256-gcm",
                         "recovery": "restore_and_read",
                     },
                 )
@@ -1798,7 +1800,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 {
                     "sha256": digest,
                     "cipher": "aes256-gcm",
-                    "envelope_cipher": "xchacha20-poly1305",
+                    "envelope_cipher": "aes256-gcm",
                     "wrapping_key_id": "archive",
                 },
             )
@@ -2044,17 +2046,10 @@ class AwsEncryptionTest(unittest.TestCase):
                 )
             )
             status, report, _ = retire("--retiring-archive-cipher", "aes256-gcm")
-            self.assertEqual(status, 1)
-            self.assertTrue(
-                all(copy["uses_retiring_archive_cipher"] for copy in report["copies"])
-            )
-            status, report, _ = retire(
-                "--retiring-archive-cipher", "xchacha20-poly1305"
-            )
             self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
             for copy in report["copies"]:
                 self.assertEqual(copy["cipher"], "aes256-gcm")
-                self.assertEqual(copy["envelope_cipher"], "xchacha20-poly1305")
+                self.assertEqual(copy["envelope_cipher"], "aes256-gcm")
                 self.assertTrue(copy["uses_retiring_archive_cipher"])
             empty = {"Versions": [], "DeleteMarkers": []}
             status, report, _ = retire(

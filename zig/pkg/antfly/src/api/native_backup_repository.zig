@@ -154,7 +154,7 @@ pub const Coordinator = struct {
     staging_root: []const u8,
     catalog_keyring_path: []const u8,
     signers: ?ManifestSigners = null,
-    required_cipher: ?local.storage_encrypted_backup.Cipher = null,
+    required_cipher: local.storage_encrypted_backup.Cipher = .aes256_gcm,
 
     /// Returns the immutable manifest digest after the create-only ref commits.
     pub fn publish(self: Coordinator, alloc: Allocator, table: []const u8, backup_id: []const u8, input: Context) ![64]u8 {
@@ -273,7 +273,7 @@ pub const Coordinator = struct {
         return bytes;
     }
 
-    fn collectRange(self: Coordinator, a: Allocator, request: birth.BackupRouteRequest, attempt_id: []const u8, destination: []const u8, required_cipher: ?local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
+    fn collectRange(self: Coordinator, a: Allocator, request: birth.BackupRouteRequest, attempt_id: []const u8, destination: []const u8, required_cipher: local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
         const bytes = try self.source.systemCatalog(a, context, .{ .native_primary_backup_route = request });
         defer a.free(bytes);
         if (bytes.len > birth.PointRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
@@ -306,7 +306,7 @@ pub const Coordinator = struct {
         return error.ReadUnavailable;
     }
 
-    fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, required_cipher: ?local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
+    fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, required_cipher: local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
         const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true });
         errdefer std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
         defer file.close(self.io);

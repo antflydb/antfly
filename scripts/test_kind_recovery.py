@@ -26,8 +26,8 @@ from recovery.kind import replay, qualify_report, rotation_evidence, rotation_sc
 def lite_report():
     def protection(role, key, member, scope, recovery):
         return dict(
-            cipher="xchacha20-poly1305",
-            envelope_cipher="xchacha20-poly1305",
+            cipher="aes256-gcm",
+            envelope_cipher="aes256-gcm",
             wrapping_key_id=key,
             key_dependency=dict(
                 version=1,
@@ -37,7 +37,7 @@ def lite_report():
                 member=member,
                 scope=scope,
                 role=role,
-                cipher="xchacha20-poly1305",
+                cipher="aes256-gcm",
                 recovery=recovery,
             ),
         )
@@ -60,7 +60,7 @@ def lite_report():
             "file",
             "destination",
             "c" * 32,
-            "antfly/lite-file-key/v1",
+            "antfly/lite-file-key/aes256-gcm/v1",
             "cold_reopen_and_read",
         ),
         file_id="c" * 32,
@@ -161,7 +161,7 @@ def report(gen):
         sha256=str(gen) * 64,
         index_format="graph",
         required_wal_cipher="aes256-gcm",
-        envelope_cipher="xchacha20-poly1305",
+        envelope_cipher="aes256-gcm",
         wrapping_key_id=ref,
         key_dependency=dict(
             version=1,
@@ -171,7 +171,7 @@ def report(gen):
             revision=1,
             key_reference=ref,
             key_version=None,
-            cipher="xchacha20-poly1305",
+            cipher="aes256-gcm",
             recovery="cold_reopen_and_read",
         ),
     )

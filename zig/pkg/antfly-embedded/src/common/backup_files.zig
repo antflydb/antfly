@@ -645,7 +645,6 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
         .index_cipher = switch (verified.suite) {
             .aes_256_gcm => "aes256-gcm",
-            .chacha20_poly1305 => "chacha20-poly1305",
         },
     }, .{ .emit_null_optional_fields = false });
 }

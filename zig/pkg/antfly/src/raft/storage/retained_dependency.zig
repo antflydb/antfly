@@ -92,11 +92,11 @@ test "retained primary reports preserve independent payload and wrapping ciphers
     const std = @import("std");
     const a = std.testing.allocator;
     const pair = primary(.{
-        .file = .{ .identity = .{ .scope = "file", .key = "file-owner", .revision = 2 }, .key_id = "file-key", .cipher = .xchacha20_poly1305 },
+        .file = .{ .identity = .{ .scope = "file", .key = "file-owner", .revision = 2 }, .key_id = "file-key", .cipher = .aes256_gcm },
         .field = .{ .identity = .{ .scope = "field", .key = "field-owner", .revision = 1 }, .key_id = "field-key", .cipher = .aes256_gcm },
         .file_cipher = .aes256_gcm,
         .file_envelope_cipher = .aes256_gcm,
-        .field_value_cipher = .xchacha20_poly1305,
+        .field_value_cipher = .aes256_gcm,
     });
     for ([_]bool{ false, true }) |located_report| {
         inline for (.{ "file", "field" }) |kind| {
@@ -116,12 +116,12 @@ test "retained primary reports preserve independent payload and wrapping ciphers
             try std.testing.expectEqualStrings("aes256-gcm", row.get("cipher").?.string);
             if (item.kind == .file) {
                 try std.testing.expectEqualStrings("aes256-gcm", row.get("envelope_cipher").?.string);
-                try std.testing.expectEqualStrings("xchacha20-poly1305", row.get("scope_cipher").?.string);
-                try std.testing.expectEqualStrings("xchacha20-poly1305", descriptor.get("cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", row.get("scope_cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", descriptor.get("cipher").?.string);
                 try std.testing.expect(!row.contains("value_cipher"));
             } else {
                 try std.testing.expectEqualStrings("aes256-gcm", descriptor.get("cipher").?.string);
-                try std.testing.expectEqualStrings("xchacha20-poly1305", row.get("value_cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", row.get("value_cipher").?.string);
                 try std.testing.expect(!row.contains("scope_cipher") and !row.contains("envelope_cipher"));
             }
         }

@@ -3023,24 +3023,20 @@ test "protected sorted run rejects an uncertain append and preserves the publish
     try std.testing.expectEqualStrings("published generation", original);
 }
 
-test "protected sorted run opens independent AEAD fixtures across writer selections" {
-    // Node/OpenSSL produced both publications from the same data, a salt of
-    // bytes 0..31, and run ID 42. The store ID consists of 16 bytes of 0x02.
-    const fixtures = [_][]const u8{ "35437c8f2dbd678ad01ba7757fec7ab2cd0e74121f195635f1571994f73e4409ac2e2dbdae895e6564634cb88fddca1f" ++
+test "protected sorted run opens independent AES fixture" {
+    // Node/OpenSSL, salt bytes 0..31 and run ID 42.
+    const fixtures = [_][]const u8{"35437c8f2dbd678ad01ba7757fec7ab2cd0e74121f195635f1571994f73e4409ac2e2dbdae895e6564634cb88fddca1f" ++
         "174f79654146535201000010000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f38000000" ++
-        "000000005afbc7e9fe9e4a300ba93aaf0af5fddf058d3d9995b618eb2f734311f93e42b0870bf3cc", "f71281489ef9789cbb14b91e553ffed763656938f470be4f7edd3954989ebcd458f059e1907e873cd93e8b3edd87b633" ++
-        "2e30d5a24146535201010010000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f38000000" ++
-        "000000006062c87c4a7bf0bba5d480be9c81c3a517352f765a879cb2bd4fa43c3c0313acde2aac85" };
+        "000000005afbc7e9fe9e4a300ba93aaf0af5fddf058d3d9995b618eb2f734311f93e42b0870bf3cc"};
     var scope = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(2));
     defer scope.deinit();
-    for (fixtures, 0..) |hex, profile| {
+    for (fixtures) |hex| {
         var wire: [fixtures[0].len / 2]u8 = undefined;
         _ = try std.fmt.hexToBytes(&wire, hex);
-        scope.write_suite = if (profile == 0) .chacha20_poly1305 else .aes_256_gcm;
         const src = segments.Source{ .contiguous = &wire };
         var scan_buffer: [8192]u8 = undefined;
         const checked = try run_cipher.Reader.verifyCiphertext(src, &scope, 42, &scan_buffer);
-        try std.testing.expectEqual(if (profile == 0) run_cipher.Suite.aes_256_gcm else .chacha20_poly1305, checked.suite);
+        try std.testing.expectEqual(run_cipher.Suite.aes_256_gcm, checked.suite);
         var expected_digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(&wire, &expected_digest, .{});
         try std.testing.expectEqual(expected_digest, checked.sha256);
@@ -3055,7 +3051,7 @@ test "protected sorted run opens independent AEAD fixtures across writer selecti
         wire[0] ^= 1;
         const footer_start = wire.len - @as(usize, @intCast(try run_cipher.physicalSize(0)));
         wire[footer_start + 5] ^= 1;
-        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.open(src, &scope, 42));
+        try std.testing.expectError(error.UnsupportedVersion, run_cipher.Reader.open(src, &scope, 42));
         wire[footer_start + 5] = 17;
         try std.testing.expectError(error.UnsupportedVersion, run_cipher.Reader.open(src, &scope, 42));
     }

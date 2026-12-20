@@ -7620,12 +7620,13 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
         const reporter: index_publication.RaftReporter = .{ .node_id = identity.node_id, .store_id = identity.store_id };
         const owner = ack.signed.receipt.owner;
-        const legacy = if (owner.authority == .raft)
-            (try store.raftIndexSigningViewTxn(&txn, group, identity.metadata_incarnation, owner, reporter, null)).?.ack_pq_key_id
-        else
-            (try store.nativeIndexAckSigningViewTxn(&txn, group, identity.metadata_incarnation, ack.table_id)).?.ack_pq_key_id;
-        try std.testing.expect(legacy == null);
-        const classical = try store.prepareRelationalIndexOwnerAckTxn(&txn, group, bytes);
+        if (owner.authority == .raft) {
+            try std.testing.expect(try store.raftIndexSigningViewTxn(&txn, group, identity.metadata_incarnation, owner, reporter, null) == null);
+        } else {
+            try std.testing.expect(try store.nativeIndexAckSigningViewTxn(&txn, group, identity.metadata_incarnation, ack.table_id) == null);
+        }
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, store.prepareRelationalIndexOwnerAckTxn(&txn, group, bytes));
+        const classical = try ack.storedProof();
         var hybrid = ack.*;
         try hybrid.countersign(a, &pq);
         const encoded = try std.json.Stringify.valueAlloc(a, hybrid, .{});
@@ -7650,7 +7651,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const key = try index_publication.proofKey(&buf, group, ack.table_id, owner.ordinal, ack.signed.receipt.action);
         try store.verifyStandbyIndexProofTxn(&txn, group, key, prepared.proof_bytes.slice());
         try prepared.stage(&txn, group);
-        try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.proof_bytes.slice()));
+        try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice()));
         const retained = try index_publication.StoredProof.decode(a, try txn.get(key));
         try retained.signed.requireVerifier(&public);
         try std.testing.expectEqualDeep(try hybrid.signed.commitment(), try retained.signed.commitment());
@@ -25881,7 +25882,7 @@ pub const ApplyStore = struct {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
-        receipt.verifyCountersignature(a, public) catch |err| switch (err) {
+        receipt.verifyCountersignature(a, public orelse return error.IndexOwnerReceiptChanged) catch |err| switch (err) {
             error.Forbidden => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
@@ -26023,7 +26024,6 @@ pub const ApplyStore = struct {
     fn sqlBindingPolicyTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, claim: store_root_enrollment.Identity) !NativeBindingPolicy {
         var buf: [160]u8 = undefined;
         const marker = try stagingGet(txn, try sql_binding_auth.floorKey(&buf, group, claim.store_id));
-        const required = marker != null;
         if (marker) |raw| if (!std.mem.eql(u8, raw, &.{2})) return error.InvalidSqlRelationPersistence;
         const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.sql_relation_persistence_version);
         const capability: u16 = if (ProofPolicy.sql_binding.active(activation.version)) ready: {
@@ -26031,8 +26031,7 @@ pub const ApplyStore = struct {
             defer metadata_table_manager.freeStore(self.alloc, current);
             break :ready current.native_generation_restore_version;
         } else 0;
-        const decision = try ProofPolicy.sql_binding.negotiate(activation.version, capability >= metadata_table_manager.native_sql_binding_pq_version, if (required) .hybrid else .classical);
-        if (decision == .classical) return .{};
+        const decision = try ProofPolicy.sql_binding.negotiate(activation.version, capability >= metadata_table_manager.native_sql_binding_pq_version, .hybrid);
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, claim)) orelse return error.StoreRootEnrollmentChanged;
         // Suppress new JSON fields for old reporters. Metadata independently
         // enforces the activated minimum on every incoming native receipt.
@@ -34036,19 +34035,9 @@ pub const ApplyStore = struct {
             error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
-        // A valid classical proposal can lose its preflight cut to enrollment
-        // or activation. Treat the race like any other stale owner grant.
-        // validate() above already checked both signatures and the exact
-        // witness bytes. Compare that verified signer to the enrolled root.
-        ack.signed.requireVerifier(pq_public) catch return error.IndexOwnerReceiptChanged;
-        if (ack.signed.mldsa87 == null) {
-            // A successor reporter without a PQ enrollment must not resume a
-            // hybrid chain using only its classical key.
-            if (try previous_owner.latestReceiptAction()) |latest| if (latest != action) {
-                const prior_bytes = (try stagingGet(txn, try index_publication.proofKey(&buf, group_id, ack.table_id, ordinal, latest))) orelse return error.InvalidCatalogRecord;
-                if (std.mem.startsWith(u8, prior_bytes, index_publication.StoredProof.hybrid_magic)) return error.IndexOwnerReceiptChanged;
-            };
-        }
+        // Replay of retained proofs uses the historical verifier. Fresh
+        // owner acknowledgments always need the enrolled ML-DSA-87 key.
+        ack.signed.requireVerifier(pq_public orelse return error.IndexOwnerReceiptChanged) catch return error.IndexOwnerReceiptChanged;
         if (ack.validation) |witness| {
             if (logical_present and (try previous_owner.latestReceiptAction()) == .validated) {
                 _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, .validation_recovery);
@@ -34652,7 +34641,7 @@ pub const ApplyStore = struct {
             error.StoreRootEnrollmentChanged => return null,
             else => return err,
         };
-        if (verifier) |public| view.ack_pq_key_id = StoreRootSigning.pqKeyId(public);
+        view.ack_pq_key_id = StoreRootSigning.pqKeyId(verifier orelse return null);
         return view;
     }
 
@@ -34803,7 +34792,7 @@ pub const ApplyStore = struct {
             error.StoreRootEnrollmentChanged => return null,
             else => return err,
         };
-        const ack_pq_key_id = if (verifier) |public| StoreRootSigning.pqKeyId(public) else null;
+        const ack_pq_key_id = StoreRootSigning.pqKeyId(verifier orelse return null);
         var buf: [256]u8 = undefined;
         const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&buf, group_id, owner.group_id))) orelse return null;
         const range = try decodeRangeRecord(self.alloc, range_bytes);

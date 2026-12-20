@@ -46876,10 +46876,6 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
     try std.testing.expectError(error.UnsupportedNativeFormatVersion, ProtectedHeader.unlock(a, provider.provider(), &clear));
 }
 
-test "lite encrypted native redo commits logical groups and verifies the cold durable cut" {
-    for ([_]bool{ false, true }) |indexed| try testEncryptedNativeRedoRecovery(indexed, .xchacha20_poly1305);
-}
-
 test "lite AES-256-GCM reopens encrypted redo and rejects a damaged durable cut" {
     for ([_]bool{ false, true }) |indexed| try testEncryptedNativeRedoRecovery(indexed, .aes256_gcm);
 }
@@ -47059,8 +47055,6 @@ fn testEncryptedNativeRedoRecovery(indexed: bool, suite: FileCipherSuite) !void 
         last_record = file.header.redoOffset() + redo.writer.last_record_start.?;
     }
     {
-        const other: FileCipherSuite = if (suite == .aes256_gcm) .xchacha20_poly1305 else .aes256_gcm;
-        try std.testing.expectError(error.UnexpectedLiteFileCipher, NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .file_cipher = other, .read_only = true }));
         var writer = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .file_cipher = suite });
         try std.testing.expectEqual(suite, writer.page_cipher.?.suite);
         defer writer.close();
@@ -47083,7 +47077,7 @@ fn testEncryptedNativeRedoRecovery(indexed: bool, suite: FileCipherSuite) !void 
     const envelope_end = try ProtectedHeader.payloadStart(&relabeled);
     const file_id = relabeled[ProtectedHeader.signature.len..][0..16].*;
     try std.testing.expectEqual(suite, try FileKey.envelopeSuite(file_id, relabeled[ProtectedHeader.envelope_at..envelope_end]));
-    const scope = if (suite == .aes256_gcm) "antfly/lite-file-key/aes256-gcm/v1" else "antfly/lite-file-key/v1";
+    const scope = suite.keyScope();
     const offset = std.mem.indexOf(u8, &relabeled, scope).?;
     relabeled[offset] ^= 1;
     try std.testing.expectError(error.CorruptInput, ProtectedHeader.unlock(a, ring.provider(), &relabeled));
@@ -47161,7 +47155,7 @@ test "lite plaintext snapshot encryption materializes catalog and document pages
             var pinned = try source.openGenerationReader(a, io, .{ .read_only = true, .pin_read_checkpoint = true }, null);
             defer pinned.close();
 
-            const suite: FileCipherSuite = if (indexed) .aes256_gcm else .xchacha20_poly1305;
+            const suite: FileCipherSuite = .aes256_gcm;
             const keys: SnapshotKeyOptions = .{ .rotation = .{ .mode = .encrypt, .provider = keyring.provider(), .cipher = suite } };
             try std.testing.expectError(error.QueryCandidateBudgetExceeded, pinned.copyStableSnapshotWithKeys(output, false, header_size, null, keys));
             try std.testing.expect(!pathExists(io, output));
@@ -47306,7 +47300,7 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
     defer a.free(output);
     for ([_]bool{ false, true }) |redo| {
         for ([_]bool{ false, true }) |indexed| {
-            const source_suite: FileCipherSuite = if (indexed) .aes256_gcm else .xchacha20_poly1305;
+            const source_suite: FileCipherSuite = .aes256_gcm;
             const opts: CreateOptions = .{ .indexed_reclamation = indexed, .file_key_provider = old.provider(), .file_cipher = source_suite, .exclusive = true };
             var source = if (redo) try NativeFile.createWithRedoLog(a, io, source_path, opts, 1024 * 1024) else try NativeFile.createWithIo(a, io, source_path, opts);
             defer tmp.dir.deleteFile(io, "source.aflite") catch {};

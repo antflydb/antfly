@@ -4540,7 +4540,7 @@ test "data raft apply store managed keys protect groups replay and staged instal
             try std.testing.expect(std.mem.indexOf(u8, wal_bytes, marker) == null);
             var cut = try group.backend.backend.pinNativeCheckpoint();
             defer cut.deinit();
-            try std.testing.expectEqual(@as(u32, 5), cut.artifactVersion());
+            try std.testing.expectEqual(@as(u32, 6), cut.artifactVersion());
             try std.testing.expect(cut.run_paths.len > 0);
             for (cut.run_paths) |run| {
                 const bytes = try std.Io.Dir.cwd().readFileAlloc(io, run, a, .limited(1 << 20));

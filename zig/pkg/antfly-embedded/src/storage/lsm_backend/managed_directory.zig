@@ -81,7 +81,7 @@ fn requiredCipher(managed: envelope.Managed) !?envelope.WalCipher {
 }
 
 pub fn createMaterial(managed: envelope.Managed, inherited: ?envelope.WalCipher) !envelope.Material {
-    const required = try requiredCipher(managed) orelse inherited;
+    const required = try requiredCipher(managed) orelse inherited orelse .aes256_gcm;
     var material = try envelope.Material.create(managed.io);
     material.index_format = managed.index_format;
     material.required_wal_cipher = required;
@@ -101,7 +101,7 @@ pub fn writeSuite(managed: envelope.Managed, pinned: ?envelope.WalCipher) !envel
         if (configured) |requested| if (requested != suite) return error.LsmDirectoryWriteCipherMismatch;
         return suite;
     }
-    return configured orelse .xchacha20_poly1305;
+    return configured orelse .aes256_gcm;
 }
 
 pub fn mount(backend: anytype) !void {
@@ -135,7 +135,7 @@ pub fn mount(backend: anytype) !void {
     defer material.deinit();
 
     const write_suite = if (backend.options.backend.read_only)
-        material.required_wal_cipher orelse try configuredCipher(managed) orelse .xchacha20_poly1305
+        material.required_wal_cipher orelse try configuredCipher(managed) orelse .aes256_gcm
     else
         try writeSuite(managed, material.required_wal_cipher);
     const scope = try a.create(Protection);

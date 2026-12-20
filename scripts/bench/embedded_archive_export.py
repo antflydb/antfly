@@ -35,7 +35,7 @@ from embedded_archive_restore import (
     seed_table,
 )
 
-VERSIONS = {"aes256-gcm": 2, "xchacha20-poly1305": 1}
+VERSIONS = {"aes256-gcm": 2}
 MODES = ("stream", "buffered", *VERSIONS)
 
 

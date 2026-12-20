@@ -54,12 +54,11 @@ pub fn openCipher(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protec
         return unpack(alloc, managed.provider, binding, bytes);
     }
     if (try present(io, protected_path)) return error.InvalidRestoreSourceCheckpoint;
-    const selected = managed.required_wal_cipher orelse managed.wal_cipher orelse .xchacha20_poly1305;
-    var cipher = try Cipher.createWithSuite(io, if (selected == .aes256_gcm) .aes256_gcm else .xchacha20_poly1305);
+    var cipher = try Cipher.createWithSuite(io, .aes256_gcm);
     errdefer cipher.deinit();
     var secret: [key_payload_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &secret);
-    secret[0] = if (cipher.suite == .aes256_gcm) 2 else 1;
+    secret[0] = 2;
     secret[1..17].* = cipher.file_id;
     secret[17..49].* = cipher.key;
     const sealed = try record.seal(alloc, io, managed.provider, binding, &secret);
@@ -87,11 +86,11 @@ fn present(io: std.Io, path: []const u8) !bool {
 }
 
 fn unpack(alloc: std.mem.Allocator, provider: record.KeyProvider, binding: record.Identity, bytes: []const u8) !Cipher {
+    if ((try record.decode(bytes)).cipher != .aes256_gcm) return error.InvalidRestoreSourceCheckpoint;
     var secret = try record.open(alloc, provider, binding, bytes);
     defer secret.deinit(alloc);
     if (secret.bytes.len != key_payload_bytes) return error.InvalidRestoreSourceCheckpoint;
     return .{ .file_id = secret.bytes[1..17].*, .key = secret.bytes[17..49].*, .suite = switch (secret.bytes[0]) {
-        1 => .xchacha20_poly1305,
         2 => .aes256_gcm,
         else => return error.InvalidRestoreSourceCheckpoint,
     } };

@@ -190,7 +190,7 @@ activation or renewal from briefly looking like a complete namespace.
 
 ### Encrypted AFB exports
 
-Version 1 starts with eight bytes `ANTFLYE\n`, a little-endian u16 version
+An AFE stream starts with eight bytes `ANTFLYE\n`, a little-endian u16 suite ID of 2
 and a random 16-byte archive ID. A little-endian u32 gives the byte length
 of an AFSE envelope. Its plaintext is a fresh 32-byte archive key. The AFSE
 identity uses scope `antfly/backup-stream-key/v1`, the lowercase hexadecimal
@@ -199,10 +199,13 @@ name an AWS KMS key for archive encryption, verification and rotation.
 [AWS KMS keyring](ENCRYPTION.md#using-an-aws-kms-wrapping-key)
 
 Each frame consists of a little-endian u32 ciphertext length, a 16-byte
-XChaCha20-Poly1305 tag and that many ciphertext bytes. Associated data is the
-26-byte immutable prefix through the archive ID. Each 24-byte nonce starts
-with the little-endian u64 frame ordinal followed by 16 zero bytes. Frame 0
-holds the optional portable companion manifest (zero bytes when absent,
+AES-256-GCM tag and that many ciphertext bytes. Associated data is the
+26-byte immutable prefix through the archive ID. Each 12-byte nonce starts
+with four zero bytes followed by the little-endian u64 frame ordinal.
+Each group of 4,096 frames uses a separate AES key derived from the
+archive key with HKDF-SHA384. The salt is `antfly/backup-stream/aes256-gcm/v2`.
+The expansion info appends the little-endian u64 group number to this
+label. Frame 0 holds the optional portable companion manifest (zero bytes when absent,
 16 MiB maximum). Subsequent frames hold up to 256 KiB each. A zero-length
 authenticated frame ends the archive and must coincide with physical EOF.
 File size, frame lengths and the key ID are observable. Archive contents and
@@ -312,18 +315,18 @@ Add `--encrypted-files` to benchmark an encrypted source and destination
 with independent file keys. The benchmark checks that the restored file
 requires its destination key. AFE restore and inspection receive a regular
 file as the staging path so they must succeed without scratch.
-Add `--cipher aes256-gcm` to measure AES-256-GCM for AFE archives, mounted
-Lite files and local key wrappers. The source and restored Lite files use
+AFE archives, encrypted Lite files and local key wrappers use AES-256-GCM.
+The source and restored Lite files use
 separate keys when running with `--encrypted-files`.
-AES-GCM archive readers and writers reuse the derived key for each existing
+AES-GCM archive readers and writers reuse the derived key for each
 4,096-frame epoch. They clear that key when replacing it or closing the
-stream. Frame authentication, nonces and the archive format are unchanged.
+stream.
 
-Use `--compare-archive-ciphers` to compare AFB, XChaCha20-Poly1305 AFE
-and AES-256-GCM AFE with the same source data and Lite file encryption
+Use `--compare-archive-formats` to compare AFB and AES-256-GCM AFE with the
+same source data and Lite file encryption
 settings. The benchmark creates independent encrypted source and
 destination files, rotates the trial order, verifies every restored
-value, and checks that the destination requires its own key. Both AFE
+value, and checks that the destination requires its own key. AFE
 restores run with scratch unavailable. The command measures offline AFE
 authentication after the timed restore and checks the cipher, size and
 SHA-256 against the retained file. Use `--without-text-index` to measure
@@ -333,7 +336,7 @@ contain no configured index in that mode.
 
 ```sh
 python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
-  --work-dir /mnt/encrypted/bench --compare-archive-ciphers --without-text-index \
+  --work-dir /mnt/encrypted/bench --compare-archive-formats --without-text-index \
   --rows 2048 --value-bytes 65536 --repeats 3
 ```
 
@@ -350,21 +353,18 @@ median. Peak RSS is the highest observed for the restore process.
 | Text index | Archive | Export | Restore | Verify | Restore peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Default | AFB | 0.74 s | 7.18 s | — | 315 MiB |
-| Default | XChaCha20-Poly1305 AFE | 0.68 s | 7.43 s | 0.12 s | 315 MiB |
 | Default | AES-256-GCM AFE | 0.64 s | 7.34 s | 0.12 s | 314 MiB |
 | None | AFB | 0.46 s | 0.91 s | — | 130 MiB |
-| None | XChaCha20-Poly1305 AFE | 0.41 s | 1.25 s | 0.12 s | 133 MiB |
 | None | AES-256-GCM AFE | 0.41 s | 1.27 s | 0.12 s | 131 MiB |
 
 The larger fixture used 2,048 documents with 64 KiB of seeded random input
 per document, with the index disabled. The plain AFB archive and companion
-totaled 171.04 MiB. The two AFE files were about 14.5 KiB larger. The
+totaled 171.04 MiB. The AFE file was about 14.5 KiB larger. The
 restores checked all 2,048 values on every trial.
 
 | Archive | Export MiB/s | Restore MiB/s | Verify MiB/s | Export peak RSS | Restore peak RSS | Verify peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | AFB | 10.68 | 6.52 | — | 556 MiB | 274 MiB | — |
-| XChaCha20-Poly1305 AFE | 14.10 | 4.68 | 50.78 | 389 MiB | 218 MiB | 20 MiB |
 | AES-256-GCM AFE | 14.44 | 4.49 | 47.77 | 390 MiB | 275 MiB | 20 MiB |
 
 Use `--index-searches` to verify indexed recovery. The benchmark adds a
@@ -466,7 +466,7 @@ sampled plaintext markers. This run checks correctness only.
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
   python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
-  --work-dir /mnt/encrypted/bench --compare-archive-ciphers \
+  --work-dir /mnt/encrypted/bench --compare-archive-formats \
   --rows 8192 --value-bytes 2048 --index-searches 128 --repeats 3
 ```
 
@@ -481,7 +481,6 @@ highest observed for the restore process.
 | Archive | Export | Restore | SDK open | First 128 queries | Repeat 128 queries | Restore peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | AFB | 5.30 s | 41.01 s | 1.43 s | 149 ms | 94 ms | 513 MiB |
-| XChaCha20-Poly1305 AFE | 5.07 s | 41.05 s | 1.26 s | 140 ms | 81 ms | 620 MiB |
 | AES-256-GCM AFE | 5.15 s | 41.16 s | 1.27 s | 145 ms | 83 ms | 626 MiB |
 
 Use `--compare-file-encryption` to measure the cost of encrypting the
@@ -661,19 +660,11 @@ blocks for the inventory. The source and each reloaded group still have to
 match the validated archive. Five paired Debug CLI trials on macOS arm64
 measured 0.966 s before the change and 0.700 s afterward on a 39,754-byte
 AES-encrypted AFB1 fixture with 512 individually compressed documents of
-about 256 KiB each after expansion. On a 22,467,435-byte XChaCha20 archive
-with 512 documents written by the current Lite exporter, the medians were
-3.607 s and 3.619 s. Each pair produced identical inventory reports with
-peak process RSS within 0.1 MiB of the previous build on both fixtures.
+about 256 KiB each after expansion. Each pair produced identical
+inventory reports.
 
 The pinned AFB2 reader also reuses the validated manifest and bounded
-payload offsets during replay. Five paired packaged Debug trials on macOS
-arm64 inspected the same 22,556,627-byte XChaCha20 archive with 1,024
-documents. Both builds returned identical complete reports. Median elapsed
-time was 4.69 s before the change and 4.01 s with reuse. Median process
-CPU time was 3.91 s and 3.83 s, and the highest RSS was 109.8 MiB and
-111.5 MiB, respectively. Concurrent builds shared the host during the
-measurements.
+payload offsets during replay.
 
 Five paired trials on a 126,112,085-byte archive with 1,440 documents
 returned identical complete reports with scratch unavailable to either

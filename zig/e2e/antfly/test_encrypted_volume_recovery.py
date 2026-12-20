@@ -15,7 +15,6 @@
 
 """Cold recovery with independent keys and opt-in encrypted host volumes."""
 
-import base64
 import hashlib
 import json
 import os
@@ -457,46 +456,20 @@ def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatc
     historical_digest = hashlib.sha256(historical.read_bytes()).hexdigest()
 
     monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
-    for args in (
-        (
-            *lite,
-            "backup",
-            db,
-            "--out",
-            rejected,
-            "--keyring",
-            new_key,
-            "--cipher",
-            "xchacha20-poly1305",
-        ),
-        (
-            "backup",
-            "rewrap",
-            "--input",
-            historical,
-            "--out",
-            rejected,
-            "--keyring",
-            old_key,
-            "--new-keyring",
-            new_key,
-        ),
-        (
-            "backup",
-            "rekey",
-            "--input",
-            historical,
-            "--out",
-            rejected,
-            "--keyring",
-            old_key,
-            "--new-keyring",
-            new_key,
-        ),
-    ):
-        failed = cli(*args, check=False)
-        assert failed.returncode != 0, failed.stdout
-        assert not rejected.exists()
+    failed = cli(
+        *lite,
+        "backup",
+        db,
+        "--out",
+        rejected,
+        "--keyring",
+        new_key,
+        "--cipher",
+        "unsupported",
+        check=False,
+    )
+    assert failed.returncode != 0, failed.stdout
+    assert not rejected.exists()
 
     cli(*lite, "backup", db, "--out", current, "--keyring", new_key)
     cli(
@@ -514,7 +487,7 @@ def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatc
         "aes256-gcm",
     )
     assert cipher(current, new_key) == cipher(migrated, new_key) == "aes256-gcm"
-    assert cipher(historical, old_key) == "xchacha20-poly1305"
+    assert cipher(historical, old_key) == "aes256-gcm"
     restored = tmp_path / "restored.aflite"
     cli(*lite, "restore", historical, "--out", restored, "--keyring", old_key)
     row = json.loads(cli(*lite, "lookup", restored, "--key", "record").stdout)
@@ -537,7 +510,7 @@ def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatc
     for retired in (db, file_key, historical, old_key, current, restored):
         retired.unlink()
 
-    # An archive migrated to the new suite must recover independently of
+    # An archive rotated to the new key must recover independently of
     # the source database and all of its credentials.
     recovery_file_key = keyring(tmp_path / "recovered-file.json", "recovered-file")
     recovery_lite = ("lite", "--file-keyring", recovery_file_key)
@@ -566,13 +539,13 @@ def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatc
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_lite_write_cipher_policy_preserves_historical_reads(tmp_path, monkeypatch):
+def test_lite_requires_aes_and_rekeys_under_new_key(tmp_path, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     old_key = keyring(tmp_path / "old.json", "old")
     new_key = keyring(tmp_path / "new.json", "new")
-    historical = tmp_path / "historical.aflite"
+    source = tmp_path / "source.aflite"
     current = tmp_path / "current.aflite"
-    migrated = tmp_path / "migrated.aflite"
+    rekeyed = tmp_path / "rekeyed.aflite"
     rejected = tmp_path / "rejected.aflite"
     batch = tmp_path / "batch.json"
     batch.write_text(json.dumps({"inserts": {"record": {"value": 9}}}))
@@ -601,50 +574,51 @@ def test_lite_write_cipher_policy_preserves_historical_reads(tmp_path, monkeypat
         return json.loads(checked.stdout)["source"]["file_protection"]["cipher"]
 
     monkeypatch.delenv("ANTFLY_LITE_WRITE_CIPHER", raising=False)
-    cli("init", historical)
-    cli("batch", historical, "--file", batch)
-    digest = hashlib.sha256(historical.read_bytes()).hexdigest()
-    monkeypatch.setenv("ANTFLY_LITE_WRITE_CIPHER", "aes256-gcm")
+    cli("init", source)
+    cli("batch", source, "--file", batch)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert file_cipher(source, old_key) == "aes256-gcm"
+    assert cli("init", rejected, "--cipher", "unknown", check=False).returncode != 0
+    assert not rejected.exists()
+    monkeypatch.setenv("ANTFLY_LITE_WRITE_CIPHER", "unknown")
 
     for args in (
-        ("init", rejected, "--cipher", "xchacha20-poly1305"),
-        ("batch", historical, "--file", batch),
-        ("snapshot", historical, "--out", rejected),
-        ("rewrap", historical, "--out", rejected, "--new-keyring", new_key),
-        ("rekey", historical, "--out", rejected, "--new-keyring", new_key),
+        ("init", rejected),
+        ("batch", source, "--file", batch),
+        ("snapshot", source, "--out", rejected),
+        ("rewrap", source, "--out", rejected, "--new-keyring", new_key),
+        ("rekey", source, "--out", rejected, "--new-keyring", new_key),
     ):
         assert cli(*args, check=False).returncode != 0
         assert not rejected.exists()
-    assert hashlib.sha256(historical.read_bytes()).hexdigest() == digest
-    assert file_cipher(historical, old_key) == "xchacha20-poly1305"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    monkeypatch.setenv("ANTFLY_LITE_WRITE_CIPHER", "aes256-gcm")
     assert (
-        json.loads(cli("lookup", historical, "--key", "record").stdout)["_source"][
-            "value"
-        ]
+        json.loads(cli("lookup", source, "--key", "record").stdout)["_source"]["value"]
         == 9
     )
 
     cli("init", current, key=new_key)
     cli(
         "rekey",
-        historical,
+        source,
         "--out",
-        migrated,
+        rekeyed,
         "--new-keyring",
         new_key,
         "--cipher",
         "aes256-gcm",
     )
     assert (
-        file_cipher(current, new_key) == file_cipher(migrated, new_key) == "aes256-gcm"
+        file_cipher(current, new_key) == file_cipher(rekeyed, new_key) == "aes256-gcm"
     )
     assert (
-        json.loads(cli("lookup", migrated, "--key", "record", key=new_key).stdout)[
+        json.loads(cli("lookup", rekeyed, "--key", "record", key=new_key).stdout)[
             "_source"
         ]["value"]
         == 9
     )
-    cli("batch", migrated, "--file", batch, key=new_key)
+    cli("batch", rekeyed, "--file", batch, key=new_key)
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -662,9 +636,7 @@ def test_lite_retirement_tracks_page_and_rewrapped_envelope_ciphers(
     retained = tmp_path / "retained.aflite"
     batch = tmp_path / "batch.json"
     batch.write_text(json.dumps({"inserts": {"row": {"value": 9}}}))
-    lite_cli(
-        binary, tmp_path, "init", original, "--cipher", "xchacha20-poly1305", key=writer
-    )
+    lite_cli(binary, tmp_path, "init", original, "--cipher", "aes256-gcm", key=writer)
     lite_cli(binary, tmp_path, "batch", original, "--file", batch, key=writer)
     lite_cli(
         binary,
@@ -681,7 +653,7 @@ def test_lite_retirement_tracks_page_and_rewrapped_envelope_ciphers(
     original.unlink()
     row = lite_cli(binary, tmp_path, "lookup", retained, "--key", "row", key=recovery)
     assert json.loads(row.stdout)["_source"]["value"] == 9
-    check_mixed_cipher_retirement(binary, tmp_path, retained, recovery, "aflite")
+    check_cipher_retirement(binary, tmp_path, retained, recovery, "aflite")
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -724,7 +696,7 @@ def test_afe_retirement_tracks_payload_and_rewrapped_envelope_ciphers(
         "--keyring",
         writer,
         "--cipher",
-        "xchacha20-poly1305",
+        "aes256-gcm",
     )
     before = json.loads(
         cli("backup", "verify", "--input", original, "--keyring", writer)
@@ -752,10 +724,10 @@ def test_afe_retirement_tracks_payload_and_rewrapped_envelope_ciphers(
     cli(*lite, "restore", retained, "--out", restored, "--keyring", recovery)
     row = json.loads(cli(*lite, "lookup", restored, "--key", "row"))
     assert row["_source"]["value"] == 9
-    check_mixed_cipher_retirement(binary, tmp_path, retained, recovery, "afe")
+    check_cipher_retirement(binary, tmp_path, retained, recovery, "afe")
 
 
-def check_mixed_cipher_retirement(binary, tmp_path, retained, recovery, fmt):
+def check_cipher_retirement(binary, tmp_path, retained, recovery, fmt):
     inventory = tmp_path / "retention.json"
     with retained.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
@@ -777,107 +749,31 @@ def check_mixed_cipher_retirement(binary, tmp_path, retained, recovery, fmt):
     audit = (
         Path(__file__).resolve().parents[3] / "scripts/verify_retained_backup_keys.py"
     )
-    for suite in ("aes256-gcm", "xchacha20-poly1305"):
-        checked = subprocess.run(
-            [
-                sys.executable,
-                audit,
-                inventory,
-                "--antfly",
-                binary,
-                "--file-keyring" if fmt == "aflite" else "--archive-keyring",
-                recovery,
-                "--staging-dir",
-                tmp_path,
-                "--retiring-archive-cipher",
-                suite,
-            ],
-            capture_output=True,
-            timeout=60,
-        )
-        assert checked.returncode == 1, (checked.stdout, checked.stderr)
-        (entry,) = json.loads(checked.stdout)["copies"]
-        assert entry["status"] == "uses_retiring_archive_cipher"
-        assert entry["matched_archive_ciphers"] == [suite]
-        assert entry["archive_cipher"] == "xchacha20-poly1305"
-        assert entry["envelope_cipher"] == "aes256-gcm"
-        assert entry["wrapping_key_id"] == "recovery"
-
-
-@pytest.mark.e2e_resource("antfly_process")
-def test_retained_directory_envelope_requires_its_enrolled_owner(tmp_path):
-    # Generated by the earlier embedded writer with owner retained-test-owner
-    # and the disposable wrapping key below. Preserve the original wire bytes.
-    ciphertext = base64.b64decode(
-        "QUZTRQEAAQABAAAAAAAAAB8AEwARAEgAAAAxAAAAR3pxHwGqh+5t9QxSa9UJXqWYg+Al+kMlYW50"
-        "Zmx5L2RpcmVjdG9yeS1wcmltYXJ5LWtleS92MXJldGFpbmVkLXRlc3Qtb3duZXJ0ZXN0LXJldGFp"
-        "bmVkLWtlebbr6cx22To40EDlfKzl4EiY2u0mHHI6Ac+aVjypWW2PBSYl89MaWUAWfYLqZV33rMuF"
-        "2R5S8AN0n55uxv34sJ4fWWVSzHsXTQvWhRe3+LaZJCfI9Rfv3qEdJ+XRatDLM5gx3PFt2Rl5ghMn"
-        "oAvEE98eWyjsyZXy/BjSpwAyBO0T4sa2AO0tAKwS"
+    suite = "aes256-gcm"
+    checked = subprocess.run(
+        [
+            sys.executable,
+            audit,
+            inventory,
+            "--antfly",
+            binary,
+            "--file-keyring" if fmt == "aflite" else "--archive-keyring",
+            recovery,
+            "--staging-dir",
+            tmp_path,
+            "--retiring-archive-cipher",
+            suite,
+        ],
+        capture_output=True,
+        timeout=60,
     )
-    envelope = tmp_path / "directory.key"
-    envelope.write_bytes(ciphertext)
-    copy = {
-        "ref": "backup-1/shard-0/directory.key",
-        "path": envelope.name,
-        "format": "directory_key",
-        "owner": "retained-test-owner",
-        "sha256": "287aa364be48e9d954abfe3ebc81e7bc93871d203e5d5acbf1b312b3409fd27c",
-    }
-    manifest = tmp_path / "retention.json"
-    script = (
-        Path(__file__).resolve().parents[3] / "scripts/verify_retained_backup_keys.py"
-    )
-    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    ring = tmp_path / "keyring.json"
-    key_id = "test-retained-key"
-    ring.write_text(
-        json.dumps({"active": key_id, "keys": [{"id": key_id, "key": "a" * 64}]})
-    )
-    ring.chmod(0o600)
-
-    def audit(retiring, *args):
-        manifest.write_text(json.dumps({"version": 1, "copies": [copy]}))
-        proc = subprocess.run(
-            [
-                sys.executable,
-                script,
-                manifest,
-                "--antfly",
-                binary,
-                "--retiring-key",
-                retiring,
-                *args,
-            ],
-            capture_output=True,
-            timeout=90,
-        )
-        return proc.returncode, json.loads(proc.stdout)["copies"][0]
-
-    credentials = ["--directory-keyring", ring]
-    code, evidence = audit(key_id, *credentials)
-    assert code == 1 and evidence["status"] == "requires_key"
-    assert evidence["wrapping_key_id"] == key_id
-    assert len(bytes.fromhex(evidence["object_id"])) == 16
-    code, other = audit("obsolete", *credentials)
-    assert code == 0 and other["status"] == "verified_other_key"
-    assert other["object_id"] == evidence["object_id"]
-    assert audit(key_id)[1]["reason"] == "missing_recovery_configuration"
-    assert (
-        audit(key_id, *credentials, "--max-input-bytes", "16")[1]["reason"]
-        == "input_limit_exceeded"
-    )
-    copy["owner"] = "another-shard"
-    code, unverified = audit(key_id, *credentials)
-    assert code == 2 and unverified["status"] == "unverified"
-    copy["owner"] = "retained-test-owner"
-    copy["sha256"] = "0" * 64
-    assert audit(key_id, *credentials)[1]["reason"] == "digest_mismatch"
-    modified = bytearray(ciphertext)
-    modified[-1] ^= 1
-    envelope.write_bytes(modified)
-    copy["sha256"] = hashlib.sha256(modified).hexdigest()
-    assert audit(key_id, *credentials)[1]["reason"] == "verification_failed"
+    assert checked.returncode == 1, (checked.stdout, checked.stderr)
+    (entry,) = json.loads(checked.stdout)["copies"]
+    assert entry["status"] == "uses_retiring_archive_cipher"
+    assert entry["matched_archive_ciphers"] == [suite]
+    assert entry["archive_cipher"] == "aes256-gcm"
+    assert entry["envelope_cipher"] == "aes256-gcm"
+    assert entry["wrapping_key_id"] == "recovery"
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -1043,7 +939,7 @@ def check_lite_cli_cold_recovery(
             source["file_protection"]["wrapping_key_id"]
             == json.loads(keys.read_text())["active"]
         )
-        assert source["file_protection"]["cipher"] == "xchacha20-poly1305"
+        assert source["file_protection"]["cipher"] == "aes256-gcm"
         return source
 
     initial = check_physical(snapshot, writer)
@@ -1239,102 +1135,6 @@ def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
             contents = file.read_bytes()
             for term in (marker, replacement):
                 assert term.encode() not in contents, file
-
-
-@pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_PREVIOUS_ENCRYPTED_LITE_BIN"),
-    reason="requires a second build that supports encrypted Lite files",
-)
-def test_encrypted_lite_mixed_version_cold_handoff(tmp_path):
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    previous = resolve_binary_path(os.environ["ANTFLY_PREVIOUS_ENCRYPTED_LITE_BIN"])
-    assert not os.path.samefile(previous, current)
-    key = keyring(tmp_path / "keyring.json", "writer")
-    wrong = keyring(tmp_path / "other.json", "writer")
-    db = tmp_path / "database.aflite"
-    snapshot = tmp_path / "previous.aflite"
-    batch = tmp_path / "writes.json"
-    large = secrets.token_hex(48 * 1024)
-    rows = {}
-
-    def write(binary, values):
-        batch.write_text(json.dumps({"inserts": values}))
-        lite_cli(binary, tmp_path, "batch", db, "--file", batch, key=key)
-        rows.update(values)
-
-    def read(binary, database, expected, *, file_key=key):
-        lite_cli(binary, tmp_path, "check", database, key=file_key)
-        for ident, value in expected.items():
-            result = lite_cli(
-                binary, tmp_path, "lookup", database, "--key", ident, key=file_key
-            )
-            assert json.loads(result.stdout)["_source"] == value
-
-    lite_cli(previous, tmp_path, "init", db, key=key)
-    write(previous, {"initial": {"value": large}, "shared": {"generation": 1}})
-    before = rows.copy()
-    lite_cli(previous, tmp_path, "snapshot", db, "--out", snapshot, key=key)
-    read(current, db, rows)
-    write(current, {"current": {"value": "added"}, "shared": {"generation": 2}})
-    lite_cli(current, tmp_path, "compact", db, key=key)
-    read(previous, db, rows)
-    write(previous, {"previous": {"value": "after compact"}})
-    for binary in (current, previous):
-        assert lite_cli(
-            binary, tmp_path, "status", db, key=wrong, check=False
-        ).returncode
-        read(binary, db, rows)
-        read(binary, snapshot, before)
-    assert large[:64].encode() not in db.read_bytes()
-
-    archive_key = keyring(tmp_path / "archive.json", "archive")
-    destination_key = keyring(tmp_path / "destination.json", "destination")
-    staging = tmp_path / "restore-scratch"
-    staging.mkdir()
-    for label, writer, reader in (
-        ("upgrade", previous, current),
-        ("rollback", current, previous),
-    ):
-        archive = tmp_path / f"{label}.afe"
-        restored = tmp_path / f"{label}.aflite"
-        lite_cli(
-            writer,
-            tmp_path,
-            "backup",
-            db,
-            "--out",
-            archive,
-            "--keyring",
-            archive_key,
-            key=key,
-        )
-        restore_args = ("restore", archive, "--out", restored, "--staging-dir", staging)
-        assert lite_cli(
-            reader,
-            tmp_path,
-            *restore_args,
-            "--keyring",
-            wrong,
-            key=destination_key,
-            check=False,
-        ).returncode
-        assert not restored.exists()
-        lite_cli(
-            reader,
-            tmp_path,
-            *restore_args,
-            "--keyring",
-            archive_key,
-            key=destination_key,
-        )
-        read(reader, restored, rows, file_key=destination_key)
-        assert lite_cli(
-            reader, tmp_path, "status", restored, key=key, check=False
-        ).returncode
-        for artifact in (archive, restored):
-            assert large[:64].encode() not in artifact.read_bytes()
-        assert list(staging.iterdir()) == []
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -1549,13 +1349,12 @@ def test_native_afe_inspects_logical_shard_without_extracting_the_bundle(tmp_pat
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("cipher", ("aes256-gcm", "xchacha20-poly1305"))
 def test_server_recovers_encrypted_portable_table_without_scratch(
-    tmp_path, monkeypatch, cipher
+    tmp_path, monkeypatch
 ):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server_binary = recovery_server_binary(binary)
-    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
+    monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
     cli = recovery_cli(binary)
     key = keyring(tmp_path / "recovery.json", "recovery")
     archive = tmp_path / "retained.afe"
@@ -1596,7 +1395,7 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
                 tmp_path, "backup", "verify", "--input", archive, "--keyring", key
             ).stdout
         )
-        assert verified["cipher"] == cipher
+        assert verified["cipher"] == "aes256-gcm"
         requests.delete(source, timeout=10).raise_for_status()
         assert requests.get(source, timeout=10).status_code == 404
         shutil.rmtree(source_repo)

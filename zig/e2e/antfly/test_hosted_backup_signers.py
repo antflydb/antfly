@@ -23,7 +23,6 @@ import os
 import secrets
 import select
 import shutil
-import socket
 import ssl
 import subprocess
 import sys
@@ -211,96 +210,6 @@ class ManifestSigner:
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_hosted_cipher_policy_rejects_predecessor_at_startup(tmp_path):
-    previous = os.environ.get("ANTFLY_PRE_BACKUP_CIPHER_POLICY_BIN")
-    if previous is None:
-        pytest.skip("requires a package from before hosted cipher policy enrollment")
-    predecessor = resolve_binary_path(previous)
-    required = tmp_path / "required-writer-policy.json"
-    document = {
-        "version": 1,
-        "repository_id": "01" * 32,
-        "generation": 1,
-        "mldsa_public_key": "02" * 2592,
-        "slhdsa_public_key": "03" * 64,
-    }
-    env = {
-        key: value for key, value in os.environ.items() if not key.startswith("ANTFLY_")
-    }
-    env.update(
-        ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY=str(required),
-        ANTFLY_INTERNAL_SERVICE_SECRET=secrets.token_urlsafe(48),
-        ANTFLY_INTERNAL_SERVICE_ISSUER="cipher-policy-qualification",
-        TMPDIR=str(tmp_path),
-    )
-
-    def probe(ports, label, *, opens_listener):
-        raft, api = ports.reserve_many(2)
-        command = [
-            predecessor,
-            "metadata",
-            "--id",
-            "1",
-            "--data-dir",
-            tmp_path / label,
-            "--raft-host",
-            "127.0.0.1",
-            "--raft-port",
-            str(raft),
-            "--api-host",
-            "127.0.0.1",
-            "--api-port",
-            str(api),
-            "--auth",
-            "false",
-            "--health",
-            "false",
-        ]
-        process = ports.handoff_to(
-            (raft, api),
-            lambda: subprocess.Popen(
-                command,
-                cwd=tmp_path,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            ),
-        )
-
-        def ready_or_exited():
-            try:
-                with socket.create_connection(("127.0.0.1", api), timeout=0.25):
-                    return "listening"
-            except OSError:
-                return "exited" if process.poll() is not None else None
-
-        try:
-            state = wait_until(ready_or_exited, timeout_s=30)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-            try:
-                output, _ = process.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                output, _ = process.communicate(timeout=10)
-        assert state == ("listening" if opens_listener else "exited"), output
-        if not opens_listener:
-            assert process.returncode != 0
-            assert "InvalidBackupAttestationPolicy" in output
-
-    with LoopbackPortReservations() as ports:
-        required.write_text(json.dumps(document))
-        env["ANTFLY_BACKUP_WRITE_CIPHER"] = "xchacha20-poly1305"
-        probe(ports, "predecessor-version-one", opens_listener=True)
-        required.write_text(
-            json.dumps({**document, "version": 2, "write_cipher": "aes256-gcm"})
-        )
-        probe(ports, "predecessor-version-two", opens_listener=False)
-
-
-@pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("coordinator", ["data", "metadata"])
 def test_hosted_native_backup_round_trips_with_two_signatures(
     tmp_path, monkeypatch, coordinator, record_property
@@ -340,7 +249,15 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             )
         )
         required_policy = tmp_path / "required-writer-policy.json"
-        required_policy.write_bytes(policy.read_bytes())
+        required_policy.write_text(
+            json.dumps(
+                {
+                    **json.loads(policy.read_text()),
+                    "version": 2,
+                    "write_cipher": "aes256-gcm",
+                }
+            )
+        )
         config = tmp_path / "signers.json"
         config.write_text(
             json.dumps(
@@ -625,7 +542,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 # The two archives must contain different source revisions.
                 write_and_confirm(table, 8)
 
-                # Rotate both writer keys at the cipher cutover. Only the
+                # Rotate both writer keys together. Only the
                 # recovery keyring needs both generations after publication.
                 recovery = json.loads(cluster.backup_restore_keyring.read_bytes())
                 for ring_path in (
@@ -640,13 +557,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     ring_path.write_text(json.dumps(ring))
                 cluster.backup_restore_keyring.write_text(json.dumps(recovery))
 
-                enrolled = json.loads(required_policy.read_text())
-                enrolled.update(version=2, write_cipher="aes256-gcm")
                 cutover_started = time.monotonic()
-                required_policy.write_text(json.dumps(enrolled))
                 # An earlier process environment can be restored independently
                 # of the deployment-owned publication policy.
-                cluster.process_env["ANTFLY_BACKUP_WRITE_CIPHER"] = "xchacha20-poly1305"
+                cluster.process_env["ANTFLY_BACKUP_WRITE_CIPHER"] = "unsupported"
                 cluster.cold_restart_metadata_voters()
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path
@@ -662,16 +576,6 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 cluster.cold_restart_metadata_voters()
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path
-                stale_shards = publish("withdrawn-shard-cipher")
-                assert stale_shards.status_code == 503, (
-                    stale_shards.text,
-                    cluster.debug_logs(),
-                )
-                assert (
-                    "no eligible shard backup matched the required archive cipher"
-                    in stale_shards.text
-                )
-                assert not (repository / "refs" / "withdrawn-shard-cipher").exists()
                 cluster.cold_restart_data_voters()
                 assert wait_until(read, timeout_s=45) == {"value": 8}, (
                     cluster.debug_logs()
@@ -684,7 +588,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 slhdsa.start(ports)
                 aes_ref, upgraded = publish_signed("signed-aes")
                 record_property(
-                    "cipher_cutover_to_publication_seconds",
+                    "key_rotation_to_publication_seconds",
                     round(time.monotonic() - cutover_started, 3),
                 )
                 keyrings = {
@@ -854,7 +758,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 recover("signed-aes", destination_name + "-aes", aes_key, expected=8)
                 verified = time.monotonic()
                 record_property(
-                    "cipher_cutover_to_verified_restore_seconds",
+                    "key_rotation_to_verified_restore_seconds",
                     round(verified - cutover_started, 3),
                 )
                 record_property(
@@ -1022,7 +926,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 recover("signed", historical, historical_key)
 
                 # Prove the committed tables survive loss of repository access
-                # and process-local state, including both archive ciphers.
+                # and process-local state, including both key generations.
                 detached = repository.with_name("detached-backups")
                 repository.rename(detached)
                 try:

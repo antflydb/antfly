@@ -130,7 +130,7 @@ test "encrypted backup stream authenticates every chunk and its end before publi
     }
 }
 
-test "encrypted backup stream migrates legacy archives to AES and preserves the selected cipher on rotation" {
+test "encrypted backup stream defaults to AES and preserves it on rotation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const files = @import("antfly_local_sources").common_backup_files;
@@ -141,7 +141,7 @@ test "encrypted backup stream migrates legacy archives to AES and preserves the 
     });
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
-    const paths = [_][]const u8{ "keyring", "input.afb", "legacy.afe", "aes.afe", "rewrapped.afe", "rekeyed.afe" };
+    const paths = [_][]const u8{ "keyring", "input.afb", "original.afe", "aes.afe", "rewrapped.afe", "rekeyed.afe" };
     var resolved: [paths.len][]u8 = undefined;
     var allocated: usize = 0;
     defer for (resolved[0..allocated]) |path| a.free(path);
@@ -149,7 +149,7 @@ test "encrypted backup stream migrates legacy archives to AES and preserves the 
         path.* = try std.fs.path.join(a, &.{ root, name });
         allocated += 1;
     }
-    const body = "ANTFLYB\nplaintext from a legacy archive";
+    const body = "ANTFLYB\nplaintext from an archive";
     const companion = "{}";
     try tmp.dir.writeFile(io, .{ .sub_path = paths[1], .data = body });
     try tmp.dir.writeFile(io, .{ .sub_path = "input.afb.manifest.json", .data = companion });
@@ -180,10 +180,10 @@ test "encrypted backup stream migrates legacy archives to AES and preserves the 
 
     var bytes = try tmp.dir.readFileAlloc(io, paths[3], a, .limited(4096));
     defer a.free(bytes);
-    std.mem.writeInt(u16, bytes[codec.magic.len..][0..2], @backingInt(codec.Cipher.xchacha20_poly1305), .little);
+    std.mem.writeInt(u16, bytes[codec.magic.len..][0..2], 1, .little);
     var source: std.Io.Reader = .fixed(bytes);
     var ring: Keyring = .{ .alloc = a, .io = io, .path = resolved[0] };
-    try std.testing.expectError(error.InvalidEncryptedBackup, codec.verify(a, ring.provider(), &source, 4096));
+    try std.testing.expectError(error.UnsupportedBackupEncryption, codec.verify(a, ring.provider(), &source, 4096));
 }
 
 test "encrypted backup stream exposes the authenticated companion without plaintext staging" {

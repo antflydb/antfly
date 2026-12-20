@@ -7116,7 +7116,7 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
         assert before["sha256"] == hashlib.sha256(original).hexdigest()
         assert before["scope"] == "antfly/lake-range-cache/v1"
         assert before["wrapping_key_id"] == "cache"
-        assert before["cipher"] == "xchacha20-poly1305"
+        assert before["cipher"] == "aes256-gcm"
         assert before["recovery"] == "disposable"
         assert before["owner"] not in owners
         owners.add(before["owner"])
@@ -7127,7 +7127,7 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
             assert entry.name not in names
             names.add(entry.name)
             wire = entry.read_bytes()
-            assert wire.startswith(b"AFORC03\n")
+            assert wire.startswith(b"AFORCA1\n")
             assert b"prefix-" not in wire and b"encrypted-labels" not in wire
             assert source.as_uri().encode() not in wire
             entries[entry] = hashlib.sha256(wire).digest()
@@ -7199,7 +7199,7 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
             assert cleared[field] == after[field]
         assert cleared["wrapping_key_id"] == target_id
         assert cleared["envelope_cipher"] == "aes256-gcm"
-        assert cleared["payload_cipher"] == "xchacha20-poly1305"
+        assert cleared["payload_cipher"] == "aes256-gcm"
         assert cleared["recovery"] == "disposable"
         payload = _audit_lake_cache_retirement(
             binary,
@@ -7207,11 +7207,11 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
             ring,
             after,
             "--retiring-archive-cipher",
-            "xchacha20-poly1305",
+            "aes256-gcm",
             1,
         )
         assert payload["status"] == "uses_retiring_archive_cipher"
-        assert payload["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+        assert payload["matched_archive_ciphers"] == ["aes256-gcm"]
 
 
 def _protected_lake_cluster(binary, backend, config, cache_configs):
@@ -7455,7 +7455,7 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
     if mode.endswith("-cache"):
         for index in range(3 if clustered else 1):
             cache_ring = tmp_path / f"cache-key-{index}.json"
-            _write_cache_ring(cache_ring, "cache", "xchacha20-poly1305")
+            _write_cache_ring(cache_ring, "cache", "aes256-gcm")
             cache_configs.append(
                 {
                     "root": str(tmp_path / f"range-cache-{index}"),

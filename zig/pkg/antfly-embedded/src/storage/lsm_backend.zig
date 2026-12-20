@@ -12096,7 +12096,7 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
         }
 
-        test "managed directory cipher pin survives cold reopen and rejects legacy writer enrollment" {
+        test "managed directory defaults to a durable AES pin across cold reopen and rewrap" {
             const a = std.testing.allocator;
             const io = std.testing.io;
             var tmp = std.testing.tmpDir(.{});
@@ -12110,16 +12110,11 @@ fn implementationTests() type {
             defer a.free(ring_path);
             var ring = Keyring{ .alloc = a, .io = io, .path = ring_path };
             try tmp.dir.createDirPath(io, "pinned");
-            try tmp.dir.createDirPath(io, "historical");
             const pinned = try tmp.dir.realPathFileAlloc(io, "pinned", a);
             defer a.free(pinned);
-            const historical = try tmp.dir.realPathFileAlloc(io, "historical", a);
-            defer a.free(historical);
             const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "pinned-owner" };
-            var enrollment = managed;
-            enrollment.required_wal_cipher = .aes256_gcm;
             {
-                var db = try Backend.open(a, pinned, .{ .directory_key = enrollment });
+                var db = try Backend.open(a, pinned, .{ .directory_key = managed });
                 defer db.abandonAfterCrash();
                 var txn = try db.beginWrite();
                 defer txn.abort();
@@ -12136,34 +12131,6 @@ fn implementationTests() type {
                 defer material.deinit();
                 try std.testing.expectEqual(keys.WalCipher.aes256_gcm, material.required_wal_cipher.?);
             }
-            var conflicting = managed;
-            conflicting.wal_cipher = .xchacha20_poly1305;
-            try std.testing.expectError(error.LsmDirectoryWriteCipherMismatch, Backend.open(a, pinned, .{ .directory_key = conflicting }));
-            {
-                var db = try Backend.open(a, pinned, .{
-                    .directory_key = conflicting,
-                    .backend = .{ .create_if_missing = false, .read_only = true },
-                });
-                defer db.close();
-                var txn = try db.beginRead();
-                defer txn.abort();
-                try std.testing.expectEqualStrings("value", try txn.get(.{}, "key"));
-            }
-            const envelope_path = "pinned/" ++ keys.basename;
-            const sealed = try tmp.dir.readFileAlloc(io, envelope_path, a, .limited(keys.max_envelope_bytes));
-            defer a.free(sealed);
-            var unpinned = try keys.open(a, managed, sealed);
-            defer unpinned.deinit();
-            unpinned.required_wal_cipher = null;
-            const downgraded = try unpinned.wrap(a, io, managed);
-            defer a.free(downgraded);
-            try tmp.dir.writeFile(io, .{ .sub_path = envelope_path, .data = downgraded });
-            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, pinned, .{ .directory_key = managed }));
-            {
-                var old = try Backend.open(a, historical, .{ .directory_key = managed });
-                old.close();
-            }
-            try std.testing.expectError(error.LsmDirectoryWriteCipherMismatch, Backend.open(a, historical, .{ .directory_key = enrollment }));
         }
 
         test "managed directory index artifact audit verifies the format-specific scope and pinned AES writer" {
@@ -12364,7 +12331,7 @@ fn implementationTests() type {
                 defer a.free(wal_report);
                 const decoded_wal = try std.json.parseFromSlice(std.json.Value, a, wal_report, .{});
                 defer decoded_wal.deinit();
-                try std.testing.expectEqualStrings("xchacha20-poly1305", decoded_wal.value.object.get("envelope_cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", decoded_wal.value.object.get("envelope_cipher").?.string);
                 try std.testing.expectEqual(@as(i64, 1), decoded_wal.value.object.get("aes256_gcm_records").?.integer);
                 wal_request.index_name = "another-index";
                 try std.testing.expectError(wrong_name_error, backups.verifyDirectoryWalSegment(a, io, wal_request, 64 * 1024));
@@ -12388,7 +12355,7 @@ fn implementationTests() type {
                 defer a.free(run_report);
                 const decoded_run = try std.json.parseFromSlice(std.json.Value, a, run_report, .{});
                 defer decoded_run.deinit();
-                try std.testing.expectEqualStrings("xchacha20-poly1305", decoded_run.value.object.get("envelope_cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", decoded_run.value.object.get("envelope_cipher").?.string);
                 try std.testing.expectEqualStrings("aes256-gcm", decoded_run.value.object.get("index_cipher").?.string);
                 run_request.index_name = "another-index";
                 try std.testing.expectError(wrong_name_error, backups.verifyDirectoryIndexArtifact(a, io, run_request, 64 * 1024));
@@ -12412,7 +12379,7 @@ fn implementationTests() type {
                 defer a.free(journal_report);
                 const decoded_journal = try std.json.parseFromSlice(std.json.Value, a, journal_report, .{});
                 defer decoded_journal.deinit();
-                try std.testing.expectEqualStrings("xchacha20-poly1305", decoded_journal.value.object.get("envelope_cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", decoded_journal.value.object.get("envelope_cipher").?.string);
                 try std.testing.expect(decoded_journal.value.object.get("aes256_gcm_frames").?.integer > 0);
                 journal_request.index_name = "another-index";
                 try std.testing.expectError(wrong_name_error, backups.verifyDirectoryManifestArtifact(a, io, journal_request, 64 * 1024));
@@ -12430,25 +12397,13 @@ fn implementationTests() type {
                 defer a.free(copy);
                 _ = try cut.materialize(io, copy, .none);
 
-                // Earlier writers used XChaCha for the manifest even when the
-                // immutable runs in this index used AES.
-                var historical = scope_type.derive(&parent, scope_name);
-                defer historical.deinit();
-                historical.required_write_suite = null;
-                historical.setWriteSuite(.xchacha20_poly1305);
-                try cut.rebindRestoredWal(&scope, &historical);
-                try std.testing.expectEqual(@as(u32, 4), cut.artifactVersion());
-                const old_copy = try std.fs.path.join(a, &.{ root, "historical-cut" });
-                defer a.free(old_copy);
-                _ = try cut.materialize(io, old_copy, .none);
-
                 const cut_identity: cuts.IndexCheckpoint = .{ .envelope = envelope, .lsm_scope = scope_type, .index_name = scope_name };
-                for ([_][]const u8{ copy, old_copy }, [_][]const u8{ "aes256-gcm", "xchacha20-poly1305" }) |path, manifest_suite| {
+                for ([_][]const u8{copy}, [_][]const u8{"aes256-gcm"}) |path, manifest_suite| {
                     const report = try cuts.verifyIndexCheckpoint(a, io, path, managed, 128 * 1024, cut_identity);
                     defer a.free(report);
                     const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
                     defer parsed.deinit();
-                    try std.testing.expectEqualStrings("xchacha20-poly1305", parsed.value.object.get("envelope_cipher").?.string);
+                    try std.testing.expectEqualStrings("aes256-gcm", parsed.value.object.get("envelope_cipher").?.string);
                     try std.testing.expectEqualStrings("directory_index_checkpoint", parsed.value.object.get("format").?.string);
                     try std.testing.expectEqualStrings(@tagName(scope_type), parsed.value.object.get("lsm_scope").?.string);
                     try std.testing.expectEqualStrings(scope_name, parsed.value.object.get("index_name").?.string);
@@ -12471,7 +12426,7 @@ fn implementationTests() type {
             }
         }
 
-        test "managed directory index WAL audit authenticates complete mixed-cipher extents" {
+        test "managed directory index WAL audit authenticates complete AES extents" {
             const a = std.testing.allocator;
             const io = std.testing.io;
             const keys = @import("../common/directory_key.zig");
@@ -12509,7 +12464,7 @@ fn implementationTests() type {
             var source_owner = parent.deriveSourceVectors().?;
             defer source_owner.deinit();
             inline for (std.enums.values(source_control.Name)) |name| {
-                source_owner.setWriteSuite(if (name == .GC_DEADLINE) .xchacha20_poly1305 else .aes256_gcm);
+                source_owner.setWriteSuite(.aes256_gcm);
                 const path = try std.fs.path.join(a, &.{ root, @tagName(name) });
                 defer a.free(path);
                 var buffer = try source_control.Buffer.init(a, &source_owner, 20);
@@ -12555,8 +12510,8 @@ fn implementationTests() type {
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
                 try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);
-                try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("aes256_gcm_records").?.integer);
-                try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
+                try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("aes256_gcm_records").?.integer);
+                try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
 
                 const vectorindex = @import("antfly_vectorindex");
                 const control_wire = if (is_posting) block: {
@@ -12602,7 +12557,7 @@ fn implementationTests() type {
                     try std.testing.expectEqual(@as(i64, 25), segments[0].object.get("logical_bytes").?.integer);
                     try std.testing.expectEqual(@as(i64, 0), segments[0].object.get("admission_checksum").?.integer);
                 }
-                try std.testing.expectEqualStrings(if (is_posting) "aes256-gcm" else "xchacha20-poly1305", metadata.value.object.get("control_cipher").?.string);
+                try std.testing.expectEqualStrings("aes256-gcm", metadata.value.object.get("control_cipher").?.string);
                 if (kind == .source_vector) {
                     var exact_control = control_request;
                     exact_control.kind = .exact_vector;
@@ -12757,13 +12712,13 @@ fn implementationTests() type {
             try std.testing.expectError(error.Unavailable, Backend.open(a, root, opts));
             var ro = opts;
             ro.directory_key.?.provider = new.provider();
-            ro.directory_key.?.wal_cipher = .xchacha20_poly1305;
+            ro.directory_key.?.wal_cipher = .aes256_gcm;
             ro.backend = .{ .create_if_missing = false, .read_only = true };
             {
                 var db = try Backend.open(a, root, ro);
                 defer db.close();
                 try std.testing.expectError(error.ReadOnly, db.rewrapDirectoryKey(null));
-                try std.testing.expectEqual(.xchacha20_poly1305, db.options.wal_protection.?.write_suite);
+                try std.testing.expectEqual(.aes256_gcm, db.options.wal_protection.?.write_suite);
                 try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
                 var txn = try db.beginRead();
                 defer txn.abort();
@@ -12887,7 +12842,7 @@ fn implementationTests() type {
             try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, .{ .wal_protection = &direct }));
         }
 
-        test "protected live manifest recovers mixed cipher edits and an interrupted AES append" {
+        test "protected live manifest recovers AES edits and an interrupted append" {
             const a = std.testing.allocator;
             const io = std.testing.io;
             const set = repository_mod.manifest_set;
@@ -12915,8 +12870,8 @@ fn implementationTests() type {
             const first_sequence = std.mem.readInt(u64, original[16..24], .little);
             var original_input: std.Io.Reader = .fixed(original);
             const before_rekey = try set.verifyJournalCiphertext(&original_input, original.len, &scope, id, first_sequence);
-            try std.testing.expect(before_rekey.chacha20_poly1305_frames > 0);
-            try std.testing.expectEqual(@as(u64, 0), before_rekey.aes256_gcm_frames);
+            try std.testing.expect(before_rekey.aes256_gcm_frames > 0);
+            try std.testing.expectEqual(@as(u64, 0), before_rekey.chacha20_poly1305_frames);
             const codec = @import("lsm_backend/manifest_edit_cipher.zig");
             scope.setWriteSuite(.aes256_gcm);
             const wire = try codec.sealAlloc(a, &scope, id, sequence, "partial body that must never reach replay");
@@ -12958,7 +12913,7 @@ fn implementationTests() type {
                 var input: std.Io.Reader = .fixed(complete);
                 const verified = try set.verifyJournalCiphertext(&input, complete.len, &scope, id, first_sequence);
                 try std.testing.expectEqual(before_rekey.chacha20_poly1305_frames, verified.chacha20_poly1305_frames);
-                try std.testing.expectEqual(@as(u64, 1), verified.aes256_gcm_frames);
+                try std.testing.expectEqual(before_rekey.aes256_gcm_frames + 1, verified.aes256_gcm_frames);
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(complete, &digest, .{});
                 try std.testing.expectEqual(digest, verified.sha256);
@@ -12966,7 +12921,7 @@ fn implementationTests() type {
                 input = .fixed(complete);
                 try std.testing.expectError(error.AuthenticationFailed, set.verifyJournalCiphertext(&input, complete.len, &scope, id, first_sequence));
             }
-            scope.setWriteSuite(.xchacha20_poly1305);
+            scope.setWriteSuite(.aes256_gcm);
             var db = try Backend.open(a, root, ro);
             defer db.close();
             var txn = try db.beginRead();
@@ -13028,9 +12983,6 @@ fn implementationTests() type {
             try tmp.dir.deleteFile(io, "manifest.bin");
             try std.testing.expectError(error.LsmManifestMissing, Backend.open(a, root, options));
             try tmp.dir.writeFile(io, .{ .sub_path = "manifest.bin", .data = descriptor });
-            try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = &scope.legacyRunMarker() });
-            try std.testing.expectError(error.LsmManifestMigrationRequired, Backend.open(a, root, options));
-            try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = &scope.runMarker() });
             var cold = try Backend.open(a, root, options);
             defer cold.close();
             var txn = try cold.beginRead();
@@ -13098,7 +13050,7 @@ fn implementationTests() type {
                 }
                 var cut = try db.pinNativeCheckpoint();
                 defer cut.deinit();
-                try std.testing.expectEqual(@as(u32, 4), cut.artifactVersion());
+                try std.testing.expectEqual(checkpoint_format.directory_aes_version, cut.artifactVersion());
                 try std.testing.expectError(error.LsmRunRekeyRequired, cut.rebindRestoredWal(&scope, &wal_only));
                 _ = try cut.materialize(io, dest, .none);
             }
@@ -13282,38 +13234,6 @@ fn implementationTests() type {
             try std.testing.expectError(error.NotFound, read.get(.{}, "previous"));
             for ([_][]const u8{ "right-first", "right-second" }) |key|
                 try std.testing.expectEqualStrings(key, try read.get(.{}, key));
-        }
-
-        test "directory encryption rejects a prerelease version 3 standalone checkpoint" {
-            const a = std.testing.allocator;
-            const io = std.testing.io;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-            defer a.free(root);
-            // Captured at 3a6e7b3631 by the native "directory encryption
-            // flushes compacts restores and reopens live sorted runs" test.
-            // These are its materialized AFDRCK01 manifest and four AFSR runs.
-            const fixture = @embedFile("lsm_backend/fixtures/directory-checkpoint-v3.fixture");
-            try tmp.dir.createDir(io, "runs", .default_dir);
-            const files = [_]struct { path: []const u8, size: usize }{
-                .{ .path = "manifest.bin", .size = 1358 },
-                .{ .path = "runs/9.tbl", .size = 472 },
-                .{ .path = "runs/11.tbl", .size = 701 },
-                .{ .path = "runs/18.tbl", .size = 472 },
-                .{ .path = "runs/20.tbl", .size = 500 },
-            };
-            var pos: usize = 0;
-            for (files) |file| {
-                try tmp.dir.writeFile(io, .{ .sub_path = file.path, .data = fixture[pos..][0..file.size] });
-                pos += file.size;
-            }
-            try std.testing.expectEqual(fixture.len, pos);
-            var scope = WalProtection.initForDirectory(io, &@splat(5), @splat(6));
-            defer scope.deinit();
-            try std.testing.expectError(error.LsmWalKeyRequired, Backend.open(a, root, .{}));
-            try std.testing.expectError(error.LsmProtectionModeMismatch, Backend.open(a, root, .{ .wal_protection = &scope }));
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "wal.protection", .{}));
         }
 
         test "lsm wal protected standalone checkpoint restores a scoped writer and a read-only cut" {

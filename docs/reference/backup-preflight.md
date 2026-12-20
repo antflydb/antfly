@@ -362,9 +362,8 @@ An outdated digest makes the audit unverified even with the correct new
 keyring. The fleet check requires no backup replay for a disposable cache.
 
 The audit authenticates the envelope. Readers authenticate individual
-ranges on demand. Rewrap may change `envelope_cipher`. The v1 format
-still requires `xchacha20-poly1305` for ranges and the restart inventory,
-so `--retiring-archive-cipher xchacha20-poly1305` continues to report a
+ranges on demand. Rewrapping preserves the AES-256-GCM ranges and restart
+inventory, so `--retiring-archive-cipher aes256-gcm` continues to report a
 dependency while that cache is retained.
 
 #### Directory envelopes
@@ -723,8 +722,7 @@ A report for multiple distinct IDs contains `retiring_keys`. Each ID is
 compared exactly. Use a distinct ID for each offline wrapping key and
 include any aliases still referenced by older copies.
 
-Use `--retiring-archive-cipher aes256-gcm` or
-`--retiring-archive-cipher xchacha20-poly1305` to check the authenticated
+Use `--retiring-archive-cipher aes256-gcm` to check the authenticated
 payload and key-envelope ciphers of each AFE object, including the catalog
 and shards in a signed native repository backup. For a physical `aflite`
 copy the audit checks the page and key-envelope ciphers. The local
@@ -737,7 +735,7 @@ For a `managed_afe` copy, the audit also checks each recovered table's
 pages (`file_cipher`), Lite envelope (`file_envelope_cipher`), nested
 table binding (`file_scope_cipher`), field key record
 (`field_envelope_cipher`) and required field codec (`field_value_cipher`).
-The current field format always requires XChaCha20-Poly1305. This
+The field format requires AES-256-GCM. This
 dependency applies even to an empty table and survives a key rewrap.
 A missing suite leaves a cipher audit unverified. This option can run on its own or with
 `--retiring-key`. When selected, exit 1 also covers a verified copy that
@@ -759,16 +757,14 @@ It covers the encrypted envelope, manifest and the exact contents of
 every run in authenticated manifest order. Audits reopen the retained
 cut with its historical keyring. They authenticate the manifest and all
 pages in each run, and report the manifest cipher and a count of runs per
-cipher. Use `--retiring-archive-cipher chacha20-poly1305` to check older
-ChaCha20 runs. The primary checkpoint format covers one sealed LSM
+cipher. The primary checkpoint format covers one sealed LSM
 primary. Account for WAL, independently stored indexes and other
 artifacts separately.
 
 Directory checkpoint, WAL, manifest, index and control receipts report
 the authenticated `envelope_cipher` separately from the data ciphers.
-For example, AES-GCM runs can still require XChaCha20-Poly1305 to
-unwrap their directory key. A rewrap changes this dependency even if
-the data bytes stay identical. Refresh receipts missing this field before
+A rewrap changes the wrapping key ID while preserving the data bytes.
+Refresh receipts missing this field before
 a cipher audit. Fleet verification compares the wrapping cipher across
 copies with the same envelope digest.
 
@@ -787,15 +783,14 @@ Use a `directory_index_checkpoint` inventory entry with `owner`,
 `sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse`,
 `hbc_compatibility`, `graph_forward`, `graph_reverse` and `change_journal`. The keyring must open the retained parent envelope.
 The verifier binds the scope and name to the evidence and authenticates
-the manifest and every run. A historically mixed cut can report an
-XChaCha20-Poly1305 manifest alongside AES-256-GCM runs.
+the manifest and every run. Both use AES-256-GCM.
 
 Capture a retained directory's WAL files from an immutable storage copy.
 For each physical segment, run
 `antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment>`.
 The verifier authenticates complete records at their exact lane, segment
 and byte offset. It hashes the original ciphertext as it reads and reports
-counts for AES-GCM and XChaCha20-Poly1305. Include a
+counts for AES-256-GCM. Include a
 `directory_wal_segment` entry for each retained segment. Supply the
 usual fields and its `owner`, `lane`, numeric `segment`, `envelope` path,
 and `envelope_sha256`. Take both digests from the verified copy at
@@ -943,8 +938,8 @@ For independently keyed copies, use `recovery_profile` and
 `transfer_recovery_profile` to select the two keyrings from the trusted
 `--keyring-profiles` file. The audit checks every reported wrapper
 against the retirement list. For snapshot, projection and primary
-streams it checks both `envelope_cipher` and `cipher`. These suites can
-differ after rewrapping. The same rule applies to the projection and
+streams it checks both `envelope_cipher` and `cipher`. Both require AES-256-GCM.
+The same rule applies to the projection and
 primary in a rotation capture and to snapshots inside retained generations.
 
 For each retained `cohort-selection.afse`, run
@@ -1016,7 +1011,7 @@ ciphertext bytes. Use a cold recovery drill to verify WAL replay and
 protected reads. Pass `--audit-wal-ciphers` to either Raft generation
 verifier to authenticate each retained WAL record in the consensus, apply
 sentinel, and apply-group directories. The `wal_ciphers` report counts
-segments and records encrypted with AES-256-GCM or XChaCha20-Poly1305.
+segments and records encrypted with AES-256-GCM.
 A damaged or incomplete WAL frame fails that scan. When you select
 `--retiring-archive-cipher`, the inventory tool requests all three scans
 together and combines their results with each authenticated wrapper's
@@ -1028,9 +1023,8 @@ its current checkpoint and first journal, and every retained journal and
 rollover link under those owners. When the owner still has the
 standalone manifest from a sealed transfer, the audit authenticates its
 envelope and counts it under `sealed_manifests`. The `manifest_ciphers`
-report distinguishes AES-256-GCM, ChaCha20-Poly1305 journal and checkpoint
-frames, and XChaCha20-Poly1305 sealed manifests. Each verified checkpoint
-counts once. Regenerate older reports that combined the ChaCha variants.
+report counts AES-256-GCM journal frames, checkpoints and sealed manifests.
+Each verified checkpoint counts once.
 
 For either Raft descriptor, supply historical checkpoint sequences from
 your retention inventory when the current pointer no longer names them.
@@ -1056,7 +1050,7 @@ Pass `--audit-run-ciphers` to authenticate the footer and every protected
 page of each retained sorted run in the three owners' `runs/` directories.
 The verifier binds each immutable file to its owning directory key and
 the run ID in its filename. The `run_ciphers` report counts files by their
-authenticated AES-256-GCM or ChaCha20-Poly1305 cipher. The generation
+authenticated AES-256-GCM cipher. The generation
 digest and wrapping-key list are the same with or without this option.
 
 For an ordinary managed replica, account for both locations beneath the
@@ -1325,8 +1319,7 @@ generation leaves this check unverified even if a readable copy exists.
 Retain its keys pending separate recovery and disposition.
 
 To check archive ciphers in the same plan, set the GCS scope's
-`retiring_archive_ciphers` to the suites being retired, choosing from
-`aes256-gcm` and `xchacha20-poly1305`. Each generation needs a pinned
+`retiring_archive_ciphers` to `["aes256-gcm"]`. Each generation needs a pinned
 restore report because the provider listing cannot establish the AFE
 payload and envelope ciphers. Inspect `archive_cipher_dependencies` on
 that scope for one entry per distinct matching suite per generation. A match blocks retirement even when all selected keys are

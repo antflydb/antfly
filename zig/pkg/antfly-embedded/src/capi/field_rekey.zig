@@ -137,7 +137,7 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
                 .version = job.successor.file_id,
                 .keys = .{
                     .file_id = job.successor.file_id,
-                    .file_cipher = stable.file_cipher orelse .xchacha20_poly1305,
+                    .file_cipher = stable.file_cipher orelse .aes256_gcm,
                     .file_wrapping_key_id = request.file_key_id,
                     .field_wrapping_key_id = request.field_key_id,
                 },

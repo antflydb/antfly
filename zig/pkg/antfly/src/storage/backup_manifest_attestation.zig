@@ -248,7 +248,7 @@ pub fn parsePolicy(alloc: std.mem.Allocator, encoded: []const u8) !Policy {
 /// Its encryption requirement applies to fresh ciphertext only.
 pub const PublicationPolicy = struct {
     signers: PolicyPin,
-    write_cipher: ?BackupCipher = null,
+    write_cipher: BackupCipher = .aes256_gcm,
 
     pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !PublicationPolicy {
         const encoded = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_policy_bytes + 1));
@@ -260,12 +260,9 @@ pub const PublicationPolicy = struct {
         const parsed = try PolicyDocument.parse(alloc, encoded);
         defer parsed.deinit();
         const document = parsed.value;
-        const write_cipher: ?BackupCipher = switch (document.version) {
-            1 => if (document.write_cipher == null) null else return error.InvalidBackupAttestationPolicy,
-            2 => BackupCipher.parse(document.write_cipher orelse return error.InvalidBackupAttestationPolicy) catch
-                return error.InvalidBackupAttestationPolicy,
-            else => return error.InvalidBackupAttestationPolicy,
-        };
+        if (document.version != 2) return error.InvalidBackupAttestationPolicy;
+        const write_cipher = BackupCipher.parse(document.write_cipher orelse return error.InvalidBackupAttestationPolicy) catch
+            return error.InvalidBackupAttestationPolicy;
         const policy = try document.decode();
         return .{ .signers = policy.pin(), .write_cipher = write_cipher };
     }
@@ -287,7 +284,7 @@ test "version two publication policy requires a supported cipher and preserves t
     const historical = try std.json.Stringify.valueAlloc(a, document, options);
     defer a.free(historical);
     const pin = (try parsePolicy(a, historical)).pin();
-    try std.testing.expectEqual(PublicationPolicy{ .signers = pin }, try PublicationPolicy.parse(a, historical));
+    try std.testing.expectError(error.InvalidBackupAttestationPolicy, PublicationPolicy.parse(a, historical));
     document.version = 2;
     const missing = try std.json.Stringify.valueAlloc(a, document, options);
     defer a.free(missing);

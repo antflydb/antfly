@@ -17,12 +17,11 @@
 //! it to classify the tail. Each record has distinct header and body nonces.
 const std = @import("std");
 const directory_key = @import("../../common/directory_key.zig");
-const XChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
 const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 
 pub const Suite = directory_key.WalCipher;
-const tag_len = XChaCha.tag_length;
+const tag_len = Aes.tag_length;
 pub const header_len = 60;
 pub const overhead = header_len + tag_len;
 pub const Lane = enum(u8) { main, changefeed };
@@ -82,13 +81,13 @@ pub const IndexLsmScope = enum {
 /// scope_id identifies one physical store incarnation across reopen and copy.
 pub const Protection = struct {
     managed: bool = false,
-    write_suite: Suite = .xchacha20_poly1305,
+    write_suite: Suite = .aes256_gcm,
     required_write_suite: ?Suite = null,
     index_format: @import("../../common/directory_key.zig").IndexFormat = .primary,
     runs: ?@import("run_cipher.zig").Protection = null,
     io: std.Io,
     scope_id: [16]u8,
-    key: [XChaCha.key_length]u8,
+    key: [Aes.key_length]u8,
 
     /// A table DEK may protect several stores and data formats. Only this
     /// store's domain-separated WAL subkey is retained by its backend.
@@ -130,7 +129,8 @@ pub const Protection = struct {
     }
 
     pub fn runWriteSuite(self: *const Protection) @import("run_cipher.zig").Suite {
-        return if (self.write_suite == .aes256_gcm) .aes_256_gcm else @import("run_cipher.zig").default_suite;
+        _ = self;
+        return .aes_256_gcm;
     }
 
     pub fn deriveIndex(self: *const Protection, name: []const u8, comptime purpose: []const u8) Protection {
@@ -170,10 +170,6 @@ pub const Protection = struct {
         var marker = self.runMarker();
         marker[0..32].* = self.controlTag("antfly/directory/sql-unlogged/v1", &marker);
         return marker;
-    }
-
-    pub fn legacyRunMarker(self: *const Protection) [64]u8 {
-        return self.directoryMarker("antfly/directory/required-mode/v1", "wal-and-runs");
     }
 
     fn directoryMarker(self: *const Protection, comptime label: []const u8, comptime mode: []const u8) [64]u8 {
@@ -244,7 +240,6 @@ const RecordCipher = struct {
 
     fn init(protection: *const Protection, suite: Suite, salt: *const [24]u8) RecordCipher {
         return .{ .suite = suite, .key = switch (suite) {
-            .xchacha20_poly1305 => protection.key,
             .aes256_gcm => blk: {
                 var extracted = Hkdf.extract(salt, &protection.key);
                 defer std.crypto.secureZero(u8, &extracted);
@@ -261,14 +256,12 @@ const RecordCipher = struct {
 
     fn encrypt(self: *const RecordCipher, ciphertext: []u8, tag: *[tag_len]u8, plain: []const u8, aad: []const u8, nonce: [24]u8) void {
         switch (self.suite) {
-            .xchacha20_poly1305 => XChaCha.encrypt(ciphertext, tag, plain, aad, nonce, self.key),
             .aes256_gcm => Aes.encrypt(ciphertext, tag, plain, aad, nonce[0..Aes.nonce_length].*, self.key),
         }
     }
 
     fn decrypt(self: *const RecordCipher, plain: []u8, ciphertext: []const u8, tag: [tag_len]u8, aad: []const u8, nonce: [24]u8) !void {
         switch (self.suite) {
-            .xchacha20_poly1305 => try XChaCha.decrypt(plain, ciphertext, tag, aad, nonce, self.key),
             .aes256_gcm => try Aes.decrypt(plain, ciphertext, tag, aad, nonce[0..Aes.nonce_length].*, self.key),
         }
     }

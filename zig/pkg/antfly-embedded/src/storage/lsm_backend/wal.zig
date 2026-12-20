@@ -305,7 +305,6 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
             var tag: [64]u8 = undefined;
             try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
             if (!std.crypto.timing_safe.eql([64]u8, tag, key.runMarker())) {
-                if (std.crypto.timing_safe.eql([64]u8, tag, key.legacyRunMarker())) return error.LsmManifestMigrationRequired;
                 return error.AuthenticationFailed;
             }
         } else {
@@ -1361,7 +1360,6 @@ pub fn verifyRetainedSegment(allocator: Allocator, input: *std.Io.Reader, size: 
         std.crypto.secureZero(u8, frame.payload);
         switch (header.suite()) {
             .aes256_gcm => result.aes256_gcm_records += 1,
-            .xchacha20_poly1305 => result.xchacha20_poly1305_records += 1,
         }
         offset += total;
     }
@@ -3184,15 +3182,11 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
     try std.testing.expectEqual(encodedStateRecordLenWithProtection(&state, &protection), size);
     protection.write_suite = .aes256_gcm;
     _ = try appendStateWithOptions(storage, a, root, &state, true, options);
-    // Recovery follows the authenticated frame version even after the writer
-    // preference switches back.
-    protection.write_suite = .xchacha20_poly1305;
-
     const path = try segmentPathAlloc(a, root, 1);
     defer a.free(path);
     const bytes = try storage.readFileAlloc(a, path, 1 << 20);
     defer a.free(bytes);
-    try std.testing.expectEqual(@backingInt(cipher.Suite.xchacha20_poly1305), std.mem.readInt(u16, bytes[4..6], .little));
+    try std.testing.expectEqual(@backingInt(cipher.Suite.aes256_gcm), std.mem.readInt(u16, bytes[4..6], .little));
     try std.testing.expectEqual(@backingInt(cipher.Suite.aes256_gcm), std.mem.readInt(u16, bytes[size + 4 ..][0..2], .little));
     try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "sensitive-directory-key") == null);
@@ -3205,7 +3199,7 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
     try std.testing.expectEqualStrings(marker, try restored.get(.{}, "sensitive-directory-key"));
     try std.testing.expectError(error.LsmWalKeyRequired, replayIntoMutable(storage, a, root, &restored));
 
-    for ([_]usize{ 8, 32, 44, cipher.header_len, size - 1, size + 4, size + 32, bytes.len - 1 }) |index| {
+    for ([_]usize{ 8, 32, 44, cipher.header_len, size - 1, size + 32, bytes.len - 1 }) |index| {
         bytes[index] ^= 1;
         try storage.writeFileAbsolute(path, bytes);
         try std.testing.expectError(error.AuthenticationFailed, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
@@ -3216,7 +3210,7 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
     try std.testing.expectError(error.CorruptLsmWal, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
     try storage.writeFileAbsolute(path, bytes[size..]);
     try std.testing.expectError(error.AuthenticationFailed, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
-    bytes[size + 4] = 4;
+    bytes[size + 4] = 2;
     try storage.writeFileAbsolute(path, bytes[0 .. size + 5]);
     try std.testing.expectError(error.UnsupportedLsmWalVersion, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
     bytes[size + 4] = @backingInt(cipher.Suite.aes256_gcm);
@@ -3437,7 +3431,7 @@ test "lsm wal protected changefeed publishes exactly the authenticated byte exte
     try std.testing.expectError(error.LsmWalProtectionMissing, forEachReplayWithProtection(storage, a, root, 1, 0, &key, &seen, Visitor.visit));
 }
 
-test "lsm retained WAL audit verifies mixed suites in both lanes and rejects damaged records" {
+test "lsm retained WAL audit verifies AES in both lanes and rejects damaged records" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const directory = @import("../../common/directory_key.zig");
@@ -3473,7 +3467,7 @@ test "lsm retained WAL audit verifies mixed suites in both lanes and rejects dam
     var state: State = .{};
     defer state.deinit(a);
     try state.upsert(a, .{}, "record", "value", false);
-    for ([_]cipher.Suite{ .xchacha20_poly1305, .aes256_gcm }, 1..) |suite, sequence| {
+    for ([_]cipher.Suite{ .aes256_gcm, .aes256_gcm }, 1..) |suite, sequence| {
         key.setWriteSuite(suite);
         _ = try appendStateWithOptions(storage, a, root, &state, true, .{ .protection = &key });
         _ = try appendReplay(storage, a, root, sequence, "value", true, .{ .protection = &key });
@@ -3496,8 +3490,8 @@ test "lsm retained WAL audit verifies mixed suites in both lanes and rejects dam
         defer a.free(report);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
         defer parsed.deinit();
-        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("aes256_gcm_records").?.integer);
-        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("aes256_gcm_records").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
         try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);

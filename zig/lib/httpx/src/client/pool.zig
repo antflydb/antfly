@@ -144,7 +144,7 @@ pub const Connection = struct {
 pub const TlsPoolContext = struct {
     verify_ssl: bool,
     ca_file: ?[]const u8 = null,
-    key_exchange_policy: @FieldType(TlsConfig, "key_exchange_policy") = .compatible,
+    key_exchange_policy: @FieldType(TlsConfig, "key_exchange_policy") = .hybrid_on_tls,
     handshake_observer: @FieldType(TlsConfig, "handshake_observer") = null,
 };
 

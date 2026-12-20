@@ -4420,7 +4420,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 def _retained_record_key(path):
     # The native verifier authenticates the record against this reported owner.
     data = path.read_bytes()
-    assert data[:4] == b"AFSE"
+    assert data[:8] == b"AFSE" + struct.pack("<HH", 2, 2)
     scope_size, key_size = struct.unpack_from("<HH", data, 16)
     pos = 54 + scope_size
     return data[pos : pos + key_size].decode("ascii")
@@ -4492,10 +4492,6 @@ def _assert_raft_cipher_retirement(observed, audit_retirement):
         or runs["aes256_gcm_files"]
     ):
         suites.add("aes256-gcm")
-    if wal["xchacha20_poly1305_records"] or manifests["xchacha20_poly1305_frames"]:
-        suites.add("xchacha20-poly1305")
-    if manifests["chacha20_poly1305_frames"] or runs["chacha20_poly1305_files"]:
-        suites.add("chacha20-poly1305")
     for wrapper in observed["wrappers"]:
         suites.add(wrapper["cipher"])
         if wrapper["role"] in ("snapshot", "projection", "primary"):
@@ -4503,37 +4499,16 @@ def _assert_raft_cipher_retirement(observed, audit_retirement):
         if wrapper["role"] == "primary_file":
             suites.update((wrapper["envelope_cipher"], wrapper["scope_cipher"]))
         elif wrapper["role"] == "primary_field":
-            assert wrapper["value_cipher"] == "xchacha20-poly1305"
+            assert wrapper["value_cipher"] == "aes256-gcm"
             suites.add(wrapper["value_cipher"])
-    supported = ("aes256-gcm", "chacha20-poly1305", "xchacha20-poly1305")
-    assert suites <= set(supported)
-    complete = manifests["unverified_checkpoints"] == 0
-    for cipher in supported:
-        # Known dependencies still block retirement when an older checkpoint
-        # prevents the audit from proving clearance for other suites.
-        if cipher in suites:
-            status, code = "uses_retiring_archive_cipher", 1
-        elif complete:
-            status, code = "verified", 0
-        else:
-            status, code = "unverified", 2
-        result = audit_retirement("--retiring-archive-cipher", cipher, code)
-        assert result["status"] == status, result
-        if status == "unverified":
-            assert result["reason"] == "archive_cipher_unverified"
-        assert result["cipher_scope_complete"] is complete
-        assert result["matched_archive_ciphers"] == (
-            [cipher] if cipher in suites else []
-        )
-        assert result["expected_sha256"] == observed["sha256"]
-        for name in (
-            "files",
-            "wrappers",
-            "wal_ciphers",
-            "manifest_ciphers",
-            "run_ciphers",
-        ):
-            assert result[name] == observed[name]
+    assert suites == {"aes256-gcm"}
+    result = audit_retirement("--retiring-archive-cipher", "aes256-gcm", 1)
+    assert result["status"] == "uses_retiring_archive_cipher", result
+    assert result["cipher_scope_complete"] is (manifests["unverified_checkpoints"] == 0)
+    assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+    assert result["expected_sha256"] == observed["sha256"]
+    for name in ("files", "wrappers", "wal_ciphers", "manifest_ciphers", "run_ciphers"):
+        assert result[name] == observed[name]
 
 
 def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=False):
@@ -4747,9 +4722,9 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         segments = list(members)
         ciphers = audited["wal_ciphers"]
         assert ciphers["segments"] == len(segments)
-        assert bool(
-            ciphers["aes256_gcm_records"] + ciphers["xchacha20_poly1305_records"]
-        ) == any(segment.stat().st_size for segment in segments)
+        assert bool(ciphers["aes256_gcm_records"]) == any(
+            segment.stat().st_size for segment in segments
+        )
 
     def assert_retained_manifests(audited, pinned, members):
         assert audited["sha256"] == pinned["sha256"]
@@ -4767,9 +4742,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
 
     def assert_retained_runs(audited, runs):
         ciphers = audited["run_ciphers"]
-        assert ciphers["aes256_gcm_files"] + ciphers["chacha20_poly1305_files"] == len(
-            runs
-        )
+        assert ciphers["aes256_gcm_files"] == len(runs)
 
     selected = verify(
         "verify-raft-cohort-selection",
@@ -4921,7 +4894,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     file = old_primary["primary_file"]
     field = old_primary["primary_field"]
     assert file["wrapping_key_id"] == field["wrapping_key_id"] == "test"
-    assert field["value_cipher"] == "xchacha20-poly1305"
+    assert field["value_cipher"] == "aes256-gcm"
     suites = {
         file["cipher"],
         file["envelope_cipher"],
@@ -4929,7 +4902,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         field["cipher"],
         field["value_cipher"],
     }
-    assert suites <= {"aes256-gcm", "xchacha20-poly1305"}
+    assert suites == {"aes256-gcm"}
     primary_wrappers = [
         {"role": "primary_file", **file},
         {"role": "primary_field", **field},
@@ -5103,16 +5076,12 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
 
     standalone = cluster.root / f"rotation-primary-audit-{target}.json"
     standalone.write_text(json.dumps({"version": 1, "copies": [primary_copy]}))
-    for cipher in ("aes256-gcm", "xchacha20-poly1305"):
-        matched = cipher in suites
-        (result,) = audit_retirement(
-            standalone, "--retiring-archive-cipher", cipher, int(matched)
-        )
-        assert result["wrappers"] == primary_wrappers
-        assert result["matched_archive_ciphers"] == ([cipher] if matched else [])
-        assert result["status"] == (
-            "uses_retiring_archive_cipher" if matched else "verified"
-        )
+    (result,) = audit_retirement(
+        standalone, "--retiring-archive-cipher", "aes256-gcm", 1
+    )
+    assert result["wrappers"] == primary_wrappers
+    assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+    assert result["status"] == "uses_retiring_archive_cipher"
 
     selector_result, capture_result, state_result, ordinary_result, physical_result = (
         audit_retirement(inventory, "--retiring-key", "test", 1)

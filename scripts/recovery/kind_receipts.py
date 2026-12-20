@@ -102,12 +102,12 @@ def _verify_targets(index, node, targets):
         if (
             not row
             or row.get("wrapping_key_id") != f"{node}-{role}-2"
-            or row.get("envelope_cipher", "xchacha20-poly1305") != "xchacha20-poly1305"
+            or row.get("envelope_cipher", "aes256-gcm") != "aes256-gcm"
         ):
             raise ValueError("missing store or wrong successor key")
         # The kind fixtures provision the default directory envelope suite.
         EnvelopeDependency.read(
-            dict(row, envelope_cipher="xchacha20-poly1305"),
+            dict(row, envelope_cipher="aes256-gcm"),
             "directory_key",
             owner=owner,
             required=True,

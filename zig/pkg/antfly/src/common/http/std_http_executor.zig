@@ -39,7 +39,7 @@ pub const StdHttpExecutorConfig = struct {
     /// connection cancels the remaining attempts. This transport avoids that
     /// cancellation path and is required for long-lived HA replication loops.
     resolve_before_connect: bool = false,
-    tls_key_exchange: httpx.tls.KeyExchangePolicy = .compatible,
+    tls_key_exchange: httpx.tls.KeyExchangePolicy = .hybrid_on_tls,
     /// An absolute PEM path replaces the platform trust roots for this transport.
     tls_ca_file: ?[]const u8 = null,
     /// Retain a successfully connected DNS result across requests. Keep this
@@ -57,8 +57,10 @@ pub const StdHttpExecutorConfig = struct {
     /// keep-alive cap closes them. 0 means unlimited client-side reuse.
     max_requests_per_connection: u32 = 32,
 
-    fn usesHttpx(self: StdHttpExecutorConfig) bool {
-        return self.resolve_before_connect or self.tls_key_exchange != .compatible or self.tls_ca_file != null;
+    fn usesHttpx(self: StdHttpExecutorConfig, uri: []const u8) bool {
+        // The direct std.http path cannot enforce the negotiated TLS group.
+        return self.resolve_before_connect or self.tls_key_exchange.requiresTls() or
+            self.tls_ca_file != null or !std.ascii.startsWithIgnoreCase(uri, "http://");
     }
 };
 
@@ -227,7 +229,7 @@ pub const StdHttpExecutor = struct {
             effective_req.timeout_ms = self.cfg.request_timeout_ms;
         if (effective_req.cancellation) |cancellation| if (cancellation.isCancelled())
             return error.Cancelled;
-        if (self.cfg.usesHttpx() or
+        if (self.cfg.usesHttpx(req.uri) or
             effective_req.timeout_ms != null or effective_req.cancellation != null)
         {
             // The httpx transport owns an interruptible request task and can
@@ -366,6 +368,7 @@ pub const StdHttpExecutor = struct {
         const request_keep_alive = self.reserveRequestKeepAlive();
         var request = try std.http.Client.request(client, method, uri, .{
             .extra_headers = extra_headers.items,
+            .redirect_behavior = .unhandled,
             .keep_alive = request_keep_alive,
         });
         defer request.deinit();
@@ -416,7 +419,7 @@ pub const StdHttpExecutor = struct {
     }
 
     fn executeTransport(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
-        if (self.cfg.usesHttpx()) return try self.executeResolved(alloc, req);
+        if (self.cfg.usesHttpx(req.uri)) return try self.executeResolved(alloc, req);
         return try self.executeDirect(alloc, req);
     }
 
@@ -747,6 +750,7 @@ pub const StdHttpExecutor = struct {
         const request_keep_alive = self.reserveRequestKeepAlive();
         var request = try std.http.Client.request(client, method, uri, .{
             .extra_headers = extra_headers.items,
+            .redirect_behavior = .unhandled,
             .keep_alive = request_keep_alive,
         });
         defer request.deinit();
@@ -1078,6 +1082,14 @@ test "std http executor exports request Io for retained read connection admissio
     try receiver.io().randomSecure(&nonce);
     try std.testing.expect(!std.mem.allEqual(u8, &nonce, 0));
     try std.testing.expect(source.monotonicNs() != 0);
+}
+
+test "default HTTPS executor enforces hybrid exchange for buffered and streamed requests" {
+    const config: StdHttpExecutorConfig = .{};
+    try std.testing.expectEqual(.hybrid_on_tls, config.tls_key_exchange);
+    try std.testing.expect(config.usesHttpx("https://localhost"));
+    try std.testing.expect(config.usesHttpx("HTTPS://localhost"));
+    try std.testing.expect(!config.usesHttpx("http://localhost"));
 }
 
 test "std http executor module compiles" {

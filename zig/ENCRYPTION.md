@@ -4,6 +4,41 @@
 
 The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
 
+## Format and release policy
+
+New protected storage and portable backups use AES-256-GCM. An explicit
+cipher setting can enforce that choice. A missing setting does not enable
+an alternative format. Released plaintext stores retain their migration
+path. Intermediate encrypted files created during development of this PR
+have no supported reader or upgrade path. Keep the released source store
+or a verified export until recovery of the new generation succeeds.
+
+The exception for [released secret records](pkg/antfly-embedded/src/common/secret_record.zig)
+is read-only support for AFSE v1. New records use AFSE v2. Storage key
+envelopes reject AFSE v1. Previously released signed artifacts may require
+historical verifier keys and policy. Those keys do not authorize new proofs.
+
+The target for new durable proofs is a mandatory ML-DSA-87 signature,
+including the post-quantum component of every hybrid proof. Classical-only
+issuance must be removed before claiming that guarantee across all proof
+families. Where asymmetric key wrapping is needed, target ML-KEM-1024.
+Local symmetric key wrapping and provider-managed KMS operations have
+separate policies.
+
+The [native client default](lib/httpx/src/tls/client_compat.zig),
+`hybrid_on_tls`, requires TLS 1.3 and a hybrid group on TLS connections.
+It accepts X25519MLKEM768 or SecP384r1MLKEM1024. Explicit HTTP endpoints
+can still use plaintext. Use HTTPS and `require_hybrid` to require TLS,
+or `require_mlkem1024_mldsa87` for the strict group and certificate profile.
+Qualify each proxy leg, SDK and provider connection independently.
+
+**Qualification scope.** Results below apply to the named builds and
+fixtures. Earlier measurements predate consolidation of the encrypted
+formats. They provide baselines only. Recheck the current package before
+release, including cold recovery, invalid-format rejection, key rotation
+and signed restore. Deployed transport and cloud recovery need separate
+evidence.
+
 ## Adding a storage path
 
 Start with the owner of the data. For example, a Lite index builder can
@@ -641,8 +676,8 @@ spills historical schemas to host scratch, it encrypts each record with a
 key that exists only for that validation run. Reads authenticate the
 record's file and offset before using it. AFB2 staging reuses the schema
 records already written to the destination store. The stripped macOS
-arm64 CLI `30c02053c18d` recovered portable archives without scratch using
-both supported archive ciphers and passed QuePaxa portable crash recovery
+arm64 CLI `30c02053c18d` recovered portable archives without scratch
+and passed QuePaxa portable crash recovery
 and cold restart for protected document and relational replicas. Legacy
 native staging and older plaintext staging generations still need upgrade
 and migration qualification.
@@ -673,8 +708,8 @@ path with its deployed clients and identities.
 | --- | --- | --- |
 | Host volumes | Seven macOS recovery cases passed after integrating `main` at `92f6283e9a`. The standalone server restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. A six-process Raft deployment also restored all three shards from both portable and native AES-256-GCM archives to a fresh cluster after failover, rewrap and source-volume destruction. The wrong archive key left the replacement table unpublished. Each replacement data endpoint served the write committed while the original leader’s disk was offline. The native drill repeated the reads after removing the archive and recovery key and restarting all replacement data voters. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Qualify other volume providers and restore retained cloud backups with production recovery roles. |
 | S3 storage | Named connections can request SSE-KMS for single and multipart writes. The request tests check the signed headers and the serverless pool test exercises distinct keys for different storage lanes. A read-only operator check verifies attached EBS volume keys, the retained snapshot that supplied a replacement volume, bucket and object encryption, and a pinned S3 read under recovery credentials. [Configuration and verification](../docs/reference/s3-storage.md) | Run against the deployment's original and replacement nodes, buckets, replicas and IAM identities. |
-| Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Offline verification authenticates the whole archive and reports its wrapping key ID and ciphertext digest without staging plaintext. The embedded SDK imports directly into an unpublished destination generation. The single-table Lite CLI reads AFB1 and AFB2 directly from authenticated AFE ciphertext. Server restore and offline inspection read single- and multi-shard portable backups directly from authenticated ciphertext. Server restore publishes recovered shards to the configured backup repository. Server input restore streams full native bundles inside AFE directly into the backup repository. Offline inspection reads ordinary and managed native checkpoints directly from full AFE bundles. Legacy logical AFE inspection streams one shard at a time into an encrypted temporary database. Full plaintext native bundles use the same index with in-memory page digests, avoiding temporary extraction during inspection and server input restore. On encrypted APFS, the stripped Debug CLI verified approximately 171 MiB AFE archives at 48–51 MiB/s using about 20 MiB peak RSS. Encrypted Lite restore measured 4.49–4.68 MiB/s on the same fixture with the text index disabled. A separate encrypted APFS fixture with 8,192 indexed documents restored in about 41 seconds across all three archive formats. A fresh SDK process verified 128 full-text queries twice after each restore. A stripped ReleaseFast build verified both indexed and primary-only restores from the same AES-256-GCM archives into plaintext and encrypted Lite destinations on encrypted APFS. [Backup format and benchmarks](BACKUPS.md#encrypted-afb-exports) A paired clustered Raft run on encrypted APFS measured export, restore and memory for the same three-shard snapshot in plaintext and AFE. [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark) Scratchless restore to MinIO verified uploaded shard digests and cold local reads across three Raft data voters, including an AES-256-GCM archive with a shard above the multipart threshold. | Measure larger clustered and indexed workloads on release builds and qualify deployed object stores with production recovery identities. |
-| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Qualify longer runs on production filesystems and rolling upgrades between released builds. |
+| Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Offline verification authenticates the whole archive and reports its wrapping key ID and ciphertext digest without staging plaintext. The embedded SDK imports directly into an unpublished destination generation. The single-table Lite CLI reads AFB1 and AFB2 directly from authenticated AFE ciphertext. Server restore and offline inspection read single- and multi-shard portable backups directly from authenticated ciphertext. Server restore publishes recovered shards to the configured backup repository. Server input restore streams full native bundles inside AFE directly into the backup repository. Offline inspection reads ordinary and managed native checkpoints directly from full AFE bundles. Legacy logical AFE inspection streams one shard at a time into an encrypted temporary database. Full plaintext native bundles use the same index with in-memory page digests, avoiding temporary extraction during inspection and server input restore. On encrypted APFS, the stripped Debug CLI verified approximately 171 MiB AFE archives at 48–51 MiB/s using about 20 MiB peak RSS. Encrypted Lite restore measured 4.49–4.68 MiB/s on the same fixture with the text index disabled. A separate encrypted APFS fixture with 8,192 indexed documents restored in about 41 seconds in earlier archive benchmarks. A fresh SDK process verified 128 full-text queries twice after each restore. A stripped ReleaseFast build verified both indexed and primary-only restores from the same AES-256-GCM archives into plaintext and encrypted Lite destinations on encrypted APFS. [Backup format and benchmarks](BACKUPS.md#encrypted-afb-exports) A paired clustered Raft run on encrypted APFS measured export, restore and memory for the same three-shard snapshot in plaintext and AFE. [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark) Scratchless restore to MinIO verified uploaded shard digests and cold local reads across three Raft data voters, including an AES-256-GCM archive with a shard above the multipart threshold. | Measure larger clustered and indexed workloads on release builds and qualify deployed object stores with production recovery identities. |
+| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a salt and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Qualify longer runs on production filesystems and rolling upgrades between released builds. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. The stripped macOS arm64 ReleaseFast library `cd21254a503c` passed encrypted Lite and managed directory tests through the source-tree Go, Rust, Python and Node bindings on macOS 27.0.1. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, both directions of each adjacency index, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) QuePaxa replacement recovered document and relational tables and their qualified indexes after coordinator takeover. [Replacement drill](#replacing-an-encrypted-quepaxa-data-voter) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Extend qualification to the remaining membership, retained history, secondary index, artifact and temporary storage paths. |
@@ -682,17 +717,14 @@ path with its deployed clients and identities.
 | Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Qualify the deployed clients, proxies, storage and KMS connections. Finish migrating Ed25519 proof families. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. A QuePaxa native restore with overwrite replaces the primary and change-journal data keys on all three voters while retaining the table name. [Named table rotation](#rotating-a-named-tables-wrapping-keys) · [QuePaxa table rotation](#rotating-quepaxa-table-data-keys) | Qualify live IAM recovery and fleet-wide rotation. Extend managed-field migration to larger datasets and clustered owners and reconcile retained copies before retiring a key. |
 
-Three packaged cold-recovery cases passed with the complete-image
+Packaged cold-recovery cases passed with the complete-image
 validation reuse in `b08a904199` and with the borrowed batch payloads
 in `fc4aff6211`. Lite recovered with independent credentials after
-removal of the writer and archive keys. The directory case checked the
-retained envelope against its enrolled owner. Server restore recovered
+removal of the writer and archive keys. Server restore recovered
 the table with scratch unavailable. Runs on `fc4aff6211` and
 `9bf522a534` rejected a wrong key, a modified terminator and a truncated
 terminator before creating the destination table or repository. The
-`9bf522a534` package includes the AES-GCM epoch-key reuse change. It also
-rekeyed the retained AFB2 fixture from XChaCha20-Poly1305 to AES-256-GCM
-and verified the same inspection result with no writable staging directory.
+`9bf522a534` package includes the AES-GCM epoch-key reuse change.
 [Portable recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
 On macOS arm64 the local CLI `5fbe0fb171ee` passed both standby profiles
@@ -705,8 +737,7 @@ Each control first verified that a compatible client could reach the
 test proxy. This drill uses loopback and disposable private issuers.
 
 The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
-passed scratchless portable recovery with AES-256-GCM and
-XChaCha20-Poly1305 in 6.26 seconds. Each case deleted the source table
+passed scratchless portable recovery with AES-256-GCM. The test deleted the source table
 and repository before restoring a document that spanned several archive
 frames. A missing key, a wrong key, damaged ciphertext in the archive
 body or terminator, and a truncated terminator all left the destination
@@ -812,11 +843,6 @@ checks the provider's per-version SSE-KMS key and bucket default. Run it
 for each retained S3 replica and reconcile those results with the live
 store, EBS, and native repository inventories.
 [S3 retirement audit runbook](../docs/reference/s3-storage.md#auditing-portable-backup-versions-before-key-retirement)
-
-The stripped macOS arm64 CLI `7ab67bf089f5` passed both Lite cipher and
-restore cases after adopting the shared staging code. The same binary
-passed both scratchless standalone server recovery cases in 7.26 seconds
-after the host recovered enough disk space.
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
@@ -974,30 +1000,26 @@ The macOS arm64 stripped ReleaseFast library `17c440554f19` completed
 two rounds at each size. Each row contained one MiB of hex text. The
 table gives median archive throughput and median peak process RSS.
 Both AFB export methods use the same streaming file restore. All AFB
-digests matched within each fixture and all 16 reopens verified every row.
+digests matched within each fixture. The tables below retain the plaintext
+controls and AES measurements from those trials.
 
 | Payload MiB | Export method | Export MiB/s | Export RSS MiB | Restore MiB/s | Restore RSS MiB |
 |---:|---|---:|---:|---:|---:|
 | 128 | AFB streaming | 373.1 | 111.8 | 188.5 | 189.9 |
 | 128 | AFB buffered | 355.3 | 240.6 | 187.4 | 189.1 |
 | 128 | AFE AES-256-GCM | 311.1 | 111.9 | 86.2 | 212.6 |
-| 128 | AFE XChaCha20-Poly1305 | 227.1 | 112.3 | 78.1 | 211.3 |
 | 512 | AFB streaming | 362.9 | 112.4 | 195.5 | 463.6 |
 | 512 | AFB buffered | 350.4 | 625.4 | 188.1 | 461.9 |
 | 512 | AFE AES-256-GCM | 316.7 | 113.0 | 75.8 | 464.6 |
-| 512 | AFE XChaCha20-Poly1305 | 235.0 | 113.1 | 65.9 | 464.9 |
 
 Streaming export used similar memory at both sizes. Restore RSS grew
 with the payload even with bounded input buffering. These runs cover
 unindexed local files and do not set a process memory bound.
 
 A second 512 MiB run set `ANTFLY_LITE_RESTORE_LOW_MEMORY=1` and
-`ANTFLY_LITE_RESTORE_PROFILE=1`. All eight recovered databases passed
-the same checks. Across the four encrypted imports, peak RSS was about
-49 MiB after generation preparation and 433–436 MiB after primary
-staging, before index activation. Median peak RSS for the full imports
-was 440 MiB for AES and 438 MiB for XChaCha. Primary staging accounted for
-most of the memory on that build.
+`ANTFLY_LITE_RESTORE_PROFILE=1`. The median peak RSS for AES was
+440 MiB. Most of the memory was consumed during primary staging,
+before index activation.
 
 Lite now uses physical page writes for isolated, synchronous restore
 batches of at least one MiB in an unpublished generation. This avoids
@@ -1006,7 +1028,7 @@ them into the file. Page encryption, durability, and publication checks
 still apply. Ordinary writes and smaller batches keep their usual path.
 
 The same benchmark on stripped ReleaseFast library `1226cbf47ac7` added
-a 1 GiB case. All 24 recoveries passed row comparison and a separate
+a 1 GiB case. Recovery included row comparison and a separate
 Lite integrity check after reopening without the archive. These medians
 include two runs per method at each size. The table omits the buffered
 export control because its restore uses the same AFB reader.
@@ -1015,17 +1037,13 @@ export control because its restore uses the same AFB reader.
 |---:|---|---:|---:|---:|---:|
 | 128 | AFB streaming | 111.8 | 261.9 | 133.7 | 139.2 |
 | 128 | AFE AES-256-GCM | 111.7 | 112.2 | 136.0 | 141.0 |
-| 128 | AFE XChaCha20-Poly1305 | 112.5 | 86.7 | 136.6 | 141.0 |
 | 512 | AFB streaming | 111.3 | 231.4 | 181.9 | 556.2 |
 | 512 | AFE AES-256-GCM | 112.2 | 98.8 | 184.5 | 562.5 |
-| 512 | AFE XChaCha20-Poly1305 | 112.2 | 89.2 | 176.8 | 562.6 |
 | 1024 | AFB streaming | 112.1 | 319.6 | 252.3 | 1126.9 |
 | 1024 | AFE AES-256-GCM | 112.2 | 106.3 | 255.5 | 1135.7 |
-| 1024 | AFE XChaCha20-Poly1305 | 112.0 | 94.8 | 246.5 | 1135.7 |
 
-At 512 MiB, median AES restore peak RSS fell from 465 to 185 MiB and
-XChaCha from 465 to 177 MiB. The larger file is a tradeoff. The
-encrypted destinations occupied about 563 MiB, compared with about
+At 512 MiB, median AES restore peak RSS fell from 465 to 185 MiB.
+The encrypted destinations occupied about 563 MiB, compared with about
 541 MiB at the close of staging in the earlier profiled run. Restore
 RSS still grows with the file. The trials were local, with a warm OS
 cache possible and no secondary indexes.
@@ -1047,8 +1065,8 @@ SQL records, and index and enrichment recovery in Lite and directory storage.
 Go, Rust and Node each restored an encrypted archive through the public SDK.
 
 The macOS arm64 Python SDK with native library SHA-256 prefix
-`386ee4d3cfc7` passed both AES-256-GCM and XChaCha20-Poly1305
-multi-table archive cases. For each suite, full and selected-table
+`386ee4d3cfc7` passed the AES-256-GCM multi-table archive cases.
+Full and selected-table
 restores withheld table publication after missing or wrong keys, body or
 terminator tampering, truncation, or trailing data. After deleting the
 source database, all archive copies and the archive key, the restored
@@ -1056,11 +1074,11 @@ files cold-opened under the destination key and returned their document
 and relational rows.
 [Python SDK archive test](../py/packages/embedded/tests/test_file_encryption.py)
 
-The current stripped macOS arm64 library at SHA-256 prefix `901a0c43ccc8`
+The earlier stripped macOS arm64 library at SHA-256 prefix `901a0c43ccc8`
 passed 12 Python archive and index cases, two focused Go cases, two
 focused Rust cases and three Node storage cases. For managed archives,
-both outer ciphers carried protected document and relational tables with
-different file ciphers. A missing or wrong archive, file, or field key
+the tests included protected document and relational tables.
+A missing or wrong archive, file, or field key
 blocked publication. A selected table restored after its former file
 and field wrapping keys were removed. Cold reads used the mounted table
 keys and current grants with the transport archive and key absent.
@@ -1086,7 +1104,6 @@ legacy namespace headers before publication.
 [Identity reassignment tests](pkg/antfly-embedded/src/storage/db/doc_identity.zig)
 [Embedded database restore](CAPI.md#encrypted-lite-connections) ·
 [Restore benchmark](../scripts/bench/embedded_archive_restore.py)
-
 
 Three macOS ARM64 Debug trials per importer restored each fixture under an
 independent key. The benchmark times destination creation, restore and close,
@@ -1911,7 +1928,7 @@ batches with 4 KiB beyond one value for bookkeeping. Another case supplies
 a 1 GiB length but ends the authenticated input early. It fails within a
 2 MiB reader budget. These are reader limits, not process RSS limits.
 The Python tests cover damaged and truncated archives with values larger
-than the staging batch under both archive ciphers and check the unchanged
+than the staging batch and check the unchanged
 destination bytes before retrying with the intact archive.
 
 The [benchmark](../scripts/bench/embedded_archive_restore.py) used
@@ -2300,41 +2317,13 @@ enabled, five ten-second trials at each of two and four writers passed the
 read-only integrity check and recovered each worker's final write. These
 trials used the default full-text index. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
 
-Two macOS arm64 CLI builds with file encryption handed an encrypted file
-back and forth across new processes. Both read a 96 KiB value, the database
-after compaction, and a physical snapshot taken before the update. A build
-predating file encryption could write an ordinary file. Its read, write and
-compaction attempts on the protected file failed and preserved the complete
-file digest. To repeat these checks, supply the current CLI in `ANTFLY_BIN`,
-an earlier encryption-capable CLI in `ANTFLY_PREVIOUS_ENCRYPTED_LITE_BIN` and
-the pre-encryption CLI in `ANTFLY_PRE_ENCRYPTION_LITE_BIN`.
-[CLI upgrade tests](e2e/antfly/test_encrypted_volume_recovery.py)
+The [CLI upgrade test](e2e/antfly/test_encrypted_volume_recovery.py)
+uses `ANTFLY_BIN` and a released plaintext-only CLI in
+`ANTFLY_PRE_ENCRYPTION_LITE_BIN`. The earlier CLI must be able to
+write an ordinary database and refuse to read, modify or compact a
+protected file without changing its digest.
 
-The mixed-build test also exchanged encrypted portable backups between
-the macOS arm64 packages with SHA-256 prefixes `1bec30d3dbc3` and
-`8c66f9f8754f`. Each reader restored the other build's archive into a
-Lite file with an independent key and recovered every row. Restore
-without the matching archive key left the target unpublished. Both
-archives and restored files passed the plaintext marker check, and
-the restore scratch directory was empty afterward.
-
-The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
-completed the same cold handoff and two-way archive recovery with
-package `20d6d198278e`. The same run passed the archive and Lite writer
-cipher policy tests, including reopening historical ciphertext. The
-three cases passed in 12.05 seconds.
-
-The contention benchmark accepts `--previous-library PATH` with at least two
-workers. The older build seeds the file, alternating workers load each build
-and both builds verify the last acknowledged value for every written key
-after all writers close. Four five-second trials with two or four concurrent
-writers, synchronous commits and the default text index passed on macOS
-arm64. The two libraries (SHA-256 prefixes `3df91c1464e2` and `83b8b0ed5df6`)
-each verified 256 final values in both two-writer trials and 421 and 512 in the four-writer trials.
-These runs used development builds with the same encrypted file format.
-[Mixed-build benchmark](../scripts/bench/lite_contention.py)
-
-Four additional pairs on the same macOS arm64 debug library used four
+Four additional pairs on a macOS arm64 debug library used four
 writers with encryption and the default full-text index. Each ten-second
 trial used a fresh file and the order of the two modes alternated. All eight
 files passed cold verification. Other builds were active on the host.
@@ -2496,9 +2485,8 @@ The LinuxKit ARM64 ReleaseFast package at `71a639af0cb5` with the
 portable Lite private staging fix (`06e6e6d283`) was built with
 `-Dstrip=true`. Its SHA-256 was
 `a9097436c41b35896631b21e5ec9aba94102310f1fb2c8e75c0ed664f974a4ab`.
-Three packaged tests passed in 6.14 seconds. They exercised backup and
-Lite write cipher changes with historical reads, retrying a damaged
-portable archive at the same Lite destination, and restoring a
+The package exercised retrying a damaged portable archive at the same
+Lite destination and restoring a
 portable table on the server without plaintext scratch.
 [Portable recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
@@ -2628,10 +2616,7 @@ writer key. Inspecting a physical copy containing 128 documents used one
 unwrap and reported the ARN that opened the file after the keyring's active
 ARN changed. A denied unwrap produced an incomplete report. The packaged
 CLI verified and rotated both native and portable copies with three separate
-key ARNs. The AES profile drill rewrapped a legacy AFSE archive envelope
-with one decrypt and one encrypt call, preserved the encrypted archive frames
-byte for byte, and restored the row with the recovery identity after the
-fixture denied both original keys.
+key ARNs.
 [SDK and packaged directory tests](../py/packages/embedded/tests/test_kms_encryption.py)
 
 The stripped macOS arm64 CLI `3441d63ba31b` verified and restored a
@@ -2803,8 +2788,8 @@ with SHA-256 prefix `20d6d198278e`, using OpenSSL 3.5.9.
 [Hosted signer test](e2e/antfly/test_hosted_backup_signers.py)
 
 The stripped macOS arm64 Debug CLI `fe7d33b1ec79` passed the hosted
-metadata drill with distinct row values before and after the switch to
-AES-256-GCM. With both signers offline and the writer pinned to generation
+metadata drill with distinct row values before and after key rotation.
+With both signers offline and the writer pinned to generation
 2, the generation 2 verifier rejected the generation 1 archive before
 job creation. The test explicitly configured the original generation 1
 verifier for recovery and repeated the same request. It did not lower the
@@ -2860,9 +2845,8 @@ object count and time bounds on the server job.
 Both coordinator tests required complete manifest and blob coverage and
 native key descriptors on an independent retention copy. The data
 coordinator retained one generation. The metadata coordinator retained
-two signed generations across a catalog and shard wrapping key rotation
-and an archive cipher cutover. The original generation still required
-the retiring shard key. The AES-256-GCM generation used the new keys.
+two signed generations across a catalog and shard wrapping key rotation.
+The original generation still required the retiring shard key.
 Each generation recovered on a fresh cluster with only its audited
 wrapping keys. The version 3 archive-only retirement CLI reconciled
 both cold reads and emitted a dependency manifest linking each restore
@@ -2921,7 +2905,8 @@ a ref. Use the same launch policy when replacing a coordinator.
 
 To fence a restored signer configuration during rotation, set
 `ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY` to the absolute path to
-the active verifier policy on each coordinator. Provision this file
+the [version 2 publication policy](#canonical-encrypted-formats) on each
+coordinator. Provision this file
 independently of the signer configuration. The setting requires signing
 and binds fresh native backups to the exact repository ID, policy
 generation and both verifier fingerprints. A coordinator with a stale
@@ -3216,20 +3201,9 @@ migration and job inspection to eleven KMS requests per portable export
 and ten per direct Lite input. File inventory is measured separately.
 Hosted KMS and rolling upgrades require independent evidence.
 
-A repeat of all 40 cases on the same binaries retained the metadata
-coordinator's `signed_recovery` measurements. Publication took 17.513 s
-from the AES cipher policy change. The first verified read took 25.945 s
-from that change, including 6.717 s from the restore request. A separate
-cold restart with the backup repository detached took 12.927 s through
-verification of the historical and current restores on all data endpoints.
-The trial ran on a shared machine and includes injected signer failures.
-These times describe the small recovery fixture and do not predict a
-production recovery time.
-
 These are loopback results with a synthetic KMS. A hosted deployment needs
 separate evidence for its service identities, intermediaries and retained
-copies. The pinned released writer covers plaintext lake upgrades. It does
-not exercise the optional pre-rewrap embedded writer case.
+copies. The pinned released writer covers plaintext lake upgrades.
 
 The extended local run passed all 32 cases on macOS arm64 with stripped
 Debug CLI `24e714692540`, released v0.3.10 writer `158465942293`,
@@ -4045,8 +4019,7 @@ group rejects delayed or missing policy revisions after observing a
 strict revision. Once activated, the countersignature on each live
 checkpoint offer and rotation readiness vote also covers the policy
 revision. A vote or offer from an earlier revision fails even if both
-physical roots and keys are unchanged. Upgrade peers together if they
-already enforce a strict policy from an earlier PR build. Before activation
+physical roots and keys are unchanged. Before activation
 the signed fields are unchanged. This change leaves retained proof formats
 and historical verification unchanged.
 Compatibility with an older catalog requires a
@@ -4196,149 +4169,51 @@ point. Test that restoring an older catalog cannot lower the live cluster's
 minimum algorithm for new admissions, then validate the restored data with
 the configured key provider before publishing it.
 
-CNSA 2.0 specifies AES-256 for symmetric encryption. Portable backup
-archives can use AES-256-GCM when created with `antfly backup encrypt`
-or exported with `antfly backup --out` and a keyring. Set
-`--cipher aes256-gcm` to select version 2. Version 1 uses
-XChaCha20-Poly1305 and remains the default for compatibility. Update
-recovery readers before creating version 2 archives. The backup stream
-authenticates the format version, frame positions, manifest and
-terminator. It derives a fresh AES key for each group of 4,096 frames
-from the wrapped stream key using HKDF-SHA-384.
+#### Canonical encrypted formats
 
-Set `ANTFLY_BACKUP_WRITE_CIPHER` on each writer to require the enrolled AFE
-payload cipher. With `aes256-gcm` enrolled, new archives that omit the cipher
-use AES-256-GCM. An explicit XChaCha20 selection and a rewrap or rekey that
-would write XChaCha20 ciphertext fail before publication. Verification and
-restore still accept the authenticated historical format. Use explicit
-`rekey --cipher aes256-gcm` to migrate a historical archive. Install the policy
-on all coordinators, shard owners, backup tools and embedded writer processes.
-Coordinators check the suite declaration as each shard transfer starts and
-require a matching ciphertext digest before publication. When a producer
-uses the previous suite, the coordinator can stop the transfer and try
-another eligible replica from the same route.
+The [portable archive codec](pkg/antfly-embedded/src/storage/encrypted_backup.zig)
+accepts one encrypted stream format. The AFE prefix contains the
+little-endian suite identifier `2` for AES-256-GCM. Readers reject other
+identifiers before unwrapping the stream key. The stream authenticates
+its prefix, frame positions, manifest and terminator. HKDF-SHA-384
+derives a new AES key from the wrapped stream key every 4,096 frames.
+The `--cipher` flag and `ANTFLY_BACKUP_WRITE_CIPHER` accept `aes256-gcm`.
+Neither is needed to select the default.
 
-The macOS arm64 package with SHA-256 prefix `a70ef1368259` passed
-the hosted mixed-writer drill. AES-enrolled metadata refused a backup
-while its data voters still wrote XChaCha20-Poly1305. After the voters
-restarted under the new policy, the coordinator published a dual-signed
-backup with authenticated AES-GCM catalog and shard objects. Recovery
-under the new writer policy still accepted the historical signed backup.
-[Packaged mixed-writer test](e2e/antfly/test_hosted_backup_signers.py)
+For hosted native backups, keep the deployment-owned file named by
+`ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY` outside the data,
+repository and restore paths. Copy the signer policy to that path,
+set `version` to `2` and add `"write_cipher": "aes256-gcm"`. Keep
+the repository ID, signer generation and verifier keys unchanged.
+Publication requires version 2 when this policy is configured. The
+separate signer and restore verifier files use version 1. The coordinator
+checks the cipher prefix on every shard download and verifies the
+ciphertext digest before publication.
 
-Older writers need their repository write permissions withdrawn before cutover.
-The policy covers AFE payloads. Lite pages, directory primaries and external
-key wrapping have their own cipher controls.
+The [hosted drill](e2e/antfly/test_hosted_backup_signers.py) rotates
+the catalog and shard wrapping keys, times signed publication and
+verified restore, and checks recovery with both signers offline. The
+loopback KMS failure case requires the selected wrapper to fail closed
+without a signature request or published backup ref. Rerun these checks
+with the release package. Qualify live KMS and IAM separately.
 
-For hosted native backups, provision the file named by
-`ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY` from the deployment control
-plane. Keep it outside the data, repository and restore configuration
-paths. To enroll a cipher, copy the current signer policy to that
-independently managed path, set its `version` to `2`, and add
-`"write_cipher": "aes256-gcm"`. Keep the same repository ID, signer
-generation and verifier keys. Signer and recovery verifier files remain
-version 1. A version 2 publication policy requires a supported cipher.
-
-Quiesce earlier writers and withdraw their repository write permissions.
-Then replace the policy file atomically and restart every process that
-coordinates or captures native backups under the new policy. A coordinator using
-the enrolled policy refuses shard captures in the withdrawn suite. An
-absent process cipher setting uses the enrolled value, and a conflicting
-one prevents publication. Both encrypted catalog and shard writes use
-the enrolled cipher. Historical reads use their original recovery policy.
-Measure from activation to the first verified replacement restore. Record
-when the new repository ref is published and when an isolated restore
-under the new suite serves the recovered data with both signers offline.
-The packaged drill restores to a new destination with its own key and
-retains the original generation for a separate historical recovery.
-It also directs the selected catalog wrapper to a loopback KMS endpoint
-that returns HTTP 503. The previous local wrapping key remains available
-in the keyring. The test requires one KMS Encrypt request, no manifest
-signature request and no published backup ref. Run live KMS and IAM
-recovery checks separately with the deployed writer and recovery identities.
-
-The stripped macOS arm64 package with SHA-256 prefix `bc184f3f6b8d`
-passed the hosted cutover. It refused a conflicting process setting and
-captures from voters still using the previous suite. The first signed
-AES backup was published in 18.915 seconds. Its verified recovery took
-30.886 seconds from activation, including the induced signer and KMS
-outages. The same run recovered the historical signed backup and rejected
-damage to either required signature before creating a restore job.
-[Hosted backup qualification](e2e/antfly/test_hosted_backup_signers.py)
-
-The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
-passed five recovery regressions in 150.74 seconds. Both hosted
-backup roles completed dual-signature recovery. The suite also verified
-predecessor startup refusal, six-process wrapping-key rotation and
-portable restore with scratch unavailable.
-[Rotation test](e2e/antfly/test_managed_enrollment.py) ·
-[Portable restore test](e2e/antfly/test_encrypted_volume_recovery.py)
-
-The predecessor macOS arm64 package with SHA-256 prefix `20d6d198278e`
-opened its metadata API with a version 1 policy. When launched with the
-same signer keys and a version 2 AES policy, it exited with
-`InvalidBackupAttestationPolicy` before opening the API, even with the
-old XChaCha20 write setting present. This covers predecessors that
-already validate the required policy file. Repository permissions must
-also fence writers that can launch without that file.
-Set `ANTFLY_PRE_BACKUP_CIPHER_POLICY_BIN` to a pinned predecessor package
-when running the hosted backup signer tests to repeat this startup check.
-[Hosted backup qualification](e2e/antfly/test_hosted_backup_signers.py)
-
-The macOS arm64 package with SHA-256 prefix `b68bd3438052` passed the
-CLI cutover test. It recovered an older XChaCha20 archive, rejected outputs
-that would use the withdrawn suite and verified the new and migrated
-AES-256-GCM archives. An invalid policy also prevented publication.
-
-The macOS arm64 package with SHA-256 prefix `20d6d198278e` passed the
-archive and Lite cipher cutover tests and a server restore with scratch
-unavailable. A cold restore of the migrated AES-256-GCM archive used an
-independent Lite file key after removal of the source database, earlier
-archive and original keys. The old archive key failed verification, and
-a modified terminal tag left the destination unpublished. The restored
-row remained readable after the migrated archive and its key were removed.
-[Cold recovery tests](e2e/antfly/test_encrypted_volume_recovery.py)
-
-To migrate retained ciphertext without writing a plaintext archive, use
-`antfly backup rekey` with the target cipher. An ordinary rekey preserves
-the input cipher. Rewrap preserves both the cipher and the encrypted
-frames. Verify the migrated archive, check the reported `cipher`, and
-run a recovery drill before retiring the earlier copy or key.
+To rotate a portable stream key without writing a plaintext archive, use
+`backup rekey`. To replace only the wrapping key and preserve the encrypted
+frames, use `backup rewrap`. Verify the output and recover it in isolation
+before retiring an original key. Retained copies still need their own keys.
 
 ```sh
-antfly backup rekey --input old.afe --out migrated.afe \
-  --keyring old.json --new-keyring recovery.json --cipher aes256-gcm
-antfly backup verify --input migrated.afe --keyring recovery.json
+antfly backup rekey --input old.afe --out rotated.afe \
+  --keyring old.json --new-keyring recovery.json
+antfly backup verify --input rotated.afe --keyring recovery.json
 ```
 
-A macOS CLI recovery drill rekeyed an archive to AES-256-GCM, removed the
-source database and original keys, and restored the retained archive under
-an independent Lite file key. Verification rejected the old archive key.
-Changing the archive's terminal tag left the restore target unpublished.
-Recovery succeeded with a regular file supplied as the staging directory.
-
-Lite supports an AES-256-GCM file profile for pages, checkpoint metadata,
-redo records and redo frontiers. Every write uses a fresh 192-bit random
-salt and derives a record key with HKDF-SHA-384. The authenticated key
-envelope identifies the suite. The container marker remains recognizable
-to older recovery tools, which reject the unfamiliar key envelope.
-The default remains XChaCha20-Poly1305. Upgrade the Lite and recovery
-binaries before creating or migrating a file to `aes256-gcm`.
-
-Set `ANTFLY_LITE_WRITE_CIPHER` to require the selected cipher for new
-encrypted Lite files, writable mounts and physical copies. Read-only
-mounts and inspection can still authenticate historical files. Migrate
-a historical file with an explicit `lite rekey --cipher` to a fresh path
-before restarting its writer under the new policy. Physical snapshots and
-rewraps preserve the source cipher, so their output must already satisfy
-the policy. This setting applies to encrypted Lite files. Cleanup and
-retirement of the retained original remain separate operations.
-
-The macOS arm64 package with SHA-256 prefix `059c164e36b6` passed the
-Lite writer cutover. It read an authenticated historical file and rejected
-incompatible writer opens, snapshots and rewraps. An explicit rekey
-preserved the row and let the successor accept writes under AES-256-GCM.
-[Packaged recovery case](e2e/antfly/test_encrypted_volume_recovery.py)
+Encrypted Lite pages, checkpoint metadata, redo records and redo frontiers
+use AES-256-GCM. Each write uses a fresh 192-bit random salt and derives a
+record key with HKDF-SHA-384. The authenticated file-key envelope identifies
+the suite. `ANTFLY_LITE_WRITE_CIPHER` accepts `aes256-gcm`. A physical copy
+preserves the page encryption. A rekey creates a new encrypted generation.
+[Cold recovery tests](e2e/antfly/test_encrypted_volume_recovery.py)
 
 ```sh
 antfly lite --file-keyring data-keys.json init data.aflite --cipher aes256-gcm
@@ -4351,9 +4226,7 @@ Export directly from Lite with `lite backup --cipher aes256-gcm` and an
 archive keyring. On portable restore or import, use `--cipher aes256-gcm`
 to select the destination file cipher and mount its `--file-keyring`. The
 archive's `--keyring` independently authenticates the backup. Replacing
-an encrypted destination preserves its enrolled key and cipher. An explicit
-suite must match that destination. Physical Lite copies preserve the source
-suite and use `rekey` for a cipher change.
+an encrypted destination preserves its enrolled key and cipher.
 
 ```sh
 antfly lite --file-keyring data-keys.json backup data.aflite \
@@ -4365,7 +4238,7 @@ antfly lite --file-keyring data-keys.json restore retained.afe \
 Embedded Zig callers can set `Connection.Options.file_cipher` to
 `.aes256_gcm` to select it on creation and require that suite when
 opening an existing file. Stable snapshots preserve the file suite.
-Rekey can change the suite by writing a new encrypted generation.
+Rekey creates a new file key.
 
 For new named protected document and relational tables in an embedded
 directory, include `"file_cipher": "aes256-gcm"` in the options passed
@@ -4373,8 +4246,7 @@ to `configure_protected_tables` or `antfly_db_set_protected_table_authority`
 before enrollment. The table catalog pins the suite, and each open verifies
 it against the authenticated Lite file envelope. File wrapping-key rotation,
 field data-key replacement, and portable backup and restore preserve that
-suite. Changing the mount option selects the suite for subsequent
-enrollments. Upgrade embedded readers and recovery tools before selecting it.
+suite.
 
 For a new clustered protected document or relational table, add
 `"file_cipher": "aes256-gcm"` to the JSON in
@@ -4383,9 +4255,7 @@ The committed enrollment includes the suite in its policy digest, which
 binds the authorized file and replica checkpoint identities. Each data
 owner creates and opens the Lite primary with the enrolled suite.
 Checkpoint recovery writes the recipient's primary with the same suite
-and fresh keys. Upgrade metadata, data nodes, and recovery readers before
-creating a table with this option. Metadata requires decoder protocol 286
-for the reservation. Existing enrollments retain their original format.
+and fresh keys. Metadata requires decoder protocol 286 for the reservation.
 
 The packaged document test rejected enrollment with a protocol-285 metadata
 voter and succeeded after that voter upgraded. The relational test recovered
@@ -4396,62 +4266,26 @@ mutation receipts. The tests also checked all voter roots for the test
 values in raw and base64 form.
 [Clustered enrollment and recovery tests](e2e/antfly/test_managed_enrollment.py)
 
-Set `ANTFLY_LSM_WAL_CIPHER=aes256-gcm` on a process that mounts managed
-encrypted directories. The managed directory API also accepts
-`.wal_cipher = .aes256_gcm`. The setting selects version 3 records for
-state and changefeed WAL and the protected vector and posting streams
-that use the same framing. Readers authenticate each record's
-version and position, so older XChaCha20-Poly1305 records and new AES
-records can share a segment during migration. The AES record key comes
-from HKDF-SHA-384 and a fresh random value, with distinct nonces for the
-header and body.
+Managed directories use AES-256-GCM for encrypted state and changefeed
+WAL records, protected vector and posting streams, sorted runs, live
+manifest checkpoints and journal edits. WAL authentication binds the
+record position and version. HKDF-SHA-384 and fresh random input derive
+the record key. The header and body use distinct nonces.
 
-The same profile selects AES-256-GCM for new sorted runs, live manifest
-checkpoint pages and journal edits. A manifest journal can contain both
-edit formats. Managed native checkpoints use artifact version 6 with
-an authenticated AES-256-GCM manifest. Native backup restore, checkpoint
-transfer between store owners and Raft snapshot extraction accept
-managed versions 5 and 6. AES-protected index LSM checkpoints inherit
-their parent directory's cipher and use artifact version 7. Their
-manifests are authenticated by the derived index key, and recovery
-obtains that key from the parent directory. Version 7 requires an
-upgraded reader, which also reads earlier XChaCha20-Poly1305 checkpoints.
-
-Upgrade directory readers, recovery tools and Raft peers before enabling
-this profile. Selecting `xchacha20-poly1305` changes subsequent WAL and
-manifest writes. Keep upgraded readers while any AES WAL, manifest
-edits or version 6 or 7 checkpoints remain in use or are retained for recovery.
-
-To require AES-256-GCM for a fresh managed directory, set
-`ANTFLY_LSM_REQUIRED_WAL_CIPHER=aes256-gcm` or supply
-`.required_wal_cipher = .aes256_gcm` in its managed options. The new
-directory binds the suite in its authenticated key envelope and its
-durable WAL protection marker. Future writable mounts enforce that suite
-with or without the original process setting. Rewrapping preserves the
-enrollment. Cross-owner physical checkpoint transfer inherits the source
-enrollment when the destination has no explicit requirement. Upgrade all
-readers before creating an enrolled directory because the envelope has a
-new payload length.
-
-With the process requirement set, an unenrolled directory can still be
-opened read-only. To cut over a live directory, restore into a fresh
-owner with the required suite, verify its rows and indexes, then switch
-writers. Keep the old directory and its historical keys available for
-the retention window. The selected cipher covers the formats driven by
-the directory WAL profile described above. The envelope's requirement
-records writer policy. A retained directory's cipher inventory still
-requires evidence from its actual files.
+The optional `ANTFLY_LSM_WAL_CIPHER` and
+`ANTFLY_LSM_REQUIRED_WAL_CIPHER` settings accept `aes256-gcm`.
+Inventory actual retained files independently of the current writer
+configuration. Managed primary checkpoints use version 6. Protected
+index LSM checkpoints use version 7 and authenticate their manifests
+with a key derived from the parent directory.
 
 The sealed primary checkpoint verifier authenticates the encrypted
 manifest and each run page while hashing the ciphertext. The retention
 audit compares the resulting digest to the trusted catalog entry and
-reports how many immutable runs use each cipher. This works with
-checkpoints containing both AES-GCM and earlier ChaCha20 runs.
-The macOS arm64 package with SHA-256 prefix `bb3fa117fcd0` built the
-checkpoint verifier and exposed it in the packaged storage CLI.
+reports the AES-GCM run count.
 [Retained checkpoint audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
-After an in-place profile change, audit every retained main and changefeed
+Before retiring keys, audit every retained main and changefeed
 WAL segment from an immutable copy. The verifier identifies the
 authenticated cipher of each record and includes frames older than the
 replay checkpoint. It checks the original ciphertext and rejects a
@@ -4469,8 +4303,7 @@ The required AES-GCM writer profile also applies to new protected
 full-text segments, LEANN graph files, exact-vector blocks and HBC posting
 segments. Their independent retention evidence binds the artifact ID and
 its logical index name or shard to the ciphertext and owner envelope.
-Readers can still authenticate older protected pages under their original
-cipher. A native test verified AES-GCM output and rejected a mismatched
+A native test verified AES-GCM output and rejected a mismatched
 index name or shard in all four formats.
 [Retained index artifact audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
@@ -4500,23 +4333,13 @@ The source-vector checkpoint receipt, location directory and garbage
 collection deadline also have per-file retention evidence. Their
 original control names select the keys used to authenticate them.
 
-For a local hex-key entry in a mounted keyring, set
-`"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and
-the AFSE records they seal. The local wrapper derives a one-time AES
-key from a fresh 24-byte salt and the configured wrapping key using
-HKDF-SHA-384. AFSE v2 uses AES-256-GCM with a fresh record data key and
-authenticates the full header. The setting also accepts
-`"xchacha20-poly1305"`, which is the default when omitted. The same
-setting on an AWS KMS entry selects the AFSE payload cipher. KMS
+Local hex-key entries in mounted keyrings default to AES-256-GCM.
+The optional `"cipher": "aes256-gcm"` setting makes this explicit.
+Local key wrapping derives a one-time AES key from a fresh 24-byte
+salt and the configured wrapping key using HKDF-SHA-384. AFSE v2
+uses a fresh record data key and authenticates the full header.
+On AWS KMS entries, this setting governs the AFSE payload. KMS
 applies its own wrapping algorithm to the envelope key.
-
-Upgrade readers before adding the new field to a shared keyring or
-publishing an AFSE v2 record. Upgraded readers use the on-disk format
-and can read either generation with the appropriate key. Rewrap a
-portable archive with an AES local recovery key to replace its key
-envelope while preserving the encrypted frames. Rewrap a Lite file or
-managed directory using the corresponding rotation procedure. Any
-retained original still needs its original wrapping key.
 
 Qualify the selected ciphers across all required storage and wrapping
 paths for a CNSA 2.0 deployment, including volume and backup providers,
@@ -4628,20 +4451,13 @@ antfly lite --file-keyring db-keys.json backup patients.aflite --out patients.af
 antfly lite --file-keyring recovery-db-keys.json restore patients.afe --out recovered.aflite --keyring backup-keys.json
 ```
 
-To inspect the closed database, run `antfly backup inspect --input patients.aflite --file-keyring db-keys.json --staging-dir /encrypted/recovery`. A complete inspection records the authenticated file ID, wrapping key ID, page cipher (`cipher`) and file-key envelope cipher (`envelope_cipher`) under `source.file_protection`, alongside the digest of the exact physical copy. A physical Lite cipher retirement audit requires both suites, which can differ after rewrap. Retain this report with the backup version. Without the file keyring, inspection reports `file_key_required` and leaves the inventory incomplete.
-
-The [mixed-cipher retirement drill](e2e/antfly/test_encrypted_volume_recovery.py)
-passed on macOS with stripped Debug CLI `c17a3dc701fe`. It rewrapped an
-XChaCha20-Poly1305 file with an AES-256-GCM envelope, removed the original
-file and keyring, and read the document with the recovery key. Separate
-retirement checks identified both suites. This evidence covers physical
-Lite copies.
+To inspect the closed database, run `antfly backup inspect --input patients.aflite --file-keyring db-keys.json --staging-dir /encrypted/recovery`. A complete inspection records the authenticated file ID, wrapping key ID, page cipher (`cipher`) and file-key envelope cipher (`envelope_cipher`) under `source.file_protection`, alongside the digest of the exact physical copy. A physical Lite retirement audit checks both fields. Retain this report with the backup version. Without the file keyring, inspection reports `file_key_required` and leaves the inventory incomplete.
 
 For portable AFE backups, `backup verify` reports the frame suite in
 `cipher` and the authenticated key-envelope suite in `envelope_cipher`.
 Both come from the same archive open. Rewrapping can preserve the stream
 ID and all frames while changing the envelope. Reconcile reports for
-identical ciphertext digests and retain both suites in retirement checks
+identical ciphertext digests and retain both fields in retirement checks
 for local copies, native repository members, S3 versions and GCS generations.
 
 For a signed native repository, local and fleet retirement audits treat
@@ -4660,7 +4476,6 @@ envelope needs the key or verification is incomplete. Account separately
 for managed-field keys inside a restored backup and for volume or
 object-store snapshot keys.
 [Retention inventory and command](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
-
 
 The packaged CLI at `5bd86ccf7a` passed a cold restore with these three credentials on macOS. After removing the writer key and original database, a separate process recovered the document from the archive. After removing the archive and archive key, another process opened the new database with its recovery file keyring. [CLI recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
 
@@ -4756,7 +4571,7 @@ on a primary-only directory, split keys, source vector replacement and
 native checkpoint recovery. These scope checks do not establish byte
 coverage for every artifact. The macOS arm64 CLI `bad287d1ee05` passed
 six Lite checks covering independent keys, legacy wide keys, AFB and
-AFE restore, historical cipher reads and deferred index reopen.
+AFE restore, and deferred index reopen.
 
 A durable [change journal](pkg/antfly-embedded/src/storage/db/derived/change_journal.zig)
 inherits the mounted LSM primary's protection unless the owner supplies
@@ -4806,7 +4621,7 @@ arbitrary helper calls or prove what reached disk. Physical spill tests
 check the stored bytes.
 
 [Authenticated scratch](lib/platform/src/scratch.zig) owns disposable
-XChaCha20-Poly1305 keys, nonces and authentication tags. Choose the API
+AES-256-GCM keys, nonces and authentication tags. Choose the API
 by access pattern. None of these interfaces accepts a plaintext switch.
 
 | Access pattern | Platform API | Resource accounting |
@@ -4948,7 +4763,7 @@ inherit the primary mount's directory policy. A protected donor seals
 `source.afb2` in 64 KiB blocks. The receiver writes `source.receiving`
 under its own directory key. Each file binds a random generation and the
 source pin. Logical offsets and the source certificate stay stable across
-different replica keys and cipher suites. Transfers still need authenticated
+different replica keys. Transfers still need authenticated
 transport because the wire carries logical archive bytes.
 
 Verification cursors and indexes use the artifact cipher. The reader
@@ -5180,8 +4995,9 @@ The cache creates a private `encrypted-v1` subdirectory. It acquires
 the owner lock there and opens [one envelope](pkg/antfly-embedded/src/common/lake_cache_key.zig)
 bound to the canonical path. The mounted key supplies separate keys for
 filenames, payloads and the restart inventory. The worker seals each
-queued range in place with XChaCha20-Poly1305 before opening a temporary
-file. Each range costs 48 bytes above its payload. The authenticated
+queued range in place with AES-256-GCM before opening a temporary
+file. Each range costs 56 bytes above its payload, including the eight-byte
+marker, 32-byte salt and 16-byte tag. The authenticated
 identity includes the full cache key. The filenames expose eviction
 priority and equality within this owner. File sizes, counts and timing
 remain visible. Keep the volume encrypted.
@@ -5237,25 +5053,18 @@ Include externally keyed readers in the
 The packaged standalone, Raft and QuePaxa cold restart tests check that
 the old wrapping key blocks retirement before rewrap, stale marker pins
 fail verification, and the replacement clears the old key while retaining
-the v1 payload cipher dependency.
+the AES-256-GCM payload dependency.
 
 [Cache startup and cold-read tests](pkg/antfly/src/api/lake_sql_integration_test.zig)
 
-Stripped Debug CLI `92c040e49b55` passed the standalone, Raft and
-QuePaxa [encrypted cache drills](e2e/antfly/test_lake_sql.py) on macOS
-arm64. Each clustered run used three metadata nodes and three readers
-with separate cache roots and keyrings on one host. After killing all
-processes, the test rewrapped each cache from XChaCha20-Poly1305 to
-AES-256-GCM, rejected its old ring and compared every cached range
-against its original ciphertext digest. The payload cipher stayed
-XChaCha20-Poly1305. After the artifact key was also rewrapped, each
-reader returned the original ranked results, recorded a disk hit and
-reported zero mapping hits. The external Parquet source stayed online.
+The [encrypted cache drills](e2e/antfly/test_lake_sql.py) cover standalone,
+Raft and QuePaxa. They check recovery after wrapping-key rotation, rejection
+of the old keyring, unchanged cached range digests and the returned rankings.
 
 The six [KMS cache rotation cases](e2e/antfly/README.md#strict-post-quantum-kms-recovery)
-passed on the same stripped Debug CLI in standalone, Raft and QuePaxa
-modes over HTTPS and strict hybrid TLS. Each clustered reader used a
-distinct KMS key. Denying Decrypt while allowing Encrypt left the old
+cover standalone, Raft and QuePaxa over HTTPS and strict hybrid TLS.
+An earlier run used a distinct KMS key for each reader. Denying
+Decrypt while allowing Encrypt left the old
 envelope intact. Denying Decrypt after rotation made the retirement
 audit return `unverified`. With access restored, the audit cleared the old
 local key and retained the payload cipher dependency.
@@ -6922,8 +6731,8 @@ public_row, private_columns = reports.get_columns(
 The embedded SDK recovery test accepts `ANTFLY_FIELD_REKEY_ROWS` to
 scale the migration. With native library `7f96ae34c2d9` on encrypted
 APFS, all five configurations passed at 4,096 rows each. They cover
-nested documents, one or two relational binary columns and both file
-cipher suites. Each case cancelled and resumed work, rejected an older
+nested documents and one or two relational binary columns. Each case
+cancelled and resumed work, rejected an older
 source image, finished in pages of at most 128 rows, then restored the
 successor with the new keys alone and checked every recovered value.
 The predecessor archive still required its original keys.
@@ -7691,7 +7500,7 @@ wide workload exercised spill and checked cleanup.
 Protected joins and ordered protected reads can use authenticated
 temporary files, including the result spool for paged delivery. The streaming and materialized executors both check the
 bound scans, including protected keys omitted from the output. Each
-logical run gets a fresh XChaCha20-Poly1305 key from the operating
+logical run gets a fresh AES-256-GCM key from the operating
 system. Only ciphertext reaches the unlinked file. The executor keeps
 the key, length, and current tag and counter for each 4 KiB page in
 memory, charged to the statement. A partial write authenticates the
@@ -8319,19 +8128,9 @@ committed under it. Before admitting a new conditional write on a legacy
 cohort, the leader collects a fresh proof from every enrolled voter and
 commits it separately. The new authenticated WAL versions fence readers
 that support the first downgrade guard but lack reaffirmation support.
-The mixed-package test gives the previous encrypted WAL reader the
-original wrapping key and checks that it can open the pre-activation WAL.
-It must reject both the new delta and the checkpoint after supersession,
-leave the encrypted WAL unchanged, and allow a current reader to reopen it.
-Set `ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN` to the previous
-`managed-raft-recovery-tests` driver to run these cases. Set
-`ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN` to a driver that supports conditional
-rows and the first WAL fence to test both reaffirmation formats. Set
-`ANTFLY_PRE_OPERATION_RAFT_TEST_BIN` to a reader that supports reaffirmation
-to test the operation-receipt delta and checkpoint. Set
-`ANTFLY_PRE_NO_MATCH_RAFT_TEST_BIN` to a reader that supports tracked writes
-to test the zero-row receipt delta and checkpoint.
-[Mixed-package WAL tests](e2e/antfly/test_managed_raft_upgrade.py)
+A reader that cannot interpret the committed operation must reject
+the delta and checkpoint, leave the WAL unchanged and allow a current
+reader to reopen it.
 
 A cold reopen checks the proof against the activation entry in the encrypted
 WAL. It rejects an apply projection older than the
@@ -8816,9 +8615,7 @@ key envelope so a different generation with the same file and wrapping
 key IDs fails verification. Use `version=None` for the original filename.
 Check independently retained copies before retiring a wrapping key.
 On macOS arm64, library SHA-256 prefix `e7ac60dd0572` rejected a substituted
-file with matching IDs, a symlink and unavailable historical keys. It also
-verified a predecessor created by library `3cf0cb5ce253` before file envelope
-digests were recorded, then appended and verified a fingerprinted cutover.
+file with matching IDs, a symlink and unavailable historical keys.
 The macOS arm64 embedded library with SHA-256 prefix `b520d5807ac2`
 passed the successive rewrap, cold reopen and data-key replacement archive
 tests. File rewrap recorded the field wrapper while its key was unavailable.
@@ -8835,9 +8632,7 @@ the same digest syncs an already absent path and returns `false`.
 Older inventory entries without envelope digests and untracked files
 require separate reconciliation. The macOS arm64 library with SHA-256
 prefix `a4050a16f2a2` passed the SDK remove-and-retry tests, including a
-retry after reopening. A catalog-upgrade drill kept a predecessor whose
-older record lacked an envelope digest and removed a newer recorded
-predecessor. The embedded Zig owner also supports writing a new standalone
+retry after reopening. The embedded Zig owner also supports writing a new standalone
 physical snapshot with `copyRewrappedFile`.
 [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
@@ -9153,8 +8948,7 @@ digests. A missing component prevents cipher clearance.
 Retained ordinary and physical Raft directories combine the wrapper
 inventory with authenticated WAL records, manifest frames and sorted
 runs in one directory walk. Physical generations include both primary
-wrappers and the managed field codec. Sealed manifests can require
-XChaCha20-Poly1305 even if all paged checkpoints use ChaCha20-Poly1305.
+wrappers and the managed field codec.
 Supply the historical manifest checkpoint path and sequence from the
 retention inventory to authenticate older generations. Missing sequences
 leave the scan incomplete for clearance. A known dependency still blocks
@@ -9283,9 +9077,7 @@ on the assumption that it failed.
 The stripped macOS arm64 CLI `68e01c452b85` passed the six-process
 wrapping-key rotation drill with the optional WAL cipher audit on the
 stopped ordinary replica and the installed generation. Both scans
-matched their pinned digests and WAL segment inventories. A stripped
-native test counted both AES-256-GCM and XChaCha20-Poly1305 records
-across the main and changefeed lanes and rejected a damaged frame.
+matched their pinned digests and WAL segment inventories.
 
 The macOS arm64 CLI `41d6cb7b58d3b` was built with `-Dstrip=true`
 and passed the six-process rotation drill in 40.51 seconds with both
@@ -9304,9 +9096,7 @@ rotation drill in 48.05 seconds with the sorted-run cipher audit
 enabled alongside the WAL and manifest audits. The stopped replica
 and installed generation matched their independently pinned digests
 and run inventories. Changing a ciphertext byte in an installed run
-failed authentication. The stripped native test also authenticated
-both AES-256-GCM and ChaCha20-Poly1305 runs and rejected a valid
-ciphertext file moved to a different run ID.
+failed authentication.
 
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
@@ -9507,9 +9297,8 @@ restored child files. It checks the archive frames and envelope plus each
 child's pages, Lite envelope, scoped file key record, field key record
 and field codec. The [SDK dependency report](CAPI.md) describes the
 selected generation. Both documents and relational columns require
-XChaCha20-Poly1305 for the value format, including after rewrapping
-the field key with AES. This reports a format requirement without
-scanning rows. Audit retained predecessors separately.
+AES-256-GCM for the value format. This reports a format requirement
+without scanning rows. Audit retained predecessors separately.
 
 For local and S3 `managed_afe` inventories, a `key_dependency_version`
 pin requires the archive stream descriptor and both descriptors for
@@ -9528,10 +9317,6 @@ omits the descriptors. An absent ID provides no evidence of agreement.
 Run the recovery worker with the matching Python SDK
 and native library before enabling the pin.
 
-An earlier macOS drill used the SDK library with
-SHA-256 prefix `9b3b513b1db4`. After deleting the source, the audit
-reported XChaCha20-Poly1305 in one historical child of an AES-256-GCM
-archive. It also authenticated the other child as AES-256-GCM.
 [Retained copy audit](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 ### PostgreSQL compatibility
@@ -11347,9 +11132,7 @@ directory for source row markers and use separate archive and destination
 keys. A logical restore rebuilds relational secondary indexes before
 publishing the destination. It discards relational index progress from
 older archive writers because that progress describes entries in the source
-store. AFB and AFE archives from the previous writer were cold-restored
-into both protected directory and encrypted Lite destinations and retained
-equality lookup and uniqueness enforcement.
+store.
 
 Quiesce writes to the source before taking the final migration archive.
 Export an existing embedded directory through a read-only database handle.
@@ -11807,8 +11590,7 @@ reopen and keep the key object alive until the backend closes. The WAL writer
 uses the resident subkey for each batch. Key-provider work belongs at open
 and rotation.
 
-State and changefeed records default to XChaCha20-Poly1305. Managed directory
-owners can select the [AES-256-GCM profile](#post-quantum-migration). Each append
+Protected state and changefeed records use AES-256-GCM. Each append
 uses fresh randomness, including a retry at a previously used offset. The
 authenticated header binds the store, stream, segment, offset and record type.
 Recovery authenticates the length and sequence before using either and checks
@@ -11843,7 +11625,7 @@ Released plaintext stores continue to use unsigned checkpoints.
 
 A protected directory's standalone native checkpoint seals its manifest
 under a distinct key derived from the WAL scope. Managed checkpoints use
-XChaCha20-Poly1305 in version 5 and AES-256-GCM in version 6. The manifest
+AES-256-GCM in version 6. The manifest
 covers the exported run list and its key bounds. Each capture uses fresh
 randomness. Copying the checkpoint or sealing it with hard links retains the
 same manifest bytes. Opening the cut requires the original table key and store ID.
@@ -11851,9 +11633,7 @@ A read-only open authenticates the manifest and checks that the cut has no
 mutable log. The first writable open authenticates the manifest before it
 creates the restored WAL's key verifier and segment index. The native backup
 inventory declares primary artifact version 1 for ordinary checkpoints and
-version 2 for WAL-only stores. Version 3 captured a primary with encrypted
-WAL and sorted runs. Version 4 additionally requires a writer that encrypts
-live manifest metadata on restore. Restore checks the declared version
+version 2 for WAL-only stores. Restore checks the declared version
 against the installed manifest header before opening the primary.
 [Native backup inventory](pkg/antfly-embedded/src/storage/db/native_backup.zig)
 
@@ -11861,8 +11641,8 @@ For a replacement of the same store, the checkpoint carries its existing WAL
 scope. For a WAL-only fork, the owner can call
 `NativeCheckpoint.rebindRestoredWal` on the pin before transport, supplying
 both source and destination scopes. It authenticates the original manifest
-and seals it for the new writer. Version 3 and 4 cuts require their original store
-and run keys. Rebinding it to another scope returns `LsmRunRekeyRequired`.
+and seals it for the new writer. Protected runs require their original
+store and run keys. Rebinding returns `LsmRunRekeyRequired`.
 Forking these checkpoints requires a run rewrite. Files outside the protected
 primary still require encrypted storage. The catalog must provision a new scope
 for each independently writable replica. An authenticated complete older cut
@@ -12347,9 +12127,8 @@ and key bounds. File sizes and filesystem names remain visible.
 
 Each publication draws a fresh 256-bit salt. HMAC-SHA-256 derives a store key
 from the caller's table key and store ID, then derives a publication key from
-the store key, run ID, salt and cipher suite. The writer selects AES-256-GCM
-when the build target enables hardware AES and ChaCha20-Poly1305 otherwise.
-Readers support both suites and authenticate the selection in the footer.
+the store key, run ID, salt and cipher suite. Runs use AES-256-GCM on
+all targets. Readers authenticate that choice in the footer.
 Each 4 KiB page uses its page number as the nonce under the publication key. A reserved nonce authenticates
 the footer and encrypts the 20-byte table prefix. The encoder can fill in its
 final entry count and size in that prefix while streaming the rest of the run
@@ -12365,9 +12144,8 @@ can still authenticate. Detecting whole-file rollback requires an independent
 trusted generation record. [Sorted-run format](pkg/antfly-embedded/src/storage/lsm_backend/run_cipher.zig)
 · [Repository writer and reader](pkg/antfly-embedded/src/storage/lsm_backend/repository.zig)
 
-Five repository tests passed on macOS and Linux arm64. They include
-independent OpenSSL fixtures for both suites and a reader that holds its old
-generation while a separate storage instance replaces the file.
+Repository tests cover an independent AES fixture and a reader that
+holds its old generation while a separate storage instance replaces the file.
 
 The native macOS arm64 integration tests exercised sorted ingestion, flush,
 compaction, cached batch reads and scans, and native restores of both document
@@ -12395,10 +12173,9 @@ readers returned identical bytes. The table gives median elapsed times.
 | ARM64 environment | Build and publish, ordinary | Build and publish, protected | Read and hash 512 warm 4 KiB ranges, ordinary | Same reads, protected |
 | --- | ---: | ---: | ---: | ---: |
 | macOS, AES-256-GCM | 8.10 ms | 13.78 ms | 0.218 ms | 1.777 ms |
-| Linux container, generic target, ChaCha20-Poly1305 | 13.00 ms | 38.98 ms | 0.247 ms | 6.648 ms |
 | macOS, Apple M4, AES-256-GCM | 7.34 ms | 12.32 ms | 0.104 ms | 1.661 ms |
 
-The first two environments ran on one host. The independent M4 run
+The independent M4 run
 used commit `68a9a2268f`, Zig 0.17.0 and a stripped ReleaseFast build
 with one compiler job. The six paired trials alternated write order and
 verified the same logical size and read digest. A second invocation of
@@ -13580,13 +13357,6 @@ encrypted APFS. Mixed-table portable, native, and legacy-tree restores
 reported both tables complete after coordinator and voter crashes.
 [CLI timeout test](e2e/antfly/test_cli.py) · [Cluster restore tests](e2e/antfly/test_backup_restore.py)
 
-On encrypted APFS, the stripped ReleaseFast package `3feee1435239`
-verified historical AFE restore under an AES-256-GCM write policy and
-explicit rekey to AES-256-GCM for both AFE and Lite. The retention audit
-identified the wrapping key required by a historical directory envelope
-and rejected a substituted owner, a mismatched digest and a corrupted
-envelope. [Historical recovery and retention tests](e2e/antfly/test_encrypted_volume_recovery.py)
-
 Retain the captured directory owner for every protected shard alongside
 the immutable archive identity in the trusted recovery catalog. The
 operator supplies those bindings when verifying the retained native
@@ -13598,8 +13368,8 @@ key material. Cipher retirement
 uses the authenticated formats of each captured primary manifest and run
 and of the classified index artifacts. Exact-vector, source-vector, and
 posting WAL auditing binds records to the generation and commit boundary
-from the retained authenticated `CURRENT` file. It reports mixed cipher
-records in one extent and leaves unreferenced WAL files unclassified. The
+from the retained authenticated `CURRENT` file. It audits each extent
+and leaves unreferenced WAL files unclassified. The
 HBC posting `AUTHORITY` marker counts as a control without a payload
 cipher only after its MAC verifies against the enrolled posting scope. A
 native bundle with unclassified files can still prove a known dependency. A scan with no matches leaves
@@ -13718,7 +13488,7 @@ ANTFLY_RETAINED_TEST_CLI="$PWD/zig-out/bin/antfly" \
 
 On macOS arm64 the stripped Debug CLI `e1fc8e97971c` matched the native
 inventory byte for byte and rejected a damaged primary without emitting
-an inventory. The native suite also checked mixed file and field ciphers,
+an inventory. The native suite also checked file and field ciphers,
 the three ordinary directory owners, and cohort selection records.
 
 Raft cohort snapshots expose separate descriptors for the outer snapshot,
@@ -13767,8 +13537,7 @@ A managed primary has file and field dependencies, both when retained
 separately and when included in a physical generation. The file key
 reference belongs to the inner provider envelope and its cipher is
 `scope_cipher`. The file identity binds the primary binding and file ID.
-Its revision selects the page suite, 1 for XChaCha20-Poly1305 and 2 for
-AES-256-GCM. The field member hashes the document or column scope, a
+Revision 2 identifies AES-256-GCM pages. The field member hashes the document or column scope, a
 zero byte, the binary binding and the binary file ID. Keep the outer
 envelope, page and field-value cipher checks separate from both provider
 dependencies.
@@ -13963,10 +13732,6 @@ The verifier preserves known dependencies when another scope is unverified and
 requires the source-vault audit for restore-access views. Local reconciliation
 recomputes key and cipher dependencies from the reported components.
 It agreed with the auditor on 104 simulated copies across 20 formats.
-A physical 32,768-document Lite file inspected with stripped Debug package
-`6cc86649afb0` required AES-256-GCM and cleared ChaCha20-Poly1305.
-Changing the status and matched cipher list without changing the
-authenticated component evidence returned exit 2 in both cases.
 The GCS command
 reconciles live, noncurrent, and soft-deleted generations against the trusted
 inventory. It keeps a scope unverified when Cloud Storage cannot show the
@@ -14139,14 +13904,11 @@ expected records on every replacement data voter after cold restart.
 Both QuePaxa drills also passed on stripped package `c1ff7c378cbe`.
 The retained native AFE audit matched the exact ciphertext and reported
 the historical primary wrapping key alongside the independent outer key.
-Stripped package `595bd83bb47f` repeated both drills and found the inner
-XChaCha20-Poly1305 envelope in an AES-256-GCM export. Its run inventory
-matched the sealed primary files retained by each drill. Both drills
-also passed on stripped package `b1b7910b0b80`. In the document drill,
+Both drills also passed on stripped package `b1b7910b0b80`. In the document drill,
 the classified projection count matched the captured full-text segments
 and the sealed catalog and WAL checkpoint files. Stripped package
 `741e4fc39edb` passed both QuePaxa regression drills. The focused
-retained WAL fixture authenticated mixed cipher records in exact-vector,
+retained WAL fixture authenticated records in exact-vector,
 source-vector, and posting extents and rejected extra frames beyond the
 retained commit. The vector-store suite verified recovery of protected
 active and sealed extents. After integrating upstream `1873a57bfc`,

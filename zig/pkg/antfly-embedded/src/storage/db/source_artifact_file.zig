@@ -91,7 +91,6 @@ pub const Artifact = struct {
             if (mode == .create) {
                 header[0..7].* = magic.*;
                 header[7] = switch (key.write_suite) {
-                    .xchacha20_poly1305 => 1,
                     .aes256_gcm => 2,
                 };
                 try io.randomSecure(header[8..24]);
@@ -107,7 +106,6 @@ pub const Artifact = struct {
             if (digest) |hash| hash.update(&header);
             result.cipher = .{
                 .suite = switch (header[7]) {
-                    1 => .xchacha20_poly1305,
                     2 => .aes256_gcm,
                     else => return error.SourceSnapshotCorrupt,
                 },

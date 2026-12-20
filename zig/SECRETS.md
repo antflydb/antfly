@@ -190,20 +190,20 @@ backend atomicity, tenant authorization, durability, or cache freshness itself.
 ### AFSE encrypted record format
 
 The storage-independent codec generates a new 32-byte data key and a 24-byte
-nonce field with fallible `Io.randomSecure` on every seal. AFSE v1 uses
-XChaCha20-Poly1305 and all 24 nonce bytes. AFSE v2 uses AES-256-GCM and the
-first 12 bytes of that field. Both authenticate the entire field. The codec
-uses OS-backed randomness for both algorithms and fails if entropy is
-unavailable.
+nonce field with fallible `Io.randomSecure` on every seal. New records use
+AFSE v2 with AES-256-GCM and the first 12 bytes of that field. Readers
+also accept released AFSE v1 secrets, which use XChaCha20-Poly1305 and all
+24 nonce bytes. Both formats authenticate the entire field. Sealing fails
+if OS entropy is unavailable.
 
 A caller-supplied `KeyProvider` wraps the data key and returns an opaque wrapped
 blob, a concrete wrapping-key identifier, and the cipher to use when sealing
-the record (XChaCha20-Poly1305 by default). Its unwrap callback receives the
+the record (AES-256-GCM only). Its unwrap callback receives the
 expected identity, key identifier, and blob and fills a temporary 32-byte key.
 A provider must authenticate its wrapping format and enforce allowed key IDs and
 scope policy. The backend selects the provider from trusted bootstrap
-configuration. The mounted keyring selects AFSE v2 when its active
-hex-key or AWS KMS entry requests `"cipher": "aes256-gcm"`.
+configuration. Mounted hex-key and AWS KMS entries default to
+`"cipher": "aes256-gcm"`.
 [Local key rotation](ENCRYPTION.md#post-quantum-migration)
 
 The canonical binary format uses unsigned little-endian integers:

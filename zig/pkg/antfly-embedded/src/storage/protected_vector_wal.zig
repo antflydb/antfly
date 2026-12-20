@@ -168,7 +168,6 @@ fn readBacking(a: Allocator, scope: *const cipher.Protection, source: Backing, f
         const frame = (try header.openBody(buffer[0..size])) orelse return error.EndOfStream;
         if (audit) |report| switch (header.suite()) {
             .aes256_gcm => report.counts.aes256_gcm_records += 1,
-            .xchacha20_poly1305 => report.counts.xchacha20_poly1305_records += 1,
         };
         if (collect) try payload.appendSlice(a, frame.payload);
         logical += header.len;

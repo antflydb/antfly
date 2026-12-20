@@ -2744,7 +2744,7 @@ test "backup preflight requires the trusted owner and key for a managed native p
     const receipt = report.native_primary_protection.items[0];
     try std.testing.expectEqual(@as(u64, 9), receipt.group_id);
     try std.testing.expectEqualStrings("primary", receipt.dependency.key_id);
-    try std.testing.expectEqualStrings("xchacha20-poly1305", receipt.dependency.cipher.name());
+    try std.testing.expectEqualStrings("aes256-gcm", receipt.dependency.cipher.name());
     const encoded = try std.json.Stringify.valueAlloc(a, receipt, .{});
     defer a.free(encoded);
     var decoded = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
@@ -4058,10 +4058,10 @@ test "backup preflight Lite reports the authenticated envelope independently of 
     const evidence = parsed.value.object.get("source").?.object.get("file_protection").?.object;
     try std.testing.expectEqualStrings("current", evidence.get("wrapping_key_id").?.string);
     try std.testing.expectEqualStrings("aes256-gcm", evidence.get("envelope_cipher").?.string);
-    try std.testing.expectEqualStrings("xchacha20-poly1305", evidence.get("cipher").?.string);
+    try std.testing.expectEqualStrings("aes256-gcm", evidence.get("cipher").?.string);
     const descriptor = evidence.get("key_dependency").?.object;
     try std.testing.expectEqualStrings("file", descriptor.get("role").?.string);
-    try std.testing.expectEqualStrings("antfly/lite-file-key/v1", descriptor.get("scope").?.string);
+    try std.testing.expectEqualStrings("antfly/lite-file-key/aes256-gcm/v1", descriptor.get("scope").?.string);
     try std.testing.expectEqualStrings(evidence.get("file_id").?.string, descriptor.get("member").?.string);
     try std.testing.expectEqualStrings("current", descriptor.get("key_reference").?.string);
     try std.testing.expectEqualStrings("aes256-gcm", descriptor.get("cipher").?.string);

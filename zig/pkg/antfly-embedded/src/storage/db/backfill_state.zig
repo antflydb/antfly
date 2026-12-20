@@ -621,7 +621,7 @@ test "protected rebuild state binds index kind name generation and mounted owner
     const path = try state.pathAlloc(a);
     defer a.free(path);
     const marker = "private-rebuild-resume-key";
-    for ([_]@import("../lsm_backend/wal_cipher.zig").Suite{ .xchacha20_poly1305, .aes256_gcm }) |suite| {
+    for ([_]@import("../lsm_backend/wal_cipher.zig").Suite{.aes256_gcm}) |suite| {
         parent.setWriteSuite(suite);
         try state.updateWithIo(io, marker);
         const wire = try storage.readFileAlloc(a, path, rebuild_state_max_read_bytes);

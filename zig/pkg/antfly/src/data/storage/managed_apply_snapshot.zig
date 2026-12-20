@@ -770,7 +770,7 @@ const FrameInput = struct {
                 dependency = try view.dupe(a);
                 counts = .{
                     .envelope_cipher = view.cipher.name(),
-                    .manifest_cipher = if (format.isAesVersion(format.version(manifest))) "aes256-gcm" else "xchacha20-poly1305",
+                    .manifest_cipher = "aes256-gcm",
                     .runs = count - 2,
                 };
                 a.free(manifest);
@@ -779,7 +779,6 @@ const FrameInput = struct {
                 const protection = if (scope.?.runs) |*key| key else return error.InvalidSnapshot;
                 switch (try Run.verifyFooter(&footer, size, protection, id)) {
                     .aes_256_gcm => counts.aes256_gcm_runs += 1,
-                    .chacha20_poly1305 => counts.chacha20_poly1305_runs += 1,
                 }
             }
         }
@@ -953,7 +952,7 @@ test "data raft apply store verifies transfer keys only after the complete scope
     const keys = try authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len);
     defer keys.deinit(a);
     try std.testing.expectEqualStrings("transfer", keys.payload.key_id);
-    try std.testing.expectEqualStrings("xchacha20-poly1305", keys.ciphers.payload.cipher);
+    try std.testing.expectEqualStrings("aes256-gcm", keys.ciphers.payload.cipher);
     try std.testing.expect(keys.ciphers.primary == null and keys.ciphers.frozen == null and keys.ciphers.witness == null);
     try std.testing.expect(keys.witness == null);
     try std.testing.expect(keys.primary == null and keys.frozen == null);

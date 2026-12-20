@@ -25,8 +25,8 @@ from recovery import local_transport as local
 
 
 TIMINGS = {
-    "cipher_cutover_to_publication_seconds": 13.125,
-    "cipher_cutover_to_verified_restore_seconds": 24.0,
+    "key_rotation_to_publication_seconds": 13.125,
+    "key_rotation_to_verified_restore_seconds": 24.0,
     "aes_restore_to_verified_read_seconds": 6.25,
     "detached_restart_to_verified_reads_seconds": 10.4,
 }

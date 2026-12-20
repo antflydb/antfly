@@ -25,17 +25,14 @@ pub const Keyring = @import("../../common/secret_keyring.zig").Keyring;
 const roles = principal_authority;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const A = std.mem.Allocator;
-// The managed field format has a fixed value codec independent of the
-// configurable page and envelope suites. Keep its retirement label coupled.
-const value_suite: record.Cipher = .xchacha20_poly1305;
-const Cipher = switch (value_suite) {
-    .xchacha20_poly1305 => std.crypto.aead.chacha_poly.XChaCha20Poly1305,
-    else => @compileError("unsupported managed value codec"),
-};
+const value_suite: record.Cipher = .aes256_gcm;
+const Cipher = std.crypto.aead.aes_gcm.Aes256Gcm;
+const FileCipher = @import("file_cipher.zig").FileCipher;
+const field_domain = "antfly/lite/aes256-gcm/managed-value/v1";
 const ManagedKeyEnvelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.CorruptInput);
 const Sha = std.crypto.hash.sha2.Sha256;
-const nonce_len = Cipher.nonce_length;
-const field_overhead = nonce_len + Cipher.tag_length;
+const salt_len = FileCipher.salt_len;
+const field_overhead = salt_len + Cipher.tag_length;
 const max_document = 256 * 1024;
 
 pub const GenerationKeyDependencies = struct {
@@ -241,14 +238,8 @@ const FileKeys = struct {
     fn expected(self: *FileKeys, id: record.Identity, buffer: []u8) !record.Identity {
         if (id.revision != 1 or id.key.len != 32) return error.InvalidProtectedFieldPolicy;
         const Suite = @import("file_cipher.zig").Suite;
-        // Bind the inner envelope to the page cipher as well as the physical
-        // table identity. Keep the original revision for existing files.
-        const revision: u64 = if (std.mem.eql(u8, id.scope, Suite.xchacha20_poly1305.keyScope()))
-            1
-        else if (std.mem.eql(u8, id.scope, Suite.aes256_gcm.keyScope()))
-            2
-        else
-            return error.InvalidProtectedFieldPolicy;
+        if (!std.mem.eql(u8, id.scope, Suite.aes256_gcm.keyScope())) return error.InvalidProtectedFieldPolicy;
+        const revision: u64 = 2;
         if (self.enrolled_file_id) |file_id| {
             const required = std.fmt.bytesToHex(file_id, .lower);
             if (!std.mem.eql(u8, id.key, &required)) return error.InvalidProtectedFieldPolicy;
@@ -706,9 +697,11 @@ const State = struct {
         if (string.len > max_string) return error.ProtectedFieldTooLarge;
         const sealed = try a.alloc(u8, field_overhead + string.len);
         defer a.free(sealed);
-        const nonce = sealed[0..nonce_len];
-        try self.io.randomSecure(nonce);
-        Cipher.encrypt(sealed[field_overhead..], sealed[nonce_len..field_overhead], string, &self.associated(row, path), nonce.*, (try self.secret()).*);
+        const salt = sealed[0..salt_len];
+        try self.io.randomSecure(salt);
+        var value_key = FileCipher.recordKey(try self.secret(), salt.*, field_domain);
+        defer std.crypto.secureZero(u8, &value_key);
+        Cipher.encrypt(sealed[field_overhead..], sealed[salt_len..field_overhead], string, &self.associated(row, path), salt[0..Cipher.nonce_length].*, value_key);
         const prefix = if (self.column_schema == null) envelope_prefix else "";
         const result = try a.alloc(u8, prefix.len + std.base64.standard.Encoder.calcSize(sealed.len));
         @memcpy(result[0..prefix.len], prefix);
@@ -744,7 +737,9 @@ const State = struct {
             a.free(plain);
         }
         if (key.* == null) key.* = try self.secret();
-        try Cipher.decrypt(plain, sealed[field_overhead..], sealed[nonce_len..field_overhead].*, &self.associated(row, path), sealed[0..nonce_len].*, key.*.?.*);
+        var value_key = FileCipher.recordKey(key.*.?, sealed[0..salt_len].*, field_domain);
+        defer std.crypto.secureZero(u8, &value_key);
+        try Cipher.decrypt(plain, sealed[field_overhead..], sealed[salt_len..field_overhead].*, &self.associated(row, path), sealed[0..Cipher.nonce_length].*, value_key);
         return .{ .bytes = plain };
     }
 };
@@ -1307,7 +1302,7 @@ pub const Table = opaque {
                     .cipher = .{
                         .file_id = config.enrollment.reserved.file_id,
                         .key = undefined,
-                        .suite = config.file_cipher orelse .xchacha20_poly1305,
+                        .suite = config.file_cipher orelse .aes256_gcm,
                     },
                     .envelope = undefined,
                 };
@@ -4718,10 +4713,10 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             defer keys.deinit(a);
             try std.testing.expectEqualStrings("disk", keys.file.key_id);
             try std.testing.expectEqualStrings("private", keys.field.key_id);
-            try std.testing.expectEqual(.xchacha20_poly1305, keys.file_envelope_cipher);
+            try std.testing.expectEqual(.aes256_gcm, keys.file_envelope_cipher);
             try std.testing.expectEqual(.aes256_gcm, keys.file.cipher);
-            try std.testing.expectEqual(.xchacha20_poly1305, keys.field.cipher);
-            try std.testing.expectEqual(.xchacha20_poly1305, keys.field_value_cipher);
+            try std.testing.expectEqual(.aes256_gcm, keys.field.cipher);
+            try std.testing.expectEqual(.aes256_gcm, keys.field_value_cipher);
             const file_dep = keys.file.describe(.file);
             const field_dep = keys.field.describe(.field);
             try std.testing.expectEqualStrings("antfly/lite/protected-column-file/v2", file_dep.scope);

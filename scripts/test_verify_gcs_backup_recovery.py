@@ -259,7 +259,7 @@ def test_incomplete_archive_identity_stops_before_restore(
             "stream_id": "ab" * 16,
             "wrapping_key_id": "archive",
             "cipher": "aes256-gcm",
-            "envelope_cipher": "xchacha20-poly1305",
+            "envelope_cipher": "aes256-gcm",
             "size_bytes": len(provider.payload),
             field: value,
         }
@@ -306,7 +306,7 @@ def test_no_evidence_if_recovery_changes_after_download(
             "stream_id": "ab" * 16,
             "wrapping_key_id": "archive",
             "cipher": "aes256-gcm",
-            "envelope_cipher": "xchacha20-poly1305",
+            "envelope_cipher": "aes256-gcm",
             "size_bytes": len(provider.payload),
             "sha256": hashlib.sha256(provider.payload).hexdigest(),
         },
@@ -365,7 +365,7 @@ def test_no_evidence_if_recovery_changes_after_download(
 def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, value):
     protection = {
         "file_id": "ab" * 16,
-        "envelope_cipher": "xchacha20-poly1305",
+        "envelope_cipher": "aes256-gcm",
         "wrapping_key_id": "file",
         "cipher": "aes256-gcm",
     }
@@ -461,7 +461,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
     receipt.write_text(capsys.readouterr().out)
     report = json.loads(receipt.read_bytes())
     assert report["archive"]["cipher"] == "aes256-gcm"
-    assert report["archive"]["envelope_cipher"] == "xchacha20-poly1305"
+    assert report["archive"]["envelope_cipher"] == "aes256-gcm"
     assert report["archive"]["wrapping_key_id"] == "archive"
     assert report["archive"]["payload_format"] in ("other", "embedded")
     stream = report["archive"]["stream_id"]

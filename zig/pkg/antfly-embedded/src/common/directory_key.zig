@@ -27,10 +27,10 @@ const scope = "antfly/directory-primary-key/v1";
 const payload_bytes = 16 + @sizeOf(record.DataKey);
 const pinned_payload_bytes = payload_bytes + 1 + @sizeOf(u16);
 pub const max_envelope_bytes = record.header_bytes + scope.len + 2 * contract.max_identity_bytes +
-    record.max_wrapped_key_bytes + pinned_payload_bytes + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
+    record.max_wrapped_key_bytes + pinned_payload_bytes + std.crypto.aead.aes_gcm.Aes256Gcm.tag_length;
 
-/// Cumulative formats authenticated in the owner envelope. The primary-only
-/// format omits the byte. Each later value adds one durable index format.
+/// Cumulative formats authenticated in the owner envelope. The index format and
+/// mandatory WAL suite are always present, including for primary-only stores.
 pub const IndexFormat = enum(u8) {
     primary = 0,
     text = 1,
@@ -55,12 +55,10 @@ pub const IndexFormat = enum(u8) {
 };
 
 pub const WalCipher = enum(u16) {
-    xchacha20_poly1305 = 2,
     aes256_gcm = 3,
 
     pub fn name(self: WalCipher) []const u8 {
         return switch (self) {
-            .xchacha20_poly1305 => "xchacha20-poly1305",
             .aes256_gcm => "aes256-gcm",
         };
     }
@@ -86,7 +84,7 @@ pub const Managed = struct {
     }
 };
 
-const Envelope = record.KeyEnvelopeSet(&.{ payload_bytes, payload_bytes + 1, pinned_payload_bytes }, error.CorruptInput);
+const Envelope = record.KeyEnvelopeSet(&.{pinned_payload_bytes}, error.CorruptInput);
 
 fn keyEnvelope(managed: Managed) Envelope {
     return .{ .provider = managed.provider, .identity = managed.identity() };
@@ -96,7 +94,7 @@ pub const Material = struct {
     key: record.DataKey,
     store_id: [16]u8,
     index_format: IndexFormat = .primary,
-    required_wal_cipher: ?WalCipher = null,
+    required_wal_cipher: ?WalCipher = .aes256_gcm,
 
     pub fn create(io: std.Io) !Material {
         var material: Material = .{ .key = undefined, .store_id = undefined };
@@ -117,11 +115,8 @@ pub const Material = struct {
         @memcpy(payload[0..16], &self.store_id);
         @memcpy(payload[16..payload_bytes], &self.key);
         payload[payload_bytes] = @backingInt(self.index_format);
-        const len = if (self.required_wal_cipher) |suite| pinned: {
-            std.mem.writeInt(u16, payload[payload_bytes + 1 ..][0..2], @backingInt(suite), .little);
-            break :pinned pinned_payload_bytes;
-        } else payload_bytes + @as(usize, @intFromBool(self.index_format != .primary));
-        return keyEnvelope(managed).wrap(alloc, io, payload[0..len]);
+        std.mem.writeInt(u16, payload[payload_bytes + 1 ..][0..2], @backingInt(WalCipher.aes256_gcm), .little);
+        return keyEnvelope(managed).wrap(alloc, io, &payload);
     }
 };
 
@@ -138,16 +133,9 @@ pub fn unlock(managed: Managed, encoded: []const u8, dependency: *record.KeyDepe
     defer std.crypto.secureZero(u8, &buffer);
     const opened = try keyEnvelope(managed).unlock(encoded, &buffer);
     const payload = buffer[0..opened.len];
-    const format: IndexFormat = if (payload.len == payload_bytes) .primary else blk: {
-        const encoded_format = std.enums.fromInt(IndexFormat, payload[payload_bytes]) orelse return error.CorruptInput;
-        if (encoded_format == .primary and payload.len != pinned_payload_bytes) return error.CorruptInput;
-        break :blk encoded_format;
-    };
+    const format = std.enums.fromInt(IndexFormat, payload[payload_bytes]) orelse return error.CorruptInput;
     if (!format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
-    const required: ?WalCipher = if (payload.len == pinned_payload_bytes)
-        std.enums.fromInt(WalCipher, std.mem.readInt(u16, payload[payload_bytes + 1 ..][0..2], .little)) orelse return error.CorruptInput
-    else
-        null;
+    const required = std.enums.fromInt(WalCipher, std.mem.readInt(u16, payload[payload_bytes + 1 ..][0..2], .little)) orelse return error.CorruptInput;
     dependency.* = opened.dependency;
     return .{ .index_format = format, .required_wal_cipher = required, .store_id = payload[0..16].*, .key = payload[16..][0..32].* };
 }

@@ -68,22 +68,48 @@ pub fn FrameWriter(comptime Owner: type, comptime mode: Framing, comptime emit: 
 }
 
 /// Independent, bounded records. The caller supplies a domain-specific key
-/// and a trusted record identity. The nonce and tag never alias the payload.
-/// A fresh random nonce permits replacement without a durable counter.
+/// and a trusted record identity. A fresh 256-bit salt derives a single-use
+/// AES key, allowing replacement without persisting a counter.
 pub const DetachedFrame = struct {
-    const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+    const Aead = std.crypto.aead.aes_gcm.Aes256Gcm;
+    const salt_len = 32;
     pub const Key = [Aead.key_length]u8;
-    pub const Header = [Aead.nonce_length + Aead.tag_length]u8;
+    pub const Header = [salt_len + Aead.tag_length]u8;
+
+    fn frameKey(key: *const Key, salt: *const [salt_len]u8) Key {
+        var result: Key = undefined;
+        const context = "antfly/frame/aes256-gcm/v1".* ++ salt.*;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&result, &context, key);
+        return result;
+    }
 
     pub fn seal(io: std.Io, key: *const Key, identity: []const u8, bytes: []u8) !Header {
         var header: Header = undefined;
-        try io.randomSecure(header[0..Aead.nonce_length]);
-        Aead.encrypt(bytes, header[Aead.nonce_length..], bytes, identity, header[0..Aead.nonce_length].*, key.*);
+        try io.randomSecure(header[0..salt_len]);
+        var derived = frameKey(key, header[0..salt_len]);
+        defer std.crypto.secureZero(u8, &derived);
+        Aead.encrypt(bytes, header[salt_len..], bytes, identity, @splat(0), derived);
         return header;
     }
 
     pub fn open(key: *const Key, identity: []const u8, header: Header, bytes: []u8) !void {
         errdefer std.crypto.secureZero(u8, bytes);
-        try Aead.decrypt(bytes, bytes, header[Aead.nonce_length..].*, identity, header[0..Aead.nonce_length].*, key.*);
+        var derived = frameKey(key, header[0..salt_len]);
+        defer std.crypto.secureZero(u8, &derived);
+        try Aead.decrypt(bytes, bytes, header[salt_len..].*, identity, @splat(0), derived);
     }
 };
+
+test "detached AES-GCM frames bind salt and record identity" {
+    const key: DetachedFrame.Key = @splat(1);
+    var message = "data".*;
+    var header = try DetachedFrame.seal(std.testing.io, &key, "first", &message);
+    var copy = message;
+    try std.testing.expectError(error.AuthenticationFailed, DetachedFrame.open(&key, "second", header, &copy));
+    try std.testing.expectEqualSlices(u8, &@as([4]u8, @splat(0)), &copy);
+    copy = message;
+    try DetachedFrame.open(&key, "first", header, &copy);
+    try std.testing.expectEqualStrings("data", &copy);
+    header[0] ^= 1;
+    try std.testing.expectError(error.AuthenticationFailed, DetachedFrame.open(&key, "first", header, &message));
+}

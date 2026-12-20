@@ -19,22 +19,19 @@
 //! changing the immutable stream identity or the encrypted frames.
 const std = @import("std");
 const record = @import("../common/secret_record.zig");
-const ChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
-const tag_length = ChaCha.tag_length;
+const tag_length = Gcm.tag_length;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "ANTFLYE\n";
 pub const cipher_prefix_bytes = magic.len + 2;
 const prefix_length = cipher_prefix_bytes + 16;
 pub const Cipher = enum(u16) {
-    xchacha20_poly1305 = 1,
     aes256_gcm = 2,
 
     pub fn name(cipher: Cipher) []const u8 {
         return switch (cipher) {
-            .xchacha20_poly1305 => "xchacha20-poly1305",
             .aes256_gcm => "aes256-gcm",
         };
     }
@@ -47,7 +44,7 @@ pub const Cipher = enum(u16) {
     }
 };
 
-const default_cipher: Cipher = .xchacha20_poly1305;
+const default_cipher: Cipher = .aes256_gcm;
 const frames_per_gcm_key = 4096;
 const chunk_bytes = 256 * 1024;
 const max_key_envelope = record.header_bytes + 3 * 1024 + record.max_wrapped_key_bytes + 32 + tag_length;
@@ -65,9 +62,8 @@ fn writeCipher(requested: ?Cipher) !Cipher {
     return selectWriteCipher(requested, @import("antfly_platform").env.getenvSlice("ANTFLY_BACKUP_WRITE_CIPHER"));
 }
 
-pub fn requiredWriteCipher() !?Cipher {
-    const setting = @import("antfly_platform").env.getenvSlice("ANTFLY_BACKUP_WRITE_CIPHER") orelse return null;
-    return try selectWriteCipher(null, setting);
+pub fn requiredWriteCipher() !Cipher {
+    return try writeCipher(null);
 }
 
 /// Read only the declared suite. Callers must bind these bytes to their
@@ -78,12 +74,9 @@ pub fn declaredCipher(prefix: []const u8) !Cipher {
 }
 
 test "encrypted backup stream write policy selects the enrolled cipher and rejects stale writers" {
-    try std.testing.expectEqual(Cipher.xchacha20_poly1305, try selectWriteCipher(null, null));
+    try std.testing.expectEqual(Cipher.aes256_gcm, try selectWriteCipher(null, null));
     try std.testing.expectEqual(Cipher.aes256_gcm, try selectWriteCipher(.aes256_gcm, null));
     try std.testing.expectEqual(Cipher.aes256_gcm, try selectWriteCipher(null, "aes256-gcm"));
-    try std.testing.expectEqual(Cipher.xchacha20_poly1305, try selectWriteCipher(.xchacha20_poly1305, "xchacha20-poly1305"));
-    try std.testing.expectError(error.BackupWriteCipherPolicyMismatch, selectWriteCipher(.xchacha20_poly1305, "aes256-gcm"));
-    try std.testing.expectError(error.BackupWriteCipherPolicyMismatch, selectWriteCipher(.aes256_gcm, "xchacha20-poly1305"));
     try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectWriteCipher(null, ""));
     try std.testing.expectError(error.InvalidBackupWriteCipherPolicy, selectWriteCipher(.aes256_gcm, "AES"));
 }
@@ -104,9 +97,9 @@ pub fn keyIdentity(id: []const u8) record.Identity {
     return .{ .scope = "antfly/backup-stream-key/v1", .key = id, .revision = 1 };
 }
 
-fn frameNonce(comptime length: usize, comptime offset: usize, index: u64) [length]u8 {
-    var bytes: [length]u8 = @splat(0);
-    std.mem.writeInt(u64, bytes[offset..][0..8], index, .little);
+fn frameNonce(index: u64) [Gcm.nonce_length]u8 {
+    var bytes: [Gcm.nonce_length]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[4..], index, .little);
     return bytes;
 }
 
@@ -149,16 +142,14 @@ const GcmEpoch = struct {
 
 fn encryptFrame(cipher: Cipher, epoch: *GcmEpoch, output: []u8, tag: *[tag_length]u8, message: []const u8, prefix: *const Prefix, index: u64, key: record.DataKey) void {
     switch (cipher) {
-        .xchacha20_poly1305 => ChaCha.encrypt(output, tag, message, prefix, frameNonce(ChaCha.nonce_length, 0, index), key),
-        .aes256_gcm => Gcm.encrypt(output, tag, message, prefix, frameNonce(Gcm.nonce_length, 4, index), epoch.keyFor(key, index).*),
+        .aes256_gcm => Gcm.encrypt(output, tag, message, prefix, frameNonce(index), epoch.keyFor(key, index).*),
     }
 }
 
 fn decryptFrame(header: *const Header, epoch: *GcmEpoch, bytes: []u8, tag: [tag_length]u8, index: u64) !void {
     const key = header.key.bytes[0..@sizeOf(record.DataKey)].*;
     const result = switch (header.cipher) {
-        .xchacha20_poly1305 => ChaCha.decrypt(bytes, bytes, tag, &header.prefix, frameNonce(ChaCha.nonce_length, 0, index), key),
-        .aes256_gcm => Gcm.decrypt(bytes, bytes, tag, &header.prefix, frameNonce(Gcm.nonce_length, 4, index), epoch.keyFor(key, index).*),
+        .aes256_gcm => Gcm.decrypt(bytes, bytes, tag, &header.prefix, frameNonce(index), epoch.keyFor(key, index).*),
     };
     result catch return error.InvalidEncryptedBackup;
 }
@@ -980,12 +971,12 @@ test "encrypted backup rewrap with AES local recovery key preserves the archived
     defer new_evidence.deinit(a);
     try std.testing.expectEqual(.aes256_gcm, old_evidence.cipher);
     try std.testing.expectEqual(old_evidence.cipher, new_evidence.cipher);
-    try std.testing.expectEqual(.xchacha20_poly1305, old_evidence.envelope_cipher);
+    try std.testing.expectEqual(.aes256_gcm, old_evidence.envelope_cipher);
     try std.testing.expectEqual(.aes256_gcm, new_evidence.envelope_cipher);
     try std.testing.expectEqualSlices(u8, &old_evidence.stream_id, &new_evidence.stream_id);
     const before = Records.split(original.buffered());
     const after = Records.split(rotated.buffered());
-    try std.testing.expectEqual(.xchacha20_poly1305, (try record.decode(before.envelope)).cipher);
+    try std.testing.expectEqual(.aes256_gcm, (try record.decode(before.envelope)).cipher);
     try std.testing.expectEqual(.aes256_gcm, (try record.decode(after.envelope)).cipher);
     try std.testing.expectEqualSlices(u8, original.buffered()[0..prefix_length], rotated.buffered()[0..prefix_length]);
     try std.testing.expectEqualSlices(u8, before.frames, after.frames);
@@ -1017,7 +1008,7 @@ test "encrypted backup stream derives distinct AES keys at the epoch boundary" {
     for ([_]u64{ frames_per_gcm_key - 2, frames_per_gcm_key - 1, frames_per_gcm_key, frames_per_gcm_key + 1, 31 }) |index| {
         var expected: [message.len]u8 = undefined;
         var expected_tag: [tag_length]u8 = undefined;
-        Gcm.encrypt(&expected, &expected_tag, message, &prefix, frameNonce(Gcm.nonce_length, 4, index), gcmKey(key, index));
+        Gcm.encrypt(&expected, &expected_tag, message, &prefix, frameNonce(index), gcmKey(key, index));
         var actual: [message.len]u8 = undefined;
         var actual_tag: [tag_length]u8 = undefined;
         encryptFrame(.aes256_gcm, &epoch, &actual, &actual_tag, message, &prefix, index, key);

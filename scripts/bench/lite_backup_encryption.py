@@ -584,8 +584,6 @@ def benchmark(args, root):
         }
 
     modes = (("afb", None), ("afe", args.cipher))
-    if args.compare_archive_ciphers:
-        modes = (("afb", None), ("afe", "xchacha20-poly1305"), ("afe", "aes256-gcm"))
     for trial in range(args.repeats):
         # Rotate the first export through the modes to balance source cache effects.
         start = trial % len(modes)
@@ -631,7 +629,7 @@ def benchmark(args, root):
                     ]
                 )
                 verification = None
-                if args.compare_archive_ciphers and archive_cipher is not None:
+                if args.compare_archive_formats and archive_cipher is not None:
                     with tempfile.TemporaryFile(dir=destination) as report:
                         verification = measure(
                             [
@@ -670,7 +668,7 @@ def benchmark(args, root):
                     "restore": restore,
                     **indexed_read,
                 }
-                if args.compare_archive_ciphers:
+                if args.compare_archive_formats:
                     sample["archive_cipher"] = archive_cipher
                     if verification is not None:
                         sample["verify"] = verification
@@ -706,7 +704,7 @@ def benchmark(args, root):
     operations = (
         ("export", "restore", "inspect") if args.inspect else ("export", "restore")
     )
-    if args.compare_archive_ciphers:
+    if args.compare_archive_formats:
         medians = {}
         for mode, cipher in modes:
             selected = [
@@ -784,9 +782,9 @@ def main():
         help="Restore one encrypted archive into plaintext and encrypted Lite files on the target volume",
     )
     comparison.add_argument(
-        "--compare-archive-ciphers",
+        "--compare-archive-formats",
         action="store_true",
-        help="Compare AFB and both AFE ciphers with the same protected Lite source and destination",
+        help="Compare AFB and AES-256-GCM AFE with the same protected Lite source and destination",
     )
     parser.add_argument(
         "--rotation",
@@ -810,7 +808,7 @@ def main():
     )
     parser.add_argument(
         "--cipher",
-        choices=("aes256-gcm", "xchacha20-poly1305"),
+        choices=("aes256-gcm",),
         help="Set the archive, encrypted Lite file, and local key wrapper cipher",
     )
     parser.add_argument(
@@ -835,9 +833,10 @@ def main():
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if args.compare_archive_ciphers:
-        if args.rotation or args.cipher:
-            parser.error("--compare-archive-ciphers selects both archive ciphers")
+    if args.compare_archive_formats:
+        if args.rotation:
+            parser.error("--compare-archive-formats cannot be used with rotation")
+        args.cipher = "aes256-gcm"
         args.encrypted_files = True
         args.verify_all = True
     if args.rotation and args.inspect:

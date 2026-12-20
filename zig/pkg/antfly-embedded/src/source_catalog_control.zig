@@ -861,6 +861,7 @@ pub const tracing_trace_file = @import("tracing/trace_file.zig");
 pub const usermgr_row_policy_authority = @import("usermgr/row_policy_authority.zig");
 pub const usermgr_user_manager = @import("usermgr/user_manager.zig");
 pub const storage_enrichment_compute_provider = @import("storage/enrichment_compute_provider.zig");
+pub const storage_lite_restore_allocator = @import("storage/lite/restore_allocator.zig");
 pub const storage_lite_restore_staging = @import("storage/lite/restore_staging.zig");
 pub const cmd_cli_io = @import("cmd/cli/io.zig");
 pub const cmd_cli_backup_wait = @import("cmd/cli/backup_wait.zig");

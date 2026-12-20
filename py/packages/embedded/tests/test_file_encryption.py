@@ -233,11 +233,8 @@ def test_streaming_archive_widens_encrypted_lite_for_named_table_keys(require_na
     assert early["body"][:64].encode() not in ciphertext
 
 
-@pytest.mark.parametrize(("cipher", "format_version"), [("aes256-gcm", 2), ("xchacha20-poly1305", 1)])
-def test_encrypted_multitable_archive_recovers_under_independent_keys(
-    require_native, tmp_path, monkeypatch, cipher, format_version
-):
-    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
+def test_encrypted_multitable_archive_recovers_under_independent_keys(require_native, tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
     source = tmp_path / "original.aflite"
     writer = write_ring(tmp_path / "writer.json")
     archive_key = write_ring(tmp_path / "archive.json")
@@ -275,7 +272,7 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
     for backup, has_billing in ((archive, True), (scoped, False)):
         retained = backup.read_bytes()
         assert retained[:8] == b"ANTFLYE\n"
-        assert int.from_bytes(retained[8:10], "little") == format_version
+        assert int.from_bytes(retained[8:10], "little") == 2
         assert marker[:64].encode() not in retained
         assert b"clinical-note" not in retained
         assert len(retained) > 256 * 1024
@@ -959,10 +956,9 @@ def test_streamed_afb_reopens_named_indexes_after_large_keys(require_native, tmp
             assert ranked["responses"][0]["hits"]["hits"][0]["_id"] == document_id
 
 
-@pytest.mark.parametrize("cipher", ["aes256-gcm", "xchacha20-poly1305"])
-def test_encrypted_restore_full_batches_and_small_tail(require_native, tmp_path, monkeypatch, cipher):
-    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
-    monkeypatch.setenv("ANTFLY_LITE_WRITE_CIPHER", cipher)
+def test_encrypted_restore_full_batches_and_small_tail(require_native, tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
+    monkeypatch.delenv("ANTFLY_LITE_WRITE_CIPHER", raising=False)
     source = tmp_path / "source.aflite"
     archive = tmp_path / "archive.afe"
     target = tmp_path / "recovered.aflite"

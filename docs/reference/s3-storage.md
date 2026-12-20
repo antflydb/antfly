@@ -100,8 +100,9 @@ CA, `require_mlkem1024_mldsa87` also requires ML-DSA-87 server
 authentication. These minimums require HTTPS and certificate verification.
 Set `ANTFLY_S3_TLS_CA_FILE` to the absolute path of a PEM CA bundle for a
 private endpoint. The explicit bundle replaces the system roots for native
-S3 clients that use it. The default,
-`compatible`, offers hybrid groups and accepts classical handshakes.
+S3 clients that use it. The default `hybrid_on_tls` requires hybrid TLS 1.3 for
+HTTPS connections and permits explicitly configured HTTP endpoints.
+Use `require_hybrid` to forbid plaintext connections.
 Restart existing processes after changing the policy. Qualify both
 backup and restore with the configured endpoint and verify the negotiated
 group in S3 data events. [AWS hybrid TLS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingEncryptionInTransit.PQ-TLS.html)
@@ -470,7 +471,7 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
   --bucket-key-arn "$CURRENT_KEY_ARN" --inventory "$S3_RETENTION_INVENTORY" \
   --recovery-role-id "$RECOVERY_ROLE_ID" --antfly "$ANTFLY_BIN" \
   --archive-keyring "$ARCHIVE_KEYRING" --scratch-dir "$ENCRYPTED_SCRATCH" \
-  --retiring-key "$RETIRED_KEY_ARN" --retiring-archive-cipher xchacha20-poly1305
+  --retiring-key "$RETIRED_KEY_ARN" --retiring-archive-cipher aes256-gcm
 ```
 
 Select the keys, archive ciphers, or both that are under review. Use full
@@ -544,10 +545,10 @@ a local replica that still references a key selected only in an S3 scope
 blocks retirement even if both individual audits were clear.
 
 For fleet-wide cipher retirement, add a top-level array such as
-`"fleet_retiring_archive_ciphers": ["xchacha20-poly1305"]` to a version
+`"fleet_retiring_archive_ciphers": ["aes256-gcm"]` to a version
 3 through 8 plan. List each target once. Include every suite selected
-by any scope. Supported targets are `aes256-gcm`, `xchacha20-poly1305`
-and `chacha20-poly1305`. Without this array each scope keeps its own
+by any scope. The only supported target is `aes256-gcm`.
+Without this array each scope keeps its own
 cipher targets. Leave each scope's selection consistent with its audit.
 
 Inspect `fleet.archive_ciphers` for the status of each suite. The verifier
@@ -1641,8 +1642,7 @@ The command verifies the scope, inventory digest, targets and audit
 timestamps for each report. For local copies it recalculates dependencies
 from reported wrapper IDs, cipher suites and component counts. It checks
 Raft wrapper roles and paths, native repository object counts, and
-destruction receipts against the report's completion time. Local scopes
-also accept `chacha20-poly1305` for historical runs and manifest frames.
+destruction receipts against the report's completion time.
 Incomplete native cipher coverage can establish a dependency but cannot
 clear a copy. A contradiction between the components and the reported
 status makes the scope unverified. This check requires trusted reports

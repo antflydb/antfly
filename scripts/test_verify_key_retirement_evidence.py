@@ -126,8 +126,8 @@ def retirement(tmp_path):
         version_id="pinned",
         kms_key_arn="current",
         wrapping_key_id="current",
-        cipher="xchacha20-poly1305",
-        envelope_cipher="xchacha20-poly1305",
+        cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
         format="managed_afe",
         tables=["documents", "relations"],
         ordinary_tables=["ordinary"],
@@ -138,11 +138,11 @@ def retirement(tmp_path):
                 table=name,
                 file_wrapping_key_id="current",
                 field_wrapping_key_id="current",
-                file_cipher="xchacha20-poly1305",
-                file_envelope_cipher="xchacha20-poly1305",
-                file_scope_cipher="xchacha20-poly1305",
-                field_envelope_cipher="xchacha20-poly1305",
-                field_value_cipher="xchacha20-poly1305",
+                file_cipher="aes256-gcm",
+                file_envelope_cipher="aes256-gcm",
+                file_scope_cipher="aes256-gcm",
+                field_envelope_cipher="aes256-gcm",
+                field_value_cipher="aes256-gcm",
             )
             for name in ("documents", "relations")
         ],
@@ -162,7 +162,6 @@ def retirement(tmp_path):
             ],
             delete_marker_count=0,
         ),
-        ciphers=("aes256-gcm",),
     )
 
     def write():
@@ -193,21 +192,14 @@ def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
     assert all(row["status"] == "verified_clear" for row in verified["scopes"])
     copy = reports["s3"]["copies"][0]
     table = copy["managed_tables"][0]
+    scope = next(s for s in plan["scopes"] if s["id"] == "s3")
+    scope["retiring_archive_ciphers"] = reports["s3"]["retiring_archive_ciphers"] = [
+        "aes256-gcm"
+    ]
     del table[field]
     assert evidence.main([str(write())]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     table[field] = "aes256-gcm"
-    if field == "field_value_cipher":
-        assert evidence.main([str(write())]) == 2
-        assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
-        scope = next(s for s in plan["scopes"] if s["id"] == "s3")
-        scope["retiring_archive_ciphers"] = reports["s3"][
-            "retiring_archive_ciphers"
-        ] = ["xchacha20-poly1305"]
-        copy.update(cipher="aes256-gcm", envelope_cipher="aes256-gcm")
-        for item in copy["managed_tables"]:
-            item.update(dict.fromkeys(MANAGED_TABLE_CIPHERS, "aes256-gcm"))
-            item["field_value_cipher"] = "xchacha20-poly1305"
     assert evidence.main([str(write())]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     copy["uses_retiring_archive_cipher"] = True
@@ -224,7 +216,7 @@ def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
         ("s3", {"recovery_role_id": "wrong"}),
         ("s3", {"inventory_sha256": "ff" * 32}),
         ("s3", {"retiring_keys": ["different"]}),
-        ("s3", {"retiring_archive_ciphers": []}),
+        ("s3", {"retiring_archive_ciphers": ["aes256-gcm"]}),
         ("local", {"started_at": "2000-01-01T00:00:00Z"}),
         ("local", {"completed_at": "2999-01-01T00:00:00Z"}),
         ("local", {"directory_envelope_coverage": []}),
@@ -437,7 +429,11 @@ def test_local_clear_requires_consistent_wrappers(retirement, details):
 
 
 def test_s3_archive_envelope_is_recomputed(retirement):
-    _, reports, write, now = retirement
+    plan, reports, write, now = retirement
+    scope = next(s for s in plan["scopes"] if s["id"] == "s3")
+    scope["retiring_archive_ciphers"] = reports["s3"]["retiring_archive_ciphers"] = [
+        "aes256-gcm"
+    ]
     s3 = reports["s3"]
     copy = s3["copies"][0]
     del copy["envelope_cipher"]
@@ -452,7 +448,7 @@ def test_s3_archive_envelope_is_recomputed(retirement):
 @pytest.mark.parametrize("fmt", ["aflite", "afe"])
 def test_envelope_dependency_is_recomputed_from_both_suites(retirement, fmt):
     plan, reports, write, now = retirement
-    cipher = "xchacha20-poly1305"
+    cipher = "aes256-gcm"
     local = reports["local"]
     local["retiring_archive_ciphers"] = plan["scopes"][0][
         "retiring_archive_ciphers"
@@ -478,33 +474,29 @@ def test_envelope_dependency_is_recomputed_from_both_suites(retirement, fmt):
         matched_archive_ciphers=[],
     )
     local["status"] = evidence.CLEAR
-    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
 @pytest.mark.parametrize("field", ["envelope_cipher", "scope_cipher", "value_cipher"])
 def test_raft_primary_cipher_claims_are_recomputed(retirement, field):
     plan, reports, write, now = retirement
     local = reports["local"]
-    target, other = (
-        ("xchacha20-poly1305", "aes256-gcm")
-        if field == "value_cipher"
-        else ("aes256-gcm", "xchacha20-poly1305")
-    )
+    target = "aes256-gcm"
     local["retiring_archive_ciphers"] = plan["scopes"][0][
         "retiring_archive_ciphers"
     ] = [target]
     file = dict(
         role="primary_file",
         wrapping_key_id="current",
-        cipher=other,
-        envelope_cipher=other,
-        scope_cipher=other,
+        cipher=target,
+        envelope_cipher=target,
+        scope_cipher=target,
     )
     values = dict(
         role="primary_field",
         wrapping_key_id="current",
-        cipher=other,
-        value_cipher="xchacha20-poly1305",
+        cipher=target,
+        value_cipher="aes256-gcm",
     )
     copy = dict(
         ref="primary",
@@ -533,7 +525,7 @@ def test_raft_stream_envelopes_are_recomputed(retirement, fmt):
         "retiring_archive_ciphers"
     ] = [target]
     wrappers = [
-        dict(role=role, wrapping_key_id="current", cipher="xchacha20-poly1305")
+        dict(role=role, wrapping_key_id="current", cipher="aes256-gcm")
         for role in evidence.RAFT_WRAPPER_ROLES[fmt]
     ]
     copy = dict(
@@ -547,9 +539,7 @@ def test_raft_stream_envelopes_are_recomputed(retirement, fmt):
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
     for wrapper in wrappers:
         if wrapper["role"] != "manifest":
-            wrapper["envelope_cipher"] = "xchacha20-poly1305"
-    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    next(w for w in wrappers if w["role"] == "projection")["envelope_cipher"] = target
+            wrapper["envelope_cipher"] = "aes256-gcm"
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
     copy.update(status="uses_retiring_archive_cipher", matched_archive_ciphers=[target])
     local["status"] = evidence.DEPENDENCY
@@ -558,7 +548,7 @@ def test_raft_stream_envelopes_are_recomputed(retirement, fmt):
 
 def test_local_retired_run_cipher_is_recomputed(retirement):
     plan, reports, write, now = retirement
-    cipher = "chacha20-poly1305"
+    cipher = "aes256-gcm"
     local = reports["local"]
     local["retiring_archive_ciphers"] = plan["scopes"][0][
         "retiring_archive_ciphers"
@@ -567,9 +557,9 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
         ref="checkpoint",
         format="directory_primary_checkpoint",
         wrapping_key_id="current",
-        envelope_cipher="xchacha20-poly1305",
+        envelope_cipher="aes256-gcm",
         manifest_cipher="aes256-gcm",
-        run_cipher_counts={"aes256-gcm": 3, cipher: 1},
+        run_cipher_counts={"aes256-gcm": 3, "chacha20-poly1305": 0},
         matched_archive_ciphers=[],
         status="verified_other_key",
     )
@@ -580,11 +570,12 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
     assert evidence.reconcile(write(), lambda: now)["status"] == "retirement_dependency"
     copy["run_cipher_counts"][cipher] = True
     assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
+    copy["run_cipher_counts"]["chacha20-poly1305"] = 1
     copy["run_cipher_counts"][cipher] = 0
     assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
     copy.update(status="verified_other_key", matched_archive_ciphers=[])
     local["status"] = "verified_clear"
-    assert evidence.reconcile(write(), lambda: now)["status"] == "verified_clear"
+    assert evidence.reconcile(write(), lambda: now)["status"] == "unverified"
 
 
 @pytest.mark.parametrize(
@@ -601,13 +592,13 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
             "directory_wal_segment",
             dict(wal_cipher_counts={"aes256-gcm": 0, "xchacha20-poly1305": 0}),
         ),
-        ("directory_index_artifact", dict(index_cipher="chacha20-poly1305")),
+        ("directory_index_artifact", dict(index_cipher="aes256-gcm")),
         ("directory_source_control", dict(control_cipher="aes256-gcm")),
     ],
 )
 def test_directory_envelope_dependency_is_recomputed(retirement, fmt, fields):
     plan, reports, write, now = retirement
-    target = "xchacha20-poly1305"
+    target = "aes256-gcm"
     local = reports["local"]
     row = dict(
         ref="member",
@@ -630,8 +621,6 @@ def test_directory_envelope_dependency_is_recomputed(retirement, fmt, fields):
     row["envelope_cipher"] = "chacha20-poly1305"
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
     row["envelope_cipher"] = "aes256-gcm"
-    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
-    row["envelope_cipher"] = target
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
     row.update(status="uses_retiring_archive_cipher", matched_archive_ciphers=[target])
     local["status"] = evidence.DEPENDENCY
@@ -640,7 +629,7 @@ def test_directory_envelope_dependency_is_recomputed(retirement, fmt, fields):
 
 def test_partial_native_cipher_scan_only_establishes_positive_dependency(retirement):
     plan, reports, write, now = retirement
-    cipher = "xchacha20-poly1305"
+    cipher = "aes256-gcm"
     local = reports["local"]
     local["retiring_archive_ciphers"] = plan["scopes"][0][
         "retiring_archive_ciphers"
@@ -1552,7 +1541,7 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
     path.write_bytes(raw)
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
     if changed == "envelope_cipher":
-        report["copies"][0][changed] = "xchacha20-poly1305"
+        report["copies"][0][changed] = "unsupported"
     elif changed == "owner":
         inventory = json.loads(raw)
         inventory["copies"][0]["owner"] = "another voter"
@@ -1565,7 +1554,9 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
         report["copies"][0][changed] = "ff" * 16
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
-    assert set(result["fleet"]["unverified_scopes"]) == {"local", "second"}
+    assert set(result["fleet"]["unverified_scopes"]) == (
+        {"second"} if changed == "envelope_cipher" else {"local", "second"}
+    )
     assert all(key["status"] == evidence.UNVERIFIED for key in result["fleet"]["keys"])
 
 
@@ -1620,7 +1611,7 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
             "directory_source_artifact",
             dict(source_pin="bc" * 32),
             dict(source_cipher="aes256-gcm", logical_bytes=4096, size_bytes=4192),
-            dict(source_cipher="xchacha20-poly1305"),
+            dict(source_cipher="unsupported"),
         ),
         (
             "directory_source_artifact",
@@ -1632,7 +1623,7 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
             "directory_source_control",
             dict(control_name="GC_DEADLINE"),
             dict(control_cipher="aes256-gcm"),
-            dict(control_cipher="xchacha20-poly1305"),
+            dict(control_cipher="unsupported"),
         ),
         (
             "directory_index_control",
@@ -1709,7 +1700,7 @@ def test_identical_directory_artifacts_across_rewraps(
     first, original, pin_first = add("before", "db", "current")
     item, row, pin = add("after", "dc", "new")
     original["envelope_cipher"] = "aes256-gcm"
-    row["envelope_cipher"] = "xchacha20-poly1305"
+    row["envelope_cipher"] = "aes256-gcm"
     if fmt == "directory_source_artifact":
         for copy in (original, row):
             copy["key_dependency"] = dict(
@@ -1735,12 +1726,8 @@ def test_identical_directory_artifacts_across_rewraps(
             evidence.match_report(legacy, reports["after"], start, now, now, None)
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
 
-    # Identical envelope bytes cannot report distinct ciphers, even if
-    # the reports agree on the owner, wrapping key and store.
+    # Identical envelope bytes must report the same wrapping key.
     item["envelope_sha256"] = row["envelope_sha256"] = original["envelope_sha256"]
-    row["wrapping_key_id"] = original["wrapping_key_id"]
-    if fmt == "directory_source_artifact":
-        row["key_dependency"]["key_reference"] = original["wrapping_key_id"]
     pin()
     result = evidence.reconcile(write(), lambda: now)
     assert result["fleet"]["unverified_scopes"] == ["before", "after"]
@@ -1753,7 +1740,9 @@ def test_identical_directory_artifacts_across_rewraps(
     pin()
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
-    assert result["fleet"]["unverified_scopes"] == ["before", "after"]
+    assert result["fleet"]["unverified_scopes"] == (
+        ["after"] if "unsupported" in change.values() else ["before", "after"]
+    )
 
     # A conflicting observation cannot erase a known dependency selected
     # only by the S3 scope.
@@ -1783,7 +1772,7 @@ def test_identical_directory_artifacts_across_rewraps(
         row["wrapping_key_id"] = original["wrapping_key_id"]
         pin()
         result = evidence.reconcile(write(), lambda: now)
-        assert result["fleet"]["unverified_scopes"] == ["before", "after"]
+        assert result["fleet"]["unverified_scopes"] == []
 
 
 @pytest.mark.parametrize(
@@ -2439,7 +2428,7 @@ def describe_managed_table(table, generation):
         )
         details[component] = dict(
             version=1,
-            revision=1,
+            revision=2 if component == "file" else 1,
             role=role,
             scope=domain,
             member=member,
@@ -2549,11 +2538,11 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
     elif change == "stream":
         local["object_id"] = "ee" * 16
     elif change == "cipher":
-        local["archive_cipher"] = "aes256-gcm"
+        local["archive_cipher"] = "unsupported"
     elif change == "envelope-cipher":
-        local["envelope_cipher"] = "aes256-gcm"
+        local["envelope_cipher"] = "unsupported"
     elif change in MANAGED_TABLE_CIPHERS:
-        local["tables"][0][change] = "aes256-gcm"
+        local["tables"][0][change] = "unsupported"
     elif change == "missing-layer":
         for row in (local, item):
             row.update(format="afe")
@@ -2568,11 +2557,11 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         local["tables"][0][change + "_wrapping_key_id"] = "previous"
     result = reconcile()
     assert result["status"] == evidence.UNVERIFIED
-    # The fixed field codec makes AES invalid on its own. The bad row is
-    # rejected before it can contribute conflicting evidence to the fleet.
+    # Reject unsupported suites before adding the report to the fleet.
     expected = (
         {"local"}
-        if change in ("field_value_cipher", "invalid-policy")
+        if change
+        in ("cipher", "envelope-cipher", "invalid-policy", *MANAGED_TABLE_CIPHERS)
         else {"local", "s3"}
     )
     assert set(result["fleet"]["unverified_scopes"]) == expected
@@ -2651,9 +2640,9 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
         # The same set of key IDs with swapped group assignments is inconsistent.
         mirror[0]["group_id"], mirror[1]["group_id"] = 1, 2
     elif change == "envelope":
-        mirror[0]["envelope_cipher"] = "xchacha20-poly1305"
+        mirror[0]["envelope_cipher"] = "unsupported"
     elif change == "manifest":
-        mirror[0]["checkpoint_ciphers"]["manifest_cipher"] = "xchacha20-poly1305"
+        mirror[0]["checkpoint_ciphers"]["manifest_cipher"] = "unsupported"
     elif change == "projection":
         mirror[0]["projection_ciphers"]["aes256_gcm_artifacts"] += 1
     elif change == "wal":
@@ -2701,7 +2690,7 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
         "object_id": "cd" * 16,
         "documents": 2,
         "wrapping_key_id": "different",
-        "envelope_cipher": "xchacha20-poly1305",
+        "envelope_cipher": "unsupported",
     }[field]
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
@@ -2805,7 +2794,7 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         by_role["primary_file"].update(
             envelope_cipher="aes256-gcm", scope_cipher="aes256-gcm"
         )
-        by_role["primary_field"]["value_cipher"] = "xchacha20-poly1305"
+        by_role["primary_field"]["value_cipher"] = "aes256-gcm"
 
     def add(entry):
         report = reports[entry["id"]]
@@ -2926,17 +2915,15 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         return
     if change == "stream_envelope":
         wrapper = next(w for w in row["wrappers"] if w["role"] == "projection")
-        wrapper["envelope_cipher"] = "xchacha20-poly1305"
+        wrapper["envelope_cipher"] = "unsupported"
         if fmt not in evidence.RAFT_DIRECTORY_FORMATS:
             # Standalone roles have no path qualifier, even on another host.
             wrapper["path"] = "mirror"
     elif change == "cipher":
-        row["wrappers"][0]["cipher"] = "xchacha20-poly1305"
+        row["wrappers"][0]["cipher"] = "unsupported"
     elif change in ("envelope_cipher", "scope_cipher", "value_cipher"):
         wrapper = next(w for w in row["wrappers"] if change in w)
-        wrapper[change] = (
-            "aes256-gcm" if change == "value_cipher" else "xchacha20-poly1305"
-        )
+        wrapper[change] = "unsupported"
     elif change.endswith("_ciphers"):
         counter = {
             "wal_ciphers": "aes256_gcm_records",
@@ -2962,7 +2949,13 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
     pin()
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
-    if change == "value_cipher":
+    if change in (
+        "stream_envelope",
+        "cipher",
+        "envelope_cipher",
+        "scope_cipher",
+        "value_cipher",
+    ):
         assert result["fleet"]["unverified_scopes"] == ["replica"]
         return
     assert set(result["fleet"]["unverified_scopes"]) == {"local", "replica"}
@@ -3104,9 +3097,9 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
     elif change == "blob-stream":
         rows[-1]["object_id"] = "fe" * 16
     elif change == "blob-envelope-cipher":
-        rows[-1]["envelope_cipher"] = "xchacha20-poly1305"
+        rows[-1]["envelope_cipher"] = "unsupported"
     elif change == "blob-cipher":
-        rows[-1]["archive_cipher"] = "xchacha20-poly1305"
+        rows[-1]["archive_cipher"] = "unsupported"
     elif change == "stream":
         shard["stream_id"] = "ad" * 16
     else:
@@ -3232,7 +3225,7 @@ def test_native_primary_binding_survives_archive_reencryption(
     elif change == "missing":
         del inner["envelope_sha256"]
     elif change == "envelope-cipher":
-        inner["envelope_cipher"] = "xchacha20-poly1305"
+        inner["envelope_cipher"] = "unsupported"
     else:
         inner.update(envelope_sha256="cd" * 32, wrapping_key_id="new")
         assert reconcile()["status"] == evidence.CLEAR
@@ -3334,9 +3327,9 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
     elif change == "owner":
         item["owner"] = "another-owner"
     elif change == "envelope-cipher":
-        live["envelope_cipher"] = "xchacha20-poly1305"
+        live["envelope_cipher"] = "unsupported"
     elif change == "manifest":
-        row["manifest_cipher"] = "xchacha20-poly1305"
+        row["manifest_cipher"] = "unsupported"
     elif change == "runs":
         row["run_cipher_counts"]["aes256-gcm"] += 1
     elif change == "run-order":
@@ -3364,7 +3357,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         # store identity, encrypted runs and manifest remain unchanged.
         item["sha256"] = row["expected_sha256"] = "fb" * 32
         row["wrapping_key_id"] = "replacement"
-        row["envelope_cipher"] = "xchacha20-poly1305"
+        row["envelope_cipher"] = "aes256-gcm"
         assert reconcile()["status"] == evidence.CLEAR
 
 
@@ -3601,7 +3594,7 @@ def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
             sha256=f"{index:064x}",
             documents=1,
             cipher="aes256-gcm",
-            envelope_cipher="xchacha20-poly1305",
+            envelope_cipher="aes256-gcm",
             wrapping_key_id=f"disposable-{index}",
         )
     scan = second["lite_scan"]
@@ -3736,7 +3729,7 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
             "key_reference"
         ] = "other"
     elif fault == "cipher":
-        table["file_cipher"] = "aes256-gcm"
+        table["file_cipher"] = "unsupported"
     elif fault == "descriptor":
         del table["key_dependencies"]
     elif fault == "extra":
@@ -4801,15 +4794,15 @@ def test_fleet_reconciles_transfer_ciphers_across_retained_snapshots(rewrap, con
         voter = 1 if rewrap else file_id
         checkpoint = dict(
             envelope_cipher="aes256-gcm",
-            manifest_cipher="xchacha20-poly1305",
+            manifest_cipher="aes256-gcm",
             runs=1,
             aes256_gcm_runs=1,
             chacha20_poly1305_runs=0,
         )
         transfer = dict(
-            payload=dict(cipher="aes256-gcm", envelope_cipher="xchacha20-poly1305"),
+            payload=dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm"),
             primary=checkpoint,
-            frozen=dict(checkpoint, aes256_gcm_runs=0, chacha20_poly1305_runs=1),
+            frozen=dict(checkpoint, runs=3, aes256_gcm_runs=3),
             witness="aes256-gcm",
         )
         if node == 2:
@@ -4821,7 +4814,7 @@ def test_fleet_reconciles_transfer_ciphers_across_retained_snapshots(rewrap, con
             elif conflict == "count":
                 checkpoint.update(runs=2, aes256_gcm_runs=2)
             elif conflict == "witness":
-                transfer["witness"] = "xchacha20-poly1305"
+                transfer["witness"] = "unsupported"
         row = dict(
             ref="snapshot",
             format="raft_snapshot",
@@ -4833,7 +4826,7 @@ def test_fleet_reconciles_transfer_ciphers_across_retained_snapshots(rewrap, con
             digest="ff" * 32,
             ciphertext_digest=f"{voter + 4:02x}" * 32,
             cipher="aes256-gcm",
-            envelope_cipher="aes256-gcm" if node == 1 else "xchacha20-poly1305",
+            envelope_cipher="aes256-gcm",
             wrapping_key_id=f"wal-{file_id}",
             size_bytes=800 + file_id,
             transfer_scope="bc" * 16,
@@ -4844,12 +4837,14 @@ def test_fleet_reconciles_transfer_ciphers_across_retained_snapshots(rewrap, con
             transfer_ciphers=transfer,
             cipher_scope_complete=True,
         )
+        if node == 2 and conflict in ("witness", "envelope"):
+            if conflict == "envelope":
+                row["envelope_cipher"] = "unsupported"
+            with pytest.raises(ValueError):
+                evidence.local_dependencies(row, True)
+            return
         _, suites, complete = evidence.local_dependencies(row, True)
-        assert complete and suites == {
-            "aes256-gcm",
-            "chacha20-poly1305",
-            "xchacha20-poly1305",
-        }
+        assert complete and suites == {"aes256-gcm"}
         reports[name] = (
             {"audit": evidence.LOCAL, "inventory": name},
             {"copies": [row]},
@@ -4933,7 +4928,7 @@ def lake_cache_plan(backup_plan, tmp_path):
             revision=1,
             wrapping_key_id="active",
             envelope_cipher="aes256-gcm",
-            payload_cipher="xchacha20-poly1305",
+            payload_cipher="aes256-gcm",
             recovery="disposable",
             status="verified_other_key",
         )
@@ -4969,7 +4964,7 @@ def test_lake_cache_nodes_share_path_but_have_independent_keys(lake_cache_plan):
     add_node, reconcile = lake_cache_plan
     add_node("first")
     second = add_node("second", digest="72" * 32)
-    second.update(wrapping_key_id="previous", envelope_cipher="xchacha20-poly1305")
+    second.update(wrapping_key_id="previous", envelope_cipher="aes256-gcm")
     result = reconcile()
     assert result["status"] == evidence.DEPENDENCY, result
     assert result["fleet"]["backup_recovery"]["copy_count"] == 3
@@ -4981,7 +4976,7 @@ def test_lake_cache_nodes_share_path_but_have_independent_keys(lake_cache_plan):
 
 @pytest.mark.parametrize(
     "change",
-    [{"wrapping_key_id": "other"}, {"envelope_cipher": "xchacha20-poly1305"}],
+    [{"wrapping_key_id": "other"}, {"envelope_cipher": "unsupported"}],
 )
 def test_lake_cache_identical_markers_require_consistent_evidence(
     lake_cache_plan, change
@@ -4993,7 +4988,9 @@ def test_lake_cache_identical_markers_require_consistent_evidence(
     second.update(change)
     result = reconcile()
     assert result["status"] == evidence.UNVERIFIED
-    assert result["fleet"]["unverified_scopes"] == ["first", "second"]
+    assert result["fleet"]["unverified_scopes"] == (
+        ["second"] if "envelope_cipher" in change else ["first", "second"]
+    )
 
 
 def test_lake_cache_owner_must_match_inventory(lake_cache_plan):
@@ -5013,7 +5010,7 @@ def test_lake_cache_owner_must_match_inventory(lake_cache_plan):
         dict(envelope_sha256="ab" * 32),
         dict(data_key_id="artifact-data:v1:" + "ad" * 32),
         dict(wrapping_key_id="other"),
-        dict(envelope_cipher="xchacha20-poly1305"),
+        dict(envelope_cipher="unsupported"),
         dict(object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1}),
         dict(verified_object_count=0),
     ],
@@ -5154,9 +5151,7 @@ def test_artifact_recovery_preserves_every_dependency(artifact_plan):
         lambda r: r["copies"][0]["verification"].update(sha256="ef" * 32),
         lambda r: r["copies"][0]["verification"].update(namespace="fa" * 32),
         lambda r: r["copies"][0]["verification"].update(envelope_sha256="fb" * 32),
-        lambda r: r["copies"][0]["verification"].update(
-            envelope_cipher="xchacha20-poly1305"
-        ),
+        lambda r: r["copies"][0]["verification"].update(envelope_cipher="unsupported"),
         lambda r: r["copies"][0]["verification"].update(format="pgwire_spool"),
         lambda r: r["copies"][0]["verification"].update(
             data_key_id="artifact-data:v1:" + "fe" * 32
@@ -5720,10 +5715,10 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         for i, name in enumerate(reversed(pin["tables"]), 1):
             row = dict(
                 table=name,
-                file_cipher="xchacha20-poly1305",
+                file_cipher="aes256-gcm",
                 file_envelope_cipher="aes256-gcm",
-                file_scope_cipher="xchacha20-poly1305",
-                field_value_cipher="xchacha20-poly1305",
+                file_scope_cipher="aes256-gcm",
+                field_value_cipher="aes256-gcm",
                 field_envelope_cipher="aes256-gcm",
                 file_wrapping_key_id="disk",
                 field_wrapping_key_id="field",
@@ -5768,12 +5763,12 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
             applications[0]["components"][1]["envelope"]
             == tables[0]["key_dependencies"]["file"]
         )
-        entry["retiring_archive_ciphers"] = ["xchacha20-poly1305"]
+        entry["retiring_archive_ciphers"] = ["aes256-gcm"]
         assert repin() == evidence.DEPENDENCY
         progress = reconcile(rotation_progress=True)
         blockers = progress["retirement_blockers"]
         assert progress["retained_dependency"] is True
-        assert blockers["archive_ciphers"]["xchacha20-poly1305"] == [
+        assert blockers["archive_ciphers"]["aes256-gcm"] == [
             dict(
                 scope_id="gcs",
                 name=source["name"],
@@ -6439,7 +6434,7 @@ def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
     assert all(row["key_version"] is None for row in components)
     assert all(row["key_reference"] == "current" for row in components[:-1])
     assert components[0]["recovery_checks"] == sorted(evidence.BACKUP_RECOVERY_CHECKS)
-    assert components[0]["ciphers"] == ["xchacha20-poly1305"]
+    assert components[0]["ciphers"] == ["aes256-gcm"]
     reports["s3"]["copies"][0]["managed_tables"].pop()
     assert evidence.main(["--dependency-manifest", str(write())]) == 2
     assert "dependency_manifest" not in json.loads(capsys.readouterr().out)
@@ -6500,7 +6495,7 @@ def test_manifest_separates_disposable_cache_from_retained_archives(lake_cache_p
     assert key["member"] == node["owner"]
     assert key["recovery"] == "disposable"
     assert key["recovery_checks"] == []
-    assert key["ciphers"] == ["aes256-gcm", "xchacha20-poly1305"]
+    assert key["ciphers"] == ["aes256-gcm"]
 
 
 def test_fleet_manifest_attributes_each_shared_key_use_once_per_resource(inventories):
@@ -7920,7 +7915,7 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
             "valid_until": approved["valid_until"],
             "scopes": [archive_scope],
             "fleet_retiring_keys": ["archive"],
-            "fleet_retiring_archive_ciphers": ["aes256-gcm", "xchacha20-poly1305"],
+            "fleet_retiring_archive_ciphers": ["aes256-gcm"],
             "backup_recovery": {
                 **approved["backup_recovery"],
                 "verify_mounted_files": True,
@@ -8064,7 +8059,7 @@ def test_fleet_replays_signed_native_recovery(
             sha256=f"{index:064x}",
             documents=1,
             cipher="aes256-gcm",
-            envelope_cipher="xchacha20-poly1305",
+            envelope_cipher="aes256-gcm",
             wrapping_key_id="disposable",
         )
     publication = "0" * 64 if fault == "zero_publication" else "c7" * 32
@@ -9501,19 +9496,11 @@ def test_fleet_cipher_reconciles_local_s3_and_gcs_copies(pinned_s3_versions, tmp
     assert original["status"] == evidence.CLEAR
     assert "archive_ciphers" not in original["fleet"]
     plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
-    # The temporary Lite destination uses AES but is not a retained dependency.
-    clear = verify()
-    assert clear["status"] == evidence.CLEAR
-    assert clear["fleet"]["archive_ciphers"] == [
-        dict(cipher="aes256-gcm", status=evidence.CLEAR, dependencies=[], unresolved=[])
-    ]
-    plan["fleet_retiring_archive_ciphers"].append("xchacha20-poly1305")
     result = verify()
     assert result["status"] == evidence.DEPENDENCY
-    aes, xchacha = result["fleet"]["archive_ciphers"]
-    assert aes["status"] == evidence.CLEAR
-    assert xchacha["status"] == evidence.DEPENDENCY
-    assert xchacha["dependencies"] == [
+    (aes,) = result["fleet"]["archive_ciphers"]
+    assert aes["status"] == evidence.DEPENDENCY
+    assert aes["dependencies"] == [
         dict(scope_id="local", ref="offline", format="afe"),
         *[
             dict(scope_id="s3", object_key="vault/backup", version_id=v)
@@ -9530,11 +9517,9 @@ def test_fleet_cipher_reconciles_local_s3_and_gcs_copies(pinned_s3_versions, tmp
     scopes = manifest_scopes(result)
     index = result["dependency_manifest"]["archive_cipher_index"]
     assert len(index) == 1
-    assert index[0]["cipher"] == "xchacha20-poly1305"
+    assert index[0]["cipher"] == "aes256-gcm"
     assert len(index[0]["resources"]) == 4
-    for use, expected in zip(
-        index[0]["resources"], xchacha["dependencies"], strict=True
-    ):
+    for use, expected in zip(index[0]["resources"], aes["dependencies"], strict=True):
         assert not use["directory"]
         scope_id = use["scope_id"]
         assert scope_id == expected["scope_id"]
@@ -9552,22 +9537,21 @@ def test_fleet_cipher_reconciles_local_s3_and_gcs_copies(pinned_s3_versions, tmp
     )
     del copy["envelope_cipher"]
     partial = verify()
-    assert partial["status"] == evidence.UNVERIFIED
-    assert "dependency_manifest" not in partial
-    aes, known = partial["fleet"]["archive_ciphers"]
-    assert aes["unresolved"] == [dict(scope_id="local", ref="offline", format="afe")]
-    assert known["dependencies"] == xchacha["dependencies"]
-    assert all(row["status"] == evidence.UNVERIFIED for row in partial["fleet"]["keys"])
+    assert partial["status"] == evidence.DEPENDENCY
+    (known,) = partial["fleet"]["archive_ciphers"]
+    assert known["unresolved"] == []
+    assert known["dependencies"] == aes["dependencies"]
+    assert all(row["status"] == evidence.CLEAR for row in partial["fleet"]["keys"])
 
 
 def test_fleet_cipher_preserves_positive_matches_when_coverage_is_partial(inventories):
     plan, reports, write, now = inventories
-    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm", "xchacha20-poly1305"]
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
     reports["local"]["copies"][0]["envelope_cipher"] = "aes256-gcm"
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
     assert result["status"] == evidence.UNVERIFIED
-    assert set(result["fleet"]["unverified_scopes"]) == {"local", "gcs"}
-    aes, xchacha = result["fleet"]["archive_ciphers"]
+    assert set(result["fleet"]["unverified_scopes"]) == {"gcs"}
+    (aes,) = result["fleet"]["archive_ciphers"]
     local = dict(scope_id="local", ref="generation", format="directory_key")
     deleted = dict(
         scope_id="gcs",
@@ -9576,18 +9560,15 @@ def test_fleet_cipher_preserves_positive_matches_when_coverage_is_partial(invent
         state="soft_deleted",
         restore_token="token",
     )
-    assert aes["dependencies"] == [local]
     assert aes["unresolved"] == [deleted]
-    assert xchacha["unresolved"] == [local, deleted]
-    assert xchacha["dependencies"] == [
-        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
+    assert aes["dependencies"] == [
+        local,
+        dict(scope_id="s3", object_key="vault/backup", version_id="pinned"),
     ]
     assert "dependency_manifest" not in result
 
 
-@pytest.mark.parametrize(
-    "targets", [[], None, ["unknown"], ["aes256-gcm"] * 2, ["xchacha20-poly1305"]]
-)
+@pytest.mark.parametrize("targets", [[], None, ["unknown"], ["aes256-gcm"] * 2])
 def test_fleet_cipher_targets_must_cover_selected_suites(inventories, targets):
     plan, _, write, now = inventories
     plan["fleet_retiring_archive_ciphers"] = targets
@@ -9623,11 +9604,11 @@ def test_fleet_cipher_failed_generation_keeps_other_version_dependencies(
         tmp_path, entry, audit, source, archive, receipts[0]["lite_restore"]
     )
     entry["archive_recoveries"][0]["report_sha256"] = "ff" * 32
-    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm", "xchacha20-poly1305"]
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
     result = verify()
     assert result["status"] == evidence.UNVERIFIED
-    aes, xchacha = result["fleet"]["archive_ciphers"]
-    for verdict in (aes, xchacha):
+    (aes,) = result["fleet"]["archive_ciphers"]
+    for verdict in (aes,):
         assert verdict["status"] == evidence.UNVERIFIED
         assert (
             dict(
@@ -9638,7 +9619,7 @@ def test_fleet_cipher_failed_generation_keeps_other_version_dependencies(
             )
             in verdict["unresolved"]
         )
-    assert {row["version_id"] for row in xchacha["dependencies"]} == {
+    assert {row["version_id"] for row in aes["dependencies"]} == {
         "second",
         "pinned",
     }
@@ -9671,15 +9652,19 @@ def test_cipher_only_fleet_reconciles_managed_table_layers(inventories):
     plan.update(
         scopes=[entry],
         fleet_retiring_keys=[],
-        fleet_retiring_archive_ciphers=["aes256-gcm", "xchacha20-poly1305"],
+        fleet_retiring_archive_ciphers=["aes256-gcm"],
     )
+    entry["retiring_archive_ciphers"] = reports["s3"]["retiring_archive_ciphers"] = [
+        "aes256-gcm"
+    ]
+    reports["s3"]["copies"][0]["uses_retiring_archive_cipher"] = True
+    reports["s3"]["status"] = evidence.DEPENDENCY
     entry["retiring_keys"] = reports["s3"]["retiring_keys"] = []
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
     assert result["status"] == evidence.DEPENDENCY
     assert result["fleet"]["keys"] == []
-    aes, xchacha = result["fleet"]["archive_ciphers"]
-    assert aes["status"] == evidence.CLEAR
-    assert xchacha["dependencies"] == [
+    (aes,) = result["fleet"]["archive_ciphers"]
+    assert aes["dependencies"] == [
         dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
     ]
     assert manifest_scopes(result)["s3"]["resources"]
@@ -9700,16 +9685,12 @@ def test_fleet_cipher_finds_nested_managed_layer_on_a_key_only_scope(inventories
     )
     entry["retiring_archive_ciphers"] = report["retiring_archive_ciphers"] = []
     table = report["copies"][0]["managed_tables"][1]
-    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
     del table["field_value_cipher"]
     partial = evidence.reconcile(write(), lambda: now)
-    assert partial["status"] == evidence.UNVERIFIED
-    assert partial["fleet"]["archive_ciphers"][0]["unresolved"] == [
-        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
-    ]
-    table.update(
-        field_value_cipher="xchacha20-poly1305", file_scope_cipher="aes256-gcm"
-    )
+    assert partial["status"] == evidence.DEPENDENCY
+    assert partial["fleet"]["archive_ciphers"][0]["unresolved"] == []
+    table.update(field_value_cipher="aes256-gcm", file_scope_cipher="aes256-gcm")
     found = evidence.reconcile(write(), lambda: now)
     assert found["status"] == evidence.DEPENDENCY
     assert found["scopes"][0]["audit_status"] == evidence.CLEAR
@@ -9720,10 +9701,10 @@ def test_fleet_cipher_finds_nested_managed_layer_on_a_key_only_scope(inventories
 
 def test_fleet_cipher_index_keeps_directory_aggregates_separate():
     directory = dict(
-        directory_ciphers=["aes256-gcm", "chacha20-poly1305"],
+        directory_ciphers=["aes256-gcm"],
         components=[
-            dict(ciphers=["aes256-gcm", "xchacha20-poly1305"]),
-            dict(ciphers=["xchacha20-poly1305"]),
+            dict(ciphers=["aes256-gcm"]),
+            dict(ciphers=["aes256-gcm"]),
         ],
     )
     result = evidence.archive_cipher_index(
@@ -9742,9 +9723,7 @@ def test_fleet_cipher_index_keeps_directory_aggregates_separate():
             ],
         )
         for suite, indices, aggregate in [
-            ("aes256-gcm", [0], True),
-            ("chacha20-poly1305", [], True),
-            ("xchacha20-poly1305", [0, 1], False),
+            ("aes256-gcm", [0, 1], True),
         ]
     ]
 
@@ -10061,13 +10040,13 @@ def test_gcs_native_zip_inherits_managed_field_keys_without_s3_storage_key(
         ] == [("field", "documents")]
 
     # Content agreement cannot discharge a generation's independent restore gate.
-    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm", "xchacha20-poly1305"]
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
     result = evidence.reconcile(prepare(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     suite = next(
         row
         for row in result["fleet"]["archive_ciphers"]
-        if row["cipher"] == "xchacha20-poly1305"
+        if row["cipher"] == "aes256-gcm"
     )
     assert {
         row["native_container"]

@@ -123,9 +123,18 @@ const mldsa87: tls.SignatureScheme = @fromBackingInt(0x0906);
 
 pub const KeyExchangePolicy = enum {
     compatible,
+    /// Permit explicitly configured HTTP, but require hybrid TLS 1.3 for HTTPS.
+    hybrid_on_tls,
     require_hybrid,
     require_mlkem1024,
     require_mlkem1024_mldsa87,
+
+    pub fn requiresTls(self: @This()) bool {
+        return switch (self) {
+            .compatible, .hybrid_on_tls => false,
+            else => true,
+        };
+    }
 
     fn requiresMldsa87(self: @This()) bool {
         return self == .require_mlkem1024_mldsa87;
@@ -138,7 +147,7 @@ pub const KeyExchangePolicy = enum {
     fn allows(self: @This(), version: tls.ProtocolVersion, group: ?tls.NamedGroup) bool {
         return switch (self) {
             .compatible => true,
-            .require_hybrid => version == .tls_1_3 and (group == .x25519_ml_kem768 or group == secp384r1_mlkem1024),
+            .hybrid_on_tls, .require_hybrid => version == .tls_1_3 and (group == .x25519_ml_kem768 or group == secp384r1_mlkem1024),
             .require_mlkem1024, .require_mlkem1024_mldsa87 => version == .tls_1_3 and group == secp384r1_mlkem1024,
         };
     }
@@ -196,7 +205,7 @@ pub const Options = struct {
     /// Populated when `error.TlsAlert` is returned from `init`.
     alert: ?*tls.Alert = null,
 
-    key_exchange_policy: KeyExchangePolicy = .compatible,
+    key_exchange_policy: KeyExchangePolicy = .hybrid_on_tls,
 
     pub const entropy_len = 304;
 };
@@ -1500,7 +1509,7 @@ fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *c
         .ed25519,
     })) ++ tls.extension(.supported_groups, array(u16, tls.NamedGroup, switch (policy) {
         .compatible => .{ .x25519_ml_kem768, secp384r1_mlkem1024, .secp256r1, .secp384r1, .x25519 },
-        .require_hybrid => .{ .x25519_ml_kem768, secp384r1_mlkem1024 },
+        .hybrid_on_tls, .require_hybrid => .{ .x25519_ml_kem768, secp384r1_mlkem1024 },
         .require_mlkem1024, .require_mlkem1024_mldsa87 => .{secp384r1_mlkem1024},
     })) ++ tls.extension(.psk_key_exchange_modes, array(u8, tls.PskKeyExchangeMode, .{
         .psk_dhe_ke,

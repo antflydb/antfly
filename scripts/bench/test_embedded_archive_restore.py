@@ -761,3 +761,46 @@ def test_merge_budget_requires_comparable_work_and_checks_each_candidate(capsys)
     ):
         with pytest.raises(ValueError, match="merge"):
             emit_report(invalid, None, merge_limit=150)
+
+
+@pytest.mark.parametrize("primary_dense", [False, True])
+@pytest.mark.parametrize(
+    "name,change",
+    [
+        ("profiles", {"dims": 256}),
+        ("profiles", {"metric": "cosine"}),
+        ("profiles", {"field": "other"}),
+        ("profiles", {"external": None}),
+        ("terms", {"field": "other"}),
+        ("terms", {"external": False}),
+    ],
+)
+def test_vector_restore_rejects_changed_projection_with_valid_counts(
+    primary_dense, name, change
+):
+    import json
+    from embedded_archive_restore import vector_indexes, verify_vectors
+
+    definitions = vector_indexes(128, primary_dense=primary_dense)
+
+    class Table:
+        def status(self):
+            return {
+                "stats": {
+                    "indexes": [
+                        dict(name=key, kind=kind, doc_count=4, repair_degraded=False)
+                        for key, (kind, _) in definitions.items()
+                    ]
+                }
+            }
+
+        def list_indexes(self):
+            return [
+                dict(name=key, kind=kind, config_json=json.dumps(config))
+                for key, (kind, config) in definitions.items()
+            ]
+
+    verify_vectors(Table(), 4, 128, primary_dense=primary_dense)
+    definitions[name][1].update(change)
+    with pytest.raises(ValueError, match=f"changed {name} projection"):
+        verify_vectors(Table(), 4, 128, primary_dense=primary_dense)

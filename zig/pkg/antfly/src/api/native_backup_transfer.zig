@@ -117,7 +117,7 @@ pub const Client = struct {
 
     /// The caller owns a fresh uncommitted sink. Publish it only after this
     /// returns the size- and digest-verified receipt.
-    pub fn fetch(self: Client, a: std.mem.Allocator, endpoint: []const u8, request: Request, max_bytes: usize, sink: *std.Io.Writer, required_cipher: ?codec.Cipher, context: Context) !birth.BackupReceipt {
+    pub fn fetch(self: Client, a: std.mem.Allocator, endpoint: []const u8, request: Request, max_bytes: usize, sink: *std.Io.Writer, required_cipher: codec.Cipher, context: Context) !birth.BackupReceipt {
         try request.validate();
         try context.ensureActive();
         if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(endpoint) or max_bytes == 0)
@@ -163,8 +163,7 @@ test "native backup transfer checks a split cipher prefix before accepting the b
     var archive: [codec.cipher_prefix_bytes + 4]u8 = undefined;
     @memcpy(archive[0..codec.magic.len], codec.magic);
     @memcpy(archive[codec.cipher_prefix_bytes..], "body");
-    for ([_]?codec.Cipher{ .xchacha20_poly1305, .aes256_gcm, null }) |cipher| {
-        const version = if (cipher) |suite| @backingInt(suite) else std.math.maxInt(u16);
+    for ([_]u16{ 1, @backingInt(codec.Cipher.aes256_gcm), std.math.maxInt(u16) }) |version| {
         std.mem.writeInt(u16, archive[codec.magic.len..][0..2], version, .little);
         var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer output.deinit();
@@ -180,16 +179,15 @@ test "native backup transfer checks a split cipher prefix before accepting the b
         };
         const split = codec.cipher_prefix_bytes - 1;
         try Receiver.write(&receiver, archive[0..split]);
-        if (cipher == .aes256_gcm) {
+        if (version == @backingInt(codec.Cipher.aes256_gcm)) {
             try Receiver.write(&receiver, archive[split..]);
             try std.testing.expectEqualSlices(u8, &archive, output.written());
             var expected: [32]u8 = undefined;
             Sha256.hash(&archive, &expected, .{});
             try std.testing.expectEqual(expected, receiver.hasher.finalResult());
         } else {
-            const expected = if (cipher == null) error.BackupIntegrityFailure else error.BackupWriteCipherPolicyMismatch;
-            try std.testing.expectError(expected, Receiver.write(&receiver, archive[split..]));
-            try std.testing.expectEqual(cipher != null, receiver.mismatched_cipher);
+            try std.testing.expectError(error.BackupIntegrityFailure, Receiver.write(&receiver, archive[split..]));
+            try std.testing.expect(!receiver.mismatched_cipher);
             try std.testing.expectEqualSlices(u8, archive[0..split], output.written());
         }
     }
@@ -200,7 +198,7 @@ const Receiver = struct {
     context: Context,
     sink: *std.Io.Writer,
     max_bytes: usize,
-    required_cipher: ?codec.Cipher,
+    required_cipher: codec.Cipher,
     cipher_prefix: [codec.cipher_prefix_bytes]u8 = undefined,
     mismatched_cipher: bool = false,
     receipt: ?birth.BackupReceipt = null,
@@ -230,7 +228,7 @@ const Receiver = struct {
         defer parsed.deinit();
         try validateReceipt(self.request, parsed.value);
         if (parsed.value.artifact_size_bytes > self.max_bytes) return error.BackupExpansionLimitExceeded;
-        if (self.required_cipher != null and parsed.value.artifact_size_bytes < self.cipher_prefix.len) return error.BackupIntegrityFailure;
+        if (parsed.value.artifact_size_bytes < self.cipher_prefix.len) return error.BackupIntegrityFailure;
         self.receipt = parsed.value;
     }
 
@@ -239,18 +237,18 @@ const Receiver = struct {
         try self.context.ensureActive();
         const receipt = self.receipt orelse return error.BackupIntegrityFailure;
         if (bytes.len > receipt.artifact_size_bytes - self.bytes) return error.BackupIntegrityFailure;
-        if (self.required_cipher) |required| if (self.bytes < self.cipher_prefix.len) {
+        if (self.bytes < self.cipher_prefix.len) {
             const offset: usize = @intCast(self.bytes);
             const len = @min(bytes.len, self.cipher_prefix.len - offset);
             @memcpy(self.cipher_prefix[offset..][0..len], bytes[0..len]);
             if (offset + len == self.cipher_prefix.len) {
                 const suite = codec.declaredCipher(&self.cipher_prefix) catch return error.BackupIntegrityFailure;
-                if (suite != required) {
+                if (suite != self.required_cipher) {
                     self.mismatched_cipher = true;
                     return error.BackupWriteCipherPolicyMismatch;
                 }
             }
-        };
+        }
         try self.sink.writeAll(bytes);
         self.hasher.update(bytes);
         self.bytes += bytes.len;

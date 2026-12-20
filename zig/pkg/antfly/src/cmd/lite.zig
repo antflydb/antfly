@@ -127,10 +127,10 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
     }
     try std.testing.expectError(error.LiteFileKeyRequired, Cli.run(&.{ "restore", archive, "--out", restored, "--keyring", backup_keys, "--cipher", "aes256-gcm" }));
     try Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--staging-dir", root, "--cipher", "aes256-gcm" });
-    try std.testing.expectError(error.UnexpectedLiteFileCipher, Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--replace", "--cipher", "xchacha20-poly1305" }));
+    try std.testing.expectError(error.InvalidArguments, Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--replace", "--cipher", "unsupported" }));
     try std.testing.expectError(error.InvalidArguments, Cli.run(&.{ "--file-keyring", db_keys, "restore", snapshot_path, "--out", imported, "--cipher", "aes256-gcm" }));
     try Cli.run(&.{ "--file-keyring", db_keys, "init", imported, "--cipher", "aes256-gcm" });
-    try std.testing.expectError(error.UnexpectedLiteFileCipher, Cli.run(&.{ "--file-keyring", db_keys, "import", imported, "--from", archive, "--keyring", backup_keys, "--cipher", "xchacha20-poly1305" }));
+    try std.testing.expectError(error.InvalidArguments, Cli.run(&.{ "--file-keyring", db_keys, "import", imported, "--from", archive, "--keyring", backup_keys, "--cipher", "unsupported" }));
     try Cli.run(&.{ "--file-keyring", db_keys, "import", imported, "--from", archive, "--keyring", backup_keys, "--cipher", "aes256-gcm" });
     try std.testing.expectError(error.LiteFileKeyRequired, Cli.run(&.{ "status", restored }));
     try std.testing.expectError(error.Unavailable, Cli.run(&.{ "--file-keyring", backup_keys, "status", restored }));

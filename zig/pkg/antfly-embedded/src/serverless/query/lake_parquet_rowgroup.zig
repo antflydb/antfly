@@ -619,7 +619,7 @@ fn persistentObjectRangeEntryAgeOrder(
 
 const cache_key_mount = @import("../../common/lake_cache_key.zig");
 const RangeFrame = @import("antfly_platform").authenticated_stream.DetachedFrame;
-const encrypted_range_magic = "AFORC03\n";
+const encrypted_range_magic = "AFORCA1\n";
 const encrypted_range_overhead = encrypted_range_magic.len + @sizeOf(RangeFrame.Header);
 
 const RangeKeys = struct {
@@ -834,6 +834,7 @@ const PersistentObjectRangeCacheState = struct {
     };
     const inventory_checkpoint_name = "INVENTORY.clean";
     const inventory_checkpoint_magic = "AFIC2";
+    const encrypted_inventory_magic = "AFIA1";
     const inventory_stamp_len = 5 + 8 + 16 + 16;
     const inventory_checkpoint_header = inventory_stamp_len + 32;
     const encrypted_inventory_header = inventory_stamp_len + @sizeOf(RangeFrame.Header);
@@ -859,7 +860,7 @@ const PersistentObjectRangeCacheState = struct {
         // from being enabled; after a crash the full scan remains authoritative.
         try dir.deleteFile(io, inventory_checkpoint_name);
         const header_len: usize = if (self.keys != null) encrypted_inventory_header else inventory_checkpoint_header;
-        if (bytes.len < header_len or !std.mem.eql(u8, bytes[0..5], inventory_checkpoint_magic)) return false;
+        if (bytes.len < header_len or !std.mem.eql(u8, bytes[0..5], if (self.keys != null) encrypted_inventory_magic else inventory_checkpoint_magic)) return false;
         if (std.mem.readInt(u64, bytes[5..13], .little) != @as(u64, @intCast(stamp.inode)) or
             std.mem.readInt(i128, bytes[13..29], .little) != stamp.mtime.toNanoseconds() or
             std.mem.readInt(i128, bytes[29..45], .little) != stamp.ctime.toNanoseconds()) return false;
@@ -935,7 +936,7 @@ const PersistentObjectRangeCacheState = struct {
         try dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(1) } });
         const stamp = try dir.statFile(io, ".", .{});
         var header: [encrypted_inventory_header]u8 = undefined;
-        header[0..5].* = inventory_checkpoint_magic.*;
+        header[0..5].* = if (self.keys != null) encrypted_inventory_magic.* else inventory_checkpoint_magic.*;
         std.mem.writeInt(u64, header[5..13], @intCast(stamp.inode), .little);
         std.mem.writeInt(i128, header[13..29], stamp.mtime.toNanoseconds(), .little);
         std.mem.writeInt(i128, header[29..45], stamp.ctime.toNanoseconds(), .little);

@@ -20,10 +20,7 @@ const std = @import("std");
 const Protection = @import("wal_cipher.zig").Protection;
 const Suite = @import("run_cipher.zig").Suite;
 const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
-const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-
-const magic = "AFMEDIT1";
-const aes_magic = "AFMEDIT2";
+const magic = "AFMEDIT2";
 const salt_end = magic.len + 32;
 const len_end = salt_end + 8;
 pub const header_len = len_end + tag_len;
@@ -32,7 +29,6 @@ pub const tag_len = 16;
 
 fn editKey(scope: *const Protection, suite: Suite, segment: u64, sequence: u64, salt: *const [32]u8) [32]u8 {
     var key = switch (suite) {
-        .chacha20_poly1305 => scope.manifestKey("antfly/directory/manifest-edit-key/v1"),
         .aes_256_gcm => scope.manifestKey("antfly/directory/manifest-edit-key/aes256-gcm/v1"),
     };
     defer std.crypto.secureZero(u8, &key);
@@ -40,16 +36,9 @@ fn editKey(scope: *const Protection, suite: Suite, segment: u64, sequence: u64, 
     std.mem.writeInt(u64, identity[0..8], segment, .little);
     std.mem.writeInt(u64, identity[8..16], sequence, .little);
     var result: [32]u8 = undefined;
-    if (suite == .aes_256_gcm) {
-        var extracted = Hkdf.extract(salt, &key);
-        defer std.crypto.secureZero(u8, &extracted);
-        Hkdf.expand(&result, &identity, extracted);
-        return result;
-    }
-    var mac = Hmac.init(&key);
-    mac.update(&identity);
-    mac.update(salt);
-    mac.final(&result);
+    var extracted = Hkdf.extract(salt, &key);
+    defer std.crypto.secureZero(u8, &extracted);
+    Hkdf.expand(&result, &identity, extracted);
     return result;
 }
 
@@ -68,8 +57,8 @@ pub fn sealAlloc(allocator: std.mem.Allocator, scope: *const Protection, segment
     if (scope.runs == null) return error.LsmProtectionModeMismatch;
     const wire = try allocator.alloc(u8, try sealedSize(encoded.len));
     errdefer allocator.free(wire);
-    const suite: Suite = if (scope.write_suite == .aes256_gcm) .aes_256_gcm else .chacha20_poly1305;
-    @memcpy(wire[0..magic.len], if (suite == .aes_256_gcm) aes_magic else magic);
+    const suite: Suite = .aes_256_gcm;
+    @memcpy(wire[0..magic.len], magic);
     const salt = wire[magic.len..salt_end];
     try scope.io.randomSecure(salt);
     var key = editKey(scope, suite, segment, sequence, salt);
@@ -113,12 +102,8 @@ pub const Frame = struct {
 pub fn openHeader(scope: *const Protection, segment: u64, sequence: u64, bytes: []const u8, limit: usize) !?Frame {
     if (scope.runs == null) return error.LsmProtectionModeMismatch;
     const prefix = @min(bytes.len, magic.len);
-    const suite: Suite = if (std.mem.eql(u8, bytes[0..prefix], magic[0..prefix]))
-        .chacha20_poly1305
-    else if (std.mem.eql(u8, bytes[0..prefix], aes_magic[0..prefix]))
-        .aes_256_gcm
-    else
-        return error.InvalidManifest;
+    if (!std.mem.eql(u8, bytes[0..prefix], magic[0..prefix])) return error.InvalidManifest;
+    const suite: Suite = .aes_256_gcm;
     if (bytes.len < header_len) return null;
     var key = editKey(scope, suite, segment, sequence, bytes[magic.len..salt_end]);
     defer std.crypto.secureZero(u8, &key);

@@ -1142,9 +1142,7 @@ fn validatePrimary(primary: Primary) !void {
     const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
         primary.artifact_version == 2) or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            primary.artifact_version >= 1 and
-            primary.artifact_version <= wal_checkpoint.directory_aes_version and
-            primary.artifact_version != wal_checkpoint.prerelease_directory_version);
+            (primary.artifact_version == 1 or wal_checkpoint.isAesVersion(primary.artifact_version)));
     if (!supported or primary.source_backend.len == 0 or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
             !std.mem.eql(u8, primary.source_backend, "lsm")))
@@ -1197,7 +1195,7 @@ test "directory native checkpoint inventory requires the bounded wrapped key for
         .{ .path = "primary-lsm/" ++ directory_key.basename, .role = .primary, .size_bytes = 256, .sha256 = "", .projection_name = "" },
         .{ .path = "primary-lsm/manifest.bin", .role = .primary, .size_bytes = 128, .sha256 = "", .projection_name = "" },
     };
-    var manifest = Manifest{ .format_version = format_version, .capture_target_sequence = 0, .artifacts = &files, .projections = &.{}, .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_directory_version } };
+    var manifest = Manifest{ .format_version = format_version, .capture_target_sequence = 0, .artifacts = &files, .projections = &.{}, .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_aes_version } };
     try validatePrimaryInventory(&manifest);
     files[0].size_bytes = directory_key.max_envelope_bytes + 1;
     try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
@@ -1207,10 +1205,10 @@ test "directory native checkpoint inventory requires the bounded wrapped key for
     manifest.primary.artifact_version = 1;
     try validatePrimary(manifest.primary);
     try validatePrimaryInventory(&manifest);
-    manifest.primary.artifact_version = wal_checkpoint.prerelease_directory_version;
-    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimary(manifest.primary));
-    manifest.primary.artifact_version = 4;
-    try validatePrimaryInventory(&manifest);
+    for ([_]u32{ 3, 4, 5 }) |unsupported| {
+        manifest.primary.artifact_version = unsupported;
+        try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimary(manifest.primary));
+    }
     manifest.primary.artifact_version = wal_checkpoint.directory_aes_version;
     try validatePrimary(manifest.primary);
     try validatePrimaryInventory(&manifest);
@@ -1387,7 +1385,6 @@ pub const ProjectionCiphers = struct {
     fn addControl(self: *ProjectionCiphers, control: WalFrames.VerifiedControl) void {
         switch (control.suite) {
             .aes256_gcm => self.aes256_gcm_artifacts += 1,
-            .xchacha20_poly1305 => self.xchacha20_poly1305_artifacts += 1,
         }
     }
 
@@ -1400,18 +1397,13 @@ pub const ProjectionCiphers = struct {
     fn addRun(self: *ProjectionCiphers, suite: @import("../lsm_backend/run_cipher.zig").Suite) void {
         switch (suite) {
             .aes_256_gcm => self.aes256_gcm_artifacts += 1,
-            .chacha20_poly1305 => self.chacha20_poly1305_artifacts += 1,
         }
     }
 
     fn addCheckpoint(self: *ProjectionCiphers, checkpoint: @import("managed_primary_transfer.zig").CipherInventory) void {
         self.aes256_gcm_artifacts += checkpoint.aes256_gcm_runs;
         self.chacha20_poly1305_artifacts += checkpoint.chacha20_poly1305_runs;
-        if (std.mem.eql(u8, checkpoint.manifest_cipher, "aes256-gcm")) {
-            self.aes256_gcm_artifacts += 1;
-        } else {
-            self.xchacha20_poly1305_artifacts += 1;
-        }
+        self.aes256_gcm_artifacts += 1;
     }
 };
 
@@ -2600,7 +2592,7 @@ test "backup preflight binds both graph checkpoints to their index and direction
     defer a.free(first);
     var incoming = try IndexLsmScope.graph_reverse.deriveEnrolled(&parent, "links");
     defer incoming.deinit();
-    incoming.setWriteSuite(.xchacha20_poly1305);
+    incoming.setWriteSuite(.aes256_gcm);
     const second = try wal_checkpoint.seal(a, &incoming, raw);
     defer a.free(second);
     try tmp.dir.writeFile(io, .{ .sub_path = forward, .data = first });
@@ -2617,7 +2609,7 @@ test "backup preflight binds both graph checkpoints to their index and direction
         .format_version = format_version,
         .capture_target_sequence = 7,
         .artifacts = &artifacts,
-        .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_directory_version },
+        .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_aes_version },
         .projections = &.{.{
             .name = "links",
             .kind = "graph",
@@ -2635,8 +2627,8 @@ test "backup preflight binds both graph checkpoints to their index and direction
         }},
     };
     const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
-    try std.testing.expectEqual(@as(u64, 1), result.aes256_gcm_artifacts);
-    try std.testing.expectEqual(@as(u64, 1), result.xchacha20_poly1305_artifacts);
+    try std.testing.expectEqual(@as(u64, 2), result.aes256_gcm_artifacts);
+    try std.testing.expectEqual(@as(u64, 0), result.xchacha20_poly1305_artifacts);
     // An intact checkpoint from the other direction or a sibling graph
     // must fail even when its manifest is valid under the same parent.
     try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = first });
@@ -2733,10 +2725,10 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     const sealed_exact = try Fixture.frame(&exact_wal, 1, 0, WalFrames.frame_magic);
     const sealed_source = try Fixture.frame(&source_wal, 1, 0, WalFrames.frame_magic);
     const active_source = try Fixture.frame(&source_wal, 2, 0, WalFrames.frame_magic);
-    exact_wal.setWriteSuite(.xchacha20_poly1305);
+    exact_wal.setWriteSuite(.aes256_gcm);
     const active_exact = try Fixture.frame(&exact_wal, 2, 0, WalFrames.frame_magic);
     const posting_first = try Fixture.frame(&posting, 2, 0, WalFrames.posting_frame_magic);
-    posting.setWriteSuite(.xchacha20_poly1305);
+    posting.setWriteSuite(.aes256_gcm);
     const posting_last = try Fixture.frame(&posting, 2, 3, WalFrames.posting_frame_magic);
     const mixed_posting = posting_first ++ posting_last;
 
@@ -2779,8 +2771,8 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
     try std.testing.expectEqual(@as(u64, 3), result.aes256_gcm_artifacts);
     try std.testing.expectEqual(@as(u64, 5), result.wal_extents);
-    try std.testing.expectEqual(@as(u64, 4), result.wal_ciphers.aes256_gcm_records);
-    try std.testing.expectEqual(@as(u64, 2), result.wal_ciphers.xchacha20_poly1305_records);
+    try std.testing.expectEqual(@as(u64, 6), result.wal_ciphers.aes256_gcm_records);
+    try std.testing.expectEqual(@as(u64, 0), result.wal_ciphers.xchacha20_poly1305_records);
     try std.testing.expectEqual(@as(u64, 1), result.cipher_free_controls);
     try std.testing.expectEqual(@as(u64, 9), result.total());
 

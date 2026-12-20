@@ -350,7 +350,7 @@ fn inspectCipherInventory(a: Allocator, tree: AuditTree, encoded: []const u8, pr
     }
     if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
     var result: CipherInventory = .{
-        .manifest_cipher = if (checkpoint.isAesVersion(checkpoint.version(encoded))) "aes256-gcm" else "xchacha20-poly1305",
+        .manifest_cipher = "aes256-gcm",
     };
     var runs = tree;
     const prefix: []const u8 = switch (tree.root) {
@@ -382,7 +382,6 @@ fn inspectCipherInventory(a: Allocator, tree: AuditTree, encoded: []const u8, pr
         defer reader.deinit();
         switch (reader.suite) {
             .aes_256_gcm => result.aes256_gcm_runs += 1,
-            .chacha20_poly1305 => result.chacha20_poly1305_runs += 1,
         }
     }
     return result;
@@ -482,7 +481,7 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
         .store_id = std.fmt.bytesToHex(material.store_id, .lower),
         .envelope_sha256 = std.fmt.bytesToHex(control_digest, .lower),
         .size_bytes = cost,
-        .manifest_cipher = if (checkpoint.isAesVersion(checkpoint.version(encoded))) "aes256-gcm" else "xchacha20-poly1305",
+        .manifest_cipher = "aes256-gcm",
     };
     var hash = Sha256.init(.{});
     if (index) |identity| {
@@ -528,7 +527,6 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
             const verified = try cipher.Reader.verifyCiphertext(wire, &scope.runs.?, run.id, buffer);
             switch (verified.suite) {
                 .aes_256_gcm => result.aes256_gcm_runs += 1,
-                .chacha20_poly1305 => result.chacha20_poly1305_runs += 1,
             }
             var id_bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &id_bytes, run.id, .little);

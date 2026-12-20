@@ -106866,7 +106866,7 @@ test "db mounted primary protects change journal bytes and rejects owner substit
                 const evidence = try std.json.parseFromSlice(std.json.Value, a, report, .{});
                 defer evidence.deinit();
                 try std.testing.expectEqualStrings("a", evidence.value.object.get("wrapping_key_id").?.string);
-                const count = if (explicit) "xchacha20_poly1305_records" else "aes256_gcm_records";
+                const count = "aes256_gcm_records";
                 try std.testing.expect(evidence.value.object.get(count).?.integer > 0);
                 seen += 1;
             }
@@ -106957,7 +106957,7 @@ test "db managed directory key splits with a durable independent child identity"
 }
 
 test "db managed directory native checkpoint recovers with its captured wrapping key" {
-    try verifyManagedDirectoryCheckpointRecovery(false, .xchacha20_poly1305);
+    try verifyManagedDirectoryCheckpointRecovery(false, .aes256_gcm);
 }
 
 test "protected directory text native backup recovers its physical index after removing the source" {
@@ -106994,7 +106994,7 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
     defer if (segment_install_path) |path| a.free(path);
     var segment_digest: [32]u8 = undefined;
     const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
-    const managed_version = if (suite == .aes256_gcm) checkpoint.managed_aes_version else checkpoint.managed_directory_version;
+    const managed_version = checkpoint.managed_aes_version;
     {
         var db = try DB.open(a, source.path(), options);
         defer db.close();
@@ -107036,7 +107036,7 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(captured, &digest, .{});
             try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("envelope_sha256").?.string);
-            try std.testing.expectEqualStrings("xchacha20-poly1305", parsed.value.object.get("envelope_cipher").?.string);
+            try std.testing.expectEqualStrings("aes256-gcm", parsed.value.object.get("envelope_cipher").?.string);
             try std.testing.expectEqualStrings("old", parsed.value.object.get("wrapping_key_id").?.string);
             const run_ids = parsed.value.object.get("run_ids").?.array.items;
             try std.testing.expect(run_ids.len != 0);
@@ -107182,9 +107182,6 @@ test "db republish managed primary preserves pending intents versions and opaque
         try std.testing.expectError(error.InvalidNativeCheckpoint, native_backup.republishManagedPrimary(a, io, root, old, failed, new, .none));
     }
     try std.testing.expectError(error.LsmSplitRequiresDistinctStore, native_backup.republishManagedPrimary(a, io, sealed, old, failed, old, .none));
-    var conflicting = new;
-    conflicting.wal_cipher = .xchacha20_poly1305;
-    try std.testing.expectError(error.LsmDirectoryWriteCipherMismatch, native_backup.republishManagedPrimary(a, io, sealed, old, failed, conflicting, .none));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "failed", .{}));
     try native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none);
     try std.testing.expectError(error.PathAlreadyExists, native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none));

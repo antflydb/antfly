@@ -138,11 +138,10 @@ with af.open("flat", storage=af.Storage.DIRECTORY) as db:
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["flat-field", "nested-field"])
-@pytest.mark.parametrize(("cipher", "format_version"), [("aes256-gcm", 2), ("xchacha20-poly1305", 1)])
 def test_managed_named_archive_requires_all_credentials_before_publication(
-    require_native, tmp_path, monkeypatch, nested, cipher, format_version
+    require_native, tmp_path, monkeypatch, nested
 ):
-    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
+    monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
     secret = secrets.token_bytes(32)
     options = {
         "database": "main",
@@ -168,7 +167,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
         document = {"visits": 3, "patient": {"notes": {"private_value": marker, "department": "A"}}}
         public_document = {"visits": 3, "patient": {"notes": {"department": "A"}}}
     policies = {}
-    file_ciphers = {"reports": "xchacha20-poly1305", "vitals": "aes256-gcm"}
+    file_ciphers = {"reports": "aes256-gcm", "vitals": "aes256-gcm"}
 
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -262,7 +261,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
     for retained in (archive, scoped, ordinary):
         with retained.open("rb") as stream:
             assert stream.read(8) == b"ANTFLYE\n"
-            assert int.from_bytes(stream.read(2), "little") == format_version
+            assert int.from_bytes(stream.read(2), "little") == 2
     assert marker.encode() not in wire
     assert not list(tmp_path.glob("*.children"))
     damaged = tmp_path / "damaged.afe"
@@ -483,7 +482,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     assert downloads == [version]
     report["completed_at"] = storage_audit.audit_timestamp()
     (verified,) = report["copies"]
-    assert verified["cipher"] == "xchacha20-poly1305"
+    assert verified["cipher"] == "aes256-gcm"
     assert verified["uses_retiring_archive_cipher"] is True
     assert verified["required_retiring_keys"] == ["retained-field"]
     tables = {table["table"]: table for table in verified["managed_tables"]}
@@ -494,12 +493,12 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     assert tables["reports"]["key_dependencies"]["kind"] == "document"
     assert tables["vitals"]["key_dependencies"]["kind"] == "relational"
     assert tables["reports"]["file_cipher"] == "aes256-gcm"
-    assert verified["envelope_cipher"] == "xchacha20-poly1305"
+    assert verified["envelope_cipher"] == "aes256-gcm"
     for table in tables.values():
-        assert table["file_envelope_cipher"] == "xchacha20-poly1305"
-        assert table["file_scope_cipher"] == "xchacha20-poly1305"
-        assert table["field_envelope_cipher"] == "xchacha20-poly1305"
-        assert table["field_value_cipher"] == "xchacha20-poly1305"
+        assert table["file_envelope_cipher"] == "aes256-gcm"
+        assert table["file_scope_cipher"] == "aes256-gcm"
+        assert table["field_envelope_cipher"] == "aes256-gcm"
+        assert table["field_value_cipher"] == "aes256-gcm"
     assert all(table["field_wrapping_key_id"] == "retained-field" for table in tables.values())
 
     # Change only the recorded table classification, leaving the S3 object unchanged.
@@ -892,7 +891,7 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     if not binary.is_file():
         pytest.skip("set ANTFLY_BINARY to run packaged managed directory restore")
 
-    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "xchacha20-poly1305")
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
     source, target = tmp_path / "source", tmp_path / "restored"
     archive, config = tmp_path / "managed.afe", tmp_path / "authority.json"
     archive_key = write_ring(tmp_path / "archive.keys")

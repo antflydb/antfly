@@ -451,7 +451,6 @@ const Scan = struct {
                     counts.sealed_manifests += 1;
                     switch (suite) {
                         .aes256_gcm => counts.aes256_gcm_frames += 1,
-                        .xchacha20_poly1305 => counts.xchacha20_poly1305_frames += 1,
                     }
                 }
             }
@@ -613,7 +612,6 @@ const Scan = struct {
         const counts = &self.run_ciphers.?;
         switch (evidence.suite) {
             .aes_256_gcm => counts.aes256_gcm_files += 1,
-            .chacha20_poly1305 => counts.chacha20_poly1305_files += 1,
         }
         return evidence.sha256;
     }
@@ -880,7 +878,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
         try std.testing.expectEqualStrings(owner.managed.owner, wrapper.key_dependency.member);
         try std.testing.expectEqual(.directory, wrapper.key_dependency.role);
         try std.testing.expectEqualStrings(wrapper.cipher, wrapper.key_dependency.cipher);
-        try std.testing.expectEqualStrings("xchacha20-poly1305", wrapper.cipher);
+        try std.testing.expectEqualStrings("aes256-gcm", wrapper.cipher);
     }
 
     var memory = local.storage_lsm_backend_storage_io.MemoryStorage.init(a);
@@ -893,7 +891,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     var state: local.storage_lsm_backend_state.State = .{};
     defer state.deinit(a);
     try state.upsert(a, .{}, "record", "value", false);
-    for ([_]@TypeOf(wal_key.write_suite){ .xchacha20_poly1305, .aes256_gcm }, 1..) |suite, sequence| {
+    for ([_]@TypeOf(wal_key.write_suite){ .aes256_gcm, .aes256_gcm }, 1..) |suite, sequence| {
         wal_key.setWriteSuite(suite);
         _ = try lsm_wal.appendStateWithOptions(storage, a, memory_root, &state, true, .{ .protection = &wal_key });
         _ = try lsm_wal.appendReplay(storage, a, memory_root, sequence, "value", true, .{ .protection = &wal_key });
@@ -923,8 +921,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try std.testing.expect(key_report.value.wal_ciphers == null);
     try std.testing.expectEqual(WalCipherEvidence{
         .segments = 2,
-        .aes256_gcm_records = 2,
-        .xchacha20_poly1305_records = 2,
+        .aes256_gcm_records = 4,
     }, audit_report.value.wal_ciphers.?);
     replay_wire[replay_wire.len - 1] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/" ++ replay_segment, .data = replay_wire });
@@ -936,7 +933,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try tmp.dir.createDirPath(io, run_dir);
     var run_key = wal_key.runs.?;
     defer run_key.deinit();
-    for ([_]run_cipher.Suite{ .aes_256_gcm, .chacha20_poly1305 }, 1..) |suite, id| {
+    for ([_]run_cipher.Suite{ .aes_256_gcm, .aes_256_gcm }, 1..) |suite, id| {
         run_key.write_suite = suite;
         const name = try std.fmt.allocPrint(a, "{d}.tbl", .{id});
         defer a.free(name);
@@ -982,8 +979,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try std.testing.expectEqualStrings(parsed_pinned_runs.value.sha256, parsed_runs.value.sha256);
     try std.testing.expect(parsed_pinned_runs.value.run_ciphers == null);
     try std.testing.expectEqual(RunCipherEvidence{
-        .aes256_gcm_files = 1,
-        .chacha20_poly1305_files = 1,
+        .aes256_gcm_files = 2,
     }, parsed_runs.value.run_ciphers.?);
     const run_wire = try storage.readFileAlloc(a, memory_root ++ "/1.tbl", 16 * 1024);
     defer a.free(run_wire);
@@ -1001,8 +997,8 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     {
         const plain = try manifest.encodeAlloc(a, .{ .next_run_id = 1, .runs = &.{} });
         defer a.free(plain);
-        for (owners, 0..) |owner, i| {
-            wal_key.setWriteSuite(if (i == 0) .xchacha20_poly1305 else .aes256_gcm);
+        for (owners) |owner| {
+            wal_key.setWriteSuite(.aes256_gcm);
             const sealed = try local.storage_lsm_backend.checkpoint_format.seal(a, &wal_key, plain);
             defer a.free(sealed);
             var dir = try tmp.dir.openDir(io, owner.dir, .{});

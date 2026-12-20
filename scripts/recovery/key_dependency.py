@@ -26,7 +26,7 @@ RUN_CIPHERS = {
 RAFT_SNAPSHOT_OWNER = re.compile(
     r"antfly/data-raft/wal/v1/([0-9a-f]{32})/([1-9][0-9]*)/([1-9][0-9]*)"
 )
-ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
+ARCHIVE_CIPHERS = ("aes256-gcm",)
 NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
 BACKUP_FORMATS = frozenset(
     {"afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "native_repository"}
@@ -112,11 +112,7 @@ def managed_suites(row, role, check_ciphers, *, flat=False):
         if not check_ciphers and name not in row:
             continue
         value = row.get(name)
-        # The managed field format requires this codec even when no rows
-        # remain. Changing a wrapping provider cannot change the value format.
-        if value not in ARCHIVE_CIPHERS or (
-            field == "field_value_cipher" and value != "xchacha20-poly1305"
-        ):
+        if value not in ARCHIVE_CIPHERS:
             raise ValueError("invalid managed cipher evidence")
         suites.add(value)
     return suites
@@ -173,6 +169,7 @@ def checkpoint_run_ids(ids, counts):
         or not isinstance(counts, dict)
         or counts.keys() != set(RUN_CIPHERS.values())
         or any(type(v) is not int or v < 0 for v in counts.values())
+        or counts["chacha20-poly1305"] != 0
         or len(ids) != sum(counts.values())
         or any(type(v) is not int or not 0 < v < 2**64 for v in ids)
         or len(set(ids)) != len(ids)
@@ -407,8 +404,10 @@ class EnvelopeDependency:
         revision = 1
         if primary is not None:
             if row["role"] == "primary_file":
+                if row.get("cipher") not in ARCHIVE_CIPHERS:
+                    raise ValueError("invalid managed page cipher")
                 cipher_field = "scope_cipher"
-                revision = {"xchacha20-poly1305": 1, "aes256-gcm": 2}[row["cipher"]]
+                revision = 2
             else:
                 cipher_field = "cipher"
         elif cohort is not None and row["role"] in ("manifest", "selection"):
@@ -458,11 +457,7 @@ class EnvelopeDependency:
                 or suite not in ARCHIVE_CIPHERS
             ):
                 raise ValueError("invalid Lite file identity or page cipher")
-            scope = (
-                "antfly/lite-file-key/v1"
-                if suite == "xchacha20-poly1305"
-                else "antfly/lite-file-key/aes256-gcm/v1"
-            )
+            scope = "antfly/lite-file-key/aes256-gcm/v1"
         elif fmt in ("afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
             scope, role = "antfly/backup-stream-key/v1", "backup_stream"
             recovery = "restore_and_read"
@@ -772,6 +767,7 @@ def raft_transfer_ciphers(receipt, roles, required):
                 for field in ("runs", *RUN_CIPHERS)
             )
             # native_snapshot.max_files includes the manifest and envelope.
+            or checkpoint["chacha20_poly1305_runs"] != 0
             or checkpoint["runs"] > 1_000_000 - 2
             or sum(checkpoint[field] for field in RUN_CIPHERS) != checkpoint["runs"]
         ):

@@ -27,12 +27,10 @@ pub const IndexReadRole = struct {
 };
 
 pub const FileCipherOption = enum {
-    @"xchacha20-poly1305",
     @"aes256-gcm",
 
     pub fn suite(self: FileCipherOption) @import("file_cipher.zig").Suite {
         return switch (self) {
-            .@"xchacha20-poly1305" => .xchacha20_poly1305,
             .@"aes256-gcm" => .aes256_gcm,
         };
     }

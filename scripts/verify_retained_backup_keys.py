@@ -86,7 +86,7 @@ from recovery.key_dependency import (
 
 
 MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
-RETIREMENT_CIPHERS = (*ARCHIVE_CIPHERS, "chacha20-poly1305")
+RETIREMENT_CIPHERS = ARCHIVE_CIPHERS
 PROJECTION_CIPHERS = {
     "aes256_gcm_artifacts": "aes256-gcm",
     "chacha20_poly1305_artifacts": "chacha20-poly1305",
@@ -851,9 +851,9 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         )
 
     def suite(value, allowed=ARCHIVE_CIPHERS):
-        if value in allowed:
+        if value in allowed and value in ARCHIVE_CIPHERS:
             return {value}
-        if check_ciphers:
+        if value is not None or check_ciphers:
             raise ValueError("invalid local cipher evidence")
         return set()
 
@@ -995,7 +995,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             or copy["revision"] != 1
             or not valid_cache_owner(copy["owner"])
             or copy["envelope_cipher"] not in ARCHIVE_CIPHERS
-            or copy["payload_cipher"] != "xchacha20-poly1305"
+            or copy["payload_cipher"] != "aes256-gcm"
             or copy["recovery"] != "disposable"
         ):
             raise ValueError("invalid lake cache evidence")
@@ -1088,7 +1088,10 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             suites,
             descriptor=envelope,
         )
-    return RetainedDependencies(tuple(components), complete, directory_ciphers)
+    result = RetainedDependencies(tuple(components), complete, directory_ciphers)
+    if result.ciphers.difference(ARCHIVE_CIPHERS):
+        raise ValueError("unsupported retained cipher")
+    return result
 
 
 def local_components(copy, check_ciphers):
@@ -2620,7 +2623,7 @@ def verify_cache_key(copy, args, root, keyring, profile_generation, verified_sou
             "owner": report["owner"],
             "wrapping_key_id": report["wrapping_key_id"],
             "envelope_cipher": report["cipher"],
-            "payload_cipher": "xchacha20-poly1305",
+            "payload_cipher": "aes256-gcm",
             "recovery": report["recovery"],
         }
         result = retirement_result(args, copy, evidence)

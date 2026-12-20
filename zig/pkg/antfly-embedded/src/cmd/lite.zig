@@ -140,7 +140,6 @@ fn isStatusSubcommand(subcommand: []const u8) bool {
 
 fn parseFileCipher(value: []const u8) !antfly.lite.native.FileCipherSuite {
     if (std.mem.eql(u8, value, "aes256-gcm")) return .aes256_gcm;
-    if (std.mem.eql(u8, value, "xchacha20-poly1305")) return .xchacha20_poly1305;
     return error.InvalidArguments;
 }
 
@@ -514,7 +513,6 @@ fn backupWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.I
         var writer = staged.file.writer(io, &buffer);
         var keyring: Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path };
         const cipher: ?backup_encryption.Cipher = if (options.cipher) |requested| switch (requested) {
-            .xchacha20_poly1305 => .xchacha20_poly1305,
             .aes256_gcm => .aes256_gcm,
         } else null;
         var sealer = try backup_encryption.Sealer.initWithCipher(allocator, io, keyring.provider(), cipher, "", &writer.interface);
@@ -945,7 +943,7 @@ fn promote(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *
 
     const global_config = cli.parseGlobalFlags();
     const tls_policy = try cli.apiTlsKeyExchange();
-    if (tls_policy != .compatible and !(try httpx.Uri.parse(opts.target)).isTls()) return error.TlsKeyExchangePolicyMismatch;
+    if (tls_policy.requiresTls() and !(try httpx.Uri.parse(opts.target)).isTls()) return error.TlsKeyExchangePolicyMismatch;
     var http = httpx.Client.initWithConfig(allocator, io, .{
         .tls_key_exchange = tls_policy,
         .tls_ca_file = try cli.apiTlsCaFile(),
@@ -1567,7 +1565,7 @@ fn printUsage(argv0: []const u8) void {
         \\usage: {s} [--file-keyring FILE] <subcommand> [options]
         \\
         \\subcommands:
-        \\  init <db.aflite> [--cipher aes256-gcm|xchacha20-poly1305]
+        \\  init <db.aflite> [--cipher aes256-gcm]
         \\  status <db.aflite>
         \\  info <db.aflite> (alias for status)
         \\  batch <db.aflite> --file request.json
@@ -1586,9 +1584,9 @@ fn printUsage(argv0: []const u8) void {
         \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE]
         \\  export <db.aflite> --out backup.afb
         \\  snapshot <db.aflite> --out copy.aflite [--replace]
-        \\  encrypt <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm|xchacha20-poly1305]
+        \\  encrypt <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm]
         \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE
-        \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm|xchacha20-poly1305]
+        \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm]
         \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--cipher SUITE] [--replace]
         \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
         \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--cipher SUITE] [--replace]

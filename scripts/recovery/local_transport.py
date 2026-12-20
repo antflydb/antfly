@@ -163,8 +163,8 @@ CUTOVER_CASE = (
     "test_hosted_native_backup_round_trips_with_two_signatures[metadata]"
 )
 CUTOVER_METRICS = (
-    "cipher_cutover_to_publication_seconds",
-    "cipher_cutover_to_verified_restore_seconds",
+    "key_rotation_to_publication_seconds",
+    "key_rotation_to_verified_restore_seconds",
     "aes_restore_to_verified_read_seconds",
     "detached_restart_to_verified_reads_seconds",
 )
@@ -186,9 +186,9 @@ def recovery_timings(case, name):
         if missing := set(CUTOVER_METRICS) - timings.keys():
             raise ValueError(f"missing recovery measurements: {sorted(missing)}")
         # Independently rounded millisecond intervals can overlap by 1 ms.
-        elapsed = timings["cipher_cutover_to_verified_restore_seconds"]
+        elapsed = timings["key_rotation_to_verified_restore_seconds"]
         measured = (
-            timings["cipher_cutover_to_publication_seconds"]
+            timings["key_rotation_to_publication_seconds"]
             + timings["aes_restore_to_verified_read_seconds"]
         )
         if measured > math.nextafter(elapsed + 0.001, math.inf):

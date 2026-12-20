@@ -3565,7 +3565,7 @@ def _assert_protected_text_segments(primary):
     for segment in segments:
         with segment.open("rb") as stream:
             stream.seek(-84, os.SEEK_END)
-            assert stream.read(5) == b"AFSR\x01", segment
+            assert stream.read(6) == b"AFSR\x01\x00", segment
 
 
 def _assert_table_protection(cluster, groups, markers, *, full_text=False):
@@ -5074,12 +5074,10 @@ def _raft_snapshot_command(
         suites = report["transfer_ciphers"]
         assert suites["frozen"] is None
         assert (suites["witness"] is not None) == bool(manifest_len)
-        assert suites["payload"]["cipher"] == "xchacha20-poly1305"
-        assert suites["payload"]["envelope_cipher"] == "xchacha20-poly1305"
+        assert suites["payload"]["cipher"] == "aes256-gcm"
+        assert suites["payload"]["envelope_cipher"] == "aes256-gcm"
         primary = suites["primary"]
-        assert primary["runs"] == (
-            primary["aes256_gcm_runs"] + primary["chacha20_poly1305_runs"]
-        )
+        assert primary["runs"] == primary["aes256_gcm_runs"]
     else:
         assert "transfer_ciphers" not in report
         assert "transfer_dependencies" not in report
@@ -5181,9 +5179,8 @@ def _audit_snapshot_keys(
 
     _check_snapshot_fleet(inventory, root, report, scope, "test", expected)
 
-    # Rewrapping the WAL can change its envelope suite independently of
-    # the snapshot frames. The WAL key alone cannot clear the directory.
-    algorithms = ("aes256-gcm", "xchacha20-poly1305", "chacha20-poly1305")
+    # Audit the WAL and snapshot frames independently after rewrapping.
+    algorithms = ("aes256-gcm",)
     envelope = copies[0]
     segments = []
     for path in sorted((wal / "wal").glob("*.log")):
@@ -5206,9 +5203,7 @@ def _audit_snapshot_keys(
     cipher_report = audit(copies + segments, 1, None, ciphers=algorithms)
     for row in cipher_report["copies"]:
         assert row["status"] == "uses_retiring_archive_cipher", row
-        expected_envelope = (
-            "xchacha20-poly1305" if row["recovery_profile"] == "old" else "aes256-gcm"
-        )
+        expected_envelope = "aes256-gcm"
         assert row["envelope_cipher"] == expected_envelope
         required_suites = {expected_envelope}
         if row["format"] == "directory_key":
@@ -5230,10 +5225,8 @@ def _audit_snapshot_keys(
                     required_suites.update(
                         (store["envelope_cipher"], store["manifest_cipher"])
                     )
-                    if store["aes256_gcm_runs"]:
-                        required_suites.add("aes256-gcm")
-                    if store["chacha20_poly1305_runs"]:
-                        required_suites.add("chacha20-poly1305")
+                    assert store["aes256_gcm_runs"] == store["runs"]
+        assert required_suites == {"aes256-gcm"}
         assert row["matched_archive_ciphers"] == sorted(required_suites)
 
     # After rollover only the retained cut should depend on the old
@@ -6286,7 +6279,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     primary["envelope_sha256"]
                     == hashlib.sha256(archived_envelope).hexdigest()
                 )
-                assert primary["envelope_cipher"] == "xchacha20-poly1305"
+                assert primary["envelope_cipher"] == "aes256-gcm"
                 for evidence, role, scope, member, recovery in (
                     (
                         wrapping,
@@ -6315,13 +6308,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         "recovery": recovery,
                     }
                 ciphers = primary["checkpoint_ciphers"]
-                assert ciphers["manifest_cipher"] in {
-                    "aes256-gcm",
-                    "xchacha20-poly1305",
-                }
-                assert ciphers["aes256_gcm_runs"] + ciphers[
-                    "chacha20_poly1305_runs"
-                ] == len(list((archived / "runs").glob("*.tbl")))
+                assert ciphers["manifest_cipher"] == "aes256-gcm"
+                assert ciphers["aes256_gcm_runs"] == len(
+                    list((archived / "runs").glob("*.tbl"))
+                )
 
                 if storage_mode == "document":
                     captured_text = archived.parent / "indexes" / "full_text_index_v0"
@@ -6333,11 +6323,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         for directory in ("index", "wal")
                     )
                     projection_cipher_counts = primary["projection_ciphers"]
-                    assert sum(
-                        count
-                        for field, count in projection_cipher_counts.items()
-                        if field.endswith("_artifacts")
-                    ) == (len(segments) + catalog_files), inspection
+                    assert projection_cipher_counts["aes256_gcm_artifacts"] == (
+                        len(segments) + catalog_files
+                    ), inspection
                     assert projection_cipher_counts["wal_extents"] == 0, inspection
 
                 inventory = cluster.root / "native-primary-retention.json"
@@ -6396,12 +6384,12 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert retained["status"] == "requires_key", retained
                 assert retained["scope"] == "archive_and_native_primary_wrapping_keys"
                 cipher_audit = audit_retirement(
-                    "--retiring-archive-cipher", "xchacha20-poly1305"
+                    "--retiring-archive-cipher", "aes256-gcm"
                 )
                 assert cipher_audit["status"] == "uses_retiring_archive_cipher", (
                     cipher_audit
                 )
-                assert cipher_audit["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+                assert cipher_audit["matched_archive_ciphers"] == ["aes256-gcm"]
 
             for index, stores in enumerate(primary_stores):
                 process = cluster.data_procs[index]

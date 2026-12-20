@@ -31828,7 +31828,7 @@ test "native backup transfer requires service authentication and verifies its st
     const io = std.testing.io;
     const backup = @import("native_backup_transfer.zig");
     const http = @import("../raft/transport/http_common.zig");
-    const wire = "opaque-archive-bytes";
+    const wire = "ANTFLYE\n\x02\x00opaque-archive-bytes";
     const Fixture = struct {
         root: []const u8,
         calls: usize = 0,
@@ -31964,7 +31964,7 @@ test "native backup transfer requires service authentication and verifies its st
         transport.fault = fault;
         var sink = std.Io.Writer.Allocating.init(a);
         defer sink.deinit();
-        const result = client.fetch(a, "https://store.test", request, 1024, &sink.writer, null, .{});
+        const result = client.fetch(a, "https://store.test", request, 1024, &sink.writer, .aes256_gcm, .{});
         if (fault == .none) {
             const receipt = try result;
             try std.testing.expectEqual(@as(u64, wire.len), receipt.artifact_size_bytes);

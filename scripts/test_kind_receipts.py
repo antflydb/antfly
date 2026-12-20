@@ -45,7 +45,7 @@ def add_receipts(report):
                             revision=1,
                             key_reference=key,
                             key_version=None,
-                            cipher="xchacha20-poly1305",
+                            cipher="aes256-gcm",
                             recovery="cold_reopen_and_read",
                         ),
                     )
@@ -96,7 +96,7 @@ def test_every_rotation_is_required_and_owner_bound(audit):
         ("store_id", f"{1:032x}"),
         ("envelope_sha256", f"{1:064x}"),
         ("wrapping_key_id", "4-wal-1"),
-        ("envelope_cipher", "aes256-gcm"),
+        ("envelope_cipher", "unsupported"),
         ("key_dependency", None),
     ],
 )
@@ -110,7 +110,7 @@ def test_invalid_or_cross_inventory_receipt(field, value):
 @pytest.mark.parametrize(
     "field, value",
     [
-        ("cipher", "aes256-gcm"),
+        ("cipher", "unsupported"),
         ("revision", True),
         ("recovery", "disposable"),
         ("key_reference", "1-wal-2"),

@@ -18,39 +18,26 @@
 //! including rewrites at the same position after a crash or restored copy.
 const std = @import("std");
 const record = @import("../../common/secret_record.zig");
-const XChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
 const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 
 pub const Suite = enum {
-    xchacha20_poly1305,
     aes256_gcm,
 
-    pub fn name(self: Suite) []const u8 {
-        return switch (self) {
-            .xchacha20_poly1305 => "xchacha20-poly1305",
-            .aes256_gcm => "aes256-gcm",
-        };
+    pub fn name(_: Suite) []const u8 {
+        return "aes256-gcm";
     }
 
-    pub fn keyScope(self: Suite) []const u8 {
-        return switch (self) {
-            .xchacha20_poly1305 => "antfly/lite-file-key/v1",
-            .aes256_gcm => "antfly/lite-file-key/aes256-gcm/v1",
-        };
+    pub fn keyScope(_: Suite) []const u8 {
+        return "antfly/lite-file-key/aes256-gcm/v1";
     }
 };
 
 fn selectWriteSuite(requested: ?Suite, setting: ?[]const u8) !Suite {
-    const value = setting orelse return requested orelse .xchacha20_poly1305;
-    const required: Suite = if (std.mem.eql(u8, value, "aes256-gcm"))
-        .aes256_gcm
-    else if (std.mem.eql(u8, value, "xchacha20-poly1305"))
-        .xchacha20_poly1305
-    else
-        return error.InvalidLiteWriteCipherPolicy;
-    if (requested) |suite| if (suite != required) return error.LiteWriteCipherPolicyMismatch;
-    return required;
+    if (setting) |value| {
+        if (!std.mem.eql(u8, value, Suite.aes256_gcm.name())) return error.InvalidLiteWriteCipherPolicy;
+    }
+    return requested orelse .aes256_gcm;
 }
 
 pub fn writeSuite(requested: ?Suite) !Suite {
@@ -58,12 +45,9 @@ pub fn writeSuite(requested: ?Suite) !Suite {
 }
 
 test "Lite file write cipher policy selects the enrolled suite and rejects incompatible writers" {
-    try std.testing.expectEqual(Suite.xchacha20_poly1305, try selectWriteSuite(null, null));
+    try std.testing.expectEqual(Suite.aes256_gcm, try selectWriteSuite(null, null));
     try std.testing.expectEqual(Suite.aes256_gcm, try selectWriteSuite(.aes256_gcm, null));
     try std.testing.expectEqual(Suite.aes256_gcm, try selectWriteSuite(null, "aes256-gcm"));
-    try std.testing.expectEqual(Suite.xchacha20_poly1305, try selectWriteSuite(.xchacha20_poly1305, "xchacha20-poly1305"));
-    try std.testing.expectError(error.LiteWriteCipherPolicyMismatch, selectWriteSuite(.xchacha20_poly1305, "aes256-gcm"));
-    try std.testing.expectError(error.LiteWriteCipherPolicyMismatch, selectWriteSuite(.aes256_gcm, "xchacha20-poly1305"));
     try std.testing.expectError(error.InvalidLiteWriteCipherPolicy, selectWriteSuite(null, ""));
 }
 
@@ -71,13 +55,13 @@ pub const FileCipher = struct {
     const Envelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.InvalidLiteFileKey);
     file_id: [16]u8,
     key: record.DataKey,
-    suite: Suite = .xchacha20_poly1305,
-    const salt_len = XChaCha.nonce_length;
-    const tag_len = XChaCha.tag_length;
+    suite: Suite = .aes256_gcm,
+    pub const salt_len = 24;
+    const tag_len = Aes.tag_length;
     pub const overhead = salt_len + tag_len;
 
     pub fn create(io: std.Io) !FileCipher {
-        return createWithSuite(io, .xchacha20_poly1305);
+        return createWithSuite(io, .aes256_gcm);
     }
 
     pub fn createWithSuite(io: std.Io, suite: Suite) !FileCipher {
@@ -104,11 +88,9 @@ pub const FileCipher = struct {
     pub fn envelopeSuite(file_id: [16]u8, envelope: []const u8) !Suite {
         const view = try record.decode(envelope);
         const id = std.fmt.bytesToHex(file_id, .lower);
-        if (view.ciphertext.len != XChaCha.key_length) return error.InvalidLiteFileKey;
-        for ([_]Suite{ .xchacha20_poly1305, .aes256_gcm }) |suite| {
-            if (view.identity.eql(identity(suite, &id))) return suite;
-        }
-        return error.CorruptInput;
+        if (view.ciphertext.len != Aes.key_length) return error.InvalidLiteFileKey;
+        if (view.cipher != .aes256_gcm or !view.identity.eql(identity(.aes256_gcm, &id))) return error.CorruptInput;
+        return .aes256_gcm;
     }
 
     pub fn unlock(_: std.mem.Allocator, provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8) !FileCipher {
@@ -147,14 +129,9 @@ pub const FileCipher = struct {
         const aad = self.associated(domain, offset, binding);
         const ciphertext = stored[0..plaintext.len];
         const tag = stored[plaintext.len + salt_len ..][0..tag_len];
-        switch (self.suite) {
-            .xchacha20_poly1305 => XChaCha.encrypt(ciphertext, tag, plaintext, &aad, nonce, self.key),
-            .aes256_gcm => {
-                var key = self.aesRecordKey(nonce);
-                defer std.crypto.secureZero(u8, &key);
-                Aes.encrypt(ciphertext, tag, plaintext, &aad, nonce[0..Aes.nonce_length].*, key);
-            },
-        }
+        var key = recordKey(&self.key, nonce, "antfly/lite/aes256-gcm/record/v1");
+        defer std.crypto.secureZero(u8, &key);
+        Aes.encrypt(ciphertext, tag, plaintext, &aad, nonce[0..Aes.nonce_length].*, key);
     }
 
     pub fn openAt(self: *const FileCipher, comptime domain: []const u8, offset: u64, binding: anytype, stored: []const u8, plain: []u8) !void {
@@ -164,24 +141,19 @@ pub const FileCipher = struct {
         const ciphertext = stored[0..plain.len];
         const tag = stored[plain.len + salt_len ..][0..tag_len].*;
         const nonce = stored[plain.len..][0..salt_len].*;
-        switch (self.suite) {
-            .xchacha20_poly1305 => try XChaCha.decrypt(plain, ciphertext, tag, &aad, nonce, self.key),
-            .aes256_gcm => {
-                var key = self.aesRecordKey(nonce);
-                defer std.crypto.secureZero(u8, &key);
-                try Aes.decrypt(plain, ciphertext, tag, &aad, nonce[0..Aes.nonce_length].*, key);
-            },
-        }
+        var key = recordKey(&self.key, nonce, "antfly/lite/aes256-gcm/record/v1");
+        defer std.crypto.secureZero(u8, &key);
+        try Aes.decrypt(plain, ciphertext, tag, &aad, nonce[0..Aes.nonce_length].*, key);
     }
 
     /// Preserve the 192-bit random value on disk and give each AES-GCM write
     /// its own key. A short GCM nonce can repeat under a different record key,
     /// including when a file is reopened or copied before more writes.
-    fn aesRecordKey(self: *const FileCipher, salt: [salt_len]u8) [Aes.key_length]u8 {
-        var extracted = Hkdf.extract(&salt, &self.key);
+    pub fn recordKey(master: *const record.DataKey, salt: [salt_len]u8, comptime domain: []const u8) [Aes.key_length]u8 {
+        var extracted = Hkdf.extract(&salt, master);
         defer std.crypto.secureZero(u8, &extracted);
         var key: [Aes.key_length]u8 = undefined;
-        Hkdf.expand(&key, "antfly/lite/aes256-gcm/record/v1", extracted);
+        Hkdf.expand(&key, domain, extracted);
         return key;
     }
 

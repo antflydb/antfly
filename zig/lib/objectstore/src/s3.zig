@@ -49,7 +49,7 @@ fn configureS3Tls(configured: httpx.ClientConfig, use_ssl: bool, minimum: ?[]con
     if (result.tls_ca_file) |path| {
         if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
     }
-    if (result.tls_key_exchange != .compatible or result.tls_ca_file != null) {
+    if (result.tls_key_exchange.requiresTls() or result.tls_ca_file != null) {
         if (!use_ssl) return error.S3TlsRequired;
         if (!result.verify_ssl) return error.S3CertificateVerificationRequired;
     }
@@ -63,7 +63,7 @@ fn applyS3KeyExchangeMinimum(configured: KeyExchangePolicy, env_value: ?[]const 
 }
 
 pub const Config = struct {
-    tls_key_exchange: KeyExchangePolicy = .compatible,
+    tls_key_exchange: KeyExchangePolicy = .hybrid_on_tls,
     credentials: Credentials,
     sse_kms_key_id: ?[]u8 = null,
     addressing_style: AddressingStyle = .virtual_hosted,
@@ -588,7 +588,7 @@ test "S3 transport refuses plaintext when a hybrid minimum is configured" {
         .client_config = .{ .tls_key_exchange = .require_mlkem1024 },
     }));
     try std.testing.expectError(error.S3TlsRequired, configureS3Tls(.{}, false, "require_hybrid", null));
-    try std.testing.expectEqual(KeyExchangePolicy.compatible, (try configureS3Tls(.{}, false, null, null)).tls_key_exchange);
+    try std.testing.expectEqual(KeyExchangePolicy.hybrid_on_tls, (try configureS3Tls(.{}, false, null, null)).tls_key_exchange);
 }
 
 test "S3 transport accepts a private CA file only with verified HTTPS" {

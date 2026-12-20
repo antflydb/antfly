@@ -258,7 +258,7 @@ pub const GlobalConfig = struct {
 };
 
 pub fn apiTlsKeyExchange() !httpx.tls.KeyExchangePolicy {
-    const raw = platform.env.getenv("ANTFLY_TLS_KEY_EXCHANGE") orelse return .compatible;
+    const raw = platform.env.getenv("ANTFLY_TLS_KEY_EXCHANGE") orelse return .hybrid_on_tls;
     return std.meta.stringToEnum(httpx.tls.KeyExchangePolicy, raw) orelse error.InvalidAntflyTlsKeyExchange;
 }
 

@@ -491,7 +491,7 @@ test "index generation manifest inherits directory protection through staging an
     const path = "/db/.repair-shadow-42/indexes/" ++ name;
     const canonical = "/db/indexes/" ++ name;
     const target = path ++ "/" ++ file_name;
-    for ([_]@import("../../lsm_backend/wal_cipher.zig").Suite{ .xchacha20_poly1305, .aes256_gcm }) |suite| {
+    for ([_]@import("../../lsm_backend/wal_cipher.zig").Suite{.aes256_gcm}) |suite| {
         parent.setWriteSuite(suite);
         var staging = context;
         staging.publication_path = path;

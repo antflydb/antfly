@@ -24,7 +24,7 @@ pub const lock_name = "OWNER.lock";
 pub const basename = "lake-range.key";
 const scope = "antfly/lake-range-cache/v1";
 const max_bytes = record.header_bytes + scope.len + 64 + @import("secret_contract.zig").max_identity_bytes +
-    record.max_wrapped_key_bytes + 32 + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
+    record.max_wrapped_key_bytes + 32 + std.crypto.aead.aes_gcm.Aes256Gcm.tag_length;
 
 /// Caller holds OWNER.lock and must erase out when the last cache user exits.
 /// A moved cache must be discarded. A wrong key, damaged envelope or

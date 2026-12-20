@@ -267,7 +267,7 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
             "cipher"
         ]
 
-    assert cipher(original, old) == "xchacha20-poly1305"
+    assert cipher(original, old) == "aes256-gcm"
     assert cipher(rekeyed, new) == "aes256-gcm"
 
     def frames(path):
@@ -296,7 +296,7 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
             "cipher": payload_cipher,
             "ciphertext_sha256": hashlib.sha256(ciphertext).hexdigest(),
             "ciphertext_size_bytes": len(ciphertext),
-            "envelope_cipher": "xchacha20-poly1305",
+            "envelope_cipher": "aes256-gcm",
             "stream_id": stream_id,
             "wrapping_key_id": "new",
             "key_dependency": {
@@ -304,7 +304,7 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
                 "revision": 1,
                 "scope": "antfly/backup-stream-key/v1",
                 "role": "backup_stream",
-                "cipher": "xchacha20-poly1305",
+                "cipher": "aes256-gcm",
                 "key_reference": "new",
                 "key_version": None,
                 "member": stream_id,
@@ -320,7 +320,7 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
     assert baseline["source"]["archive_protection"] is None
     check_rotated_archive(rekeyed, "aes256-gcm")
     old.unlink()
-    check_rotated_archive(rotated, "xchacha20-poly1305")
+    check_rotated_archive(rotated, "aes256-gcm")
     assert no_scratch.read_bytes() == b"reserved"
 
     blob = bytearray(rotated.read_bytes())

@@ -20,9 +20,9 @@ const A = std.mem.Allocator;
 
 /// One disposable key per logical scratch file. The owner must advance
 /// the version on every rewrite, including reuse after truncation. Offset
-/// and version occupy disjoint nonce fields. Neither is read from disk.
+/// selects the nonce and version selects the key. Both come from process memory.
 const ScratchKey = struct {
-    const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+    const Aead = std.crypto.aead.aes_gcm.Aes256Gcm;
     const tag_len = Aead.tag_length;
     bytes: [Aead.key_length]u8,
 
@@ -37,23 +37,37 @@ const ScratchKey = struct {
         std.crypto.secureZero(u8, &self.bytes);
     }
 
-    fn nonce(offset: u64, version: u64) [Aead.nonce_length]u8 {
-        var result: [Aead.nonce_length]u8 = undefined;
-        result[0..8].* = "AFSCR001".*;
-        std.mem.writeInt(u64, result[8..16], offset, .little);
-        std.mem.writeInt(u64, result[16..24], version, .little);
+    // Rekey each GiB of logical address space, and on every rewrite.
+    // Preserve all 64 bits of both counters without truncating a GCM nonce.
+    fn frameKey(self: *const ScratchKey, offset: u64, version: u64) [Aead.key_length]u8 {
+        var context: [24]u8 = undefined;
+        context[0..8].* = "AFSCRG01".*;
+        std.mem.writeInt(u64, context[8..16], offset >> 30, .little);
+        std.mem.writeInt(u64, context[16..24], version, .little);
+        var result: [Aead.key_length]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&result, &context, &self.bytes);
+        return result;
+    }
+
+    fn nonce(offset: u64) [Aead.nonce_length]u8 {
+        var result: [Aead.nonce_length]u8 = @splat(0);
+        std.mem.writeInt(u64, result[4..12], offset, .little);
         return result;
     }
 
     fn seal(self: *const ScratchKey, offset: u64, version: u64, plaintext: []const u8, cipher: []u8) [tag_len]u8 {
         var tag: [tag_len]u8 = undefined;
-        Aead.encrypt(cipher, &tag, plaintext, "", nonce(offset, version), self.bytes);
+        var key = self.frameKey(offset, version);
+        defer std.crypto.secureZero(u8, &key);
+        Aead.encrypt(cipher, &tag, plaintext, "", nonce(offset), key);
         return tag;
     }
 
     fn open(self: *const ScratchKey, offset: u64, version: u64, cipher: []const u8, tag: [tag_len]u8, plaintext: []u8) error{AuthenticationFailed}!void {
         errdefer std.crypto.secureZero(u8, plaintext);
-        try Aead.decrypt(plaintext, cipher, tag, "", nonce(offset, version), self.bytes);
+        var key = self.frameKey(offset, version);
+        defer std.crypto.secureZero(u8, &key);
+        try Aead.decrypt(plaintext, cipher, tag, "", nonce(offset), key);
     }
 
     // The caller supplies the expected logical length and generation from
@@ -1213,4 +1227,18 @@ test "scratch counter allocation failure preserves prior generations and prevent
     try std.testing.expectEqual(0, writer.spool.state.generation(256));
     var destination: BlockSpool(64).State = undefined;
     try std.testing.expectError(error.OutOfMemory, writer.sealForPublication(raw, io, total, &destination));
+}
+
+test "scratch AES-GCM binds high offset and revision bits independently" {
+    var key = try ScratchKey.init(std.testing.io);
+    defer key.deinit();
+    const high = @as(u64, 1) << 63;
+    var ciphertext: [4]u8 = undefined;
+    const tag = key.seal(high, high, "data", &ciphertext);
+    var decoded: [4]u8 = undefined;
+    try std.testing.expectError(error.AuthenticationFailed, key.open(0, high, &ciphertext, tag, &decoded));
+    try std.testing.expectError(error.AuthenticationFailed, key.open(high, 0, &ciphertext, tag, &decoded));
+    try std.testing.expectEqualSlices(u8, &@as([4]u8, @splat(0)), &decoded);
+    try key.open(high, high, &ciphertext, tag, &decoded);
+    try std.testing.expectEqualStrings("data", &decoded);
 }

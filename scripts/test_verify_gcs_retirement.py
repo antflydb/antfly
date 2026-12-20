@@ -290,7 +290,7 @@ def archive_plan(provider, tmp_path, capsys):
                         "file_id": "12" * 16,
                         "cipher": "aes256-gcm",
                         "wrapping_key_id": "scratch",
-                        "envelope_cipher": "xchacha20-poly1305",
+                        "envelope_cipher": "aes256-gcm",
                         "documents": 257,
                     },
                     "document_sha256": pin["document_sha256"],
@@ -352,51 +352,24 @@ def test_gcs_archive_recovery_checks_noncurrent_wrapping_keys(archive_plan):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
-@pytest.mark.parametrize(
-    "fields", [("cipher",), ("envelope_cipher",), ("cipher", "envelope_cipher")]
-)
-def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan, fields):
+def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan):
     plan, _, reports, publish, now = archive_plan
     scope = plan["scopes"][0]
-    scope["retiring_archive_ciphers"] = ["xchacha20-poly1305"]
     reports[0]["archive"]["wrapping_key_id"] = "current"
-    result = evidence.reconcile(publish(), lambda: now)
-    assert result["status"] == evidence.CLEAR
-    assert result["scopes"][0]["archive_cipher_dependencies"] == []
-
-    for field in fields:
-        reports[0]["archive"][field] = "xchacha20-poly1305"
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    scope["retiring_archive_ciphers"] = ["aes256-gcm"]
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.DEPENDENCY
     assert all(row["status"] == evidence.CLEAR for row in result["fleet"]["keys"])
     dependencies = result["scopes"][0]["archive_cipher_dependencies"]
-    assert dependencies == [
-        {
-            "name": NAME,
-            "generation": "1",
-            "state": "noncurrent",
-            "cipher": "xchacha20-poly1305",
-        }
+    assert [(row["generation"], row["cipher"]) for row in dependencies] == [
+        ("1", "aes256-gcm"),
+        ("2", "aes256-gcm"),
     ]
-
     scope["archive_recoveries"].pop()
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
-    assert result["scopes"][0]["archive_cipher_dependencies"] == dependencies
-
-
-def test_gcs_matches_each_distinct_archive_cipher_per_generation(archive_plan):
-    plan, _, reports, publish, now = archive_plan
-    plan["scopes"][0]["retiring_archive_ciphers"] = ["xchacha20-poly1305", "aes256-gcm"]
-    reports[0]["archive"]["envelope_cipher"] = "xchacha20-poly1305"
-    result = evidence.reconcile(publish(), lambda: now)
-    assert result["status"] == evidence.DEPENDENCY
-    dependencies = result["scopes"][0]["archive_cipher_dependencies"]
-    assert [(row["generation"], row["cipher"]) for row in dependencies] == [
-        ("1", "aes256-gcm"),
-        ("1", "xchacha20-poly1305"),
-        ("2", "aes256-gcm"),
-    ]
+    assert result["scopes"][0]["archive_cipher_dependencies"] == dependencies[:1]
 
 
 def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
@@ -499,8 +472,8 @@ def test_gcs_soft_deleted_cannot_be_covered_by_a_readable_generation(archive_pla
     [
         {"wrapping_key_id": "replacement"},
         {"stream_id": "ef" * 16},
-        {"cipher": "xchacha20-poly1305"},
-        {"envelope_cipher": "xchacha20-poly1305"},
+        {"cipher": "unsupported"},
+        {"envelope_cipher": "unsupported"},
     ],
 )
 def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan, change):
@@ -512,7 +485,8 @@ def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan, change):
     reports[1]["archive"].update(change)
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
-    assert "conflicting fleet" in result["scopes"][0]["reason"]
+    if "unsupported" not in change.values():
+        assert "conflicting fleet" in result["scopes"][0]["reason"]
 
 
 @pytest.mark.parametrize(
@@ -520,9 +494,9 @@ def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan, change):
     [
         {"file_id": "ff" * 16},
         {"wrapping_key_id": "replacement"},
-        {"cipher": "xchacha20-poly1305"},
+        {"cipher": "unsupported"},
         {"documents": 256},
-        {"envelope_cipher": "aes256-gcm"},
+        {"envelope_cipher": "unsupported"},
     ],
 )
 def test_gcs_identical_lite_destinations_must_agree(archive_plan, change):

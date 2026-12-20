@@ -119,7 +119,7 @@ def envelope(**change):
         "revision": 1,
         "key_reference": "historical-9",
         "key_version": None,
-        "cipher": "xchacha20-poly1305",
+        "cipher": "aes256-gcm",
         "recovery": "restore_and_read",
         **change,
     }
@@ -132,7 +132,7 @@ def archive():
         size_bytes=7,
         stream_id=STREAM,
         cipher="aes256-gcm",
-        envelope_cipher="xchacha20-poly1305",
+        envelope_cipher="aes256-gcm",
         wrapping_key_id="historical-9",
         key_dependency=envelope(),
         sha256=hashlib.sha256(b"archive").hexdigest(),
@@ -153,7 +153,7 @@ def archive():
         {"key_version": "9"},
         {"role": "directory"},
         {"recovery": "disposable"},
-        {"cipher": "aes256-gcm"},
+        {"cipher": "unsupported"},
         {"unexpected": False},
     ],
 )
@@ -263,7 +263,7 @@ def test_versioned_archive_lifecycle_separates_provider_versions_and_payload_cip
     assert archive_key.envelope == EnvelopeDependency(**envelope())
     assert archive_key.envelope.key_version is None
     assert kms.member == "99" and kms.envelope is None
-    assert archive_key.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+    assert archive_key.ciphers == {"aes256-gcm"}
     assert drills.lite_archive_evidence(row)["key_dependency"] == envelope()
     repository = native_repository()
     require_descriptors(repository)
@@ -326,7 +326,7 @@ def test_descriptor_owner_and_scope_are_bound_even_without_cipher_retirement():
         row = dict(
             format=fmt,
             wrapping_key_id="historical-9",
-            envelope_cipher="xchacha20-poly1305",
+            envelope_cipher="aes256-gcm",
             key_dependency=envelope(
                 scope="antfly/directory-primary-key/v1",
                 member="node",
@@ -662,7 +662,7 @@ def cohort_snapshot():
         key = role + "-key"
         row = dict(role=role, wrapping_key_id=key, cipher="aes256-gcm")
         if role != "manifest":
-            row["envelope_cipher"] = "xchacha20-poly1305"
+            row["envelope_cipher"] = "aes256-gcm"
         row["key_dependency"] = envelope(
             role="raft_" + role,
             scope="antfly/" + scope + "/v1",
@@ -702,7 +702,7 @@ def test_cohort_members_bound_to_pinned_snapshot(field, replacement):
     require_descriptors(row)
     keys = local.retained_dependencies(row, True)
     assert all(component.envelope is not None for component in keys.components)
-    assert keys.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+    assert keys.ciphers == {"aes256-gcm"}
     row[field] = replacement
     with pytest.raises(ValueError):
         local.retained_dependencies(row, False)
@@ -715,7 +715,7 @@ def test_cohort_members_bound_to_pinned_snapshot(field, replacement):
         ("member", "other"),
         ("key_reference", "new"),
         ("scope", "antfly/raft/snapshot/file-key/v1"),
-        ("cipher", "aes256-gcm"),
+        ("cipher", "unsupported"),
         ("recovery", "disposable"),
     ],
 )
@@ -733,7 +733,7 @@ def test_nested_descriptor_rejects_inconsistent_projection(field, replacement):
         ("index", 28),
         ("owner", "another"),
         ("wrapping_key_id", "other"),
-        ("envelope_cipher", "aes256-gcm"),
+        ("envelope_cipher", "unsupported"),
     ],
 )
 def test_ordinary_raft_snapshot_pins_outer_envelope_but_needs_transfer_audit(
@@ -828,7 +828,7 @@ def physical_fixture(ordinary=False, relational=False):
                 wrapping_key_id="disk",
                 cipher="aes256-gcm",
                 envelope_cipher="aes256-gcm",
-                scope_cipher="xchacha20-poly1305",
+                scope_cipher="aes256-gcm",
                 key_dependency=envelope(
                     role="file",
                     revision=2,
@@ -843,7 +843,7 @@ def physical_fixture(ordinary=False, relational=False):
                 path="primary.aflite",
                 wrapping_key_id="field",
                 cipher="aes256-gcm",
-                value_cipher="xchacha20-poly1305",
+                value_cipher="aes256-gcm",
                 key_dependency=envelope(
                     role="field",
                     member=field_id,
@@ -897,9 +897,9 @@ def test_managed_primary_descriptor_tracks_inner_provider(relational, change):
     if change == "revision":
         file["key_dependency"]["revision"] = 1
     elif change == "page":
-        file["cipher"] = "xchacha20-poly1305"
+        file["cipher"] = "unsupported"
     elif change == "scope":
-        file["scope_cipher"] = "aes256-gcm"
+        file["scope_cipher"] = "unsupported"
     elif change == "file_id":
         primary["file_id"] = "55" * 16
     elif change == "kind":
@@ -907,7 +907,7 @@ def test_managed_primary_descriptor_tracks_inner_provider(relational, change):
     elif change == "binding":
         primary["primary_binding"] = "99" * 32
     elif change == "field":
-        field["key_dependency"]["cipher"] = field["value_cipher"]
+        field["key_dependency"]["cipher"] = "unsupported"
     with pytest.raises(ValueError):
         local.retained_dependencies(primary, False)
 
@@ -958,7 +958,6 @@ def test_generation_descriptor_rejects_misbound_inventory(change):
     "suite,scope",
     [
         ("aes256-gcm", "antfly/lite-file-key/aes256-gcm/v1"),
-        ("xchacha20-poly1305", "antfly/lite-file-key/v1"),
     ],
 )
 def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, scope):
@@ -967,7 +966,7 @@ def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, sc
         "object_id": STREAM,
         "wrapping_key_id": "historical-9",
         "archive_cipher": suite,
-        "envelope_cipher": "xchacha20-poly1305",
+        "envelope_cipher": "aes256-gcm",
     }
     with pytest.raises(ValueError):
         require_descriptors(row)
@@ -979,7 +978,7 @@ def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, sc
     require_descriptors(row)
     dependencies = local.retained_dependencies(row, True)
     assert dependencies.keys == {"historical-9"}
-    assert dependencies.ciphers == {suite, "xchacha20-poly1305"}
+    assert dependencies.ciphers == {suite, "aes256-gcm"}
     assert dependencies.components[0].envelope.member == STREAM
     for change in (
         {"member": "ac" * 16},
@@ -987,7 +986,7 @@ def test_lite_descriptor_binds_identity_and_separates_page_and_wrapper(suite, sc
         {"scope": "antfly/lite-file-key/v2"},
         {"revision": 2},
         {"key_reference": "current"},
-        {"cipher": "aes256-gcm"},
+        {"cipher": "unsupported"},
     ):
         with pytest.raises(ValueError):
             local.retained_dependencies(

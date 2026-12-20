@@ -42,7 +42,7 @@
 //! 24      8      salt (version 2): chosen at random each time the log
 //!                restarts at its first byte, and repeated in every record
 //!                until the next restart, like SQLite's WAL salts.
-//! 32      -      payload (v3 stores ciphertext, 24-byte nonce, 16-byte tag)
+//! 32      -      payload (v3 stores ciphertext, 24-byte salt, 16-byte tag)
 //! ```
 //!
 //! A log restart zeroes only the first header, so the retired log's bytes
@@ -81,7 +81,6 @@ pub const magic: u32 = 0x4f445241;
 /// format version.
 pub const format_version: u16 = 2;
 const encrypted_version: u16 = 3;
-const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 
 pub const FileCipher = @import("file_cipher.zig").FileCipher;
 const redo_domain = "antfly/lite/redo/v3";
@@ -2332,10 +2331,10 @@ test "encrypted redo retries, reopens, authenticates the durable frontier and bi
     const first_value = "confidential marker written twice after rollback";
     const mark = writer.mark();
     try writer.append(10, first_value);
-    const saved_nonce = scratch.items[first_value.len..][0..Aead.nonce_length].*;
+    const saved_nonce = scratch.items[first_value.len..][0..FileCipher.salt_len].*;
     writer.rollbackTo(mark);
     try writer.append(10, first_value);
-    try testing.expect(!std.mem.eql(u8, &saved_nonce, scratch.items[first_value.len..][0..Aead.nonce_length]));
+    try testing.expect(!std.mem.eql(u8, &saved_nonce, scratch.items[first_value.len..][0..FileCipher.salt_len]));
     var resumed = Writer.initEncryptedAt(region.file, io, offset, capacity, writer.tail, 10, a, &cipher, &scratch);
     try resumed.append(11, "second record");
     try resumed.sync();

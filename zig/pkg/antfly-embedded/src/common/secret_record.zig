@@ -50,7 +50,7 @@ pub const WrappedKey = struct {
     key_id: []u8,
     bytes: []u8,
     /// Cipher to use for new payloads protected by this one-time data key.
-    cipher: Cipher = .xchacha20_poly1305,
+    cipher: Cipher = .aes256_gcm,
 
     pub fn deinit(self: *WrappedKey, alloc: std.mem.Allocator) void {
         alloc.free(self.key_id);
@@ -106,6 +106,7 @@ pub fn seal(alloc: std.mem.Allocator, io: std.Io, provider: KeyProvider, identit
     try io.randomSecure(&nonce);
     var wrapped = try provider.wrap(alloc, identity, &key);
     defer wrapped.deinit(alloc);
+    if (wrapped.cipher != .aes256_gcm) return error.UnsupportedVersion;
     try contract.validateName(wrapped.key_id);
     if (wrapped.bytes.len == 0 or wrapped.bytes.len > max_wrapped_key_bytes) return error.InvalidArgument;
     return encode(alloc, identity, plaintext, wrapped, nonce, &key);
@@ -209,6 +210,8 @@ pub fn KeyEnvelopeSet(comptime sizes: []const usize, comptime bad_size: anyerror
             errdefer std.crypto.secureZero(u8, out);
             try self.identity.validate();
             const view = try decode(encoded);
+            // Released secrets may use AFSE v1. Storage envelopes never shipped with it.
+            if (view.cipher != .aes256_gcm) return error.UnsupportedVersion;
             const len = view.ciphertext.len;
             if (len > out.len or std.mem.indexOfScalar(usize, sizes, len) == null) return bad_size;
             try authenticate(self.provider, self.identity, view, out[0..len]);
@@ -470,12 +473,12 @@ test "secret record validates bounds and refuses unsupported formats" {
     var provider = TestProvider{};
     const encoded = try seal(alloc, std.Options.debug_io, provider.provider(), test_identity, "value");
     defer alloc.free(encoded);
+    encoded[4] = 3;
+    try std.testing.expectError(error.UnsupportedVersion, decode(encoded));
     encoded[4] = 2;
-    try std.testing.expectError(error.UnsupportedVersion, decode(encoded));
-    encoded[4] = 1;
-    encoded[6] = 2;
-    try std.testing.expectError(error.UnsupportedVersion, decode(encoded));
     encoded[6] = 1;
+    try std.testing.expectError(error.UnsupportedVersion, decode(encoded));
+    encoded[6] = 2;
     @memset(encoded[22..30], 255);
     try std.testing.expectError(error.CorruptInput, decode(encoded));
     try std.testing.expectError(error.InvalidArgument, seal(alloc, std.Options.debug_io, provider.provider(), .{ .scope = "", .key = "key", .revision = 1 }, "value"));
@@ -511,7 +514,7 @@ test "secret record wire matches independent libsodium and AES-GCM vectors" {
     defer std.crypto.secureZero(u8, &key);
     var nonce: [24]u8 = undefined;
     for (&nonce, 0..) |*byte, i| byte.* = @intCast(i);
-    var wrapped = WrappedKey{ .key_id = @constCast("test-vector-kek"), .bytes = @constCast("opaque-wrapped-key") };
+    var wrapped = WrappedKey{ .cipher = .xchacha20_poly1305, .key_id = @constCast("test-vector-kek"), .bytes = @constCast("opaque-wrapped-key") };
     const encoded = try encode(std.testing.allocator, test_identity, "credential\x00\xff", wrapped, nonce, &key);
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualSlices(u8, &expected, encoded);
@@ -558,7 +561,14 @@ test "secret record storage key envelope rejects malformed payloads before provi
     try std.testing.expectEqualSlices(u8, &payload, &out);
     try std.testing.expect(dependency.identity.eql(test_identity));
     try std.testing.expectEqualStrings("test-key-1", dependency.key_id);
-    try std.testing.expectEqual(.xchacha20_poly1305, dependency.cipher);
+    try std.testing.expectEqual(.aes256_gcm, dependency.cipher);
+    encoded[4] = version;
+    encoded[6] = algorithm;
+    try std.testing.expectError(error.UnsupportedVersion, envelope.unlock(encoded, &out));
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    try std.testing.expectEqual(1, backend.unwrap_calls);
+    encoded[4] = aes_version;
+    encoded[6] = aes_algorithm;
     var mismatch = envelope;
     mismatch.identity.revision += 1;
     try std.testing.expectError(error.CorruptInput, mismatch.unlock(encoded, &out));

@@ -100,9 +100,10 @@ def vector_indexes(dimensions, *, primary_dense=False):
     }
 
 
-def verify_vectors(table, rows, dimensions):
+def verify_vectors(table, rows, dimensions, *, primary_dense=False):
     indexes = table.status()["stats"]["indexes"]
-    for name, (kind, _) in vector_indexes(dimensions).items():
+    expected = vector_indexes(dimensions, primary_dense=primary_dense)
+    for name, (kind, _) in expected.items():
         matches = [index for index in indexes if index["name"] == name]
         if (
             len(matches) != 1
@@ -113,6 +114,18 @@ def verify_vectors(table, rows, dimensions):
             or matches[0].get("load_error")
         ):
             raise ValueError(f"incomplete {name} index: {matches}")
+
+    # Runtime counts alone do not establish the field, metric, dimensions,
+    # or whether restored writes consume external or document vectors.
+    catalog = table.list_indexes()
+    for name, (kind, config) in expected.items():
+        matches = [index for index in catalog if index["name"] == name]
+        if (
+            len(matches) != 1
+            or matches[0]["kind"] != kind
+            or json.loads(matches[0]["config_json"]) != config
+        ):
+            raise ValueError(f"missing or changed {name} projection")
 
 
 def indexed_rows(rows, size, dimensions=0, *, primary_dense=False):
@@ -229,7 +242,9 @@ def prepare(
                 )
                 if vector_dimensions:
                     db.run_until_idle()
-                    verify_vectors(db, rows, vector_dimensions)
+                    verify_vectors(
+                        db, rows, vector_dimensions, primary_dense=primary_dense
+                    )
                     if primary_dense:
                         # Indexed vector fields move to artifacts. Check the
                         # same visible document before backup and after restore.
@@ -308,7 +323,12 @@ def verify_restored(path, recovery, info):
             if info.get("term_only"):
                 verify_term_projection(db)
             if dimensions := info.get("vector_dimensions"):
-                verify_vectors(db, info["rows"], dimensions)
+                verify_vectors(
+                    db,
+                    info["rows"],
+                    dimensions,
+                    primary_dense=info.get("primary_dense", False),
+                )
             verification["segments"] = [
                 verify_index(db, None if info.get("without_text") else info["rows"])
             ]
@@ -331,6 +351,10 @@ def verify_restored(path, recovery, info):
                     table = named if i % 2 else db
                     if table.lookup(str(i)) != document(i, info["value_bytes"]):
                         raise ValueError(f"restore mismatch at row {i}")
+        # Keep the integrity walk out of the timed import and search passes.
+        if not db.check()["valid"]:
+            raise ValueError("restored Lite file failed integrity checks")
+        verification["integrity_verified"] = True
     verification["peak_through_verification_bytes"] = peak_rss_bytes()
     return verification
 
