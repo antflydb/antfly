@@ -603,6 +603,15 @@ snapshot capture. A failed quorum supplies no read authority. Cancellation
 of the caller performing the probe leaves the other readers free to retry.
 Frozen prefix validation always issues a separate probe.
 
+The [queued read model](../../specs/tla/QuePaxaReadBatch.tla) adds three
+reader tickets to the three-voter, two-slot read model. It permits a
+waiter to observe a newer completed batch, a failed quorum to invalidate
+the previous bound, and a canceled exchange to leave earlier results
+intact. `make -C zig tla-check-quepaxa-read-batch` checked 3,693,139
+distinct states at depth 34. A negative control that closed membership
+after collecting responses admitted a second reader at prefix 1 with a
+bound of 0. The invocation coverage invariant rejected that trace.
+
 The reader fills its prefix up to that index. It can learn an existing decision from a peer or re-propose a recorder's retained candidate at the original slot and wait for consensus. It applies entries in order and checks the state machine's durable cursor. Callers must open a fresh, consistent snapshot of the same local state machine after the barrier succeeds. Every subsequent linearizable read needs its own barrier. An isolated reader returns an error even with a current local cursor. An unfinished write can be completed during repair. The entry and round budgets limit work per call and a retry keeps durable progress. With Antfly's concurrent HTTP executor, a replica missing a candidate or its payload queries the other voters concurrently. The first usable authenticated reply supplies the bytes. The normal consensus round still determines the outcome when that reply contains only a vote.
 
 The routed table mount supplies Antfly’s existing `ReadSafetyBarrier` to both the provisioned read source and the linked storage owner. A strong document lookup or range scan repairs the local applied prefix and checks the table ID, metadata group and incarnation against authoritative routing before opening the local read. Both `read_index` and `leader_lease` require a fresh quorum on this mount. An explicit stale read can use the local projection during quorum loss. Deadlines and cancellation interrupt peer waits. An in-flight local WAL mutation or application checkpoint finishes before the canceled operation releases its resources. For a frozen SQL read the mount binds the applied index and prefix hash to the
