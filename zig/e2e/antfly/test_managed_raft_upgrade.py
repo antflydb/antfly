@@ -192,6 +192,7 @@ def test_managed_snapshot_upload_and_bootstrap_over_post_quantum_tls(request, tm
                     group,
                     [(frontend, backend)],
                     lambda start, port=frontend: ports.handoff_to((port,), start),
+                    snapshot_log=True,
                 )
             )
 
@@ -215,15 +216,40 @@ def test_managed_snapshot_upload_and_bootstrap_over_post_quantum_tls(request, tm
             )
 
         ports.handoff_to(backend_ports, run_fixture)
-        for role, route in (
-            ("receiver", '"POST /raft/v2/snapshot/upload/'),
-            ("donor", '"GET /raft/v2/snapshot/fetch/'),
+        for role, route, required, rejection in (
+            (
+                "receiver",
+                "upload",
+                {
+                    ("POST", "begin", "201"),
+                    ("PUT", "chunk", "202"),
+                    ("POST", "commit", "201"),
+                },
+                ("POST", "begin", "403"),
+            ),
+            (
+                "donor",
+                "fetch",
+                {("GET", "manifest", "200"), ("GET", "chunk", "200")},
+                ("GET", "manifest", "403"),
+            ),
         ):
             traffic = logs[role].read_text()
-            assert any(
-                route in line and line.split()[5].startswith("2")
-                for line in traffic.splitlines()
-            ), traffic
+            # Require one complete artifact on each leg. Separate partial
+            # attempts against unrelated snapshot IDs cannot satisfy the check.
+            observed = {}
+            for line in traffic.splitlines():
+                fields = line.split()
+                if len(fields) < 3 or not fields[2].startswith(
+                    f"/raft/v2/snapshot/{route}/"
+                ):
+                    continue
+                protocol, method, path, operation, status, curve = fields
+                assert curve.lower() == group.lower(), line
+                assert protocol == "TLSv1.3", line
+                observed.setdefault(path, set()).add((method, operation, status))
+            assert any(required <= events for events in observed.values()), traffic
+            assert any(rejection in events for events in observed.values()), traffic
 
 
 @requires_pre_managed_server

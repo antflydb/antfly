@@ -4051,6 +4051,26 @@ or policy revision. A cohort grant requires its active policy revision.
 Neither route accepts the other route’s capability.
 [Checkpoint read capability](pkg/antfly/src/raft/transport/managed_checkpoint_read_capability.zig)
 
+For a focused loopback check of live snapshot uploads and bootstrap reads,
+use HAProxy with the `ssl_fc_curve` log field and OpenSSL with
+`SecP384r1MLKEM1024` and ML-DSA-87 support. Select them via PATH or
+`ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL`. From the repository root run
+
+```sh
+(cd zig && zig build install-managed-raft-recovery-tests -j1 -Dstrip=true)
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus managed-snapshot-tls
+```
+
+The report fingerprints the Raft test driver, HAProxy and OpenSSL. In this
+scope `--binary` selects the driver. The test checks TLS 1.3 and the negotiated
+hybrid group on both proxy frontends, with an ML-DSA-87 certificate. It
+requires successful begin, chunk and commit operations for one upload ID,
+a manifest and chunk for one fetch ID, and a denied request on each leg.
+HAProxy terminates TLS and forwards over loopback HTTP to the Raft listeners.
+This check does not qualify a deployed proxy or the packaged CLI.
+[Managed snapshot TLS test](e2e/antfly/test_managed_raft_upgrade.py)
+
 To exercise both managed document and relational checkpoint recovery on
 disposable encrypted volumes, use the E2E Python environment and a stripped
 CLI. From the repository root, put HAProxy and OpenSSL with

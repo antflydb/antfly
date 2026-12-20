@@ -57,7 +57,13 @@ MANAGED_CHECKPOINTS = managed_cases(
     "document-field-roles-strict-pq-catchup",
     "relational-aes-strict-pq-compacted-catchup",
 )
+SNAPSHOT_FOCUS = "managed-snapshot-tls"
 FOCUSED = {
+    SNAPSHOT_FOCUS: {
+        "test_managed_raft_upgrade": {
+            "test_managed_snapshot_upload_and_bootstrap_over_post_quantum_tls": (None,),
+        },
+    },
     "managed-checkpoints": MANAGED_CHECKPOINTS,
     "managed-encrypted-checkpoints": MANAGED_CHECKPOINTS,
     "managed-grants": managed_cases(
@@ -293,9 +299,11 @@ def local_environment(tools, required):
     env.update(
         NO_PROXY="localhost,127.0.0.1,::1",
         no_proxy="localhost,127.0.0.1,::1",
-        ANTFLY_BIN=str(tools["antfly"]),
-        ANTFLY_BINARY=str(tools["antfly"]),
     )
+    if "managed_raft_driver" in tools:
+        env["ANTFLY_MANAGED_RAFT_TEST_BIN"] = str(tools["managed_raft_driver"])
+    else:
+        env.update(ANTFLY_BIN=str(tools["antfly"]), ANTFLY_BINARY=str(tools["antfly"]))
     return env
 
 
@@ -316,13 +324,15 @@ def report_run(scope, tools, builds, started, cases, timings):
 
 def qualify_focused(binary, focus):
     matrix = FOCUSED[focus]
-    tools = {"antfly": binary.resolve(strict=True)}
-    env = local_environment(
-        tools,
-        TLS_TOOLS
-        if focus in ("managed-checkpoints", "managed-encrypted-checkpoints")
-        else (),
+    # The snapshot host is linked into the test driver. No server CLI is run.
+    target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
+    tools = {target: binary.resolve(strict=True)}
+    tls = focus in (
+        "managed-checkpoints",
+        "managed-encrypted-checkpoints",
+        SNAPSHOT_FOCUS,
     )
+    env = local_environment(tools, TLS_TOOLS if tls else ())
     if focus == "managed-encrypted-checkpoints":
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
@@ -388,7 +398,11 @@ def qualify(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=OUT / "bin/antfly")
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        help="Path to managed-raft-recovery-tests for managed-snapshot-tls, otherwise antfly",
+    )
     parser.add_argument(
         "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
     )
@@ -409,6 +423,11 @@ def main():
         help="Require strict KMS recovery and rotation through this native Python SDK library",
     )
     args = parser.parse_args()
+    if args.binary is None:
+        name = (
+            "managed-raft-recovery-tests" if args.focus == SNAPSHOT_FOCUS else "antfly"
+        )
+        args.binary = OUT / "bin" / name
     try:
         if args.focus:
             if any(

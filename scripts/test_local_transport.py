@@ -291,6 +291,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     "focus,count,expected_tools",
     [
         ("managed-grants", 5, {"antfly"}),
+        ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
@@ -299,6 +300,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     monkeypatch.setenv("ANTFLY_PRE_FIELD_ROLES_BIN", "ambient")
     monkeypatch.setenv("AWS_PROFILE", "ambient")
     monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
+    monkeypatch.setenv("ANTFLY_MANAGED_RAFT_TEST_BIN", "ambient")
     matrix = local.FOCUSED[focus]
     expected = local.expected_cases(matrix)
     assert len(expected) == count
@@ -308,7 +310,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
 
     def run(command, *, cwd, env, **kwargs):
         assert cwd == local.E2E
-        assert env["ANTFLY_BIN"] == str(tools[0])
+        if focus == "managed-snapshot-tls":
+            assert env["ANTFLY_MANAGED_RAFT_TEST_BIN"] == str(tools[0])
+            assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
+        else:
+            assert env["ANTFLY_BIN"] == str(tools[0])
+            assert "ANTFLY_MANAGED_RAFT_TEST_BIN" not in env
         assert not {
             "ANTFLY_PRE_FIELD_ROLES_BIN",
             "AWS_PROFILE",
@@ -354,6 +361,30 @@ def test_reject_incomplete_or_ambiguous_scope(monkeypatch, args):
     with pytest.raises(SystemExit) as error:
         local.main()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "focus,default",
+    [
+        ("managed-snapshot-tls", "managed-raft-recovery-tests"),
+        ("managed-checkpoints", "antfly"),
+    ],
+)
+def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
+    calls = []
+
+    def qualify(binary, selected):
+        calls.append((binary, selected))
+        return {}
+
+    monkeypatch.setattr(local, "qualify_focused", qualify)
+    args = ["local_transport", "--focus", focus]
+    monkeypatch.setattr(sys, "argv", args)
+    local.main()
+    override = tmp_path / "candidate"
+    monkeypatch.setattr(sys, "argv", [*args, "--binary", str(override)])
+    local.main()
+    assert calls == [(local.OUT / "bin" / default, focus), (override, focus)]
 
 
 def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path):

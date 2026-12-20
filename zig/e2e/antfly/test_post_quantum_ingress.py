@@ -734,9 +734,18 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
 
 
 @contextmanager
-def _raft_tls_proxy(haproxy, directory, pem, group, listeners, start_process):
+def _raft_tls_proxy(
+    haproxy, directory, pem, group, listeners, start_process, *, snapshot_log=False
+):
     config, log = directory / "raft.cfg", directory / "raft.log"
     directory.mkdir()
+    # Record only the operation, never the snapshot authorization headers.
+    snapshot_logging = (
+        "    http-request set-var(txn.op) req.hdr(x-antfly-raft-snapshot-operation)\n"
+        '    log-format "%[ssl_fc_protocol] %HM %HP %[var(txn.op)] %ST %[ssl_fc_curve]"\n'
+        if snapshot_log
+        else ""
+    )
     config.write_text(
         "global\n"
         "    log stdout format raw local0\n"
@@ -751,6 +760,7 @@ def _raft_tls_proxy(haproxy, directory, pem, group, listeners, start_process):
             f"listen peer{index}\n"
             f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
             f"crt {pem} curves {group} alpn http/1.1\n"
+            f"{snapshot_logging}"
             f"    server raft 127.0.0.1:{backend}\n"
             for index, (port, backend) in enumerate(listeners)
         ),
