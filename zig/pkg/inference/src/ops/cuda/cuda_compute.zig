@@ -21188,6 +21188,16 @@ fn createTensorWithDTypeAndBf16Mirror(
 const rms_q8_ring_slots = 4;
 const rms_q8_ring_slot_bytes = 2560 / 32 * 36;
 
+/// Rewind the RMS-norm q8_1 mirror ring to its first slot. A relaunchable
+/// decode step's recording must address the ring identically on every step;
+/// the ring otherwise free-runs across the whole generation and a step
+/// whose live-mirror count is not a multiple of `rms_q8_ring_slots` would
+/// leave each step starting one slot further around than the step before
+/// it. Called once per step, before that step's frame is captured.
+pub fn resetRmsQ8RingPhase(self: *CudaCompute) void {
+    self.rms_q8_ring_next = 0;
+}
+
 /// The ring slot a tensor's mirror occupies, while no later producer has
 /// overwritten it.
 fn rmsQ8RingCurrent(self: *const CudaCompute, tensor: *const CudaTensor) bool {

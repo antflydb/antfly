@@ -326,6 +326,14 @@ fn uploadStep(self: *CudaCompute, step: ops.ComputeBackend.PlanStep) !void {
     const length = std.math.cast(u32, step.length) orelse return error.InvalidCudaState;
     state.step_words = .{ position, position, length, length, 0 };
     try cuda_compute.uploadPlanStepScalars(self, state.step_bank, std.mem.sliceAsBytes(&state.step_words));
+    // The RMS-norm q8_1 mirror ring hands out one of a few fixed slots in
+    // round robin, so a kernel that writes or reads a slot captures that
+    // slot's literal address. Pin the ring to the same starting slot every
+    // step: otherwise a step whose live-mirror count is not a multiple of
+    // the ring's size would leave the next step's capture starting one slot
+    // further around than the step before it, and no two decode steps'
+    // recordings would ever agree on a mirror-addressed kernel's arguments.
+    cuda_compute.resetRmsQ8RingPhase(self);
 }
 
 fn dropLog(self: *CudaCompute) void {
