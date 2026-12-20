@@ -11082,6 +11082,50 @@ recovery still requires the grants and dependent tables together.
 Both the encrypted APFS and ordinary stream fixtures passed with the
 file-backed Go SDK probe and stripped Debug CLI `2c01887d55de`.
 
+The [large restore probe](../go/pkg/sdk/tenant_large_restore_test.go)
+uses a fresh Go process for each phase and each restart check. It exports
+8,193 rows to an encrypted file larger than 32 MiB and syncs the file
+before tearing down the source. The fixture loads the source through the
+reported shard leader, remounts the encrypted volume and starts a new
+cluster with fresh storage keys. Only the archive key is shared.
+Each SDK process runs with a 32 MiB Go memory target. RSS may be higher.
+Read phases time out after 600 seconds. The two write phases each allow
+1,200 seconds including reconciliation. A prior resume timed out at 600
+seconds with 8,128 confirmed rows.
+
+The fixture starts the restore through the elected metadata leader.
+After complete file verification it interrupts the second read after 64
+pages of 64 rows. It restarts one data voter at a time, requiring the same
+archive ID and 4,096 committed rows after each restart. After resuming, a
+separate process verifies the final checkpoint and exports the destination
+under a table grant. It checks the count and digest of every ordered key
+and document against the original file.
+This verifies the destination independently of the restore response.
+The test logs elapsed times for export through file sync and both restore
+calls. Those calls include file verification and destination writes.
+Cluster setup, voter restarts and final comparison are separate.
+
+Only an explicit tenant operation unavailable response allows another
+restore attempt. The probe checks durable progress first and stops after
+three consecutive stalls. Conflicts and permission errors stop immediately.
+Earlier local runs with both 64 and 128 rows per page stopped at 6,144
+confirmed rows with a conflict following an unavailable response.
+The cause of those conflicts remains open.
+A 64-row run restored all 8,193 rows but exhausted the shared deadline
+during readback. Separate verification now checks the final checkpoint and
+row digest without sharing the restore process or its time budget.
+
+Both the incremental and large APFS cases passed locally with the stripped
+ReleaseFast CLI `10603cf939da`. In the large run, exporting and syncing
+34,359,815 bytes took 61.56 s. Restoring the first 4,096 rows took 164.37 s.
+The probe verified the checkpoint after each of three voter restarts.
+Resuming the last 4,097 rows took 519.47 s. Across both write phases the
+probe observed 15 unavailable responses and reconciled progress before
+continuing. Independent readback matched all 8,193 rows in 60.62 s.
+The entire case took 1,004 s on a shared host. These timings describe one
+recovery run and do not establish steady-state throughput or cloud recovery
+performance.
+
 Run from the repository root with a built CLI on an encrypted-volume test host.
 
 ```sh

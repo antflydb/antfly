@@ -32,7 +32,8 @@ import pytest
     [
         (errno.EBUSY, True, 2, 3),
         (errno.EBUSY, True, 5, 6),
-        (errno.EBUSY, True, 8, 8),
+        (errno.EBUSY, True, 8, 9),
+        (errno.EBUSY, True, 10, 10),
         (errno.EBUSY, False, 1, 1),
         (errno.EPERM, True, 1, 1),
     ],

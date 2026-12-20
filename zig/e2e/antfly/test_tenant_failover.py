@@ -61,6 +61,7 @@ from test_backup_restore import (
     ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
     _file_location,
+    _lookup_doc_from_url,
     _seed_cluster_docs_when_writable,
 )
 
@@ -387,6 +388,7 @@ def _install_document_cluster(
     transaction_tables=(),
     transaction_limits=None,
     rows_per_tenant=1,
+    seed_extra=None,
     storage_mode="document",
     shards=1,
 ):
@@ -443,6 +445,8 @@ def _install_document_cluster(
                 }
             for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
                 _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
+        if seed_extra:
+            seed_extra(c, admin)
         pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"], column)
         if storage_mode == "relational":
             pin["native_sql_writes"] = True
@@ -1033,14 +1037,16 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
     c.assert_processes_alive()
 
 
-def _tenant_worker(c, base, tables, *, replication=False, password=None):
+def _tenant_worker(
+    c, base, tables, *, replication=False, password=None, metadata_index=0
+):
     password = password or secrets.token_urlsafe(24)
     username = "tenant-worker"
     key = f"v1/{_encode(b't0')}/{_encode(b'basic:tenant-worker')}"
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         # Data and metadata listeners have independent local account stores.
-        ingresses = [c.metadata_admin_urls[0]]
+        ingresses = [c.metadata_admin_urls[metadata_index]]
         if isinstance(c, PgwireBackupCluster) or getattr(c, "tools", False):
             ingresses.append(c.data_urls[0])
         for ingress in ingresses:
@@ -2601,19 +2607,29 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
 )
-def test_encrypted_tenant_streamed_snapshot(request, monkeypatch):
+@pytest.mark.parametrize("large", [False, True], ids=["incremental", "large"])
+def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
     from encrypted_volumes import encrypted_disk
     from recovery_files import assert_no_cleartext
 
-    with encrypted_disk("tenant-stream") as (work, offline):
+    with encrypted_disk("tenant-stream", size_gib=8 if large else 4) as (work, offline):
         archive = work / "archive"
         archive.mkdir(mode=0o700)
         markers = [b"added-128", b"t0/008", _native_key("t0", "a8").encode()]
 
+        expected = {"snapshot"} if large else {"base", "segment"}
+        if large:
+            markers = [
+                b"tenant-large-private-",
+                _native_key("t0", "bulk-8191").encode(),
+            ]
+        roots = []
+
         @contextmanager
         def cluster():
-            if (archive / "base").exists():
-                assert {p.name for p in archive.iterdir()} == {"base", "segment"}
+            if roots:
+                assert not roots[0].exists()
+                assert {p.name for p in archive.iterdir()} == expected
                 assert_no_cleartext(archive, markers)
                 with offline():
                     assert not archive.exists()
@@ -2625,12 +2641,131 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch):
                     assert (
                         work.is_mount() and c.root.stat().st_dev == work.stat().st_dev
                     )
+                    roots.append(c.root)
                     yield c
 
-        _check_tenant_streamed_snapshot(cluster, archive)
-        assert {p.name for p in archive.iterdir()} == {"base", "segment", "merged"}
+        if large:
+            _check_large_tenant_restore(cluster, archive)
+        else:
+            _check_tenant_streamed_snapshot(cluster, archive)
+            expected.add("merged")
+        assert len(roots) == 2
+        assert {p.name for p in archive.iterdir()} == expected
         assert_no_cleartext(archive, markers)
     record_volume_evidence(request)
+
+
+def _check_large_tenant_restore(cluster, archive):
+    key = base64.b64encode(secrets.token_bytes(32)).decode()
+
+    def seed(c, admin):
+        topology = wait_until(
+            lambda: c.fully_replicated_topology("tenant_docs", shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, c.debug_logs()
+        (group,) = topology[1]
+        for start in range(0, 8192, 128):
+            if start % 1024 == 0:
+                leader = int(c.wait_for_group_leader(group)["leader_store_id"])
+                endpoint = c.data_api_urls[c.data_node_ids.index(leader)]
+                print(
+                    "tenant restore fixture seeded", start, "leader", leader, flush=True
+                )
+            if start == 0:
+                seed_row = _lookup_doc_from_url(
+                    admin, endpoint, "tenant_docs", _native_key("t0", "a")
+                )
+                assert seed_row == {
+                    "account": "t0",
+                    "label": "t0",
+                    "embedding": "[1,0]",
+                }, seed_row
+            docs = {
+                _native_key("t0", f"bulk-{i}"): {
+                    "account": "t0",
+                    "label": f"tenant-large-private-{i:04d}-" + secrets.token_hex(2048),
+                    "embedding": "[1,0]",
+                }
+                for i in range(start, start + 128)
+            }
+            _seed_cluster_docs_when_writable(
+                c,
+                admin,
+                "tenant_docs",
+                docs,
+                timeout_s=90,
+                api_url=endpoint,
+            )
+
+    def run(phase, base, password):
+        subprocess.run(
+            [
+                os.environ["ANTFLY_TENANT_SDK_PROBE"],
+                "-test.v",
+                "-test.run=^TestTenantLargeRestore$",
+                "--",
+                phase,
+                base,
+                str(archive),
+            ],
+            input=json.dumps({"password": password, "key": key}),
+            text=True,
+            check=True,
+            # The writes include reconciliation of uncertain commits. Keep
+            # the independent read phases on the shorter deadline.
+            timeout=1200 if phase in ("large-interrupt", "large-resume") else 600,
+            env={**os.environ, "GOMEMLIMIT": "32MiB"},
+        )
+
+    with cluster() as source:
+        base = _install_document_cluster(
+            source, 2, documents=True, delivery=True, recovery=True, seed_extra=seed
+        )[0]
+        password = secrets.token_urlsafe(24)
+        grant, _, _ = _tenant_worker(
+            source, base, ["tenant_docs"], password=password, replication=True
+        )
+        grant(export_rows=True)
+        run("large-export", base, password)
+        assert (archive / "snapshot").stat().st_size > 32 << 20
+        source.assert_processes_alive()
+    with cluster() as target:
+        bases = _install_document_cluster(
+            target, 2, documents=True, delivery=True, recovery=True
+        )
+        leader = target.metadata_stable_leader_id(timeout_s=45)
+        assert leader is not None
+        base = bases[leader - 1]
+        password = secrets.token_urlsafe(24)
+        grant, sql, _ = _tenant_worker(
+            target,
+            base,
+            ["tenant_restore"],
+            password=password,
+            replication=True,
+            metadata_index=leader - 1,
+        )
+        grant(restore_rows=True, export_rows=True)
+        sql("SELECT label FROM tenant_docs", expected=403)
+        try:
+            run("large-interrupt", base, password)
+            for index in range(3):
+                _stop(target, False, index)
+                target.restart_crashed_node(metadata=False, index=index)
+                assert wait_until(target.all_data_nodes_registered, timeout_s=60)
+                run("large-checkpoint", base, password)
+            run("large-resume", base, password)
+            run("large-verify", base, password)
+        finally:
+            for line in target.debug_logs().splitlines():
+                if "tenant document request unavailable operation=restore err=" in line:
+                    print(
+                        "tenant restore unavailable",
+                        line.split("err=")[-1].split()[0],
+                        flush=True,
+                    )
+        target.assert_processes_alive()
 
 
 def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
