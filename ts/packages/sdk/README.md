@@ -135,12 +135,13 @@ const projected = await client.tables.lookup('records', 'row-1', {
   decrypt: true,
 });
 
+// Encrypted document tables require the portable archive format.
 // Back up an encrypted document table using its configured archive writer.
 const archive = { backup_id: 'backup-001', location: 'gs://bucket/backups/products' };
 await client.tables.backup('products', {
   ...archive,
   connection: 'archive-writer',
-  format: 'native',
+  format: 'portable',
 });
 
 // Restore to a new table. Supply the configured policy ID, never the key.
@@ -157,7 +158,7 @@ idempotency key. For a table backup conflict, inspect `AntflyHTTPError.body`
 for `backup_id` and `artifact_backup_id` before retrying. A
 `backup_decoder_unavailable` response requires checking voter health and versions.
 
-Use `client.clusterBackup({ ...archive, connection: 'archive-writer', format: 'native' })`
+Use `client.clusterBackup({ ...archive, connection: 'archive-writer', format: 'portable' })`
 with a fresh backup ID for a cluster archive. Inspect `status` and `tables`
 even on HTTP 200. A partial, failed or ambiguous attempt cannot be treated
 as a completed backup.

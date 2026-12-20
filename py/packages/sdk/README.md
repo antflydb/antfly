@@ -127,8 +127,9 @@ apply to one client instance; the server enforces its own execution policy.
 - **Error Handling**: Comprehensive error handling with custom exceptions
 - **Auto-generated Client**: Based on OpenAPI specification for accuracy
 
-## Native backups and encrypted document restore
+## Portable backups and encrypted document restore
 
+Encrypted document tables require the portable archive format.
 Use separate configured connections for writing and reading archives. The
 destination key policy ID selects an operator-configured key. The server
 holds the key material.
@@ -140,7 +141,7 @@ with AntflyClient(base_url="https://antfly.example") as client:
     archive = {"backup_id": "docs-2026-12-19", "location": "gs://my-bucket/docs"}
     client.backup_table(
         "docs",
-        BackupRequest(**archive, connection="writer", format_=BackupRequestFormat.NATIVE),
+        BackupRequest(**archive, connection="writer", format_=BackupRequestFormat.PORTABLE),
     )
     job = client.restore_table(
         "docs_recovered",

@@ -1,7 +1,7 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Exercise encrypted restore admission through the public Go SDK.
+// Exercise encrypted backup and restore admission through the public Go SDK.
 package main
 
 import (
@@ -19,6 +19,7 @@ func main() {
 	var input struct {
 		URL, Password, Table, Key string
 		Request                   oapi.RestoreRequest
+		Backup                    *oapi.BackupRequest
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
 		log.Fatal(err)
@@ -27,8 +28,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	if b := input.Backup; b != nil {
+		if err := c.BackupWithOptions(ctx, input.Table, sdk.TableBackupOptions{
+			BackupID: b.BackupId, Location: b.Location, Connection: b.Connection, Format: b.Format,
+		}); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	job, err := c.Restore(ctx, input.Table, sdk.TableRestoreOptions{
 		BackupID: input.Request.BackupId, Location: input.Request.Location, Connection: input.Request.Connection,
 		DestinationPrimaryKeyPolicyID: input.Request.DestinationPrimaryKeyPolicyId, IdempotencyKey: input.Key,

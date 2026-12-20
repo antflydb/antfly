@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Replay one encrypted restore admission against the local recovery fixture.
+//! Write an encrypted backup or replay restore admission in the local recovery fixture.
 //! Read the complete input on stdin to avoid putting authorization in argv.
 
 use antfly_sdk::{new_client, types};
@@ -25,8 +25,20 @@ struct Replay {
     url: String,
     authorization: String,
     table: String,
-    key: types::RestoreTableIdempotencyKey,
-    request: types::RestoreRequest,
+    #[serde(flatten)]
+    operation: Operation,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Operation {
+    Backup {
+        backup: types::BackupRequest,
+    },
+    Restore {
+        key: types::RestoreTableIdempotencyKey,
+        request: types::RestoreRequest,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,14 +51,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(45))
         .build()?;
     let client = new_client(&input.url, http);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let job =
-        runtime.block_on(client.restore_table(&input.table, Some(&input.key), &input.request))?;
-    serde_json::to_writer(std::io::stdout(), &*job)?;
+    match input.operation {
+        Operation::Backup { backup } => {
+            let result = runtime.block_on(client.backup_table(&input.table, &backup))?;
+            serde_json::to_writer(std::io::stdout(), &*result)?;
+        }
+        Operation::Restore { key, request } => {
+            let job = runtime.block_on(client.restore_table(&input.table, Some(&key), &request))?;
+            serde_json::to_writer(std::io::stdout(), &*job)?;
+        }
+    }
     Ok(())
 }

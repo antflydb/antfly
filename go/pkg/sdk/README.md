@@ -195,8 +195,9 @@ Use `LookupKeyWithOptions` if you do not need the version. An empty
 `Fields` string requests every field your roles permit. A projected document
 can omit values required for a full replacement.
 
-## Native backups and encrypted document restore
+## Portable backups and encrypted document restore
 
+Encrypted document tables require the portable archive format.
 Use separate configured connections for archive writes and recovery. For an
 encrypted document table, supply the destination policy ID to restore into
 a new table. Keep the key material on the server.
@@ -204,7 +205,7 @@ a new table. Keep the key material on the server.
 ```go
 err := client.BackupWithOptions(ctx, "docs", sdk.TableBackupOptions{
     BackupID: "nightly", Location: "gs://bucket/docs", Connection: "writer",
-    Format: sdk.BackupFormatNative,
+    Format: sdk.BackupFormatPortable,
 })
 if err != nil {
     // Inspect *sdk.BackupOutcomeAmbiguousError before retrying.
