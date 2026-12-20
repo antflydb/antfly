@@ -1520,6 +1520,25 @@ expected paired rejections across 249 routes. This run includes tenant
 policy enforcement and the gateway contract. It predates the shared admin
 bootstrap and the SQL population and lock recovery scenario.
 
+The next matrix run used the stripped Debug build of `4d279a4bfb` and
+passed 200 of 202 cases across 101 scenarios. It recorded 241 paired
+successes and eight expected paired rejections. Two QuePaxa cases failed.
+The enrichment fixture now probes the intended returning author first,
+since discovery can itself transfer ownership. Three paired reruns passed
+on the same executable. The SQL lock case exposed a lease renewal delay
+when a busy maintenance worker skipped a scheduled pass. After charging
+the interval when the worker starts and running renewal before cleanup,
+both engines passed the lock, rollback and cold recovery scenario.
+These focused reruns leave the full matrix result at 200 of 202.
+
+The matrix at `7d47fdd818` collects 108 scenarios per engine. The seven
+additional tenant backup, restore and transfer scenarios passed all 14
+cases in 738 seconds on the stripped Debug build of `6401a66de2` (SHA-256
+`2c74f54b40eeb06fb9f8c61efb644700e11cf49bc8f612a7c730699443409f35`).
+Earlier Raft restore runs hit the shutdown watchdog during metadata
+reads. HTTP-only servers now drain SQL maintenance on shutdown even
+when the PostgreSQL listener is disabled.
+
 The [tenant recovery suite](../../e2e/antfly/README.md#tenant-recovery-across-replication-backends)
 used a stripped Debug build of `66d392e69e` on macOS arm64. The Go SDK
 stream and log checks passed all six cases, including a fresh restore of
