@@ -349,6 +349,150 @@ test "ruled reader context preserves each band and never includes neighboring te
 /// Require several tiles with short strokes across multiple scanlines, off
 /// the footer. A flat image or isolated grid rules cannot meet that test.
 pub const Photo = struct { box: Box, sideways: bool };
+
+/// Prefer a short printed heading inside a dark frame over texture elsewhere
+/// in a photograph. Sample an uninterrupted light margin, dark surround and
+/// several rows of separated strokes below it. Bound candidate work even on
+/// adversarial stripes. Coordinates are in the admitted raster.
+fn framedHeading(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Box {
+    var remaining: usize = 64;
+    var y: u32 = 8;
+    while (y < h * 9 / 10) : (y += 4) {
+        try owner.check();
+        const row = rgba[y * stride ..];
+        var x: u32 = 0;
+        while (x < w) {
+            if (row[x * 4 + 1] < 144) {
+                x += 1;
+                continue;
+            }
+            const left = x;
+            while (x < w and row[x * 4 + 1] >= 144) x += 1;
+            const width = x - left;
+            if (width < 96 or width > @min(768, w / 2)) continue;
+            const pad = width / 14;
+            const depth = width / 8;
+            if (left < pad or x + pad > w or y < pad or y + depth >= h * 9 / 10) continue;
+            if (row[(left - pad / 2) * 4 + 1] > 72 or row[(x + pad / 2) * 4 + 1] > 72) continue;
+            const above = rgba[(y - pad) * stride ..];
+            var dark: u32 = 0;
+            for (0..10) |i| if (above[(left + width * i / 10) * 4 + 1] < 72) {
+                dark += 1;
+            };
+            if (dark < 8) continue;
+            if (remaining == 0) return null;
+            remaining -= 1;
+            var marked: usize = 0;
+            for (y + 1..y + depth) |line| {
+                const band = rgba[line * stride ..];
+                var prev: usize = left;
+                var strokes: usize = 0;
+                for (left + pad..x - pad) |col| {
+                    const at = col * 4 + 1;
+                    const v: u16 = band[at];
+                    if (col - prev < 4 or v >= 152 or band[at - 12] < v + 32 or band[at + 12] < v + 32) continue;
+                    prev = col;
+                    strokes += 1;
+                }
+                if (strokes >= 3) marked += 1;
+            }
+            if (marked >= 3 and marked * 2 < depth) return .{ .left = left - pad, .right = x + pad, .top = y - pad, .bottom = y + depth };
+        }
+    }
+    return null;
+}
+
+/// A failed full-page read with a native stamp is a poor reason to send
+/// another entire photograph. Sample the background before narrowing the
+/// alternate read. White scans, grids and ambiguous layouts keep their route.
+/// This heuristic never certifies coverage or replaces literal text.
+pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
+    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len / stride < h) return null;
+    var mid: usize = 0;
+    var samples: usize = 0;
+    var tones: u16 = 0;
+    var y: u32 = 8;
+    while (y < h * 9 / 10) : (y += 16) {
+        try owner.check();
+        var x: u32 = 8;
+        while (x < w) : (x += 16) {
+            const k = y * stride + x * 4;
+            const v = rgba[k + 1];
+            samples += 1;
+            if (rgba[k + 3] != 255 or v < 24 or v > 222) continue;
+            mid += 1;
+            tones |= @as(u16, 1) << @intCast(v / 16);
+        }
+    }
+    if (mid * 2 < samples or @popCount(tones) < 7) return null;
+    if (try framedHeading(rgba, w, h, stride, owner)) |box| return .{ .box = box, .sideways = false };
+    // A rolling 3x3 tile score bounds scratch independently of page height.
+    // Prefer clusters of short, dark strokes to long edges or one busy tile.
+    const edge = 48;
+    var rows: [3][8192 / edge]u16 = @splat(@splat(0));
+    var best: u32 = 0;
+    var result: ?Photo = null;
+    for (0..h * 9 / 10 / edge) |ty| {
+        try owner.check();
+        for (0..w / edge) |tx| {
+            var score: u16 = 0;
+            for (0..edge) |dy| {
+                const start = (ty * edge + dy) * stride + tx * edge * 4;
+                var n: u16 = 0;
+                for (2..edge - 2) |dx| {
+                    const k = start + dx * 4 + 1;
+                    const v: u16 = rgba[k];
+                    if (v < 180 and rgba[k - 8] >= v + 26 and rgba[k + 8] >= v + 26) n += 1;
+                }
+                if (n >= 3 and n <= 14) score += 1;
+            }
+            rows[ty % 3][tx] = score;
+            if (tx < 2 or ty < 2) continue;
+            var total: u32 = 0;
+            var occupied: u32 = 0;
+            for (&rows) |*row| for (row[tx - 2 .. tx + 1]) |v| {
+                total += v;
+                if (v >= 4) occupied += 1;
+            };
+            if (occupied < 3 or total < 24 or total <= best) continue;
+            best = total;
+            var box = Box{ .left = @intCast((tx - 2) * edge), .top = @intCast((ty - 2) * edge), .right = @intCast((tx + 1) * edge), .bottom = @intCast((ty + 1) * edge) };
+            padBox(&box, w, h, @max(edge, @min(w, h) / 8));
+            result = .{ .box = box, .sideways = false };
+        }
+    }
+    return result;
+}
+
+test "PDF evidence photo detail requires texture and clustered strokes" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    const pixels = try std.testing.allocator.alloc(u8, 512 * 512 * 4);
+    defer std.testing.allocator.free(pixels);
+    @memset(pixels, 255);
+    try std.testing.expect(try photoDetail(pixels, 512, 512, 2048, Owner{}) == null);
+    for (0..512) |row| for (0..512) |col| {
+        pixels[(row * 512 + col) * 4 + 1] = @intCast(40 + (col / 16 % 10) * 16);
+    };
+    try std.testing.expect(try photoDetail(pixels, 512, 512, 2048, Owner{}) == null);
+    for (110..220) |row| for (110..220) |col| {
+        if (col % 8 == 0 and row % 7 < 4) pixels[(row * 512 + col) * 4 + 1] = 0;
+    };
+    const detail = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?;
+    try std.testing.expect(detail.box.left < 160 and detail.box.right > 160 and detail.box.bottom < 400);
+    // A blank framed rectangle must not win over the busy tile above.
+    for (260..380) |r| for (240..480) |c| {
+        pixels[(r * 512 + c) * 4 + 1] = if (r >= 280 and c >= 260 and c < 460) 184 else 16;
+    };
+    try std.testing.expect(try framedHeading(pixels, 512, 512, 2048, Owner{}) == null);
+    for (290..296) |r| for (310..410) |c| {
+        if (c % 8 == 0) pixels[(r * 512 + c) * 4 + 1] = 40;
+    };
+    const title = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?.box;
+    try std.testing.expect(title.left <= 260 and title.right >= 460 and title.top < 290 and title.bottom >= 296 and title.bottom < 320);
+}
+
 pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
     if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len / stride < h) return null;
     const tile = 48;

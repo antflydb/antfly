@@ -587,36 +587,70 @@ func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
 	}
 }
 
+func TestPrivateReviewCrop(t *testing.T) {
+	receipt := map[string]any{"route": "photo", "outcome": "review"}
+	prov := map[string]any{"ocr_recovery": receipt, "ocr_output_quality": `{"pdf_evidence":{"reader_output":"DIPLOMA","review_crop":true}}`}
+	if reviewCrop(prov) != "DIPLOMA" {
+		t.Fatal("missing review evidence")
+	}
+	receipt["outcome"] = "rejected"
+	if reviewCrop(prov) != "" {
+		t.Fatal("exposed rejected crop")
+	}
+	receipt["outcome"] = "review"
+	prov["ocr_output_quality"] = `{"pdf_evidence":{"reader_output":"story","generated_figure":true}}`
+	if reviewCrop(prov) != "" {
+		t.Fatal("exposed generated prose")
+	}
+}
+
 func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
-	for _, partial := range []bool{false, true} {
+	for _, count := range []int{100, 101, -1} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(b), "match_all") {
 				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
 				return
 			}
-			if partial {
+			if count < 0 {
 				fmt.Fprint(w, `{"responses":[{"status":200,"errors":["partial"],"hits":{"hits":[]}}]}`)
 				return
 			}
-			pages := make([]int, 101)
-			for i := range pages {
-				pages[i] = i + 1
+			var req struct {
+				Limit int
+				After []string `json:"search_after"`
 			}
-			servePDFUnits(w, "source", pages)
+			if json.Unmarshal(b, &req) != nil || req.Limit < 1 || req.Limit > 100 {
+				http.Error(w, "invalid hierarchy limit", 400)
+				return
+			}
+			if req.Limit == 1 {
+				if len(req.After) != 2 || req.After[0] != "pos100" || req.After[1] != "page:100" {
+					t.Error("invalid continuation", req.After)
+				}
+				servePDFUnits(w, "source", []int{101}[:count-100])
+				return
+			}
+			hits := make([]any, 100)
+			for i := range hits {
+				hits[i] = map[string]any{"_sort": []string{fmt.Sprint("pos", i+1), fmt.Sprint("page:", i+1)}}
+			}
+			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":`)
+			json.NewEncoder(w).Encode(hits)
+			fmt.Fprint(w, `}}]}`)
 		}))
 		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL}}
 		p, _ := selectPipeline("v1")
 		result, err := o.discover(t.Context(), p, "")
 		srv.Close()
-		if partial {
+		if count < 0 {
 			if err == nil {
 				t.Fatal("accepted partial response")
 			}
 			continue
 		}
 		b, _ := json.Marshal(result)
-		if err != nil || !strings.Contains(string(b), `"partial_inventory":1`) || !strings.Contains(string(b), `"unknown":100`) {
+		if err != nil || strings.Contains(string(b), `"partial_inventory":1`) != (count > 100) || !strings.Contains(string(b), `"unknown":100`) {
 			t.Fatal(err, string(b))
 		}
 	}
@@ -808,14 +842,14 @@ func TestGeneratedCaptionIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/v1/grep.json", "/v1/grep.json?collection=all", "/v1/grep.json?collection=visual", "/v1/search?collection=all&q=test"} {
+	for _, path := range []string{"/v1/grep.json", "/v1/grep.json?collection=all", "/v1/grep.json?collection=visual", "/v1/grep.json?collection=combined:visual", "/v1/search?collection=all&q=test"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 200 {
 			t.Fatalf("%s %d %s", path, w.Code, w.Body)
 		}
 		for _, want := range []string{`"generated":true`, `document_units_captions_v1`, `"purpose":"caption"`} {
-			if strings.Contains(w.Body.String(), want) != strings.HasSuffix(path, "=visual") {
+			if strings.Contains(w.Body.String(), want) != strings.HasSuffix(path, "visual") {
 				t.Fatalf("%s: %s", path, w.Body)
 			}
 		}
@@ -827,7 +861,7 @@ func TestGeneratedCaptionIsolation(t *testing.T) {
 
 func TestCaptionTraversalLocation(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := `{"responses":[{"status":200,"remote_snapshot":"s","hits":{"hits":[{"_id":"m","_source":{"text":"Car","provenance":{"method":"visual_description","text_regions":[{"bbox":[0,1,5,6],"span":[0,3],"private":"hide"}]}},"hierarchy":{"artifact":{"name":"document_units_captions_v1"},"parent_doc_key":"doc"}}]}}]}`
+		body := `{"responses":[{"status":200,"remote_snapshot":"s","hits":{"hits":[{"_id":"m","_source":{"text":"Car","provenance":{"method":"visual_description","tasks":{"captioning":"completed","ocr":"private","private":1},"text_regions":[{"bbox":[0,1,5,6],"span":[0,3],"private":"hide"}]}},"hierarchy":{"artifact":{"name":"document_units_captions_v1"},"parent_doc_key":"doc"}}]}}]}`
 		var req grepRequest
 		json.NewDecoder(r.Body).Decode(&req)
 		if req.Limit == 2 {
@@ -846,7 +880,7 @@ func TestCaptionTraversalLocation(t *testing.T) {
 	}
 	request := `{"limit":1,"order_by":[{"field":"_hierarchy.position"}],"remote_snapshot":"s","hierarchy":{"children":{"parent":{"level":"source","ids":["doc"]},"level":"member","artifact":"document_units_captions_v1"}}}`
 	w := callSurface(h, "POST", "/v1/tables/visual/query", request)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"span":[0,3]`) || strings.Contains(w.Body.String(), "private") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"captioning":"completed"`) || !strings.Contains(w.Body.String(), `"span":[0,3]`) || strings.Contains(w.Body.String(), "private") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	w = callSurface(h, "POST", "/v1/tables/visual/query", strings.Replace(request, `"limit":1`, `"limit":2`, 1))

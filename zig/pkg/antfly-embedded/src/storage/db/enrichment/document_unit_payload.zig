@@ -406,6 +406,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
             .ocr_trigger_reasons = unit.ocr_trigger_reasons,
             .ocr_embedded_quality = unit.ocr_embedded_quality,
             .quality = quality,
+            .tasks = extraction.pageTasks(unit),
             .ocr_output_quality = unit.ocr_output_quality,
             .ocr_recovery = unit.ocr_recovery,
             .ocr_confidence = unit.ocr_confidence,

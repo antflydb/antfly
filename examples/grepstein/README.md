@@ -503,6 +503,21 @@ overrides. Published units can carry those ranges in
 installed revision reported by the serving backend from a configured pin.
 Older backends may omit attribution.
 
+Before attaching or promoting a candidate, Grepstein checks the literal
+page text for generated figure markup and verifies the expected EFTA stamp
+on each numbered DOJ page. The window start plus the unit offset identifies
+the original page. An ID mismatch blocks qualification. Compare the source
+page and its extraction before retrying or reviewing it. These checks
+leave the original v1 rollback path available.
+
+For a legacy photo candidate, preview an exact-key `needs_review` request
+with `reasons: ["uncovered_text_regions"]` and `dry_run: true`. Check the
+selected page count before submitting. On an eligible saved photo crop of at
+most 8192 bytes, Antfly separates the crop text without another inference
+call if the remaining stamp matches the native PDF. The receipt and review
+status remain. Other selected pages can still trigger billed OCR. Inspect
+the resulting generation and rerun qualification before promotion.
+
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a reader
 reports `ReadOutputTruncated` or `DocumentUnresolved`, Antfly can make up to that many additional
@@ -1586,6 +1601,48 @@ request. No migration action deletes artifacts or indexes.
 
 ### Search generated PDF descriptions
 
+Use `captioning` alongside `ocr` on an inline PDF asset enrichment to produce
+independently versioned literal and visual artifacts. The companion name is
+`<name>_visuals`. For a standalone caption pipeline use the declared name.
+Update each artifact separately. The legacy visual configuration still works.
+
+Choose one pinned reader or vision generator. With `granularity: auto`, a reader
+uses grounded regions and a generator gives a page description. Use `region`
+for grounded output or `page` for a single description. Selection defaults to
+`auto`. Use `all` for every eligible page or `explicit` with up to 4,096 sorted,
+unique one-based `pages` or up to 256 `regions`. Upgrade all replicas before
+using explicit selection. For example, add the following to a grounded recipe.
+
+```json
+{"granularity":"region","selection":"explicit","regions":[{"page":12,"bbox":[100,200,900,800]}]}
+```
+
+Boxes use displayed-page coordinates from 0 to 1000 with a top-left origin.
+Each selected page is read once for captioning. Only fully contained regions
+survive filtering. Text in an image can still participate in literal OCR.
+
+For a source's unit children, select the literal artifact, sort by
+`_hierarchy.position` and `_id`, and request
+`fields: ["text", "visuals:document_units_captions_v1"]`. The server checks both
+artifacts under the same read scope. It returns page identity, provenance,
+`visual_status` and generated `visuals` separately from literal text. Returned
+region boxes are in PDF page points. Missing digests, mismatched geometry or
+stale pages prevent attachment. Ordinary literal reads remain available.
+The companion lookup walks batches of up to 100 units and rejects starting
+ordinals beyond 10,000. Prefer smaller source records for deep navigation.
+
+With a caption collection named `visual`, try
+`/api/search?collection=combined:visual&q=drive` in Explorer or add
+`--with-captions captions_v1` to the literal PDF `grep` command.
+Combined search interleaves the two source rankings, keeping the first
+occurrence of each source. It expands up to 20 distinct sources per page
+against both indexes and groups evidence by version, PDF digest and original
+page. Legacy hits without digests stay separate. Rankings can change during
+writes. Candidate validation requires the published digest on each page,
+including skipped pages and abstentions.
+The public API accepts the same collection selector on `/v1/search` and
+`/v1/grep.json`.
+
 Keep literal search on its existing index. Use the `migrate_pdf` helper above
 to create a second, independently versioned pipeline. Choose one of these
 staging commands per version. The first two resolve the supplied reader pins
@@ -1732,3 +1789,25 @@ Pages 1–50 share 20 results across independently ranked collections. Unused
 slots go to other collections. Follow `has_more` for the next page. Later
 multi-collection pages probe the preceding source IDs without loading their
 passages. Paging reflects current data and can shift during indexing.
+
+### Search a PDF candidate with known OCR gaps
+
+The default migration requires complete coverage. To evaluate a candidate
+with terminal OCR failures that retain verified native text, use the
+migration helper above and inspect the returned counts.
+
+~~~bash
+migrate_pdf v2 attach --coverage available
+# After both candidate indexes catch up
+migrate_pdf v2 validate --coverage available
+~~~
+
+Only repeat the flag on promotion after reviewing the gaps and comparing
+the two generations. Keep the expected index and idempotency key. A partial
+publication still reports incomplete coverage. Caption and export checks
+remain strict.
+
+The native grep client accepts --allow-incomplete for stable partial scans.
+Exit 1 then means no match in the available evidence. Keep the JSON coverage
+events with any saved search. See [PDF page evidence](../../docs/design/pdf-page-evidence.md)
+for retry eligibility, page task status and rollback.

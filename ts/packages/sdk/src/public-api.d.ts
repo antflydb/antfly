@@ -19507,6 +19507,60 @@ export interface components {
              */
             max_dimension?: number;
         };
+        /** @description Non-semantic execution policy for one producer or index maintenance operation. Updates persist separately from the frozen publication catalog and affect future invocations without invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use the bounded reprocess APIs. Node/provider ceilings still apply. */
+        ExecutionPolicy: {
+            /**
+             * Format: uint32
+             * @description Invocation output-token budget for reader/generator assets and document-extraction OCR pages. Overrides producer max_tokens at execution only; it does not change the stored recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject accepted output. Omit to use the producer budget.
+             */
+            max_output_tokens_per_item?: number;
+            /** @description Maximum items to process in one batch for this operation. */
+            batch_items?: number;
+            /**
+             * Format: uint64
+             * @description Approximate maximum source bytes to process in one batch for this operation.
+             */
+            batch_bytes?: number;
+            /**
+             * Format: uint32
+             * @description Maximum PDF pages admitted for one request-atomic document operation.
+             */
+            max_document_pages?: number;
+            /**
+             * Format: uint64
+             * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
+             */
+            max_encoded_bytes_per_attachment?: number;
+            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
+            max_ocr_recovery_regions?: number;
+        };
+        /** @description Independent generated visual evidence for PDF pages. Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each artifact independently after creation. */
+        DocumentExtractionCaptioningConfig: {
+            reader?: components["schemas"]["DocumentExtractionReaderConfig"];
+            generator?: components["schemas"]["GeneratorConfig"];
+            /**
+             * @description Auto uses reader grounding or whole-page generation. Region requires grounded output.
+             * @enum {string}
+             */
+            granularity?: "auto" | "region" | "page";
+            /**
+             * @description Auto checks visual eligibility. Explicit reads only the supplied one-based pages or pages with selected regions.
+             * @enum {string}
+             */
+            selection?: "auto" | "all" | "explicit";
+            /** @description Strictly increasing page numbers for explicit selection. */
+            pages?: number[];
+            /** @description For explicit grounded selection instead of pages. Run once per selected page and retain only boxes contained within one of its selected regions. */
+            regions?: {
+                page: number;
+                /** @description Left, top, right, bottom in displayed image coordinates normalized to 0–1000. */
+                bbox: number[];
+            }[];
+            /** @description Operator-declared immutable revision for external deployments. */
+            revision?: string;
+            render?: components["schemas"]["DocumentExtractionRenderConfig"];
+            execution?: components["schemas"]["ExecutionPolicy"];
+        };
         /** @description Reads scanned pages and images. Name exactly one of `reader` or `generator`. Readers run their own OCR task; generators receive a transcription instruction. */
         DocumentExtractionOcrConfig: {
             reader?: components["schemas"]["DocumentExtractionReaderConfig"];
@@ -19757,6 +19811,7 @@ export interface components {
              */
             html_strip_tags?: boolean;
             native_text?: components["schemas"]["DocumentExtractionNativeTextConfig"];
+            captioning?: components["schemas"]["DocumentExtractionCaptioningConfig"];
             ocr?: components["schemas"]["DocumentExtractionOcrConfig"];
             transcription?: components["schemas"]["DocumentExtractionTranscriptionConfig"];
             /**
@@ -19960,33 +20015,6 @@ export interface components {
             mode?: "background" | "manual";
             /** @description Coalescing delay before a background rebuild (for example `2s`). */
             debounce?: string;
-        };
-        /** @description Non-semantic execution policy for one producer or index maintenance operation. Updates persist separately from the frozen publication catalog and affect future invocations without invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use the bounded reprocess APIs. Node/provider ceilings still apply. */
-        ExecutionPolicy: {
-            /**
-             * Format: uint32
-             * @description Invocation output-token budget for reader/generator assets and document-extraction OCR pages. Overrides producer max_tokens at execution only; it does not change the stored recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject accepted output. Omit to use the producer budget.
-             */
-            max_output_tokens_per_item?: number;
-            /** @description Maximum items to process in one batch for this operation. */
-            batch_items?: number;
-            /**
-             * Format: uint64
-             * @description Approximate maximum source bytes to process in one batch for this operation.
-             */
-            batch_bytes?: number;
-            /**
-             * Format: uint32
-             * @description Maximum PDF pages admitted for one request-atomic document operation.
-             */
-            max_document_pages?: number;
-            /**
-             * Format: uint64
-             * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
-             */
-            max_encoded_bytes_per_attachment?: number;
-            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
-            max_ocr_recovery_regions?: number;
         };
         /** @description Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it. */
         TranscriberDiarizationConfig: {

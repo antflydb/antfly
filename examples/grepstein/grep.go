@@ -27,6 +27,7 @@ import (
 // chunks remain explicitly selectable; overlap never duplicates default hits.
 func grepCmd(args []string) error {
 	f := flag.NewFlagSet("grep", flag.ContinueOnError)
+	visual := f.String("with-captions", "", "Combine this PDF binding with a pinned captions_<version> pipeline")
 	suffix := f.String("pipeline", "", "Versioned artifacts and physical indexes")
 	state := f.String("state", "./grepstein-corpus", "Prepared/published state")
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
@@ -53,6 +54,17 @@ func grepCmd(args []string) error {
 	output := filepath.Join(*state, "grep.json")
 	if pipeline != originalPipeline {
 		output = filepath.Join(*state, "grep-"+*suffix+".json")
+	}
+	if *visual != "" {
+		cap, err := selectPipeline(*visual)
+		if err != nil || !cap.visual() || profile.Name != "pdf" || pipeline.visual() {
+			return fmt.Errorf("--with-captions requires a PDF text pipeline, and captions_<version>")
+		}
+		extra := nativePipelineGrepConfig(*endpoint, *table, captionProfile(), cap)
+		binding := extra["tables"].([]any)[0].(map[string]any)
+		binding["name"] = "visual"
+		config["tables"] = append(config["tables"].([]any), binding)
+		output = filepath.Join(*state, "grep-combined-"+*suffix+"-"+*visual+".json")
 	}
 	if err := atomicCorpusJSON(output, config); err != nil {
 		return err

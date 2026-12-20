@@ -68,6 +68,28 @@ class ControlTests(unittest.TestCase):
     def save(self):
         self.summary.write_text(json.dumps(self.r))
 
+    def test_lifecycle_control_seals_probe_and_matches_both_directions(self):
+        base = self.trial.parent
+        probe = base / "vdb_retirement.py"
+        probe.write_text("probe")
+        c.capture(self.root, self.trial)
+        self.r["posting_lifecycle"] = {"probe_sha256": c.digest(probe)}
+        self.save()
+        with self.assertRaisesRegex(ValueError, "posting_probe"):
+            c.matched(self.root, self.trial)
+        tracked = base / "tracked"
+        c.prepare(
+            tracked, self.trial, base / "antfly", base, base, base / "oracle.json"
+        )
+        self.assertEqual(
+            (tracked / "inputs/bench/vdb_retirement.py").read_text(), "probe"
+        )
+        c.capture(tracked, self.trial)
+        del self.r["posting_lifecycle"]
+        self.save()
+        with self.assertRaisesRegex(ValueError, "posting_probe"):
+            c.matched(tracked, self.trial)
+
     def test_write_trace_cannot_be_a_control(self):
         self.r["trace_inserts"] = 16384
         with self.assertRaisesRegex(ValueError, "diagnostic only"):

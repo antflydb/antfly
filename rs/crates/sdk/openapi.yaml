@@ -46081,6 +46081,125 @@ components:
           maximum: 16384
           default: 4096
           description: Maximum width or height of a rendered page.
+    ExecutionPolicy:
+      type: object
+      additionalProperties: false
+      description: Non-semantic execution policy for one producer or index maintenance operation. Updates
+        persist separately from the frozen publication catalog and affect future invocations without invalidating
+        accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use
+        the bounded reprocess APIs. Node/provider ceilings still apply.
+      properties:
+        max_output_tokens_per_item:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 4294967295
+          description: Invocation output-token budget for reader/generator assets and document-extraction
+            OCR pages. Overrides producer max_tokens at execution only; it does not change the stored
+            recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject
+            accepted output. Omit to use the producer budget.
+        batch_items:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          description: Maximum items to process in one batch for this operation.
+        batch_bytes:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          format: uint64
+          description: Approximate maximum source bytes to process in one batch for this operation.
+        max_document_pages:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          format: uint32
+          description: Maximum PDF pages admitted for one request-atomic document operation.
+        max_encoded_bytes_per_attachment:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+          minimum: 1
+          description: Maximum encoded bytes in one inline media attachment before wire framing or base64.
+            Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
+            adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
+            retain their own budgets. Changing this setting preserves accepted artifacts.
+        max_ocr_recovery_regions:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
+            additional reader calls per affected page. Requires visible marks separable by whitespace
+            and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
+            to disable. Changing this execution limit preserves published generations.
+    DocumentExtractionCaptioningConfig:
+      type: object
+      description: Independent generated visual evidence for PDF pages. Supply one reader or image generator.
+        In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is
+        also configured. A caption-only producer uses the declared artifact name. Update each artifact
+        independently after creation.
+      x-antfly-exactly-one-of:
+        - reader
+        - generator
+      properties:
+        reader:
+          $ref: '#/components/schemas/DocumentExtractionReaderConfig'
+        generator:
+          $ref: '#/components/schemas/GeneratorConfig'
+        granularity:
+          type: string
+          enum:
+            - auto
+            - region
+            - page
+          description: Auto uses reader grounding or whole-page generation. Region requires grounded output.
+        selection:
+          type: string
+          enum:
+            - auto
+            - all
+            - explicit
+          description: Auto checks visual eligibility. Explicit reads only the supplied one-based pages
+            or pages with selected regions.
+        pages:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            type: integer
+            minimum: 1
+          description: Strictly increasing page numbers for explicit selection.
+        regions:
+          type: array
+          minItems: 1
+          maxItems: 256
+          description: For explicit grounded selection instead of pages. Run once per selected page and
+            retain only boxes contained within one of its selected regions.
+          items:
+            type: object
+            required:
+              - page
+              - bbox
+            properties:
+              page:
+                type: integer
+                minimum: 1
+              bbox:
+                type: array
+                description: Left, top, right, bottom in displayed image coordinates normalized to 0–1000.
+                minItems: 4
+                maxItems: 4
+                items:
+                  type: integer
+                  minimum: 0
+                  maximum: 1000
+        revision:
+          type: string
+          description: Operator-declared immutable revision for external deployments.
+        render:
+          $ref: '#/components/schemas/DocumentExtractionRenderConfig'
+        execution:
+          $ref: '#/components/schemas/ExecutionPolicy'
     DocumentExtractionOcrConfig:
       type: object
       description: Reads scanned pages and images. Name exactly one of `reader` or `generator`. Readers
@@ -46482,6 +46601,8 @@ components:
           description: Strip HTML markup from HTML sources before storing their text.
         native_text:
           $ref: '#/components/schemas/DocumentExtractionNativeTextConfig'
+        captioning:
+          $ref: '#/components/schemas/DocumentExtractionCaptioningConfig'
         ocr:
           $ref: '#/components/schemas/DocumentExtractionOcrConfig'
         transcription:
@@ -46936,57 +47057,6 @@ components:
           type: string
           pattern: ^[0-9]+(ms|s|m|h)$
           description: Coalescing delay before a background rebuild (for example `2s`).
-    ExecutionPolicy:
-      type: object
-      additionalProperties: false
-      description: Non-semantic execution policy for one producer or index maintenance operation. Updates
-        persist separately from the frozen publication catalog and affect future invocations without invalidating
-        accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use
-        the bounded reprocess APIs. Node/provider ceilings still apply.
-      properties:
-        max_output_tokens_per_item:
-          type: integer
-          format: uint32
-          minimum: 1
-          maximum: 4294967295
-          description: Invocation output-token budget for reader/generator assets and document-extraction
-            OCR pages. Overrides producer max_tokens at execution only; it does not change the stored
-            recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject
-            accepted output. Omit to use the producer budget.
-        batch_items:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          description: Maximum items to process in one batch for this operation.
-        batch_bytes:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          format: uint64
-          description: Approximate maximum source bytes to process in one batch for this operation.
-        max_document_pages:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          format: uint32
-          description: Maximum PDF pages admitted for one request-atomic document operation.
-        max_encoded_bytes_per_attachment:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          format: uint64
-          minimum: 1
-          description: Maximum encoded bytes in one inline media attachment before wire framing or base64.
-            Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
-            adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
-            retain their own budgets. Changing this setting preserves accepted artifacts.
-        max_ocr_recovery_regions:
-          type: integer
-          minimum: 1
-          maximum: 8
-          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
-            additional reader calls per affected page. Requires visible marks separable by whitespace
-            and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
-            to disable. Changing this execution limit preserves published generations.
     TranscriberDiarizationConfig:
       type: object
       additionalProperties: false

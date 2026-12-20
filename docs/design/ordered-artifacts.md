@@ -240,3 +240,7 @@ Before advertising the expanded protocol, finish and validate:
 Scope navigation to the selected producer before computing positions. Keep the
 existing per-generation publication checks and cursor validation. A candidate
 cannot claim another producer's accepted ranges. See [pipeline migrations](artifact-pipeline-migrations.md).
+
+## PDF evidence and coverage
+
+See [PDF page evidence and partial search](pdf-page-evidence.md) for independent OCR and caption results, bounded recovery, and the publication and search gates.
