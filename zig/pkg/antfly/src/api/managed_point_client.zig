@@ -34,7 +34,34 @@ pub const OwnedRow = struct {
     }
 };
 
+/// Only a starting ordinal in the current metadata cut. A collision or
+/// leadership change costs an extra probe. Never retain grants or URLs.
+pub const VoterHints = struct {
+    const Slot = std.atomic.Value(u64);
+    slots: [64]Slot = @splat(.init(0)),
+
+    fn tag(route: birth.PointRoute) u64 {
+        const cluster = std.hash.Wyhash.hash(route.range.group_id, &route.range.metadata_incarnation);
+        return std.hash.Wyhash.hash(cluster, &route.cohort_digest) << 8;
+    }
+
+    fn slot(self: *VoterHints, route: birth.PointRoute) *Slot {
+        return &self.slots[@intCast(route.range.group_id % self.slots.len)];
+    }
+
+    fn first(self: *VoterHints, route: birth.PointRoute) usize {
+        const value = self.slot(route).load(.monotonic);
+        const ordinal = value & 0xff;
+        return if (value == (tag(route) | ordinal) and ordinal < route.data_urls.len) @intCast(ordinal) else 0;
+    }
+
+    fn remember(self: *VoterHints, route: birth.PointRoute, index: usize) void {
+        if (index <= 0xff) self.slot(route).store(tag(route) | index, .monotonic);
+    }
+};
+
 pub const Client = struct {
+    voters: ?*VoterHints = null,
     executor: http.RequestExecutor,
     secret: []const u8,
     issuer: []const u8,
@@ -152,8 +179,10 @@ pub const Client = struct {
         }
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
         var preproposal_timeout = false;
-        for (route.data_urls) |candidate| {
-            const base = candidate orelse continue;
+        const first = if (self.voters) |voters| voters.first(route) else 0;
+        for (0..route.data_urls.len) |offset| {
+            const index = (first + offset) % route.data_urls.len;
+            const base = route.data_urls[index] orelse continue;
             if (!validDataUrl(base)) continue;
             try context.ensureActive();
             const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), if (is_write) ops.write_path else ops.read_path });
@@ -187,6 +216,9 @@ pub const Client = struct {
                 std.crypto.secureZero(u8, response.body);
                 response.deinit(a);
                 continue;
+            }
+            if (response.status == 200) {
+                if (self.voters) |voters| voters.remember(route, index);
             }
             return response;
         }
@@ -311,17 +343,34 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     try std.testing.expect(absent.value == null);
     var route: birth.PointRoute = undefined;
     route.range = binding;
+    route.cohort_digest = @splat(7);
     const identities = [_]@import("../metadata/store_root_enrollment.zig").Identity{ undefined, undefined, undefined };
     route.replicas = &identities;
     route.data_urls = &.{ "http://user@rejected.invalid", "https://follower.invalid", "https://leader.invalid/" };
     const put: ops.WriteRequest = .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .row = .{ .json = @constCast("{}") } };
     for ([_]Fixture.Scenario{ .not_sent, .rejected_by_follower, .preproposal_timeout }) |mode| {
+        api.managed_voters = .{};
         fixture = .{ .mode = mode };
         const written = try client.write(a, route, put, .{});
         try std.testing.expectEqual(@as(u64, 22), written.index);
         try std.testing.expectEqual(@as(usize, 2), fixture.calls);
     }
+    // A fresh client on the same server goes straight to the last successful
+    // voter. On transfer, retry only after an explicit non-proposal.
+    try std.testing.expectEqual(@as(usize, 2), api.managed_voters.first(route));
+    _ = try (try api.managedPointClient()).write(a, route, put, .{});
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    var changed = route;
+    changed.cohort_digest[0] ^= 1;
+    try std.testing.expectEqual(@as(usize, 0), api.managed_voters.first(changed));
+    var transferred = route;
+    transferred.data_urls = &.{ "https://leader.invalid/", null, "https://follower.invalid" };
+    fixture = .{ .mode = .rejected_by_follower };
+    _ = try client.write(a, transferred, put, .{});
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 0), api.managed_voters.first(transferred));
     for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout }) |mode| {
+        api.managed_voters = .{};
         fixture = .{ .mode = mode };
         try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, put, .{}));
         try std.testing.expectEqual(@as(usize, 1), fixture.calls);

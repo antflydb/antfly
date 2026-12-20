@@ -4513,6 +4513,7 @@ pub const ApiHttpServer = struct {
     query_admission: RequestAdmission,
     sql_preparation_admission: RequestAdmission,
     sql_rollback_admission: RequestAdmission,
+    managed_voters: managed_client.VoterHints = .{},
     sql_settlement_active: std.atomic.Value(bool) = .init(false),
     sql_completion_owner_active: std.atomic.Value(bool) = .init(false),
     sql_completion_recovery_after: u64 = 0,
@@ -11587,8 +11588,9 @@ pub const ApiHttpServer = struct {
         return true;
     }
 
-    pub fn managedPointClient(self: *const ApiHttpServer) !@import("managed_point_client.zig").Client {
+    pub fn managedPointClient(self: *ApiHttpServer) !@import("managed_point_client.zig").Client {
         return .{
+            .voters = &self.managed_voters,
             .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
             .secret = self.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
             .issuer = self.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
