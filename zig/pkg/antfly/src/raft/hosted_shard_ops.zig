@@ -935,7 +935,20 @@ test "hosted shard operation adapter rediscovers leader across placed replicas" 
     try std.testing.expectEqual(@as(usize, 2), executor.calls);
 }
 
-test "hosted shard adapters route database reads and merge actions through remote HTTP" {
+// Both data-runtime roots import this module. Keep these linked routing
+// checks in the consumer inventory only.
+const routing_tests = if (@import("builtin").is_test and
+    !(@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only)) struct {
+    test "hosted shard adapters route database reads and merge actions through remote HTTP" {
+        try checkHostedShardRouting();
+    }
+} else struct {};
+
+comptime {
+    _ = routing_tests;
+}
+
+fn checkHostedShardRouting() !void {
     const api_http_server = @import("../api/http_server.zig");
     const http_test_runtime = @import("../api/http_test_runtime.zig");
     const metadata_table_manager = @import("../metadata/table_manager.zig");

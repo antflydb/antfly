@@ -2910,7 +2910,23 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
     return true;
 }
 
-test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
+// Both data-runtime roots import this module. Keep these linked routing
+// checks in the consumer inventory only.
+const routing_tests = if (@import("builtin").is_test and
+    !(@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only)) struct {
+    test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
+        try checkCoalescingWithIndexes();
+    }
+    test "QuePaxa rechecks write coalescing after a catalog revision changes" {
+        try checkCoalescingAfterRevision();
+    }
+} else struct {};
+
+comptime {
+    _ = routing_tests;
+}
+
+fn checkCoalescingWithIndexes() !void {
     const a = std.testing.allocator;
     try std.testing.expect(hasOnlyPlainFullText(a, "{}"));
     try std.testing.expect(hasOnlyPlainFullText(a, local.api_local_tables.default_indexes_json));
@@ -2928,7 +2944,7 @@ test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
     ));
 }
 
-test "QuePaxa rechecks write coalescing after a catalog revision changes" {
+fn checkCoalescingAfterRevision() !void {
     var queue: WriteQueue = .{};
     var table: table_manager.TableRecord = .{ .table_id = 1, .name = "docs" };
     const a = std.testing.allocator;

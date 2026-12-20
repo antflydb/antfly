@@ -137,6 +137,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime repair queue links and removes debt in constant time",
         "data runtime startup catch-up parks scheduler when only quarantined debt remains",
         "data runtime raft status changes force immediate store status publication",
+        "data runtime managed source worker issues",
         "data runtime store report",
         "system catalog initial report collection is isolated fenced and cancellable",
         "data runtime reallocation request refreshes group status once per request",
