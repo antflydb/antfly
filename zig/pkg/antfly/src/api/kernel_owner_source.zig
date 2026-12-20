@@ -18329,7 +18329,7 @@ test "SQL relation lifetime terminal ordinary sessions release actual compiled o
         const cut = try shared.Shared.create(a, .{ .ptr = &held, .vtable = &.{ .open = Held.open, .close = Held.close } }, &registry.snapshot_retirement);
         var cut_owned = true;
         defer if (cut_owned) cut.release();
-        try registry.installNativeSqlCut(a, info.txn_id, cut);
+        try registry.installNativeSqlCut(a, try registry.mutation(a, info.txn_id, info.version.owner), cut);
         cut.release();
         cut_owned = false;
         var request = try sessions.parseCommitRequest(a, "{\"read_set\":[],\"tables\":{\"docs\":{\"inserts\":{\"a\":{\"v\":2}}}}}");

@@ -1580,7 +1580,7 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
         const retained = try @import("../execution/retained_snapshot.zig").Shared.create(a, .{ .ptr = &cut_fixture, .vtable = &.{ .open = CutFixture.open, .close = CutFixture.close } }, &registry.snapshot_retirement);
         {
             defer retained.release();
-            try registry.installNativeSqlCut(a, txn, retained);
+            try registry.installNativeSqlCut(a, try fixtureMutation(&registry, txn), retained);
         }
         try stageSavepointRow(&registry, txn, "root");
         var root = try advisory.Machine.init(advisoryFrame(&source, fence), .pg_advisory_xact_lock, &.{Datum.json(.{ .integer = 0 })}, .{ .id = txn, .subtransaction = 0 }, native.nonce());

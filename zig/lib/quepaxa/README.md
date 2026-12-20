@@ -1548,6 +1548,12 @@ seconds on the stripped Debug server with SHA-256
 The test also verifies that changing isolation after the first
 read-committed query returns SQLSTATE `25001`.
 
+A second paired run passed in 112 seconds after snapshot installation
+began checking the original session tenure at publication. An adoption
+test moves a session to another node and back before attempting to install
+a native or imported snapshot from the first tenure. Both installations
+must fail without locking the new owner's transaction characteristics.
+
 The [tenant recovery suite](../../e2e/antfly/README.md#tenant-recovery-across-replication-backends)
 used a stripped Debug build of `66d392e69e` on macOS arm64. The Go SDK
 stream and log checks passed all six cases, including a fresh restore of
@@ -2087,6 +2093,16 @@ progress only when it advances the plan. Replaying that receipt leaves the
 wait unchanged. A wakeup does not grant authority or reset failure backoff.
 [QuePaxa restore worker](../../pkg/antfly/src/metadata/quepaxa_restore_runtime.zig) ·
 [Restore job scheduling](../../pkg/antfly/src/api/restore_jobs.zig)
+
+A QuePaxa mixed native restore in the 108-scenario matrix remained
+running after coordinator loss. An independent rerun passed. A dispatch
+audit identified a failure window between dequeue and authority capture.
+If a cooperative continuation still matches the durable attempt, the
+worker now retains the permit across backoff. Once consumed, that permit
+cannot authorize recovery with an unknown attempt ID. Three repetitions
+of the native and portable crash cases passed on both engines (12 cases)
+on stripped Debug build `9e1e03049d78b6a5b9fdb61f35faf7d838c2b8b40cf8be0351a83ba647b4cb08`.
+The original timeout lacked a trace proving that this window caused it.
 
 The [tenant recovery scenarios](../../e2e/antfly/test_tenant_failover.py)
 restore portable and native backups into a new cluster. They check that

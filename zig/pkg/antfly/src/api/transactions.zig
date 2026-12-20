@@ -5753,11 +5753,7 @@ pub const SessionRegistry = struct {
 
     /// Called under the SQL execution lease. The first query fixes snapshot
     /// characteristics durably; later queries take an allocation-free fast path.
-    pub fn lockSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !void {
-        return self.markSqlFlag(alloc, txn_id, null, "characteristics_locked");
-    }
-
-    pub fn lockAdmittedSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation) !void {
+    pub fn lockSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation) !void {
         return self.markSqlFlag(alloc, guard.id, guard, "characteristics_locked");
     }
 
@@ -5815,21 +5811,25 @@ pub const SessionRegistry = struct {
     /// Publish the live capability before acknowledging the durable first-query
     /// marker. A crash may lose the capability, never authorize a newer cut.
     /// The caller retains ownership of its reference on all paths.
-    pub fn installNativeSqlCut(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, cut: *@import("sql/execution/retained_snapshot.zig").Shared) !void {
-        return self.installSqlCut(alloc, txn_id, cut, false);
+    pub fn installNativeSqlCut(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, cut: *@import("sql/execution/retained_snapshot.zig").Shared) !void {
+        return self.installSqlCut(alloc, guard, cut, false);
     }
 
-    pub fn installImportedSqlCut(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, cut: *@import("sql/execution/retained_snapshot.zig").Shared) !void {
-        return self.installSqlCut(alloc, txn_id, cut, true);
+    pub fn installImportedSqlCut(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, cut: *@import("sql/execution/retained_snapshot.zig").Shared) !void {
+        return self.installSqlCut(alloc, guard, cut, true);
     }
 
-    fn installSqlCut(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, cut: *@import("sql/execution/retained_snapshot.zig").Shared, imported: bool) !void {
+    fn installSqlCut(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, cut: *@import("sql/execution/retained_snapshot.zig").Shared, imported: bool) !void {
+        const txn_id = guard.id;
         const stripe = self.sessionLock(txn_id);
         stripe.lock();
         defer stripe.unlock();
         var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return error.SqlTransactionNotActive;
         errdefer candidate.deinit(alloc);
-        const expected = DurableSessionStore.Version.of(candidate);
+        // Capture may span a transfer away and back to the same node.
+        // Compare the original tenure again inside the durable write.
+        const expected = try guard.version(candidate);
+        try self.checkTenure(alloc, guard);
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
         const metadata = if (candidate.sql) |*value| value else return error.SqlTransactionNotActive;
         if (metadata.failed) return error.SqlTransactionAborted;
@@ -5843,7 +5843,7 @@ pub const SessionRegistry = struct {
         candidate.native_sql_cut = cut.retain();
         metadata.characteristics_locked = true;
         touchSession(&candidate);
-        try self.persistOwnedVersion(candidate, expected);
+        try self.persistMutation(candidate, expected, guard);
         self.mutex.lock();
         defer self.mutex.unlock();
         const target = self.sessions.getPtr(txn_id) orelse return error.SessionRemovedDuringMutation;
@@ -10932,12 +10932,13 @@ test "distributed txn SQL retained cut survives candidates and savepoints but ne
     const cut = try @import("sql/execution/retained_snapshot.zig").Shared.create(a, .{ .ptr = &fixture, .vtable = &.{ .renew = Fixture.renew, .open = Fixture.open, .close = Fixture.close } }, &registry.snapshot_retirement);
     defer cut.release();
     defer registry.snapshot_retirement.drain();
+    const guard = try registry.mutation(a, info.txn_id, info.version.owner);
     durable.fail_writes_for_test = true;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.installNativeSqlCut(a, info.txn_id, cut));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.installNativeSqlCut(a, guard, cut));
     durable.fail_writes_for_test = false;
     const before = try registry.nativeSqlCut(a, info.txn_id);
     try std.testing.expect(!before.locked and before.cut == null);
-    try registry.installNativeSqlCut(a, info.txn_id, cut);
+    try registry.installNativeSqlCut(a, guard, cut);
     _ = try registry.rollbackToSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner), point.savepoint_id);
     const pinned = try registry.nativeSqlCut(a, info.txn_id);
     try std.testing.expect(pinned.locked and pinned.cut.? == cut);
@@ -10966,8 +10967,8 @@ test "distributed txn SQL retained cut survives candidates and savepoints but ne
     const cold = try reopened.nativeSqlCut(a, info.txn_id);
     try std.testing.expect(cold.locked and cold.cut == null);
     try std.testing.expectEqual(@as(usize, 0), reopened.sessions.count());
-    try std.testing.expectError(error.RetainedReadRestartRequired, reopened.installNativeSqlCut(a, info.txn_id, cut));
-    try std.testing.expectError(error.RetainedReadRestartRequired, registry.installNativeSqlCut(a, info.txn_id, cut));
+    try std.testing.expectError(error.RetainedReadRestartRequired, reopened.installNativeSqlCut(a, guard, cut));
+    try std.testing.expectError(error.RetainedReadRestartRequired, registry.installNativeSqlCut(a, guard, cut));
     try std.testing.expectEqual(0, fixture.closed);
     try std.testing.expect(registry.remove(a, info.txn_id));
     try std.testing.expectEqual(0, fixture.closed);
@@ -10992,7 +10993,7 @@ test "distributed txn SQL characteristics survive faults reopen and savepoint ro
     const guard = try registry.mutation(a, info.txn_id, info.version.owner);
     var stale = guard;
     stale.tenure = 42;
-    try std.testing.expectError(error.SessionLeaseLost, registry.lockAdmittedSqlCharacteristics(a, stale));
+    try std.testing.expectError(error.SessionLeaseLost, registry.lockSqlCharacteristics(a, stale));
     try std.testing.expectError(error.SessionLeaseLost, registry.setSqlCharacteristics(a, stale, .{ .mode = .read_only }));
     durable.fail_writes_for_test = true;
     try std.testing.expectError(error.InjectedSessionStoreFailure, registry.setSqlCharacteristics(a, guard, .{ .isolation = .repeatable_read, .mode = .read_only }));
@@ -11021,13 +11022,13 @@ test "distributed txn SQL characteristics survive faults reopen and savepoint ro
         try std.testing.expectEqual(sql.Isolation.repeatable_read, state.metadata.isolation);
     }
     durable.fail_writes_for_test = true;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.lockSqlCharacteristics(a, info.txn_id));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.lockSqlCharacteristics(a, guard));
     durable.fail_writes_for_test = false;
-    try registry.lockSqlCharacteristics(a, info.txn_id);
+    try registry.lockSqlCharacteristics(a, guard);
     durable.fail_writes_for_test = true;
     // Subsequent reads neither clone the staged transaction nor rewrite storage.
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try registry.lockSqlCharacteristics(failing.allocator(), info.txn_id);
+    try registry.lockSqlCharacteristics(failing.allocator(), guard);
     durable.fail_writes_for_test = false;
     _ = try registry.rollbackToSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner), point.savepoint_id);
     _ = try registry.releaseSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner), point.savepoint_id);
@@ -11073,7 +11074,7 @@ test "distributed txn SQL recovery decodes into the registry allocator without a
     }
     var reader = SessionRegistry.init(&durable);
     defer reader.deinit(a);
-    try reader.lockSqlCharacteristics(a, id);
+    try reader.lockSqlCharacteristics(a, try reader.mutation(a, id, 7));
     try reader.setSqlCharacteristics(a, try reader.mutation(a, id, 7), .{ .mode = .read_only });
     var state = (try reader.getSqlState(a, id)).?;
     defer state.deinit(a);
@@ -14085,10 +14086,24 @@ test "SQL session metadata mutation requires the admitted owner and exact tenure
     try std.testing.expect(try next.adopt(a, begun.txn_id, 2));
     try std.testing.expectError(error.SessionLeaseLost, former.createNamedSavepoint(a, guard, "stale"));
     try std.testing.expect(try former.adopt(a, begun.txn_id, 1));
+    // A completed snapshot capture from the first tenure may now arrive.
+    // Neither a local cut nor an imported one can lock the new tenure.
+    const Snapshot = @import("sql/execution/retained_snapshot.zig");
+    const Fixture = struct {
+        fn close(_: *anyopaque) void {}
+    };
+    const cut = try Snapshot.Shared.create(a, .{ .ptr = &former, .vtable = &.{ .open = undefined, .close = Fixture.close } }, &former.snapshot_retirement);
+    defer former.snapshot_retirement.drain();
+    defer cut.release();
+    try std.testing.expectError(error.SessionLeaseLost, former.installNativeSqlCut(a, guard, cut));
+    try std.testing.expectError(error.SessionLeaseLost, former.installImportedSqlCut(a, guard, cut));
+    try std.testing.expectError(error.SessionLeaseLost, former.lockSqlCharacteristics(a, guard));
+    try std.testing.expectError(error.SessionLeaseLost, former.setSqlCharacteristics(a, guard, .{ .mode = .read_only }));
     try std.testing.expectError(error.SessionLeaseLost, former.setSqlFailed(a, guard, true));
     try std.testing.expectError(error.SessionLeaseLost, next.admitSql(a, begun.txn_id, "alice", 1, null, guard));
     var current = (try next.getSqlState(a, begun.txn_id)).?;
     defer current.deinit(a);
+    try std.testing.expect(!current.metadata.characteristics_locked);
     try std.testing.expect(!current.metadata.failed);
     try std.testing.expectEqual(@as(usize, 0), current.savepoints);
 }

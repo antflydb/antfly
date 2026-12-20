@@ -3189,7 +3189,7 @@ pub const Adapter = struct {
             }
             try validatePreparedExecution(self.root, alloc, binding);
             if (self.lock_characteristics) |guard| {
-                try self.root.server.txn_sessions.lockAdmittedSqlCharacteristics(self.root.server.alloc, guard);
+                try self.root.server.txn_sessions.lockSqlCharacteristics(self.root.server.alloc, guard);
                 self.lock_characteristics = null;
             }
         }
@@ -3541,7 +3541,14 @@ pub const Adapter = struct {
         return reads.openRelationalStatementSnapshot(a, table.physical_name, table.schema_version, .read_index, context.cancellation, context.deadline_ns);
     }
 
+    fn snapshotGuard(self: *Adapter, id: db_types.TxnId) !@import("../../transactions.zig").Mutation {
+        const guard = self.admitted_mutation orelse return error.SqlTransactionNotActive;
+        if (!std.mem.eql(u8, &guard.id, &id)) return error.SessionLeaseLost;
+        return guard;
+    }
+
     fn importSnapshot(self: *Adapter, id: db_types.TxnId, name: []const u8) !void {
+        const guard = try self.snapshotGuard(id);
         const token = try @import("snapshot_exports.zig").parse(name);
         const registry = &self.server.txn_sessions;
         var private = self.context;
@@ -3553,19 +3560,20 @@ pub const Adapter = struct {
         const cut = try registry.snapshot_exports.acquire(token, scope.realm);
         defer cut.release();
         try cut.renew((try self.context.platformDeadline()).deadline_ns);
-        try registry.installImportedSqlCut(a, id, cut);
+        try registry.installImportedSqlCut(a, guard, cut);
     }
 
     /// Called under the session execution lease before its first query is
     /// acknowledged. Even a scalar query fixes the cut for later table reads.
     pub fn pinTransactionSnapshot(self: *Adapter, id: db_types.TxnId) !*@import("retained_snapshot.zig").Shared {
         const registry = &self.server.txn_sessions;
+        const guard = try self.snapshotGuard(id);
         const state = try registry.nativeSqlCut(self.server.alloc, id);
         if (state.cut) |cut| return cut;
         if (state.locked) return error.RetainedReadRestartRequired;
         const shared = try self.captureDatabaseSnapshot(false);
         errdefer shared.release();
-        try registry.installNativeSqlCut(self.server.alloc, id, shared);
+        try registry.installNativeSqlCut(self.server.alloc, guard, shared);
         return shared;
     }
 

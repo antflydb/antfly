@@ -2649,7 +2649,7 @@ const OwnedRead = struct {
                 self.native_adapter.pending_transaction_cut = .{ .id = id, .slot = &self.native_cut };
                 self.native_adapter.statistics_reads_started = true;
                 self.native_adapter.range_reads = &self.range_guards;
-            } else try server.txn_sessions.lockSqlCharacteristics(server.alloc, id);
+            } else try server.txn_sessions.lockSqlCharacteristics(server.alloc, statement_admission.guard);
         }
         self.decision_runtime = try self.native_adapter.decisionRuntime();
         errdefer if (self.decision_runtime) |*active| active.deinit();
