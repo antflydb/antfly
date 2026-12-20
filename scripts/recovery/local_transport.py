@@ -318,6 +318,9 @@ def run_suite(directory, matrix, env):
                 "-rs",
                 "--tb=short",
                 "--rootdir=.",
+                # Qualification also runs with a read-only source mount.
+                "-p",
+                "no:cacheprovider",
                 # Signed recovery cases attach evidence with record_property.
                 "-o",
                 "junit_family=xunit1",

@@ -187,8 +187,9 @@ attempt, revision, plan, owner seals and manifest digest. If the catalog
 still contains exactly the previous job, the driver can read up to six
 more times within the request deadline. For initial admission it waits
 only while the job is absent. A conflict, read failure or exhausted budget
-leaves the write unconfirmed. The driver never resubmits that write. Successful writes keep the compact progress record
-and do not incur this extra read.
+leaves the write unconfirmed. The driver never resubmits that write.
+Successful writes keep the compact progress record and do not incur this
+extra read.
 
 The multi-roster fixture checks that every assigned voter can serve its
 empty range before loading data. It separates the 30-second setup write budget
@@ -196,14 +197,15 @@ from a 90-second observation window after an uncertain response. Every
 expected document must match in one complete read pass. The fixture
 never repeats the uncertain transaction.
 
-On Linux ARM64, each of the four LUKS2/ext4 cases passed at least once
-with stripped Debug CLI `9723156efac6`. **Combined qualification remains
-open.** Repeated runs included an unknown metadata mutation outcome during
-aggregate publication and an unconfirmed document transaction during setup.
-Neither outcome is safe to replay automatically. The harness retries only
-an explicit HTTP 503 `backup_decoder_unavailable` rejection at preparation.
-Require all four cases and remounts in one successful report before relying
-on this profile.
+On Linux ARM64, stripped Debug CLI `c070d910ca2f` passed all four
+LUKS2/ext4 cases together in 259.23 seconds on LinuxKit 7.0.14. The report
+confirmed four destination remounts across document and relational key
+rotation, populated multi-roster recovery and an empty middle range.
+Earlier runs included an unknown metadata publication outcome and an
+unconfirmed setup transaction. Reliability under sustained load still
+needs measurement. The harness retries a
+backup request only after an explicit HTTP 503 `backup_decoder_unavailable`
+rejection during preparation.
 
 The [local dual-signer drill](e2e/antfly/test_hosted_backup_signers.py)
 passed on stripped macOS arm64 CLI `24e714692540` for the data and

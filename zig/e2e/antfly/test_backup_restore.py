@@ -1941,7 +1941,21 @@ class ThreeByThreeBackupCluster:
             leader = self.metadata_stable_leader_id(timeout_s=30)
             assert leader is not None, self.debug_logs()
             target = leader - 1
-        incarnation = self.metadata_snapshot(target)["status"]["metadata_incarnation"]
+
+        def read_incarnation():
+            # Only the catalog identity is needed. Avoid the table-name
+            # annotation RPCs and retry only the read before signing anything.
+            self.assert_processes_alive()
+            try:
+                response = self.metadata_snapshot_response(target, request_timeout_s=5)
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if response.status_code == 503:
+                return None
+            return _check_response(response)["status"]["metadata_incarnation"]
+
+        incarnation = wait_until(read_incarnation, timeout_s=30, interval_s=0.25)
+        assert incarnation, self.debug_logs()
 
         def current_api_url(remaining):
             self.assert_processes_alive()
@@ -3197,6 +3211,42 @@ def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
             timeout_s=0.05,
         )
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_store_root_enrollment_retries_only_snapshot_availability(monkeypatch, status):
+    from unittest.mock import Mock
+
+    def reply(code):
+        result = requests.Response()
+        result.status_code = code
+        result._content = b'{"status":{"metadata_incarnation":"42"}}'
+        result.request = requests.Request("POST", "http://fixture/").prepare()
+        return result
+
+    cluster = Mock(
+        backend="quepaxa",
+        data_node_ids=[4],
+        data_volumes=["owner"],
+        cli_binary="antfly",
+        assert_processes_alive=lambda: None,
+    )
+    cluster.metadata_snapshot_response.side_effect = [
+        requests.Timeout(),
+        reply(503),
+        reply(status),
+    ]
+    proof = Mock()
+    monkeypatch.setitem(globals(), "_store_root_proof", proof)
+    if status == 403:
+        with pytest.raises(AssertionError, match="POST .* failed"):
+            ThreeByThreeBackupCluster._enroll_store_roots(cluster)
+        proof.assert_not_called()
+        cluster._enroll_quepaxa_root.assert_not_called()
+    else:
+        ThreeByThreeBackupCluster._enroll_store_roots(cluster)
+        proof.assert_called_once_with("antfly", "owner", 4, "42", prepare_pq=False)
+        cluster._enroll_quepaxa_root.assert_called_once_with(proof.return_value)
 
 
 @pytest.mark.parametrize(

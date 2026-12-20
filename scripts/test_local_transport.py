@@ -333,6 +333,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         }.intersection(env)
         assert ("ANTFLY_HAPROXY" in env) == ("haproxy" in expected_tools)
         assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
+        assert command[command.index("-p") + 1] == "no:cacheprovider"
         selectors = {arg for arg in command if ".py::" in arg}
         assert selectors == {
             name.split("[")[0]
