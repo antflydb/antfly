@@ -4,7 +4,7 @@
 ----------------------- MODULE QuePaxaRetryDraw -----------------------
 EXTENDS QuePaxaSlowRecovery
 
-\* Allow one outstanding phase-zero loss per backup. Each backup
+\* Allow one outstanding reply loss per backup. Each backup
 \* independently retains its own draw, even at the same recorder. Advancing
 \* without the reply retires only that backup's cached request.
 VARIABLE pending
@@ -14,9 +14,9 @@ RetryVars == <<vars, pending>>
 
 Lose(i,j,d) ==
     LET p == prop[i]
-        r == Record(rec[j],p.s,8*d + (p.v % 8))
+        r == Record(rec[j],p.s,DrawRequest(p,d))
     IN /\ pending[i] = None
-       /\ p.s \in Steps /\ p.s % 4 = 0 /\ j \notin p.seen
+       /\ p.s \in Steps /\ j \notin p.seen
        /\ r # rec[j]
        /\ rec' = [rec EXCEPT ![j] = r]
        /\ pending' = [pending EXCEPT ![i] = [voter |-> j, rank |-> d]]
@@ -30,13 +30,16 @@ Deliver(i,j,tie) ==
        /\ pending' = IF retry \/ prop'[i].s # prop[i].s
                      THEN [pending EXCEPT ![i] = None] ELSE pending
 
-RetryNext(concurrent) ==
+RetryNext(concurrent,allPhases) ==
     (\E j \in Voters, v \in {Winner,Loser} :
         PostBeforeCrash(j,v) /\ UNCHANGED pending)
     \/ (\E i \in Proposers, j \in Voters :
-        ((concurrent \/ pending = Empty) /\ (\E d \in 1..2 : Lose(i,j,d)))
+        (/\ (concurrent \/ pending = Empty)
+         /\ IF prop[i].s % 4 = 0 THEN \E d \in 1..2 : Lose(i,j,d)
+            ELSE allPhases /\ Lose(i,j,1))
         \/ (\E tie \in BOOLEAN : Deliver(i,j,tie)))
 
-RetrySpec == (Init /\ pending = Empty) /\ [][RetryNext(FALSE)]_RetryVars
-ConcurrentSpec == (Init /\ pending = Empty) /\ [][RetryNext(TRUE)]_RetryVars
+RetrySpec == (Init /\ pending = Empty) /\ [][RetryNext(FALSE,FALSE)]_RetryVars
+ConcurrentSpec == (Init /\ pending = Empty) /\ [][RetryNext(TRUE,FALSE)]_RetryVars
+AllPhaseSpec == (Init /\ pending = Empty) /\ [][RetryNext(TRUE,TRUE)]_RetryVars
 =======================================================================

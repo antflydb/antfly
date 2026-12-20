@@ -69,10 +69,12 @@ PostBeforeCrash(j,v) ==
     /\ issued' = RetainIssued(issued,rec',prop)
     /\ UNCHANGED <<prop,decisions>>
 
+DrawRequest(p,draw) == IF p.s % 4 = 0 THEN 8 * draw + (p.v % 8) ELSE p.v
+
 CountWith(i,j,tie,draw) ==
     LET p == prop[i]
         sent == IF draw = 0 THEN Request(i,j,p.s)
-                ELSE IF p.s % 4 = 0 THEN 8 * draw + (p.v % 8) ELSE p.v
+                ELSE DrawRequest(p,draw)
         r == Record(rec[j],p.s,sent)
         first == Max(p.reply.first,r.first)
         prior == Max(p.reply.prev,r.prev)

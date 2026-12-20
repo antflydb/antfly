@@ -126,6 +126,16 @@ an agreement violation. A control run with `CarryPrevious = FALSE`
 produced conflicting decisions after 83,217 distinct states. Run
 `make tla-check-quepaxa-retry-draw-extended` from `zig/`.
 
+The [all-phase retry model](../../specs/tla/QuePaxaRetryAllPhases.cfg)
+allows each backup to lose one outstanding reply in any of the four
+phases through step 18. A retransmission uses the original request even
+if the recorder advanced. TLC generated 305,482,083 states and visited
+26,424,200 distinct states to depth 49 without finding a disagreement.
+Disabling phase-three carry produced conflicting decisions at depth 14.
+The corresponding WAL test reopens the recorder before retrying, including
+on the deciding quorum, and checks that a delayed duplicate has no effect.
+Run `make tla-check-quepaxa-retry-all-phases` from `zig/`.
+
 A separate [WAL regression](src/contracts.zig) repeats one schedule for
 64 consecutive rounds with lost replies, cold recorder reopens and late
 duplicates. Both backups retry their exact requests. When contention ends,
