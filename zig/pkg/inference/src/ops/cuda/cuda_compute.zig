@@ -11709,22 +11709,14 @@ fn useMxbaiQ8TiledKernel(rows: usize, in_dim: usize, out_dim: usize) bool {
 /// matrix for one row. Qwen4 decode on a GB10 spent 128 us per 2048x512
 /// projection there.
 fn q8NoBiasVariant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
-    if (rows == 1 and cudaQMatmulVariantChoice() == .auto and cudaQ8_0OneRowTileEnabled()) return null;
+    if (rows == 1 and cudaQMatmulVariantChoice() == .auto) return null;
     return mxbaiQ8Variant(rows, in_dim, out_dim);
 }
 
-/// One-row Q8_0 projections split each output's sum across a thread block.
-/// The one-thread-per-output kernel walks the whole input serially (Qwen4
-/// decode on a GB10: 500 us per call, 7.2 against 15.0 tok/s). Summation
-/// order differs, so `=0` restores the serial kernel's bits.
 /// One-row F32 projections with a wide input and a narrow output (routers and
 /// scalar gates) otherwise run one thread per output, serial over the input.
 fn cudaF32OneRowWideInputTiledEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F32_ONE_ROW_WIDE_INPUT_TILED", true);
-}
-
-fn cudaQ8_0OneRowTileEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q8_0_ONE_ROW_TILE", true) or cudaQ4_0DecodeTile8GlobalEnabled();
 }
 
 fn mxbaiQ8Variant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
@@ -26116,14 +26108,14 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_simt, .none, tcFallbackReason(weight_tensor, variant, .q8_0_hmma), rows, in_dim, out_dim, 0);
                     }
                 } else {
-                    if (rows == 1 and cudaQ8_0OneRowTileEnabled()) {
-                        self.kernels.launchLinearQ8_0Tile4F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
-                            error.CudaKernelUnavailable, error.InvalidCudaState => try self.kernels.launchLinearQ8_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim),
-                            else => return err,
-                        };
-                    } else {
-                        try self.kernels.launchLinearQ8_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
-                    }
+                    // The tiled kernel splits each output's sum across a thread
+                    // block. The one-thread-per-output kernel walks the whole
+                    // input serially (Qwen4 on a GB10: 500 us for one 8192-wide
+                    // row, 3 ms for a 33-row prefill chunk).
+                    self.kernels.launchLinearQ8_0Tile4F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
+                        error.CudaKernelUnavailable, error.InvalidCudaState => try self.kernels.launchLinearQ8_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim),
+                        else => return err,
+                    };
                     self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                 },
                 .Q4_0 => {
