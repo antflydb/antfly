@@ -11862,16 +11862,49 @@ pub const MetadataHttpService = struct {
             if (try self.service.statementLeaderTerm(self.request) != self.term) return error.NotLeader;
         }
 
-        pub fn install(self: *const @This(), plan: TimelineActivation.Intent, digest: [32]u8, route: TimelineActivation.Range) !TimelineActivation.Ack {
-            return self.installer.deliver(self.installer.ptr, plan, digest, route, self.request) catch |err| {
-                switch (err) {
-                    error.Canceled, error.Cancelled, error.OutOfMemory => return err,
-                    else => {},
+        const Delivery = struct {
+            result: anyerror!TimelineActivation.Ack = error.ReadUnavailable,
+
+            fn run(slot: *@This(), driver: *const StatementActivationDriver, plan: TimelineActivation.Intent, digest: [32]u8, route: TimelineActivation.Range) void {
+                slot.result = driver.installer.deliver(driver.installer.ptr, plan, digest, route, driver.request);
+            }
+        };
+
+        // Each remote range installs the same immutable intent independently.
+        // Drain all borrowers before handling failures. Placement repair and
+        // the final metadata CAS remain serial and fenced by the original term.
+        pub fn installAll(self: *const @This(), plan: TimelineActivation.Intent, digest: [32]u8, replies: []TimelineActivation.Ack) !void {
+            if (replies.len != plan.ranges.len) return error.InvalidTableTransitionFence;
+            const width = 4;
+            const remote = self.installer.deliver == &deliverRemoteStatement;
+            var first: usize = 0;
+            while (first < replies.len) {
+                try self.checkpoint();
+                const count = @min(if (remote) @as(usize, width) else 1, replies.len - first);
+                var slots: [width]Delivery = @splat(.{});
+                if (count == 1) {
+                    slots[0].run(self, plan, digest, plan.ranges[first]);
+                } else {
+                    const io = self.service.raft.host.http_host.outboundIo();
+                    var group: std.Io.Group = .init;
+                    for (slots[0..count], plan.ranges[first..][0..count]) |*slot, route|
+                        group.async(io, Delivery.run, .{ slot, self, plan, digest, route });
+                    try group.await(io);
                 }
                 try self.checkpoint();
-                if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
-                return err;
-            };
+                for (slots[0..count], replies[first..][0..count]) |slot, *ack| {
+                    ack.* = slot.result catch |err| {
+                        switch (err) {
+                            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                            else => {},
+                        }
+                        if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
+                        return err;
+                    };
+                    if (ack.term == 0 or ack.index == 0) return error.InvalidTimelinePosition;
+                }
+                first += count;
+            }
         }
 
         /// A placement probe selects the signer for a fresh round only.

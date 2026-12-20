@@ -1186,11 +1186,7 @@ pub fn collect(a: std.mem.Allocator, group: u64, table: u64, pending: []const u8
     if (intent.metadata_group != group or intent.table != table) return error.InvalidTableTransitionFence;
     const digest = try intent.digest(arena);
     const replies = try arena.alloc(Ack, intent.ranges.len);
-    for (intent.ranges, replies) |route, *ack| {
-        try driver.checkpoint();
-        ack.* = try driver.install(intent, digest, route);
-        if (ack.term == 0 or ack.index == 0) return error.InvalidTimelinePosition;
-    }
+    try driver.installAll(intent, digest, replies);
     try driver.checkpoint();
     const result = try std.json.Stringify.valueAlloc(a, Activation{ .intent = intent, .acknowledgments = replies }, .{});
     errdefer a.free(result);
