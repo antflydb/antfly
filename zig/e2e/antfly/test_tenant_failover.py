@@ -38,6 +38,7 @@ from conftest import (
     resolve_binary_path,
 )
 from e2e_scheduler import e2e_resource
+from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
 from process_lifecycle import stop_processes
 from tenant_capacity import (
@@ -354,6 +355,10 @@ def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant
             },
             timeout=6,
         )
+        # Poll only the read-only publication status within the existing
+        # deadline. Never replay policy DDL or accept an unconfirmed pin.
+        if response.status_code == 503 and response.text.strip() == "DeadlineExceeded":
+            return None
         assert response.ok, (response.status_code, response.text[:200])
         stamp = response.json()
         if stamp and stamp["phase"] == "active" and int(stamp["table_id"]) == table_id:
@@ -2719,7 +2724,7 @@ def test_encrypted_tenant_document_grant_withdrawal(request, monkeypatch):
         with _tenant_cluster(request, monkeypatch, encrypted_root=work) as cluster:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             _check_document_grant_withdrawal(cluster)
-    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+    record_volume_evidence(request)
 
 
 def _check_document_grant_withdrawal(c):

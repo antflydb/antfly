@@ -59,6 +59,7 @@ from conftest import (
     wait_for_server,
 )
 from e2e_scheduler import e2e_resource
+from encrypted_volumes import record_volume_evidence
 from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
@@ -2612,9 +2613,7 @@ def native_archive_workspace(tmp_path, monkeypatch, request):
             cluster.restart_crashed_nodes(
                 metadata=True, indices=range(len(cluster.metadata_procs))
             )
-            request.node.user_properties.append(
-                ("encrypted_archive_destination_remount", "verified")
-            )
+            record_volume_evidence(request, archive_remount=True)
 
         yield source, target, verify_recovery
 
@@ -5248,7 +5247,7 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
             assert len(stores) == stores_per_node * (4 if outage else 3)
         finally:
             cluster.stop()
-    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+    record_volume_evidence(request)
 
 
 def _raft_snapshot_command(
@@ -5946,7 +5945,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 )
         finally:
             cluster.stop()
-    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+    record_volume_evidence(request)
 
 
 @e2e_resource("antfly_process")
@@ -9165,7 +9164,7 @@ def test_encrypted_replica_handoff(
             raft_recipient=target_backend == "raft",
             protect_raft_replica=target_backend == "raft",
         )
-    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+    record_volume_evidence(request)
 
 
 @e2e_resource("antfly_process")
@@ -9204,7 +9203,7 @@ def test_encrypted_lost_volume_recovery(
             protect_raft_replica=True,
             lose_source_volume=True,
         )
-    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+    record_volume_evidence(request)
 
 
 @pytest.mark.parametrize(

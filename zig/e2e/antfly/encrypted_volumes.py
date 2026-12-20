@@ -16,6 +16,7 @@
 """Disposable encrypted filesystems for the opt-in recovery drills."""
 
 import errno
+import json
 import os
 import plistlib
 import secrets
@@ -50,6 +51,17 @@ def volume_skip_reason():
         if line.startswith("CapEff:") and int(line.split()[1], 16) & (1 << 21):
             return None
     return "mounting disposable LUKS2 volumes requires CAP_SYS_ADMIN"
+
+
+def record_volume_evidence(request, *, archive_remount=False):
+    """Report the filesystem used by this process's encrypted disk fixture."""
+    profile = {"darwin": "apfs", "linux": "luks2-ext4"}[sys.platform]
+    marker = (
+        "encrypted_archive_destination_remount"
+        if archive_remount
+        else "encrypted_checkpoint_volume"
+    )
+    request.node.user_properties.append((marker, profile))
 
 
 def encrypted_disk(name, *, size_gib=4):
@@ -218,6 +230,24 @@ def _luks_disk(name, size_gib=4):
         nonlocal attempted_open
         if os.path.lexists(mapper):
             raise RuntimeError(f"mapper already exists: {mapper}")
+        # Check the actual header on every open, including after reattachment.
+        # The disposable image has one data segment and one 512-bit XTS key.
+        header = json.loads(
+            _volume_command(
+                "cryptsetup", "luksDump", "--dump-json-metadata", image
+            ).stdout
+        )
+        segments = header["segments"]
+        slots = header["keyslots"]
+        if (
+            segments.keys() != {"0"}
+            or segments["0"].get("type") != "crypt"
+            or segments["0"].get("encryption") != "aes-xts-plain64"
+            or slots.keys() != {"0"}
+            or slots["0"].get("type") != "luks2"
+            or slots["0"].get("key_size") != 64
+        ):
+            raise RuntimeError("unexpected disposable LUKS2 encryption parameters")
         # cryptsetup creates and autoclears the loop device for a regular file.
         attempted_open = True
         _volume_command(
@@ -280,6 +310,10 @@ def _luks_disk(name, size_gib=4):
             "--type",
             "luks2",
             "--batch-mode",
+            "--cipher",
+            "aes-xts-plain64",
+            "--key-size",
+            "512",
             "--pbkdf",
             "pbkdf2",
             "--pbkdf-force-iterations",

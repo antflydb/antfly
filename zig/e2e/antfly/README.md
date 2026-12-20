@@ -321,7 +321,19 @@ report.
 The four native archive cases mount separate encrypted source and destination
 filesystems. Run on macOS with `hdiutil` or a Linux host with LUKS2 and mount
 permissions. Each case must detach and remount its destination before cold
-recovery and fleet verification. See [native archive recovery](../../ENCRYPTION.md).
+recovery and fleet verification. The runner verifies the filesystem profile
+on every remount. Check `volume_recovery.profile` and
+`volume_recovery.verified_remounts` in the resulting JSON alongside
+`sha256.antfly` and the exact case list. On Linux run the volume fixture
+checks first on a disposable host with loop and device mapper access.
+
+```sh
+ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 uv run --project zig/e2e/antfly \
+  python -m pytest -q -rs zig/e2e/antfly/test_encrypted_volumes.py
+```
+
+A skipped live mount test indicates missing host prerequisites. See
+[native archive recovery](../../ENCRYPTION.md) for the disk and tool requirements.
 
 The six peer cases require HAProxy with `ssl_fc_curve` logging and OpenSSL
 with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set

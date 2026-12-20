@@ -52,6 +52,7 @@ from conftest import (
     setting_authority_header,
 )
 from e2e_scheduler import e2e_resource
+from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
 from recovery_files import assert_no_cleartext, assert_same_contents, file_sha256
 from test_backup_restore import BACKUP_CONNECTION, ThreeByThreeBackupCluster
@@ -2009,9 +2010,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
                 assert cluster.primary_keyrings.stat().st_dev == device
                 if strict_pq:
                     assert cluster.snapshot_keyrings.stat().st_dev == device
-                    request.node.user_properties.append(
-                        ("encrypted_checkpoint_volume", "verified")
-                    )
+                    record_volume_evidence(request)
                 if wide_join:
                     assert spill_root.stat().st_dev == tmp_path.stat().st_dev
             # Managed publications and SQL range grants require enrolled PQ

@@ -167,7 +167,11 @@ processes, detaches the destination filesystem, remounts it and reopens
 metadata before the data voters. The source remains mounted for retention
 auditing. Missing remount evidence, a skipped test or a mismatch in the
 post-restart scans fails the run. The JSON report identifies the exact CLI
-digest and cases. It is local qualification evidence only.
+digest and cases. Its `volume_recovery` object records the profile
+(`apfs` or `luks2-ext4`), kernel release, machine architecture and number
+of verified remounts. The runner checks the profile on every test, so
+results from different platforms cannot be combined into one run.
+This report covers local recovery only.
 
 Stripped Debug CLI `fa8d91d9b557` passed all four APFS cases in 140.31
 seconds. After each remount, the CLI verified each primary envelope against
@@ -2504,8 +2508,11 @@ images. Linux uses LUKS2 on private sparse files under `/tmp`, with ext4 inside
 each encrypted mapping. Use a disposable Linux host with `cryptsetup`,
 `mkfs.ext4`, `mount`, `umount`, `CAP_SYS_ADMIN`, access to loop devices and
 device mapper, and `/sys/dev/block` available. Each volume uses a fresh random
-key. The fixture verifies that a wrong key is refused and that the mapped
-device is backed by its own file before it formats ext4. On a busy unmount
+key. The Linux fixture requests AES-XTS with a 512-bit key and checks
+the LUKS2 header before formatting ext4 and on every reopen. It requires
+one encrypted segment using `aes-xts-plain64` and one LUKS2 keyslot with
+a 64-byte key. The fixture verifies that a wrong key is refused and that
+the mapped device is backed by its own file before it formats ext4. On a busy unmount
 it retains the backing file for inspection. Both drills use loopback network
 addresses.
 

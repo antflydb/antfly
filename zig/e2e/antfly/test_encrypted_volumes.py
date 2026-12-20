@@ -16,6 +16,7 @@
 """Exercise disposable-volume lifecycle and failure cleanup."""
 
 import errno
+import json
 import os
 import stat
 from pathlib import Path
@@ -72,6 +73,10 @@ class SimulatedDisk:
         self.key = None
         self.mapper = None
         self.wrong_key_status = 2
+        self.header = {
+            "segments": {"0": {"type": "crypt", "encryption": "aes-xts-plain64"}},
+            "keyslots": {"0": {"type": "luks2", "key_size": 64}},
+        }
         monkeypatch.setattr(volumes.tempfile, "mkdtemp", lambda **kw: self.root)
         monkeypatch.setattr(volumes, "_volume_command", self.command)
         monkeypatch.setattr(volumes, "_mapped_device", self.mapped_device)
@@ -90,7 +95,16 @@ class SimulatedDisk:
             if action == "luksFormat":
                 assert args[-1] == self.image and self.image.is_file()
                 assert self.image.stat().st_size == self.size_gib * 1024**3
+                assert args[args.index("--cipher") + 1] == "aes-xts-plain64"
+                assert args[args.index("--key-size") + 1] == "512"
                 self.key = key
+            elif action == "luksDump":
+                assert args[1:] == ("--dump-json-metadata", self.image)
+                assert not self.opened
+                self.events.append(action)
+                return CompletedProcess(
+                    args, 0, stdout=json.dumps(self.header).encode()
+                )
             elif action == "open" and "--test-passphrase" in args:
                 assert args[-1] == self.image and key != self.key and not check
                 self.events.append("wrong-key")
@@ -169,11 +183,13 @@ def test_loopback_detach_and_reopen(disk):
     assert disk.events == [
         "luksFormat",
         "wrong-key",
+        "luksDump",
         "open",
         "mkfs.ext4",
         "mount",
         "umount",
         "close",
+        "luksDump",
         "open",
         "mount",
         "umount",
@@ -224,6 +240,37 @@ def test_existing_mapper_is_left_alone(disk, monkeypatch):
         pytest.fail("existing mapper was accepted")
     assert disk.events == ["luksFormat", "wrong-key"]
     assert not disk.root.exists()
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("segments", "encryption", "aes-cbc-essiv:sha256"),
+        ("segments", "type", "linear"),
+        ("keyslots", "type", "other"),
+        ("keyslots", "key_size", 32),
+    ],
+)
+def test_wrong_luks_parameters_prevent_formatting(disk, section, field, value):
+    disk.header[section]["0"][field] = value
+    with (
+        pytest.raises(RuntimeError, match="unexpected disposable LUKS2"),
+        volumes._luks_disk("data"),
+    ):
+        pytest.fail("unexpected LUKS2 header accepted")
+    assert "open" not in disk.events and "mkfs.ext4" not in disk.events
+    assert not disk.root.exists()
+
+
+def test_changed_header_prevents_remount(disk):
+    with (
+        pytest.raises(RuntimeError, match="unexpected disposable LUKS2"),
+        volumes._luks_disk("data") as (_, offline),
+    ):
+        with offline():
+            disk.header["segments"]["1"] = {"type": "linear"}
+    assert disk.events.count("open") == 1
+    assert not disk.opened and not disk.root.exists()
 
 
 def test_non_device_cannot_be_formatted_or_closed(tmp_path):

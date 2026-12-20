@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -61,6 +62,7 @@ SNAPSHOT_FOCUS = "managed-snapshot-tls"
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 PEER_FOCUS = "consensus-peer-tls"
+VOLUME_FOCUSES = ("managed-encrypted-checkpoints", REPLICA_FOCUS, NATIVE_FOCUS)
 PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
     "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
@@ -250,8 +252,23 @@ def recovery_timings(case, name):
     return timings
 
 
+def volume_profile():
+    if sys.platform == "darwin":
+        return "apfs"
+    if sys.platform == "linux":
+        return "luks2-ext4"
+    raise ValueError("volume qualification requires macOS or Linux")
+
+
 def verify_results(path, matrix, *, require_volume=False):
     expected = expected_cases(matrix)
+    archive_marker = "encrypted_archive_destination_remount"
+    checkpoint_marker = "encrypted_checkpoint_volume"
+    marker = None
+    if matrix == FOCUSED[NATIVE_FOCUS]:
+        marker = archive_marker
+    elif require_volume or matrix == FOCUSED[REPLICA_FOCUS]:
+        marker = checkpoint_marker
     seen = set()
     timings = {}
     for case in ET.parse(path).iter("testcase"):
@@ -260,18 +277,13 @@ def verify_results(path, matrix, *, require_volume=False):
             raise ValueError(f"unexpected or repeated test: {name}")
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required test did not pass: {name}")
-        if require_volume:
-            marker = (
-                "encrypted_archive_destination_remount"
-                if matrix == FOCUSED[NATIVE_FOCUS]
-                else "encrypted_checkpoint_volume"
-            )
+        if marker:
             markers = [
-                prop.get("value")
+                (prop.get("name"), prop.get("value"))
                 for prop in case.findall("./properties/property")
-                if prop.get("name") == marker
+                if prop.get("name") in (archive_marker, checkpoint_marker)
             ]
-            if markers != ["verified"]:
+            if markers != [(marker, volume_profile())]:
                 raise ValueError(
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
@@ -313,7 +325,7 @@ def run_suite(directory, matrix, env):
                 *selectors,
             ],
             cwd=directory,
-            env=env,
+            env={**env, "ANTFLY_E2E_DURATION_FILE": str(Path(tmp) / "durations.json")},
             stdout=sys.stderr,
             check=True,
         )
@@ -388,12 +400,24 @@ def qualify_focused(binary, focus):
     env = local_environment(tools, TLS_TOOLS if tls else ())
     if focus in (REPLICA_FOCUS, NATIVE_FOCUS, PEER_FOCUS):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
-    if focus in ("managed-encrypted-checkpoints", REPLICA_FOCUS, NATIVE_FOCUS):
+    if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
     started = datetime.now(UTC)
     cases, timings = run_suite(E2E, matrix, env)
-    return report_run(f"local-loopback/{focus}", tools, builds, started, cases, timings)
+    report = report_run(
+        f"local-loopback/{focus}", tools, builds, started, cases, timings
+    )
+    if focus in VOLUME_FOCUSES:
+        report["volume_recovery"] = {
+            "profile": volume_profile(),
+            "kernel": platform.release(),
+            "architecture": platform.machine(),
+            "verified_cases": len(cases),
+        }
+        if focus == NATIVE_FOCUS:
+            report["volume_recovery"]["verified_remounts"] = len(cases)
+    return report
 
 
 def qualify(

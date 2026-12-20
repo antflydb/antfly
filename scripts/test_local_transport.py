@@ -38,15 +38,16 @@ def results(path, names, *, volume=False):
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
         if volume:
+            native = name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS])
             ET.SubElement(
                 ET.SubElement(case, "properties"),
                 "property",
                 name=(
                     "encrypted_archive_destination_remount"
-                    if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS])
+                    if native
                     else "encrypted_checkpoint_volume"
                 ),
-                value="verified",
+                value=local.volume_profile(),
             )
         if name == local.CUTOVER_CASE:
             properties = ET.SubElement(case, "properties")
@@ -362,6 +363,16 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     report = local.qualify_focused(tools[0], focus)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus in local.VOLUME_FOCUSES:
+        assert report["volume_recovery"] == {
+            "profile": local.volume_profile(),
+            "kernel": local.platform.release(),
+            "architecture": local.platform.machine(),
+            "verified_cases": count,
+            **({"verified_remounts": 4} if focus == local.NATIVE_FOCUS else {}),
+        }
+    else:
+        assert "volume_recovery" not in report
     assert report["passed"] == sorted(expected)
     assert set(report["sha256"]) == expected_tools
     assert "signed_recovery" not in report
@@ -420,7 +431,9 @@ def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, f
         local.verify_results(path, matrix, require_volume=True)
 
 
-@pytest.mark.parametrize("change", ["checkpoint-only", "unverified", "duplicate"])
+@pytest.mark.parametrize(
+    "change", ["checkpoint-only", "unverified", "duplicate", "conflicting"]
+)
 def test_native_archive_requires_one_remount_per_case(tmp_path, change):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[local.NATIVE_FOCUS]
@@ -431,8 +444,32 @@ def test_native_archive_requires_one_remount_per_case(tmp_path, change):
         marker.set("name", "encrypted_checkpoint_volume")
     elif change == "unverified":
         marker.set("value", "unverified")
+    elif change == "conflicting":
+        ET.SubElement(
+            properties, "property", name="encrypted_checkpoint_volume", value="verified"
+        )
     else:
         properties.append(marker)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="encrypted volume evidence"):
         local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize(
+    "host,unexpected",
+    [("linux", "apfs"), ("darwin", "luks2-ext4"), ("linux", "verified")],
+)
+@pytest.mark.parametrize("focus", local.VOLUME_FOCUSES)
+def test_volume_reports_cannot_mix_platforms(
+    tmp_path, monkeypatch, host, unexpected, focus
+):
+    monkeypatch.setattr(local.sys, "platform", host)
+    matrix = local.FOCUSED[focus]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    suite[-1].find("properties/property").set("value", unexpected)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(
+            path, matrix, require_volume=focus == "managed-encrypted-checkpoints"
+        )
