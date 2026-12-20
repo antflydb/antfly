@@ -5574,6 +5574,153 @@ extern "C" __global__ void antfly_value_contiguous_f16_cols4_prefetch32_warp_pre
 extern "C" __global__ void antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     antfly_value_contiguous_prefetch32_warp_prefix<4, true>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
+
+// Split-K value consumer for key ranges beyond the fixed contiguous buffer
+// sizes antfly_value_contiguous_prefetch32_warp_prefix was qualified for
+// (long-context decode, where that one warp walking every key serially left
+// most SMs idle). A chronological 1/antfly_value_splitk_shares share of the
+// visible window is one thread block instead of the whole window being one
+// warp, so GB10 can run many shares concurrently. Each partial block
+// publishes its local online (max, denominator, weighted sum) triple over
+// scores already written by the paged score kernels above; a second kernel
+// folds the fixed share count in chronological order with the same
+// alpha/beta rescale the serial and cols4 consumers use. Splitting changes
+// F32 summation order, so results can differ from the serial path in low
+// bits; qualify a new share count against the numerical test next to this
+// kernel before changing it. Both kernels keep the cols4 consumer's
+// contiguous (unpaged) V requirement.
+constexpr unsigned antfly_value_splitk_shares = 8;
+
+template<unsigned Columns>
+__device__ __forceinline__ void antfly_value_contiguous_splitk_partial(
+    float* partial_sum,
+    float* partial_max,
+    float* partial_denom,
+    const float* scores,
+    const unsigned char* v,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int query_position_offset,
+    unsigned int kv_position_offset,
+    unsigned int sliding_window,
+    unsigned int kv_seq_len,
+    unsigned int total_sequence_len,
+    unsigned int value_row_bytes,
+    unsigned int block_count,
+    unsigned int physical_token_capacity,
+    unsigned int score_capacity,
+    const unsigned int* decode_scalars) {
+    if (decode_scalars) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    const unsigned columns = Columns * blockDim.x;
+    if (blockDim.x != 32 || head_dim % columns || block_count != 0 || (value_row_bytes & 7u) != 0) return;
+    const unsigned tiles = head_dim / columns;
+    const unsigned head = blockIdx.x / tiles;
+    const unsigned tile = blockIdx.x % tiles;
+    const unsigned column = tile * columns + Columns * threadIdx.x;
+    const unsigned split = blockIdx.y;
+    if (head >= num_heads || split >= antfly_value_splitk_shares) return;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const unsigned lane = threadIdx.x % 32;
+    unsigned begin = 0, end = 0;
+    if (kv_seq_len && query_position_offset >= kv_position_offset) {
+        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
+            kv_position_offset, sliding_window, begin, end)
+    }
+    if (end < begin) begin = end;
+    if (end - begin > score_capacity || end > physical_token_capacity) return;
+
+    const unsigned count_total = end - begin;
+    const unsigned sub_begin = begin + (unsigned)(
+        (unsigned long long)count_total * split / antfly_value_splitk_shares);
+    const unsigned sub_end = begin + (unsigned)(
+        (unsigned long long)count_total * (split + 1u) / antfly_value_splitk_shares);
+
+    constexpr float floor = -3.402823466e+38f;
+    float maximum = floor, denominator = 0;
+    float sum[Columns] = {};
+    const unsigned head_offset = kv_head * head_dim + column;
+    const float* head_scores = scores + size_t(head) * score_capacity;
+    for (unsigned base = sub_begin; base < sub_end; base += 32)
+        antfly_value_contiguous_tile<Columns, false>(begin, base, min(32u, sub_end - base), lane,
+            head_scores, v, value_row_bytes, head_offset, maximum, denominator, sum);
+
+    const size_t slot = (size_t)split * num_heads * tiles + (size_t)head * tiles + tile;
+    partial_max[slot] = maximum;
+    partial_denom[slot] = denominator;
+    const size_t sum_base = ((size_t)split * num_heads + head) * head_dim + column;
+    #pragma unroll
+    for (unsigned i = 0; i < Columns; ++i) partial_sum[sum_base + i] = sum[i];
+    (void)total_sequence_len;
+}
+
+// Folds the antfly_value_splitk_shares partials written above in split
+// (chronological) order, using the same online-softmax combine the serial
+// and cols4 consumers compute inline: for two partial triples (m1, d1, s1)
+// and (m2, d2, s2), new_max = max(m1, m2); d = d1 * exp(m1 - new_max) +
+// d2 * exp(m2 - new_max); s = s1 * exp(m1 - new_max) + s2 * exp(m2 - new_max).
+template<unsigned Columns>
+__device__ __forceinline__ void antfly_value_contiguous_splitk_combine(
+    float* dst,
+    const float* partial_sum,
+    const float* partial_max,
+    const float* partial_denom,
+    unsigned int num_heads,
+    unsigned int head_dim) {
+    const unsigned columns = Columns * blockDim.x;
+    if (blockDim.x != 32 || head_dim % columns) return;
+    const unsigned tiles = head_dim / columns;
+    const unsigned head = blockIdx.x / tiles;
+    const unsigned tile = blockIdx.x % tiles;
+    const unsigned column = tile * columns + Columns * threadIdx.x;
+    if (head >= num_heads) return;
+
+    constexpr float floor = -3.402823466e+38f;
+    float maximum = floor, denominator = 0;
+    float sum[Columns] = {};
+    #pragma unroll
+    for (unsigned split = 0; split < antfly_value_splitk_shares; ++split) {
+        const size_t slot = (size_t)split * num_heads * tiles + (size_t)head * tiles + tile;
+        const float split_max = partial_max[slot];
+        const float split_denom = partial_denom[slot];
+        if (split_denom > 0.0f) {
+            const float next_max = fmaxf(maximum, split_max);
+            const float alpha = denominator > 0.0f ? expf(maximum - next_max) : 0.0f;
+            const float beta = expf(split_max - next_max);
+            denominator = __fmaf_rn(denominator, alpha, split_denom * beta);
+            const size_t sum_base = ((size_t)split * num_heads + head) * head_dim + column;
+            #pragma unroll
+            for (unsigned i = 0; i < Columns; ++i)
+                sum[i] = __fmaf_rn(sum[i], alpha, beta * partial_sum[sum_base + i]);
+            maximum = next_max;
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < Columns; ++i)
+        dst[head * head_dim + column + i] = denominator > 0.0f ? sum[i] / denominator : 0.0f;
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_splitk_partial(
+    float* partial_sum, float* partial_max, float* partial_denom,
+    const float* scores, const unsigned char* v,
+    unsigned int num_heads, unsigned int num_kv_heads, unsigned int head_dim,
+    unsigned int query_position_offset, unsigned int kv_position_offset, unsigned int sliding_window,
+    unsigned int kv_seq_len, unsigned int total_sequence_len, unsigned int value_row_bytes,
+    unsigned int block_count, unsigned int physical_token_capacity, unsigned int score_capacity,
+    const unsigned int* decode_scalars) {
+    antfly_value_contiguous_splitk_partial<4>(partial_sum, partial_max, partial_denom, scores, v,
+        num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window,
+        kv_seq_len, total_sequence_len, value_row_bytes, block_count, physical_token_capacity,
+        score_capacity, decode_scalars);
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_splitk_combine(
+    float* dst, const float* partial_sum, const float* partial_max, const float* partial_denom,
+    unsigned int num_heads, unsigned int head_dim) {
+    antfly_value_contiguous_splitk_combine<4>(dst, partial_sum, partial_max, partial_denom, num_heads, head_dim);
+}
 #endif
 // The long-prefix SM121 schedule shares the paged score and serial value
 // programs above. Keep shorter contexts on their original shared-memory size.
