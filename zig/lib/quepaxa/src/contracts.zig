@@ -2589,7 +2589,11 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(voters, TestWal);
     const quorum = voters / 2 + 1;
-    const generations = 32;
+    // Cross a decision page and hash anchor at the same time as a seal,
+    // then reuse every roster after the boundary.
+    const generations = 132;
+    var expected_hash: [32]u8 = @splat(0);
+    var boundary_hash: [32]u8 = undefined;
     var wals: [generations][quorum]TestWal = @splat(@splat(.{ .allocator = a }));
     defer for (&wals) |*majority| {
         for (majority) |*wal| wal.deinit();
@@ -2629,6 +2633,14 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
                 const request_id = prior + 1;
                 try std.testing.expectEqual(@as(?u64, 2 * prior + 1), try replica.receipt(request_id, Log.digest(request_id, "edit")));
                 try std.testing.expectError(error.RequestConflict, replica.receipt(request_id, Log.digest(request_id, "changed")));
+            }
+        }
+        // Delayed frames are retained separately. Drop old donor WALs as
+        // soon as this majority has installed the inherited history.
+        if (i > 0) {
+            for (&wals[i - 1]) |*wal| {
+                wal.deinit();
+                wal.* = .{ .allocator = a };
             }
         }
         for (&majority, 0..) |*replica, k| {
@@ -2672,6 +2684,9 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
                     } else try std.testing.expectEqual(value, action.decide);
                 }
             }
+            expected_hash = qp.membership.extend(expected_hash, i + 1, value);
+            if (index == 256) boundary_hash = expected_hash;
+            try std.testing.expectEqual(expected_hash, majority[0].prefix_hash);
             for (majority[1..]) |*follower| {
                 try follower.catchUp(online[0], try follower.slot(index), value, request, data);
                 try std.testing.expectEqual(majority[0].prefix_hash, follower.prefix_hash);
@@ -2681,10 +2696,17 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
     for (0..quorum) |k| {
         var recovered = try Log.recover(a, &wals[generations - 1][k], configs[generations - 1][k]);
         defer recovered.deinit();
+        try std.testing.expectEqual(boundary_hash, try recovered.prefixHash(256));
+        const proof = try recovered.pinPrefixProof(a, 2 * generations);
+        defer proof.deinit(a);
+        var computed = proof.base.hash;
         for (0..2 * generations) |i| {
             const position = try recovered.committedPosition(i + 1);
+            computed = proof.extendAt(i + 1, computed, position.value);
             try std.testing.expectEqual(i / 2 + 1, position.epoch);
             if (i % 2 == 0) try std.testing.expectEqual(Log.digest(i / 2 + 1, "edit"), position.value);
         }
+        try std.testing.expectEqual(expected_hash, computed);
+        try std.testing.expectEqual(expected_hash, proof.end.hash);
     }
 }
