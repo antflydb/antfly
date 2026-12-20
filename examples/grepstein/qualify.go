@@ -88,6 +88,10 @@ func (f ocrFailure) guidance() string {
 	case "ReadOutputTruncated":
 		advice = "Check execution.max_output_tokens_per_item against the reader limit. At the ceiling, inspect the page for repetition or try reviewed crops"
 		switch outcome {
+		case "footer_echo":
+			advice = "The crop repeated the footer. Inspect the original for other text"
+		case "generated_description":
+			advice = "The reader described a figure. Check the caption and select a tighter text crop"
 		case "missing_reference", "insufficient_band_reference", "reference_mismatch", "partial":
 			advice = "Recovery could not verify the whole page against the retained text. Review the original and crop transcripts before replacing text"
 		case "Timeout":

@@ -46,12 +46,21 @@ hold a publication transaction open while waiting on GPU capacity.
 ## Recovery and review
 
 A terminal primary truncation can trigger bounded alternate recovery. For
-automatic quality retries on photographic pages, sample tone diversity and
-score local groups of short strokes with three rolling tile rows. Exclude the
+automatic quality retries on photographic pages, sample tone diversity.
+Prefer a short line of separated strokes below a light margin in a dark
+frame. Inspect at most 64 candidate margins with constant scratch space.
+Otherwise score local groups of short strokes with three rolling tile rows. Exclude the
 footer from scoring. Use a padded candidate crop when the evidence is strong.
 This is a recovery heuristic, never a reason to suppress primary transcription.
 A crop can miss text. Preserve coordinates, disagreement warnings and review
 state. When there is no reliable crop, retain the ordinary recovery route.
+
+A whole-page alternate read must corroborate the retained identifier. A
+detail crop can omit the footer. Reject an echoed stamp, a conflicting
+identifier or a structured figure description separately. Keep a short
+reading (up to 8192 bytes) as unverified review evidence with the crop
+coordinates and receipt. It never replaces literal text, clears a failure
+or creates a citation. The alternate still makes at most one photo call.
 
 Use the named artifact, exact source key and `"selection": "incomplete"` for repair.
 A single timed-out alternate call can resume without rerunning the primary

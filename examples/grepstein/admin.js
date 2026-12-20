@@ -96,6 +96,7 @@
               const r = entry.recovery;
               node(card,"p",r.route+" · "+r.calls+" calls · "+r.outcome+" · configured model SHA-256 "+r.configured_model_sha256);
             }
+            if (entry.review_crop) node(card,"pre","Unverified crop · compare with the original before publishing\n"+entry.review_crop);
             const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
             pageReview(card,{...entry,pipeline:cmd.pipeline,reasons:entry.reasons||[],reviewsEnabled:true},original,0,"Inspect the source before publishing",entry.version);
           }

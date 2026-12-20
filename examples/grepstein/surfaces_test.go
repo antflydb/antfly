@@ -587,6 +587,23 @@ func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
 	}
 }
 
+func TestPrivateReviewCrop(t *testing.T) {
+	receipt := map[string]any{"route": "photo", "outcome": "review"}
+	prov := map[string]any{"ocr_recovery": receipt, "ocr_output_quality": `{"pdf_evidence":{"reader_output":"DIPLOMA","review_crop":true}}`}
+	if reviewCrop(prov) != "DIPLOMA" {
+		t.Fatal("missing review evidence")
+	}
+	receipt["outcome"] = "rejected"
+	if reviewCrop(prov) != "" {
+		t.Fatal("exposed rejected crop")
+	}
+	receipt["outcome"] = "review"
+	prov["ocr_output_quality"] = `{"pdf_evidence":{"reader_output":"story","generated_figure":true}}`
+	if reviewCrop(prov) != "" {
+		t.Fatal("exposed generated prose")
+	}
+}
+
 func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
