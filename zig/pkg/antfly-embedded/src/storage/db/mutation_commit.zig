@@ -6531,7 +6531,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (mirror_scoped_restore) try self.flushDurableReplicationOutboxes();
             if (status != .committed) {
                 if (dag_source_preview != null) return error.InvalidBatchRequest;
-                try self.lockApplyForPortableRuntime();
+                if (decision != null) try tryLockApplyForPortableRuntime(self) else try self.lockApplyForPortableRuntime();
                 defer S.ownerField(self, "core").*.unlockApply();
                 var marker_value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
                 const marker_writes: []const docstore_mod.KVPair = if (ordered_receipt) |identity| blk: {
@@ -6585,7 +6585,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (intents.deletes, 0..) |key, i| intent_keys[intents.writes.len + i] = key;
                 if (intents.writes.len == 0 and intents.deletes.len == 0) {
                     if (dag_source_preview != null) return error.GraphConstraintNotReady;
-                    try self.lockApplyForPortableRuntime();
+                    if (decision != null) try tryLockApplyForPortableRuntime(self) else try self.lockApplyForPortableRuntime();
                     if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) {
                         S.ownerField(self, "core").*.unlockApply();
                         return error.PreparedGenerationChanged;

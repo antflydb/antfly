@@ -10471,7 +10471,7 @@ pub const DB = struct {
     /// consumes its position without assigning a time or installing intents.
     pub fn recordTimelineConflict(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8) !void {
         const visibility = apply_receipts.visibility;
-        lockApply(self);
+        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApply();
         const binding = self.statementBinding();
         var metadata: visibility.MetadataReceipt = .{};
@@ -33266,7 +33266,9 @@ pub const DB = struct {
     }
 
     fn beginReplicatedTransactionProducerInternal(self: *DB, txn_id: transactions_mod.TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: OrderedApplyReceipt, scope: ?[32]u8, producer: @import("../source_producer_policy.zig").Producer) !transactions_mod.TxnId {
-        lockApply(self);
+        if (producer == .ordinary) {
+            if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+        } else lockApply(self);
         defer self.core.unlockApply();
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         if (producer != .unlabelled) {
@@ -34862,7 +34864,7 @@ pub const DB = struct {
             // Serialize this observation with decisions and prepared writes.
             // An actual already-applied Raft entry is immutable and must stay
             // replayable even after its transaction has committed or retired.
-            try self.lockApplyForPortableRuntime();
+            if (timeline_vote != null) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
             if (ordered_receipt) |identity| switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
                 .already_applied => return backend_erased_mod.Ticket.alreadyDurable(),
@@ -35494,7 +35496,7 @@ pub const DB = struct {
             try self.commitNativeAtomicIntents(execution, preparation_alloc, intents.items, &checked, row_policy_principal, row_policy_lease);
             return backend_erased_mod.Ticket.alreadyDurable();
         }
-        try self.lockApplyForPortableRuntime();
+        if (timeline_vote != null) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (packet) |value| {
             var plan = try self.core.index_manager.acquireWritePlanSnapshot();
@@ -40085,7 +40087,7 @@ pub const DB = struct {
     /// the exact local outcome under the same exclusion as terminal GC.
     pub fn purgeTimelineRetirement(self: *DB, id: transactions_mod.TxnId, version: u64, retry_cut: u64, decision: transactions_mod.TimelineDecision) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        lockApply(self);
+        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApply();
         const binding = self.statementBinding();
         if (!std.meta.eql(decision.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
@@ -40106,7 +40108,7 @@ pub const DB = struct {
     pub fn acknowledgeTimelineDecision(self: *DB, id: transactions_mod.TxnId, version: u64, seal: bool, decision: transactions_mod.TimelineDecision) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         const route = decision.route orelse return error.InvalidTimelineDecision;
-        lockApply(self);
+        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApply();
         const binding = self.statementBinding();
         if (!std.meta.eql(decision.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
@@ -185143,6 +185145,22 @@ test "storage.db snapshot admission orders row changes with closes without movin
         {
             try std.testing.expect(db.core.tryLockApplyShared());
             defer db.core.unlockApplyShared();
+            const id: types.TxnId = @splat(7);
+            const roster = &[_][]const u8{"coordinator"};
+            const decision = transactions_mod.TimelineDecision{
+                .route = .{ .roster = roster, .ordinal = 0 },
+                .entry = .{ .owner = owner, .term = next.term, .index = next.index, .predecessor = next.index - 1 },
+                .commit = null,
+            };
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.beginReplicatedProducerTransactionScoped(id, 1, 1, roster, true, false, next, null, .ordinary));
+            try std.testing.expectError(error.WriterLocked, db.prepareTimelineVote(id, &.{}, &.{"visible"}, .{
+                .entry = decision.entry,
+                .assignment = Harness.assignment(owner, next.index, 20).assignment,
+            }));
+            try std.testing.expectError(error.WriterLocked, db.resolveTimelineDecision(id, 1, decision));
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.recordTimelineConflict(next, owner.lineage));
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.acknowledgeTimelineDecision(id, 1, true, decision));
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.purgeTimelineRetirement(id, 1, 1, decision));
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20)));
         }
         try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
