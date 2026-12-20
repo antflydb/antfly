@@ -1469,7 +1469,7 @@ pub fn footerIdentifier(text: []const u8) bool {
     return true;
 }
 
-fn uncertainIdentifier(text: []const u8) bool {
+pub fn uncertainIdentifier(text: []const u8) bool {
     var digits: usize = 0;
     for (text) |c| if (std.ascii.isDigit(c)) {
         digits += 1;
@@ -1646,7 +1646,7 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     }
     const native: PageTasks.Status = if (unit.native_text_diagnostics) |d| (if (d.extraction_complete and !d.actual_text_incomplete) .completed else .partial) else .unknown;
     const literal = std.mem.eql(u8, unit.method, "pdf_text") and hasMeaningfulOcrContent(unit.text);
-    return .{ .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted) .not_applicable else .unknown };
+    return .{ .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
 }
 
 test "PDF evidence tasks preserve independent literal and generated coverage" {
@@ -1679,6 +1679,8 @@ pub fn pageQuality(u: Unit) PageQuality {
         return .{ .status = .failed, .reasons = &.{"ocr_failed"} };
     }
     if (!u.ocr_attempted and !u.ocr_used) {
+        if (std.mem.eql(u8, status, "skipped_blank")) return .{ .status = .unknown, .reasons = &.{"no_text"} };
+        if (std.mem.eql(u8, status, "skipped_covered")) return .{ .status = .accepted };
         if (status.len == 0 and u.native_text_quality != null and (u.tables_json != null or !u.native_text_quality.?.needsFallback())) return .{ .status = .accepted };
         return .{};
     }
@@ -1911,6 +1913,7 @@ pub const Config = struct {
     /// True when an `ocr` block names a reader or generator.
     ocr_enabled: bool = false,
     ocr_mode: OcrMode = .auto,
+    content_aware: bool = false,
     max_ocr_recovery_regions: ?u8 = null,
     pinned_ocr_reader: bool = false,
     ocr_recovery_model: []const u8 = "",
@@ -2946,7 +2949,8 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
+    try rejectUnknownFields(ocr, &.{ "content_aware", "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
+    config.content_aware = (try boolField(ocr, "content_aware")) orelse false;
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
     if (reader != null and generator != null) return error.InvalidDocumentExtractionConfig;
@@ -2989,6 +2993,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         else
             return error.InvalidDocumentExtractionConfig;
     }
+    if (config.content_aware and config.ocr_mode != .auto) return error.InvalidDocumentExtractionConfig;
     if (config.ocr_mode != .visual_descriptions and (ocr.contains("caption_selection") or ocr.contains("caption_pages") or ocr.contains("caption_regions") or ocr.contains("caption_format") or ocr.contains("caption_revision"))) return error.InvalidDocumentExtractionConfig;
     if (ocr.get("prompt")) |prompt| {
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
@@ -3557,6 +3562,7 @@ pub fn renderPolicy(config: Config) pdf.RenderPolicy {
 }
 
 pub fn hashRenderPolicy(hasher: *std.crypto.hash.sha2.Sha256, config: Config) void {
+    if (config.content_aware) hashField(hasher, "ocr_routing", "ink-v1");
     if (!config.ocr_enabled) return;
     var version: [2]u8 = undefined;
     std.mem.writeInt(u16, &version, renderPolicy(config).version, .big);
@@ -8175,4 +8181,26 @@ test "captioning explicit regions select only their pages and require grounded o
     defer cfg.deinit(a);
     try std.testing.expect(cfg.native_text.captions.includes(3) and !cfg.native_text.captions.includes(1));
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, raw ++ "\"caption_format\":\"page\"}}"));
+}
+
+test "content aware OCR is opt in and rejects non-boolean values" {
+    const a = std.testing.allocator;
+    var config = try parseConfig(a,
+        \\{"ocr":{"reader":{"provider":"antfly","model":"fixture"},"content_aware":true}}
+    );
+    defer config.deinit(a);
+    try std.testing.expect(config.content_aware);
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a,
+        \\{"ocr":{"reader":{"provider":"antfly","model":"fixture"},"content_aware":"true"}}
+    ));
+    var legacy = try parseConfig(a,
+        \\{"ocr":{"reader":{"provider":"antfly","model":"fixture"}}}
+    );
+    defer legacy.deinit(a);
+    try std.testing.expect(!legacy.content_aware);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var g = h;
+    hashRenderPolicy(&h, config);
+    hashRenderPolicy(&g, legacy);
+    try std.testing.expect(!std.mem.eql(u8, &h.finalResult(), &g.finalResult()));
 }

@@ -51,18 +51,21 @@ class DocumentExtractionOcrConfig:
                 primary endpoint and effective request settings. Part of the extraction recipe.
             recovery_generator (AntflyGeneratorConfig | Unset): Configuration for the Antfly inference generative AI
                 provider.
+            content_aware (bool | Unset): Opt in to conservative PDF text detection before automatic OCR. Skip verified
+                blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     """
 
     reader: DocumentExtractionReaderConfig | Unset = UNSET
     generator: GeneratorConfig | Unset = UNSET
     mode: DocumentExtractionOcrConfigMode | Unset = DocumentExtractionOcrConfigMode.AUTO
-    caption_format: DocumentExtractionOcrConfigCaptionFormat | Unset = UNSET
-    caption_revision: str | Unset = UNSET
+    caption_format: DocumentExtractionOcrConfigCaptionFormat | Unset = _attrs_field(default=UNSET, kw_only=True)
+    caption_revision: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     prompt: str | Unset = UNSET
     render: DocumentExtractionRenderConfig | Unset = UNSET
     quality: DocumentExtractionTextQualityConfig | Unset = UNSET
     recovery_model: str | Unset = UNSET
     recovery_generator: AntflyGeneratorConfig | Unset = UNSET
+    content_aware: bool | Unset = _attrs_field(default=UNSET, kw_only=True)
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -100,6 +103,8 @@ class DocumentExtractionOcrConfig:
         if not isinstance(self.recovery_generator, Unset):
             recovery_generator = self.recovery_generator.to_dict()
 
+        content_aware = self.content_aware
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -123,6 +128,8 @@ class DocumentExtractionOcrConfig:
             field_dict["recovery_model"] = recovery_model
         if recovery_generator is not UNSET:
             field_dict["recovery_generator"] = recovery_generator
+        if content_aware is not UNSET:
+            field_dict["content_aware"] = content_aware
 
         return field_dict
 
@@ -190,6 +197,8 @@ class DocumentExtractionOcrConfig:
         else:
             recovery_generator = AntflyGeneratorConfig.from_dict(_recovery_generator)
 
+        content_aware = d.pop("content_aware", UNSET)
+
         document_extraction_ocr_config = cls(
             reader=reader,
             generator=generator,
@@ -201,6 +210,7 @@ class DocumentExtractionOcrConfig:
             quality=quality,
             recovery_model=recovery_model,
             recovery_generator=recovery_generator,
+            content_aware=content_aware,
         )
 
         document_extraction_ocr_config.additional_properties = d

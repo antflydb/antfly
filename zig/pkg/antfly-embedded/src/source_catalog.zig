@@ -765,7 +765,9 @@ pub const storage_engine = @import("storage/engine.zig");
 pub const storage_embedded_graph_catalog = @import("storage/embedded_graph_catalog.zig");
 pub const storage_portable_source_verifier = @import("storage/portable_source_verifier.zig");
 pub const storage_portable_wal = @import("storage/portable_wal.zig");
+pub const storage_posting_checkpoint_pause = @import("storage/posting_checkpoint_pause.zig");
 pub const storage_posting_refresh_progress = @import("storage/posting_refresh_progress.zig");
+pub const storage_posting_rewrite_window = @import("storage/posting_rewrite_window.zig");
 pub const storage_posting_directory_reads_bench = @import("storage/posting_directory_reads_bench.zig");
 pub const storage_benchmark_device_io = @import("storage/benchmark_device_io.zig");
 pub const storage_benchmark_payload_aliases = @import("storage/benchmark_payload_aliases.zig");
@@ -1100,6 +1102,7 @@ pub const storage_source_scope_rebind_test = @import("storage/source_scope_rebin
 pub const storage_source_transaction = @import("storage/source_transaction.zig");
 
 pub const storage_db_enrichment_ocr_region_recovery = @import("storage/db/enrichment/ocr_region_recovery.zig");
+pub const storage_db_enrichment_ocr_routing = @import("storage/db/enrichment/ocr_routing.zig");
 pub const storage_db_enrichment_pdf_page_review = @import("storage/db/enrichment/pdf_page_review.zig");
 pub const storage_db_enrichment_ocr_ruled_layout = @import("storage/db/enrichment/ocr_ruled_layout.zig");
 pub const storage_db_enrichment_execution_policy = @import("storage/db/enrichment/execution_policy.zig");

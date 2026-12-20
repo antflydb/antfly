@@ -14018,6 +14018,8 @@ pub const DocumentExtractionOcrConfig = struct {
     recovery_model: ?[]const u8 = null,
     /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
     recovery_generator: ?AntflyGeneratorConfig = null,
+    /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
+    content_aware: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14031,6 +14033,7 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "quality", "quality", true },
         .{ "recovery_model", "recovery_model", true },
         .{ "recovery_generator", "recovery_generator", true },
+        .{ "content_aware", "content_aware", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14081,6 +14084,10 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.recovery_generator) |value| {
             try jw.objectField("recovery_generator");
+            try jw.write(value);
+        }
+        if (self.content_aware) |value| {
+            try jw.objectField("content_aware");
             try jw.write(value);
         }
         try jw.endObject();

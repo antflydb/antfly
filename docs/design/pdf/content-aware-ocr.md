@@ -1,0 +1,68 @@
+# Content-aware PDF OCR
+
+Set `ocr.content_aware` to true on an automatic PDF reader. Omit the field to preserve the previous producer and catalog requirements. The feature changes the extraction recipe, so qualify a separate artifact before replacing a serving generation.
+
+```json
+{
+  "ocr": {
+    "mode": "auto",
+    "content_aware": true,
+    "reader": {"provider": "antfly", "model": "lightonai/LightOnOCR-3-0.8B"}
+  }
+}
+```
+
+## Decision and evidence
+
+Native extraction still runs first. A page whose only trigger is `too_short` can use this path. Forced OCR and visual descriptions use independent configurations. Setting the option to true with either mode is invalid. Standalone images, corrupted text, reader recovery, retries of previously failed pages and degraded renders retain the original reader path.
+
+| Decision | Requirement | Observable outcome |
+| --- | --- | --- |
+| covered | Complete, aligned text-only native evidence, direct mappings and spans covering every substantive byte. Exclude hidden runs, identifier-only pages and possible redactions. | Native text retained, `skipped_covered` |
+| blank | No native runs or substantive text and an entirely opaque white raster | `skipped_blank` with unknown text quality |
+| region | A compact interior envelope around **all** nonwhite pixels, including faint marks. Keep padding and decline extreme aspect ratios. | One standard reader request with `ink_region:left:top:right:bottom` in the trigger reasons |
+| uncertain | Any remaining case, including ambiguous photographs, transparent pixels, excessive size and unsupported codecs | Original page sent to the configured reader |
+
+A crop contains all disconnected marks together to preserve order and table structure. The detector never estimates a negative from downsampled pixels. It does not infer the absence of text on a photograph. The existing PaddleOCR detector belongs to its multistage recognition pipeline. There is no requirement to install a second reader.
+
+Page dimensions remain those of the original render. Validate reader region boxes in crop coordinates and translate them before the normal page rotation and grounding checks. Discard untyped aggregate crop boxes. Keep native review overlays, recovery and captions independent. Both skips count as OCR not applicable and do not claim an inference attempt.
+
+Detection runs within admitted render windows before compacting reader batches. A borrowed raster is cropped in place. For PNG, decode one page at a time under the window allocator, cap analysis at 4 Mi pixels and cap replacement bytes at the original wire size. WebP falls back to the full reader. Content-aware producers avoid speculative single-page reads and cross-producer window sharing. A deployment can therefore see **lower** throughput on dense workloads. The default path keeps these optimizations.
+
+The existing unit fingerprint includes extraction status and trigger reasons. No new unit layout is required. Ordered catalogs containing the option, even explicit false, require effect protocol 26. Upgrade replicas before writing the new recipe.
+
+## Qualification
+
+Enable `ANTFLY_INFERENCE_READ_PROFILE=1`. Compare `phase=ocr_route` and `phase=ocr_batch` for the same source fingerprints. Route logs report detector elapsed time, original pixels and reader pixels. Sum completed batches and count skips separately. Use wall time for throughput because render and inference overlap.
+
+Run identical pinned pages with and without the switch, using the same hardware, models, budgets and warmup. Include Grepstein-like photographs with Bates numbers, small signs, rotated labels, ruled forms, scans, blank pages and mixed pages. Keep protected originals and labels outside the repository. The synthetic geometry cases run in `ocr_routing.zig`. Include dense controls and verify visual grounding manually before activation.
+
+Write one sorted JSONL row per page per run with unique `id`, PDF `sha256`, `text`, `failed`, actual reader `calls`, input `pixels` and measured `gpu_ms`. Supply independently checked `reference` text on baseline rows. Count recovery work and account for shared GPU batches only once. Never infer GPU time from pixel counts.
+
+```sh
+python3 scripts/bench/ocr_routing.py baseline.jsonl candidate.jsonl --baseline-seconds 120 --candidate-seconds 110
+```
+
+The comparison rejects unpaired pages, new failures and newly missing reference words per page. It is a recall screen. Also check reordered text, numeric identifiers, false additions and citations. Do not enable by default without quality and throughput evidence.
+
+## Grounding and rollout
+
+The detector decides which pixels reach the reader. It cannot tell a photo from a scan. Do not use an empty detection or a model-generated description as proof that text is absent. The candidate for mixed pages is one LightOnOCR-3 0.8B grounding pass with selective 4B recovery. Compare it with ordinary transcription plus independent captioning before adding a separate detector. Both models accept the exact prompt `grounding`. Their [model documentation](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) describes normalized 0–1000 coordinates.
+
+Keep a single read result bound to its page and producer. Project text blocks to literal evidence, image descriptions to generated evidence and chart interpretations to a separate derived structure. Preserve continuation labels, original byte offsets and page coordinates. Accept inline and standalone markers. Reject malformed, ambiguous or truncated output before publishing. Reconcile native identifiers independently, preserve reviewed text and retry only the affected task. Sending the raw grounding string to a literal index would mix model descriptions with quotations. The current visual reader selects descriptions independently. This change does not combine the two producers or select a new model.
+
+For a reader-only smoke test, run the following with a pinned local model and DejaVu Sans installed.
+
+```sh
+uv run --no-project --with pillow python scripts/bench/ocr_sign.py --antfly ./zig/zig-out/bin/antfly --model "$MODEL_DIR"
+```
+
+On one CUDA host, a synthetic 1200×1600 sign gave the following warm means in milliseconds (one warmup and three reads per frame, 256 tokens). All three lines were present in both frames. These are isolated CLI timings from a pre-existing binary, excluding PDF rendering, detection and network overhead. Profiling differed between modes. They are not GPU kernel times or an end-to-end speedup.
+
+| Reader | Whole frame | Padded crop |
+| --- | ---: | ---: |
+| 0.8B transcription | 1418 | 186 |
+| 0.8B grounding | 2544 | 343 |
+| 4B grounding | 3812 | 1399 |
+
+The pixel detector declined to crop or skip any of 11 sampled Grepstein first pages. On two separately saved failure pages at a 2048-token cap, both grounded readers preserved both native identifiers. Plain 0.8B transcription truncated on one. The grounded readers differed on an additional footer block. Identifier agreement alone does not establish complete recall. Require independently checked literal and visual labels, measured GPU usage and end-to-end throughput before changing automatic defaults. Preserve existing producer identities on upgrades.

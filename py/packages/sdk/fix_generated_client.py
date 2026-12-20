@@ -51,6 +51,7 @@ NDJSON_RESPONSE = "response_200 = cast(str, response.content)"
 # New optional fields must not shift the existing positional parameters of
 # these public models when the generator follows the schema's field order.
 KEYWORD_ONLY_FIELDS = {
+    "document_extraction_ocr_config": ("caption_format", "caption_revision", "content_aware"),
     "aggregation_request": ("from_",),
     "extraction_object": ("extraction_provenance",),
     "extraction_response": ("model_attribution",),
