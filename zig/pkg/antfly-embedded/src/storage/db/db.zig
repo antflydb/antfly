@@ -10457,7 +10457,10 @@ pub const DB = struct {
     /// Only the ordered apply owner may supply an idle close. No read or
     /// local clock observation can advance the replicated floor.
     pub fn applyOrderedTimelineClose(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time) !void {
-        lockApply(self);
+        // The data Raft driver holds its shared owner mutex here. Let
+        // the existing ordered retry path redeliver this exact entry if
+        // storage is busy. No receipt or frontier is written on contention.
+        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApply();
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         const markers = (try metadata.prepareAt(self.core.store, identity, .{ .close = .{ .owner = owner, .through = through } }, self.statementBinding())) orelse return;
@@ -185136,6 +185139,12 @@ test "storage.db snapshot admission orders row changes with closes without movin
         wrong.incarnation[0] ^= 1;
         try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineClose(next, wrong, tl.Time.tick(20)));
         try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(.{ .writes = &rows }, next, false));
+        try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
+        {
+            try std.testing.expect(db.core.tryLockApplyShared());
+            defer db.core.unlockApplyShared();
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20)));
+        }
         try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
         for (0..2) |_| try db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20));
         {
