@@ -244,11 +244,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (image_path != null and one_step != 0) return error.InvalidArguments;
     const gguf_path = try findGguf(allocator, io, dir);
     defer allocator.free(gguf_path);
-    const tokenizer_path = try std.fs.path.join(allocator, &.{ dir, "tokenizer.json" });
-    defer allocator.free(tokenizer_path);
-    const tokenizer_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tokenizer_path, allocator, .unlimited);
-    defer allocator.free(tokenizer_bytes);
-    const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(allocator, tokenizer_bytes);
+    // The compatibility `tokenizer.json` when the directory has one, else the
+    // tokenizer embedded in the GGUF, which is all a pull of the GGUF
+    // repository provides.
+    const hf = try @import("models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromDirOrGguf(allocator, dir, gguf_path);
     defer hf.deinitSelf();
     const tokenizer = hf.tokenizer();
 
