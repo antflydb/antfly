@@ -102,9 +102,10 @@ const Job = struct {
     }
     fn canceled(raw: *const anyopaque) bool {
         const self: *const Job = @ptrCast(@alignCast(raw));
-        self.token.check() catch return true;
-        if (self.cached) |cache| cache.context.ensureActive() catch return true;
-        return false;
+        // Transport polling can run on a canceled sibling. Lease checkpoints
+        // belong to the fallible read boundaries, where errors retain identity.
+        if (self.cached) |cache| if (cache.context.isCancelled()) return true;
+        return self.token.isCancelled();
     }
     fn read(self: *Job, alloc: A) ![]u8 {
         const token: Token = .{ .ptr = self, .is_cancelled_fn = canceled, .check_fn = check };
@@ -237,8 +238,8 @@ pub fn load(a: A, store: stores.ArtifactStore, refs: []const Unit, token: Token,
 }
 fn loadInto(a: A, store: stores.ArtifactStore, refs: []const Unit, values: Output, token: Token, cached: ?artifacts.CachedRead, budget: Budget, options: Options) !void {
     if (refs.len != values.len() or options.max_range == 0) return error.InvalidGraphPage;
-    try token.check();
     if (cached) |cache| try cache.context.ensureActive();
+    try token.check();
     if (refs.len == 0) return;
     var scratch = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
     defer scratch.deinit();
@@ -299,6 +300,8 @@ fn loadInto(a: A, store: stores.ArtifactStore, refs: []const Unit, values: Outpu
     while (first < run_count) {
         const end = @min(first + max_batch, run_count);
         const wave = runs[first..end];
+        if (cached) |cache| try cache.context.ensureActive();
+        try token.check();
         var jobs: [max_batch]Job = undefined;
         for (wave, jobs[0..wave.len]) |run, *job| job.* = .{ .store = store, .a = allocations.allocator(), .id = ordered[run.first].object.artifact_id, .units = ordered[run.first..run.end], .begin = run.offset, .length = run.length, .token = token, .cached = cached };
         defer for (jobs[0..wave.len]) |*job| job.deinit();
@@ -351,6 +354,10 @@ fn loadInto(a: A, store: stores.ArtifactStore, refs: []const Unit, values: Outpu
         };
         first = end;
     }
+    // A completely warm batch skips the worker loop. A failed final check
+    // unwinds its leases or copies through the caller's batch errdefer.
+    if (cached) |cache| try cache.context.ensureActive();
+    try token.check();
 }
 
 test "external lake metadata navigation wide range plans bound physical jobs charge gaps and unwind partial waves" {
@@ -564,6 +571,24 @@ test "external lake metadata navigation leased range units retain owners and red
                 observed[variant][pass] = try Run.run(a, store, &units, payload, if (cached) read else null, leased);
                 try std.testing.expectEqual(@as(usize, if (cached and pass == 1) 0 else 1), provider.calls - before);
                 try std.testing.expectEqual(@as(usize, if (cached and pass == 1) 0 else payload.len), provider.bytes - bytes);
+            }
+            if (cached) {
+                const CancelAtCharge = struct {
+                    fn charge(raw: *anyopaque, _: u64) !void {
+                        const stopped: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+                        stopped.store(true, .release);
+                    }
+                };
+                var stopped = std.atomic.Value(bool).init(false);
+                const token = Token.fromAtomic(&stopped);
+                const budget: Budget = .{ .ptr = &stopped, .charge = CancelAtCharge.charge };
+                const before = provider.calls;
+                if (leased) {
+                    try std.testing.expectError(error.Canceled, loadManyLeased(a, store, &units, token, read, budget, .{ .max_range = 4 << 20 }));
+                } else {
+                    try std.testing.expectError(error.Canceled, loadMany(a, store, &units, token, read, budget, .{ .max_range = 4 << 20 }));
+                }
+                try std.testing.expectEqual(before, provider.calls);
             }
         }
         for (0..2) |pass| {

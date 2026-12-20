@@ -2570,12 +2570,12 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
     // c is outside the text prefix and still contributes to the sum.
     try left.batch(.{ .writes = &.{
         .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":1,\"_embeddings\":{\"vec\":[1,0],\"east\":[1,0]}}" },
-        .{ .key = "b", .value = "{\"body\":\"other\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.25],\"east\":[1,0.25]}}" },
+        .{ .key = "b", .value = "{\"body\":\"quartz\",\"n\":100,\"_embeddings\":{\"vec\":[1,0.25],\"east\":[1,0.25]}}" },
         .{ .key = "c", .value = "{\"body\":\"archive in the long tail\",\"n\":4,\"_embeddings\":{\"vec\":[1,0.1],\"east\":[1,0.1]}}" },
     }, .sync_level = .full_index });
     try right.batch(.{ .writes = &.{
         .{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":2,\"_embeddings\":{\"vec\":[0,1],\"east\":[0,1]}}" },
-        .{ .key = "y", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"vec\":[0.5,1],\"east\":[0.5,1]}}" },
+        .{ .key = "y", .value = "{\"body\":\"quartz\",\"n\":3,\"_embeddings\":{\"vec\":[0.5,1],\"east\":[0.5,1]}}" },
     }, .sync_level = .full_index });
     var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 12, 12, 30 * std.time.ns_per_s);
     defer registry.deinit();
@@ -2696,9 +2696,10 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
     defer background_pins.deinit();
     var multi = background;
     multi.full_text = null;
+    // Use an indexed term for the second list. The English analyzer drops "other".
     multi.full_text_queries = &.{
         .{ .name = "archives", .index_name = "alternate", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
-        .{ .name = "others", .index_name = "text", .query = .{ .match = .{ .field = "body", .text = "other" } } },
+        .{ .name = "minerals", .index_name = "text", .query = .{ .match = .{ .field = "body", .text = "quartz" } } },
     };
     multi.aggregations_json =
         \\{"all":{"type":"significant_terms","field":"body","min_doc_count":3},"matching":{"type":"significant_terms","field":"body","min_doc_count":3,"background_filter":{"match":{"body":"archive"}}}}

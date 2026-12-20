@@ -6748,7 +6748,6 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
         return error.IncompleteDelivery;
     };
     const send = worker.vtable.acknowledge_many_group orelse return error.TimelineDecisionRequired;
-    var rediscovered = false;
     for (0..participants.len + 1) |step| {
         const i = if (step == participants.len) 0 else step;
         pending.* = i;
@@ -6761,12 +6760,11 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
         send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req) catch |err| {
             // Resolve the leader again for just this idempotent seal or
             // retirement. Never repeat BEGIN, a mutation or the decision.
-            // One extra dispatch per transaction, independent of fanout.
+            // Each independently routed step may rediscover its own leader once.
             // Local Raft dispatch returns LeaderUnavailable directly. The
             // routed HTTP handler maps it to GroupLeaderUnavailable.
-            if (rediscovered or !retryStatementDelivery(err)) return err;
+            if (!retryStatementDelivery(err)) return err;
             try allowStatementRediscovery(options);
-            rediscovered = true;
             _ = arena.reset(.free_all);
             try send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req);
         };
@@ -7220,8 +7218,9 @@ fn implementationTests() type {
 
         test "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" {
             const Recorder = struct {
-                order: [5]u64 = @splat(0),
+                order: [6]u64 = @splat(0),
                 unavailable: u8 = 0,
+                other_unavailable: bool = false,
                 leader_error: anyerror = error.GroupLeaderUnavailable,
                 batches: usize = 0,
                 singles: usize = 0,
@@ -7244,6 +7243,10 @@ fn implementationTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.batches < self.order.len) self.order[self.batches] = group;
                     self.batches += 1;
+                    if (group == 9 and self.other_unavailable) {
+                        self.other_unavailable = false;
+                        return self.leader_error;
+                    }
                     if (group == 8 and self.unavailable != 0) {
                         self.unavailable -= 1;
                         return self.leader_error;
@@ -7274,18 +7277,22 @@ fn implementationTests() type {
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, ordered_recorder.order[0..4]);
             var transient = Recorder{ .unavailable = 1 };
             try finishStatementParticipants(transient.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
-            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, &transient.order);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, transient.order[0..transient.batches]);
             try std.testing.expectEqual(10, transient.members);
             try std.testing.expect(!retryStatementDelivery(error.RaftBatchWriteOutcomeUnknown));
             try std.testing.expect(!retryStatementDelivery(error.DecisionConflict));
             try std.testing.expect(!retryStatementDelivery(error.UnexpectedHttpStatus));
             var busy = Recorder{ .unavailable = 1, .leader_error = error.ReadUnavailable };
             try finishStatementParticipants(busy.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
-            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, &busy.order);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, busy.order[0..busy.batches]);
             var local_loss = Recorder{ .unavailable = 1, .leader_error = error.LeaderUnavailable };
             try finishStatementParticipants(local_loss.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
-            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, &local_loss.order);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, local_loss.order[0..local_loss.batches]);
             try std.testing.expectEqual(10, local_loss.members);
+            var separate = Recorder{ .unavailable = 1, .other_unavailable = true, .leader_error = error.ReadUnavailable };
+            try finishStatementParticipants(separate.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 9, 7 }, &separate.order);
+            try std.testing.expectEqual(10, separate.members);
             var offline = Recorder{ .unavailable = 2 };
             try std.testing.expectError(error.GroupLeaderUnavailable, finishStatementParticipants(offline.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending));
             try std.testing.expectEqual(3, offline.batches);

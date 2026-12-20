@@ -112,14 +112,35 @@ fn parse(arena: std.mem.Allocator, req: types.SearchRequest) !Parsed {
     return .{ .documents = documents, .leaves = leaves.items, .specs = specs };
 }
 
-/// The coordinator has admitted the source table. The graph table
-/// authorizer is for foreign targets only, and scan discards those edges
-/// before discovery. A source row predicate would also have to admit the
-/// actual producer documents at this cut, including intermediate hops.
-pub fn validatePinnedScope(req: types.SearchRequest) !void {
-    if (req.authorization_filter_query_json.len != 0 or req.document_authority_mode != .none or
-        req.resolved_doc_filter != null or req.resolved_text_doc_filter != null)
+/// Owner-side authorization must be independent of any membership still
+/// being computed. A single negative traversal can be resolved first.
+pub fn validatePinnedScope(alloc: std.mem.Allocator, req: types.SearchRequest) !void {
+    if (req.document_authority_mode != .none or req.resolved_doc_filter != null or req.resolved_text_doc_filter != null)
         return error.UnsupportedQueryRequest;
+    var temporary = std.heap.ArenaAllocator.init(alloc);
+    defer temporary.deinit();
+    for ([_][]const u8{ req.authorization_filter_query_json, req.exclusion_query_json }, 0..) |json, slot| {
+        if (json.len == 0) continue;
+        const node = std.json.parseFromSliceLeaky(Value, temporary.allocator(), json, .{}) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
+        };
+        if (node != .object) return error.InvalidQueryRequest;
+        try validateIndependent(node, slot == 1, 0);
+    }
+}
+
+fn validateIndependent(node: Value, allow_direct: bool, depth: usize) !void {
+    if (depth > max_depth) return error.InvalidQueryRequest;
+    switch (node) {
+        .array => |array| for (array.items) |item| try validateIndependent(item, false, depth + 1),
+        .object => |object| {
+            if (object.contains("ref")) return error.UnsupportedQueryRequest;
+            if (object.contains("reachable") and (!allow_direct or object.count() != 1))
+                return error.UnsupportedQueryRequest;
+            for (object.values()) |item| try validateIndependent(item, false, depth + 1);
+        },
+        else => {},
+    }
 }
 
 /// The names borrow the caller's arena until owner capture completes.
@@ -152,6 +173,7 @@ fn publish(alloc: std.mem.Allocator, req: *types.SearchRequest, documents: []con
     var list_filters: ?[]types.ListFilter = null;
     for (documents, 0..) |maybe_document, slot| {
         const document = maybe_document orelse continue;
+        if (document.leaves.items.len == 0) continue;
         const encoded = try std.json.Stringify.valueAlloc(alloc, document.root, .{});
         rewrite.new_strings.append(alloc, encoded) catch |err| {
             alloc.free(encoded);
@@ -235,13 +257,14 @@ const retained = local.storage_statement_read_fence.RetainedGraphRead;
 const checkDeadline = local.api_local_query_contract.checkQueryDeadline;
 const Keys = std.StringArrayHashMapUnmanaged(void);
 
-/// The reader owns the statement proof for each group and admits only
-/// authorized producers. Outgoing adjacency follows the captured key route.
+/// The reader owns the statement proof for each group and authorizes
+/// producer and vertex keys at that cut. Outgoing adjacency follows the
+/// captured key route.
 /// Incoming adjacency needs an independent continuation on every owner.
 pub fn resolvePinned(alloc: std.mem.Allocator, graph_reader: anytype, table_name: []const u8, req: *types.SearchRequest) !Rewrite {
     if (!requestHasLeaf(req.*)) return .{};
     try checkDeadline(req.*);
-    try validatePinnedScope(req.*);
+    try validatePinnedScope(alloc, req.*);
     const limits = req.graph_execution_limits;
     try limits.validate();
     var owned_work = local.graph_work_budget.WorkBudget.initWithLimits(limits);
@@ -274,45 +297,102 @@ const Traversal = struct {
     work: *local.graph_work_budget.WorkBudget,
     distinct: local.graph_pattern.DistinctBudget,
 
+    excluded: Keys = .empty,
+    visible: std.StringArrayHashMapUnmanaged(bool) = .empty,
+
     fn run(self: *@This(), reader: anytype) ![]const ?Document {
         const parsed = try parse(self.arena, self.req.*);
         if (parsed.leaves.len == 0) return &.{};
         if (reader.groupCount() == 0) return error.CatalogGenerationChanged;
-        for (parsed.leaves, parsed.specs) |leaf, spec| {
-            try checkDeadline(self.req.*);
-            try self.work.consumeAnchors(spec.start.keys.len);
-            // The insertion order is the breadth-first queue. Seed all
-            // starts before exploring so cycles cannot rediscover a root.
-            var seen: Keys = .empty;
-            defer seen.deinit(self.alloc);
-            for (spec.start.keys) |key| try self.discover(&seen, key);
-            const first = if (spec.include_start) 0 else seen.count();
-            var begin: usize = 0;
-            for (0..spec.max_depth) |_| {
-                const end = seen.count();
-                if (begin == end) break;
-                for (begin..end) |i| {
-                    // Appending neighbors may relocate the map's key array.
-                    const key = seen.keys()[i];
-                    if (spec.direction != .in) try self.scan(reader, spec, key, null, &seen);
-                    if (spec.direction != .out) {
-                        for (0..reader.groupCount()) |group| try self.scan(reader, spec, key, group, &seen);
-                    }
-                }
-                begin = end;
-            }
-            leaf.* = try docIdLeaf(self.arena, seen.keys()[first..]);
+        defer self.excluded.deinit(self.alloc);
+        defer self.visible.deinit(self.alloc);
+        for (self.req.exclude_doc_ids) |key| try self.exclude(key);
+
+        // The only permitted graph-dependent exclusion is a single root
+        // leaf. Resolve it under the immutable owner scope, then prevent
+        // its output from acting as seeds, producers or hops in any list.
+        const negative = if (parsed.documents[1]) |document| document.leaves.items.len != 0 else false;
+        const negative_index = if (parsed.documents[0]) |document| document.leaves.items.len else 0;
+        if (negative) try self.walk(reader, parsed.leaves[negative_index], parsed.specs[negative_index], true);
+        for (parsed.leaves, parsed.specs, 0..) |leaf, spec, index| {
+            if (negative and index == negative_index) continue;
+            try self.walk(reader, leaf, spec, false);
         }
         return parsed.documents;
     }
 
-    fn discover(self: *@This(), seen: *Keys, key: []const u8) !void {
+    fn exclude(self: *@This(), key: []const u8) !void {
+        try checkDeadline(self.req.*);
         if (key.len == 0 or key.len > 65536) return error.InvalidQueryRequest;
-        if (seen.contains(key)) return;
-        try self.work.checkIntermediateStates(seen.count() + 1, graph_query_mod.graph_metric_candidate_limit);
+        try self.excluded.put(self.alloc, key, {});
+        try self.work.checkIntermediateStates(self.excluded.count(), graph_query_mod.graph_metric_candidate_limit);
+    }
+
+    fn walk(self: *@This(), reader: anytype, leaf: *Value, spec: Spec, negative: bool) !void {
+        try checkDeadline(self.req.*);
+        try self.work.consumeAnchors(spec.start.keys.len);
+        self.visible.clearRetainingCapacity();
+        // The insertion order is the breadth-first queue. Seed all
+        // starts before exploring so cycles cannot rediscover a root.
+        var seen: Keys = .empty;
+        defer seen.deinit(self.alloc);
+        for (spec.start.keys) |key| try self.stage(key);
+        try self.authorize(reader, 0);
+        for (spec.start.keys) |key| try self.discover(&seen, key);
+        const first = if (spec.include_start) 0 else seen.count();
+        var begin: usize = 0;
+        for (0..spec.max_depth) |_| {
+            const end = seen.count();
+            if (begin == end) break;
+            for (begin..end) |i| {
+                // Appending neighbors may relocate the map's key array.
+                const key = seen.keys()[i];
+                if (spec.direction != .in) try self.scan(reader, spec, key, null, &seen);
+                if (spec.direction != .out) {
+                    for (0..reader.groupCount()) |group| try self.scan(reader, spec, key, group, &seen);
+                }
+            }
+            begin = end;
+        }
+        const keys = seen.keys()[first..];
+        leaf.* = try docIdLeaf(self.arena, keys);
+        if (negative) for (keys) |key| try self.exclude(key);
+    }
+
+    // Cache both decisions per traversal. Denied vertices and producer
+    // probes consume the same work and retained-memory budgets as hops.
+    fn stage(self: *@This(), key: []const u8) !void {
+        try checkDeadline(self.req.*);
+        if (key.len == 0 or key.len > 65536) return error.InvalidQueryRequest;
+        if (self.excluded.contains(key) or self.visible.contains(key)) return;
+        try self.work.checkIntermediateStates(self.visible.count() + 1, graph_query_mod.graph_metric_candidate_limit);
         try self.work.consumeNode();
         try self.distinct.consume(.{ .table = self.table, .key = key });
-        try seen.put(self.alloc, try self.arena.dupe(u8, key), {});
+        try self.visible.put(self.alloc, try self.arena.dupe(u8, key), false);
+    }
+
+    fn authorize(self: *@This(), reader: anytype, begin: usize) !void {
+        const keys = self.visible.keys();
+        var start = begin;
+        while (start < keys.len) {
+            try checkDeadline(self.req.*);
+            var end = start;
+            var bytes: usize = 0;
+            while (end < keys.len and end - start < 256 and bytes + keys[end].len <= 256 * 1024) : (end += 1)
+                bytes += keys[end].len;
+            const decisions = try reader.authorizeGraphKeys(self.alloc, keys[start..end]);
+            defer self.alloc.free(decisions);
+            try checkDeadline(self.req.*);
+            if (decisions.len != end - start) return error.InvalidRemoteResponse;
+            @memcpy(self.visible.values()[start..end], decisions);
+            start = end;
+        }
+    }
+
+    fn discover(self: *@This(), seen: *Keys, key: []const u8) !void {
+        const index = self.visible.getIndex(key) orelse return;
+        if (!self.visible.values()[index]) return;
+        try seen.put(self.alloc, self.visible.keys()[index], {});
     }
 
     fn scan(self: *@This(), reader: anytype, spec: Spec, key: []const u8, incoming_group: ?usize, seen: *Keys) !void {
@@ -353,10 +433,14 @@ const Traversal = struct {
             try self.work.consumeEdgeBytes(page.owned_bytes);
             const producers = result.owner_documents orelse return error.SqlStatementSnapshotRequired;
             if (producers.len != page.edges.len) return error.InvalidRemoteResponse;
-            for (page.edges, producers) |edge, owners| {
+            const begin = self.visible.count();
+            const local_edges = try self.alloc.alloc(bool, page.edges.len);
+            defer self.alloc.free(local_edges);
+            @memset(local_edges, false);
+            const outgoing = incoming_group == null;
+            for (page.edges, producers, local_edges) |edge, owners, *is_local| {
                 if (owners.len == 0 or edge.edge_type.len == 0) return error.InvalidRemoteResponse;
                 for (owners) |owner| if (owner.len == 0) return error.InvalidRemoteResponse;
-                const outgoing = incoming_group == null;
                 if (!std.mem.eql(u8, key, if (outgoing) edge.source else edge.target)) return error.InvalidRemoteResponse;
                 const allowed = for (spec.edge_types) |kind| {
                     if (std.mem.eql(u8, edge.edge_type, kind)) break true;
@@ -367,6 +451,18 @@ const Traversal = struct {
                 const source = try scratch.table(edge.metadata, "source_table");
                 const target = try scratch.table(edge.metadata, "target_table");
                 if (!local.graph_metadata_tables.inlineEndpointsAreLocal(source, target, self.table)) continue;
+                is_local.* = true;
+                for (owners) |owner| try self.stage(owner);
+                try self.stage(if (outgoing) edge.target else edge.source);
+            }
+            try self.authorize(reader, begin);
+            for (page.edges, producers, local_edges) |edge, owners, is_local| {
+                if (!is_local) continue;
+                // An edge may have several producing documents, independent
+                // of either endpoint. At least one must be visible.
+                for (owners) |owner| {
+                    if (self.visible.get(owner) orelse false) break;
+                } else continue;
                 try self.discover(seen, if (outgoing) edge.target else edge.source);
             }
             const next = page.next_cursor orelse break;
@@ -422,12 +518,25 @@ pub const ConsumerTests = struct {
         const Reader = struct {
             calls: usize = 0,
             drift: bool = false,
+            denied: []const u8 = "",
+            malformed: bool = false,
+            pub fn authorizeGraphKeys(self: *@This(), a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+                if (self.malformed) return a.alloc(bool, 0);
+                const decisions = try a.alloc(bool, keys.len);
+                errdefer a.free(decisions);
+                for (keys, decisions) |key, *decision| {
+                    try std.testing.expect(!std.mem.eql(u8, key, "hidden"));
+                    decision.* = !std.mem.eql(u8, self.denied, key);
+                }
+                return decisions;
+            }
             pub fn groupCount(_: *@This()) usize {
                 return 2;
             }
             fn one(a: std.mem.Allocator, from: []const u8, to: []const u8, metadata: []const u8) !retained.Page {
                 var edges = [_]retained.graph.Edge{.{ .source = from, .target = to, .edge_type = "R", .weight = 1, .metadata = metadata, .created_at = 1, .updated_at = 1 }};
-                var owners = [_][]u8{@constCast(from)};
+                const producer: []const u8 = if (std.mem.eql(u8, to, "c") or std.mem.eql(u8, from, "x")) "p" else from;
+                var owners = [_][]u8{@constCast(producer)};
                 var groups = [_][][]u8{&owners};
                 const borrowed: retained.Page = .{
                     .proof = .{ .source_sequence = 5, .source_graph_sequence = 4, .applied_sequence = 4, .config_hash = 1, .graph_generation = 1, .reverse_generation = 1, .owner_generation = 1, .ownership_fingerprint = 1, .ttl_read_at_ns = 1 },
@@ -506,10 +615,84 @@ pub const ConsumerTests = struct {
         try std.testing.expectEqualStrings(req.filter_query_json, same_table.filter_query_json);
         try std.testing.expectEqualStrings(req.exclusion_query_json, same_table.exclusion_query_json);
 
+        // Seed rejection prevents any adjacency probes. A hidden hop
+        // or a hidden producer prevents c from revealing descendant d.
+        var scoped: types.SearchRequest = .{
+            .filter_query_json = original.filter_query_json,
+            .authorization_filter_query_json =
+            \\{"term":{"tenant":"restricted"}}
+            ,
+            .exclusion_query_json =
+            \\{"doc_id":["blocked"]}
+            ,
+        };
+        var pending = scoped;
+        var prepared = try reserveScope(a, &pending);
+        defer prepared.deinit(a);
+        try std.testing.expectEqualStrings(scoped.authorization_filter_query_json, pending.authorization_filter_query_json);
+        try std.testing.expectEqualStrings(scoped.exclusion_query_json, pending.exclusion_query_json);
+        for ([_][]const u8{ "a", "c", "p" }) |denied| {
+            var gated = Reader{ .denied = denied };
+            var probe = scoped;
+            var filtered = try resolvePinned(a, &gated, "docs", &probe);
+            defer filtered.deinit(a);
+            if (std.mem.eql(u8, denied, "a")) {
+                try std.testing.expectEqual(0, gated.calls);
+                try std.testing.expectEqualStrings(
+                    \\{"bool":{"must":[{"match_none":{}}]}}
+                , probe.filter_query_json);
+            } else {
+                try std.testing.expectEqual(3, gated.calls);
+                try std.testing.expectEqualStrings(
+                    \\{"bool":{"must":[{"doc_id":["b"]}]}}
+                , probe.filter_query_json);
+            }
+        }
+        var incoming = original;
+        var no_producer = Reader{ .denied = "p" };
+        var filtered_incoming = try resolvePinned(a, &no_producer, "docs", &incoming);
+        defer filtered_incoming.deinit(a);
+        try std.testing.expectEqualStrings(
+            \\{"doc_id":["z"]}
+        , incoming.exclusion_query_json);
+
+        var negative = scoped;
+        negative.exclusion_query_json =
+            \\{"reachable":{"index":"g","start":{"keys":["c"]},"include_start":true}}
+        ;
+        var excluded = try resolvePinned(a, &reader, "docs", &negative);
+        defer excluded.deinit(a);
+        try std.testing.expectEqualStrings(
+            \\{"doc_id":["c","d"]}
+        , negative.exclusion_query_json);
+        try std.testing.expectEqualStrings(
+            \\{"bool":{"must":[{"doc_id":["b"]}]}}
+        , negative.filter_query_json);
+
+        var hard = scoped;
+        hard.exclude_doc_ids = &.{"p"};
+        var explicit = try resolvePinned(a, &reader, "docs", &hard);
+        defer explicit.deinit(a);
+        try std.testing.expectEqualStrings(negative.filter_query_json, hard.filter_query_json);
+
         const calls = reader.calls;
-        var scoped = original;
-        scoped.graph_table_read_authorizer = same_table.graph_table_read_authorizer;
-        scoped.authorization_filter_query_json = "{\"term\":{\"tenant\":\"restricted\"}}";
+        var malformed = Reader{ .malformed = true };
+        try std.testing.expectError(error.InvalidRemoteResponse, resolvePinned(a, &malformed, "docs", &scoped));
+        try std.testing.expectEqual(0, malformed.calls);
+        for ([_][]const u8{
+            \\{"ref":"pending"}
+            ,
+            \\{"bool":{"must_not":[{"reachable":{"index":"g","start":{"keys":["a"]}}}]}}
+            ,
+        }) |unsupported| {
+            var probe = scoped;
+            probe.exclusion_query_json = unsupported;
+            try std.testing.expectError(error.UnsupportedQueryRequest, resolvePinned(a, &reader, "docs", &probe));
+            probe = scoped;
+            probe.authorization_filter_query_json = unsupported;
+            try std.testing.expectError(error.UnsupportedQueryRequest, resolvePinned(a, &reader, "docs", &probe));
+        }
+        scoped.authorization_filter_query_json = original.exclusion_query_json;
         try std.testing.expectError(error.UnsupportedQueryRequest, resolvePinned(a, &reader, "docs", &scoped));
         try std.testing.expectEqual(calls, reader.calls);
         try std.testing.expectEqualStrings(original.filter_query_json, scoped.filter_query_json);

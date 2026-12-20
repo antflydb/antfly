@@ -104,6 +104,8 @@ pub const Owner = struct {
         read: ?Native.RankedRead = null,
         executing: bool = false,
         scope_pending: bool = false,
+        connection: u128,
+        graph_keys_started: bool = false,
 
         fn start(self: *@This()) !Native.RankedRead {
             if (self.scope_pending) return error.RetainedReadSequenceMismatch;
@@ -161,7 +163,7 @@ pub const Owner = struct {
         const alloc = self.registry.alloc;
         const value = try alloc.create(Ranked);
         errdefer alloc.destroy(value);
-        value.* = .{ .alloc = alloc, .budget = .{ .backing = alloc, .limit = 16 << 20 }, .table = undefined, .body = undefined, .query = undefined, .scope_pending = reserve_scope };
+        value.* = .{ .alloc = alloc, .budget = .{ .backing = alloc, .limit = 16 << 20 }, .table = undefined, .body = undefined, .query = undefined, .scope_pending = reserve_scope, .connection = connection };
         const a = value.budget.allocator();
         value.table = try a.dupe(u8, table);
         errdefer a.free(value.table);
@@ -202,7 +204,7 @@ pub const Owner = struct {
         var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
-        if (value.executing or value.read == null) return error.RetainedReadSequenceMismatch;
+        if (value.executing or value.graph_keys_started or value.read == null) return error.RetainedReadSequenceMismatch;
         const read = &value.read.?;
         try read.validate();
         const aligned = try read.alignReserved();
@@ -233,6 +235,36 @@ pub const Owner = struct {
         if (!value.scope_pending) value.executing = true;
         try read.validate();
         try lease.validate(time.monotonicNs());
+    }
+
+    pub fn validateGraphKeys(keys: []const []const u8) !void {
+        if (keys.len == 0 or keys.len > 256) return error.InvalidRetainedReadQuery;
+        var remaining: usize = 256 * 1024;
+        for (keys) |key| {
+            if (key.len == 0 or key.len > remaining) return error.InvalidRetainedReadQuery;
+            remaining -= key.len;
+        }
+    }
+
+    pub fn authorizeRankedGraphKeys(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, connection: u128, a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+        try validateGraphKeys(keys);
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        if (connection == 0 or value.connection != connection) return error.RetainedReadScopeChanged;
+        if (!value.scope_pending or value.executing or value.read == null) return error.RetainedReadSequenceMismatch;
+        // Every subsequent batch and the eventual bind must use this exact
+        // alignment. A failed authorization leaves the pin unusable.
+        value.graph_keys_started = true;
+        errdefer value.executing = true;
+        const read = value.read.?;
+        try read.validate();
+        const allowed = try read.authorizeGraphKeys(a, keys);
+        errdefer a.free(allowed);
+        if (allowed.len != keys.len) return error.InvalidRetainedReadResponse;
+        try read.validate();
+        try lease.validate(time.monotonicNs());
+        return allowed;
     }
 
     pub fn bindRankedScope(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, resolved: RankedScope) !void {
@@ -678,11 +710,17 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("needle", input.request.full_text.?.match.text);
                     self.ranked_token = input.request.cancellation.?;
                     try std.testing.expect(self.ranked_token.ptr != self.capture_token.ptr);
-                    return .{ .ptr = self, .vtable = &.{ .bind_scope = bindScope, .align_reserved = changePolicyDuringPoll, .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
+                    return .{ .ptr = self, .vtable = &.{ .bind_scope = bindScope, .authorize_graph_keys = authorizeGraphKeys, .align_reserved = changePolicyDuringPoll, .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
                 }
                 fn temporal(ptr: *anyopaque, a: std.mem.Allocator, _: ?[]const u8) ![]u8 {
                     try validateRankedFixture(ptr);
                     return a.dupe(u8, "[]");
+                }
+                fn authorizeGraphKeys(ptr: *anyopaque, a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+                    try validateRankedFixture(ptr);
+                    const allowed = try a.alloc(bool, keys.len);
+                    for (keys, allowed) |key, *decision| decision.* = std.mem.eql(u8, key, "allowed");
+                    return allowed;
                 }
                 fn bindScope(ptr: *anyopaque, req: types.SearchRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -914,6 +952,22 @@ fn consumerTests() type {
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.rankedStats(scope, token, a, 0));
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.rankedSearch(scope, token, a, &.{&.{}}));
                 try std.testing.expectError(error.RetainedReadScopeChanged, owner.bindRankedScope(revoked, token, resolved));
+                const keys: []const []const u8 = &.{ "hidden", "allowed", "hidden" };
+                const connection = remote.client.connection;
+                try std.testing.expectError(error.RetainedReadScopeChanged, owner.authorizeRankedGraphKeys(revoked, token, connection, a, keys));
+                try std.testing.expectError(error.RetainedReadScopeChanged, owner.authorizeRankedGraphKeys(scope, token, connection ^ 1, a, keys));
+                const excessive: [257][]const u8 = @splat("x");
+                try std.testing.expectError(error.InvalidRetainedReadQuery, remote.authorizeGraphKeys(a, &excessive));
+                const large = try a.alloc(u8, 256 * 1024);
+                defer a.free(large);
+                try std.testing.expectError(error.InvalidRetainedReadQuery, Owner.validateGraphKeys(&.{ large, "x" }));
+                for (0..2) |_| {
+                    const allowed = try remote.authorizeGraphKeys(a, keys);
+                    defer a.free(allowed);
+                    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, allowed);
+                    try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.alignRanked(scope, token));
+                    try std.testing.expectError(error.RetainedReadSequenceMismatch, remote.alignReserved());
+                }
                 try remote.bindScope(.{
                     .filter_query_json = resolved.filter_query_json,
                     .exclusion_query_json = resolved.exclusion_query_json,
@@ -923,6 +977,8 @@ fn consumerTests() type {
                 });
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, remote.bindScope(.{}));
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.bindRankedScope(scope, token, resolved));
+                try std.testing.expectError(error.RetainedReadSequenceMismatch, remote.authorizeGraphKeys(a, keys));
+                try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.authorizeRankedGraphKeys(scope, token, connection, a, keys));
                 try std.testing.expectEqual(1, fixture.binds);
                 var observed = try remote.component(a, 0);
                 defer observed.deinit();

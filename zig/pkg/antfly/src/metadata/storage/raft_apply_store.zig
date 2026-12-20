@@ -36131,9 +36131,10 @@ pub const RaftApplyStore = struct {
         defer txn.abort();
         const view = system_catalog_storage.View{ .alloc = a, .txn = &txn, .group_id = group, .meta = try system_catalog_storage.readMeta(a, &txn, group) };
         try scan.validate();
-        // The isolated qualification selector is restricted to default.public.
-        // A production worker advances at most one entry at each level per turn.
-        if (prefix == null) {
+        // A revision-zero catalog synthesizes default.public even after its
+        // resume key. Select that namespace directly until the first DDL.
+        // The isolated qualification selector also stays in default.public.
+        if (prefix == null and view.meta.revision != 0) {
             if (scan.advance_database) {
                 const databases = try view.childrenPage(.database, 0, 1, "", scan.database.after());
                 if (databases.len == 0) {
@@ -36164,6 +36165,35 @@ pub const RaftApplyStore = struct {
         }
         const bindings = try view.childrenPage(.table, scan.namespace.id, 1, prefix orelse "", scan.table.after());
         try budget.checkpoint();
+        // Merge at most one legacy listing row with the first binding. The
+        // same exclusive name cursor covers both indexes, and a binding wins
+        // equal names. Never interpret a physical alias as a second target.
+        legacy: {
+            if (scan.database.id != system_catalog.default_database_id or scan.namespace.id != system_catalog.default_namespace_id) break :legacy;
+            const base = try legacyListingPrefix(a, group);
+            const lower = try std.mem.concat(a, u8, &.{ base, prefix orelse "" });
+            const after = if (scan.table.after()) |name| try std.mem.concat(a, u8, &.{ base, name }) else lower;
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            var row = try cursor.seekAtOrAfter(if (std.mem.lessThan(u8, after, lower)) lower else after);
+            if (row) |kv| {
+                if (scan.table.id != 0 and std.mem.eql(u8, kv.key, after)) row = try cursor.next();
+            }
+            const kv = row orelse break :legacy;
+            if (!std.mem.startsWith(u8, kv.key, lower)) break :legacy;
+            const name = kv.key[base.len..];
+            if (bindings.len != 0 and !std.mem.lessThan(u8, name, bindings[0].name)) break :legacy;
+            if (kv.value.len != 8) return error.InvalidDerivedCatalogIndex;
+            const id = std.mem.readInt(u64, kv.value[0..8], .little);
+            if (id == 0) return error.InvalidDerivedCatalogIndex;
+            try scan.table.set(.{ .kind = .table, .id = id, .name = name });
+            if (try view.byId(.table, id) != null or try view.bindingForStorage(scan.table.name()) != null) return null;
+            var buf: [160]u8 = undefined;
+            const bytes = try txn.get(try tableKeyForGroup(&buf, group, id));
+            _ = try routingIdentity(bytes, id, scan.table.name());
+            try budget.checkpoint();
+            return try scan.candidate();
+        }
         if (bindings.len == 0) {
             scan.table = .{};
             scan.advance_namespace = true;
@@ -77877,6 +77907,69 @@ test "metadata raft apply store statement frontier activation scan resumes acros
         try std.testing.expectEqualDeep(expected[0], candidate);
         try std.testing.expect(try store.nextActivationCandidate(scratch.allocator(), group, "hourly_", &scan, .{}) == null);
     }
+}
+
+test "metadata raft apply store statement frontier activation merges legacy literals and catalog aliases across restart" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/activation-legacy", .{tmp.sub_path});
+    defer a.free(root);
+    const group: u64 = 21;
+    const long = &@as([255]u8, @splat('z'));
+    var scan: RaftApplyStore.ActivationScan = .{};
+    {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        {
+            var txn = try store.store.beginWriteTxn();
+            errdefer txn.abort();
+            for ([_][]const u8{ "1legacy", "docs table", "physical", "tail" }, 10..) |name, id| {
+                const encoded = try encodeTableRecord(a, .{ .table_id = id, .name = name });
+                defer a.free(encoded);
+                var buf: [160]u8 = undefined;
+                try txn.put(try tableKeyForGroup(&buf, group, id), encoded);
+            }
+            try txn.commit();
+        }
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        // A catalog with no revision still has resolvable physical tables.
+        const first = (try store.nextActivationCandidate(scratch.allocator(), group, null, &scan, .{})).?;
+        try std.testing.expectEqualStrings("1legacy", first.target.table);
+        try std.testing.expectEqual(@as(u64, 10), first.id);
+        var ddl = try store.store.beginWriteTxn();
+        errdefer ddl.abort();
+        try system_catalog_storage.importState(a, &ddl, group, .{ .revision = 1, .next_id = 14, .resources = &.{
+            .{ .kind = .table, .id = 12, .parent_id = 2, .name = "sales.events", .storage_name = "physical" },
+            .{ .kind = .table, .id = 13, .parent_id = 2, .name = long, .storage_name = "tail" },
+        } });
+        try ddl.commit();
+    }
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    for ([_][]const u8{ "docs table", "sales.events", long }, 11..) |name, id| {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const candidate = (try store.nextActivationCandidate(scratch.allocator(), group, null, &scan, .{})).?;
+        try std.testing.expectEqualStrings(name, candidate.target.table);
+        try std.testing.expectEqual(@as(u64, id), candidate.id);
+        const bytes = try std.json.Stringify.valueAlloc(a, scan, .{});
+        defer a.free(bytes);
+        if (name.len <= system_catalog.max_name_bytes) {
+            const OldPosition = struct { id: u64, bytes: [system_catalog.max_name_bytes]u8, len: usize };
+            const legacy = try std.json.parseFromSlice(OldPosition, a, try std.json.Stringify.valueAlloc(scratch.allocator(), scan.table, .{}), .{});
+            defer legacy.deinit();
+            try std.testing.expectEqualStrings(name, legacy.value.bytes[0..legacy.value.len]);
+        }
+        const parsed = try std.json.parseFromSlice(RaftApplyStore.ActivationScan, a, bytes, .{});
+        defer parsed.deinit();
+        scan = parsed.value;
+        try std.testing.expectEqualStrings(name, (try scan.candidate()).target.table);
+    }
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    try std.testing.expect(try store.nextActivationCandidate(scratch.allocator(), group, null, &scan, .{}) == null);
 }
 
 test "system catalog legacy and missing point reads have catalog-independent allocation" {

@@ -43,7 +43,7 @@ def documents(version):
     rows = {
         ROOT: {"allows": [selected[version], DECOY, *candidates]},
         DENIED: {"body": "needle"},
-        DECOY: {"body": "unrelated"},
+        DECOY: {"body": "unrelated", "allows": [DENIED]},
     }
     for i, key in enumerate(candidates):
         rows[key] = {"body": "needle", "version": version}
@@ -189,3 +189,31 @@ def test_hourly_ranked_reachable_replacements(replicated_cluster):
                 # Replay the racing statement's token through another node.
                 committed, floor = read(1, bound)
                 assert committed == version, (version, committed, windows)
+
+        # The only two-hop path to DENIED crosses a non-matching member.
+        # Applying the exclusion only to final hits would leak that target.
+        traversal = membership(ROOT, "out", "allow")
+        traversal["reachable"]["max_depth"] = 2
+        direct = {f"80:candidate:{i}" for i in range(ROUNDS + 1)}
+        direct.add(f"ff:selected:{ROUNDS}")
+        for node, excluded, expected in (
+            (1, [], direct | {DENIED}),
+            (2, [DECOY], direct),
+            (1, [ROOT], set()),
+        ):
+            payload = dict(text, filter_query=traversal)
+            payload["consistency"] = {
+                "mode": "at_least",
+                "minimum_revision_token": floor[0],
+            }
+            if excluded:
+                payload["exclusion_query"] = {"doc_id": {"ids": excluded}}
+            response = reads.post(urls[node] + "/query", json=payload, timeout=60)
+            assert activated_read(response, len(groups)) == "active", response.text[
+                :512
+            ]
+            body = response.json()
+            result = body.get("responses", [body])[0]
+            assert int(result["profile"]["statement_read_time"]) >= floor[1]
+            assert result["hits"]["total"]["value"] == len(expected), result
+            assert {hit["_id"] for hit in result["hits"]["hits"]} == expected, result

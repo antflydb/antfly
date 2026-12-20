@@ -540,7 +540,9 @@ pub const RoutingGeneration = struct {
     refs: std.atomic.Value(usize) = .init(1),
     alloc: std.mem.Allocator,
     indexed: RoutingSession,
-    frontiers: []@import("search_cohort.zig").Frontier = &.{},
+    // Legacy physical alignment is isolated to unactivated tables. Once
+    // every table is on the timeline, the generation owns no witness state.
+    legacy_frontiers: std.AutoHashMapUnmanaged(u64, @import("search_cohort.zig").Frontier) = .empty,
 
     pub fn create(alloc: std.mem.Allocator, snapshot: metadata_api.CatalogRoutingSnapshot, budget: RoutingBudget) !*RoutingGeneration {
         return createProjected(alloc, snapshot, budget, .compact);
@@ -562,8 +564,16 @@ pub const RoutingGeneration = struct {
         };
         self.indexed = try RoutingSession.initOwned(alloc, emptyCatalogSource(), owned, false, budget);
         errdefer self.indexed.deinit();
-        self.frontiers = try alloc.alloc(@import("search_cohort.zig").Frontier, self.indexed.snapshot.value.tables.len);
-        @memset(self.frontiers, @import("search_cohort.zig").Frontier.init(alloc));
+        const tables = self.indexed.snapshot.value.tables;
+        var count: usize = 0;
+        for (tables) |table| count += @intFromBool(table.statement_timeline == null);
+        if (count != 0) {
+            try self.legacy_frontiers.ensureTotalCapacity(alloc, std.math.cast(u32, count) orelse return error.OutOfMemory);
+            for (tables) |table| {
+                if (table.statement_timeline != null) continue;
+                self.legacy_frontiers.putAssumeCapacity(table.table_id, @import("search_cohort.zig").Frontier.init(alloc));
+            }
+        }
         return self;
     }
 
@@ -581,8 +591,9 @@ pub const RoutingGeneration = struct {
         std.debug.assert(previous > 0);
         if (previous != 1) return;
         const alloc = self.alloc;
-        for (self.frontiers) |*frontier| frontier.deinit();
-        alloc.free(self.frontiers);
+        var legacy = self.legacy_frontiers.valueIterator();
+        while (legacy.next()) |frontier| frontier.deinit();
+        self.legacy_frontiers.deinit(alloc);
         self.indexed.deinit();
         alloc.destroy(self);
     }
@@ -636,6 +647,11 @@ test "retained read client search cohort completion probes preserve each activat
     };
     const generation = try RoutingGeneration.create(std.testing.allocator, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
     defer generation.release();
+    try std.testing.expectEqual(0, generation.legacy_frontiers.capacity());
+    generation.retain();
+    var session = generation.session(std.testing.allocator, emptyCatalogSource(), false);
+    defer session.deinit();
+    try std.testing.expect(session.rankedFrontier(7) == null);
     for (ranges) |range| {
         const fence = try generation.indexed.fenceForGroup(7, range.group_id, .{});
         try fence.validate();
@@ -922,9 +938,7 @@ pub const RoutingSession = struct {
     // Keep mutable state separate from the copyable routing projection.
     pub fn rankedFrontier(self: *const RoutingSession, table_id: u64) ?*@import("search_cohort.zig").Frontier {
         const generation = self.generation orelse return null;
-        const index = self.table_id_indexes.get(table_id) orelse return null;
-        if (index >= generation.frontiers.len) return null;
-        return &generation.frontiers[index];
+        return generation.legacy_frontiers.getPtr(table_id);
     }
 
     pub fn tableRanges(self: *const RoutingSession, table_id: u64) []const *const metadata_table_manager.RangeRecord {

@@ -12182,7 +12182,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             const retained = try alloc.create(RoutedRankedRead);
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
-            return native.wrapLocal(retained, &.{ .bind_scope = RoutedRankedRead.bind, .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
+            return native.wrapLocal(retained, &.{ .authorize_graph_keys = RoutedRankedRead.authorize, .bind_scope = RoutedRankedRead.bind, .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
         }
 
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
@@ -12344,6 +12344,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try self.check();
             try self.native.validate();
+        }
+        fn authorize(raw: *anyopaque, a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try validate(raw);
+            const allowed = try self.native.authorizeGraphKeys(a, keys);
+            errdefer a.free(allowed);
+            try validate(raw);
+            return allowed;
         }
         fn bind(raw: *anyopaque, req: db_types.SearchRequest) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));

@@ -3387,6 +3387,22 @@ pub fn encodeQueryRequestWithOptions(
     include_aggregations: bool,
     preserve_projection: bool,
 ) ![]u8 {
+    return encodeOwnerQuery(alloc, req, include_aggregations, preserve_projection, false);
+}
+
+/// A graph owner must check access to intermediate vertices before the
+/// coordinator can finish constructing the user's filter.
+pub fn encodeRankedGraphRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
+    return encodeOwnerQuery(a, req, true, true, true);
+}
+
+fn encodeOwnerQuery(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    include_aggregations: bool,
+    preserve_projection: bool,
+    graph_authority: bool,
+) ![]u8 {
     // Native key visibility and tie ordering are caller-owned callbacks.
     // A remote owner cannot reconstruct either from a JSON request.
     if (req.native_key_predicate != null or req.native_text_tie_rank != null or
@@ -3598,7 +3614,7 @@ pub fn encodeQueryRequestWithOptions(
     try appendFilterWireField(alloc, &out, &first, "_filter_predicate", "_filter_query_json", req.filter_query_json, req.parsed_filter, req.doc_filter_bindings.len > 0);
     // Exact paging can verify a principal's stored predicate on the owner.
     // Carry the policy separately so it can be evaluated before user filters.
-    if (hasPrincipalScopedValueVerification(req)) {
+    if ((graph_authority and req.authorization_filter_query_json.len != 0) or hasPrincipalScopedValueVerification(req)) {
         try appendJsonFieldString(alloc, &out, &first, "_authorization_filter_query_json", req.authorization_filter_query_json);
     }
     try appendFilterWireField(alloc, &out, &first, "_exclusion_predicate", "_exclusion_query_json", req.exclusion_query_json, req.parsed_exclusion, req.doc_filter_bindings.len > 0);
@@ -7957,7 +7973,7 @@ pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
     return req.limit != 0 and !req.count_only and req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
         (req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) and
         req.search_after.len == 0 and req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
-        req.return_mode == .parent and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
+        (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
         req.highlight == null and supportsPrimaryRowFilters(req) and req.query == .match_all and
         (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
         req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and
@@ -7972,6 +7988,11 @@ test "local query contract recognizes an ID ordered graph-only statement across 
     );
     defer parsed.deinit(a);
     try std.testing.expect(primaryMembershipPage(parsed.req));
+    var modes = parsed.req;
+    modes.return_mode = .member;
+    try std.testing.expect(primaryMembershipPage(modes));
+    modes.return_mode = .unit;
+    try std.testing.expect(!primaryMembershipPage(modes));
     var reservation = parsed.req;
     reservation.filter_query_json = "{\"match_none\":{}}";
     reservation.parsed_filter = null;

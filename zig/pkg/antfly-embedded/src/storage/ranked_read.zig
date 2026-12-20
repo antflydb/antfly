@@ -80,9 +80,15 @@ pub const Read = struct {
         temporal: *const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8,
         release: *const fn (*anyopaque) void,
         background: ?*const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8 = null,
+        authorize_graph_keys: ?*const fn (*anyopaque, Allocator, []const []const u8) anyerror![]bool = null,
         bind_scope: ?*const fn (*anyopaque, types.SearchRequest) anyerror!void = null,
     };
     const Abi = callbacks.Boundary(VTable);
+
+    pub fn authorizeGraphKeys(self: Read, a: Allocator, keys: []const []const u8) ![]bool {
+        const check = self.vtable.authorize_graph_keys orelse return error.UnsupportedQueryRequest;
+        return Abi.call("authorize_graph_keys", self.boundary_dispatch, check, .{ self.ptr, a, keys });
+    }
 
     pub fn bindScope(self: Read, req: types.SearchRequest) !void {
         const bind = self.vtable.bind_scope orelse return error.UnsupportedQueryRequest;
@@ -141,6 +147,10 @@ pub const Read = struct {
                 if (comptime !@hasDecl(DB.RankedStatement, "alignReserved")) return null;
                 if (!try pin.alignReserved()) return null;
                 return pin.identity();
+            }
+            fn authorize(raw: *anyopaque, alloc: Allocator, keys: []const []const u8) ![]bool {
+                if (comptime !@hasDecl(DB.RankedStatement, "authorizeGraphKeys")) return error.UnsupportedQueryRequest;
+                return from(raw).pin.authorizeGraphKeys(alloc, keys);
             }
             fn bind(raw: *anyopaque, req: types.SearchRequest) !void {
                 if (comptime !@hasDecl(DB.RankedStatement, "bindScope")) return error.UnsupportedQueryRequest;
@@ -202,7 +212,7 @@ pub const Read = struct {
         return .{
             .ptr = owner,
             .reserved = if (@hasDecl(DB.RankedStatement, "canAlign")) owner.pin.canAlign() else false,
-            .vtable = &.{ .bind_scope = Owner.bind, .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
+            .vtable = &.{ .authorize_graph_keys = Owner.authorize, .bind_scope = Owner.bind, .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,

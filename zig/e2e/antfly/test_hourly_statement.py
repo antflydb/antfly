@@ -325,6 +325,59 @@ def percentile_99_ms(samples):
     raise AssertionError("no completed requests")
 
 
+def statement_phase_bins(lines):
+    # Pair events by statement and ordinal. A scan uses its own start
+    # clock per shard. Ignore truncated captures and abandoned attempts.
+    pattern = re.compile(
+        r"statement_phase id=(\d+) phase=(\w+) shard=(\d+) elapsed_ms=(\d+)"
+    )
+    starts = {
+        "acquire": "pinned",
+        "execute": "executed",
+        "scan": "scanned",
+        "release": "released",
+    }
+    pending = {}
+    bins = {phase: Counter() for phase in starts}
+    for line in lines:
+        match = pattern.search(line)
+        if not match:
+            continue
+        ident, phase, shard, elapsed = match.groups()
+        elapsed = int(elapsed)
+        if phase in starts:
+            pending[ident, starts[phase], shard] = phase, elapsed
+            continue
+        previous = pending.pop((ident, phase, shard), None)
+        if previous and elapsed >= previous[1]:
+            bins[previous[0]][elapsed - previous[1]] += 1
+        if phase == "released":
+            for end in starts.values():
+                pending.pop((ident, end, shard), None)
+    return bins
+
+
+def test_hourly_interleaved_phase_timings():
+    def event(i, phase, ms):
+        return f"statement_phase id={i} phase={phase} shard=0 elapsed_ms={ms}"
+
+    bins = statement_phase_bins(
+        [
+            event(1, "acquire", 1),
+            event(2, "acquire", 3),
+            event(2, "pinned", 21),
+            event(1, "pinned", 8),
+            event(3, "acquire", 0),
+            event(3, "released", 10),
+            event(3, "pinned", 11),
+            event(1, "release", 22),
+            event(1, "released", 23),
+        ]
+    )
+    assert bins["acquire"] == {7: 1, 18: 1}
+    assert bins["release"] == {1: 1}
+
+
 def test_hourly_latency_bins():
     assert percentile_99_ms({50: 1, 2: 98, 4: 1}) == 4
     assert percentile_99_ms({13: 1}) == 13
@@ -486,6 +539,14 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 dict(probes),
             )
             if state == "active":
+                if probes["http_503"] or probes["query_503"]:
+                    # The diagnostic tail is correlated with setup only. It
+                    # may include background tasks, so report names separately
+                    # from the actual probe counts without assigning causality.
+                    names = re.findall(
+                        r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
+                    )
+                    print("hourly setup error names", Counter(names).most_common(8))
                 print(
                     f"hourly activated shards={shards} seconds={now - started:.3f}"
                     f" probes={dict(probes)}",
@@ -990,6 +1051,17 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         assert sum(counts.values()) > 0
         results.update(counts)
         latency.update(times)
+    # Read only the local fixture's diagnostic stream after timing ends.
+    if os.getenv("ANTFLY_STATEMENT_PHASES"):
+        path = getattr(getattr(api, "_server", None), "data_log_path", None)
+        if path and path.is_file():
+            with path.open(errors="replace") as stream:
+                for phase, samples in statement_phase_bins(stream).items():
+                    if samples:
+                        print(
+                            f"hourly phase={phase} samples={sum(samples.values())} "
+                            f"p99_ms={percentile_99_ms(samples)} max_ms={max(samples)}"
+                        )
     for (route, forced), bins in sorted(by_route.items()):
         print(
             f"hourly route={route} forced_scan={forced} reads={sum(bins.values())} "

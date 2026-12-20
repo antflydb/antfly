@@ -3725,7 +3725,7 @@ pub const ProvisionedTableReadSource = struct {
             self.held = null;
         }
         fn validate(raw: *anyopaque) !void {
-            try get(raw).held.?.validate();
+            try Client.validateRankedAdmission(get(raw).held.?);
         }
 
         fn pin(raw: *anyopaque, a: std.mem.Allocator, fence: sc.Fence) !sc.Reader(RoutedRankedPin) {
@@ -3959,12 +3959,15 @@ pub const ProvisionedTableReadSource = struct {
                 // A local-only capability must never issue remote tokens.
                 if (self.local_read_source) |local| if (local.standalone_statement_owner and !local.remote_statement_fences_safe)
                     return error.SqlStatementSnapshotRequired;
-                if (encoded == null) encoded = try local_query_contract.encodeQueryRequestWithOptions(a, req, true, true);
+                if (encoded == null) encoded = if (state.graph_indexes.len != 0)
+                    try local_query_contract.encodeRankedGraphRequest(a, req)
+                else
+                    try local_query_contract.encodeQueryRequestWithOptions(a, req, true, true);
                 state.encoded = encoded.?;
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.statement_timeline == null and prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
     }
 
     fn acquireLocalRankedCohort(
@@ -6101,7 +6104,7 @@ pub const ProvisionedTableReadSource = struct {
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
             (req.field_projection_json.len != 0 and !query_contract.fieldProjectionStorageEligible(req)) or
             req.include_stored != (req.include_all_fields or req.fields.len != 0 or req.field_projection_json.len != 0)) return null;
-        const reachable = span.group_ids.len > 1 and try distributed_reachable.hasPredicate(alloc, req);
+        const reachable = try distributed_reachable.hasPredicate(alloc, req);
         var temporary = std.heap.ArenaAllocator.init(alloc);
         defer temporary.deinit();
         const scratch = temporary.allocator();
@@ -6114,7 +6117,7 @@ pub const ProvisionedTableReadSource = struct {
         if (reachable) {
             // A graph edge can have a different producer from either
             // endpoint. A result-row filter alone cannot authorize traversal.
-            try distributed_reachable.validatePinnedScope(req);
+            try distributed_reachable.validatePinnedScope(alloc, req);
             if (req.native_query_cut != null or req.remote_snapshot != null) return error.UnsupportedQueryRequest;
             // Only the coordinator can authorize a foreign target. Traversal
             // is confined to this table and the owner never follows edges.
@@ -6301,7 +6304,8 @@ pub const ProvisionedTableReadSource = struct {
         try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, routed.catalog, table_name, group_ids.len);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
-        const pinned_reachable = group_ids.len > 1 and try distributed_reachable.hasPredicate(alloc, req);
+        const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
+        const pinned_reachable = (routed_statement or group_ids.len > 1) and try distributed_reachable.hasPredicate(alloc, req);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         try rejectPreRerankHitGraph(req);
@@ -6309,7 +6313,6 @@ pub const ProvisionedTableReadSource = struct {
             try requireStatementRoute(alloc, req, &routing_session, table_name, &prepared, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)));
         // A single routed owner still crosses the storage boundary. Use
         // the same proof and delivery validation as a multi-group read.
-        const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
         if (pinned_reachable and !prepared.full_ranked_span) return error.UnsupportedQueryRequest;
         if ((routed_statement or group_ids.len > 1 or req.hasDistributedFloor() or statementRelations(req)) and prepared.full_ranked_span) {
             prepared.allow_recovery = permitsPublishedCut(req, consistency);
@@ -9209,7 +9212,7 @@ pub const HostedProvisionedTableReadSource = struct {
         }
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
-        const pinned_reachable = group_ids.len > 1 and try distributed_reachable.hasPredicate(alloc, req);
+        const pinned_reachable = try distributed_reachable.hasPredicate(alloc, req);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
@@ -11618,6 +11621,47 @@ const RankedGraphReader = struct {
 
     pub fn groupCount(self: *@This()) usize {
         return self.ranges.len;
+    }
+
+    /// Route each vertex and producer by its own captured key range.
+    /// A graph page may reference keys owned by several ranked readers.
+    pub fn authorizeGraphKeys(self: *@This(), a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+        if (keys.len > 256) return error.InvalidQueryRequest;
+        const result = try a.alloc(bool, keys.len);
+        errdefer a.free(result);
+        const groups = try a.alloc(u64, keys.len);
+        defer a.free(groups);
+        var bytes: usize = 0;
+        for (keys, groups) |key, *group| {
+            if (key.len == 0 or key.len > 65536 or key.len > 256 * 1024 - bytes) return error.InvalidQueryRequest;
+            bytes += key.len;
+            group.* = table_catalog.resolveGroupForKeyFromRanges(self.ranges, key) orelse return error.CatalogGenerationChanged;
+        }
+        const batch = try a.alloc([]const u8, keys.len);
+        defer a.free(batch);
+        const positions = try a.alloc(usize, keys.len);
+        defer a.free(positions);
+        for (groups, 0..) |group, first| {
+            if (std.mem.indexOfScalar(u64, groups[0..first], group) != null) continue;
+            var count: usize = 0;
+            for (first..keys.len) |i| {
+                if (groups[i] != group) continue;
+                batch[count] = keys[i];
+                positions[count] = i;
+                count += 1;
+            }
+            const pin = try self.pins.reader(group);
+            if (pin.graph == null) return error.SqlStatementSnapshotRequired;
+            try checkQueryDeadline(pin.request);
+            const decisions = try switch (pin.owner) {
+                .local => |owner_read| owner_read.authorizeGraphKeys(a, batch[0..count]),
+                .remote => |*owner_read| owner_read.authorizeGraphKeys(a, batch[0..count]),
+            };
+            defer a.free(decisions);
+            if (decisions.len != count) return error.InvalidRemoteResponse;
+            for (decisions, positions[0..count]) |visible, i| result[i] = visible;
+        }
+        return result;
     }
 
     pub fn page(self: *@This(), a: std.mem.Allocator, request: retained_graph_read.Request) !retained_graph_read.Page {
@@ -35252,7 +35296,7 @@ fn implementationTests() type {
                                         const expected: []const u8 = switch (row.object.get("n").?.integer) {
                                             1 => "archive",
                                             2 => "archive archive",
-                                            3 => "other",
+                                            3 => "quartz",
                                             4 => "archive in the long tail",
                                             else => return error.MixedHybridPage,
                                         };

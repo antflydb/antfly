@@ -62359,10 +62359,50 @@ pub const DB = struct {
         scope: ?doc_set.ResolvedDocFilter = null,
         list_scopes: []doc_set.ResolvedDocFilter = &.{},
 
+        graph_authority: ?doc_set.ResolvedDocFilter = null,
         scope_bound: bool = false,
         scope_used: bool = false,
 
         const BindingMap = std.StringHashMapUnmanaged(OrdinalPredicate);
+
+        /// Materialize only mandatory visibility and static exclusions.
+        /// User predicates still contain empty graph reservations here.
+        pub fn authorizeGraphKeys(statement: *@This(), a: Allocator, keys: []const []const u8) ![]bool {
+            try statement.validateCurrent();
+            if (statement.scope_bound or statement.scope_used or statement.scope != null) return error.RetainedReadSequenceMismatch;
+            if (keys.len == 0 or keys.len > 256) return error.InvalidQueryRequest;
+            var remaining: usize = 256 * 1024;
+            for (keys) |key| {
+                if (key.len == 0 or key.len > remaining) return error.InvalidQueryRequest;
+                remaining -= key.len;
+            }
+            const reader = &statement.reader;
+            const req = reader.request;
+            if (statement.graph_authority == null) {
+                if (statement.constraints.len != 0 or statement.temporal != null or req.document_authority_mode != .none or
+                    req.resolved_doc_filter != null or req.resolved_text_doc_filter != null) return error.UnsupportedQueryRequest;
+                var access = req;
+                access.filter_query_json = req.authorization_filter_query_json;
+                access.filter_doc_ids_positive = false;
+                access.filter_doc_ids = &.{};
+                access.parsed_filter = null;
+                access.parsed_filters = null;
+                access.doc_filter_bindings = &.{};
+                const source = if (reader.source != null and (reader.peers.len == 0 or hasBackgroundAnchor(req))) reader.primaryReader() else null;
+                statement.graph_authority = try resolveFilter(statement.arena.allocator(), reader.db, &reader.txn, access, reader.generation, reader.needs_visibility, source, statement.owner_range, true, &.{});
+            }
+            const filter = &statement.graph_authority.?;
+            const allowed = try a.alloc(bool, keys.len);
+            errdefer a.free(allowed);
+            for (keys, allowed) |key, *visible| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                visible.* = false;
+                const ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &reader.txn, key) orelse continue;
+                visible.* = filter.include.containsOrdinal(ordinal) and !filter.exclude.containsOrdinal(ordinal);
+            }
+            try statement.validateCurrent();
+            return allowed;
+        }
 
         /// The caller owns the rewrite only through this call. Copy its four
         /// predicate slots, never the caller's authority, deadline or plan.
@@ -62406,6 +62446,8 @@ pub const DB = struct {
 
         fn beginScopeUse(statement: *@This()) !void {
             try statement.validateCurrent();
+            if (!statement.scope_bound and statement.reader.request.authorization_filter_query_json.len != 0)
+                return error.RetainedReadSequenceMismatch;
             statement.scope_used = true;
         }
 
@@ -62494,7 +62536,7 @@ pub const DB = struct {
 
         pub fn canAlign(statement: *const @This()) bool {
             const reader = &statement.reader;
-            if (statement.scope_bound or statement.scope_used or reader.publication == null or reader.reservation == null or reader.asset != null or
+            if (statement.graph_authority != null or statement.scope_bound or statement.scope_used or reader.publication == null or reader.reservation == null or reader.asset != null or
                 reader.parent_source != null or statement.vectors.len != statement.reserved_vectors.len or statement.scope != null) return false;
             for (reader.peers) |peer| if (peer.reservation == null or peer.target != reader.target) return false;
             return true;
@@ -62601,7 +62643,7 @@ pub const DB = struct {
 
         fn predicateSource(reader: ?*TextStatement) !*db_query_search.PinnedTextSource {
             const primary = reader orelse return error.UnsupportedQueryRequest;
-            if (primary.asset == null) return &primary.source.?;
+            if (primary.asset == null) return if (primary.source) |*source| source else error.UnsupportedQueryRequest;
             if (primary.parent_source) |*parent| return parent;
             return error.UnsupportedQueryRequest;
         }
@@ -62819,6 +62861,10 @@ pub const DB = struct {
             var filter: doc_set.ResolvedDocFilter = .{};
             filter.exclude = try exclusions(arena, db, txn, request, generation, needs_visibility, bounds);
             if (keys) filter.include = try resolveScope(arena, request, txn, request.filter_doc_ids);
+            if (bound and request.authorization_filter_query_json.len != 0 and !std.mem.eql(u8, filter_json, request.authorization_filter_query_json)) {
+                const authority = try predicateOrdinals(arena, txn, request, reader, request.authorization_filter_query_json, true, &.{});
+                try authority.constrain(arena, &filter);
+            }
             if (request.exclude_doc_ids.len != 0) {
                 const negative = try resolveScope(arena, request, txn, request.exclude_doc_ids);
                 filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &negative) orelse return error.UnsupportedQueryRequest;
@@ -63019,7 +63065,7 @@ pub const DB = struct {
             visibility.filter_text = null;
             visibility.exclusion_query_json = "";
             visibility.exclusion_text = null;
-            const scope = ordinal_scope orelse try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range, false, &BindingMap.empty);
+            const scope = ordinal_scope orelse try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, &BindingMap.empty);
             const Scan = struct {
                 pin: *RankedStatement,
                 filter: doc_set.ResolvedDocFilter,
@@ -63760,6 +63806,10 @@ pub const DB = struct {
             shape.filter_text = null;
             shape.exclusion_text = null;
         }
+        // A fenced scope can carry authority independently of the graph
+        // placeholder. Keep the real predicate on the owner request. Only
+        // normalize the capability probe, never the executing reader.
+        if (fence != null and constraints == null) shape.authorization_filter_query_json = "";
         if (snapshotDenseRequestBlocker(shape)) |field| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked blocking_field={s}", .{field});
             return error.UnsupportedQueryRequest;
@@ -184705,6 +184755,31 @@ test "storage.db snapshot admission sees idle closes on cached text and dense pu
             defer page.result.deinit();
             try std.testing.expectEqual(1, page.result.hits.len);
             try std.testing.expectEqualStrings("a", page.result.hits[0].id);
+        }
+        {
+            var allowed = try Harness.capture(&db, req);
+            defer allowed.deinit();
+            const mask = try allowed.authorizeGraphKeys(a, &.{ "a", "missing" });
+            defer a.free(mask);
+            try std.testing.expectEqualSlices(bool, &.{ true, false }, mask);
+            try std.testing.expect(!allowed.canAlign());
+            try allowed.bindScope(.{});
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, allowed.authorizeGraphKeys(a, &.{"a"}));
+        }
+        if (!vector) {
+            var restricted = req;
+            restricted.authorization_filter_query_json = "{\"doc_id\":[\"other\"]}";
+            var denied = try Harness.capture(&db, restricted);
+            defer denied.deinit();
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, denied.searchShard(a, &.{&.{}}));
+            const mask = try denied.authorizeGraphKeys(a, &.{"a"});
+            defer a.free(mask);
+            try std.testing.expect(!mask[0]);
+            // Even an empty final rewrite cannot remove mandatory access.
+            try denied.bindScope(.{});
+            var page = try denied.searchShard(a, &.{&.{}});
+            defer page.result.deinit();
+            try std.testing.expectEqual(0, page.result.hits.len);
         }
         {
             var excluded = try Harness.capture(&db, req);

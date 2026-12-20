@@ -39,7 +39,7 @@ fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), st
         .admit, .admit_graph, .capture, .ranked_prepare, .ranked_fence, .ranked_pin, .validate, .snapshot, .open => error.ReadUnavailable,
         // These operations can run after query evaluation/row delivery. A
         // negative reply never authorizes replay of an advanced cursor.
-        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align, .ranked_placement, .ranked_background, .ranked_bind_scope => null,
+        .open_snapshot, .open_frozen, .next, .normalize, .range_proofs, .close, .cancel, .renew_snapshot, .graph_page, .graph_snapshot, .graph_invoke, .graph_open, .ranked_stats, .ranked_search, .ranked_temporal, .ranked_validate, .ranked_align, .ranked_placement, .ranked_background, .ranked_bind_scope, .ranked_graph_keys => null,
     };
 }
 
@@ -154,6 +154,8 @@ pub const Client = struct {
         placement_supported: bool = false,
         background_supported: bool = false,
         scope_pending: bool = false,
+        graph_keys_supported: bool = false,
+        graph_keys_started: bool = false,
         window_capability: u64 = 0,
         reserved: bool = false,
         cancelled: ?@import("antfly_cancellation").CancellationToken = null,
@@ -194,6 +196,7 @@ pub const Client = struct {
             client.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
             if (reserve_scope and parsed.value.sequence & rpc.ranked_scope_capability == 0) return error.UnsupportedQueryRequest;
             value.scope_pending = reserve_scope;
+            value.graph_keys_supported = parsed.value.sequence & rpc.ranked_graph_keys_capability != 0;
             value.placement_supported = (parsed.value.sequence & rpc.ranked_placement_capability) != 0;
             value.window_capability = parsed.value.sequence & rpc.ranked_window_capability;
             value.background_supported = (parsed.value.sequence & rpc.ranked_background_capability) != 0;
@@ -228,6 +231,7 @@ pub const Client = struct {
         }
 
         pub fn alignReserved(self: *@This()) !bool {
+            if (self.graph_keys_started) return error.RetainedReadSequenceMismatch;
             if (!self.reserved) return false;
             const c = self.client;
             var response = try self.invoke(c.alloc, .{ .operation = .ranked_align, .schema_version = c.schema_version, .token = c.token });
@@ -282,6 +286,27 @@ pub const Client = struct {
             var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
             if (parsed.value.busy or parsed.value.token != null) return error.InvalidRetainedReadResponse;
+        }
+
+        pub fn authorizeGraphKeys(self: *@This(), a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+            if (!self.pinned or !self.scope_pending) return error.RetainedReadSequenceMismatch;
+            if (!self.graph_keys_supported) return error.UnsupportedQueryRequest;
+            try @import("retained_read_owner.zig").Owner.validateGraphKeys(keys);
+            const c = self.client;
+            self.graph_keys_started = true;
+            errdefer c.poisoned.store(true, .release);
+            var response = try self.invoke(a, .{ .operation = .ranked_graph_keys, .schema_version = c.schema_version, .token = c.token, .connection = c.connection, .ranked_graph_keys = keys });
+            defer response.deinit(a);
+            // Bound parsing independently of the large ranked page allowance.
+            if (response.body.len > 4096) return error.InvalidRetainedReadResponse;
+            var parsed = std.json.parseFromSlice(rpc.GraphDecisions, a, response.body, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidRetainedReadResponse,
+            };
+            defer parsed.deinit();
+            if (!std.meta.eql(c.token, parsed.value.token) or parsed.value.allowed.len != keys.len)
+                return error.InvalidRetainedReadResponse;
+            return a.dupe(bool, parsed.value.allowed);
         }
 
         pub fn bindScope(self: *@This(), req: types.SearchRequest) !void {
@@ -416,6 +441,12 @@ pub const Client = struct {
     }
 
     fn callUntil(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken, deadline: u64, dispatched: ?*bool) !http.HttpResponse {
+        return self.callInPhase(a, request, token, deadline, dispatched, .ordinary);
+    }
+
+    const CallPhase = enum { ordinary, ranked_admission };
+
+    fn callInPhase(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken, deadline: u64, dispatched: ?*bool, phase: CallPhase) !http.HttpResponse {
         var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
         if (self.poisoned.load(.acquire) and !cleanup) return error.RetainedReadRestartRequired;
@@ -512,9 +543,11 @@ pub const Client = struct {
             const acknowledged = std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value);
             // A stale route invalidates the entire admission attempt. The
             // caller must unwind every owner and resolve a new topology.
-            // Never restart an evaluation, validation or cursor operation.
+            // Only the pre-execution fence check may restart validation.
+            // Evaluation, delivery and retained cursors stay terminal.
             if (response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "TopologyChanged")) {
                 switch (request.operation) {
+                    .validate => if (phase == .ranked_admission) return error.TopologyChanged,
                     .admit, .ranked_prepare, .ranked_fence, .ranked_pin => return error.TopologyChanged,
                     else => {},
                 }
@@ -529,6 +562,15 @@ pub const Client = struct {
             }
         };
         return response;
+    }
+
+    /// Called only while all acquisition fences are still held.
+    pub fn validateRankedAdmission(fence: reads.StatementReadFence) !void {
+        if (fence.vtable.validate != &Client.validate) return fence.validate();
+        const self: *Client = @ptrCast(@alignCast(fence.ptr));
+        const request: rpc.Request = .{ .operation = .validate, .schema_version = self.schema_version, .token = self.token };
+        var response = try self.callInPhase(self.alloc, request, self.fence_cancellation, self.rpcDeadline(request), null, .ranked_admission);
+        defer response.deinit(self.alloc);
     }
 
     pub fn validate(ptr: *anyopaque) !void {
@@ -775,6 +817,40 @@ fn consumerTests() type {
     const root = @import("antfly_source_root");
     if (@hasDecl(root, "implementation_tests_only") and root.implementation_tests_only) return struct {};
     return struct {
+        test "retained read client rejects graph decisions from another pin or with a missing key" {
+            const Peer = struct {
+                reply: rpc.GraphDecisions,
+                calls: usize = 0,
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    const body = try std.json.Stringify.valueAlloc(a, self.reply, .{});
+                    errdefer a.free(body);
+                    const headers = try a.alloc(http.Header, 1);
+                    errdefer a.free(headers);
+                    const name = try a.dupe(u8, metadata.catalog_route_fence_ack_header);
+                    errdefer a.free(name);
+                    headers[0] = .{ .name = name, .value = try a.dupe(u8, metadata.catalog_route_fence_ack_value) };
+                    return .{ .status = 200, .body = body, .headers = headers };
+                }
+            };
+            const a = std.testing.allocator;
+            const token: registry.Token = .{ .incarnation = 7, .sequence = 2, .slot = 0 };
+            for ([_]bool{ false, true }) |wrong_pin| {
+                var peer: Peer = .{ .reply = .{ .token = token, .allowed = if (wrong_pin) &.{ true, true } else &.{true} } };
+                if (wrong_pin) peer.reply.token.sequence += 1;
+                var client: Client = .{ .alloc = a, .executor = .{ .ptr = &peer, .vtable = &.{ .execute = Peer.execute } }, .uri = @constCast("http://peer"), .route = @constCast("route"), .schema_version = 5, .deadline_ns = std.math.maxInt(u64), .token = token, .connection = 1 };
+                var remote = Client.Ranked{ .client = &client, .proof = undefined, .pinned = true, .scope_pending = true };
+                const keys: []const []const u8 = &.{ "a", "b" };
+                try std.testing.expectError(error.UnsupportedQueryRequest, remote.authorizeGraphKeys(a, keys));
+                try std.testing.expectEqual(0, peer.calls);
+                remote.graph_keys_supported = true;
+                try std.testing.expectError(error.InvalidRetainedReadResponse, remote.authorizeGraphKeys(a, keys));
+                try std.testing.expectError(error.RetainedReadRestartRequired, remote.authorizeGraphKeys(a, keys));
+                try std.testing.expectEqual(1, peer.calls);
+            }
+        }
+
         test "retained read client admission retries require an exact unpublished owner rejection" {
             const Operation = @FieldType(rpc.Request, "operation");
             for (std.meta.tags(Operation)) |operation| {
@@ -1094,7 +1170,7 @@ fn consumerTests() type {
                     return .{ .status = self.status, .body = try alloc.dupe(u8, self.body), .headers = headers };
                 }
             };
-            const Case = struct { operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, expected: anyerror = error.RetainedReadRestartRequired };
+            const Case = struct { phase: Client.CallPhase = .ordinary, operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, expected: anyerror = error.RetainedReadRestartRequired };
             for ([_]Case{
                 .{ .expected = error.RelationalCheckViolation },
                 .{ .body = "UniqueConstraintViolation", .expected = error.UniqueConstraintViolation },
@@ -1116,6 +1192,9 @@ fn consumerTests() type {
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .ack = false },
                 .{ .operation = .ranked_pin, .status = 409, .body = "TopologyChanged" },
+                .{ .operation = .validate, .status = 503, .body = "TopologyChanged" },
+                .{ .operation = .validate, .phase = .ranked_admission, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
+                .{ .operation = .validate, .phase = .ranked_admission, .status = 503, .body = "TopologyChanged", .ack = false },
                 .{ .operation = .ranked_validate, .status = 503, .body = "TopologyChanged" },
                 .{ .operation = .ranked_temporal, .status = 503, .body = "TopologyChanged" },
 
@@ -1139,19 +1218,20 @@ fn consumerTests() type {
                 defer client.destroy();
                 client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
                 const request: rpc.Request = .{ .operation = case.operation, .schema_version = 5, .token = client.token };
-                try std.testing.expectError(case.expected, client.call(request));
+                try std.testing.expectError(case.expected, client.callInPhase(alloc, request, null, client.rpcDeadline(request), null, case.phase));
                 try std.testing.expect(client.poisoned.load(.acquire));
                 try std.testing.expectError(error.RetainedReadRestartRequired, client.call(request));
                 try std.testing.expectEqual(@as(usize, 1), fixture.calls);
             }
         }
 
-        test "retained read client requires exact text acknowledgement before rows and cancels ignored predicates" {
+        test "retained read client requires exact text acknowledgement before rows and closes only the rejected cursor" {
             const Fixture = struct {
                 mode: u8,
                 opens: usize = 0,
                 pages: usize = 0,
                 cancels: usize = 0,
+                closes: usize = 0,
                 fn execute(raw: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     var parsed = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
@@ -1168,7 +1248,10 @@ fn consumerTests() type {
                         },
                         .next => self.pages += 1,
                         .cancel => self.cancels += 1,
-                        .close => {},
+                        .close => {
+                            try std.testing.expectEqual(reply.token.?, parsed.value.token.?);
+                            self.closes += 1;
+                        },
                         else => return error.TestUnexpectedResult,
                     }
                     const body = try std.json.Stringify.valueAlloc(a, reply, .{});
@@ -1195,7 +1278,10 @@ fn consumerTests() type {
                 } else try std.testing.expectError(error.UnsupportedSqlExecution, client.openKind(a, "", "", opts, .open, ""));
                 try std.testing.expectEqual(@as(usize, 1), source.opens);
                 try std.testing.expectEqual(@as(usize, 0), source.pages);
-                try std.testing.expectEqual(@as(usize, if (mode == 2) 0 else 1), source.cancels);
+                try std.testing.expectEqual(@as(usize, 0), source.cancels);
+                // A known cursor closes on failed verification or on normal
+                // view release. Neither operation tears down its siblings.
+                try std.testing.expectEqual(@as(usize, 1), source.closes);
             }
         }
 

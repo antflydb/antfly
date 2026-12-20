@@ -447,11 +447,36 @@ pub const ActivationCandidate = struct { id: u64, target: system_catalog.Target 
 pub const ActivationScan = struct {
     pub const Position = struct {
         id: u64 = 0,
-        bytes: [system_catalog.max_name_bytes]u8 = @splat(0),
+        bytes: [255]u8 = @splat(0),
         len: usize = 0,
 
+        // Keep the original fixed-width projection for existing cursors.
+        // Only a long literal table name needs the optional suffix.
+        const head = system_catalog.max_name_bytes;
+        const Wire = struct {
+            id: u64,
+            bytes: [head]u8,
+            len: usize,
+            suffix: ?[255 - head]u8 = null,
+        };
+
+        pub fn jsonStringify(self: @This(), writer: anytype) !void {
+            const first = self.bytes[0..head].*;
+            if (self.len <= head) return writer.write(.{ .id = self.id, .bytes = first, .len = self.len });
+            try writer.write(Wire{ .id = self.id, .bytes = first, .len = self.len, .suffix = self.bytes[head..].* });
+        }
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+            const wire = try std.json.innerParse(Wire, allocator, source, options);
+            var pos: @This() = .{ .id = wire.id, .len = wire.len };
+            if (pos.len > pos.bytes.len or (pos.len > head) != (wire.suffix != null)) return error.UnexpectedToken;
+            pos.bytes[0..head].* = wire.bytes;
+            if (wire.suffix) |suffix| pos.bytes[head..].* = suffix;
+            return pos;
+        }
+
         pub fn set(self: *@This(), resource: system_catalog.Resource) !void {
-            try system_catalog.validateName(resource.name);
+            if (resource.kind == .table) try system_catalog.validateTableName(resource.name) else try system_catalog.validateName(resource.name);
             self.bytes = @splat(0);
             @memcpy(self.bytes[0..resource.name.len], resource.name);
             self.len = resource.name.len;
@@ -472,9 +497,11 @@ pub const ActivationScan = struct {
     advance_namespace: bool = true,
 
     pub fn validate(self: *const ActivationScan) !void {
-        inline for (.{ self.database, self.namespace, self.table }) |pos| {
+        inline for (.{ self.database, self.namespace, self.table }, 0..) |pos, i| {
             if (pos.len > pos.bytes.len or (pos.id == 0) != (pos.len == 0)) return error.InvalidCatalogName;
-            if (pos.len != 0) try system_catalog.validateName(pos.name());
+            if (pos.len != 0) {
+                if (i == 2) try system_catalog.validateTableName(pos.name()) else try system_catalog.validateName(pos.name());
+            }
         }
     }
 

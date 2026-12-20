@@ -82,8 +82,7 @@ const TokenBridge = struct {
     token: Cancellation,
     fn cancelled(raw: *const anyopaque) bool {
         const self: *const TokenBridge = @ptrCast(@alignCast(raw));
-        self.token.check() catch return true;
-        return false;
+        return self.token.isCancelled();
     }
     fn object(self: *const TokenBridge) objectstore.CancellationToken {
         return .{ .ptr = self, .is_cancelled_fn = cancelled };
@@ -789,6 +788,7 @@ pub const Repository = struct {
         if (!try lease_file.tryLock(io, .shared)) return error.QueryCandidateBudgetExceeded;
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ physical, "query-cut.json" }), max_manifest_bytes);
         const manifest = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
+        try control.token().check();
         const reader = try port.remote_storage.Reader.createLinkedWithExecutor(self.a, executor, root, physical, manifest.files, lease_file, control);
         return reader.lease();
     }
@@ -1190,13 +1190,16 @@ pub const Repository = struct {
     fn checkpointObject(self: *Repository, key_: []const u8, limit: usize, cancellation: Cancellation) !?objectstore.GetResult {
         try cancellation.check();
         const bridge: TokenBridge = .{ .token = cancellation };
-        return self.store.opened.client.getObject(self.store.opened.bucket, key_, .{ .skip_metadata_probe = true, .max_response_bytes = limit, .cancellation = bridge.object() }) catch |err| {
+        var result = self.store.opened.client.getObject(self.store.opened.bucket, key_, .{ .skip_metadata_probe = true, .max_response_bytes = limit, .cancellation = bridge.object() }) catch |err| {
             try cancellation.check();
             return switch (err) {
                 error.ObjectNotFound, error.NotFound, error.FileNotFound, error.NoSuchKey, error.ResponseTooLarge => null,
                 else => err,
             };
         };
+        errdefer result.deinit(self.store.opened.client.allocator);
+        try cancellation.check();
+        return result;
     }
     fn checkpointExtent(self: *Repository, a: A, io: std.Io, namespace: Namespace, digest: [32]u8, expected_domain: [32]u8, expires: u64, source: local.storage_db_native_backup_seal.File, needed_until: u64, cancellation: Cancellation) !?[]const Ref {
         if (source.size > max_generation_bytes) return error.QueryCandidateBudgetExceeded;
@@ -1693,6 +1696,7 @@ pub const Repository = struct {
         const reader = try port.remote_storage.Reader.createWithExecutor(self.a, executor, root, manifest.files, .{ .ptr = self, .read = readChunk }, control);
         errdefer reader.release();
         reader.checkpoint_reference = try std.json.Stringify.valueAlloc(reader.arena.allocator(), port.CheckpointReference{ .authority = expected_domain, .namespace = namespace, .sequence = manifest.sequence, .files = reader.files }, .{});
+        try control.token().check();
         return reader.lease();
     }
     fn recover(raw: *anyopaque, executor: port.Executor, root: []const u8, request: cut.Request, namespace: Namespace, cancellation: Cancellation) !void {
@@ -1741,6 +1745,7 @@ pub const Repository = struct {
         const restored_bytes = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fmt.allocPrint(a, "{s}/query-cut.json", .{staging}), max_manifest_bytes);
         const restored = try std.json.parseFromSliceLeaky(cut.Manifest, a, restored_bytes, .{});
         for (restored.files) |file| {
+            try cancellation.check();
             const remote = for (manifest.files) |candidate| {
                 if (std.mem.eql(u8, candidate.path, file.path) and candidate.size == file.size) break candidate;
             } else return error.CatalogGenerationChanged;
@@ -1755,6 +1760,7 @@ pub const Repository = struct {
             // only after the replacement seal has passed validation.
             try self.publishCheckpoint(a, namespace, horizon, digest, encoded, cancellation);
         }
+        try cancellation.check();
         try std.Io.Dir.rename(.cwd(), staging, .cwd(), root, io);
         if (std.fs.path.dirname(root)) |parent| try fs.syncDirPortable(io, parent);
     }
@@ -3129,6 +3135,42 @@ test "external lake native checkpoint misses overlap adjacent epochs and drain b
     try std.testing.expectEqual(@as(usize, 2), fixture.started.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), fixture.peak.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), fixture.active.load(.acquire));
+}
+
+test "external lake native checkpoint transport polls separately from fallible deadline checks" {
+    const a = std.testing.allocator;
+    var directory = try local.common_test_directory.TestDirectory.init("native-checkpoint-late-deadline");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    const Fixture = struct {
+        checks: usize = 0,
+        returned: bool = false,
+        fn poll(_: *const anyopaque) bool {
+            return false;
+        }
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.returned) return error.DeadlineExceeded;
+        }
+        fn get(raw: *anyopaque, alloc: A, _: []const u8, _: []const u8, options: objectstore.GetOptions) !objectstore.GetResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try options.cancellation.?.check();
+            try std.testing.expectEqual(1, self.checks);
+            self.returned = true;
+            return .{ .body = try alloc.dupe(u8, "late"), .metadata = .{ .bucket = &.{}, .key = &.{}, .content_length = 4 } };
+        }
+    };
+    var fixture: Fixture = .{};
+    const original = repository.store.opened.client;
+    defer repository.store.opened.client = original;
+    var vtable = original.vtable.*;
+    vtable.get_object = Fixture.get;
+    repository.store.opened.client = .{ .allocator = a, .ptr = &fixture, .vtable = &vtable };
+    const token: Cancellation = .{ .ptr = &fixture, .is_cancelled_fn = Fixture.poll, .check_fn = Fixture.check };
+    try std.testing.expectError(error.DeadlineExceeded, repository.checkpointObject("checkpoint", 64, token));
+    try std.testing.expectEqual(2, fixture.checks);
 }
 
 test "external lake native checkpoint hints bound stalls preserve cancellation and reject terminal errors" {

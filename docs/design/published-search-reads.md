@@ -45,12 +45,48 @@ and the actual leader path. Keep the gate open until both pass.
 
 | Capability | Implementation | Qualification required |
 |---|---|---|
-| Activation and recovery | Durable freeze roster, participant recovery, ordered backup controls and automatic catalog selection implemented on main. | Cursor wrap, owner replacement and restore passed focused checks. Verify legacy discovery, delayed backup rejection, migration and recovery through replacement before default activation. |
-| Query coverage | Routed graph and ranked readers share the owner fence. Ordered primary membership, Boolean complements, vote thresholds and multi-text hybrid backgrounds await qualification. Per-list scopes and named bindings are implemented. Producer ACL traversal and secondary reads remain open. | Compile and test owner RPC, mixed local and remote traversal, revocation, stale graph coverage, hybrid backgrounds and Lake replacement. |
-| Availability | Preserve acknowledged pre-execution Backpressured across RPC. Release the failed pin before bounded reacquisition. | Repeat all split cases with zero failed post-publication reads. Never replay a delivered page or a mutation. |
+| Activation and recovery | Durable freeze roster, participant recovery, ordered backup controls and automatic catalog selection implemented on main. | Cursor wrap, owner replacement and restore passed focused checks. Legacy discovery passed restart tests. Independent follower redispatch passed the acknowledgment suite. Verify automatic migration, delayed backup rejection and replacement before default activation. |
+| Query coverage | Routed graph and ranked readers share the owner fence. Ordered primary membership, Boolean complements, vote thresholds and multi-text hybrid backgrounds await qualification. Per-list scopes and named bindings are implemented. Owner checks for seeds, intermediate vertices and edge producers passed traversal tests. Secondary reads remain open. | Compile and test owner RPC, mixed local and remote traversal, revocation, stale graph coverage, hybrid backgrounds and Lake replacement. |
+| Availability | Preserve acknowledged pre-execution Backpressured and stale ranked acquisition fences across RPC. Release the failed pin before bounded reacquisition. | Repeat all split cases with zero failed post-publication reads. Never replay a delivered page or a mutation. |
 | Lifetime | Repository deadlines and lock cancellation implemented. Renewal uses request-local deadlines and sticky loss. Page and retired-file pressure now feed admission. Verify physical accounting. | Prove reclamation, stable budgets, and progress under slow and canceled requests. |
 | Public semantics | Logical minimum and retained-reader paths exist. Audit remaining engine coverage and expiration. | Cross-table token rejection, current authorization and accurate coverage and freshness at delivery. |
 | Release | Normal builds still disable activation. | Complete main, then backport, independently qualify v0.3.x and cut the RC. |
+
+The next main change treats the authenticated owner predicate as
+independent of graph membership. Owners resolve seeds, producers and
+intermediate vertices in batches against the pinned primary transaction.
+They reject result execution before binding an authorized scope and
+intersect the original permission mask with rewritten predicates. A
+failed renewal cannot revive an expired reader. Only an acknowledged
+topology change during acquisition permits restarting the cohort.
+
+Focused verification passed all 25 storage admission tests after the
+independent permission test exposed a capability check that rejected
+the owner predicate. The preceding run passed the 52 retained-reader,
+five traversal and admission, 292 query contract and four ordered
+acknowledgment tests. Requalify the combined server under automatic
+migration, including exclusion of the only two-hop intermediary.
+
+December 19 follow-up on main at `5f238d0fd3` (qualification build,
+explicit activation). Of 16 local Raft cases, 14 passed in 457 seconds.
+All ten split cases passed, including both former pending acknowledgments,
+copy rollback during writes, successor response loss, metadata elections
+and outstanding commit recovery. Ranked graph replacement passed. The
+one- and three-shard ID-ordered membership cases both returned 500.
+Their public member requests selected artifact storage. Require both to
+use pinned primary readers, retain the rejection of grouped unit requests
+and repeat the suite on automatic migration. This run does not qualify
+the subsequent owner ACL or migration changes.
+
+The same qualification binary repeated #2164 under concurrent build
+load. All 369 reads on 16 shards and 120,000 rows during 120 batches
+passed the version and histogram checks. All 144 transactions retired.
+Up to 11 commits advanced during a scan. The 350 accelerated reads had
+3,233 ms p99, the 19 forced scans 12,618 ms p99 and writes 3,175 ms p99.
+Throughput was 2.31 reads/s. Nine setup probes returned HTTP 503 and two
+used legacy reads during the 5.502 seconds before activation. This run
+establishes correctness after activation only. Compare identical loads
+without concurrent compilation before attributing the latency change.
 
 On December 19 the activated build before the graph and remote pressure
 changes passed 129/129 build steps and 16 focused tests. With 120 batches
