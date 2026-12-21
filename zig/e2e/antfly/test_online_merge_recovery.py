@@ -1184,6 +1184,7 @@ class CdcUploadFault(OwnerLinkFault):
         self.upload_observations = deque(maxlen=32)
         self.source_transaction_observations = deque(maxlen=32)
         self.first_chunk = None
+        self.pending_seal = None
 
     @staticmethod
     def wire_bytes(value):
@@ -1310,9 +1311,9 @@ class CdcUploadFault(OwnerLinkFault):
                 self.original = accepted
                 self.reply_dropped.set()
                 return True
-            confirmed_chunk = body.get("_observed_first_chunk")
-            if confirmed_chunk is not None:
-                self.original = confirmed_chunk
+            confirmed = body.get("_observed_upload")
+            if confirmed is not None:
+                self.original = confirmed
                 self.reply_dropped.set()
                 return True
             if command is None or not body.get("_upload_applied"):
@@ -1339,6 +1340,12 @@ class CdcUploadFault(OwnerLinkFault):
                     and len(command["spec"]["chunk_hashes"]) > 1
                 ):
                     self.first_chunk = body
+                if (
+                    self.window == "cdc_seal"
+                    and command["action"] == "seal"
+                    and len(command["spec"]["chunk_hashes"]) > 1
+                ):
+                    self.pending_seal = body
                 self.upload_observations.append(
                     (
                         command["action"],
@@ -1350,26 +1357,28 @@ class CdcUploadFault(OwnerLinkFault):
         if response.status_code != 200:
             return
         if body.get("_fault_path", "").endswith("/source-plan/observe-v1"):
-            # A chunk can commit while its command result is unconfirmed.
-            # The next qualified read can prove the same partial upload.
+            # A command can commit without returning an applied result.
+            # Intercept the qualified read that proves this exact upload.
             with self.lock:
-                first = self.first_chunk
+                pending = self.pending_seal or self.first_chunk
                 if (
                     self.armed
-                    and first is not None
-                    and body.get("source_owner") == first["source_owner"]
-                    and body.get("query", {}).get("spec") == first["command"]["spec"]
+                    and pending is not None
+                    and body.get("source_owner") == pending["source_owner"]
+                    and body.get("query", {}).get("spec") == pending["command"]["spec"]
                 ):
                     status = (response.json().get("observation") or {}).get(
                         "status"
                     ) or {}
-                    if (
-                        status.get("present")
-                        and status.get("seal") is None
-                        and status.get("fence") is None
-                        and self.wire_bytes(status["received"]) == b"\x01" + bytes(15)
-                    ):
-                        body["_observed_first_chunk"] = first
+                    if status.get("present") and status.get("fence") is None:
+                        sealed = status.get("seal") is not None
+                        if self.pending_seal is not None:
+                            if sealed:
+                                body["_observed_upload"] = pending
+                        elif not sealed and self.wire_bytes(
+                            status["received"]
+                        ) == b"\x01" + bytes(15):
+                            body["_observed_upload"] = pending
             return
         if body.get("_fault_path", "").endswith("/history/decision-v1"):
             decision = response.json().get("decision") or {}
@@ -1437,6 +1446,43 @@ def test_cdc_chunk_fault_blocks_second_chunk_after_unconfirmed_reply():
     assert fault.block(0, second)
     assert fault.reply_dropped.is_set()
     assert fault.original is first
+
+
+def test_cdc_seal_fault_accepts_only_confirmed_observation_after_uncertain_reply():
+    fault = CdcUploadFault("cdc_seal")
+    fault.armed = True
+    spec = {"attempt": "first", "chunk_hashes": ["first", "second"]}
+    owner = {"group_id": 7}
+    seal = {
+        "_fault_path": "/internal/groups/7/source-plan/control-v1",
+        "operation": "submit",
+        "source_owner": owner,
+        "command": {"action": "seal", "spec": spec},
+    }
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b'{"outcome": null}'
+    fault.observe_response(0, seal, response)
+    assert not fault.drop_reply(0, seal)
+
+    def observed(status, source=owner, upload=spec):
+        body = {
+            "_fault_path": "/internal/groups/7/source-plan/observe-v1",
+            "source_owner": source,
+            "query": {"spec": upload},
+        }
+        response._content = json.dumps({"observation": {"status": status}}).encode()
+        fault.observe_response(0, body, response)
+        return fault.drop_reply(0, body)
+
+    confirmed = {"present": True, "seal": {}}
+    assert not observed({"present": True})
+    assert not observed(confirmed | {"fence": {}})
+    assert not observed(confirmed, source={"group_id": 8})
+    assert not observed(confirmed, upload=spec | {"attempt": "other"})
+    assert observed(confirmed)
+    assert fault.original is seal
+    assert fault.reply_dropped.is_set()
 
 
 def test_cdc_seal_fault_holds_only_the_interrupted_frozen_payload():
