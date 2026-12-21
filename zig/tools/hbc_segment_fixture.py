@@ -70,6 +70,7 @@ def check(binary: Path, fixture: Path) -> None:
     for mode, unit in (
         ("replay", 128),
         ("coalesced", 128),
+        ("attached", 512),
         ("lloyd", 1024),
         ("global", 1024),
         ("lloyd", 4129),
@@ -150,6 +151,61 @@ def check(binary: Path, fixture: Path) -> None:
 
     if len(consolidated) != 1:
         raise RuntimeError("consolidation and single-tree reference differ")
+
+    # An interrupted replacement never makes an absent range searchable.
+    # EXIT 86 is injected immediately before the second manifest replacement.
+    import os
+
+    tier = [
+        str(binary),
+        "train.f32",
+        "queries.f32",
+        "truth.u64",
+        "128",
+        "tiered",
+        "1024",
+        "interrupted",
+        "64",
+    ]
+
+    def run_tier(expected_code, **env):
+        result = subprocess.run(
+            tier,
+            cwd=fixture,
+            env={**os.environ, **env},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != expected_code:
+            raise RuntimeError(result.stderr)
+        return result.stderr
+
+    run_tier(86, ANTFLY_BENCH_INTERRUPT_AFTER="1")
+    manifest = fixture / "interrupted" / "CURRENT"
+    saved = manifest.read_bytes()
+    manifest.write_bytes(saved[:-1])
+    if "InvalidManifest" not in run_tier(1, ANTFLY_BENCH_RESUME="1"):
+        raise RuntimeError("truncated manifest accepted")
+    manifest.write_bytes(saved)
+    tier[1] = "different.f32"
+    changed = bytearray((fixture / "train.f32").read_bytes())
+    changed[0] ^= 1
+    (fixture / tier[1]).write_bytes(changed)
+    if "WrongSource" not in run_tier(1, ANTFLY_BENCH_RESUME="1"):
+        raise RuntimeError("different source accepted")
+    tier[1] = "train.f32"
+    resumed = run_tier(0, ANTFLY_BENCH_RESUME="1")
+    if "resume through=1024 parts=1" not in resumed:
+        raise RuntimeError("unpublished successor used")
+    if "ranking stage=merged digest=" + next(iter(consolidated)) not in resumed:
+        raise RuntimeError("lost mutations after restart")
+    if [x.name for x in manifest.parent.glob("tree-*")] != ["tree-0-4129"]:
+        raise RuntimeError("published predecessors were not retired")
+    again = run_tier(0, ANTFLY_BENCH_RESUME="1")
+    if "resume through=4129 parts=1" not in again or "appends=0" not in again:
+        raise RuntimeError("unexpected rebuild on reopen")
+    print("tiered recovery, retirement and consolidated ranking verified")
 
     # Duplicate oracle entries must fail before any index is created.
     truth = np.fromfile(fixture / "truth.u64", dtype=np.uint64)
