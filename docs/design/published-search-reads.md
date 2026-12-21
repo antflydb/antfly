@@ -396,7 +396,22 @@ Implementation and qualification are tracked separately.
   shutdown assertion watching the logical lock instead of the physical
   lock used by maintenance. The updated assertion requires cancellation
   to finish while the physical capture is still held.
-- [ ] Exercise equivalent cleanup fairness on a real dense LSM owner.
+- [x] Run 940 passed all 67 storage build steps. All six maintenance
+  tests ran, including cleanup on a forced LSM dense owner. The fixture
+  now fails if it unexpectedly selects a different backend. Count-only
+  date histograms no longer retain a second per-hour list of hits.
+- [x] Run 941b on the LSM change in `4dd806dd32` passed 648 tests
+  with 24 skips and zero leaks, plus the separate FD link check.
+  Under simulated manifest exhaustion an ordered write yielded without
+  a WAL append or credit reservation. Worker coverage cleared the debt
+  and a fresh attempt committed. A request exceeding total capacity
+  failed without scheduling work.
+- [x] Refuse both flush and maintenance submissions twice, then recover
+  without another write. The owner registry retries submission once
+  per probe turn and drains callbacks on close. The retry callback
+  takes the storage mutex only if available and performs no storage I/O.
+  Run 941b exercised both classes with a deterministic manual probe.
+  Custom detached lanes without a runtime need their own wake source.
 - [x] Requalify participant replacement. Run 926 on build 923 passed
   30/31 integration cases. The seed retried after a topology change.
   Three owner logs contained a retired abort and a retired commit.
@@ -405,6 +420,27 @@ Implementation and qualification are tracked separately.
   cases including an orphan retirement and a contradictory decision.
   Run 938 on build 937 passed all three cases, including participant
   leader loss with unresolved debt and a split with an outstanding commit.
+- [x] Run 942 passed 67 steps including paired inclusion and exclusion
+  filters on one projected row. Exact range comparisons on integers above
+  2^53 matched separate evaluation. This reduces repeated parsing on the
+  scan path. It does not establish incremental temporal index coverage.
+- [x] Run 943 verified mutable memory pressure at `a50c27050f`. Four
+  attempts while the worker was parked produced no new WAL records.
+  One flush released capacity and a new attempt committed once.
+- [x] Run 944 at `dfe92aab61` passed 650 LSM tests with 24 skips and
+  zero leaks, plus the FD link check. With an entry-count threshold of
+  one, the original row remained visible while the next writer yielded
+  before WAL append. The worker performed rotation and file construction.
+  The handoff requires a WAL-backed owner and respects explicitly
+  configured foreground compaction.
+- [x] Run 946 on `bc14fb66d8` passed 652 LSM tests with 24 skips,
+  no leaks and the separate FD link check. A request arriving between
+  the last idle poll and worker exit schedules exactly one successor.
+  Soft pressure lets the ordered write complete and delegates the
+  flush. A strict budget rejects an indivisible oversized batch before
+  WAL and cuts a full generation before a subsequent write would make
+  it unflushable. The size bound conservatively sums both generations,
+  so overlapping keys may cause an early cut.
 - [ ] Reserve local headroom before WAL admission. Eliminate foreground
   flush and compaction loops for worker-backed stores. Keep synchronous
   durability for stores without a background owner.
@@ -420,6 +456,23 @@ Implementation and qualification are tracked separately.
   waits. All 624 decisions retired, zero outstanding. Up to 10 commits
   overlapped a forced scan. Combined peak RSS was 1,257,536 KiB and
   peak disk was 474,400 KiB.
+- [x] Build 947 on `bc14fb66d8` passed 137 steps, including all 29
+  admission, 14 mounted QuePaxa and eight ordered apply tests. Run 948
+  passed three local participant and split recovery cases. The admission
+  suite includes replay resumption after storage capacity exhaustion.
+- [x] Run 949 on 947 repeated the strict Raft #2164 workload with
+  migration enabled, 16 shards, 120,000 rows, four readers and 600
+  replacements. All 1,701 reads returned exact versions and histograms.
+  No public failures, read-index timeouts or uncertain applies occurred.
+  Twenty slow completions yielded with `RaftApplyWriterUnavailable`.
+  All 624 decisions retired. Up to 12 commits overlapped a forced scan.
+  Observed combined peak RSS was 1,705,792 KiB and disk was 472,872 KiB.
+- [ ] Recheck run 949 on isolated hardware. It sustained 4.01 reads/s
+  for 424.536 seconds. P99 was 1,470 ms for 1,612 materialized reads,
+  3,638 ms for nine stale-index scans, 8,407 ms for 80 forced scans,
+  5,517 ms overall and 1,171 ms for batches. Peak RSS increased 36%
+  versus 939. The different workloads completed different numbers of
+  reads. Do not attribute the timing changes to the code alone.
 - [ ] Resolve tail latency before promotion. Run 939 sustained 4.06
   reads/s over 693.817 seconds. P99 was 1,650 ms for 2,715 materialized
   reads, 6,094 ms for 19 stale-index scans, 20,382 ms for 86 forced
