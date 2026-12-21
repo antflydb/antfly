@@ -17,6 +17,16 @@ Keep the existing statement transaction as the single owner of readers.
 | No avoidable search failures | Runs 1066–1067 passed both internal and public deadline gates. Both ten-second isolation checks passed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
 | Bounded readers with writer progress | All 1,248 decisions retired across 1066–1067. Up to nine commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
+- [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
+  mutable and rotation capacity before admission. On hard pressure signal
+  owner-local debt and yield without scoring overlaps or constructing files.
+  Preserve synchronous durability for owners without a worker. Exercise
+  full queues and delayed storage while an unrelated shard keeps serving.
+- [ ] **Maintenance fairness.** With continuous replay and a nonempty
+  flush backlog, require scheduled compaction below hard L0 limits, further
+  flush progress after a denied turn, no I/O budget override and eventual
+  convergence. Verify detached and externally scheduled owners separately.
+  Measure batch and exact histogram p99 under the same load as #2164.
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
   Do not advance applied state, complete a dependent read, retire the
@@ -853,6 +863,70 @@ Implementation and qualification are tracked separately.
   in 1067. Keep automatic activation off. Compare the previous binary
   under matched load and correlate per-group queue time, flush and
   compaction debt with slow transaction phases before assigning cause.
+- [x] Run 1069 caught a malformed fixture incarnation. After using a
+  valid hex incarnation, run 1070 at `fa5de63566` passed 84 build steps,
+  13 metadata and 16 mounted tests. The three-voter fixture checked an
+  accepted drain, stale prefix rejection and handoff. Installation and
+  activation remain separate gates.
+- [x] Runs 1071, 1073 and 1074 failed three-voter installation with
+  `InvalidTimelineOwner`. Run 1075 traced this to the native range probe.
+  The fixture needed both a versioned point projection and the actual
+  range digest. The mounted installer now checks the range before
+  proposing. Run 1076 lost its log. Run 1077 at `2d8216c6c1` passed
+  all 16 mounted tests with no reported leaks.
+- [x] Run 1078 at `883cc48e0f` passed 13 metadata and 16 mounted tests
+  with `zig build antfly-statement-frontier-test quepaxa-mounted-table-test
+  -Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1`.
+  After the drain and owner change, installation required all voters to
+  be available. Repeated recovery read a quorum prefix around the route
+  and native receipt checks, produced the same acknowledgment without
+  appending, and rejected a foreign signing root. This proves local
+  recovery with a fixture signer. Metadata admission still rejects
+  QuePaxa until enrollment and quorum validation are wired end to end.
+- [x] Run 1072 at `be497ed40c` passed `zig build lsm-backend-test -Dstrip=true -j1`
+  with 663 passes, 24 skips, one FD check and zero reported leaks. Both
+  new tests also passed ten serial repetitions each. Under sustained
+  derived replay, a detached owner compacted with flushes still queued
+  and continued flushing across 48 writes. An external maintenance step
+  rejected compaction at a strict one-byte budget and resumed when funded.
+  These checks exercise shared storage, without qualifying either cluster.
+  The initial policy reserves one scheduled opportunity after eight
+  completed pressured windows or soft traffic deferrals per owner.
+  Admission, planning, open and shutdown gates still apply. No completion
+  deadline is implied. Hard L0 refusal marks relief for worker selection
+  before WAL admission, avoiding foreground overlap scoring.
+- [x] Run 1079 failed the due-only wakeup check under continuous replay.
+  Run 1080 with an absolute wake deadline exposed a hard-pressure merge
+  despite a one-byte I/O budget. Run 1081 fixed that bypass and caught
+  a standalone owner that could no longer relieve a hard limit in one
+  call. Run 1082 at `ea5c65bdb4` passed 663 LSM tests plus the FD
+  check, with 24 skips and no reported leaks. Worker or budget backed
+  maintenance uses scheduled hard L0 admission. The test restores a
+  1 MiB budget and requires compaction to resume. Standalone stores
+  without workers or budgets retain synchronous relief. Hard WAL
+  retention is a separate durability path and remains to be qualified.
+- [x] Build 1083 at `ea5c65bdb4` passed 137 steps including 30
+  admission, eight ordered apply and 16 mounted tests. Run 1084 used
+  the same 16-shard Raft #2164 workload and flags as 1066. Four readers
+  checked 120,000 rows across 600 replacements. All 1,839 reads matched
+  versions and buckets. No public failures or internal waits. All 624
+  decisions retired. Up to nine commits overlapped one exact scan.
+  Throughput was 4.18 reads/s over 439.691 s. Batch p99 was 1,838 ms.
+  The 1,738 accelerated reads had p99 1,685 ms. The 101 forced scans
+  had p99 6,899 ms, maximum 8,640 ms. Peak combined RSS was 2,301,392
+  KiB and disk 500,800 KiB. At retirement RSS was 1,420,048 KiB.
+  Scan p99 decreased from 1066–1067 but remains above 1052. Peak RSS
+  exceeded 1052. Neither trend proves causation. Repeat under saturation.
+- [x] Run 1085 reproduced three flushes during ordered WAL relief
+  under a one-byte I/O budget. Run 1086 fixed projected admission
+  overflow. Run 1087 reproduced one unauthorized flush during soft
+  checkpoint pressure. Run 1088 at `526d65b34e` passed 664 LSM tests
+  plus the FD check, 24 skips and no reported leaks. All four scheduling
+  and budget cases passed ten additional serial runs each. While credit
+  is exhausted, the worker retains WAL debt. After credit returns the
+  three queued generations publish in separate turns and the rejected
+  append succeeds exactly once. Standalone synchronous durability and
+  bulk session policy remain separate from worker scheduling.
 - [ ] Comparison 1068 used the prior run 1051 binary and the same
   workload, ordered apply gate and deadlines. Seven query 504s occurred
   around batches 87, 100 and 112. The next write failed with 503 and
