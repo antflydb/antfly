@@ -1429,6 +1429,7 @@ pub const RuntimeStats = struct {
     device_kv_paged_block_table_bytes: usize = 0,
     device_kv_paged_identity_attention_reads: usize = 0,
     batched_decode_passes: usize = 0,
+    argmax_choice_downloads: usize = 0,
     device_kv_compressed_v_writes: usize = 0,
     device_kv_compressed_v_reads: usize = 0,
     device_kv_compressed_v_bytes: usize = 0,
@@ -8076,19 +8077,18 @@ pub const CudaCompute = struct {
     pub const CausalDecodeScope = struct {
         compute: *CudaCompute,
 
+        // The caller checks the model's projection inventory. These checks
+        // cover the device and the numerical routes those weights will use.
+        // In particular, disabling linear DP4A selects different FP32
+        // reductions for one row and many rows.
         pub fn begin(cb: *const ops.ComputeBackend, rows: usize, head: CT) ?CausalDecodeScope {
             if (!acceptsPhysicalImplementation(cb.vtable) or cb.execution_owner != 0 or rows < 2 or rows > 9) return null;
             const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
             if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
                 self.decodeProjectionRows() != 0 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-                !self.tuned_route_gates.q8_1_prefill_rows or !self.tuned_route_gates.q6_k_lm_head_q8_1 or
-                !isKnownQuant(tensorFromCt(head), .Q6_K) or cudaGeneratedQ6KQ8_1LmHeadArgmaxEnabled()) return null;
-            var weights = self.resident_weights.valueIterator();
-            while (weights.next()) |weight| if (isKnownQuant(weight, .Q4_0)) {
-                self.causal_decode_rows = rows;
-                return .{ .compute = self };
-            };
-            return null;
+                !isKnownQuant(tensorFromCt(head), .Q6_K) or !self.qualifiedDecodeProjections()) return null;
+            self.causal_decode_rows = rows;
+            return .{ .compute = self };
         }
 
         pub fn active(cb: *const ops.ComputeBackend, rows: usize) bool {
@@ -8105,6 +8105,27 @@ pub const CudaCompute = struct {
             scope.compute.causal_decode_rows = 0;
         }
     };
+
+    fn qualifiedDecodeProjections(self: *const CudaCompute) bool {
+        const defaults = CudaTunedRouteGates.defaultsForDevice(12, 1);
+        var actual = self.tuned_route_gates;
+        // Transport policy does not change the projection arithmetic.
+        actual.async_i32_download_staging = defaults.async_i32_download_staging;
+        if (!defaults.linear_q8_1_dp4a or !std.meta.eql(actual, defaults) or
+            !std.meta.eql(self.generated_q4_0_gates, GeneratedQ4_0Gates.allDisabled())) return false;
+
+        // These switches are read at launch, outside the cached route gates.
+        const env = platform.env;
+        return !cudaGeneratedQ6KQ8_1LmHeadArgmaxEnabled() and !cudaDisableFusedQkv() and
+            !cudaQ4_0LinearQ8_1Tile8Enabled() and !cudaQ4_0QkvQ8_1Tile8W8Enabled(2048) and
+            !cudaQ4_0PairQ8_1Tile8Enabled() and !cudaQ4_0PairActivationQ8_1Tile8Enabled() and
+            cudaQ4_0PairActivationQ8_1Tile4W8Enabled(2048) and !cudaQ4_0GateUpActivationQ8_1PrecomputeEnabled() and
+            env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_ROW", true) and
+            env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR", true) and
+            !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4") and
+            !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS16_C1") and
+            !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS8_C2");
+    }
 
     fn decodeProjectionRows(self: *const CudaCompute) usize {
         return @max(self.cooperative_decode_rows, self.causal_decode_rows);
@@ -27463,7 +27484,7 @@ fn linearNoBiasArgmaxRowsSuppress(
     const tokens = try allocator.alloc(u32, rows);
     errdefer allocator.free(tokens);
     try copyToHostTrackedAndSync(self, token_device.buffer, std.mem.sliceAsBytes(tokens));
-    self.stats.mtp_verify_commit_choice_downloads += 1;
+    self.stats.argmax_choice_downloads += 1;
     return tokens;
 }
 
@@ -27552,6 +27573,7 @@ fn gemma4MtpVerifyCommit(ctx: *anyopaque, request: *const ops.Gemma4MtpVerifyCom
         request.suppress_token_ids,
         request.allocator,
     )) orelse return null;
+    self.stats.mtp_verify_commit_choice_downloads += 1;
     errdefer request.allocator.free(target_choices);
     var result = try request.classifyTargetChoices(target_choices);
     result.target_choices_owned = true;
@@ -43330,6 +43352,8 @@ test "CUDA projection argmax shares scratch across scalar and batched tails" {
         defer a.free(batch);
         try std.testing.expectEqualSlices(u32, &.{ first, last }, batch);
     }
+    try std.testing.expectEqual(@as(usize, 2), compute.stats.argmax_choice_downloads);
+    try std.testing.expectEqual(@as(usize, 0), compute.stats.mtp_verify_commit_choice_downloads);
     const key = "ANTFLY_GEMMA4_MTP_VERIFY_DEVICE_RESULT";
     var setting = try TestEnvGuard.captureAndClear(a, key);
     defer setting.restore(a);
@@ -43355,7 +43379,24 @@ test "CUDA projection argmax shares scratch across scalar and batched tails" {
         try std.testing.expectEqual(@as(?u32, 3), result.bonus_token);
         try std.testing.expectEqual(eos.len != 0, result.hit_eos);
     }
+    try std.testing.expectEqual(@as(usize, 0), compute.stats.mtp_verify_commit_choice_downloads);
     try std.testing.expectEqual(seq, compute.temp_trace_seq);
+    if (setenv(key, "0", 1) != 0) return error.TestEnvironmentUnavailable;
+    var host_result = (try cb.gemma4MtpVerifyCommit(&.{
+        .input = input,
+        .weight = &weight,
+        .rows = 2,
+        .in_dim = 32,
+        .out_dim = 9,
+        .suppress_token_ids = &.{8},
+        .draft_tokens = &.{5},
+        .eos_token_ids = &.{},
+        .accept_bonus = true,
+        .allocator = a,
+    })) orelse return error.ExpectedFusedArgmax;
+    defer host_result.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), compute.stats.argmax_choice_downloads);
+    try std.testing.expectEqual(@as(usize, 1), compute.stats.mtp_verify_commit_choice_downloads);
 }
 
 test "CUDA generated Q4_0 projection argmax packs into its declared scratch" {
@@ -58594,7 +58635,16 @@ test "CUDA prompt lookup batch retains decode projection math and restores prefi
     var shape = [_]i64{ 1, 256 };
     var head = CudaTensor{ .buffer = .{}, .dtype = .u8, .shape = &shape, .elem_count = 256, .quant_type = .{ .known = .Q6_K } };
     const batch = CudaCompute.CausalDecodeScope;
+    const defaults = compute.tuned_route_gates;
+    inline for (.{ "linear_q8_1_dp4a", "qkv_q8_1_dp4a", "pair_activation_q8_1_dp4a", "q8_1_prefill_rows", "q6_k_lm_head_q8_1" }) |gate| {
+        @field(compute.tuned_route_gates, gate) = false;
+        try std.testing.expect(batch.begin(&cb, 5, &head) == null);
+        try std.testing.expectEqual(@as(usize, 0), compute.causal_decode_rows);
+        compute.tuned_route_gates = defaults;
+    }
+    compute.generated_q4_0_gates.pair_q8 = true;
     try std.testing.expect(batch.begin(&cb, 5, &head) == null);
+    compute.generated_q4_0_gates = .{};
     try compute.resident_weights.put(a, "projection", .{ .buffer = .{}, .dtype = .u8, .shape = &shape, .elem_count = 256, .quant_type = .{ .known = .Q4_0 }, .bf16_mirror = .{ .ptr = 128, .len = 512 } });
     const projection = compute.resident_weights.getPtr("projection").?;
     try std.testing.expect(batch.begin(&cb, 5, projection) == null);

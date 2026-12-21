@@ -20,7 +20,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
-from benchmark_prompt_lookup import run, validate
+from benchmark_prompt_lookup import cuda_numerical_overrides, run, validate
 
 
 class QualificationTest(unittest.TestCase):
@@ -82,16 +82,45 @@ class QualificationTest(unittest.TestCase):
             lookup_attempts=2,
             device_passes=2,
             batched_passes=1,
+            argmax_downloads=1,
         )
         validate([active], require_batched_verification=True)
         for change in (
             dict(batched_passes=0),
+            dict(argmax_downloads=0),
+            dict(mtp_downloads=1),
             dict(batched_passes=3),
             dict(device_passes=1),
             dict(mode="greedy"),
         ):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 validate([dict(active, **change)], require_batched_verification=True)
+
+    def test_ordered_device_control_requires_explicit_counter_and_active_passes(self):
+        control = dict(self.row, batched_passes=0, has_batch_counter=True)
+        validate([control], require_ordered_verification=True)
+        for change in (
+            dict(has_batch_counter=False),
+            dict(batched_passes=1, argmax_downloads=1),
+            dict(device_passes=0),
+            dict(lookup_hits=0, passes=0, device_passes=0),
+        ):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                validate([dict(control, **change)], require_ordered_verification=True)
+
+    def test_metadata_records_numerical_overrides_only(self):
+        overrides = {
+            "ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A": "0",
+            "ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_TILE4_W8_MIN_IN_DIM": "4096",
+            "ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR": "false",
+        }
+        env = dict(
+            overrides,
+            OTHER_SECRET="redacted",
+            ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY="on",
+        )
+        self.assertEqual(cuda_numerical_overrides(env), overrides)
+        self.assertEqual(cuda_numerical_overrides({}), {})
 
     def test_baseline_requires_fresh_complete_greedy_output(self):
         with tempfile.TemporaryDirectory() as directory:

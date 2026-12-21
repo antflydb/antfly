@@ -94,6 +94,45 @@ def measure(cmd, env, log, cuda):
     return usage.ru_maxrss, max(samples, default=None)
 
 
+def cuda_numerical_overrides(env):
+    """Record the numerical switches inherited by both arms, excluding unrelated env."""
+    # Keep unset options absent. Defaults are device and binary dependent.
+    prefixes = (
+        "ANTFLY_INFERENCE_CUDA_Q4_0_",
+        "ANTFLY_INFERENCE_CUDA_Q6_K_",
+        "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0",
+        "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0",
+    )
+    names = {
+        "ANTFLY_CUDA_DISABLE_FUSED_QKV",
+        "ANTFLY_CUDA_ENABLE_RMSNORM_ADD_FUSION",
+        "ANTFLY_CUDA_ENABLE_RMSNORM_ADD_MUL_SCALAR_FUSION",
+        "ANTFLY_CUDA_ENABLE_RMSNORM_ADD_OUTPUT_SCALE_FUSION",
+        "ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION",
+        "ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY",
+        "ANTFLY_INFERENCE_CUDA_CUBLASLT",
+        "ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL",
+        "ANTFLY_INFERENCE_CUDA_F32_LINEAR_TILED",
+        "ANTFLY_INFERENCE_CUDA_GATED_BLOCK",
+        "ANTFLY_INFERENCE_CUDA_GATED_TOKEN_TENSOR_DECODE",
+        "ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL",
+        "ANTFLY_INFERENCE_CUDA_GEMMA4_SMALL_DECODE_TILES",
+        "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
+        "ANTFLY_INFERENCE_CUDA_GREEDY_DEVICE_TOKEN_HANDOFF",
+        "ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR",
+        "ANTFLY_INFERENCE_CUDA_RMS_NORM_BF16_MIRROR",
+        "ANTFLY_INFERENCE_CUDA_FUSED_GATE_UP_BF16",
+        "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16",
+        "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16",
+        "ANTFLY_INFERENCE_CUDA_PLE_RMS_EMBED_FUSION",
+        "ANTFLY_INFERENCE_CUDA_DISABLE_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE",
+    }
+    return {
+        key: env[key] for key in sorted(env) if key in names or key.startswith(prefixes)
+    }
+
+
 def run(args, case, mode, trial):
     stem = args.output / f"{case}-{mode}-{trial}"
     timing = stem.with_suffix(".json")
@@ -158,9 +197,8 @@ def run(args, case, mode, trial):
         or data["draft_cuda"]
     ):
         raise ValueError(f"{stem} unexpected draft source")
-    if args.backend == "cuda" and (data["cuda_generate"] or {}).get(
-        "graph_capture_replays"
-    ):
+    cuda = data.get("cuda_generate") or {}
+    if args.backend == "cuda" and cuda.get("graph_capture_replays"):
         raise ValueError(f"{stem} unexpectedly used graph replay")
     times = data["timing_ms"]
     return (data["token_ids"], data["finish_reason"]), {
@@ -178,9 +216,10 @@ def run(args, case, mode, trial):
         "lookup_hits": stats.get("lookup_hits", 0),
         "passes": stats.get("verification_passes", 0),
         "device_passes": stats.get("device_verification_passes", 0),
-        "batched_passes": (data.get("cuda_generate") or {}).get(
-            "batched_decode_passes", 0
-        ),
+        "batched_passes": cuda.get("batched_decode_passes", 0),
+        "argmax_downloads": cuda.get("argmax_choice_downloads", 0),
+        "mtp_downloads": cuda.get("mtp_verify_commit_choice_downloads", 0),
+        "has_batch_counter": "batched_decode_passes" in cuda,
         "proposed": stats.get("drafted", 0),
         "lookup_ns": stats.get("lookup_ns", 0),
         "verification_ns": stats.get("verification_ns", 0),
@@ -212,6 +251,8 @@ def summarize(rows):
             "passes": passes,
             "device_passes": sum(r["device_passes"] for r in group),
             "batched_passes": sum(r["batched_passes"] for r in group),
+            "argmax_downloads": sum(r["argmax_downloads"] for r in group),
+            "mtp_downloads": sum(r["mtp_downloads"] for r in group),
             "accepted_per_pass": sum(r["accepted"] for r in group) / passes
             if passes
             else None,
@@ -240,11 +281,21 @@ def validate(
     expected_fallback=None,
     require_device_verification=False,
     require_batched_verification=False,
+    require_ordered_verification=False,
 ):
+    require_device = (
+        require_device_verification
+        or require_batched_verification
+        or require_ordered_verification
+    )
     for row in rows:
         label = f"{row['case']} {row['mode']} trial {row['trial']}"
         if not row["parity"]:
             raise SystemExit(f"{label} token IDs or finish reason differ from greedy")
+        if row.get("mtp_downloads"):
+            raise SystemExit(f"{label} unexpected MTP choice downloads")
+        if row.get("batched_passes", 0) > row.get("argmax_downloads", 0):
+            raise SystemExit(f"{label} missing batched argmax downloads")
         if row["mode"] == "greedy":
             if row.get("batched_passes"):
                 raise SystemExit(f"{label} unexpected batched baseline")
@@ -258,9 +309,7 @@ def validate(
             <= row["lookup_attempts"]
         ):
             raise SystemExit(f"{label} inconsistent lookup and verification counters")
-        if (require_device_verification or require_batched_verification) and row[
-            "device_passes"
-        ] != row["passes"]:
+        if require_device and row["device_passes"] != row["passes"]:
             raise SystemExit(f"{label} verification used host logits")
         if (
             require_batched_verification
@@ -268,6 +317,10 @@ def validate(
             and not row.get("batched_passes")
         ):
             raise SystemExit(f"{label} no batched verification executed")
+        if require_ordered_verification and (
+            not row.get("has_batch_counter") or row["batched_passes"] != 0
+        ):
+            raise SystemExit(f"{label} expected explicit zero batched passes")
         if expected_fallback is not None:
             if (
                 row["fallback"] != expected_fallback
@@ -327,9 +380,16 @@ def main():
         action="store_true",
         help="require device choices and at least one batched CUDA pass per active run",
     )
+    evidence.add_argument(
+        "--require-ordered-verification",
+        action="store_true",
+        help="require device choices and zero batched CUDA passes",
+    )
     args = parser.parse_args()
     if (
-        args.require_device_verification or args.require_batched_verification
+        args.require_device_verification
+        or args.require_batched_verification
+        or args.require_ordered_verification
     ) and args.backend != "cuda":
         parser.error("device verification requires --backend cuda")
     if args.trials < 1 or args.tokens < 2:
@@ -351,6 +411,7 @@ def main():
         "expected_fallback": args.expect_fallback,
         "require_device_verification": args.require_device_verification,
         "require_batched_verification": args.require_batched_verification,
+        "require_ordered_verification": args.require_ordered_verification,
         "modes": args.modes,
         "auto_k": args.auto_k,
         "trials": args.trials,
@@ -359,6 +420,7 @@ def main():
         metadata["cuda_batched_verify"] = os.environ.get(
             "ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY", "default"
         )
+        metadata["cuda_numerical_overrides"] = cuda_numerical_overrides(os.environ)
         metadata["cuda_decode_graph_replay"] = "off"
         metadata["gpu"] = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
@@ -392,6 +454,7 @@ def main():
         args.expect_fallback,
         args.require_device_verification,
         args.require_batched_verification,
+        args.require_ordered_verification,
     )
 
 

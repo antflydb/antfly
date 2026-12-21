@@ -1132,7 +1132,7 @@ pub const Runtime = struct {
         if (input.len > page - (state.total_tokens - 1) % page) return null;
         const head = try gpt_arch.getLmHeadWeight(cb, model);
         defer cb.free(head);
-        const scope = @import("../ops/cuda/cuda_compute.zig").CudaCompute.CausalDecodeScope.begin(cb, input.len, head) orelse return null;
+        const scope = @import("../ops/cuda/families/gemma4/compute.zig").beginPromptLookupBatch(cb, model, input.len, head) orelse return null;
         defer scope.deinit();
         if (self.context.execution_control) |control| try control.check();
         var ids: [9]i32 = undefined;

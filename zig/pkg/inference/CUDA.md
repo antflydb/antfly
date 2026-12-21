@@ -221,15 +221,30 @@ the suffix once. Each query attends only to its own prefix using the
 ordinary one-query kernel. The head applies token suppression and returns
 the ordered greedy choices in one transfer.
 
-The decoder uses ordered one-token steps when the pending token and
-draft span two KV pages or the CUDA configuration falls outside this
-path. Set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0` to force that control.
+Before reserving speculative KV, the decoder checks each layer's resident
+attention, feed-forward and per-layer input weights. Batching requires
+Q4_0 matrices, a Q6_K head and the qualified GB10 projection settings.
+The E2B and E4B model-wide per-layer input projection stays dense. Shared
+KV layers need no K/V projections, and 12B can reuse K for V where the
+model declares that layout.
+
+Mixed or missing projections, incompatible settings and drafts spanning
+the pending token's page boundary use ordered one-token steps. For example,
+disabling linear DP4A selects different floating-point reductions for one
+row and multiple rows. Before the check, E2B at K=4 first diverged from
+greedy at token 50 with that override. With the check, all 90 verification
+passes used ordered steps and all 256 tokens matched the saved greedy run.
+Set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0` to force the ordered control.
 Native CPU keeps ordered steps and projects the final hidden rows together.
 A verification pass counts one checked proposal. The timing JSON field
 `cuda_generate.batched_decode_passes` counts the subset that used one
 decoder call. The benchmark flag `--require-batched-verification` checks
 that each active lookup run used at least one batch and returned all
-choices on device.
+choices on device. `--require-ordered-verification` requires device
+choices and an explicit zero batch count. The runner records numerical
+overrides in `metadata.json`. Each batch downloads one vector of choices
+in `cuda_generate.argmax_choice_downloads`. Prompt lookup leaves
+`cuda_generate.mtp_verify_commit_choice_downloads` at zero.
 
 CUDA also limits each proposal to the page containing its first draft
 token. Split attention can use the physical KV capacity to choose a
@@ -267,8 +282,10 @@ forced K=8 and auto K=4. All six prose and extraction baselines also
 matched greedy outputs saved before batching was added. Auto stopped after
 16 misses on each of the three auto prose runs. The other 33 runs
 exercised batching.
-Of 1,197 device verification passes, 1,105 ran in batches and
-92 used ordered steps.
+With the projection checks enabled, 1,112 of 1,206 device verification
+passes ran in batches and 94 used ordered steps. The run recorded 1,112
+row argmax downloads and zero MTP choice downloads. The number of passes
+can vary because auto accounts for verification time.
 
 An earlier batch prototype kept one-query attention but changed E2B
 token 236 and E4B token 67 on prose at all three forced widths.
@@ -276,7 +293,8 @@ The qualified path also keeps the ordinary attention residual and FFN
 slots and the single-row dense projection schedule.
 
 The table reports median decode time in milliseconds for 64-token
-extraction with Nix Zig 0.17.0 ReleaseFast and NVIDIA driver 580.178.04.
+extraction at `fa7e1a5486`, before the projection checks, with
+Nix Zig 0.17.0 ReleaseFast and NVIDIA driver 580.178.04.
 Three trials rotated greedy, ordered K=8 and batched K=8,
 with a fresh process per run. Decode excludes loading and prefill.
 All 27 runs matched the corresponding greedy output. All K=8 extraction
@@ -326,13 +344,21 @@ finish reason. Every forced width must verify proposals. Repeat with
 `--cases extract` and a 64-token CUDA or 24-token CPU limit to exercise
 long accepted prefixes. Use a separate result directory for each case.
 For the ordered CUDA control, set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0`
-and replace `--require-batched-verification` with `--require-device-verification`.
+and replace `--require-batched-verification` with `--require-ordered-verification`.
+The second command checks the E2B regression with the batching switch
+left at its default so the runtime must select ordered steps on its own.
 
 ```sh
 python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
   "$MODEL_DIR" "$RESULTS_DIR" --cases prose --tokens 256 --trials 1 \
   --backend-budget-mb 49152 --combined-budget-mb 81920 --host-budget-mb 49152 \
   --modes k2 k4 k8 auto --require-batched-verification
+
+ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A=0 \
+  python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR/linear-off" --cases prose --tokens 256 --trials 1 \
+  --backend-budget-mb 49152 --combined-budget-mb 81920 --host-budget-mb 49152 \
+  --modes k4 --require-ordered-verification
 
 python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
   "$MODEL_DIR" "$RESULTS_DIR/native" --backend native --cases prose --tokens 24 \

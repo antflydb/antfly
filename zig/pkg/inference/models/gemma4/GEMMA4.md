@@ -276,8 +276,9 @@ outside this route. MTP eligibility is independent.
 
 On GB10, the Q4_0 checkpoints with a Q6_K head batch quantized
 projections and the greedy head while retaining one-query causal
-attention. Drafts crossing the pending token’s KV page use ordered
-decoder steps. Set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0` for the
+attention. Mixed projection formats, incompatible CUDA settings such as
+disabled linear DP4A, and drafts crossing the pending token’s KV page
+use ordered decoder steps. Set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0` for the
 ordered CUDA control. CPU continues to group only the final projection.
 Rejected drafts still cost verification time. See the
 [parity regressions](../../CUDA.md#gemma-4-parity-regressions) for the
