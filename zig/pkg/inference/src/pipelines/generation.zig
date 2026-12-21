@@ -3640,6 +3640,8 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_incomplete: pipeline={d}\n", .{@intFromPtr(self)});
         };
         if (native_checkpoint) try decoder_checkpoint.validateAppendCapacity(seq_len, max_tokens);
+        var prefill_parallel_rows = false;
+        errdefer if (prefill_parallel_rows) self.cb.decoderRuntimeSetParallelRowKernels(false);
         // Qwen3 text prompts take Metal's chunked flash prefill and its
         // multi-row Q4_K/Q6_K matrix kernels: release runs at 3.6k and 14.4k
         // tokens kept the tokens and prefilled several times faster.
@@ -3648,6 +3650,11 @@ pub const NativeGenerationPipeline = struct {
             if (self.gpt_config.family == .qwen3 and Metal.owns(&self.cb)) {
                 _ = Metal.setPrefillSgAttention(&self.cb, true);
                 _ = Metal.setHighRowQuantMatmul(&self.cb, true);
+                // Prefill's many-row RMS norm takes the SIMD-group
+                // reduction (`norm.RowRmsSchedule`); decode keeps its own
+                // row policy, so the request ends when prefill does.
+                prefill_parallel_rows = true;
+                self.cb.decoderRuntimeSetParallelRowKernels(true);
             }
         }
         debugGenerationStage(
@@ -3757,6 +3764,10 @@ pub const NativeGenerationPipeline = struct {
             try self.executePreparedMultimodalPrefill(prepared, seq_len, decode_state, capture_mtp_prefill_hidden, config)
         else
             try self.executePrefill(prefill_ids, seq_len, cached_prompt_tokens, decode_state, config, allow_prefill_greedy_token, capture_mtp_prefill_hidden);
+        if (prefill_parallel_rows) {
+            self.cb.decoderRuntimeSetParallelRowKernels(false);
+            prefill_parallel_rows = false;
+        }
         if (self.compiled_decoder) |decoder| {
             self.resident_prefill_steps = decoder.prefill_steps;
             self.resident_prefill_head_skips = decoder.prefill_head_skips;
