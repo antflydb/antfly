@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Raft run 984 returned 3,308 exact reads across 600 rotations. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Run 984 passed after moving raw projection off the driver. Runs 974 and 979 failed before the change. | Resolve fence delays and requalify before activation. |
-| Bounded readers with writer progress | All 624 decisions retired. Up to seven commits finished during a scan in 984. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Raft runs 1014 and 1018 returned 5,046 exact reads across 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Runs 1014 and 1018 passed both internal and public deadline gates after the committed membership read fix. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | All 624 decisions retired per run. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -385,9 +385,15 @@ The checkpoint advances only after the required outputs are durable.
 The shared Raft driver dispatches ordinary projection, receipt lookup
 and independent native execution to ordered workers. QuePaxa performs
 delivery under its per-peer checkpoint. Neither path should start a
-second write loop inside the document store. The cache still serializes
-cold opens and eviction within a stripe. Measure those paths separately
-from steady-state admission before claiming isolation under cache churn.
+second write loop inside the document store. An ordered cold miss reserves one physical cache
+slot and a map insertion before releasing the stripe. The outgoing
+and incoming groups remain unavailable while the worker closes the old
+store and opens the new one. On return it looks up reservations by ID
+because other groups may have resized the map. Budget rejection permits
+at most one additional eviction before yielding to consensus. Ordered pressure relief closes at most one extra store outside the
+stripe per batch. Read-only cache misses, non-ordered pressure trimming
+and final retirement still perform work
+under the stripe. Measure those paths separately under cache churn.
 
 Implementation and qualification are tracked separately.
 
@@ -651,6 +657,22 @@ Implementation and qualification are tracked separately.
   completed the real write after release. All 658 LSM tests and the FD
   check passed, with 24 skips and no leaks. The pause is injected, not a
   benchmark of slow disks.
+- [x] Runs 1025 and 1026 at `ca137ee24a` passed 26 QuePaxa protocol
+  tests and 14 mounted tests. Each voter reports the decoder, timeline
+  profile and install format in a single nonce-bound response. Two equal
+  quorum observations bracket the native baseline scan, including the
+  applied prefix, ordered membership and local work identity. A changed
+  prefix invalidates the observation. This read-only preflight does not
+  authorize installation. Revalidate the placement, mount generation,
+  work token and prefix at submission and observe the durable install
+  before acknowledging it to metadata.
+- [x] Run 1027 omitted the cold-open test. Runs 1028 and 1029 selected
+  it by name (70/137). With a two-slot cache, a parked replacement
+  excluded both affected paths while a colliding group wrote and read.
+  Run 1029 denied both opens after eviction, verified no cached store,
+  pending reservation or false summary remained, reopened the victim and
+  committed the original entry on redelivery. All 137 storage, four local
+  and 14 mounted QuePaxa tests passed without skips or leaks.
 - [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures

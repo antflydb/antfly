@@ -162,6 +162,8 @@ pub const RaftApplyStore = struct {
     var parked_projection = std.atomic.Value(bool).init(false);
     const ProjectionPark = struct {
         group: u64,
+        cold_open: bool = false,
+        deny_open: bool = false,
         started: std.atomic.Value(bool) = .init(false),
         release: std.atomic.Value(bool) = .init(false),
     };
@@ -172,7 +174,8 @@ pub const RaftApplyStore = struct {
         batches: std.AutoHashMapUnmanaged(u64, OwnedBatch) = .empty,
         stores: std.AutoHashMapUnmanaged(u64, *GroupStore) = .empty,
         snapshot_readers: std.AutoHashMapUnmanaged(u64, usize) = .empty,
-        generation_preparations: std.AutoHashMapUnmanaged(u64, enum { append, replace }) = .empty,
+        generation_preparations: std.AutoHashMapUnmanaged(u64, enum { opening, append, replace }) = .empty,
+        opening_stores: u32 = 0,
         active_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
         placement_filter_enabled: bool = false,
 
@@ -588,6 +591,13 @@ pub const RaftApplyStore = struct {
 
     fn evictOldestGroupStoreLocked(self: *RaftApplyStore, shard: *BatchShard, exclude_group_id: ?u64) bool {
         _ = self;
+        const group_id = oldestEvictableGroupLocked(shard, exclude_group_id) orelse return false;
+        const removed = shard.stores.fetchRemove(group_id) orelse unreachable;
+        removed.value.close();
+        return true;
+    }
+
+    fn oldestEvictableGroupLocked(shard: *BatchShard, exclude_group_id: ?u64) ?u64 {
         var oldest_group_id: ?u64 = null;
         var oldest_access: u64 = std.math.maxInt(u64);
         var it = shard.stores.iterator();
@@ -599,28 +609,50 @@ pub const RaftApplyStore = struct {
             oldest_group_id = group_id;
             oldest_access = entry.value_ptr.*.last_access;
         }
-        const group_id = oldest_group_id orelse return false;
-        const removed = shard.stores.fetchRemove(group_id) orelse unreachable;
-        removed.value.close();
-        return true;
+        return oldest_group_id;
     }
 
-    fn trimGroupStoresForPressureLocked(self: *RaftApplyStore, shard: *BatchShard, exclude_group_id: ?u64) void {
+    fn groupStoreTarget(self: *RaftApplyStore) usize {
         const pressure = if (self.resource_manager) |manager|
             manager.sliceStats(.lsm_in_memory_state).pressure
         else
             resource_manager_mod.Pressure.normal;
-        const target = switch (pressure) {
+        return switch (pressure) {
             .normal => self.max_cached_group_stores_per_shard,
             .soft => @max(@as(usize, 1), self.max_cached_group_stores_per_shard / 2),
             .hard => 1,
         };
-        while (shard.stores.count() > target) {
-            if (!self.evictOldestGroupStoreLocked(shard, exclude_group_id)) break;
-        }
+    }
+
+    fn trimGroupStoresForPressureLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) void {
+        // Ordered batches pay at most one pressure trim across all prefixes.
+        if (shard.generation_preparations.get(group_id) == .append) return;
+        if (shard.stores.count() > self.groupStoreTarget())
+            _ = self.evictOldestGroupStoreLocked(shard, group_id);
+    }
+
+    fn trimOrderedStoreLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) void {
+        if (shard.stores.count() <= self.groupStoreTarget()) return;
+        const id = oldestEvictableGroupLocked(shard, group_id) orelse return;
+        // Optional relief must never fail a committed entry. Keep the slot
+        // charged and the path fenced until the backend has drained.
+        shard.generation_preparations.putNoClobber(self.alloc, id, .opening) catch return;
+        const retiring = shard.stores.fetchRemove(id).?.value;
+        shard.opening_stores += 1;
+        const io = self.runtimeIo();
+        shard.mutex.unlock(io);
+        retiring.close();
+        shard.mutex.lockUncancelable(io);
+        shard.opening_stores -= 1;
+        self.finishGenerationPreparationLocked(shard, id);
     }
 
     fn groupStoreLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64, create: bool) !?*GroupStore {
+        return self.acquireGroupStoreLocked(shard, group_id, create, false);
+    }
+
+    fn acquireGroupStoreLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64, create: bool, ordered_open: bool) !?*GroupStore {
+        if (shard.generation_preparations.get(group_id) == .opening) return error.RaftApplyWriterUnavailable;
         if (shard.stores.get(group_id)) |store| {
             store.last_access = self.nextGroupStoreAccess();
             self.trimGroupStoresForPressureLocked(shard, group_id);
@@ -630,24 +662,28 @@ pub const RaftApplyStore = struct {
         defer self.alloc.free(path);
         if (!create and !self.pathExists(path)) return null;
         if (self.read_only and !self.pathExists(path)) return null;
-        try shard.stores.ensureUnusedCapacity(self.alloc, 1);
+        // A sibling can resize the cache while an ordered open is away.
+        // Reserve both the physical slot and the map insertion before I/O.
+        try shard.stores.ensureUnusedCapacity(self.alloc, shard.opening_stores + 1);
+        var relieve = false;
         while (true) {
-            while (shard.stores.count() >= self.max_cached_group_stores_per_shard) {
+            const full = shard.stores.count() + shard.opening_stores >= self.max_cached_group_stores_per_shard;
+            if (!ordered_open and full) {
                 // The opaque kernel boundary only preserves declared
                 // errors. Signal retry here for both consensus drivers,
                 // including lookups before the durable batch is submitted.
                 if (!self.evictOldestGroupStoreLocked(shard, null)) return error.RaftApplyWriterUnavailable;
             }
-            const store = GroupStore.open(
-                self.alloc,
-                path,
-                self.no_sync,
-                self.read_only,
-                self.resource_manager,
-                self.backend_runtime,
-                self.nextGroupStoreAccess(),
-            ) catch |err| switch (err) {
+            const store = self.openGroupStoreLocked(shard, group_id, path, ordered_open, full or relieve) catch |err| switch (err) {
                 error.ResourceBudgetExceeded => {
+                    // Never chase an unbounded stream of new cache entries.
+                    // One extra victim per ordered attempt, then yield to
+                    // the consensus owner with the original admission error.
+                    if (ordered_open) {
+                        if (relieve or shard.stores.count() == 0) return error.RaftApplyWriterUnavailable;
+                        relieve = true;
+                        continue;
+                    }
                     if (self.evictOldestGroupStoreLocked(shard, null)) continue;
                     return err;
                 },
@@ -658,6 +694,43 @@ pub const RaftApplyStore = struct {
             self.trimGroupStoresForPressureLocked(shard, group_id);
             return store;
         }
+    }
+
+    fn openGroupStoreLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64, path: []const u8, ordered: bool, evict: bool) !*GroupStore {
+        const io = self.runtimeIo();
+        var victim: ?u64 = null;
+        var retiring: ?*GroupStore = null;
+        if (ordered) {
+            if (evict) {
+                const id = oldestEvictableGroupLocked(shard, null) orelse return error.RaftApplyWriterUnavailable;
+                // Block reopening this path until close has drained all
+                // workers. The replacement inherits the victim's slot.
+                try shard.generation_preparations.putNoClobber(self.alloc, id, .opening);
+                victim = id;
+                retiring = shard.stores.fetchRemove(id).?.value;
+            }
+            std.debug.assert(shard.generation_preparations.get(group_id) == .append);
+            shard.generation_preparations.getPtr(group_id).?.* = .opening;
+            shard.opening_stores += 1;
+            shard.mutex.unlock(io);
+        }
+        defer if (ordered) {
+            shard.mutex.lockUncancelable(io);
+            if (victim) |id| self.finishGenerationPreparationLocked(shard, id);
+            shard.opening_stores -= 1;
+            shard.generation_preparations.getPtr(group_id).?.* = .append;
+        };
+        if (builtin.is_test and ordered) if (self.test_park_projection) |park| {
+            if (park.group == group_id and park.cold_open) {
+                park.started.store(true, .release);
+                while (!park.release.load(.acquire)) platform.time.yieldBriefly();
+            }
+        };
+        if (retiring) |store| store.close();
+        if (builtin.is_test and ordered) if (self.test_park_projection) |park| {
+            if (park.group == group_id and park.deny_open) return error.ResourceBudgetExceeded;
+        };
+        return GroupStore.open(self.alloc, path, self.no_sync, self.read_only, self.resource_manager, self.backend_runtime, self.nextGroupStoreAccess());
     }
 
     fn writableGroupStoreLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) !*GroupStore {
@@ -2646,6 +2719,10 @@ pub const RaftApplyStore = struct {
         try shard.generation_preparations.putNoClobber(self.alloc, group_id, .append);
         defer self.finishGenerationPreparationLocked(shard, group_id);
 
+        if (!self.read_only and !shard.stores.contains(group_id))
+            _ = try self.acquireGroupStoreLocked(shard, group_id, true, true);
+        self.trimOrderedStoreLocked(shard, group_id);
+
         // A freeze certifies the durable projection through its predecessor.
         // Followers can receive that predecessor in the same Ready, including
         // an acknowledgement or the last split delta. Persist each preceding
@@ -2826,7 +2903,7 @@ pub const RaftApplyStore = struct {
             shard.mutex.unlock(io);
             defer shard.mutex.lockUncancelable(io);
             if (builtin.is_test) if (self.test_park_projection) |park| {
-                if (park.group == group_id) {
+                if (park.group == group_id and !park.cold_open) {
                     park.started.store(true, .release);
                     while (!park.release.load(.acquire)) platform.time.yieldBriefly();
                 }
@@ -7622,6 +7699,14 @@ test "data raft apply store refuses stale snapshot projection regression" {
 }
 
 test "data raft durable projection does not monopolize a colliding group stripe" {
+    try testProjectionIsolation(false);
+}
+
+test "data raft cold store open reserves its slot without blocking a colliding group" {
+    try testProjectionIsolation(true);
+}
+
+fn testProjectionIsolation(cold_open: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const a = std.testing.allocator;
@@ -7634,9 +7719,14 @@ test "data raft durable projection does not monopolize a colliding group stripe"
     const second = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=") }});
     defer a.free(second);
     const sibling = 1 + batch_shard_count;
+    const victim = 1 + 12 * batch_shard_count;
+    if (cold_open) {
+        store.max_cached_group_stores_per_shard = 2;
+        try store.writeBatch(victim, 1, first);
+    }
     try store.writeBatch(sibling, 1, first);
     for ([_][]const u8{ first, second }, 1..) |bytes_to_write, index| {
-        var park = RaftApplyStore.ProjectionPark{ .group = 1 };
+        var park = RaftApplyStore.ProjectionPark{ .group = 1, .cold_open = cold_open };
         store.test_park_projection = &park;
         const Writer = struct {
             fn run(owner: *RaftApplyStore, position: u64, bytes: []const u8) anyerror!void {
@@ -7657,20 +7747,26 @@ test "data raft durable projection does not monopolize a colliding group stripe"
         try std.testing.expect(stripe.mutex.tryLock());
         stripe.mutex.unlock(store.runtimeIo());
         try std.testing.expectError(error.RaftApplyWriterUnavailable, store.writeBatch(1, index, bytes_to_write));
-        _ = try store.raftBatchProtocolVersionForRequest(1);
-        _ = try store.workAssignment(1);
-        const membership = try store.observeMergeMembership(a, 1);
-        try std.testing.expectEqual(@as(u64, index - 1), membership.applied_index);
-        try std.testing.expect(try store.currentMergeSourceState(a, 1) == null);
-        try std.testing.expect(try store.currentMergeReceiverState(a, 1) == null);
-        var split = try store.observeSplitControl(a, 1);
-        defer split.deinit(a);
-        try std.testing.expect(split.state == null);
-        try std.testing.expectError(error.SplitSourceProjectionNotReady, store.latestBatchForTransition(1));
-        if (index == 2) {
-            const previous = try store.committedNormalEntry(a, 1, 1, 1, 1024);
-            defer a.free(previous);
-            try std.testing.expectEqualStrings("put:a=", previous);
+        if (cold_open) {
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, store.workAssignment(1));
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, store.workAssignment(victim));
+            try std.testing.expectEqual(@as(u32, 1), stripe.opening_stores);
+        } else {
+            _ = try store.raftBatchProtocolVersionForRequest(1);
+            _ = try store.workAssignment(1);
+            const membership = try store.observeMergeMembership(a, 1);
+            try std.testing.expectEqual(@as(u64, index - 1), membership.applied_index);
+            try std.testing.expect(try store.currentMergeSourceState(a, 1) == null);
+            try std.testing.expect(try store.currentMergeReceiverState(a, 1) == null);
+            var split = try store.observeSplitControl(a, 1);
+            defer split.deinit(a);
+            try std.testing.expect(split.state == null);
+            try std.testing.expectError(error.SplitSourceProjectionNotReady, store.latestBatchForTransition(1));
+            if (index == 2) {
+                const previous = try store.committedNormalEntry(a, 1, 1, 1, 1024);
+                defer a.free(previous);
+                try std.testing.expectEqualStrings("put:a=", previous);
+            }
         }
         if (index == 1) {
             // Force a cache rehash while the first summary is outstanding.
@@ -7683,6 +7779,28 @@ test "data raft durable projection does not monopolize a colliding group stripe"
         try writer.await(std.testing.io);
         try std.testing.expectEqual(@as(u64, index), (try store.latestBatch(1)).?.commit_index);
         try store.writeBatch(1, index, bytes_to_write);
+        if (cold_open) {
+            try std.testing.expectEqual(@as(u32, 0), stripe.opening_stores);
+            try std.testing.expectEqual(@as(u32, 0), stripe.generation_preparations.count());
+            _ = try store.workAssignment(victim);
+            try std.testing.expectEqual(@as(u32, 2), stripe.stores.count());
+
+            // Deny both the initial open and the one bounded relief retry.
+            // Neither group may retain a reservation or a phantom cache slot.
+            const denied = 1 + 13 * batch_shard_count;
+            park.group = denied;
+            park.deny_open = true;
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, store.writeBatch(denied, 1, first));
+            try std.testing.expectEqual(@as(u32, 0), stripe.opening_stores);
+            try std.testing.expectEqual(@as(u32, 0), stripe.generation_preparations.count());
+            try std.testing.expectEqual(@as(u32, 0), stripe.stores.count());
+            try std.testing.expect(!stripe.batches.contains(denied));
+            store.test_park_projection = null;
+            _ = try store.workAssignment(victim);
+            try store.writeBatch(denied, 1, first);
+            try std.testing.expectEqual(@as(u64, 1), (try store.latestBatch(denied)).?.commit_index);
+            break;
+        }
     }
 }
 
