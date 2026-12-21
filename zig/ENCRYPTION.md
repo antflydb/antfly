@@ -11265,11 +11265,29 @@ The [Go streaming SDK](../go/pkg/sdk/tenant_stream.go) accepts the
 trusted inventory's lowercase ciphertext SHA-256 with
 `RestoreTenantSnapshotPinned`. It compares the digest during the existing
 verification pass before contacting the destination, including on resume.
-Keep the file immutable across both passes. The incremental probe hashes
-the merged file as it writes it. This pins the merge output for restore
-and does not independently attest the base and segment generations.
-The pinned incremental APFS drill passed with stripped Debug CLI
-`d3207fca2848`, including the lost acknowledgement, interruption at
+Keep the file immutable across both passes.
+
+For [incremental recovery](../go/pkg/sdk/tenant_incremental.go), record
+the SHA-256 of each encrypted file when publishing it. Keep the trusted
+inventory separate from the archive. Use these digests at three points.
+
+1. Pass the base digest to `WriteTenantSnapshotSegmentPinned`. The SDK
+   verifies the base before requesting the log or writing a segment.
+2. Supply both `BaseSHA256` and `SegmentSHA256` in `TenantSegmentPins`
+   to `ApplyTenantSnapshotSegmentPinned`. The merge reuses the base hash
+   and hashes the segment during replay. A mismatch returns no cursor and
+   writes no output. Encrypted scratch can be used before replay finishes.
+3. Hash the merged ciphertext as it is written, discard partial output on
+   any error, and durably publish it before advancing inventory. Use its
+   digest for every restore attempt. Regenerating the same logical base
+   produces new ciphertext and requires a new inventory digest.
+
+The SDK tests exercise 10,000 base rows, encrypted scratch cleanup and
+rejection of independently encrypted copies of the same logical inputs.
+They also apply a subsequent segment to a regenerated base with a new pin.
+
+The incremental APFS drill with all three pins passed with stripped Debug
+CLI `d3207fca2848` and SDK probe `232bf389ebea`, including the lost acknowledgement, interruption at
 128 rows and two successful 138-row completions. The Go SDK test
 rejects a different inventory digest before any destination request
 on both initial restore and resume.
@@ -11374,8 +11392,14 @@ Two large Debug runs stopped without progress at 1,216 and 1,344 rows.
 Earlier packaged attempts failed to confirm source setup or encountered
 intent conflicts during preparation with shorter observation windows.
 The final fixture uses 64-row source batches, refreshes the reported
-leader for each batch and emits counts of selected transaction errors
-from the cluster log tails. These counts can omit older messages. A
+leader for each batch and emits counts of selected transaction errors.
+The pinned Debug drill with CLI `d3207fca2848` and probe `52dd0336c1d7`
+verified the source digest but timed out during the first write phase.
+The last checkpoint showed 1,344 rows after six unavailable responses.
+The log tails included prepare failures with `UnexpectedHttpStatus`.
+Subsequent drills scan complete lines up to 64 KiB in each available
+voter log, stopping at its size when opened. Only allowlisted labels
+and error categories are reported. A
 single successful packaged restore does not establish predictable
 recovery latency or resolve every transaction failure.
 

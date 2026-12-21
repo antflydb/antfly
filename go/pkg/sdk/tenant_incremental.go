@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"maps"
 	"slices"
@@ -59,6 +60,20 @@ func snapshotSegmentBase(ctx context.Context, r io.Reader, aead cipher.AEAD, ten
 // head. Publish the new cursor only after durably storing the entire segment.
 // Discard the output on error. The client requires raw history permission.
 func (c *AntflyClient) WriteTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, key []byte) (TenantLogCursor, error) {
+	return c.writeTenantSnapshotSegment(ctx, dst, base, tenant, source, key, "")
+}
+
+// WriteTenantSnapshotSegmentPinned also checks the base against its trusted
+// lowercase SHA-256 hex digest before requesting any log entries or writing
+// the segment. Follow the durability rules of WriteTenantSnapshotSegment.
+func (c *AntflyClient) WriteTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, key []byte, baseSHA256 string) (TenantLogCursor, error) {
+	if !validPublicationDigest(baseSHA256) {
+		return TenantLogCursor{}, errTenantBackup
+	}
+	return c.writeTenantSnapshotSegment(ctx, dst, base, tenant, source, key, baseSHA256)
+}
+
+func (c *AntflyClient) writeTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, key []byte, baseSHA256 string) (TenantLogCursor, error) {
 	if dst == nil || base == nil {
 		return TenantLogCursor{}, errTenantBackup
 	}
@@ -66,9 +81,12 @@ func (c *AntflyClient) WriteTenantSnapshotSegment(ctx context.Context, dst io.Wr
 	if err != nil {
 		return TenantLogCursor{}, err
 	}
-	_, meta, checksum, err := snapshotSegmentBase(ctx, base, aead, tenant, source)
+	info, meta, checksum, err := snapshotSegmentBase(ctx, base, aead, tenant, source)
 	if err != nil {
 		return TenantLogCursor{}, err
+	}
+	if baseSHA256 != "" && info.archive != baseSHA256 {
+		return TenantLogCursor{}, errTenantBackup
 	}
 	w := tenantSegmentWriter{w: dst, aead: aead, checksum: checksum}
 	end := meta.Cursor
@@ -94,6 +112,28 @@ func (c *AntflyClient) WriteTenantSnapshotSegment(ctx context.Context, dst io.Wr
 // is needed. Keep the previous base and discard dst on error. Flush, close
 // and publish dst before accepting the returned cursor as durable.
 func ApplyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, key []byte, scratchDir string) (TenantLogCursor, error) {
+	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, key, scratchDir, nil)
+}
+
+// TenantSegmentPins identifies the exact encrypted inputs approved for one
+// merge. Both values must be lowercase SHA-256 hex from trusted inventory.
+type TenantSegmentPins struct {
+	BaseSHA256    string
+	SegmentSHA256 string
+}
+
+// ApplyTenantSnapshotSegmentPinned checks both ciphertext digests before
+// writing any output. The logical snapshot binding still applies. When
+// regenerating a base, use the digest recorded for that new ciphertext.
+// Follow the publication and cleanup rules of ApplyTenantSnapshotSegment.
+func ApplyTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, key []byte, scratchDir string, pins TenantSegmentPins) (TenantLogCursor, error) {
+	if !validPublicationDigest(pins.BaseSHA256) || !validPublicationDigest(pins.SegmentSHA256) {
+		return TenantLogCursor{}, errTenantBackup
+	}
+	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, key, scratchDir, &pins)
+}
+
+func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, key []byte, scratchDir string, pins *TenantSegmentPins) (TenantLogCursor, error) {
 	var zero TenantLogCursor
 	if base == nil || dst == nil || segment == nil {
 		return zero, errTenantBackup
@@ -109,6 +149,14 @@ func ApplyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	if err != nil {
 		return zero, err
 	}
+	var segmentHash hash.Hash
+	if pins != nil {
+		if info.archive != pins.BaseSHA256 {
+			return zero, errTenantBackup
+		}
+		segmentHash = sha256.New()
+		segment = io.TeeReader(segment, segmentHash)
+	}
 	changes := tenantDeltas{dir: scratchDir}
 	defer changes.close()
 	end := meta.Cursor
@@ -121,6 +169,9 @@ func ApplyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	})
 	if err != nil {
 		return zero, err
+	}
+	if pins != nil && hex.EncodeToString(segmentHash.Sum(nil)) != pins.SegmentSHA256 {
+		return zero, errTenantBackup
 	}
 	run, err := changes.finish(ctx)
 	if err != nil {

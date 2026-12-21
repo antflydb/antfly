@@ -18,6 +18,7 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -155,9 +156,10 @@ func TestTenantSnapshotSegments(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
+	digest := func(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 	apply := func(base, seg []byte, after uint64) []byte {
 		var out bytes.Buffer
-		cursor, err := ApplyTenantSnapshotSegment(ctx, &out, bytes.NewReader(base), bytes.NewReader(seg), "t0", "docs", key, dir)
+		cursor, err := ApplyTenantSnapshotSegmentPinned(ctx, &out, bytes.NewReader(base), bytes.NewReader(seg), "t0", "docs", key, dir, TenantSegmentPins{BaseSHA256: digest(base), SegmentSHA256: digest(seg)})
 		if err != nil || cursor != (TenantLogCursor{Scope: "grant", After: after}) {
 			t.Fatal(cursor, err)
 		}
@@ -189,6 +191,33 @@ func TestTenantSnapshotSegments(t *testing.T) {
 	end := uint64(len(entries) + 1)
 	entries = append(entries, TenantLogEntry{Sequence: end, First: end, Last: end, Inserts: map[string]json.RawMessage{id(0): original, id(1): original, id(2 * n): changed}, Deletes: []string{id(3)}})
 	seg := segment(raw, entries...)
+	// No client transport is needed to refuse an unapproved base.
+	for _, stale := range []string{"", digest(base(n, original))} {
+		var dst bytes.Buffer
+		cursor, err := new(AntflyClient).WriteTenantSnapshotSegmentPinned(ctx, &dst, bytes.NewReader(raw), "t0", "docs", key, stale)
+		if err != errTenantBackup || cursor != (TenantLogCursor{}) || dst.Len() != 0 {
+			t.Fatal("unexpected segment from stale base", cursor, err, dst.Len())
+		}
+	}
+	// Independent encryptions of the same logical history remain valid
+	// cryptographically but are different retained generations.
+	for _, pins := range []TenantSegmentPins{
+		{BaseSHA256: digest(raw)},
+		{SegmentSHA256: digest(seg)},
+		{BaseSHA256: digest(base(n, original)), SegmentSHA256: digest(seg)},
+		{BaseSHA256: digest(raw), SegmentSHA256: digest(segment(raw, entries...))},
+	} {
+		var out bytes.Buffer
+		input := bytes.NewReader(seg)
+		cursor, err := ApplyTenantSnapshotSegmentPinned(ctx, &out, bytes.NewReader(raw), input, "t0", "docs", key, dir, pins)
+		if err != errTenantBackup || cursor != (TenantLogCursor{}) || out.Len() != 0 {
+			t.Fatal("unexpected pinned merge", cursor, err, out.Len())
+		}
+		if pins.BaseSHA256 != digest(raw) && input.Len() != len(seg) {
+			t.Fatal("read increment before verifying base")
+		}
+		checkEmpty()
+	}
 	next := apply(raw, seg, end)
 	checkEmpty()
 	info, err := readTenantSnapshot(ctx, bytes.NewReader(next), aead, "t0", "docs", nil, func(_ int, p *TenantExportPage) error {

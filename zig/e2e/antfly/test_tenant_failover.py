@@ -2829,6 +2829,43 @@ def _restore_diagnostics(lines):
     return counts
 
 
+def _restore_log_lines(paths):
+    # Bound each read and stop at the original file size even if voters
+    # continue logging during cleanup. Do not parse fragments as events.
+    for path in paths:
+        try:
+            with path.open("rb") as log:
+                remaining = os.fstat(log.fileno()).st_size
+                skipping = False
+                while remaining:
+                    chunk = log.readline(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    if chunk.endswith(b"\n"):
+                        if not skipping:
+                            yield chunk.decode("utf-8", errors="replace")
+                        skipping = False
+                    else:
+                        skipping = True
+        except OSError:
+            # A diagnostic failure must not mask the restore failure.
+            print("tenant restore log unavailable", flush=True)
+
+
+def test_restore_diagnostics_history(tmp_path, capsys):
+    first = tmp_path / "data.log"
+    second = tmp_path / "metadata.log"
+    event = b"transaction prepare failed table=private err=IntentConflict\n"
+    first.write_bytes(event + b"x" * 65536 + event + b"private\n" * 8192)
+    second.write_bytes(event + event.rstrip())
+    counts = _restore_diagnostics(
+        _restore_log_lines([first, tmp_path / "missing", second])
+    )
+    assert counts == {("transaction prepare failed", "IntentConflict"): 2}
+    assert capsys.readouterr().out == "tenant restore log unavailable\n"
+
+
 def test_restore_diagnostics():
     lines = [
         "transaction prepare failed table=private group_id=1 err=Timeout",
@@ -2969,7 +3006,9 @@ def _check_large_tenant_restore(cluster, archive, properties):
             run("large-resume", base, password)
             run("large-verify", base, password)
         finally:
-            counts = _restore_diagnostics(target.debug_logs().splitlines())
+            counts = _restore_diagnostics(
+                _restore_log_lines([*target.metadata_log_paths, *target.data_log_paths])
+            )
             for (phase, error), count in sorted(counts.items()):
                 print("tenant restore", phase, error, count, flush=True)
         target.assert_processes_alive()
@@ -2978,13 +3017,15 @@ def _check_large_tenant_restore(cluster, archive, properties):
 def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
+    pins = {}
+
     def run(op, url, password):
         _run_tenant_probe(
-            "TestTenantNativeStream",
+            "TestTenantPinnedStream",
             op,
             url,
             str(tmp_path),
-            input=json.dumps({"password": password, "key": key}),
+            input=json.dumps({"password": password, "key": key, "pins": pins}),
             timeout=90,
         )
 
@@ -3004,6 +3045,9 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
         )
         grant(export_rows=True, raw_changes=True, sql_transactions=True)
         run("tenant-stream-export", base, password)
+        for filename, field in (("base", "BaseSHA256"), ("segment", "SegmentSHA256")):
+            with (tmp_path / filename).open("rb") as stream:
+                pins[field] = hashlib.file_digest(stream, "sha256").hexdigest()
         source.assert_processes_alive()
 
     # Recreate schema and permissions on a fresh cluster. The destination
