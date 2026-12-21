@@ -2696,7 +2696,15 @@ const OwnedRead = struct {
             .parameter_owner = request.parameter_owner,
         });
         if (self.native_adapter.managed_group_keys.len != 0) try boundGroupMemory(&limits, alloc);
-        const opened = try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, limits);
+        const opened = opening: {
+            // Only lend the execution lease during synchronous cursor creation.
+            // Subsequent page publication independently rechecks owner tenure.
+            if (self.native_adapter.pending_transaction_cut) |*cut| cut.stream_execution = transaction_lease;
+            defer if (self.native_adapter.pending_transaction_cut) |*cut| {
+                cut.stream_execution = null;
+            };
+            break :opening try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, limits);
+        };
         if (opened == null) {
             if (self.native_cut) |cut| cut.release();
             if (self.decision_runtime) |*active| active.deinit();

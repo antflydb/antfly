@@ -6513,37 +6513,58 @@ def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
     return reference
 
 
+def _encrypted_frozen_cluster(binary, monkeypatch, work):
+    from test_encrypted_volume_recovery import keyring
+
+    monkeypatch.setenv("TMPDIR", str(work))
+    monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
+    rings = {}
+    for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
+        rings[role] = keyring(work / f"{role}.json", role)
+        monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(rings[role]))
+    cluster = MetadataPgwireRecoveryCluster(
+        binary,
+        backend="raft",
+        root_parent=work,
+        protect_primary=True,
+        protect_raft_transfer=True,
+        protect_raft_wal=True,
+        data_health=True,
+    )
+    return cluster, rings
+
+
 @e2e_resource("antfly_process")
 def test_raft_encrypted_frozen_generation(monkeypatch, request):
     """Freeze historical births and update the live relation in one SQL commit."""
     from encrypted_volumes import encrypted_image
-    from test_encrypted_volume_recovery import keyring
 
     psycopg = pytest.importorskip("psycopg")
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("raft-frozen") as work:
-        monkeypatch.setenv("TMPDIR", str(work))
-        monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
-        rings = {}
-        for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
-            rings[role] = keyring(work / f"{role}.json", role)
-            monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(rings[role]))
-        cluster = MetadataPgwireRecoveryCluster(
-            binary,
-            backend="raft",
-            root_parent=work,
-            protect_primary=True,
-            protect_raft_transfer=True,
-            protect_raft_wal=True,
-            data_health=True,
-        )
+        cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             historical = secrets.token_hex(32)
             live = secrets.token_hex(32)
-            with cluster.connect() as db:
+            with (
+                cluster.connect() as db,
+                cluster.connect() as older,
+                cluster.connect() as independent,
+            ):
                 db.execute(
                     "CREATE TABLE frozen_seed (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
+                )
+                independent.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
+                assert independent.execute("SELECT 1::BIGINT AS amount").fetchall() == [
+                    (1,)
+                ]
+                older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                assert (
+                    older.execute(
+                        "SELECT amount FROM frozen_seed ORDER BY id"
+                    ).fetchall()
+                    == []
                 )
                 db.execute("BEGIN")
                 db.execute("TRUNCATE frozen_seed")
@@ -6559,6 +6580,19 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                     "SELECT amount FROM frozen_seed ORDER BY id"
                 ).fetchall() == [(53,), (55,)]
 
+                # The older cut sees frozen births and excludes the later update.
+                assert older.execute(
+                    "SELECT amount, note FROM frozen_seed ORDER BY id"
+                ).fetchall() == [(52, historical), (55, live)]
+                # Reading the predecessor before TRUNCATE registered a range
+                # that cannot be validated against the new table at commit.
+                with pytest.raises(psycopg.errors.SerializationFailure):
+                    older.execute("COMMIT")
+                assert independent.execute(
+                    "SELECT amount, note FROM frozen_seed ORDER BY id"
+                ).fetchall() == [(52, historical), (55, live)]
+                independent.execute("COMMIT")
+
                 for amount in range(79, 85):
                     assert (
                         db.execute(
@@ -6569,6 +6603,7 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
 
             def inspect():
                 transfers = 0
+                sealed = 0
                 markers = list(cluster.root.rglob("table-db.frozen-import-*.enrolled"))
                 assert len(markers) == len(cluster.data_node_ids), cluster.debug_logs()
                 for marker in markers:
@@ -6595,6 +6630,41 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                         binary, frozen, history, rings["PRIMARY"], "PRIMARY"
                     )
                     _verify_directory_key(binary, frozen, owner, rings["PRIMARY"], None)
+                    # The image is sealed by file identity. A directory rewrap
+                    # must leave the old wrapping key in the retained inventory.
+                    images = list(
+                        frozen.with_name(frozen.name + ".generation-images").glob(
+                            "*/generation-image.json"
+                        )
+                    )
+                    for manifest in images:
+                        sealed += 1
+                        image = manifest.parent
+                        _verify_directory_key(
+                            binary, image, history, rings["PRIMARY"], "PRIMARY"
+                        )
+                        envelope = image / "directory.key"
+                        before = envelope.stat()
+                        encoded = envelope.read_bytes()
+                        denied = subprocess.run(
+                            [
+                                binary,
+                                "storage",
+                                "rewrap-directory-primary",
+                                image,
+                                history,
+                                rings["PRIMARY"],
+                                rings["DATA"],
+                            ],
+                            capture_output=True,
+                            timeout=15,
+                        )
+                        assert denied.returncode == 1, denied.stderr
+                        after = envelope.stat()
+                        assert before.st_ino == after.st_ino
+                        assert before.st_mtime_ns == after.st_mtime_ns
+                        assert encoded == envelope.read_bytes()
+
                     _verify_directory_key(
                         binary,
                         frozen / "change_journal",
@@ -6621,6 +6691,7 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                             frozen=True,
                         )
                         transfers += 1
+                assert sealed, cluster.debug_logs()
                 assert transfers, cluster.debug_logs()
 
             cluster.restart_cold_majority(
@@ -6637,6 +6708,155 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                         # Retry the entire autocommit read while the cold voters elect.
                         return False
                     assert rows == [(84,), (55,)]
+                    return True
+
+                assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
+        finally:
+            cluster.stop()
+    record_volume_evidence(request)
+
+
+def _raft_counter(cluster, session, index, name):
+    port = cluster.data_health_ports[index]
+    metrics = session.get(f"http://{cluster.host}:{port}/metrics", timeout=5)
+    metrics.raise_for_status()
+    return next(
+        float(line.split()[1])
+        for line in metrics.text.splitlines()
+        if line.startswith(f"antfly_raft_{name}_total ")
+    )
+
+
+@e2e_resource("antfly_process")
+def test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter(
+    monkeypatch, request
+):
+    """Force a snapshot install and verify the receiver re-encrypted both cuts."""
+    from encrypted_volumes import encrypted_image
+
+    psycopg = pytest.importorskip("psycopg")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("raft-frozen-install") as work, requests.Session() as session:
+        cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
+        counter = partial(_raft_counter, cluster, session)
+        try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            historical, live = secrets.token_hex(32), secrets.token_hex(32)
+            with cluster.connect() as db:
+                db.execute(
+                    "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
+                )
+                db.execute("BEGIN")
+                db.execute("TRUNCATE frozen_transfer")
+                with db.cursor().copy(
+                    "COPY frozen_transfer FROM STDIN WITH (FORMAT CSV, FREEZE)"
+                ) as stream:
+                    stream.write(f"1,52,{historical}\n")
+                db.execute(
+                    f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
+                )
+                db.execute("COMMIT")
+
+                def enrollments():
+                    paths = list(
+                        cluster.root.rglob("table-db.frozen-import-*.enrolled")
+                    )
+                    return paths if len(paths) == len(cluster.data_node_ids) else None
+
+                markers = wait_until(enrollments, timeout_s=45)
+                assert markers, cluster.debug_logs()
+                (group,) = {int(m.parent.name.removeprefix("group-")) for m in markers}
+                (scope,) = {
+                    m.stem.removeprefix("table-db.frozen-import-") for m in markers
+                }
+                leader = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+                laggard = next(i for i in (1, 2) if cluster.data_node_ids[i] != leader)
+                node = cluster.data_node_ids[laggard]
+                replica = cluster.root / f"data-{node}-replicas"
+                identity = (replica / "root_identity.checkpoint").read_bytes()
+                ((primary, owner), _) = _table_directory_stores(
+                    replica, group, identity, "raft"
+                )
+                archive = primary / f"frozen-archive-{scope}"
+                assert not archive.exists()
+                proc = cluster.data_procs[laggard]
+                proc.kill()
+                proc.wait(timeout=10)
+
+                # Compact beyond the follower's last append. The initial sibling
+                # import cannot satisfy the installed archive assertions below.
+                leader_index = cluster.data_node_ids.index(leader)
+                publications = "snapshot_compaction_completions"
+                before = counter(leader_index, publications)
+                for amount in range(54, 94):
+                    assert (
+                        db.execute(
+                            f"UPDATE frozen_transfer SET amount = {amount} WHERE id = 1"
+                        ).rowcount
+                        == 1
+                    )
+                    if counter(leader_index, publications) >= before + 2:
+                        break
+                assert wait_until(
+                    lambda: counter(leader_index, publications) >= before + 2,
+                    timeout_s=45,
+                ), cluster.debug_logs()
+                cluster.restart_crashed_node(metadata=False, index=laggard)
+                assert (
+                    db.execute(
+                        "UPDATE frozen_transfer SET amount = 94 WHERE id = 1"
+                    ).rowcount
+                    == 1
+                )
+                assert wait_until(
+                    lambda: (
+                        counter(laggard, "directory_checkpoint_installs") > 0
+                        and (archive / "directory.key").is_file()
+                    ),
+                    timeout_s=90,
+                ), cluster.debug_logs()
+
+            def inspect():
+                _assert_markers_absent(replica, [historical.encode(), live.encode()])
+                history = hashlib.sha256(
+                    b"antfly/raft/frozen-primary/v1\x00" + owner.encode()
+                ).hexdigest()
+                _verify_directory_key(
+                    binary, primary, owner, rings["PRIMARY"], "PRIMARY"
+                )
+                _verify_directory_key(
+                    binary, archive, history, rings["PRIMARY"], "PRIMARY"
+                )
+                _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
+                ((wal, wal_owner),) = _raft_wal_directories(
+                    replica, node, (group,), identity
+                )
+                snapshots = list((wal.parent.parent / "snapshots").glob("state-*.snap"))
+                assert snapshots, cluster.debug_logs()
+                for snapshot in snapshots:
+                    _raft_snapshot_command(
+                        binary,
+                        snapshot,
+                        wal_owner,
+                        rings["WAL"],
+                        transfer=rings["DATA_SNAPSHOT"],
+                        scope=cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"],
+                        frozen=True,
+                    )
+
+            cluster.restart_cold_majority(
+                metadata=False, voters=(0, 1, 2), inspect_stopped=inspect
+            )
+            with cluster.connect() as db:
+
+                def recovered():
+                    try:
+                        rows = db.execute(
+                            "SELECT amount FROM frozen_transfer ORDER BY id"
+                        ).fetchall()
+                    except psycopg.errors.SerializationFailure:
+                        return False
+                    assert rows == [(94,)]
                     return True
 
                 assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
@@ -6679,15 +6899,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             snapshot_enrollment_nodes=(4, 5) if data_voters == 3 else None,
         )
 
-        def counter(index, name):
-            port = cluster.data_health_ports[index]
-            metrics = session.get(f"http://{cluster.host}:{port}/metrics", timeout=5)
-            metrics.raise_for_status()
-            return next(
-                float(line.split()[1])
-                for line in metrics.text.splitlines()
-                if line.startswith(f"antfly_raft_{name}_total ")
-            )
+        counter = partial(_raft_counter, cluster, session)
 
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev

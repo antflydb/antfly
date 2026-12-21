@@ -805,7 +805,7 @@ pub const Adapter = struct {
     dynamic_snapshot: ?*@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot = null,
     // Binding must authorize every source before a transaction contacts owners.
     // The slot belongs to the execution lease and retains the published cut.
-    pending_transaction_cut: ?struct { id: db_types.TxnId, slot: *?*@import("retained_snapshot.zig").Shared } = null,
+    pending_transaction_cut: ?struct { id: db_types.TxnId, slot: *?*@import("retained_snapshot.zig").Shared, stream_execution: ?@import("../../transactions.zig").SessionRegistry.CommitExecution = null } = null,
     dynamic_table: ?[]const u8 = null,
     ranges_staged: bool = false,
     inserting: bool = false,
@@ -3662,7 +3662,15 @@ pub const Adapter = struct {
     };
 
     fn openFrozenCut(self: *Adapter, alloc: std.mem.Allocator, scratch: std.mem.Allocator, snapshot: @import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot, input: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan) !?FrozenCutRead.Read {
-        if (self.pending_transaction_cut == null or self.context.sql_command_fence == null) return null;
+        const pending = self.pending_transaction_cut orelse return null;
+        if (self.context.sql_command_fence == null) {
+            // Streaming pgwire holds the admitted transaction's execution
+            // lease instead of a durable command fence while opening a view.
+            const execution_lease = pending.stream_execution orelse return null;
+            const guard = self.admitted_mutation orelse return null;
+            if (!execution_lease.matches(&self.server.txn_sessions, pending.id) or
+                !std.mem.eql(u8, &guard.id, &pending.id)) return null;
+        }
         const table_id = input.table_id orelse return null;
         const table_catalog = @import("../../table_catalog.zig");
         const stages = @import("../../../metadata/restore_staging.zig");

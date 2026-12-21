@@ -11256,7 +11256,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 20-case recovery check from the repository root with the E2E
+Run the 21-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -11273,11 +11273,28 @@ cold restart. Each frozen import has its own
 directory, sealed generation images and installed frozen archives in
 the retained key inventory.
 
-This case covers reopening existing Raft disks. It does not establish
-fresh-voter installation, QuePaxa recovery of frozen rows or reads from
-transactions opened before the import. In a separate distributed pgwire
-probe, a serializable reader opened before the import reported that a
-consistent statement snapshot was unavailable after commit.
+A second case, `test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter`,
+stops a follower after the frozen import and forces two more compactions.
+It checks the install counter and the newly installed frozen archive on
+that voter, authenticates the archive and live directory with separate
+owners, then checks the current row after cold restart. The follower
+already had the initial import. This leaves installation on a blank
+voter and QuePaxa recovery of frozen rows unqualified.
+
+The first test opens two serializable transactions before the import.
+Both read the original frozen values after publication. The read-only
+transaction that previously selected only a scalar commits successfully.
+The transaction that scanned the predecessor table receives a serialization
+failure at commit. Retry the entire transaction in that case. Streaming
+pgwire opens the historical view under the admitted transaction's execution
+lease. Delivery still checks the session owner on each page.
+
+The test also authenticates retained generation envelopes and checks that
+in-place directory rewrap leaves their bytes, inode and modification time
+unchanged. Retain the wrapping key while these sealed images depend on it.
+
+A separate local QuePaxa pgwire probe rejected transactional `TRUNCATE`
+before the import. The Raft results do not cover that path.
 
 The three-voter Raft case withholds one verifier through the compaction
 threshold, checks continued writes, then completes enrollment. Both three-
