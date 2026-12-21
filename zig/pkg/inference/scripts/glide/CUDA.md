@@ -1,5 +1,7 @@
 # GLiDE CUDA qualification
 
+See [Perplexity Decider v1.2](DECIDER.md) for the joint text protocol, checkpoint parity and GB10 comparisons with PyTorch and llama.cpp.
+
 The CUDA decision runtime supports the ModernBERT encoder and Qwen3.5 hybrid
 decoder checkpoints described below. Decoder kernels require compute capability
 8.0 or newer. For the BF16 `fastino/GLiDE-27B` revision
@@ -20,7 +22,7 @@ layer to the readout queries. Projections use F16 weights and operands with
 F32 accumulation and activations. Embeddings preserve BF16 storage; readout,
 normalization, attention softmax, and recurrent state use F32 arithmetic.
 
-Full attention uses query tiles of at most 256 rows through 3,072 keys and
+The general tiled path uses query tiles of at most 256 rows through 3,072 keys and
 128 rows for longer contexts, with a bounded 256 MiB workspace. Disjoint ranges and shapes outside that workspace use streaming
 attention. DeltaNet rows of at least 256 tokens use 32-token chunks, a
 lower-triangular solve, and tensor-core state updates. Decay products do not
@@ -47,6 +49,12 @@ The encoder also tiles its GeGLU projections at 1,024 rows. Idle temporary
 buffers are reused for repeated input geometry and retired when geometry
 changes, so varied prompt lengths do not accumulate old working sets.
 
+On the qualified SM121 path with zero vendor workspace and aligned F16
+weights, a full-width 17,408-column FFN uses 2,048-row tiles for requests
+of 4,096 or more tokens when the temporary cache budget is at most 1 GiB.
+This reduces scratch from 680 to 340 MiB. Larger budgets retain 4,096-row
+tiles. Explicit `ANTFLY_GLIDE_CUDA_FFN_TILE_ROWS` settings take precedence.
+
 Diagnostic switches, scoped to GLiDE:
 
 - `ANTFLY_GLIDE_CUDA_FP32=1`: F32 weights and attention, exact recurrence.
@@ -57,6 +65,143 @@ Diagnostic switches, scoped to GLiDE:
 - `ANTFLY_GLIDE_CUDA_FFN_TILE_ROWS=1024`: override the decoder FFN tile (1–4,096 rows).
 - `ANTFLY_GLIDE_CUDA_DISABLE_SHARED_PROJECTIONS=1`: stage each DeltaNet input projection separately.
 - `ANTFLY_GLIDE_CUDA_RETAIN_SHAPES=1`: retain temporary buffers across input geometries.
+
+### Shared normalization and residual projections
+
+On SM121 the packed decoder can feed the gate/up and grouped attention
+projections directly from RMSNorm at 128 rows and above, subject to the
+existing projection geometry checks. The standalone activation catalog
+emits BF16 and F16 versions from the same Tile normalization family. Both
+use the shared 256-thread F32 reduction and `native_math.rms(.scale_then_weight)`.
+The weight offset is applied in F32. Only the final projection operand is
+rounded. This avoids a separate conversion of the full
+normalized tensor and can consume unadjusted norm weights directly.
+
+The graph's `GatedFfnNoBiasRequest.pre_norm_residual` asks for a complete
+pre-norm block. The same F32 input row serves as the residual for the down
+projection. The cuBLASLt dense plan reads it as C with beta one and writes
+an independent F32 destination. Each tile borrows the corresponding source
+rows, including the partial last tile. Callers that omit the field still
+receive just the FFN projection. Unqualified backends decline the combined
+request and the decoder retains the separate operations.
+
+The activation oracle checked 48 shapes and offsets per precision plus
+12 activation cases. All results matched the separate operations bitwise,
+including guard and read-only checks. With CUDA 13.0.88 the standalone PTX
+grew from 11,047 to 14,758 bytes. Offline SM121 assembly preserved the
+instructions and resource counts of all five existing programs. For the new F16
+entry, ptxas reports 22 registers per thread, 1,024 bytes of static
+shared memory and no stack or spill traffic. The SM121 cubin resource
+dump reports 2,048 shared bytes for each precision.
+
+From `zig/pkg/inference`, regenerate the Tile sources before the CUDA image,
+then check the oracle with a CUDA-capable PyTorch installation.
+
+```sh
+zig build tile-kernel-codegen -- --write
+python3 scripts/regen_cuda_standalone.py --family activation_bf16 --write
+NVCC=/usr/local/cuda-13.0/bin/nvcc bash scripts/lightonocr3/verify_cuda_activations.sh
+zig build test-tile-kernels test-glide-cuda check-kernel-ownership -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
+```
+
+See the [paired GB10 results](DECIDER.md#shared-projection-fusion-on-gb10)
+for operator timings and end-to-end comparisons.
+
+### Column-blocked gated projections
+
+The dense F16 path can split the gate and up matrices along the intermediate
+dimension. Each pair of GEMMs reads the same normalized input and reduces
+over the entire hidden width. A Tile epilogue immediately writes
+`SiLU(gate) * up` into the matching columns of the F16 down-projection
+input. Its F32 expression is shared with the dense BF16 output variant.
+The two small F32 buffers are reused on the same stream. The normalized
+input stays live until the last panel finishes. The down GEMM and the
+F32 residual still run once for each row tile.
+
+`CublasLt.borrowDenseSeries` borrows one untuned plan for the sequence.
+The prepared dense binding checks buffer sizes, aliasing, pointer alignment,
+workspace and context on every submission. A successful launch publishes
+the plan. Its cache lease stays live across all panels. Bias, gradient and
+autotuned requests cannot use this API. The schedule needs no weight
+repacking or additional persistent copy.
+
+The current policy targets SM121 with cuBLASLt 130101 or 130401, aligned
+F16 weights and zero vendor workspace. For hidden widths 2,048 and 2,560,
+longer inputs repeat the 2,048-row schedule and use the same panel width for the tail. A panel must divide the intermediate
+width exactly. Other requests retain full-width execution, including the
+existing 32 MiB gate/up workspace policy for GLiDE 27B.
+
+| Hidden width | Rows | Panel columns |
+| ---: | ---: | ---: |
+| 2,048 or 2,560 | 256–512 | 1,536 |
+| 2,048 or 2,560 | 513–1,024 | 768 |
+| 2,048 or 2,560 | 1,025–2,048 | 512 |
+| 5,120 | 256–1,024 | 1,024 |
+
+At 2,048 rows with hidden width 2,560 and intermediate width 9,216 the
+previous layout used 180 MiB of FFN scratch. The new plan needs 10 MiB for
+the input, 36 MiB for the down operand and 8 MiB for the two panels.
+These are live scratch requirements, excluding allocator retention, model
+weights and outputs.
+
+Regenerate and test using the commands above. The CUDA activation oracle
+now includes 35 strided F16 cases, with partial warps, nonzero column
+offsets, padding checks and read-only inputs. All 143 checks passed.
+With CUDA 13.0.88 the activation PTX grew from 14,758 to 16,829 bytes.
+Strict SM121 assembly comparison preserved instructions and resources
+for all six existing entries. The strided entry uses 18 registers per
+thread and no shared memory, stack or spills.
+
+See the [GB10 measurements](DECIDER.md#gated-mlp-and-gemm-plan-reuse-on-gb10) for request latency, numerical checks and operator controls.
+
+### Long inputs on GB10
+
+On SM121 with cuDNN 9.20 or newer, a fully visible segment of 2,048
+through 8,192 tokens can use the shared cuDNN text SDPA graph. It requires
+D256, scale 1/16, four KV heads, and 16 or 24 query heads. The graph casts
+Q/K/V to F16 and widens the F16 result to F32. Each segment binds its
+own token-major slices. At 8,192 tokens the four buffers require 160 MiB
+for 16 heads and 224 MiB for 24. Vendor workspace must fit within the
+same limit. Pruned queries, unsupported plans and tighter budgets retain
+the tiled path. Set `ANTFLY_INFERENCE_CUDA_GROUPED_SDPA=0` to disable
+the graph. Set `ANTFLY_TEST_REQUIRE_GROUPED_SDPA=1` in `test-glide-cuda`
+to require both head layouts to execute it in the packed segment test.
+
+On SM121 with cuBLASLt 130101 or 130401, the dense attention planner
+can finish one KV head and its query heads before starting the next.
+This applies to contiguous bidirectional segments with 1,024–8,192 keys,
+at least 128 queries and at most eight query heads per KV head. It uses
+up to 256 query rows at 1,024 keys, 128 through 3,072 keys and 128 above
+4,096 keys. In between it uses 64 rows for six heads per group
+and 96 for other group sizes. At 2,048 keys
+and 16 query heads over four KV heads the F32 scores and F16 probabilities
+occupy 6 MiB combined, down from 48 MiB. The register softmax excludes
+padded keys and zeroes their output columns. Each segment uses its own
+key range, even when the total batch exceeds 4,096 tokens.
+
+For unpruned projections with 1,024–16,384 rows, full attention uses the
+same input staging as DeltaNet. One normalization produces the F16
+operand for all three projection GEMMs. D256 query normalization reads
+the interleaved projection directly. Query and key normalization
+share the partial rotary phase with the existing M-RoPE program. The
+output gate reads the other half of each query head. DeltaNet can defer
+its D128 RMSNorm and SiLU gate when every segment starts a fresh chunk
+sequence. Both gates write the F16 input to the output GEMM, which adds
+the F32 residual. Pruned queries retain the separate residual gather.
+
+The shared activation check covers both head strides, distinct rotary
+axes, the two gate layouts, and nine softmax widths including odd tails.
+All 156 cases passed. The 8,192-column program uses 78 registers, 1 KiB
+of shared memory and no spills. Its maximum absolute probability error
+was 4.77e-7. CUDA 13.0.88 produced 135,571 bytes of PTX. Strict SM121
+comparison preserved instructions and resources for all 11 earlier entries.
+
+In the initial 4,096-column qualification we checked five softmax widths.
+All 152 cases passed. CUDA 13.0.88 produced 69,530 bytes of PTX, up from
+16,829 bytes. Strict SM121 assembly comparison found unchanged code and
+resources for all seven prior entries. The new softmax, rotary, sigmoid
+and RMSNorm with SiLU entries used 48, 24, 15 and 19 registers per
+thread respectively with no spills.
 
 ### Grouped DeltaNet on GB10
 

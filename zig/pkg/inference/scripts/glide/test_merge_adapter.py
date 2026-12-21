@@ -66,6 +66,24 @@ class AdapterMergeTest(unittest.TestCase):
             merged[self.name], nf4_base(self.weight) + 1, atol=0, rtol=0
         )
 
+    def test_decider_qlora_reconstructs_frozen_weights_and_drops_stale_hashes(self):
+        target = "language_model.layers.0.mlp.gate_proj.weight"
+        frozen = "language_model.layers.0.self_attn.q_proj.weight"
+        self.report["target_weights"] = [target]
+        self.adapter = {k.replace(self.name, target): v for k, v in self.adapter.items()}
+        save_file(
+            {target: self.weight, frozen: self.weight.bfloat16()},
+            self.base / "model.safetensors",
+        )
+        (self.base / "joint_config.json").write_text("{}")
+        (self.base / "release-manifest.json").write_text("{}")
+        self.report.update(method="qlora", quantization="nf4-block64")
+        self.merge()
+        merged = load_file(self.output / "model.safetensors")
+        torch.testing.assert_close(merged[frozen], nf4_base(self.weight), atol=0, rtol=0)
+        self.assertTrue((self.output / "joint_config.json").is_file())
+        self.assertFalse((self.output / "release-manifest.json").exists())
+
     def test_indexed_f32_lora_preserves_precision(self):
         self.report["projection_dtype"] = "f32"
         self.adapter[self.name + ".lora_B"].fill_(0.0001)

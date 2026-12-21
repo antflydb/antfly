@@ -17,6 +17,7 @@ test "GLiDE CUDA focused test closure" {
     _ = @import("architectures/session_factory.zig");
     _ = @import("models/load_plan.zig");
     _ = @import("finetune/glide_training.zig");
+    _ = @import("finetune/decider_training.zig");
     _ = @import("pipelines/glide_images.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
     _ = @import("ops/cuda/families/qwen35/glide/delta.zig");
@@ -195,4 +196,106 @@ test "GLiDE CUDA cuDNN vision attention preserves BSHD positions and noncausal w
         }
         for (result, actual[first..][0..dim]) |expected, value| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected / total)), value, 0.004);
     };
+}
+
+test "Decider CUDA v1.2 joint token and probability parity" {
+    const std = @import("std");
+    const env = @import("antfly_platform").env;
+    const dir = env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.MissingDeciderCheckpoint;
+    const fixture = env.getenv("ANTFLY_DECIDER_REFERENCE") orelse return error.MissingGlideFixture;
+    const pipeline = @import("pipelines/glide.zig");
+    const glide = @import("models/glide.zig");
+    const files = @import("util/c_file.zig");
+    const backends = @import("backends/backends.zig");
+    const gpa = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { request: std.json.Value, ids: []const i32, markers: []const usize, logits: []const []const f32 };
+    const cases = try std.json.parseFromSliceLeaky([]Case, a, try files.readFileMax(a, fixture, 1 << 24), .{});
+    try std.testing.expect(cases.len > 0);
+    var config = try glide.loadDecisionConfig(a, dir);
+    defer config.deinit(a);
+    try std.testing.expect(config.joint);
+    const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(gpa, try files.readFileFromDir(a, dir, "tokenizer.json"));
+    const tok = tokenizer.tokenizer();
+    defer tok.deinitTokenizer();
+    const questions = (try pipeline.prompt.parseSystemOne(a, cases[0].request)).questions;
+    const states = try a.alloc([]const u8, cases.len);
+    try pipeline.prompt.validateJointTokenizer(a, tok, &config);
+    for (cases, states) |case, *state| {
+        state.* = (try pipeline.prompt.parseSystemOne(a, case.request)).state;
+        var text: std.ArrayList(u8) = .empty;
+        try pipeline.prompt.renderJoint(a, &text, config.codes, state.*, questions);
+        const ids = try tok.encode(a, text.items);
+        try std.testing.expectEqualSlices(i32, case.ids, ids);
+        try std.testing.expectEqual(questions.len, case.markers.len);
+        for (case.markers) |marker| try std.testing.expectEqual(glide.marker_id, ids[marker]);
+    }
+    var manager = backends.SessionManager.initWithIo(gpa, std.testing.io);
+    manager.preferred_backends = &.{.cuda};
+    manager.required_backend = .cuda;
+    const session = try manager.loadModel(dir);
+    defer session.close();
+    // Bisect three questions into [1,2] and keep both groups in request order.
+    const split = try pipeline.execute(a, gpa, session, tok, &config, states[0..1], questions, null, .{ .max_input_tokens = cases[0].ids.len - 1 });
+    try std.testing.expectEqual(2, split.execution_chunks);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states[0..1], questions, null, .{
+        .max_input_tokens = cases[0].ids.len - 1,
+        .split_joint = false,
+    }));
+    for (split.probabilities, questions) |probs, q| try std.testing.expectEqual(q.options.len, probs.len);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states, questions, null, .{ .max_input_tokens = 1 }));
+    for ([_]usize{ 1, pipeline.default_token_budget }) |budget| {
+        const result = try pipeline.execute(a, gpa, session, tok, &config, states, questions, null, .{ .token_budget = budget });
+        var max_error: f64 = 0;
+        var flips: usize = 0;
+        for (cases, 0..) |case, i| {
+            try std.testing.expectEqual(case.ids.len, result.item_tokens[i]);
+            for (case.logits, questions, 0..) |values, question, j| {
+                const expected = try a.alloc(f64, values.len);
+                try glide.optionProbabilities(values, values.len, config.temperature, expected);
+                if (question.kind == .noul) std.mem.reverse(f64, expected);
+                const got = result.probabilities[i * questions.len + j];
+                for (expected, got) |want, actual| max_error = @max(max_error, @abs(want - actual));
+                if (std.mem.indexOfMax(f64, expected) != std.mem.indexOfMax(f64, got)) {
+                    flips += 1;
+                    std.debug.print("Decider item={d} q={d} expected={any} got={any}\n", .{ i, j, expected, got });
+                }
+            }
+        }
+        std.debug.print("Decider tokens={d} chunks={d} max_dprob={d:.6} flips={d}\n", .{ result.prompt_tokens, result.execution_chunks, max_error, flips });
+        try std.testing.expectEqual(0, flips);
+        try std.testing.expect(max_error < 0.05);
+    }
+    // Optional wall time from rendered request inputs to host probabilities.
+    // Keep compilation, model load, token parity checks and warmup out of samples.
+    if (env.getenv("ANTFLY_DECIDER_BENCH_RUNS")) |raw| {
+        const runs = try std.fmt.parseInt(usize, raw, 10);
+        if (runs == 0 or runs > 1000) return error.InvalidBenchmarkRuns;
+        const samples = try a.alloc(u64, runs);
+        const batches = if (states.len == 1) states.len else states.len + 1;
+        for (0..batches) |i| {
+            const batch = if (i == states.len) states else states[i..][0..1];
+            var tokens: usize = 0;
+            for (0..runs + 3) |iteration| {
+                var output = std.heap.ArenaAllocator.init(gpa);
+                defer output.deinit();
+                const start = std.Io.Timestamp.now(std.testing.io, .awake);
+                const result = try pipeline.execute(output.allocator(), gpa, session, tok, &config, batch, questions, null, .{});
+                const elapsed = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;
+                tokens = result.prompt_tokens;
+                try std.testing.expectEqual(1, result.execution_chunks);
+                if (iteration >= 3) samples[iteration - 3] = @intCast(elapsed);
+            }
+            const json = try std.json.Stringify.valueAlloc(a, .{
+                .engine = "antfly",
+                .batch = batch.len,
+                .tokens = tokens,
+                .decisions = batch.len * questions.len,
+                .ns = samples,
+            }, .{});
+            std.debug.print("DECIDER_BENCH {s}\n", .{json});
+        }
+    }
 }

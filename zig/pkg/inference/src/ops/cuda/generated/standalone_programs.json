@@ -245,12 +245,19 @@
   {
     "family": "activation_bf16",
     "file": "lighton_activation.ptx",
-    "entry": "lighton_silu_up_bf16",
+    "entry": "antfly_silu_product_strided_f16",
     "producer": "bf16_activation_programs.cu",
     "exports": [
+      "antfly_silu_product_strided_f16",
+      "antfly_head_rms_silu_f16_d128",
+      "antfly_head_sigmoid_product_f16_d256",
+      "antfly_head_rms_partial_rope_d256",
+      "antfly_softmax_strided_f16_4096",
+      "antfly_softmax_strided_f16_8192",
       "lighton_silu_up_bf16",
       "lighton_packed_silu_up_bf16",
       "antfly_rms_tree_bf16",
+      "antfly_rms_tree_f16",
       "lighton_silu_up_bf16_inputs",
       "lighton_bf16_residual_f32"
     ],

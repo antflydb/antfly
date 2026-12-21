@@ -511,7 +511,38 @@ pub fn singleImageHd72Shape(batch: usize, sequence: usize, heads: usize, dim: us
     return batch == 1 and heads == 16 and dim == 72 and sequence > 0 and sequence <= 4096 and sequence % 4 == 0;
 }
 
+/// Non-causal, unpadded BSHD input with one KV head per group.
+/// Qualified with cuDNN 9.20. Other layouts use the existing tiled path.
+pub fn denseGroupedF16(key: Key) bool {
+    return key.dtype == .f16 and key.batch == 1 and key.dim == 256 and key.scale == 0.0625 and
+        key.sequence >= 2048 and key.sequence <= 8192 and key.kv_heads == 4 and
+        (key.q_heads == 16 or key.q_heads == 24) and key.local_window_radius == 0 and
+        !key.padding_mask and !key.ocr_vision and !key.single_image_hd72 and !key.florence_vision and !key.dense_seq2seq;
+}
+
+test "cuDNN dense grouped text attention requires qualified layout and version" {
+    var key = Key{ .batch = 1, .q_heads = 16, .kv_heads = 4, .sequence = 2048, .dim = 256, .scale = 0.0625, .dtype = .f16 };
+    try std.testing.expect(!eligible(key, 91900));
+    try std.testing.expect(eligible(key, 92000));
+    key.q_heads = 24;
+    key.sequence = 8192;
+    try std.testing.expect(eligible(key, 92000));
+    inline for (.{ "padding_mask", "ocr_vision", "single_image_hd72", "florence_vision", "dense_seq2seq" }) |name| {
+        var other = key;
+        @field(other, name) = true;
+        try std.testing.expect(!eligible(other, 92000));
+    }
+    inline for (.{ "batch", "q_heads", "kv_heads", "sequence", "local_window_radius", "dim" }) |name| {
+        var other = key;
+        @field(other, name) += 1;
+        try std.testing.expect(!eligible(other, 92000));
+    }
+    key.scale = 1;
+    try std.testing.expect(!eligible(key, 92000));
+}
+
 fn eligible(key: Key, version: usize) bool {
+    if (denseGroupedF16(key)) return version >= 92000;
     if (key.batch == 0 or key.sequence == 0 or !std.math.isFinite(key.scale)) return false;
     if (key.single_image_hd72) return key.dtype == .bf16 and !key.ocr_vision and !key.florence_vision and !key.dense_seq2seq and
         !key.padding_mask and key.local_window_radius == 0 and key.kv_heads == key.q_heads and

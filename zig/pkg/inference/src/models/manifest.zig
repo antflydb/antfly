@@ -307,6 +307,7 @@ pub const listing_compatibility_sidecars = [_][]const u8{
     // GLiDE detection: the readout's presence, the decision config, and the
     // NVFP4 marker that makes a checkpoint unsupported.
     glide.decision_config_file,
+    glide.joint_config_file,
     glide.readout_file,
     "quant_config.json",
 };
@@ -437,12 +438,13 @@ pub const ModelManifest = struct {
     gliner_span_special_tokens_digest: ?boundary_bundle.Digest = null,
     /// The config declares a valid ModernBERT Laya decision head.
     laya_declared: bool = false,
-    /// A Fastino GLiDE decision checkpoint: `decision_config.json` (format 1)
-    /// plus `readout.safetensors` next to a ModernBERT or Qwen3.5 backbone.
+    /// Decision checkpoint with a separate 255-way readout. Format 1 is
+    /// GLiDE. Format 2 additionally requires Decider's joint_config.json.
     glide_declared: bool = false,
     glide_backbone: glide.Backbone = .decoder,
     glide_vision: bool = false,
     glide_midloop: bool = false,
+    decider_joint: bool = false,
     /// GLiDE sidecars are present but the variant is not servable (looped,
     /// NVFP4, unknown prompt format/pooling/attention mode, or a backbone that
     /// does not match the declaration). Such checkpoints stay decide-only and
@@ -2246,7 +2248,9 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
     // Both decision sidecars exist: this is a GLiDE checkpoint whether or not
     // this runtime can serve the variant.
     manifest.glide_declared = true;
-    var config = glide.parseDecisionConfig(allocator, bytes) catch |err| switch (err) {
+    const joint = try catalog.readOptional(glide.joint_config_file);
+    defer if (joint) |data| allocator.free(data);
+    var config = glide.parseDecisionSidecars(allocator, bytes, joint) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             manifest.glide_unsupported = true;
@@ -2256,6 +2260,7 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
     defer config.deinit(allocator);
     manifest.glide_backbone = config.backbone;
     manifest.glide_midloop = config.midloop;
+    manifest.decider_joint = config.joint;
     const arch = manifest.config_model_arch;
     const backbone_ok = switch (config.backbone) {
         .encoder => std.mem.eql(u8, arch, "modernbert"),

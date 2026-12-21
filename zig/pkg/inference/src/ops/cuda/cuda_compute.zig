@@ -31707,6 +31707,48 @@ fn sdpaFull(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, attn_bias_ct: ?CT, ba
     return try sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, attn_bias_ct, batch, seq_len, num_heads, head_dim);
 }
 
+/// Evaluate one contiguous, fully visible segment. The caller supplies
+/// token-major F32 slices, already separated from any adjacent sequences.
+pub fn tryDenseGroupedSdpa(self: *CudaCompute, key: cudnn_sdpa_mod.Key, inputs: [3]buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, limit: usize) !bool {
+    if (!cudnn_sdpa_mod.denseGroupedF16(key) or self.strict_f32_weights or
+        self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
+        self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active or
+        self.embedding_gemma2.cudnn_unavailable or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GROUPED_SDPA", true)) return false;
+    // All extents are bounded by denseGroupedF16 and aligned to 512 bytes.
+    const q = key.sequence * key.q_heads * key.dim * 2;
+    const kv = key.sequence * key.kv_heads * key.dim * 2;
+    const bytes = 2 * (q + kv);
+    if (bytes > limit) return false;
+    if (self.embedding_gemma2.cudnn == null) {
+        self.embedding_gemma2.cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
+            self.embedding_gemma2.cudnn_unavailable = true;
+            return false;
+        };
+    }
+    const cudnn = &self.embedding_gemma2.cudnn.?;
+    const workspace = (try cudnn.workspaceBytesFor(key)) orelse return false;
+    if (workspace > limit - bytes) return false;
+    var arena = allocOperationScratch(self, bytes + workspace) catch |err| switch (err) {
+        error.CudaMemoryLimitExceeded => return false,
+        else => return err,
+    };
+    defer releaseDeviceBuffer(self, &arena);
+    const query = try arena.borrowRange(0, q);
+    const k = try arena.borrowRange(q, kv);
+    const v = try arena.borrowRange(q + kv, kv);
+    const out = try arena.borrowRange(q + 2 * kv, q);
+    if (output.len < 2 * q or inputs[0].len < 2 * q or inputs[1].len < 2 * kv or inputs[2].len < 2 * kv) return error.InvalidShape;
+    // Never replay another schedule after submitting work.
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    for (inputs, [_]buffer_mod.DeviceBuffer{ query, k, v }) |input, half| {
+        try self.kernels.launchF32ToF16(&self.ctx, half, input, half.len / 2);
+    }
+    if (!try cudnn.executeText(key, query.ptr, k.ptr, v.ptr, out.ptr, if (workspace == 0) 0 else arena.ptr + bytes)) return error.CudnnFailure;
+    try self.scalar_clamp_kernel.widen16Bit(&self.ctx, out.ptr, output.ptr, q / 2, false);
+    self.stats.launch_attention += 1;
+    return true;
+}
+
 pub const EmbeddingGemma2VisionPlan = struct { key: cudnn_sdpa_mod.Key, workspace: buffer_mod.DeviceBuffer };
 
 pub fn embeddingGemma2VisionPlan(self: *CudaCompute, batch: usize, sequence: usize) !?EmbeddingGemma2VisionPlan {
@@ -62432,7 +62474,7 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
             weight.* = try cb.getWeight(name);
             loaded += 1;
         }
-        for ([_]usize{ 1, 33, 1025, 2049, 4097 }) |rows| {
+        for ([_]usize{ 1, 33, 363, 753, 1025, 2048, 2049, 4097 }) |rows| {
             const values = try a.alloc(f32, rows * hidden);
             defer a.free(values);
             for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 1327)) * 0.079);
@@ -62447,6 +62489,7 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
             const expected = try cb.linearNoBias(activated, weights[2], rows, intermediate, hidden);
             defer cb.free(expected);
             const request = ops.GatedFfnNoBiasRequest{ .input = input, .gate_weight = weights[0], .up_weight = weights[1], .down_weight = weights[2], .rows = rows, .hidden_size = hidden, .intermediate_size = intermediate, .activation = .silu };
+            const panel_calls = compute.lighton.activation.calls;
             const actual = if (rows != 1) (try cb.gatedFfnNoBias(&request)).? else observed: {
                 const Workspace = @import("../../execution/stream_workspace.zig");
                 var plan: Workspace.Plan = .{};
@@ -62461,11 +62504,55 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
                 break :observed result;
             };
             defer cb.free(actual);
+            if (hidden == 2048 and rows == 2048 and @import("gated_projection.zig").supported(&compute.ctx, &compute.cublaslt.?) and
+                compute.runtime_policy.workspace_bytes == 0 and platform.env.getenvUsize("ANTFLY_GLIDE_CUDA_FFN_TILE_ROWS") == null)
+            {
+                // The separate path is numerically equivalent. Verify that
+                // the intended 12 panel epilogues actually ran.
+                try std.testing.expectEqual(panel_calls + 12, compute.lighton.activation.calls);
+            }
             const want = try cb.toFloat32(expected, a);
             defer a.free(want);
             const got = try cb.toFloat32(actual, a);
             defer a.free(got);
             for (want, got) |reference, value| try std.testing.expectApproxEqAbs(reference, value, 5e-4);
+
+            if (compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and (rows == 33 or rows == 4097)) {
+                // Exercise the compact normalization, beta=1 projection, and
+                // independent row offsets of the one-row final tile.
+                const norm = try cb.fromFloat32(values[0..hidden]);
+                defer cb.free(norm);
+                var block = request;
+                block.pre_norm_residual = .{ .weight = norm, .eps = 1e-6, .offset = 1 };
+                if (rows == 33) {
+                    try std.testing.expect((try cb.gatedFfnNoBias(&block)) == null);
+                } else {
+                    const adjusted = (try cb.addScalar(norm, 1)).?;
+                    defer cb.free(adjusted);
+                    const normalized = try cb.rmsNorm(input, adjusted, hidden, 1e-6);
+                    defer cb.free(normalized);
+                    var separate = request;
+                    separate.input = normalized;
+                    const down = (try cb.gatedFfnNoBias(&separate)).?;
+                    defer cb.free(down);
+                    const reference = try cb.add(down, input);
+                    defer cb.free(reference);
+                    const before = compute.lighton.activation.norm_calls;
+                    const fused = (try cb.gatedFfnNoBias(&block)).?;
+                    defer cb.free(fused);
+                    try std.testing.expect(compute.lighton.activation.norm_calls >= before + 2);
+                    const ref_values = try cb.toFloat32(reference, a);
+                    defer a.free(ref_values);
+                    const fused_values = try cb.toFloat32(fused, a);
+                    defer a.free(fused_values);
+                    try std.testing.expectEqualSlices(f32, ref_values, fused_values);
+                    const untouched = try cb.toFloat32(input, a);
+                    defer a.free(untouched);
+                    try std.testing.expectEqualSlices(f32, values, untouched);
+                    block.pre_norm_residual.?.weight = input;
+                    try std.testing.expectError(error.InvalidShape, cb.gatedFfnNoBias(&block));
+                }
+            }
             const launches = compute.ctx.stats.kernel_launches;
             compute.strict_f32_weights = true;
             try std.testing.expect((try cb.gatedFfnNoBias(&request)) == null);

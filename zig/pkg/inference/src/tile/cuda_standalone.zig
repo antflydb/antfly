@@ -86,9 +86,16 @@ fn nativeProfile(comptime family: []const u8, comptime file: []const u8, comptim
     return .{ .family = family, .file = file, .producer = producer, .entry = @field(entries, fields[0]), .exports = &symbols, .target = target, .nvcc_flags = flags };
 }
 pub const activation_bf16_entries = .{
+    .silu_product_strided_f16 = "antfly_silu_product_strided_f16",
+    .head_rms_silu_f16 = "antfly_head_rms_silu_f16_d128",
+    .head_sigmoid_product_f16 = "antfly_head_sigmoid_product_f16_d256",
+    .head_rms_partial_rope = "antfly_head_rms_partial_rope_d256",
+    .softmax_strided_f16 = "antfly_softmax_strided_f16_4096",
+    .softmax_strided_f16_8192 = "antfly_softmax_strided_f16_8192",
     .silu_product_f32 = "lighton_silu_up_bf16",
     .packed_silu_product_f32 = "lighton_packed_silu_up_bf16",
     .rms_f32 = "antfly_rms_tree_bf16",
+    .rms_f32_to_f16 = "antfly_rms_tree_f16",
     .silu_product_bf16 = "lighton_silu_up_bf16_inputs",
     .residual_f32 = "lighton_bf16_residual_f32",
 };

@@ -1803,23 +1803,30 @@ pub fn build(b: *std.Build) void {
     run_glide_bench.addPassthruArgs();
     const glide_bench_step = b.step("bench-glide", "Run GLiDE decision backbone parity/throughput benchmark over a reference fixture");
     glide_bench_step.dependOn(&run_glide_bench.step);
-    const glide_cuda_tests = b.addTest(.{
-        .name = "glide-cuda-tests",
-        .max_rss = 8 * 1024 * 1024 * 1024,
-        .filters = &.{"GLiDE CUDA"},
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_glide_cuda.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    var glide_test_imports = inference_internal_mod.import_table.iterator();
-    glide_cuda_tests.root_module.strip = strip;
-    while (glide_test_imports.next()) |entry|
-        glide_cuda_tests.root_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
-    configureNativeTool(b, glide_cuda_tests, target, enable_system_blas, blas_root, false);
-    b.step("test-glide-cuda", "Run focused GLiDE CUDA qualification and operator regressions").dependOn(&b.addRunArtifact(glide_cuda_tests).step);
+    // The real-checkpoint parity test links the complete session loader.
+    // Keep it out of the smaller operator regression test closure.
+    inline for (.{
+        .{ "glide", "GLiDE CUDA", 8, "Run focused GLiDE CUDA qualification and operator regressions" },
+        .{ "decider", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
+    }) |suite| {
+        const cuda_tests = b.addTest(.{
+            .name = suite[0] ++ "-cuda-tests",
+            .max_rss = suite[2] * 1024 * 1024 * 1024,
+            .filters = if (std.mem.eql(u8, suite[0], "glide")) &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" } else &.{suite[1]},
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/test_glide_cuda.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        var imports = inference_internal_mod.import_table.iterator();
+        cuda_tests.root_module.strip = strip;
+        while (imports.next()) |entry|
+            cuda_tests.root_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        configureNativeTool(b, cuda_tests, target, enable_system_blas, blas_root, false);
+        b.step("test-" ++ suite[0] ++ "-cuda", suite[3]).dependOn(&b.addRunArtifact(cuda_tests).step);
+    }
     // GLiDE config, prompt, token-wrap and public-contract tests without the
     // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
     const glide_tests = b.addTest(.{

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Supervised CUDA decision training for GLiDE readouts and backbone adapters.
+//! CUDA decision training and distribution distillation for GLiDE and Perplexity.
 const std = @import("std");
 const glide = @import("../models/glide.zig");
 const prompt = @import("../pipelines/glide_prompt.zig");
@@ -32,6 +32,8 @@ const Staging = @import("checkpoint_publication.zig").OwnedStagingDir;
 const A = std.mem.Allocator;
 const platform = @import("antfly_platform");
 
+pub const max_split_bytes = 64 << 20;
+
 pub const Config = struct {
     model_dir: []const u8,
     train_file: []const u8,
@@ -47,8 +49,11 @@ pub const Config = struct {
     batch_size: u32 = 8,
     learning_rate: f64 = 0.0001,
     capture_trajectory: bool = false,
+    /// Teacher fraction for Decider questions that also have a gold label.
+    teacher_weight: f64 = 0.5,
 
     fn validate(self: Config) !void {
+        if (!std.math.isFinite(self.teacher_weight) or self.teacher_weight < 0 or self.teacher_weight > 1) return error.InvalidTeacherWeight;
         const rate: f32 = @floatCast(self.learning_rate);
         if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
@@ -65,7 +70,12 @@ pub const Record = struct {
     options: []const prompt.Option,
     target: usize,
 };
-pub const Label = struct { options: usize, target: usize };
+pub const Label = struct {
+    options: usize,
+    target: usize,
+    /// Empty for hard supervision. Otherwise already in the head's option order.
+    distribution: []const f64 = &.{},
+};
 pub const Dataset = struct {
     global_options: usize = 0,
     digest: [32]u8 = @splat(0),
@@ -79,7 +89,8 @@ pub const Dataset = struct {
         return options;
     }
 
-    fn deinit(self: *Dataset, a: A) void {
+    pub fn deinit(self: *Dataset, a: A) void {
+        for (self.labels.items) |label| a.free(label.distribution);
         self.hidden.deinit(a);
         self.labels.deinit(a);
         self.batch_ends.deinit(a);
@@ -137,7 +148,7 @@ pub const PreparedExample = struct {
     }
 };
 
-fn exampleDigest(tokens: []const i32, images: []const Tensor) [32]u8 {
+pub fn exampleDigest(tokens: []const i32, images: []const Tensor) [32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     if (images.len > 0) {
         hash.update("glide-training-images-v1");
@@ -171,9 +182,10 @@ pub fn prepareExample(arena: A, scratch: A, io: std.Io, file: []const u8, sessio
     return .{ .tokens = tokens, .media = media, .digest = exampleDigest(tokens, media.tensors) };
 }
 
-fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, world: parallel.World, max_batch_rows: usize, last_ffn_input: bool) !Dataset {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(64 * 1024 * 1024));
+fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, world: parallel.World, max_batch_rows: usize, last_ffn_input: bool, teacher_weight: f64) !Dataset {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(max_split_bytes));
     defer a.free(bytes);
+    if (head.config.joint) return @import("decider_training.zig").features(a, bytes, session, cb, tok, head, train_ids, training, world, last_ffn_input, teacher_weight);
     var result: Dataset = .{};
     errdefer result.deinit(a);
     const pad = @max(tok.specialTokens().pad_id, 0);
@@ -259,9 +271,23 @@ pub fn objective(logits: []const f32, width: usize, labels: []const Label, tempe
         const best = std.mem.indexOfMax(f32, scores);
         correct += @intFromBool(best == label.target);
         // log(p_max) stays finite even if the target probability underflows.
-        loss += (@as(f64, scores[best]) - scores[label.target]) / temperature - @log(probs[best]);
+        const soft = label.distribution;
+        if (soft.len == 0) {
+            loss += (@as(f64, scores[best]) - scores[label.target]) / temperature - @log(probs[best]);
+        } else {
+            if (soft.len != label.options) return error.InvalidTeacherDistribution;
+            var mass: f64 = 0;
+            var gap: f64 = 0;
+            for (soft, scores) |p, score| {
+                if (!std.math.isFinite(p) or p < 0 or p > 1) return error.InvalidTeacherDistribution;
+                mass += p;
+                gap += p * (@as(f64, scores[best]) - score);
+            }
+            if (@abs(mass - 1) > 1e-10) return error.InvalidTeacherDistribution;
+            loss += gap / temperature - @log(probs[best]);
+        }
         if (seed) |g| for (probs[0..label.options], 0..) |p, i| {
-            const target: f64 = if (i == label.target) 1 else 0;
+            const target: f64 = if (soft.len != 0) soft[i] else if (i == label.target) 1 else 0;
             g[row * width + i] = @floatCast((p - target) / (temperature * count));
         };
     }
@@ -329,6 +355,17 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
     return m.nll;
 }
 
+pub const exportTeacher = @import("decider_training.zig").exportTeacher;
+
+pub fn loadTokenizer(a: A, io: std.Io, model_dir: []const u8) !Tokenizer {
+    const path = try std.fs.path.join(a, &.{ model_dir, "tokenizer.json" });
+    defer a.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
+    defer a.free(bytes);
+    const tokenizer = try hf.HfTokenizer.loadFromBytes(a, bytes);
+    return tokenizer.tokenizer();
+}
+
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
     try cfg.validate();
@@ -337,7 +374,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (cfg.batch_size % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
     var local = cfg;
     local.batch_size = @intCast(cfg.batch_size / world.size);
-    var session = if (cfg.method == .qlora) try factory.createGlideNf4TrainingSession(a, cfg.model_dir) else try factory.createCudaSession(a, cfg.model_dir);
+    var session = try factory.createGlideTrainingSession(a, cfg.model_dir, cfg.method == .qlora);
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
     var cb = try factory.getComputeBackend(session, a);
@@ -349,19 +386,15 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer if (group) |*active| active.deinit();
     const collective: ?*parallel.Group = if (group) |*active| active else null;
     const cwd = std.Io.Dir.cwd();
-    const tokenizer_path = try std.fs.path.join(a, &.{ cfg.model_dir, "tokenizer.json" });
-    defer a.free(tokenizer_path);
-    const tokenizer_bytes = try cwd.readFileAlloc(io, tokenizer_path, a, .limited(64 * 1024 * 1024));
-    defer a.free(tokenizer_bytes);
-    const tokenizer = try hf.HfTokenizer.loadFromBytes(a, tokenizer_bytes);
-    const tok = tokenizer.tokenizer();
+    const tok = try loadTokenizer(a, io, cfg.model_dir);
     defer tok.deinitTokenizer();
+    if (head.config.joint and cfg.target == .vision) return error.UnsupportedGlideImages;
     if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, local, collective, session, &cb, tok, head);
     const trace_timing = platform.env.getenvBoolDefault("ANTFLY_GLIDE_TRAIN_TIMING", false);
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
     var train_ids = Digests.init(a);
     defer train_ids.deinit();
-    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, feature_batch_rows, cfg.method != .readout);
+    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, feature_batch_rows, cfg.method != .readout, cfg.teacher_weight);
     defer train.deinit(a);
     if (collective) |active| {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -369,7 +402,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         hash.update(std.mem.sliceAsBytes(head.readout));
         try active.agree(&compute.ctx, hash.finalResult());
     }
-    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, feature_batch_rows, cfg.method != .readout);
+    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, feature_batch_rows, cfg.method != .readout, 0);
     defer eval.deinit(a);
 
     if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, local, collective, &cb, try factory.glideTailShape(session), head, train, eval);
@@ -429,7 +462,13 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer a.free(decision);
     const bytes = try cwd.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
     defer a.free(bytes);
-    const reloaded = try glide.loadHeadBytes(a, decision, bytes, head.hidden_size);
+    const joint = if (head.config.joint) blk: {
+        const sidecar = try std.fs.path.join(a, &.{ cfg.model_dir, glide.joint_config_file });
+        defer a.free(sidecar);
+        break :blk try cwd.readFileAlloc(io, sidecar, a, .limited(1 << 16));
+    } else null;
+    defer if (joint) |data| a.free(data);
+    const reloaded = try glide.loadHeadSidecars(a, decision, joint, bytes, head.hidden_size);
     defer a.destroy(reloaded);
     defer reloaded.deinit();
     if (!std.mem.eql(f32, reloaded.readout, trained)) return error.GlideReadoutReloadMismatch;
@@ -440,7 +479,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         // Serving exposes both individual decisions and packed requests. Keep
         // an independent single-row reference for the strict reload check:
         // FP16 GEMMs can round differently when the packed row count changes.
-        var single = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, 1, false);
+        var single = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, 1, false, 0);
         defer single.deinit(a);
         try checkpoint.save(a, feature_path, &.{
             .{ .name = "train", .shape = &.{ train.labels.items.len, head.hidden_size }, .data = train.hidden.items },
@@ -448,13 +487,25 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
             .{ .name = "eval_single", .shape = &.{ single.labels.items.len, head.hidden_size }, .data = single.hidden.items },
         });
     }
-    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .world_size = world.size, .training_metrics = "global", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .world_size = world.size, .training_metrics = "global", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     defer a.free(report);
     const report_path = try std.fs.path.join(a, &.{ stage.path, "report.json" });
     defer a.free(report_path);
     try cwd.writeFile(io, .{ .sub_path = report_path, .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA readout: {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
+}
+
+test "GLiDE CUDA validates the teacher fraction before loading weights" {
+    var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output" };
+    for ([_]f64{ -0.1, 1.1, std.math.nan(f64), std.math.inf(f64) }) |bad| {
+        cfg.teacher_weight = bad;
+        try std.testing.expectError(error.InvalidTeacherWeight, cfg.validate());
+    }
+    for ([_]f64{ 0, 0.5, 1 }) |good| {
+        cfg.teacher_weight = good;
+        try cfg.validate();
+    }
 }
 
 test "GLiDE CUDA rejects incompatible vision training settings before loading weights" {

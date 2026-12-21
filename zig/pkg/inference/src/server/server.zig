@@ -3319,6 +3319,7 @@ fn addCompatibilityManifestFacts(
         @intFromBool(man.glide_declared),
         @intFromBool(man.glide_unsupported),
         @intFromBool(man.glide_midloop),
+        @intFromBool(man.decider_joint),
         @backingInt(man.glide_backbone),
     });
 }
