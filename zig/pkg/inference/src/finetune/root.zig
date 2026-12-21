@@ -51,6 +51,8 @@ pub const gliner_boundary_distillation = @import("gliner/boundary_distillation.z
 pub const gliner_boundary_distillation_fit = @import("gliner/boundary_distillation_fit.zig");
 pub const gliner2_data = @import("gliner2_data.zig");
 pub const gliner2_run_validation = @import("gliner2_run_validation.zig");
+pub const gliner2_qat = @import("gliner2_qat.zig");
+pub const moe_qat = @import("moe_qat.zig");
 pub const gliner2_boundary = @import("gliner2_boundary.zig");
 pub const entity_cleanup_data = @import("entity_cleanup_data.zig");
 pub const entity_cleanup_gliner_cache = @import("entity_cleanup_gliner_cache.zig");
@@ -141,6 +143,8 @@ test {
     _ = @import("gliner/boundary_modernbert_test.zig");
     _ = gliner2_data;
     _ = gliner2_run_validation;
+    _ = gliner2_qat;
+    _ = moe_qat;
     _ = gliner2_boundary;
     _ = entity_cleanup_data;
     _ = entity_cleanup_gliner_cache;
