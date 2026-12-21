@@ -194,8 +194,7 @@ pub const Request = struct {
 
     pub fn validate(self: @This()) !void {
         const digest = try self.identity.digest();
-        const verifier = Ed25519.PublicKey.fromBytes(self.identity.public_key) catch return error.InvalidStoreRootEnrollment;
-        Ed25519.Signature.fromBytes(self.signature).verify(&digest, verifier) catch return error.InvalidStoreRootEnrollment;
+        root_keys.verify(self.identity.public_key, &digest, self.signature) catch return error.InvalidStoreRootEnrollment;
         if (self.identity.pq_key_id) |expected| {
             const proof = self.mldsa87 orelse return error.InvalidStoreRootEnrollment;
             const public = try proof.publicBytes();
@@ -206,10 +205,10 @@ pub const Request = struct {
     }
 
     pub fn sign(identity: Identity, seed: [32]u8) !@This() {
-        const pair = try Ed25519.KeyPair.generateDeterministic(seed);
-        if (!std.mem.eql(u8, &identity.public_key, &pair.public_key.toBytes())) return error.InvalidStoreRootEnrollment;
+        var root: root_keys.State = .{ .seed = seed, .root_incarnation = identity.root_incarnation, .public_key = identity.public_key };
+        defer std.crypto.secureZero(u8, &root.seed);
         const digest = try identity.digest();
-        return .{ .identity = identity, .signature = (try pair.sign(&digest, null)).toBytes() };
+        return .{ .identity = identity, .signature = root.sign(&digest) catch return error.InvalidStoreRootEnrollment };
     }
 };
 

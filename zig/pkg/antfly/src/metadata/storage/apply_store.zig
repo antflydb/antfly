@@ -13675,11 +13675,11 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         var activation: topology_protocol.Activation = .{ .version = ProofPolicy.managed_file.version(), .incarnation = ticket.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
         try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
         try recovered.applyStandaloneCommand(group_id, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(proof_alloc, try upgrade.toDomain(), .{}) });
-        const request = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 18, .{ .store_id = 30, .root_incarnation = 41, .limit = 1 }, signing_root.seed);
+        const signed_page = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 18, .{ .store_id = 30, .root_incarnation = 41, .limit = 1 }, &signing_root, group_id, &pq);
         const classic: fk_initial_retirement_wire.AckRequest = .{ .signed = signed };
         const hybrid: fk_initial_retirement_wire.AckRequest = .{ .signed = try fk_initial_retirement_auth.SignedReceipt.signHybrid(signing_root, &pq, receipt) };
-        var signed_page = request;
-        try signed_page.countersign(group_id, &pq);
+        var request = signed_page;
+        request.mldsa87 = null;
         // Enrollment alone cannot authorize discovery before the retirement decoder is active.
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = signed_page }));
         activation.version = ProofPolicy.initial_fk_retirement.version();
@@ -13717,8 +13717,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         changed = signed_page;
         changed.mldsa87.?[0] ^= 1;
         try std.testing.expectError(error.Forbidden, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = changed }));
-        var old_reporter = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 17, request.page, signing_root.seed);
-        try old_reporter.countersign(group_id, &pq);
+        const old_reporter = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 17, request.page, &signing_root, group_id, &pq);
         try std.testing.expectError(error.InitialFkRetirementReporterChanged, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = old_reporter }));
 
         // Committed apply must independently reject a classical proposal.

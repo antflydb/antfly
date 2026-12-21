@@ -215,9 +215,13 @@ def fresh_search_requests(source):
                 yield name
 
 
-def primitive_proof_operations(source):
-    """Track primitive verifier references, including imports renamed in the file."""
-    if not any(token in source for token in ("verify", "Signature", "PqVerifier")):
+def primitive_proof_operations(source, *, signing=False):
+    """Track primitive proof references, including imports renamed in the file."""
+    operations = (
+        {"KeyPair", "SecretKey"} if signing else {"verify", "Signature", "init"}
+    )
+    markers = operations if signing else ("verify", "Signature", "PqVerifier")
+    if not any(token in source for token in markers):
         return
     aliases = {
         "storage_db_root_signing_identity": "root",
@@ -247,11 +251,7 @@ def primitive_proof_operations(source):
             continue
         if token.value == "fn":
             owner = ts[i + 1].value
-        if (
-            token.value in {"verify", "Signature", "init"}
-            and i >= 2
-            and ts[i - 1].value == "."
-        ):
+        if token.value in operations and i >= 2 and ts[i - 1].value == ".":
             # Size declarations in wire formats do not construct a verifier.
             if (
                 token.value == "Signature"
@@ -281,7 +281,10 @@ def primitive_proof_operations(source):
     operations_by_kind = {"root": "verify", "pq_verifier": "init"}
     for owner, name, operation in references:
         kind = aliases.get(name)
-        if kind and operation == operations_by_kind.get(kind, "Signature"):
+        if signing:
+            if kind == "ed25519":
+                yield owner, kind
+        elif kind and operation == operations_by_kind.get(kind, "Signature"):
             yield owner, kind
 
 
@@ -403,6 +406,72 @@ class HybridProofPolicy(unittest.TestCase):
             ["schema_command_fence", "init", "verifyFor", "encodeBegin"],
         )
 
+    def test_classical_signer_aliases(self):
+        source = """
+            const Ed = @import("std").crypto.sign.Ed25519;
+            const Alias = Ed;
+            fn make() void {
+                const Pair = Alias.KeyPair;
+                const key = Ed.SecretKey;
+            }
+            test "fixture" { _ = Ed.KeyPair; }
+        """
+        self.assertEqual(
+            list(primitive_proof_operations(source, signing=True)),
+            [("make", "ed25519"), ("make", "ed25519")],
+        )
+
+    def test_classical_signer_inventory(self):
+        # Test blocks are skipped. Pin out-of-line fixtures individually so
+        # a new proof cannot bypass the root signer by naming a helper test*.
+        observed = [
+            (path.relative_to(root).as_posix(), owner)
+            for root in (ROOT / "antfly/src", ROOT / "antfly-embedded/src")
+            for path in root.rglob("*.zig")
+            for owner, _ in primitive_proof_operations(path.read_text(), signing=True)
+        ]
+        self.assertCountEqual(
+            observed,
+            [
+                ("storage/db/root_signing_identity.zig", "sign"),
+                ("storage/db/root_signing_identity.zig", "verifier"),
+                # Fixture builders
+                ("api/distributed_txn.zig", "boot"),
+                ("api/relational_index/claim_delivery_test.zig", "splitDelivery"),
+                ("api/sql/testing/relation_binding_test.zig", "init"),
+                ("data/fk_retirement_worker.zig", "testWorker"),
+                ("metadata/fk_initial_retirement_ack.zig", "testHybridRetirement"),
+                (
+                    "metadata/relational_index/publication.zig",
+                    "signedHistoricalReceipt",
+                ),
+                ("metadata/relational_index/publication.zig", "fencedAck"),
+                ("metadata/schema_validation/attestation.zig", "root"),
+                ("metadata/schema_validation/ledger.zig", "root"),
+                (
+                    "metadata/sql/relation_lifecycle/recovery_store.zig",
+                    "testRetainedNativeLossCustody",
+                ),
+                *[
+                    (
+                        "metadata/sql/relation_lifecycle/restore_terminal.zig",
+                        "testTerminalReopen",
+                    )
+                ]
+                * 2,
+                (
+                    "metadata/sql/relation_lifecycle/target_images.zig",
+                    "testArchiveAcceptance",
+                ),
+                (
+                    "metadata/sql/relation_lifecycle/unpublished_retirement.zig",
+                    "testRetainedCancellation",
+                ),
+                ("metadata/storage/apply_store.zig", "runOwnerAcks"),
+                ("metadata/storage/apply_store.zig", "waitForApplied"),
+            ],
+        )
+
     def test_primitive_verifier_inventory(self):
         # A new proof should use a registered family. Reviewing raw verifiers
         # independently of PQ calls also catches new classical-only paths.
@@ -417,7 +486,7 @@ class HybridProofPolicy(unittest.TestCase):
             [
                 ("data/managed_row_log.zig", "verifyPinned", "ed25519"),
                 ("metadata/fk_initial_retirement_auth.zig", "verifyRoot", "root"),
-                ("metadata/fk_initial_retirement_wire.zig", "verify", "ed25519"),
+                ("metadata/fk_initial_retirement_wire.zig", "verify", "root"),
                 ("metadata/managed_replica_cohort.zig", "verify", "root"),
                 ("metadata/managed_table_file.zig", "verifyEnrollment", "root"),
                 ("metadata/managed_table_file.zig", "countersignRead", "root"),
@@ -440,7 +509,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/sql/relation_lifecycle/boot_wire.zig", "verify", "root"),
                 ("metadata/standalone_native_owner.zig", "validate", "root"),
                 ("metadata/store_root_attestation.zig", "verify", "root"),
-                ("metadata/store_root_enrollment.zig", "validate", "ed25519"),
+                ("metadata/store_root_enrollment.zig", "validate", "root"),
                 (
                     "raft/transport/managed_checkpoint_activation.zig",
                     "verify",
@@ -706,7 +775,14 @@ class HybridProofPolicy(unittest.TestCase):
         source = (root / "fk_retirement_worker.zig").read_text()
         fetch = function_flow(source, "fetch")
         self.assertEqual(fetch.count("tryread("), 1)
-        self.assertLess(fetch.index("signed.countersign("), fetch.index("tryread("))
+        issue = fetch.index("wire.SignedPageRequest.sign(")
+        self.assertLess(fetch.index("signing.loadPqIdentity("), issue)
+        self.assertLess(issue, fetch.index("tryread("))
+        wire = (root.parent / "metadata/fk_initial_retirement_wire.zig").read_text()
+        sign = function_flow(wire, "sign")
+        self.assertLess(sign.index("root.sign("), sign.index("Family.fk_page.sign("))
+        self.assertLess(sign.index("Family.fk_page.sign("), sign.index("returnresult"))
+        self.assertNotIn("pub fn countersign(", wire)
         self.assertIn("page.value.ack_pq_key_idorelsereturnerror.", fetch)
         process = function_flow(source, "process")
         self.assertLess(

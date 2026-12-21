@@ -14355,20 +14355,20 @@ pub const DataServer = struct {
             .limit = 8,
             .after_key = if (self.initial_fk_retirement_cursor_len == 0) null else self.initial_fk_retirement_cursor[0..self.initial_fk_retirement_cursor_len],
         };
-        const signed_page = try wire.SignedPageRequest.sign(.{
+        const retirement = @import("fk_retirement_worker.zig");
+        const discovery: retirement.PageAuth.Discovery = .{ .identity = .{
             .metadata_incarnation = metadata_incarnation,
             .node_id = registration.node_id,
             .store_id = registration.store_id,
             .root_incarnation = root_incarnation,
             .public_key = root.public_key,
-        }, self.reporter_incarnation, page_request, root.seed);
+        }, .reporter_incarnation = self.reporter_incarnation, .page = page_request, .root = &root };
         // Page authorization proves enrollment before any local destructive
         // action, including replay of a durable prepared journal.
-        const retirement = @import("fk_retirement_worker.zig");
         var authorized = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), .{
             .cancellation = .fromAtomic(&self.background_jobs_shutdown),
             .deadline_ns = self.initial_fk_retirement_deadline_ns,
-        }, signed_page) catch |err| switch (err) {
+        }, discovery) catch |err| switch (err) {
             // Stores with no retired replicas may never have enrolled.
             error.StoreRootEnrollmentChanged, error.InitialFkRetirementSigningKeyUnavailable => if (self.initial_fk_page_auth.pin == null) return else return err,
             else => return err,

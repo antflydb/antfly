@@ -874,6 +874,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "prepared transition framing reserves",
             "metadata table topology protocol preserves ML-DSA",
             "store root enrollment activates the newest supported proof policy",
+            "store root enrollment proof binds",
+            "store root enrollment authenticates",
             "PQ enrollment verifies both signers",
             "relational index publication hybrid proof",
             "relational index publication adapters delegate cryptography",

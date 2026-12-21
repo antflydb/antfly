@@ -118,13 +118,19 @@ pub const PageAuth = struct {
         }
     };
 
-    pub fn fetch(self: *@This(), a: std.mem.Allocator, io: std.Io, root_dir: []const u8, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest) !AuthorizedPage {
+    pub const Discovery = struct {
+        identity: @import("../metadata/store_root_enrollment.zig").Identity,
+        reporter_incarnation: u64,
+        page: wire.PageRequest,
+        root: *const signing.State,
+    };
+
+    pub fn fetch(self: *@This(), a: std.mem.Allocator, io: std.Io, root_dir: []const u8, group: u64, source: anytype, context: RequestContext, request: Discovery) !AuthorizedPage {
         try context.ensureActive();
         var pq = (try signing.loadPqIdentity(a, io, root_dir, request.identity.root_incarnation)) orelse return error.InitialFkRetirementSigningKeyUnavailable;
         defer std.crypto.secureZero(u8, &pq.seed);
         if (self.pin) |expected| if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
-        var signed = request;
-        try signed.countersign(group, &pq);
+        const signed = try wire.SignedPageRequest.sign(request.identity, request.reporter_incarnation, request.page, request.root, group, &pq);
         try context.ensureActive();
         const page = try read(a, group, source, context, signed);
         errdefer page.deinit();
@@ -771,13 +777,13 @@ test "FK retirement worker authenticates the first discovery and never downgrade
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
     const root = try signing.loadOrCreate(a, io, path);
-    const request = try wire.SignedPageRequest.sign(.{
+    const request: PageAuth.Discovery = .{ .identity = .{
         .metadata_incarnation = @splat('7'),
         .node_id = 1,
         .store_id = 2,
         .root_incarnation = root.root_incarnation,
         .public_key = root.public_key,
-    }, 4, .{ .store_id = 2, .root_incarnation = root.root_incarnation }, root.seed);
+    }, .reporter_incarnation = 4, .page = .{ .store_id = 2, .root_incarnation = root.root_incarnation }, .root = &root };
 
     const Source = struct {
         verifier: ?*const signing.PqPublicKey = null,

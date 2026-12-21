@@ -83,8 +83,7 @@ pub const SignedPageRequest = struct {
     /// can authorize a page against its current metadata policy.
     pub fn verify(self: *const @This()) !void {
         const message = try self.digest();
-        const verifier = try std.crypto.sign.Ed25519.PublicKey.fromBytes(self.identity.public_key);
-        std.crypto.sign.Ed25519.Signature.fromBytes(self.signature).verify(&message, verifier) catch return error.InvalidInitialFkRetirementSignature;
+        signing.verify(self.identity.public_key, &message, self.signature) catch return error.InvalidInitialFkRetirementSignature;
     }
 
     fn pqMessage(self: *const @This(), group: u64, key_id: [32]u8) ![136]u8 {
@@ -94,12 +93,6 @@ pub const SignedPageRequest = struct {
         return group_bytes ++ (try self.digest()) ++ self.signature ++ key_id;
     }
 
-    pub fn countersign(self: *@This(), group: u64, pq: *const signing.PqIdentity) !void {
-        if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
-        try self.verify();
-        self.mldsa87 = try detached.Family.fk_page.sign(pq, &try self.pqMessage(group, pq.key_id));
-    }
-
     pub fn verifyEnrolled(self: *const @This(), group: u64, public: ?*const signing.PqPublicKey) !void {
         try self.verify();
         try self.page.validate(group);
@@ -107,11 +100,13 @@ pub const SignedPageRequest = struct {
         evidence.verify(&try self.pqMessage(group, evidence.keyId())) catch return error.Forbidden;
     }
 
-    pub fn sign(identity: @import("store_root_enrollment.zig").Identity, reporter_incarnation: u64, page: PageRequest, seed: [32]u8) !@This() {
+    pub fn sign(identity: @import("store_root_enrollment.zig").Identity, reporter_incarnation: u64, page: PageRequest, root: *const signing.State, group: u64, pq: *const signing.PqIdentity) !@This() {
+        if (root.root_incarnation != identity.root_incarnation or pq.root_incarnation != identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        if (!std.mem.eql(u8, &root.public_key, &identity.public_key)) return error.InvalidInitialFkRetirementSignature;
         var result: @This() = .{ .identity = identity, .reporter_incarnation = reporter_incarnation, .page = page, .signature = undefined };
-        const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
-        if (!std.mem.eql(u8, &pair.public_key.toBytes(), &identity.public_key)) return error.InvalidInitialFkRetirementSignature;
-        result.signature = (try pair.sign(&(try result.digest()), null)).toBytes();
+        const digest_bytes = try result.digest();
+        result.signature = root.sign(&digest_bytes) catch return error.InvalidInitialFkRetirementSignature;
+        result.mldsa87 = try detached.Family.fk_page.sign(pq, &try result.pqMessage(group, pq.key_id));
         return result;
     }
 };
@@ -139,19 +134,16 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
         .root_incarnation = 3,
         .public_key = pair.public_key.toBytes(),
     };
-    const signed = try SignedPageRequest.sign(identity, 4, .{ .store_id = 2, .root_incarnation = 3, .limit = 1 }, seed);
-    try signed.verify();
+    const root: signing.State = .{ .seed = seed, .root_incarnation = identity.root_incarnation, .public_key = identity.public_key };
     const a = std.testing.allocator;
-    const legacy = try std.json.Stringify.valueAlloc(a, signed, .{});
-    defer a.free(legacy);
-    try std.testing.expect(std.mem.indexOf(u8, legacy, "mldsa87") == null);
     const pq_seed: [32]u8 = @splat(12);
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
     var pq: signing.PqIdentity = .{ .seed = pq_seed, .root_incarnation = identity.root_incarnation, .key_id = signing.pqKeyId(&public) };
-    var hybrid = signed;
+    var hybrid = try SignedPageRequest.sign(identity, 4, .{ .store_id = 2, .root_incarnation = 3, .limit = 1 }, &root, 1, &pq);
+    var signed = hybrid;
+    signed.mldsa87 = null;
     try std.testing.expectError(error.Forbidden, signed.verifyEnrolled(1, null));
     try std.testing.expectError(error.Forbidden, signed.verifyEnrolled(1, &public));
-    try hybrid.countersign(1, &pq);
     const encoded = try std.json.Stringify.valueAlloc(a, hybrid, .{});
     defer a.free(encoded);
     const decoded = try std.json.parseFromSlice(SignedPageRequest, a, encoded, .{});
@@ -161,13 +153,19 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
     try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, null));
     const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(13))).public_key.toBytes();
     try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, &other));
-    var spliced = try SignedPageRequest.sign(identity, 5, signed.page, seed);
+    var spliced = try SignedPageRequest.sign(identity, 5, signed.page, &root, 1, &pq);
     spliced.mldsa87 = hybrid.mldsa87;
     try std.testing.expectError(error.Forbidden, spliced.verifyEnrolled(1, &public));
     hybrid.mldsa87.?[0] = '!';
     try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, &public));
+    var wrong_root = root;
+    wrong_root.seed = @splat(12);
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, SignedPageRequest.sign(identity, 4, signed.page, &wrong_root, 1, &pq));
+    wrong_root = root;
+    wrong_root.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, SignedPageRequest.sign(identity, 4, signed.page, &wrong_root, 1, &pq));
     pq.root_incarnation += 1;
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, hybrid.countersign(1, &pq));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, SignedPageRequest.sign(identity, 4, signed.page, &root, 1, &pq));
     var changed = signed;
     changed.reporter_incarnation += 1;
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, changed.verify());
@@ -183,7 +181,6 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
     changed = signed;
     changed.page.root_incarnation += 1;
     try std.testing.expectError(error.InvalidInitialFkRetirementPage, changed.verify());
-    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, SignedPageRequest.sign(identity, 4, signed.page, @splat(12)));
 }
 
 /// Store-indexed work is ordered by the same immutable key as the metadata
