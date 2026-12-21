@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 925 returned 1,455 exact histograms across 600 rotations. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Run 925 had zero public failures, internal timeouts or uncertain outcomes. | Recheck failover and activation. |
-| Bounded readers with writer progress | All 624 decisions retired. Up to 14 commits finished during a scan. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 939 returned 2,820 exact histograms across 600 rotations. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Run 939 had zero public failures, internal timeouts or uncertain outcomes. | Recheck failover and activation. |
+| Bounded readers with writer progress | All 624 decisions retired. Up to 10 commits finished during a scan in 939. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -397,21 +397,35 @@ Implementation and qualification are tracked separately.
   lock used by maintenance. The updated assertion requires cancellation
   to finish while the physical capture is still held.
 - [ ] Exercise equivalent cleanup fairness on a real dense LSM owner.
-- [ ] Requalify participant replacement. Run 926 on build 923 passed
+- [x] Requalify participant replacement. Run 926 on build 923 passed
   30/31 integration cases. The seed retried after a topology change.
   Three owner logs contained a retired abort and a retired commit.
   The test discarded abort records but counted both retirements.
   The corrected predicate passed the three original logs and synthetic
   cases including an orphan retirement and a contradictory decision.
-  Repeat the complete live local fault injection.
+  Run 938 on build 937 passed all three cases, including participant
+  leader loss with unresolved debt and a split with an outstanding commit.
 - [ ] Reserve local headroom before WAL admission. Eliminate foreground
   flush and compaction loops for worker-backed stores. Keep synchronous
   durability for stores without a background owner.
 - [ ] Verify replay, flush and compaction progress with saturated
   queues, idle owners, slow storage and delayed readers. Include owner
   replacement, cancellation, shutdown and both consensus drivers.
-- [ ] Repeat the 600-rotation gate and compare public errors, internal
-  waits, writer progress, p99 by route, peak RSS and retirement.
+- [x] Build 937 at `e2039af7a0` passed 137 steps, including 29
+  admission, eight ordered apply and 14 mounted QuePaxa tests. This
+  does not qualify distributed QuePaxa timeline activation.
+- [x] Run 939 repeated the strict #2164 gate on 937 with the same
+  120,000 rows, 16 shards, four readers and 600 replacements as 925.
+  All 2,820 reads were exact. Zero public failures and zero internal
+  waits. All 624 decisions retired, zero outstanding. Up to 10 commits
+  overlapped a forced scan. Combined peak RSS was 1,257,536 KiB and
+  peak disk was 474,400 KiB.
+- [ ] Resolve tail latency before promotion. Run 939 sustained 4.06
+  reads/s over 693.817 seconds. P99 was 1,650 ms for 2,715 materialized
+  reads, 6,094 ms for 19 stale-index scans, 20,382 ms for 86 forced
+  scans, 8,168 ms overall and 2,657 ms for batches. Run 925 batch p99
+  was 1,169 ms. Six unrelated Zig processes were active during a load
+  sample. Repeat both builds on a quiet machine before assigning cause.
   Separate forced scans from stale-index fallback. Incremental temporal
   coverage requires contiguous, versioned contributions for updates
   and deletes. Otherwise scan the same pinned primary revision.
