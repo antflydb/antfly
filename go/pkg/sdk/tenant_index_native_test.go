@@ -233,8 +233,24 @@ func testNativeLiveKnowledge(t *testing.T, ctx context.Context, admin, reader *A
 		}
 	}
 	check(2, true)
+	// Relocating this exact snapshot preserves its ACL, entity redirects
+	// and traversal. A stale worker cannot undo a newer relocation.
+	oldVersion := issued
+	issued, err = admin.MoveTenantIndex(ctx, scope.TenantID, principal, issued, true)
+	if err != nil || issued == oldVersion {
+		t.Fatal("move knowledge pages", err)
+	}
+	if _, err = admin.MoveTenantIndex(ctx, scope.TenantID, principal, oldVersion, false); err != ErrTenantGrantConflict {
+		t.Fatal("stale move", err)
+	}
+	check(2, true)
 	delete(access, "b")
 	insert(liveTable, liveKey, doc)
+	check(2, false)
+	issued, err = admin.MoveTenantIndex(ctx, scope.TenantID, principal, issued, false)
+	if err != nil {
+		t.Fatal("return knowledge pages", err)
+	}
 	check(2, false)
 	// Losing the ACL map, changing a revision or replacing the
 	// acquisition must not fall back to the original approval.
@@ -277,7 +293,7 @@ func testNativeLiveKnowledge(t *testing.T, ctx context.Context, admin, reader *A
 	insert(liveTable, liveKey, doc)
 	scope.Generation++
 	provider.curated = true
-	handle, err = admin.StageTenantKnowledge(ctx, scope, provider)
+	handle, err = admin.StagePartitionedTenantKnowledge(ctx, scope, provider)
 	if err != nil {
 		t.Fatal(err)
 	}

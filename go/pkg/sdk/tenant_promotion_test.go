@@ -216,6 +216,7 @@ func TestTenantPromotion(t *testing.T) {
 				prev.Generation = 7
 			}
 			pages := map[string]string{}
+			prefix, _ := tenantPagePrefix(target.TenantID, true)
 			version := uint64(73)
 			commits := 0
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +254,7 @@ func TestTenantPromotion(t *testing.T) {
 					isACL := false
 					for k, v := range batch.Inserts {
 						isACL = strings.Contains(v.Body, `"grant_key"`)
-						if !strings.HasPrefix(k, "p1/") {
+						if !strings.HasPrefix(k, "p1/") && !(scenario == "knowledge" && strings.HasPrefix(k, prefix)) {
 							t.Error("unchecked grant update")
 						}
 						pages[k] = v.Body
@@ -360,6 +361,37 @@ func TestTenantPromotion(t *testing.T) {
 					t.Fatal("no-op refresh wrote grant", commits, err)
 				}
 				check(4)
+				original := *grant.Publication
+				bitmap, deadline := grant.AccessDigest, grant.AccessExpires
+				var block string
+				for k, page := range pages {
+					if strings.Contains(page, `"values"`) {
+						block = k
+						break
+					}
+				}
+				if block == "" {
+					t.Fatal("no vector block staged")
+				}
+				saved := pages[block]
+				pages[block] = "broken"
+				if _, err = c.MoveTenantIndex(ctx, target.TenantID, target.Principal, version, true); err == nil || commits != 3 || pages[prefix+original.Digest] != "" {
+					t.Fatal("published incomplete index", err)
+				}
+				pages[block] = saved
+				for _, partitioned := range []bool{true, true, false, true} {
+					before := version
+					if grant.Publication.TenantPages != partitioned {
+						before++
+					}
+					v, err := c.MoveTenantIndex(ctx, target.TenantID, target.Principal, version, partitioned)
+					if err != nil || v != before || grant.Publication.TenantPages != partitioned ||
+						!grant.Publication.sameSnapshot(original) || grant.AccessExpires != deadline || grant.AccessDigest != bitmap {
+						t.Fatal("failed layout change or lost ACL", v, err)
+					}
+					check(4)
+				}
+				// A watcher opened before relocation must still be able to revoke.
 				provider.err = errors.New("catalog unavailable")
 				if err = handle.Watch(ctx, target.Principal, time.Hour); !errors.Is(err, provider.err) {
 					t.Fatal("unreported failure", err)

@@ -167,16 +167,44 @@ old route by writing its cached checkpoint.
   tables, historical logs, backups and external consumers under their own
   retention rules. Never roll back by removing the logical root marker.
 
-## Scope and validation
+## Moving SQL relations and immutable indexes
 
-The controller currently moves protected document relations in
-`default.public`. It requires provisioned destinations, approved jobs and
-compatible schemas. The next steps for unattended provisioning are a
-durable capacity reservation, idempotent schema and policy installation,
-readiness verification, then a separately authorized drain and eventual
-DDL cleanup. Keep allocator authority out of the copy worker. General SQL
-table families, graph and knowledge artifacts need their own consistent
-snapshot, provenance, replay and coverage contracts before joining a move.
+Choose the unit of movement before allocating storage.
+
+* A document pair in `default.public` can change its logical owner as
+  described above. Enroll compatible schemas, active policies and a
+  narrowly authorized worker. A deployment allocator can create a fresh
+  destination with an operation marker, read back its ID, install both
+  policies and wait for the active generation and catalog epoch. Keep
+  partial creations offline after an uncertain DDL result. Enrollment,
+  granting worker access and dropping drained tables are separate decisions.
+* For existing SQL tables use replica relocation. A relation created for
+  one tenant can carry an immutable `exclusive_tenant` binding. Every
+  range follows the tenant's reserved voters. Keep its table ID, indexes,
+  constraints, policy and transaction history in place. The binder checks
+  the authenticated tenant on each relation and still verifies the mandatory
+  row policy. Do not relabel a mixed table to extract one tenant. A mixed
+  relation with tenant keys can move by prefix. Unordered mixed SQL keys
+  still require a schema migration before individual tenants can move.
+* A knowledge publication consists of immutable pages and separate live
+  grant state. Opt in per publication. Copy bounded vector blocks, then
+  their directory and finally the manifest. Verify every content digest and
+  destination readback. Switch one grant by its exact row version, retaining
+  its approval deadline, visibility bitmap, withdrawals and generation.
+  A concurrent authority change wins over a stale copy. An older watcher
+  may still reduce access to the same snapshot across a layout change.
+  Keep both layouts until all grants and readers have drained. A grant
+  selects one layout exclusively. Recovery reads the grant before retrying.
+  Source knowledge records and independent graph stores keep their own
+  provenance and retention lifecycle.
+
+For a reserved pool, observe the entire family in one cluster snapshot.
+`CheckTenantFamily` verifies prefix and whole-table coverage, voter health,
+backend-specific convergence and the absence of unrelated replicas on
+reserved nodes. A transition can finish at different times for different
+ranges. The check is a readiness condition, never an authorization proof.
+
+## Scope and validation
 
 For stronger resource isolation, collect per-tenant queue, CPU, cache,
 compaction, disk and tail-latency signals at the execution and storage
@@ -196,3 +224,25 @@ demotion. Exercise ring wrap, duplicate workers, revocation, lost replies
 and interrupted group moves with deterministic fault schedules. Repeat
 the operator rollout on Kind and verify actual host losses on separate
 machines before claiming cross-host isolation.
+
+### Local capacity observations
+
+The six-process loopback fixture registered a grant and one document per
+tenant. Six clients checked signed SQL reads across three endpoints. The
+second pass reversed the order and added one read for tenant zero per read
+of the sample. Each response was checked against the expected row. No reads
+needed a retry. These are single developer-machine runs with other builds
+active. They do not establish a service-level objective.
+
+| Registered | Sample | Uniform reads/s | Uniform p99 ms | Skewed reads/s | Skewed p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1,000 | 117.32 | 76.69 | 115.80 | 95.11 |
+| 10,000 | 10,000 | 114.32 | 103.75 | 108.65 | 133.23 |
+| 100,000 | 3,000 | 104.19 | 125.45 | 106.63 | 139.06 |
+
+The first two runs used the preceding catalog build. The last used the
+build with whole-relation placement. To reproduce the latter run, set
+`ANTFLY_TENANT_CLUSTER_SCALE=100000` and
+`ANTFLY_TENANT_CLUSTER_SAMPLE=3000` for `test_tenant_cluster_capacity`.
+Omitting the sample size exercises every registered tenant. Sampling
+includes both ends of the ID range and leaves registration unchanged.

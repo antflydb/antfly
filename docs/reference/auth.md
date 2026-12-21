@@ -918,6 +918,29 @@ for rollout acknowledgement. See the
 [placement design](../design/tenant-placement.md) for transition checks
 and the limits of physical isolation.
 
+### Whole relations and knowledge pages
+
+For a protected table created exclusively for one customer, set
+`exclusive_tenant` to the authenticated tenant ID at enrollment. Include
+the usual tenant column and policy pins. Every range of that relation
+follows its dedicated node pool. The binding also restricts joins and
+writes. It cannot be combined with a shared reference or a copy pair.
+Leave it unset on mixed tables. Moving replicas preserves the relation ID.
+
+Upgrade all readers and grant writers before using the alternate index
+layout. In Go set `TenantIndexJob.TenantPages` or call
+`StagePartitionedTenantKnowledge` for a new publication. For an existing
+grant call `MoveTenantIndex(ctx, tenant, principal, version, true)`. Read
+the authoritative grant version first. On conflict, reread and recheck
+the decision. Use `false` to move back. Missing or corrupt pages fail
+closed. Old pages can still be referenced by other grants.
+
+Set `tenant_isolation.placement.tenant_index_ranges` to true to include
+the private grants table in dedicated prefix splits and coalescing.
+Only tenant-prefixed pages move to those ranges. Grant records, access
+bitmaps and the legacy page layout stay outside the prefix. Check the
+grants table ID alongside the other spans before acknowledging placement.
+
 ### Catalog placement
 
 Use the [protected pair prerequisites](#moving-a-tenant-between-protected-tables)

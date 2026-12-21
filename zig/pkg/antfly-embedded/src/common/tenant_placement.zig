@@ -185,6 +185,8 @@ pub const Policy = struct {
     /// Unserved destinations only. Classification for layout cannot
     /// substitute for admitting the table through the policy registry.
     staging_table_ids: []const u64 = &.{},
+    /// Classify the immutable tenant index page spans in the grants table.
+    tenant_index_ranges: bool = false,
     overrides: []const Rule = &.{},
     shared_slots: ?u32 = null,
     document_units: ?u32 = null,

@@ -33,6 +33,9 @@ pub const Profile = struct {
     }
 
     pub fn tenantKeys(self: Profile, table: u64) bool {
+        // This is a range classification only. The private grants table
+        // remains ineligible for application access through lookup().
+        if (self.placement.tenant_index_ranges and table == self.grants_table_id) return true;
         if (std.mem.indexOfScalar(u64, self.placement.staging_table_ids, table) != null) return true;
         return (self.lookup(table) catch return false).tenant_keys;
     }
@@ -151,6 +154,9 @@ pub const Profile = struct {
         policy_generation: ?u64 = null,
         catalog_epoch: ?u64 = null,
         tenant_keys: bool = false,
+        /// Stable single-tenant binding for a complete protected relation.
+        /// Replica placement may change independently of this identity.
+        exclusive_tenant: ?[]const u8 = null,
         tenant_column: []const u8 = "tenant_id",
         /// Accept successors only after verifying their mandatory boundary.
         follow_policy: bool = false,
@@ -207,8 +213,9 @@ pub const Profile = struct {
             if (id == 0 or id == self.grants_table_id or std.mem.indexOfScalar(u64, staging[0..i], id) != null) return error.InvalidConfig;
             for (self.tables) |entry| if (entry.table_id == id) return error.InvalidConfig;
         }
-        try self.placement.validate(staging.len != 0 or for (self.tables) |t| {
-            if (t.tenant_keys) break true;
+        if (self.placement.tenant_index_ranges and self.grants_table_id == null) return error.InvalidConfig;
+        try self.placement.validate(self.placement.tenant_index_ranges or staging.len != 0 or for (self.tables) |t| {
+            if (t.tenant_keys or t.exclusive_tenant != null) break true;
         } else false);
         for (self.placement.overrides) |r| {
             if (r.consensus_groups == .partition) {
@@ -240,6 +247,15 @@ pub const Profile = struct {
         var automatic: usize = 0;
         for (self.tables, 0..) |entry, i| {
             if (entry.table_id == 0 or entry.table_id == self.grants_table_id) return error.InvalidConfig;
+            if (entry.exclusive_tenant) |tenant| {
+                if (entry.shared_reference or entry.partitioned or entry.replica_source != null or
+                    tenant.len == 0 or tenant.len > 256 or !std.unicode.utf8ValidateSlice(tenant) or
+                    std.mem.indexOfScalar(u8, tenant, 0) != null) return error.InvalidConfig;
+                for (self.placement.overrides) |r| {
+                    if (std.mem.eql(u8, r.tenant_id, tenant) and (r.consensus_groups == .partition or
+                        (r.node_ids.len > 0 and r.node_ids.len < 3))) return error.InvalidConfig;
+                }
+            }
             if (entry.tenant_column.len == 0 or entry.tenant_column.len > 63) return error.InvalidConfig;
             for (entry.tenant_column, 0..) |c, j| if (c != '_' and !std.ascii.isLower(c) and !(j > 0 and std.ascii.isDigit(c))) return error.InvalidConfig;
             if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
@@ -282,6 +298,7 @@ pub const Profile = struct {
             }
             if (entry.replica_source) |source| {
                 const origin = self.lookup(source) catch return error.InvalidConfig;
+                if (origin.exclusive_tenant != null) return error.InvalidConfig;
                 if (origin.partitioned != (entry.partition != null)) return error.InvalidConfig;
                 if (source == entry.table_id or !entry.durable_changes or !origin.durable_changes or origin.replica_source != null or
                     !std.mem.eql(u8, entry.tenant_column, origin.tenant_column)) return error.InvalidConfig;
@@ -318,6 +335,8 @@ pub const Profile = struct {
             };
             item.tenant_column = try a.dupe(u8, item.tenant_column);
             errdefer a.free(item.tenant_column);
+            if (item.exclusive_tenant) |tenant| item.exclusive_tenant = try a.dupe(u8, tenant);
+            errdefer if (item.exclusive_tenant) |tenant| a.free(tenant);
             if (item.replica_principal) |principal| item.replica_principal = try a.dupe(u8, principal);
             errdefer if (item.replica_principal) |principal| a.free(principal);
             if (item.native_text_index) |index| item.native_text_index = try a.dupe(u8, index);
@@ -336,6 +355,7 @@ pub const Profile = struct {
                 a.free(partition.tenant_id);
             }
             a.free(item.tenant_column);
+            if (item.exclusive_tenant) |tenant| a.free(tenant);
             if (item.replica_principal) |principal| a.free(principal);
             if (item.native_text_index) |index| a.free(index);
             if (item.native_vector_index) |index| a.free(index);
@@ -453,6 +473,29 @@ pub const Admission = struct {
         self.active.deinit(a);
     }
 };
+
+test "protected SQL families bind one tenant and index ranges keep grants private" {
+    var owner = [_]u8{'a'};
+    const base = Profile.Table{ .table_id = 7, .policy_generation = 1, .catalog_epoch = 1, .exclusive_tenant = &owner };
+    var profile = Profile{
+        .tables = &.{base},
+        .grants_table_id = 5,
+        .placement = .{ .tenant_index_ranges = true, .overrides = &.{.{ .tenant_id = "a", .consensus_groups = .dedicated, .node_ids = &.{ 4, 5, 6 } }} },
+    };
+    try profile.validate();
+    var copy = profile;
+    try copy.cloneTables(std.testing.allocator);
+    defer copy.freeTables(std.testing.allocator);
+    owner[0] = 'b';
+    try std.testing.expectEqualStrings("a", (try copy.lookup(7)).exclusive_tenant.?);
+    try std.testing.expect(copy.tenantKeys(5));
+    try std.testing.expectError(error.Forbidden, copy.lookup(5));
+    profile.grants_table_id = null;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.grants_table_id = 5;
+    owner[0] = 0;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+}
 
 test "profile refuses ambiguous, missing, stale and deactivated table generations" {
     const boundary: Profile.Table = .{ .table_id = 1, .policy_generation = 4, .catalog_epoch = 9 };

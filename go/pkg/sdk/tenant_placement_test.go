@@ -44,6 +44,30 @@ func TestCheckTenantPlacement(t *testing.T) {
 	if err := check(fixture()); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("mixed family shares one topology cut", func(t *testing.T) {
+		d := fixture()
+		pool := []uint64{1, 2, 3}
+		d.Ranges = append(d.Ranges, oapi.ClusterDataRangeStatus{TableId: 8, GroupId: 3, State: "healthy", VoterCount: 3, LeaderDataId: 10})
+		d.Groups = append(d.Groups, oapi.ClusterDataGroupStatus{GroupId: 3, LeaderKnown: true, LeaderDataId: 10, VoterCount: 3, VoterCountKnown: true, HealthyVoterReports: 3})
+		for _, id := range pool {
+			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 3, NodeId: id, DataId: id * 10, PeerNodeIds: pool})
+		}
+		probe := func() error {
+			return CheckTenantFamily(d, "a", map[uint64]uint32{7: 2}, map[uint64]uint32{8: 3}, pool, false)
+		}
+		if err := probe(); err != nil {
+			t.Fatal(err)
+		}
+		d.Ranges[2].StartKey = "t/YQ/"
+		if probe() == nil {
+			t.Fatal("accepted a partial SQL relation")
+		}
+		d.Ranges[2].StartKey = ""
+		d.Groups[2].TransitionPending = true
+		if probe() == nil {
+			t.Fatal("accepted a moving group")
+		}
+	})
 	t.Run("whole table coverage", func(t *testing.T) {
 		d := fixture()
 		pool := []uint64{1, 2, 3}

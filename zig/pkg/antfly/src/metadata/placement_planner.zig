@@ -194,7 +194,9 @@ pub const PlacementPlanner = struct {
             if (placements.reserved.count() != 0) {
                 const profile = self.tenant_profile.?;
                 const entry = profile.lookup(range.table_id) catch null;
-                const pool = if (entry != null and entry.?.partition != null)
+                const pool = if (entry != null and entry.?.exclusive_tenant != null)
+                    profile.placement.forTenant(entry.?.exclusive_tenant.?).node_ids
+                else if (entry != null and entry.?.partition != null)
                     profile.placement.forTenant(entry.?.partition.?.tenant_id).node_ids
                 else if (profile.tenantKeys(range.table_id)) placements.pool(range.start_key, range.end_key orelse "") else &.{};
                 subset.clearRetainingCapacity();

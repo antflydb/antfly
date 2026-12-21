@@ -16,25 +16,66 @@
 package sdk
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
+// TenantPlacementTopology obtains one bounded operator observation for
+// checking all families. Never combine range and voter lists from separate
+// requests. A truncated response cannot be used to prove exclusivity.
+func (c *AntflyClient) TenantPlacementTopology(ctx context.Context) (oapi.ClusterDataStatus, error) {
+	var observation oapi.ClusterTopology
+	response, err := c.client.GetCluster(ctx)
+	if err != nil {
+		return observation.Data, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return observation.Data, fmt.Errorf("tenant topology returned HTTP %d", response.StatusCode)
+	}
+	body, overflow, err := readLimitedBody(response.Body, 32<<20)
+	if err != nil || overflow || json.Unmarshal(body, &observation) != nil || len(observation.Data.Ranges) == 0 {
+		return oapi.ClusterDataStatus{}, errors.New("missing or invalid tenant placement topology")
+	}
+	return observation.Data, nil
+}
+
 // CheckTenantPlacement verifies a dedicated tenant span in one complete
 // operator topology observation. Pass every participating table ID and its
 // expected voter count. An empty node pool permits any eligible nodes.
 // A successful observation cannot authorize requests or fence later moves.
 func CheckTenantPlacement(data oapi.ClusterDataStatus, tenant string, tables map[uint64]uint32, pool []uint64) error {
+	return CheckTenantFamily(data, tenant, tables, nil, pool, false)
+}
+
+// CheckTenantFamily checks all physical members sharing one reserved pool
+// against a single topology. Spans include tenant-keyed SQL and optional
+// knowledge pages. Whole tables include exclusive relations. Pass the
+// observed backend explicitly, since a missing leader alone is ambiguous.
+func CheckTenantFamily(data oapi.ClusterDataStatus, tenant string, spans, whole map[uint64]uint32, pool []uint64, quepaxa bool) error {
+	tables := make(map[uint64]uint32, len(spans)+len(whole))
+	for id, n := range spans {
+		tables[id] = n
+	}
+	for id, n := range whole {
+		if _, ok := tables[id]; ok {
+			return errors.New("duplicate tenant family member")
+		}
+		tables[id] = n
+	}
 	if !tenantKeyValid(tenant) || len(tables) == 0 {
 		return errors.New("missing tenant placement scope")
 	}
 	prefix := "t/" + base64.RawURLEncoding.EncodeToString([]byte(tenant))
-	return checkTenantCoverage(data, tables, pool, prefix+"/", prefix+"0", false)
+	return checkTenantCoverage(data, tables, pool, prefix+"/", prefix+"0", quepaxa, whole)
 }
 
 // CheckTenantPartitions verifies the complete keyspace of every physical
@@ -62,10 +103,26 @@ func checkPartitions(data oapi.ClusterDataStatus, tables map[uint64]uint32, pool
 			}
 		}
 	}
-	return checkTenantCoverage(data, tables, pool, "", "", quepaxa)
+	return checkTenantCoverage(data, tables, pool, "", "", quepaxa, tables)
 }
 
-func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, pool []uint64, start, end string, quepaxa bool) error {
+func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, pool []uint64, lower, upper string, quepaxa bool, whole map[uint64]uint32) error {
+	bounds := func(table uint64) (string, string) {
+		if _, ok := whole[table]; ok {
+			return "", ""
+		}
+		return lower, upper
+	}
+	for _, n := range tables {
+		if len(pool) > 0 && (int(n) > len(pool) || len(pool) > 256) {
+			return errors.New("invalid tenant family pool size")
+		}
+	}
+	for _, n := range whole {
+		if len(pool) > 0 && n < 3 {
+			return errors.New("whole tenant relations require three voters")
+		}
+	}
 	reserved := map[uint64]bool{}
 	for _, id := range pool {
 		if id == 0 || reserved[id] {
@@ -87,6 +144,7 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		if r.EndKey != "" && r.StartKey >= r.EndKey {
 			return fmt.Errorf("invalid range in table %d", r.TableId)
 		}
+		start, end := bounds(r.TableId)
 		if end != "" && r.StartKey >= end || r.EndKey != "" && r.EndKey <= start {
 			continue
 		}
@@ -106,6 +164,7 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		if table == 0 || n == 0 {
 			return errors.New("invalid placement target")
 		}
+		start, end := bounds(table)
 		parts := ranges[table]
 		slices.SortFunc(parts, func(a, b oapi.ClusterDataRangeStatus) int { return strings.Compare(a.StartKey, b.StartKey) })
 		cursor := start
@@ -126,7 +185,7 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 			continue
 		}
 		if healthy[g.GroupId] || g.LeaderKnown != !quepaxa || g.LeaderDataId != r.LeaderDataId || !g.VoterCountKnown || g.VoterCount != r.VoterCount || g.HealthyVoterReports != r.VoterCount || g.JointConsensus || g.TransitionPending || g.ReplayRequired && !g.ReplayCaughtUp ||
-			end == "" && (g.ReplayRequired || g.CutoverReady || g.ReadsReadyAfterCutover) {
+			whole[r.TableId] != 0 && (g.ReplayRequired || g.CutoverReady || g.ReadsReadyAfterCutover) {
 			return fmt.Errorf("group %d has unsettled voter evidence", g.GroupId)
 		}
 		healthy[g.GroupId] = true

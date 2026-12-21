@@ -433,6 +433,7 @@ def _install_document_cluster(
             )
             placement = {
                 "staging_table_ids": [c.table_ids["tenant_stage"]],
+                "tenant_index_ranges": True,
                 "overrides": [staging_rule],
             }
         if indexed_writes:
@@ -1412,18 +1413,27 @@ def test_tenant_dedicated_range_round_trip(tenant_cluster):
                     and r["end_key"] == prefix + "0"
                     for r in snapshot["ranges"]
                 )
-        return cluster.fully_replicated_topology("tenant_docs", shard_count=1)
+        return cluster.fully_replicated_topology(
+            "tenant_grants", shard_count=shards
+        ) and cluster.fully_replicated_topology("tenant_docs", shard_count=1)
 
     def verify_rows(table):
         for number, base in enumerate(endpoints):
             tenant = f"t{number}"
-            response = requests.post(
-                base + f"/tables/{table}/query",
-                headers=_headers(tenant, table),
-                json={"fields": ["label"]},
-                timeout=20,
-            )
-            assert response.ok, response.status_code
+            # The final range descriptor can precede serving leases and
+            # grant-table read barriers. Retry only transient unavailability.
+            deadline = time.monotonic() + 30
+            while True:
+                response = requests.post(
+                    base + f"/tables/{table}/query",
+                    headers=_headers(tenant, table),
+                    json={"fields": ["label"]},
+                    timeout=20,
+                )
+                if response.status_code != 503 or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
+            assert response.status_code == 200, response.text[:250]
             hits = response.json()["responses"][0]["hits"]["hits"]
             assert [r["_id"] for r in hits] == [_native_key(tenant, "a")]
             assert hits[0]["_source"]["label"] == row_label(tenant, 0)
@@ -2383,6 +2393,28 @@ def _revoke_returning_portal(conn, grant):
             wire.sendall(frame(b"E", b"page\0" + struct.pack("!I", 0)) + frame(b"S"))
             tags = responses(reader, b"Z")
             assert b"E" in tags and b"D" not in tags and b"C" not in tags
+
+
+def test_tenant_exclusive_sql(tenant_cluster):
+    c = tenant_cluster
+    _install_document_cluster(c, 2, documents=True, native=True)
+    tables = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    for entry in tables:
+        if entry["table_id"] == c.table_ids["native_rows"]:
+            entry["exclusive_tenant"] = "t0"
+        if entry["table_id"] == c.table_ids["legacy_rows"]:
+            entry["exclusive_tenant"] = "t1"
+    base = _activate_tenant_tables(c, tables)[0]
+    grant, sql, _ = _tenant_worker(c, base, ("native_rows", "legacy_rows"))
+    grant()
+    assert sql("SELECT label FROM native_rows")["rows"] == [["visible"]]
+    sql("SELECT label FROM legacy_rows", expected=403)
+    sql(
+        "SELECT n.label FROM native_rows n JOIN legacy_rows l ON n.account=l.account",
+        expected=403,
+    )
+    sql("DELETE FROM legacy_rows", expected=403)
+    assert sql("SELECT label FROM native_rows")["rows"] == [["visible"]]
 
 
 def test_tenant_native_sql_writes(tenant_cluster):
@@ -4165,6 +4197,8 @@ def test_tenant_cluster_capacity(tenant_cluster):
     c = tenant_cluster
     n = int(os.environ["ANTFLY_TENANT_CLUSTER_SCALE"])
     assert 3 <= n <= 100000
+    sample = int(os.getenv("ANTFLY_TENANT_CLUSTER_SAMPLE", str(n)))
+    assert 3 <= sample <= n
     rows = int(os.getenv("ANTFLY_TENANT_CLUSTER_ROWS", "1"))
     assert 1 <= rows <= 128
     endpoints = _install_document_cluster(c, n, rows_per_tenant=rows)
@@ -4176,12 +4210,16 @@ def test_tenant_cluster_capacity(tenant_cluster):
         lambda tenant: _headers(tenant, "tenant_docs"),
         duration_seconds=duration,
         rows_per_tenant=rows,
+        sample_tenants=sample,
     )
     assert len(report) >= 2 and len(report) % 2 == 0
-    assert [run["reads"] for run in report] == [n, 2 * n] * (len(report) // 2)
+    assert [run["reads"] for run in report] == [sample, 2 * sample] * (len(report) // 2)
+    assert all(
+        run["sample_tenants"] == sample and run["tenants"] == n for run in report
+    )
     for run in report:
         assert run["verified_rows"] == run["reads"] * rows
-        assert run["other_reads"] == n - 1
+        assert run["other_reads"] == sample - 1
         assert run["other_p99_ms"] > 0 and run["other_p99_ratio"] > 0
         assert sum(run["per_endpoint"]) == run["reads"]
         assert len(run["per_endpoint_p99_ms"]) == len(endpoints)

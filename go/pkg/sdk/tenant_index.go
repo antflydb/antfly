@@ -55,6 +55,8 @@ type TenantContribution struct {
 // generation. Redirects and suppression belong to this scope alone.
 type TenantIndexJob struct {
 	authority *tenantAuthority
+	// TenantPages stages immutable index data in the tenant's movable range.
+	TenantPages bool `json:"tenant_pages,omitempty"`
 	// ContributionACL creates a version 3 publication. Readers require
 	// an explicit issuer-approved set of evidence revisions.
 	ContributionACL bool                 `json:"contribution_acl,omitempty"`
@@ -66,10 +68,11 @@ type TenantIndexJob struct {
 
 // TenantPublication goes in the credential grant after durable staging.
 type TenantPublication struct {
-	TableID    uint64 `json:"table_id"`
-	Collection string `json:"collection"`
-	Generation uint64 `json:"generation"`
-	Digest     string `json:"digest"`
+	TenantPages bool   `json:"tenant_pages,omitempty"`
+	TableID     uint64 `json:"table_id"`
+	Collection  string `json:"collection"`
+	Generation  uint64 `json:"generation"`
+	Digest      string `json:"digest"`
 }
 
 type tenantManifest struct {
@@ -383,6 +386,10 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 	}
 	total := 0
 	vectorBlocks := 0
+	prefix, err := tenantPagePrefix(s.TenantID, job.TenantPages)
+	if err != nil {
+		return nil, err
+	}
 	put := func(b []byte) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -393,7 +400,7 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 		}
 		hash := sha256.Sum256(b)
 		key := hex.EncodeToString(hash[:])
-		return key, write(ctx, "p1/"+key, string(b))
+		return key, write(ctx, prefix+key, string(b))
 	}
 	for len(rows) > 0 {
 		if len(manifest.Pages) >= 512 {
@@ -472,7 +479,7 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 	if err != nil {
 		return nil, err
 	}
-	return &TenantPublication{s.TableID, s.Collection, s.Generation, digest}, nil
+	return &TenantPublication{TableID: s.TableID, Collection: s.Collection, Generation: s.Generation, Digest: digest, TenantPages: job.TenantPages}, nil
 }
 
 // StageTenantIndex writes immutable pages first, then the manifest. Staging

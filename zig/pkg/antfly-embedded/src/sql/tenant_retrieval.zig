@@ -29,13 +29,14 @@ pub const Publication = struct {
     collection: String,
     generation: u64,
     digest: String,
+    tenant_pages: bool = false,
     pub fn validate(self: Publication) !void {
         if (self.table_id == 0 or self.generation == 0 or self.digest.len != 64) return error.Forbidden;
         for (self.digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.Forbidden;
         try validKey(self.collection);
     }
     pub fn same(self: Publication, other: Publication) bool {
-        return self.table_id == other.table_id and self.generation == other.generation and std.mem.eql(u8, self.collection, other.collection) and std.mem.eql(u8, self.digest, other.digest);
+        return self.tenant_pages == other.tenant_pages and self.table_id == other.table_id and self.generation == other.generation and std.mem.eql(u8, self.collection, other.collection) and std.mem.eql(u8, self.digest, other.digest);
     }
 };
 pub const row_limit = 4096; // A full extra row is a refusal, never a partial index.

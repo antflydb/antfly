@@ -2109,6 +2109,12 @@ pub const Adapter = struct {
     fn requireTenantBoundary(self: *Adapter, alloc: std.mem.Allocator, database: []const u8, table: catalog.Table) !void {
         const classification = try self.server.tenantProfile().?.lookup(table.id);
         if (classification.shared_reference) return;
+        if (classification.exclusive_tenant) |owner| {
+            const identity = self.identity.* orelse return error.Forbidden;
+            const scope = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
+            const tenant = try scope.selected(alloc, identity.metadata_json) orelse return error.Forbidden;
+            if (!std.mem.eql(u8, owner, tenant)) return error.Forbidden;
+        }
         const ordinal = for (table.columns, 0..) |column, i| {
             if (column.type == .string and std.mem.eql(u8, column.name, classification.tenant_column)) break i;
         } else return error.Forbidden;

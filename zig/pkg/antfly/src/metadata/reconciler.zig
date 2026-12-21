@@ -1091,7 +1091,7 @@ pub const Reconciler = struct {
                 const entry = p.lookup(table.table_id) catch null;
                 // A physical partition owns its whole key space. Additional
                 // tenant edges only belong on multi-tenant ranges.
-                break :blk (entry == null or entry.?.partition == null) and p.tenantKeys(table.table_id);
+                break :blk (entry == null or (entry.?.partition == null and entry.?.exclusive_tenant == null)) and p.tenantKeys(table.table_id);
             } else false;
             const table_ranges = planning_index.rangesForTable(table.table_id);
             var planned_shards = std.math.cast(u32, table_ranges.len) orelse {
