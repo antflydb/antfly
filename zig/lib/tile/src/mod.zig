@@ -55,6 +55,7 @@ pub const row_rms_bf16 = @import("row_rms_bf16.zig");
 pub const q4_0_tiled_projection = @import("q4_0_tiled_projection.zig");
 pub const sdpa_f32_hd72 = @import("sdpa_f32_hd72.zig");
 pub const patch_transformer_bf16 = @import("patch_transformer_bf16.zig");
+pub const gated_delta_recurrence = @import("gated_delta_recurrence.zig");
 pub const causal_conv = @import("causal_conv.zig");
 pub const block_scaled = @import("block_scaled.zig");
 pub const residual = @import("residual.zig");
