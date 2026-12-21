@@ -1352,6 +1352,37 @@ fn runQuePaxaRoutedRestart() !void {
             const token = try second_replica.mount.claimWork(0, .none);
             try std.testing.expectEqual(@as(u64, 4), token.generation);
             try std.testing.expectEqualDeep(token, try second_replica.mount.claimWork(0, .none));
+            {
+                const timeline_protocol = @import("common/data_raft_protocol.zig");
+                var descriptor = try bound.owner.loadDescriptorWithDeadline(a, second_cfg.group, binding.table, null);
+                defer descriptor.deinit(a);
+                var request = mounted.TableHost.StatementRead{
+                    .owner = bound.owner,
+                    .table = binding.table,
+                    .descriptor = descriptor,
+                    .fence = right_fence,
+                    .participant = null,
+                    .deadline_ns = std.math.maxInt(u64),
+                };
+                try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.observeBaseline(request));
+                second_replica.peer.config.statement_profile = timeline_protocol.statement_v1_profile;
+                try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.observeBaseline(request));
+                second_replica.peer.config.statement_install_format = timeline_protocol.statement_install_format;
+                second_replica.peer.config.decoder_version = timeline_protocol.statement_v1_batch_floor - 1;
+                try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.observeBaseline(request));
+                second_replica.peer.config.decoder_version = mounted.decoder_version;
+                const cut = try table_host.observeBaseline(request);
+                try std.testing.expectEqualDeep(placement, cut.placement);
+                try std.testing.expectEqualDeep(token, cut.work);
+                try std.testing.expectEqualDeep(try second_cfg.enrollmentIdentity(), cut.enrollment);
+                try std.testing.expectEqual(@as(u64, 4), cut.index);
+                try std.testing.expect(cut.predecessor < cut.index);
+                try std.testing.expectEqual(cut.index, try second_replica.appliedIndex());
+                request.fence = wrong_metadata;
+                try std.testing.expectError(error.InvalidTimelineOwner, table_host.observeBaseline(request));
+                request.fence = activated;
+                try std.testing.expectError(error.InvalidTimelineOwner, table_host.observeBaseline(request));
+            }
             // Stop between the raw projection and native application. The
             // cold host must accept the one exact pending projection and
             // finish the still-unapplied write through its shared checkpoint.

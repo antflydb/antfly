@@ -53,7 +53,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, statement_probe, statement_capability };
         pub const Message = union(Kind) {
             record: Record,
             vote: Q.Reply,
@@ -76,10 +76,12 @@ pub fn Protocol(comptime voters: usize) type {
             decoder_probe: [32]u8,
             decoder_version: u16,
             successor_plan_probe: [32]u8,
+            statement_probe: [32]u8,
+            statement_capability: struct { decoder: u16, profile: u16, install_format: u16 },
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .statement_probe => true,
                     else => false,
                 };
             }
@@ -111,8 +113,9 @@ pub fn Protocol(comptime voters: usize) type {
                 },
                 .vote => vote_payload_size,
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
-                .fetch, .read_probe, .decoder_probe, .successor_plan_probe => 32,
+                .fetch, .read_probe, .decoder_probe, .successor_plan_probe, .statement_probe => 32,
                 .decoder_version => 2,
+                .statement_capability => 6,
                 .read_bound, .prefix_needed => 8,
                 .history_bound => |bound| blk: {
                     if (bound.snapshot_base != null and bound.incarnation == null) return error.InvalidFrame;
@@ -151,8 +154,13 @@ pub fn Protocol(comptime voters: usize) type {
                 },
                 .learn, .learned, .content => |c| try content(&w, c),
                 .fetch => |value| try w.writeInt(u256, value, .big),
-                .read_probe, .decoder_probe, .successor_plan_probe => |nonce| try w.writeAll(&nonce),
+                .read_probe, .decoder_probe, .successor_plan_probe, .statement_probe => |nonce| try w.writeAll(&nonce),
                 .decoder_version => |version| try w.writeInt(u16, version, .little),
+                .statement_capability => |capability| {
+                    try w.writeInt(u16, capability.decoder, .little);
+                    try w.writeInt(u16, capability.profile, .little);
+                    try w.writeInt(u16, capability.install_format, .little);
+                },
                 .history_bound => |b| {
                     try w.writeInt(u64, b.index, .little);
                     try w.writeAll(&b.hash);
@@ -247,6 +255,8 @@ pub fn Protocol(comptime voters: usize) type {
                 .read_probe => .{ .read_probe = (try r.take(32)).* },
                 .decoder_probe => .{ .decoder_probe = (try r.take(32)).* },
                 .decoder_version => .{ .decoder_version = try r.int(u16) },
+                .statement_probe => .{ .statement_probe = (try r.take(32)).* },
+                .statement_capability => .{ .statement_capability = .{ .decoder = try r.int(u16), .profile = try r.int(u16), .install_format = try r.int(u16) } },
                 .successor_plan_probe => .{ .successor_plan_probe = (try r.take(32)).* },
                 .read_bound => .{ .read_bound = try r.int(u64) },
                 .candidate => .candidate,
@@ -275,6 +285,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .fetch => |v| response.message == .missing or (response.message == .content and response.message.content.value == v),
                 .read_probe => response.message == .read_bound,
                 .decoder_probe => response.message == .decoder_version,
+                .statement_probe => response.message == .statement_capability,
                 .successor_plan_probe => response.message == .ack,
                 .handoff_info => response.message == .history_bound,
                 .history_lookup => response.message == .history_entry,
@@ -368,6 +379,33 @@ test "read quorum replies are bound to the fresh challenge" {
     const fresh = try W.encode(std.testing.allocator, &key, 512, req);
     defer std.testing.allocator.free(fresh);
     try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(req, try W.tag(fresh), decoded));
+}
+
+test "statement profile replies require their own fresh probe" {
+    const W = Protocol(3);
+    const key: [32]u8 = @splat(41);
+    const a = std.testing.allocator;
+    var probe: W.Frame = .{
+        .from = 18,
+        .to = 21,
+        .slot = .{ .group = 7, .configuration = 3, .index = 1 },
+        .message = .{ .statement_probe = @splat(11) },
+    };
+    const request = try W.encode(a, &key, 512, probe);
+    defer a.free(request);
+    try std.testing.expectEqualDeep(probe, try W.decode(&key, 512, request));
+    var ack: W.Frame = .{ .from = 21, .to = 18, .slot = probe.slot, .correlation = try W.tag(request), .message = .{ .statement_capability = .{ .decoder = 83, .profile = 13, .install_format = 5 } } };
+    const bytes = try W.encode(a, &key, 512, ack);
+    defer a.free(bytes);
+    const decoded = try W.decode(&key, 512, bytes);
+    try std.testing.expectEqualDeep(ack, decoded);
+    try W.verifyResponse(probe, try W.tag(request), decoded);
+    ack.message = .{ .decoder_version = 83 };
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(probe, try W.tag(request), ack));
+    probe.message.statement_probe[0] += 1;
+    const next = try W.encode(a, &key, 512, probe);
+    defer a.free(next);
+    try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(probe, try W.tag(next), decoded));
 }
 
 test "routing hints use authenticated wire identity across voter counts" {

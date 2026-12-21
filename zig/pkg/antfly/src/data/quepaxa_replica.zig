@@ -503,7 +503,7 @@ pub fn Replica(comptime voters: usize) type {
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
             self.peer = .{ .alloc = a, .io = io, .log = &self.log, .transport = options.executor, .config = peer_config };
-            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .split_authority = options.split_authority };
+            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .checkpoint_binding = &self.application_binding, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
             self.host = host;
             self.placement_version = authority.assignment.intent.record.metadata_version;

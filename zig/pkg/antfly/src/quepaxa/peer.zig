@@ -48,6 +48,9 @@ pub fn Peer(comptime Log: type) type {
             max_prefix_entries_per_vote: usize = 32,
             /// Maximum application command version this binary can decode.
             decoder_version: u16 = 0,
+            // Independent of the ordinary row decoder ceiling.
+            statement_profile: u16 = 0,
+            statement_install_format: u16 = 0,
         };
         io: std.Io,
         alloc: std.mem.Allocator,
@@ -138,6 +141,15 @@ pub fn Peer(comptime Log: type) type {
                         _ = try self.log.readUpperBound();
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         break :blk .{ .decoder_version = self.config.decoder_version };
+                    },
+                    .statement_probe => {
+                        _ = try self.log.readUpperBound();
+                        if (self.log.sealed != null) return error.ConfigurationSealed;
+                        break :blk .{ .statement_capability = .{
+                            .decoder = self.config.decoder_version,
+                            .profile = self.config.statement_profile,
+                            .install_format = self.config.statement_install_format,
+                        } };
                     },
                     .successor_plan_probe => {
                         _ = try self.log.readUpperBound();
@@ -837,6 +849,25 @@ pub fn Peer(comptime Log: type) type {
             };
             defer got.response.deinit(self.alloc);
             return got.message.decoder_version >= required;
+        }
+
+        /// An ordinary batch decoder does not imply timeline support.
+        /// Require a fresh, exact profile on every configured voter before
+        /// admitting a baseline. Older voters cannot answer this probe.
+        pub fn requireStatementCapability(self: *Self, floor: u16, profile: u16, format: u16) !void {
+            if (floor == 0 or profile == 0 or format == 0) return error.ApplicationDecoderUnavailable;
+            for (0..n) |voter| {
+                var nonce: [32]u8 = undefined;
+                try self.io.randomSecure(&nonce);
+                var got = self.call(voter, try self.log.slot(1), .{ .statement_probe = nonce }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return error.ApplicationDecoderUnavailable,
+                };
+                defer got.response.deinit(self.alloc);
+                const capability = got.message.statement_capability;
+                if (capability.decoder < floor or capability.profile != profile or capability.install_format != format)
+                    return error.ApplicationDecoderUnavailable;
+            }
         }
 
         /// Capability activation needs the entire protected membership.

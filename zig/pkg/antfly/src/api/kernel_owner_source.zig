@@ -10509,11 +10509,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return parent;
         }
 
-        pub fn predecessor(self: StatementVerifier) !u64 {
+        /// Both fields must describe the same open native owner. A work
+        /// claim or no-op can advance the consensus slot without a row write.
+        pub fn baseline(self: StatementVerifier) !struct { binding: visibility.Binding, predecessor: u64 } {
             var held = try self.acquireOwner();
             defer held.deinit();
             const timeline = try held.owner().timelineOwner(self.table, self.group);
-            return timeline.predecessor();
+            const position = try timeline.predecessor();
+            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            return .{ .binding = timeline.binding, .predecessor = position };
+        }
+
+        pub fn predecessor(self: StatementVerifier) !u64 {
+            return (try self.baseline()).predecessor;
         }
     };
 

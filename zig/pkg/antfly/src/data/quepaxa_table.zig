@@ -297,6 +297,29 @@ pub const TableHost = struct {
         deadline_ns: u64,
     };
 
+    /// Read-only evidence, never a Raft term or install acknowledgement.
+    /// A proposal must recheck this cut against its mounted prefix.
+    pub const BaselineCut = struct {
+        placement: ReadSafetyBarrier.Placement,
+        work: WorkToken,
+        enrollment: [32]u8,
+        index: u64,
+        hash: [32]u8,
+        primary_root: u128,
+        predecessor: u64,
+        mount_generation: u64 = 0,
+    };
+
+    pub fn observeBaseline(self: *TableHost, read: StatementRead) !BaselineCut {
+        if (read.fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
+        var cut = try observe(entry.work.ptr, &read);
+        cut.mount_generation = entry.generation;
+        return cut;
+    }
+
     pub const StatementCut = struct {
         proof: ReadSafetyBarrier.FrozenProof,
         observed: KernelOwner.StatementObservation,
@@ -313,6 +336,7 @@ pub const TableHost = struct {
     }
 
     const Work = struct {
+        observe_baseline: ?*const fn (*anyopaque, *const StatementRead) anyerror!BaselineCut = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
@@ -746,6 +770,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         peer: *Peer,
         sink: *Sink,
         apply: *runtime.RaftTableApplyStateMachine,
+        checkpoint_binding: ?*const runtime.RaftTableApplyStateMachine.CheckpointBinding = null,
         binding: Binding,
         sql_lock_authorizer: ?SqlLockAuthorizer = null,
         split_authority: ?StatusSource = null,
@@ -769,7 +794,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -922,11 +947,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         /// The checkpoint cursor, prefix and native receipt must describe
         /// one applied state. The configuration is a replay identity only.
-        fn observeMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead) !TableHost.StatementCut {
-            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
-            const self: *Self = @ptrCast(@alignCast(ptr));
+        fn statementWait(self: *Self, read: *const TableHost.StatementRead) !ConsensusWait {
             const fence = read.fence;
-            if (fence.statement_timeline == null) return error.MissingTimelineBaseline;
             if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null or
                 self.binding.fk_reservation != null or self.apply.kernel_owner_source != read.owner or
                 fence.route.execution != .raft or fence.route.group_id != self.peer.log.config.group or
@@ -939,6 +961,55 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (remaining == 0) return error.DeadlineExceeded;
             var quorum = self.workWait(.none);
             quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.nowNs() +| remaining);
+            return quorum;
+        }
+
+        fn observeMountedBaseline(ptr: *anyopaque, read: *const TableHost.StatementRead) !TableHost.BaselineCut {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
+            if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
+            const quorum = try self.statementWait(read);
+            try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.statement_v1_batch_floor, protocol.statement_v1_profile, protocol.statement_install_format });
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            var initial: WorkObservation = .{ .mount = self };
+            const index = try quorum.run(.admission, observeWork, .{ self, &initial, entropy.interface() });
+            const work = try self.requireLocalWork(initial);
+            const config = initial.prefix.config;
+            const member = try checkpoint.placementFor(config.group, config.epoch, read.fence);
+            if (config.application != try self.binding.applicationId() or !config.ordered_membership or
+                !std.meta.eql(config.incarnation orelse return error.InvalidTimelineOwner, self.binding.metadata_incarnation) or
+                member.node != work.node or !std.meta.eql(work.incarnation, self.binding.metadata_incarnation))
+                return error.InvalidTimelineOwner;
+
+            // Scanning for legacy transaction debt may be slow. Bracket it
+            // with exact quorum observations instead of holding peer locks.
+            const verifier = read.owner.statementVerifier(config.group, read.table, read.descriptor, read.deadline_ns);
+            const primary = try verifier.baseline();
+            const ns = read.fence.route.identity_namespace;
+            if (!primary.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
+                primary.binding.root == 0 or primary.predecessor > index) return error.InvalidTimelinePosition;
+            var confirmation: WorkObservation = .{ .mount = self };
+            _ = try quorum.run(.admission, observeWork, .{ self, &confirmation, entropy.interface() });
+            if (!self.publicServing() or !work.equals(try self.requireLocalWork(confirmation)) or
+                !std.meta.eql(initial.prefix, confirmation.prefix)) return error.PrefixChanged;
+            return .{
+                .placement = member,
+                .work = work,
+                .enrollment = try config.enrollmentIdentity(),
+                .index = index,
+                .hash = initial.prefix.cut.hash,
+                .primary_root = primary.binding.root,
+                .predecessor = primary.predecessor,
+            };
+        }
+
+        fn observeMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead) !TableHost.StatementCut {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const fence = read.fence;
+            if (fence.statement_timeline == null) return error.MissingTimelineBaseline;
+            const quorum = try self.statementWait(read);
             const Capture = struct {
                 mount: *Self,
                 request: *const TableHost.StatementRead,
