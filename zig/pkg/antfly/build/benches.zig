@@ -838,6 +838,11 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const build_quality_step = b.step("bench-build-quality", "Build bounded-bootstrap held-out recall benchmark");
     build_quality_step.dependOn(&b.addInstallArtifact(build_quality, .{}).step);
 
+    const segments_mod = b.createModule(.{ .root_source_file = b.path("tools/bench_hbc_segments.zig"), .target = target, .optimize = optimize });
+    segments_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
+    const segments = b.addExecutable(.{ .name = "bench_hbc_segments", .root_module = segments_mod });
+    b.step("bench-hbc-segments", "Compare disk-backed HBC replay and streamed cosine segments").dependOn(&b.addInstallArtifact(segments, .{}).step);
+
     const publication_mod = b.createModule(.{ .root_source_file = b.path("tools/bench_hbc_publication.zig"), .target = target, .optimize = optimize });
     publication_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
     const publication = b.addExecutable(.{ .name = "bench_hbc_publication", .root_module = publication_mod });
