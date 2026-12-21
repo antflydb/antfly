@@ -3533,10 +3533,7 @@ pub const Backend = struct {
             if (self.mutable.entryCount() != 0) {
                 // Only successful transfer consumes the request. An idle
                 // writer may never return to schedule another turn.
-                self.rotateMutableToImmutable() catch |err| {
-                    self.deferReliefRetryLocked();
-                    return err;
-                };
+                try self.rotateForMaintenance();
             }
             self.mutable_relief_requested = false;
             if (self.activeImmutableMemtableCount() != 0)
@@ -3596,7 +3593,7 @@ pub const Backend = struct {
             mutable_wal_flush_required;
         const immutable_flush_required = self.shouldFlushImmutableForIdleLocked() or self.immutablePressureFlushDue();
         if (mutable_flush_required and self.reliefRetryDelay() == 0) {
-            try self.rotateMutableToImmutable();
+            try self.rotateForMaintenance();
         }
         var flushed = false;
         if (self.activeImmutableMemtableCount() > 0 and self.reliefRetryDelay() == 0) {
@@ -5438,6 +5435,16 @@ pub const Backend = struct {
         }
     }
 
+    fn rotateForMaintenance(self: *Backend) !void {
+        // Idle and threshold turns may be the last wake for this owner.
+        // Keep their work pending while the allocation failure backs off.
+        errdefer if (self.workerOwnsOrderedFlush()) {
+            self.mutable_relief_requested = true;
+            self.deferReliefRetryLocked();
+        };
+        try self.rotateMutableToImmutable();
+    }
+
     fn rotateMutableToImmutable(self: *Backend) !void {
         if (self.mutable.entryCount() == 0) return;
         try self.reserveRotation();
@@ -6545,8 +6552,13 @@ pub const Backend = struct {
     fn relieveManifestCredit(self: *Backend) !bool {
         const credit = self.manifest_relief_credit orelse return false;
         // Consume the request before dropping mu. A concurrent admission
-        // can install another one. Only extend our own work after progress.
+        // can install another one. On failure preserve the larger request
+        // without rescheduling a strict budget refusal or a fenced owner.
         self.manifest_relief_credit = null;
+        errdefer if (!self.manifest_recovery_required) {
+            self.manifest_relief_credit = @max(credit, self.manifest_relief_credit orelse 0);
+            if (self.relief_retry_at_ns == 0) self.deferReliefRetryLocked();
+        };
         self.reconcileManifestCredit();
         switch (self.manifestCreditWork(credit)) {
             .none => return false,
@@ -25430,6 +25442,43 @@ fn implementationTests() type {
             }
         }
 
+        test "lsm idle maintenance retries failed rotation without another writer" {
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            const Worker = struct {
+                fn wake(_: *anyopaque) void {}
+            };
+            var backend = try Backend.open(a, "/idle-rotation-retry", .{
+                .storage = storage.storage(),
+                .flush_threshold = 10000,
+                .mutable_idle_flush_after_ns = std.time.ns_per_s,
+            });
+            defer backend.close();
+            backend.options.maintenance_waker = .{ .ptr = &storage, .wake_fn = Worker.wake };
+            defer backend.options.maintenance_waker = null;
+            var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+            try write.put(.{}, "idle", "durable");
+            try write.commit();
+            const before = backend.write_stats.wal_append_records;
+            try std.testing.expect(!backend.mutable_relief_requested);
+            backend.mutable_idle_flush_deadline_ns = 1;
+            Backend.test_commit_fault = .{ .at = .reserve_rotation, .err = error.OutOfMemory };
+            defer Backend.test_commit_fault = null;
+            try std.testing.expectError(error.OutOfMemory, backend.runMaintenanceStep());
+            try std.testing.expect(backend.mutable_relief_requested);
+            try std.testing.expect(backend.relief_retry_at_ns != 0);
+            backend.relief_retry_at_ns = std.math.maxInt(u64);
+            try std.testing.expect(!backend.shouldFlushMutableForIdleLocked());
+            _ = try backend.runMaintenanceStep();
+            try std.testing.expectEqual(0, backend.write_stats.immutable_rotations);
+            backend.relief_retry_at_ns = 1;
+            try std.testing.expect(try backend.runMaintenanceStep());
+            try std.testing.expect(!backend.mutable_relief_requested);
+            try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+            try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
+        }
+
         test "lsm manifest pressure yields ordered commits before WAL and waits for worker coverage" {
             const a = std.testing.allocator;
             var storage = storage_io.MemoryStorage.init(a);
@@ -25472,6 +25521,17 @@ fn implementationTests() type {
             try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
             try std.testing.expectEqual(0, backend.manifest_admitted_commits);
             try std.testing.expectEqual(cap, backend.manifest_unpublished_wire_bytes);
+            const requested = backend.manifest_relief_credit;
+            Backend.test_commit_fault = .{ .at = .reserve_rotation, .err = error.OutOfMemory };
+            defer Backend.test_commit_fault = null;
+            try std.testing.expectError(error.OutOfMemory, backend.runMaintenanceStep());
+            try std.testing.expectEqual(requested, backend.manifest_relief_credit);
+            try std.testing.expect(backend.relief_retry_at_ns != 0);
+            backend.relief_retry_at_ns = std.math.maxInt(u64);
+            _ = try backend.runMaintenanceStep();
+            try std.testing.expectEqual(0, backend.write_stats.immutable_rotations);
+            try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+            backend.relief_retry_at_ns = 1;
             for (0..8) |_| {
                 if (backend.manifest_relief_credit == null) break;
                 try std.testing.expect(try backend.runMaintenanceStep());
