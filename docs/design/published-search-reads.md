@@ -13,10 +13,25 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | At 9c883d1d73 all 2,627 reads in the 600-rotation run had exact buckets. The combined 30-case suite passed. | Repeat under sustained replacement and verify provider revocation. |
-| No avoidable search failures | No public errors in run 820. Four previously failing split cases passed in isolation and in the combined suite. | Resolve internal seed deadline overrun and repeat under pressure. |
-| Bounded readers with writer progress | Up to ten commits during a scan, all 624 decisions retired, peak combined RSS 1,936,304 KiB. | Attribute long Raft hold and measure cancellation, page, file and compaction bounds through replacement. |
+| No mixed revisions | Run 869 had 1,597 exact reads across 600 rotations. | Repeat under sustained replacement and verify provider revocation. |
+| No avoidable search failures | Both rechecks of the failed join passed. Run 869 had no public errors and nine internal timeouts. | Recheck activation and displaced admission. Resolve internal ReadIndex stalls. |
+| Bounded readers with writer progress | Run 869 retired 624 decisions. QuePaxa and Raft isolation fixtures passed. | Verify real Raft host isolation and explain peak RSS variation. |
 
+- [ ] **Independent Raft progress.** Hold one shard's native apply for
+  ten seconds. Require other groups to tick, commit and serve ReadIndex.
+  Do not advance applied state, complete a dependent read, retire the
+  blocked incarnation or publish a snapshot over the unfinished entry.
+  Require bounded group and host queues, ordered recovery and shutdown
+  without abandoning borrowed owners. Verify both library and data host.
+- [ ] **Independent QuePaxa progress and timeline parity on main.**
+  Park a real checkpoint apply for ten seconds. Require a sibling write
+  and quorum read to complete before release, with no premature cursor
+  advancement. Verify follower pool fairness and replay after restart.
+  Import and live checkpoints must never inspect Raft driver slots.
+  Require a durable prefix proof for installation, ordered writes,
+  transaction recovery, idle closes, splits and handoff. A replicated
+  route alone does not establish a Raft term. Keep QuePaxa ineligible
+  for Raft-only activation until these proofs are implemented.
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
   Cold coordinators must discover a safe interval from durable owners
@@ -50,8 +65,205 @@ child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
+### December 20 independent Raft progress
+
+Run 839 established a 7.384 s driver hold during a 7.383 s participant
+commit. Run 843 at 7c8cdff992 (before worker dispatch) passed all 600
+rotations with 2,340 exact reads and no public errors. The run took
+576.445 measured seconds. Read p99 was 6.765 s overall, 1.652 s on
+2,248 materialized reads, with 90 forced scans and two natural fallbacks.
+Batch p99 was 2.167 s. Up to 13 commits overlapped a scan. All 624
+decisions retired, peak combined RSS was 2,094,416 KiB and disk 484,404
+KiB. The slowest sampled apply spent 826 of 827 ms in the owner.
+Fifteen internal ReadIndex timeouts clustered at three applied positions.
+Nine observations had a committed entry waiting for apply and six could
+not acquire the driver lock. The shorter maximum by itself does not show
+that contention is resolved. The data runtime passed 318 tests (841).
+
+Use the existing per-group apply head for ordering. The driver owns
+routing, topology, raw projection, applied-index publication and read
+delivery. A bounded worker may own the decoded participant operation
+and its route while the head is pending. Collect by group, term and
+index before advancing. A running or uncollected operation fences group
+reuse. Leave durability acknowledgments unchanged. Never retry storage
+after submission based solely on a reader deadline.
+
+The library fixture in `zig build lib-raft-test -Dstrip=true -j1`
+passed with all 433 tests (844) and 434 after saturation coverage (846). It blocked one group for ten seconds,
+completed ten writes and ten reads with ticks on the other, rejected
+retirement and then drained both blocked writes and the held read.
+The managed host still needs independent qualification. Enable the
+candidate only in local traced WAL runs with `ANTFLY_TEST_ORDERED_APPLY=1`.
+
+### December 20 QuePaxa isolation on main
+
+QuePaxa owns one application cursor per peer. The checkpoint, native
+effects and completion receipt advance together under the peer mutex.
+A read requires the quorum prefix and the durable application cursor.
+The shared storage delegate must distinguish the calling driver. Only
+the Raft driver can consult its ordered worker queue and ephemeral
+retirement list. QuePaxa recovery, import and live delivery use the
+synchronous checkpoint interface and retain their own order.
+
+The shared follower executor polls voters independently. Multiple
+voters can wait for one shard's checkpoint mutex. Limit each shard to
+half the worker count rounded down, with a minimum of one. Reconsider
+waiting polls on every completion, including failure and seal. A single
+worker cannot provide isolation. Test with two workers and three voters
+per shard, then exercise a blocked native apply with two mounted shards.
+
+The catalog execution tag identifies replicated placement, not its
+protocol. Check the placement bootstrap mode both when choosing a
+timeline voter and when applying the metadata transition. QuePaxa
+needs a prefix-based proof before native timeline activation. Keep
+the existing checkpoint-based reads distinct from that unqualified
+capability. The current v0.3.x tree has no QuePaxa implementation.
+
+For timeline support, use the existing peer operations. Capture the
+configuration, application identity, incarnation, prefix hash, completed
+slot and native visibility probe together via `Peer.readSnapshot`.
+Submit the stamped command via `submitResultAfter` at that prefix. A
+competing slot invalidates the admission and requires fresh validation.
+After uncertain delivery, look up the exact request and completion
+receipt before proposing any successor. Derive the closed frontier
+from applied decisions and unresolved participants. Neither the slot
+number nor a quorum probe alone proves transaction visibility.
+`quepaxa/apply.zig` maps the configuration to the entry term solely
+for ordered replay. It cannot prove exclusive leadership. Require a
+verified handoff cut and compatible native roots for each successor.
+
+Run 856 on the candidate through 653f610150 with the working-tree span
+validation change passed all 14 tests with zero skips or leaks using
+`zig build quepaxa-mounted-table-test -Dstrip=true -j1`. The linked test
+parked checkpoint delivery for ten seconds. The other shard completed a
+write and read barrier during the stall. After release the test checked
+the cursor, duplicate delivery and restart. The two-worker scheduler
+fixture also passed. The suite exercises split and merge recovery using
+the existing QuePaxa protocol. It does not test distributed timeline
+activation. Keep the latter gate open.
+
+Run 852 exposed an escaped callback table. Use compile-time storage
+for driver callbacks. Run 853 reached the main thread stack guard and
+passed the isolated test with a 32 MiB stack. Run 854 used a worker
+stack and exposed a separate invalid free in online merge. The C ABI
+releases detached response buffers with the C allocator, including
+when the owner uses a host bridge. Run 856 verified the publication
+path with the corrected allocator and the normal shell stack.
+
+### December 20 combined worker qualification
+
+Run 848 on the traced worker prototype passed 30/31 cases. The 16-
+and 4-shard indexed, distributed fallback and restart cases completed
+482 exact reads and retired 52 decisions. The displaced join returned
+503 during its first read. The available trace does not establish
+whether the injected response was reached. Qualify the older cached
+activation case separately and repeat the real admission fault.
+
+At bc4b8f37bb, `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`
+passed 4 local and 66 linked tests with no skips or leaks (857).
+The pinned activation fixture confirms an older positive route using
+the original fence and rejects stale authority. Run 855 also exposed a
+malformed two-owner partition. Check the authoritative full-table cover
+before pinning. Only a valid cover can wait for owner range installation.
+
+The traced server at bc4b8f37bb built in run 862. The displaced join
+passed in isolation (863) and in the full four-case join suite (864).
+Both traces recorded admission responses 503, 200, 200, 200. This
+qualifies the injected failure, not every cause of a transient 503.
+
+Run 865 used this binary with ordered participant dispatch, 120,000
+rows, 16 shards, four readers and 600 replacements. All 1,878 reads
+were exact in 464.923 measured seconds, including 1,789 materialized
+reads, 80 forced scans and nine stale-index fallbacks. Eleven commits
+overlapped one scan. Read p99 was 6.517 s overall and 2.014 s for
+materialized reads. Batch p99 was 1.756 s. All 624 decisions retired.
+Peak combined RSS was 2,060,064 KiB and disk 550,752 KiB. RSS fell to
+1,104,400 KiB at retirement. No public errors occurred. Nine internal
+ReadIndex timeouts saw apply behind and two found a busy driver.
+A 1.956 s hold included a 1.380 s synchronous close. A 2.504 s hold
+had no corresponding long individual owner sample. Several separate
+async WAL appends took about 2.87 s. These observations warrant
+isolating ordinary frontier closes from the driver. Split controls
+that wrap a close must preserve topology ordering.
+
+At e11822eddd the ranked cohort target passed all 70 checks (866),
+including ordinary versus rollback-wrapped closes. The serial stripped
+server built with migration and terminal tracing (867). Run 868 hit
+the host disk safety floor before measured reads. It also recorded a
+7.9 s worker commit at the exact index blocking a strong read. After
+removing obsolete executables, the same server and unchanged safety
+floor passed run 869. With the same workload as 865, all 1,597 reads
+were exact in 382.145 measured seconds, including 1,519 materialized
+reads, 72 forced scans and six stale-index fallbacks. Up to 11 commits
+overlapped a scan. All 624 decisions retired. Read p99 was 5.574 s,
+materialized p99 1.561 s and batch p99 1.047 s. Peak combined disk was
+562,684 KiB. Peak combined RSS increased to 3,074,704 KiB and finished
+at 1,510,000 KiB. The longest sampled driver hold was 712 ms. Seven
+internal timeouts saw apply behind and two saw a busy lock. These two
+runs cannot establish causality or a retention bound. Keep the driver
+gate disabled pending attribution of queue, WAL, worker and collection
+latency per log position, repeated memory measurements and real host
+isolation under a blocked apply.
+
 ### December 20 admission and reader budgets on main
 
+- **Join candidate 52efd27392.** Merged origin/main c01c259ac4 at
+  2c3974fe19. Keep its fully initialized Raft admission fixtures and
+  isolation of speculative warmup from catch-up. Preserve deadline and
+  DNS failure coverage. The prior server passed one injected rejection
+  (832), so this alone cannot diagnose the intermittent 503. A native
+  fixture checks exact binding acquisitions and releases (1, 2, 4) for
+  ordinary failure, one displacement and continuous displacement,
+  respectively. Retain the request deadline and refuse replay after
+  acquiring the companion reader. Release both sides before projection
+  preference waits. All 14 focused checks passed (836). The server built
+  with `zig build antfly -Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1`.
+  Run 838 passed 31/31 in 717.37 s, including four pinned join cases,
+  authority withdrawal during remote delivery, graph replacement, Lake
+  hybrid reads, failed reranking, splits, elections, lost replies,
+  restore and restart. The two tagged and one fallback runs had 324
+  successful reads with no counted internal waits. This is one run.
+  Sustained run 839 used the same binary with 120,000 rows, 16 shards,
+  four readers, 600 replacements and forced scans. All 2,366 reads
+  were exact in 606.003 measured seconds (3.90/s), with no public
+  failures. Materialized p99 was 1.746 s (2,273), forced scan maximum
+  11.083 s (87), natural fallback maximum 3.121 s (6), overall read p99
+  7.889 s and batch p99 1.889 s. Up to ten commits overlapped a scan.
+  All 624 decisions retired. Peak combined RSS was 1,731,536 KiB, final
+  1,638,688 KiB. Allocated disk peaked at 480,504 KiB. Metadata WAL
+  shrank five times. Seven internal ReadIndex timeouts (four busy Raft
+  samples and three behind on apply) and one unknown proposal outcome
+  remain open. One 7.384 s Raft hold spent 7.383 s applying a commit.
+  This does not identify the storage subphase responsible for the stall.
+  The LSM batch-open change postdates run 839. Its focused suite passed
+  639 tests, skipped 24 and reported no leaks (840).
+
+- **Transport candidate d9d7efb955.** The std.http POSIX connector
+  shares the original deadline across local address retries before any
+  request is sent. Policy and control snapshot callbacks classify read
+  transport failures before crossing the runtime boundary. The common
+  and availability targets passed 128 tests, one skipped.
+  Run 829 covered 120,000 rows, 16 shards, four readers and 600 rotations
+  in 591.384 s. All 2,214 reads were exact (2,126 accelerated, 84 forced
+  scans and four natural fallbacks), with no public failures. Read p99
+  was 7.439 s overall and 2.763 s accelerated, forced scan max 23.526 s,
+  batch p99 3.554 s. Up to 12 commits overlapped a scan. All 624 decisions
+  retired. RSS peaked at 1,999,136 KiB and finished at 1,487,360 KiB.
+  Internal ReadIndex timeouts remain under investigation. Combined run
+  830 saw a 503 on the first self-join before concurrent replacement.
+  Rejecting a stale owner must release the entire join binding before
+  re-admission, without replaying execution or changing a parent fence.
+- **LSM experiment 923ac4f0a7.** A shortened trace (821) stopped at
+  the 600-rotation sampling guard after seeding. Repeat 823 with sampling
+  disabled isolated 4.508 s inside mutable write admission on a 4.764 s
+  commit. Delegate soft-pressure publication only with a durable bounded
+  queue and an existing worker. Keep hard admission and local backpressure.
+  LSM tests passed 638 with 24 skipped. Full traced run 826 failed with
+  9 HTTP 503s, 6 HTTP 504s and 3 HTTP 500s. All 2,240 successful reads
+  were exact and all 624 decisions retired. RSS peaked at 2,040,304 KiB.
+  Local address failures crossed the privacy callback as unknown errors.
+  Idle closes took up to 5.609 s under Raft. These observations do not
+  prove port exhaustion or establish why the close stalled.
 - **Candidate 9c883d1d73.** The stripped serial server build with
   statement timeline migration and terminal tracing passed 30/30 cases
   (819), including joins, split, lost replies, participant loss, restore
