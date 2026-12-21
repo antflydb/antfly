@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 873 had 2,567 exact reads across 600 rotations. | Repeat under sustained replacement and verify provider revocation. |
-| No avoidable search failures | Both rechecks of the failed join passed. Run 873 had no public errors, 12 internal timeouts and one uncertain outcome. | Recheck activation and displaced admission. Resolve internal ReadIndex stalls. |
-| Bounded readers with writer progress | Run 873 retired 624 decisions. QuePaxa and Raft isolation fixtures passed. | Verify real Raft host isolation and explain peak RSS variation. |
+| No mixed revisions | Run 925 returned 1,455 exact histograms across 600 rotations. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Run 925 had zero public failures, internal timeouts or uncertain outcomes. | Recheck failover and activation. |
+| Bounded readers with writer progress | All 624 decisions retired. Up to 14 commits finished during a scan. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -315,8 +315,32 @@ and one after publication.
   20 replacements, 63 materialized and two exact scan reads, no internal
   waits or public failures. The longest traced foreground window build
   took 399 ms. Materialized p99 was 1,221 ms. Maximum scan was 8,817 ms.
-- [ ] Require zero read-index timeouts, uncertain writes and public
-  failures in the strict 600-replacement gate.
+- [x] Main run 922 on `6d08edaf25` passed the strict 600-replacement
+  gate with zero internal waits or public failures. There were 1,294
+  materialized reads, eight stale-index fallbacks and 65 forced scans.
+  Over 349.179 seconds the mixed workload served 3.91 reads/s. P99
+  was 1,509 ms materialized, 5,533 ms overall and 824 ms per batch.
+  Combined peak RSS was 2,168,928 KiB and disk was 489,420 KiB.
+  RSS fell to 1,427,072 KiB after all 624 decisions retired.
+- [x] Merge `c94b89c7a6` includes upstream `dface0d6bf`. Preserve
+  upstream deadline codes 1240–1242 and embedded codes 1158–1161.
+  The new runtime range is 1243–1264 and embedded range 1162–1168.
+  Run 923 passed the 8 apply, 29 admission and 14 mounted tests.
+  A stale numeric test in two targets failed. Run 924 passed both
+  `runtime-error-identities-test` and
+  `antfly-api-pk-restore-error-identity-test` after correcting the
+  storage capacity assertion and testing inference capacity separately.
+- [x] Repeat the strict gate after the merge. Run 925 on the server
+  from 923 passed all 600 rotations. There were 1,455 exact reads
+  (1,380 materialized, 66 forced scans, nine stale-index fallbacks),
+  zero internal waits or public errors and 624 retired decisions with
+  none pending. Up to 14 commits completed during a forced scan.
+  The mixed workload served 3.90 reads/s over 372.890 s. P99 was
+  1,507 ms materialized, 5,909 ms overall and 1,169 ms per batch.
+  Peak combined RSS was 2,343,472 KiB, falling to 1,341,680 KiB
+  after retirement. Peak combined disk was 502,684 KiB. The slowest
+  forced scan took 9,308 ms. Continue tracking latency and memory.
+- [ ] Carry the merged numeric identifiers to v0.3.x at backport.
 
 LSM uses separate gates for preparing algebraic projection batches
 and ordered metadata (including closes, completion and retirement).

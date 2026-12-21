@@ -1459,7 +1459,11 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 test "registered storage-kernel errors are unique and round trip without losing identity" {
     const capacity = failureFromError(error.CapacityUnavailable, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(capacity.status, &capacity, abi.abi_version);
-    try std.testing.expectEqual(@as(u32, 1164), @backingInt(capacity.status));
+    try std.testing.expectEqual(@as(u32, 1168), @backingInt(capacity.status));
+    const inference = failureFromError(error.InferenceCapacityUnavailable, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(inference.status, &inference, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1161), @backingInt(inference.status));
+    try std.testing.expectError(error.InferenceCapacityUnavailable, statusToError(inference.status));
     try std.testing.expectError(error.CapacityUnavailable, statusToError(capacity.status));
     for ([_]anyerror{ error.InvalidDocumentCheckpoint, error.TooManyActiveJobs, error.SqlDatabaseInUse, error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.SequenceAdmissionConflict, error.InvalidTableRetirementManifest, error.ExtensionOwnedObject }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 23);
