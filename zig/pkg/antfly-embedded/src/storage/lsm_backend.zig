@@ -4741,7 +4741,16 @@ pub const Backend = struct {
             }
         }
         if (!self.workerOwnsOrderedFlush()) return;
-        if (self.options.write_pressure_reject_on_overload and self.l0HardPressureLocked()) {
+        // Ordered application cannot compact synchronously. Respect explicit
+        // hard bounds even when ordinary writers can compact and continue.
+        // Keep derived defaults advisory unless rejection was requested.
+        const limits = &self.options;
+        const over_limit = if (limits.write_pressure_reject_on_overload)
+            self.l0HardPressureLocked()
+        else
+            (limits.l0_hard_limit_runs != 0 and self.runs.l0Files() > limits.l0_hard_limit_runs) or
+                (limits.l0_hard_limit_bytes != 0 and self.runs.l0Bytes() > limits.l0_hard_limit_bytes);
+        if (over_limit) {
             self.notePotentialMaintenanceDebtLocked();
             self.write_stats.write_pressure_rejections +|= 1;
             return error.WriterLocked;
@@ -11240,7 +11249,6 @@ fn implementationTests() type {
                 .l0_soft_limit_runs = 100,
                 .l0_hard_limit_runs = 100,
                 .compact_threshold_runs = 100,
-                .write_pressure_reject_on_overload = true,
             });
             defer backend.close();
             for (0..4) |_| {

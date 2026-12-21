@@ -574,6 +574,18 @@ Implementation and qualification are tracked separately.
   without publishing a summary or leaking the incoming reservation.
   Run 999 passed all 151 steps including 136 storage, 14 mounted QuePaxa,
   eight ordered apply, 30 admission and four local tests.
+- [x] Run 1000 failed to inject a pause. The storage kernel archive
+  lacked the fixture flag. No isolation claim from that run. Runs 1001
+  and 1002 passed native isolation, participant loss and split recovery.
+- [x] Build 1003 passed 141 steps with 657 LSM tests (24 skips), 136
+  storage, 14 mounted QuePaxa, four local and one FD check. Ordered
+  admission honors explicit hard L0 limits before WAL even when ordinary
+  writers can compact and continue. After worker compaction a new write
+  succeeded. Derived limits retain the existing opt-in rejection policy.
+- [x] Runs 1004 and 1005 separately paused durable projection inside
+  the storage archive and native commit for ten seconds. In each case
+  the sibling completed a write and consistent read before release.
+  Run 1006 passed both participant-loss cases and the outstanding split.
 - [ ] Repeat with slow physical I/O and exhausted maintenance credits.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures

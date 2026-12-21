@@ -17,6 +17,11 @@
 
 pub const antfly_sources = @import("source_owner_storage.zig");
 
+// This archive owns durable projection. Keep the local pause fixture
+// compiled out unless the migration test build explicitly enables tracing.
+const build_options = @import("build_options");
+pub const trace_ordered_projection = @hasDecl(build_options, "statement_terminal_trace") and build_options.statement_terminal_trace;
+
 const std = @import("std");
 
 const bridge = @import("runtime_bridge.zig");

@@ -158,7 +158,7 @@ pub const RaftApplyStore = struct {
     test_park_projection: if (builtin.is_test) ?*ProjectionPark else void = if (builtin.is_test) null else {},
 
     const OwnedBatch = AppliedDataBatch;
-    const trace_projection = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+    const trace_projection = @hasDecl(@import("root"), "trace_ordered_projection") and @import("root").trace_ordered_projection;
     var parked_projection = std.atomic.Value(bool).init(false);
     const ProjectionPark = struct {
         group: u64,
