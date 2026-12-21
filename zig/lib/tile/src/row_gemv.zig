@@ -96,6 +96,12 @@ pub const Format = enum {
     }
 };
 
+/// A batch of at most this many input rows runs as one row launch each: the
+/// kernel stages one input row, and below this count that many launches beat
+/// the multi-row matrix kernels.
+pub const batch_rows_max = 8;
+pub const batch_contract_header = std.fmt.comptimePrint("#define ANTFLY_ROW_GEMV_BATCH_ROWS_MAX {d}u\n", .{batch_rows_max});
+
 pub const RowGemv = struct {
     name: []const u8,
     format: Format,

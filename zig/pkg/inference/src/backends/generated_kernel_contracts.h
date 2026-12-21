@@ -43,3 +43,4 @@
 #define ANTFLY_ROUTE_GROUP_TILE_ROWS 64u
 #define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts) ((routes) / ANTFLY_ROUTE_GROUP_TILE_ROWS + ((routes) < (experts) ? (routes) : (experts)))
 #define ANTFLY_ROW_RMS_SIMD_THREADS(rows, hidden) ((rows) > 32u ? 32u : (hidden) <= 512u ? 128u : 256u)
+#define ANTFLY_ROW_GEMV_BATCH_ROWS_MAX 8u
