@@ -2283,6 +2283,24 @@ class ThreeByThreeBackupCluster:
                 f"cluster process exited: {', '.join(exited)}\n{self.debug_logs()}"
             )
 
+    def remount_stopped_volume(self, volume_offline):
+        """Drop the mount after all voters exit and reopen their diagnostics."""
+        assert all(
+            p.poll() is not None for p in (*self.metadata_procs, *self.data_procs)
+        )
+        # The fixture holds diagnostic streams open between restarts.
+        for logs in (self.metadata_log_files, self.data_log_files):
+            for log in logs:
+                log.close()
+        with volume_offline():
+            assert not self.root.exists()
+        for logs, paths in (
+            (self.metadata_log_files, self.metadata_log_paths),
+            (self.data_log_files, self.data_log_paths),
+        ):
+            for index, path in enumerate(paths):
+                logs[index] = path.open("a")
+
     def restart_crashed_node(
         self, *, metadata: bool, index: int, startup_timeout_s: float = 30.0
     ) -> None:
@@ -10936,18 +10954,7 @@ def _cross_backend_table_recovery(
                 assert len(store_ids) == expected
 
             if volume_offline is not None:
-                # The fixture holds diagnostic streams open between restarts.
-                for logs in (target.metadata_log_files, target.data_log_files):
-                    for log in logs:
-                        log.close()
-                with volume_offline():
-                    assert not target.root.exists()
-                for logs, paths in (
-                    (target.metadata_log_files, target.metadata_log_paths),
-                    (target.data_log_files, target.data_log_paths),
-                ):
-                    for index, path in enumerate(paths):
-                        logs[index] = path.open("a")
+                target.remount_stopped_volume(volume_offline)
 
             if encrypted_handoff:
                 target_ids = store_ids if raft_recipient else set(stores.values())

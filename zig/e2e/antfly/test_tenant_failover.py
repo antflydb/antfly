@@ -2786,7 +2786,10 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
         if large:
             _check_large_tenant_restore(cluster, archive, request.node.user_properties)
         else:
-            _check_tenant_streamed_snapshot(cluster, archive)
+            cold = _check_tenant_streamed_snapshot(cluster, archive, offline=offline)
+            request.node.user_properties.extend(
+                ("tenant_cold_" + field, value) for field, value in cold.items()
+            )
             expected.update(("merged", "rotated", "inventory.json"))
         assert len(roots) == 2
         assert {p.name for p in archive.iterdir()} == expected
@@ -3088,7 +3091,7 @@ def _check_large_tenant_restore(cluster, archive, properties):
         target.assert_processes_alive()
 
 
-def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
+def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None):
     def fresh_key():
         return base64.b64encode(secrets.token_bytes(32)).decode()
 
@@ -3188,12 +3191,45 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
         )
         labels = [f"added-{i:03d}" for i in range(129)]
         labels.extend(row_label("t0", i) for i in range(9))
-        assert sql("SELECT count(*) FROM tenant_restore")["rows"] == [["138"]]
-        result = sql(
-            "SELECT label FROM tenant_restore ORDER BY label", limit=len(labels) + 1
+
+        def verify_rows():
+            denied = sql("SELECT label FROM tenant_docs", expected=403)
+            assert "rows" not in denied
+            assert sql("SELECT count(*) FROM tenant_restore")["rows"] == [["138"]]
+            result = sql(
+                "SELECT label FROM tenant_restore ORDER BY label", limit=len(labels) + 1
+            )
+            assert result["rows"] == [[label] for label in labels]
+            target.assert_processes_alive()
+            return len(result["rows"])
+
+        def ready():
+            return target.fully_replicated_topology("tenant_restore", shard_count=1)
+
+        topology = wait_until(ready, timeout_s=90)
+        assert topology and topology[0] == target.table_ids["tenant_restore"]
+        verify_rows()
+        # Drop every running owner and catalog at the same cut. No source
+        # process, restore request or grant reissue can repair the readback.
+        processes = [*target.data_procs, *target.metadata_procs]
+        for process in processes:
+            process.kill()
+        for process in processes:
+            process.wait(timeout=10)
+        if offline is not None:
+            target.remount_stopped_volume(offline)
+        target.restart_crashed_nodes(metadata=True, indices=range(3))
+        assert target.metadata_stable_leader_id(timeout_s=45)
+        target.restart_crashed_nodes(metadata=False, indices=range(3))
+        assert wait_until(target.all_data_nodes_registered, timeout_s=60)
+        assert wait_until(ready, timeout_s=90) == topology
+        return dict(
+            inventory_members=len(members),
+            restarted_processes=len(processes),
+            remounts=int(offline is not None),
+            readback_rows=verify_rows(),
+            source_status=403,
         )
-        assert result["rows"] == [[label] for label in labels]
-        target.assert_processes_alive()
 
 
 def test_tenant_snapshot_and_log(tenant_cluster):

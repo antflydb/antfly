@@ -276,6 +276,16 @@ CUTOVER_METRICS = (
 )
 
 
+TENANT_INCREMENTAL_CASE = (
+    "test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot[incremental]"
+)
+TENANT_COLD = {
+    "inventory_members": 2,
+    "restarted_processes": 6,
+    "remounts": 1,
+    "readback_rows": 138,
+    "source_status": 403,
+}
 TENANT_LARGE_CASE = (
     "test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot[large]"
 )
@@ -315,6 +325,16 @@ def recovery_timings(case, name):
     measurements = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name")
+        if name == TENANT_INCREMENTAL_CASE and key and key.startswith("tenant_cold_"):
+            field = key.removeprefix("tenant_cold_")
+            if (
+                field not in TENANT_COLD
+                or field in measurements
+                or prop.get("value") != str(TENANT_COLD[field])
+            ):
+                raise ValueError(f"invalid tenant measurement: {key}")
+            measurements[field] = TENANT_COLD[field]
+            continue
         if key and key.startswith("tenant_"):
             if (
                 name != TENANT_LARGE_CASE
@@ -343,6 +363,10 @@ def recovery_timings(case, name):
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError(f"invalid recovery measurement: {key}")
         timings[key] = seconds
+    if name == TENANT_INCREMENTAL_CASE:
+        if measurements.keys() != TENANT_COLD.keys():
+            raise ValueError("missing tenant measurements for cold recovery")
+        return {"tenant_cold_recovery": measurements}
     if name == TENANT_LARGE_CASE:
         if missing := TENANT_METRICS.keys() - measurements.keys():
             raise ValueError(f"missing tenant measurements: {sorted(missing)}")
@@ -503,8 +527,8 @@ def report_run(scope, tools, builds, started, cases, timings):
         "passed": cases,
     }
     if timings:
-        if "tenant_restore" in timings:
-            report["tenant_restore"] = timings["tenant_restore"]
+        if "tenant_restore" in timings or "tenant_cold_recovery" in timings:
+            report.update(timings)
         else:
             report["signed_recovery"] = timings
     return report

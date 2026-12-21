@@ -11352,9 +11352,14 @@ encrypted scratch cleanup, interrupted rekey and source changes between
 passes. The incremental encrypted APFS drill used stripped ReleaseFast CLI
 `825e11933b23` and Go probe `e3fb06c4824c` with separate keys for the
 base, segment, merged snapshot and replacement. The Python verifier
-read the actual SDK inventory and checked both encrypted input files. The restore process had
-only the replacement snapshot key. It reconciled a lost acknowledgement,
+read the actual SDK inventory and checked both encrypted input files.
+The restore process had only the replacement snapshot key. It reconciled a lost acknowledgement,
 resumed after interruption at 128 rows and completed twice at 138 rows.
+After all three metadata and three data processes exited together, the
+fixture unmounted and reopened the encrypted destination. The same table
+and shard identities returned with full replication. Without restoring
+again or reissuing grants, the original restore user read the same 138
+labels in order and received HTTP 403 on the source table.
 The SDK rejects a different inventory digest before any destination
 request on both initial restore and resume.
 
@@ -11554,6 +11559,10 @@ tenant cases. The runner records hashes of the CLI and probe, rejects
 missing or skipped cases, and requires evidence of an encrypted filesystem
 on every case. It exercises transactions, backup and restore, snapshot and
 log delivery, gateway grants, incremental recovery and the large restore.
+The incremental case requires a `tenant_cold_recovery` record with two
+inventory members, six restarted processes, one destination remount,
+138 rows read back and source status 403. The source volume remount
+before the merge is separate from this destination count.
 The large case records elapsed nanoseconds, peak RSS, allocated bytes and
 GC cycles separately for export, interruption, each of three checkpoint
 checks, resume and final readback. Elapsed time includes process startup.

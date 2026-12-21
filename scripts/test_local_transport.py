@@ -49,6 +49,17 @@ def results(path, names, *, volume=False):
                 ),
                 value=local.volume_profile(),
             )
+        if name == local.TENANT_INCREMENTAL_CASE:
+            properties = case.find("properties")
+            if properties is None:
+                properties = ET.SubElement(case, "properties")
+            for field, value in local.TENANT_COLD.items():
+                ET.SubElement(
+                    properties,
+                    "property",
+                    name="tenant_cold_" + field,
+                    value=str(value),
+                )
         if name == local.TENANT_LARGE_CASE:
             properties = case.find("properties")
             if properties is None:
@@ -401,6 +412,13 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
     if focus == local.TENANT_FOCUS:
+        assert report["tenant_cold_recovery"] == dict(
+            inventory_members=2,
+            restarted_processes=6,
+            remounts=1,
+            readback_rows=138,
+            source_status=403,
+        )
         assert report["tenant_restore"] == {
             phase: dict(
                 elapsed_ns=1234,
@@ -572,6 +590,11 @@ def test_tenant_checkpoint_requires_pin(tmp_path, bad):
         ("verify_log_head", "128"),
         ("verify_readback_rows", "8192"),
         ("verify_readback_rows", None),
+        ("cold_inventory_members", "1"),
+        ("cold_restarted_processes", "5"),
+        ("cold_remounts", None),
+        ("cold_readback_rows", "137"),
+        ("cold_source_status", "200"),
     ],
 )
 def test_tenant_restore_requires_complete_readback(tmp_path, field, wrong):
