@@ -10142,13 +10142,10 @@ pub const AntflyApiHandler = struct {
         };
         defer admission.release(io);
         const control = operationContext(ctx, identity);
-        const enrolled = try self.runDurableSQLRouting(ctx.io, checkLocalSQLConnectionClose, .{ self.api_server, store, connection_id, principal, identity, control });
-        if (enrolled) {
-            var native: @import("sql/session/command_execution.zig").Native = .{ .server = self.api_server, .context = control };
-            const controller = try native.controller(connection_id, identity);
-            try native.awaitRetirement(self.api_server.alloc, controller);
-        }
-        try self.runDurableSQLRouting(ctx.io, closeLocalSQLConnection, .{ self.api_server, store, connection_id, principal, control });
+        // Native retirement reads the session store and can wait for several
+        // catalog and data owners. Keep that work off the HTTP handler lane,
+        // holding the connection admission until the durable task has joined.
+        try self.runDurableSQLRouting(ctx.io, closeLocalSQLConnection, .{ self.api_server, store, connection_id, principal, identity, control });
         return ctx.status(200).json(struct {}{});
     }
 
@@ -10164,7 +10161,12 @@ pub const AntflyApiHandler = struct {
         return enrolled != null;
     }
 
-    fn closeLocalSQLConnection(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, control: operation_contract.RequestContext) !void {
+    fn closeLocalSQLConnection(server: *ApiHttpServer, store: *transactions_api.DurableSessionStore, connection_id: [32]u8, principal: []const u8, identity: ?AuthenticatedIdentity, control: operation_contract.RequestContext) !void {
+        if (try checkLocalSQLConnectionClose(server, store, connection_id, principal, identity, control)) {
+            var native: @import("sql/session/command_execution.zig").Native = .{ .server = server, .context = control };
+            const controller = try native.controller(connection_id, identity);
+            try native.awaitRetirement(server.alloc, controller);
+        }
         try control.ensureActive();
         const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
         _ = try @import("sql/session/connections.zig").mutate(store, .{ .close = connection_id }, principal, server.localSessionNodeId(), now_ms);

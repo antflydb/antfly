@@ -8137,7 +8137,7 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(working.allocator());
         defer arena.deinit();
         const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) };
-        const did_work = server.recoverNativeRelationSlice(arena.allocator(), context) catch |err| {
+        const continue_sweep = server.recoverNativeRelationSlice(arena.allocator(), context) catch |err| {
             diagnoseNativeRelationRecovery(err, @errorReturnTrace());
             // No error advances the durable cursor. In particular, a scope
             // publication deleting an entry races the next canonical rescan;
@@ -8147,7 +8147,7 @@ pub const DataServer = struct {
             return;
         };
         server.native_relation_last_error.store(0, .release);
-        server.native_relation_retry_at_ns.store(server.backgroundMonotonicNs() +| (if (did_work) @as(u64, 25 * std.time.ns_per_ms) else std.time.ns_per_s), .release);
+        server.native_relation_retry_at_ns.store(server.backgroundMonotonicNs() +| (if (continue_sweep) @as(u64, 25 * std.time.ns_per_ms) else std.time.ns_per_s), .release);
     }
 
     fn discoverNativeInitialFkImage(self: *DataServer, a: std.mem.Allocator, io: std.Io, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, context: antfly.public_api.operation.RequestContext) !void {
@@ -8450,9 +8450,11 @@ pub const DataServer = struct {
                 try self.initializeNativeDescriptor(a, identity.metadata_group_id, boot, owned.group_id, owned.table_name, owned.loaded.path, owned.loaded.view(), null, context);
             }
         }
-        if (boot.phase == .ready) {
-            return page.value.entries.len != 0;
-        }
+        // A ready host revisits initialized tables to refresh native reports.
+        // Only a continuation warrants another immediate quantum. Restarting
+        // at the first table after a nonempty final page can keep advancing
+        // the report generation faster than a full inventory can rebase.
+        if (boot.phase == .ready) return page.value.next != null;
         if (!safe_prefix) return true;
         // The metadata receiver rechecks every entry through this cut. No
         // local cursor/receipt is trusted across retries or process restart.

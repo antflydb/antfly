@@ -616,7 +616,13 @@ fn AdapterFor(comptime Group: type) type {
                     runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.publishWorkAfter, .{ self.group, owner, cut, id, command })
                 else
                     runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command });
-                return proposed catch |err| return proposalError(err);
+                return proposed catch |err| {
+                    const mapped = proposalError(err);
+                    if (command == .apply_transaction_sessions and mapped == error.MetadataMutationOutcomeUnknown) {
+                        std.log.debug("transaction session proposal outcome unknown at catalog prefix={} err={s}", .{ cut.index, @errorName(err) });
+                    }
+                    return mapped;
+                };
             }
 
             pub fn proposeJournaledCatalogWithReceipt(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {

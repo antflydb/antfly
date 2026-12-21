@@ -206,6 +206,16 @@ pub const Controller = struct {
     /// Pending denotes only unfinished retirement, never a connection guard
     /// refusal or failed child control. One slice retains the bounded quantum.
     pub fn retireSlice(self: Controller, a: A) !RetirementProgress {
+        const time = @import("antfly_platform").time;
+        const started = time.monotonicNs();
+        var stage: enum { connection, producer, recovery, advance, temporary } = .connection;
+        var last = started;
+        defer {
+            const now_ns = time.monotonicNs();
+            if (now_ns -| started >= std.time.ns_per_s) std.log.debug("SQL retirement slice elapsed_ms={} last={s} last_ms={}", .{
+                (now_ns -| started) / std.time.ns_per_ms, @tagName(stage), (now_ns -| last) / std.time.ns_per_ms,
+            });
+        }
         try self.check();
         var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
         defer connection.deinit();
@@ -213,6 +223,8 @@ pub const Controller = struct {
         var attempted_temporary_revision: ?u64 = null;
         for (0..16) |_| {
             try self.check();
+            stage = .producer;
+            last = time.monotonicNs();
             var owned = try self.load(a);
             defer owned.deinit();
             if (owned.value.phase == .retired and owned.value.temporaryRetirementComplete()) return .complete;
@@ -224,6 +236,8 @@ pub const Controller = struct {
                 if (attempted_temporary_revision == owned.value.revision) return .pending;
                 attempted_temporary_revision = owned.value.revision;
             }
+            stage = if (!owned.value.recovery) .recovery else if (owned.value.phase == .retired) .temporary else .advance;
+            last = time.monotonicNs();
             if (!owned.value.recovery) {
                 source.requestRecovery(self.store, self.principal, owned.value) catch |err| switch (err) {
                     error.SqlConnectionChanged => continue,
