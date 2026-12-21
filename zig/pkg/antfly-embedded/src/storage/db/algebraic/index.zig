@@ -3537,6 +3537,14 @@ pub const Index = struct {
         try accounting.finish();
     }
 
+    // These batches contain only the generation's facts, counters and
+    // maintenance state. The write and accounting locks span publication.
+    fn projectionOptions(options: backend_types.BatchOptions) backend_types.BatchOptions {
+        var scoped = options;
+        scoped.write_domain = .projection;
+        return scoped;
+    }
+
     fn applyBatchWritesLocked(
         self: *Index,
         store: *docstore_mod.DocStore,
@@ -3554,7 +3562,7 @@ pub const Index = struct {
         if (options.batch_options.mode == .bulk_ingest) {
             var storage_accounting = self.storageAccountingScope();
             defer storage_accounting.deinit();
-            var write_batch = try store.beginWriteBatchWithOptions(options.batch_options);
+            var write_batch = try store.beginWriteBatchWithOptions(projectionOptions(options.batch_options));
             errdefer write_batch.abort();
             var accounting = try storage_accounting.txn(write_batch.asTxn());
             defer accounting.deinit();
@@ -3773,7 +3781,7 @@ pub const Index = struct {
     ) !void {
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var write_batch = try store.beginWriteBatchWithOptions(options.batch_options);
+        var write_batch = try store.beginWriteBatchWithOptions(projectionOptions(options.batch_options));
         errdefer write_batch.abort();
         var accounting = try storage_accounting.txn(write_batch.asTxn());
         defer accounting.deinit();

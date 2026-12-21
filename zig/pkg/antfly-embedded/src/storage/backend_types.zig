@@ -155,6 +155,9 @@ pub const BatchOptions = struct {
     /// A caller holding a shared progress driver can yield the entire
     /// operation before opening a writer. Never skip serialization.
     try_write_gate: bool = false,
+    /// Only separately owned index projections and ordered metadata
+    /// may prepare concurrently. All other batches conflict with both.
+    write_domain: enum { general, projection, ordered_metadata } = .general,
     mode: BatchMode = .default,
     defer_commit_flush: bool = false,
     /// Topology copy materializes rows whose logical mutations were already

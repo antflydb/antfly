@@ -1630,6 +1630,12 @@ pub const Backend = struct {
     /// Opt-in gate shared by every graph-store view of this backend. Durable
     /// roots already enforce a single open writer across processes/handles.
     serialized_write_mutex: std.atomic.Mutex = .unlocked,
+    projection_write_mutex: std.atomic.Mutex = .unlocked,
+    // Admission and WAL pressure can drop mu between inspecting the mutable
+    // table and publishing it. Ordinary commits retain their existing group
+    // commit concurrency. Ordered metadata must not enter that interval.
+    publication_fence: ProcessRwLock = .{},
+
     mu: std.atomic.Mutex = .unlocked,
     // Serialize off-lock planner construction without holding the writer lock.
     domain_index_build_mu: std.Io.Mutex = .init,
@@ -4581,10 +4587,12 @@ pub const Backend = struct {
         allocator: Allocator,
         namespace: backend_types.Namespace,
     ) !backend_erased.Store {
-        return try backend_erased.storeFrom(allocator, BoundStore{
+        var store = try backend_erased.storeFrom(allocator, BoundStore{
             .backend = self,
             .namespace = namespace,
         });
+        store.projection_gate = &self.projection_write_mutex;
+        return store;
     }
 
     pub fn maybeFlushMutable(self: *Backend) !void {
@@ -4710,7 +4718,7 @@ pub const Backend = struct {
 
             if (self.activeImmutableMemtableCount() > 0) {
                 trace.sourcePhase("lsm_admit_hard_immutable");
-                if (try self.flushOldestImmutableMemtable()) continue;
+                if (try self.flushPressurePrefix()) continue;
                 self.scheduleImmutableFlushJob();
                 trace.sourcePhase("lsm_admit_hard_wait");
                 if (self.waitForImmutableFlushBuildLocked()) continue;
@@ -4776,7 +4784,10 @@ pub const Backend = struct {
                 return;
             }
 
-            if (!try self.flushOldestImmutableMemtable()) {
+            // The cap applies to retained generations, not the size of
+            // the maintenance window. Release one contiguous WAL prefix,
+            // then re-evaluate both caps under mu before doing more I/O.
+            if (!try self.flushPressurePrefix()) {
                 self.scheduleImmutableFlushJob();
                 if (!self.waitForImmutableFlushBuildLocked()) return;
             }
@@ -5339,7 +5350,17 @@ pub const Backend = struct {
     }
 
     fn flushImmutableMemtableWindowWithAdmission(self: *Backend, force: bool, charge_maintenance: bool) !bool {
-        const window_count = self.immutableFlushWindowCount(force);
+        return self.flushImmutablePrefix(self.immutableFlushWindowCount(force), charge_maintenance);
+    }
+
+    // Admission must recheck the applicable budget after each retired
+    // generation. A background window can be hundreds of MiB and another
+    // shard may already have relieved the pressure while mu was dropped.
+    fn flushPressurePrefix(self: *Backend) !bool {
+        return self.flushImmutablePrefix(@min(1, self.activeImmutableMemtableCount()), true);
+    }
+
+    fn flushImmutablePrefix(self: *Backend, window_count: usize, charge_maintenance: bool) !bool {
         if (window_count == 0) return false;
         const state = self.immutable_memtables.items[self.immutable_head];
         var estimated_io_bytes: u64 = 0;
@@ -7987,6 +8008,22 @@ pub const Backend = struct {
             self.root_dir == null or
             self.options.backend.read_only) return;
         self.persistManifestLocked() catch {};
+    }
+
+    pub fn tryReserveMetadata(self: *Backend) bool {
+        return self.publication_fence.tryLockExclusive();
+    }
+
+    pub fn releaseMetadata(self: *Backend) void {
+        self.publication_fence.unlockExclusive();
+    }
+
+    pub fn enterOrdinaryCommit(self: *Backend) void {
+        self.publication_fence.lockShared();
+    }
+
+    pub fn leaveOrdinaryCommit(self: *Backend) void {
+        self.publication_fence.unlockShared();
     }
 
     pub fn beginBatchMode(self: *Backend, options: backend_types.BatchOptions) void {
@@ -11200,6 +11237,17 @@ fn implementationTests() type {
             try std.testing.expectEqual(resource_manager_mod.Pressure.soft, manager.sliceStats(.lsm_in_memory_state).pressure);
             try std.testing.expectEqualStrings("a", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:a"));
             try std.testing.expectEqualStrings("b", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:b"));
+
+            // Pressure relief publishes the oldest contiguous WAL prefix
+            // without swallowing the rest of the background window.
+            try std.testing.expect(backend.mu.tryLock());
+            defer backend.mu.unlock();
+            backend.options.max_deferred_immutable_memtables = 1;
+            try backend.enforceDeferredImmutableBackpressure(false);
+            try std.testing.expectEqual(@as(usize, 1), backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(1, backend.write_stats.immutable_flush_input_memtables);
+            try std.testing.expectEqualStrings("a", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:a"));
+            try std.testing.expectEqualStrings("b", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:b"));
         }
 
         test "lsm backend aggregate soft pressure preserves a mutable bulk window" {
@@ -13456,6 +13504,31 @@ fn implementationTests() type {
             defer backend.close();
             var bound = try backend.runtimeStore(alloc, .{ .name = "docs" });
             defer bound.deinit();
+            const close_options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+            {
+                // Simulate an admitted WAL writer that released mu for pressure.
+                backend.enterOrdinaryCommit();
+                defer backend.leaveOrdinaryCommit();
+                try std.testing.expectError(error.WriterLocked, bound.beginBatchWithOptions(close_options));
+            }
+            {
+                try std.testing.expect(backend.mu.tryLock());
+                defer backend.mu.unlock();
+                try std.testing.expectError(error.WriterLocked, bound.beginBatchWithOptions(close_options));
+            }
+            {
+                var reservation = try bound.beginBatchWithOptions(close_options);
+                defer reservation.abort();
+                try std.testing.expect(!backend.tryReserveMetadata());
+            }
+            {
+                var reservation = try bound.beginBatchWithOptions(close_options);
+                errdefer reservation.abort();
+                try reservation.put("marker", "one");
+                try reservation.commit();
+                try std.testing.expect(backend.tryReserveMetadata());
+                backend.releaseMetadata();
+            }
             const options = backend_types.BatchOptions{ .try_write_gate = true };
             {
                 try std.testing.expect(backend.mu.tryLock());

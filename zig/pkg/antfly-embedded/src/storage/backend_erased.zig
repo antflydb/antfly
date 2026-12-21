@@ -865,12 +865,63 @@ pub const NamespaceReadTxn = struct {
     }
 };
 
+/// Generic read/modify/write operations acquire both gates in fixed
+/// order. The projection gate is first so a queued generic writer cannot
+/// block ordered metadata while a background projection is computing.
+const WriterLease = struct {
+    projection: ?*std.atomic.Mutex = null,
+    primary: ?*std.atomic.Mutex = null,
+    start: u64 = 0,
+    caller: usize = 0,
+
+    const trace = @import("db/write_stall_trace.zig");
+
+    fn acquire(store: *const Store, options: backend_types.BatchOptions, caller: usize) !WriterLease {
+        const gate = store.write_gate orelse return .{};
+        const separate = store.projection_gate != null and store.write_serialization == .gate and
+            store.write_serialization.gate == gate;
+        var held = WriterLease{
+            .projection = if (separate and options.write_domain != .ordered_metadata) store.projection_gate else null,
+            .primary = if (separate and options.write_domain == .projection) null else gate,
+        };
+        if (held.projection) |mutex| try lock(mutex, options.try_write_gate);
+        errdefer if (held.projection) |mutex| mutex.unlock();
+        if (held.primary) |mutex| try lock(mutex, options.try_write_gate);
+        if (trace.enabled()) {
+            held.start = platform.time.monotonicNs();
+            held.caller = caller;
+        }
+        return held;
+    }
+
+    fn lock(mutex: *std.atomic.Mutex, nonblocking: bool) !void {
+        if (!nonblocking) return platform.sync.lockYielding(mutex);
+        if (!mutex.tryLock()) {
+            trace.deferred("serialized_write_gate", @intFromPtr(mutex), 0);
+            return error.WriterLocked;
+        }
+    }
+
+    fn release(self: WriterLease, gate: ?*std.atomic.Mutex, comptime action: []const u8) void {
+        const mutex = gate orelse self.projection orelse return;
+        const end = if (self.start != 0) platform.time.monotonicNs() else 0;
+        if (gate) |primary| primary.unlock();
+        if (self.projection) |projection| projection.unlock();
+        if (end -| self.start >= 100 * std.time.ns_per_ms) {
+            std.log.info("antfly_stall_gate lock={d} action={s} caller=0x{x} start_ns={d} end_ns={d}", .{
+                @intFromPtr(mutex), action, self.caller, self.start, end,
+            });
+        }
+    }
+};
+
 pub const WriteTxn = struct {
     allocator: Allocator,
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
     write_gate: ?*std.atomic.Mutex = null,
+    writer_lease: WriterLease = .{},
 
     pub const VTable = struct {
         abort: *const fn (Allocator, *anyopaque) void,
@@ -921,13 +972,13 @@ pub const WriteTxn = struct {
     pub fn abort(self: *WriteTxn) void {
         const gate = self.write_gate;
         self.vtable.abort(self.allocator, self.ptr);
-        if (gate) |mutex| mutex.unlock();
+        self.writer_lease.release(gate, "txn_abort");
         self.* = undefined;
     }
 
     pub fn commit(self: *WriteTxn) !void {
         try BoundaryAbi.call("commit", self.boundary_dispatch, self.vtable.commit, .{ self.allocator, self.ptr });
-        if (self.write_gate) |mutex| mutex.unlock();
+        self.writer_lease.release(self.write_gate, "txn_commit");
         self.* = undefined;
     }
 
@@ -1135,6 +1186,7 @@ pub const Batch = struct {
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
     write_gate: ?*std.atomic.Mutex = null,
+    writer_lease: WriterLease = .{},
 
     pub const VTable = struct {
         abort: *const fn (Allocator, *anyopaque) void,
@@ -1203,7 +1255,7 @@ pub const Batch = struct {
     pub fn abort(self: *Batch) void {
         const gate = self.write_gate;
         self.vtable.abort(self.allocator, self.ptr);
-        if (gate) |mutex| mutex.unlock();
+        self.writer_lease.release(gate, "batch_abort");
         self.* = undefined;
     }
 
@@ -1226,14 +1278,15 @@ pub const Batch = struct {
             // the pre-split contract that a failed `commit` leaves `self`
             // safely abortable, even though there is nothing left to abort.
             self.vtable = &consumed_vtable;
-            if (self.write_gate) |gate| gate.unlock();
+            self.writer_lease.release(self.write_gate, "batch_staged");
             self.write_gate = null;
+            self.writer_lease = .{};
             return ticket;
         }
         try BoundaryAbi.call("commit", self.boundary_dispatch, self.vtable.commit, .{ self.allocator, self.ptr });
         const gate = self.write_gate;
+        self.writer_lease.release(gate, "batch_commit");
         self.* = undefined;
-        if (gate) |mutex| mutex.unlock();
         return Ticket.alreadyDurable();
     }
 
@@ -1502,6 +1555,7 @@ pub const Store = struct {
     /// The backend owns this gate and must outlive all stores/transactions.
     /// Reads and computation outside a write transaction remain concurrent.
     write_gate: ?*std.atomic.Mutex = null,
+    projection_gate: ?*std.atomic.Mutex = null,
     write_serialization: WriteSerialization = .unsupported,
 
     pub fn writeSerialization(self: *const Store) WriteSerialization {
@@ -1642,33 +1696,32 @@ pub const Store = struct {
     }
 
     pub fn beginWrite(self: *Store) !WriteTxn {
-        if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
-        errdefer if (self.write_gate) |mutex| mutex.unlock();
+        const held = try WriterLease.acquire(self, .{}, @returnAddress());
+        errdefer held.release(held.primary, "open_failed");
         var txn = try BoundaryAbi.call("begin_write", self.boundary_dispatch, self.vtable.begin_write, .{ self.allocator, self.ptr });
-        txn.write_gate = self.write_gate;
+        txn.write_gate = held.primary;
+        txn.writer_lease = held;
         return txn;
     }
 
     pub fn beginBatch(self: *Store) !Batch {
-        if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
-        errdefer if (self.write_gate) |mutex| mutex.unlock();
+        const held = try WriterLease.acquire(self, .{}, @returnAddress());
+        errdefer held.release(held.primary, "open_failed");
         var batch = try BoundaryAbi.call("begin_batch", self.boundary_dispatch, self.vtable.begin_batch, .{ self.allocator, self.ptr });
-        batch.write_gate = self.write_gate;
+        batch.write_gate = held.primary;
+        batch.writer_lease = held;
         return batch;
     }
 
     pub fn beginBatchWithOptions(self: *Store, options: backend_types.BatchOptions) !Batch {
-        if (self.write_gate) |mutex| {
-            if (options.try_write_gate) {
-                if (!mutex.tryLock()) return error.WriterLocked;
-            } else platform.sync.lockYielding(mutex);
-        }
-        errdefer if (self.write_gate) |mutex| mutex.unlock();
+        const held = try WriterLease.acquire(self, options, @returnAddress());
+        errdefer held.release(held.primary, "open_failed");
         var batch = if (self.vtable.begin_batch_with_options) |begin|
             try BoundaryAbi.call("begin_batch_with_options", self.boundary_dispatch, begin, .{ self.allocator, self.ptr, options })
         else
             try BoundaryAbi.call("begin_batch", self.boundary_dispatch, self.vtable.begin_batch, .{ self.allocator, self.ptr });
-        batch.write_gate = self.write_gate;
+        batch.write_gate = held.primary;
+        batch.writer_lease = held;
         return batch;
     }
 

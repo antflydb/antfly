@@ -10475,6 +10475,7 @@ pub const DB = struct {
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         const markers = (try metadata.prepareAt(self.core.store, identity, .{ .close = .{ .owner = owner, .through = through } }, self.statementBinding())) orelse return;
         trace.sourcePhase("timeline_close_write");
+        if (markers.len != 2) return error.MissingTimelineBaseline;
         try self.core.store.tryPutOrderedMarkers(markers);
     }
 
@@ -185576,8 +185577,6 @@ test "storage.db snapshot admission orders row changes with closes without movin
         }
         try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
         {
-            // A background primary writer may hold only the storage gate.
-            // A free apply lock alone does not prove writer admission.
             const gate = db.core.store.runtime_store.write_gate orelse return error.MissingWriteGate;
             try std.testing.expect(gate.tryLock());
             defer gate.unlock();
@@ -185585,7 +185584,21 @@ test "storage.db snapshot admission orders row changes with closes without movin
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20)));
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.recordTimelineConflict(next, owner.lineage));
         }
-        try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
+        {
+            // Hold a real private LSM batch across a close. Generic writes
+            // must still respect the gate, and the close must never publish
+            // any pending rows from the other batch.
+            var background = try db.core.store.beginWriteBatchWithOptions(.{ .mode = .bulk_ingest, .write_domain = .projection });
+            defer background.abort();
+            try background.put("private-staging", "pending");
+            try std.testing.expectError(error.WriterLocked, db.core.store.beginWriteBatchWithOptions(.{ .try_write_gate = true }));
+            try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
+            try db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20));
+            var check = try db.core.store.beginReadTxn();
+            defer check.abort();
+            try std.testing.expectError(error.NotFound, check.get("private-staging"));
+            try std.testing.expectEqual(next, (try vis.Progress.load(&check, owner)).position);
+        }
         for (0..2) |_| try db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20));
         {
             var read = try db.core.store.beginReadTxn();

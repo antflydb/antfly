@@ -273,6 +273,64 @@ without skips or leaks under `zig build statement-admission-test -Dstrip=true -j
 The replay test observes both documents during the unpublished deletion
 and one after publication.
 
+#### Idle close admission during replay
+
+- [x] Build the merged migration candidate with mounted QuePaxa
+  (`quepaxa-mounted-table-test antfly`, run 904, 109 steps, 14 mounted
+  tests). This covers mounted reads, not activated QuePaxa transactions.
+- [x] Reproduce the stall with the traced 120,000-row seed, 16 shards,
+  four readers and 20 replacements. Run 905 returned 96 correct reads,
+  p99 15,494 ms, and 12 internal read-index timeouts. Run 907 with
+  writer diagnostics on build 906 failed with HTTP 504 after 50,000
+  seeded rows. A private batch held the same gate for 9,027 ms across
+  12 sampled admission misses. The generic batch caller alone cannot
+  identify the projection responsible.
+- [x] Verify early rejection, abort and successful release with
+  `zig build lsm-backend-test -Dtest-filter='ordered batch admission' -Dstrip=true -j1`
+  (909). Run 908 passed all 29 statement tests before the WAL guard.
+- [x] Repeat with the WAL guard. Run 910 passed 29 statement tests.
+  Run 911 completed 76 correct reads but three read-index timeouts
+  and one uncertain proposal all involved the same completion at
+  position 93. The gate trace measured 10,183 ms in one writer.
+  Isolating idle closes alone did not solve this.
+- [x] Run 912 passed 29 statement tests including independent metadata
+  admission during a private projection and continued exclusion of
+  general writes. It built the server with the migration gate enabled.
+- [x] Diagnose remaining stalls. Run 913 completed with three internal
+  timeouts and one uncertain completion. Temporary caller labels in 915
+  identified the slow batch as algebraic replay. The client timed out
+  during seeding. The labels were removed. Run 918 returned 60 exact
+  reads but three internal timeouts persisted. Traced batch 776663415983000
+  spent 6,071 ms building an immutable window *after* WAL append while
+  metadata was waiting for the publication fence.
+- [x] Bound synchronous pressure relief to the oldest WAL prefix per
+  iteration before and after WAL admission. Recheck pressure after
+  every retirement. Keep full windows for ordinary maintenance. Run 919
+  passed six aggregate tests and the FD link check under
+  `zig build lsm-backend-test -Dtest-filter='lsm backend aggregate' -Dstrip=true -j1`.
+  With two pending generations and a local cap of one, one generation
+  was flushed and both rows remained readable.
+- [x] Run 920 built 137 steps and passed 8 transaction, 29 admission and
+  14 mounted QuePaxa tests with zero skips or leaks. Run 921 completed
+  20 replacements, 63 materialized and two exact scan reads, no internal
+  waits or public failures. The longest traced foreground window build
+  took 399 ms. Materialized p99 was 1,221 ms. Maximum scan was 8,817 ms.
+- [ ] Require zero read-index timeouts, uncertain writes and public
+  failures in the strict 600-replacement gate.
+
+LSM uses separate gates for preparing algebraic projection batches
+and ordered metadata (including closes, completion and retirement).
+A general write takes both, projection first. Otherwise an ordinary
+writer waiting for a slow projection could block ordered metadata.
+Other stores retain single-gate admission. Exclusive apply still
+serializes the receipt and timeline head from probe through publication.
+
+The LSM publication fence admits ordinary commits together. Ordered
+metadata reserves exclusive publication without waiting before opening
+its batch. This spans pressure relief, which can temporarily drop the
+backend mutex after bulk ingest has inspected the mutable WAL range.
+The metadata still commits through the same atomic durable path.
+
 #### Ordered shutdown and managed-host checks
 
 Shutdown owns the same driver mutex as a regular turn. Once closing

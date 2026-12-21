@@ -4822,6 +4822,14 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         }
 
         pub fn openWithOptions(backend: *BackendType, namespace: backend_types.Namespace, options: backend_types.BatchOptions) !@This() {
+            if (options.write_domain == .ordered_metadata) {
+                if (!@hasDecl(BackendType, "tryReserveMetadata")) return error.Unsupported;
+                if (!backend.tryReserveMetadata()) {
+                    @import("../db/write_stall_trace.zig").deferred("lsm_publication", @intFromPtr(backend), 0);
+                    return error.WriterLocked;
+                }
+            }
+            errdefer if (@hasDecl(BackendType, "releaseMetadata") and options.write_domain == .ordered_metadata) backend.releaseMetadata();
             const locked = try lockForBatchOpen(BackendType, backend, options);
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
@@ -4841,6 +4849,8 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         pub fn abort(self: *@This()) void {
             if (self.closed) return;
             const backend = self.backend;
+            const close = self.batch_options.write_domain == .ordered_metadata;
+            defer if (@hasDecl(BackendType, "releaseMetadata") and close) backend.releaseMetadata();
             self.bulk_index.deinit(self.allocator);
             self.prefix_index.deinit(self.allocator);
             self.mutable.deinit(self.allocator);
@@ -4863,6 +4873,12 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         /// write is already durable or visible; public callers classify such
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
+            if (self.closed) return error.TransactionClosed;
+            const close = self.batch_options.write_domain == .ordered_metadata;
+            if (@hasDecl(BackendType, "enterOrdinaryCommit") and !close) self.backend.enterOrdinaryCommit();
+            defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) {
+                if (!close) self.backend.leaveOrdinaryCommit() else if (self.closed) self.backend.releaseMetadata();
+            };
             var maybe_applied = false;
             self.commitTracked(&maybe_applied) catch |err| {
                 if (maybe_applied) {
@@ -4880,6 +4896,11 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 self.prefix_index.deinit(self.allocator);
             };
             const trace = @import("../db/write_stall_trace.zig");
+            const previous = trace.currentBatch();
+            if (trace.enabled() and previous == null and self.batch_options.write_domain == .projection)
+                _ = trace.enter(platform_time.monotonicNs());
+            defer _ = trace.enter(previous);
+            defer trace.sourcePhase("lsm_commit_end");
             trace.sourcePhase("lsm_manifest_estimate");
             const wire_credit = if (comptime @hasDecl(BackendType, "prepareManifestCredit")) try self.backend.prepareManifestCredit(&self.mutable, &self.bulk_appends) else 0;
             trace.sourcePhase("lsm_commit_lock");
@@ -9458,6 +9479,8 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         /// write is already durable or visible; public callers classify such
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
+            if (@hasDecl(BackendType, "enterOrdinaryCommit")) self.backend.enterOrdinaryCommit();
+            defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) self.backend.leaveOrdinaryCommit();
             var maybe_applied = false;
             self.commitTracked(&maybe_applied) catch |err| {
                 if (maybe_applied) {

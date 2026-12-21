@@ -6287,10 +6287,10 @@ pub const TxnManager = struct {
     }
 
     fn stageOrderedMetadata(self: *TxnManager, writes: []const docstore.KVPair, deletes: []const []const u8) !backend_erased.Ticket {
-        return self.applyBatchStagedWithCapture(false, .ordered, writes, deletes, null, null, null, undefined, null, null, null);
+        return self.applyBatchStagedWithCapture(false, .ordered_metadata, writes, deletes, null, null, null, undefined, null, null, null);
     }
 
-    const WriterAdmission = enum { normal, ordered };
+    const WriterAdmission = enum { normal, ordered, ordered_metadata };
 
     fn applyBatchStagedWithCapture(self: *TxnManager, comptime recording: bool, writer_admission: WriterAdmission, writes: []const docstore.KVPair, deletes: []const []const u8, replay: ?ReplayAppend, reservation: ?ReservationChange, participant: ?@import("commit_participant.zig").Participant, capture: Capture, scope_cut: ?source_scope.Cut, source_retirement: ?SourceRetirement, legacy_terminal: ?LegacyTerminalResolution) !backend_erased.Ticket {
         // Transaction extras are not a directory initialization/repair API.
@@ -6298,7 +6298,10 @@ pub const TxnManager = struct {
         for (deletes) |key| if (std.mem.startsWith(u8, key, topology_debt.family_prefix)) return error.InvalidCommitMetadata;
         var raw_batch = switch (writer_admission) {
             .normal => try self.store.beginBatch(),
-            .ordered => self.store.beginBatchWithOptions(.{ .try_write_gate = true }) catch |err| switch (err) {
+            .ordered, .ordered_metadata => self.store.beginBatchWithOptions(.{
+                .try_write_gate = true,
+                .write_domain = if (writer_admission == .ordered_metadata) .ordered_metadata else .general,
+            }) catch |err| switch (err) {
                 error.WriterLocked => return error.RaftApplyWriterUnavailable,
                 else => return err,
             },
