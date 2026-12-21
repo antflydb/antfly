@@ -23588,7 +23588,7 @@ pub const IndexManager = struct {
         // encoded embedding artifact key for multi-source indexes so equal
         // document keys from different artifact streams remain distinct.
         for (self.dense_indexes.items) |*entry| {
-            try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, false);
+            try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, null);
         }
     }
 
@@ -23835,7 +23835,7 @@ pub const IndexManager = struct {
     ) !void {
         if (writes.len == 0) return;
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
-        try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, recovery_session, false);
+        try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, recovery_session, null);
     }
 
     fn validateDenseEmbeddingWriteSources(entry: *const DenseIndex, writes: []const mapper.DenseEmbeddingWrite) !void {
@@ -32936,12 +32936,15 @@ pub const IndexManager = struct {
         durable: u64,
     ) !void {
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
-        // A canceled final window must still use catch-up placement on retry.
-        var policy = entry.run_policy;
-        const attach = entry.external and entry.index.leann == null and batch_options.mode == .bulk_ingest and
-            policy.attachReplay(durable, through, writes.len, entry.index.config.leaf_size);
-        if (writes.len != 0) try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, attach);
-        entry.run_policy = policy;
+        const eligible = entry.external and entry.index.leann == null and batch_options.mode == .bulk_ingest;
+        if (writes.len == 0) {
+            if (eligible) _ = entry.run_policy.attachReplay(durable, through, 0, entry.index.config.leaf_size);
+            return;
+        }
+        try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, if (eligible) .{
+            .durable = durable,
+            .through = through,
+        } else null);
     }
 
     fn applyDenseEmbeddingWritesEntry(
@@ -32951,7 +32954,7 @@ pub const IndexManager = struct {
         writes: []const mapper.DenseEmbeddingWrite,
         batch_options: StoreBatchOptions,
         recovery_session: ?*LeannRecoverySession,
-        attach: bool,
+        replay: ?struct { durable: u64, through: u64 },
     ) !void {
         const timed = benchMetricsEnabled();
         const prepare_started = if (timed) platform_time.monotonicNs() else 0;
@@ -33333,6 +33336,18 @@ pub const IndexManager = struct {
                 presence_end -| presence_start,   platform_time.monotonicNs() -| presence_end,
             });
         }
+
+        // Only distinct additions can fill replay leaves. Observe empty
+        // windows too so the last window can end a catch-up period.
+        // A failed apply must leave the same decision available on retry.
+        const previous_policy = if (replay != null) entry.run_policy else null;
+        errdefer if (previous_policy) |policy| {
+            entry.run_policy = policy;
+        };
+        const attach = if (replay) |window|
+            entry.run_policy.attachReplay(window.durable, window.through, new_items.items.len, entry.index.config.leaf_size)
+        else
+            false;
 
         if (items.items.items.len == 0) {
             if (replacement_deletes.items.len > 0) {
@@ -48842,6 +48857,14 @@ test "dense replay subtrees require durable debt and preserve identities across 
     try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .ordinary);
 }
 
+test "dense replay subtrees count only distinct new members toward the large window threshold" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .dedup);
+}
+
+test "dense replay subtrees discard cancelled links in a bulk publication session" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .bulk_cancel);
+}
+
 test "dense replay subtrees follow the closer internal branch beside a shallow leaf" {
     try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .mixed);
 }
@@ -48855,7 +48878,7 @@ test "dense replay subtrees split a directory containing a cancelling cosine pai
     try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":2,\"branching_factor\":2}", .opposing);
 }
 
-fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixed, ineligible, opposing }) !void {
+fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixed, ineligible, opposing, dedup, bulk_cancel }) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -48914,6 +48937,47 @@ fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixe
 
     try std.testing.expect(entry.index.hasExternalVectorLoader());
     const opts: StoreBatchOptions = .{ .mode = .bulk_ingest };
+    if (scenario == .dedup) {
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
+        // Four leaves of existing IDs and two copies of two new leaves.
+        @memcpy(writes[96..128], writes[64..96]);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..128], opts, 2, 3);
+        try std.testing.expectEqual(@as(u64, 96), entry.index.stats().active_count);
+        try std.testing.expectEqual(@as(u64, 0), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expect(!entry.run_policy.streaming);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[128..256], opts, 3, 3);
+        try std.testing.expectEqual(@as(u64, 128), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
+    if (scenario == .bulk_cancel) {
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
+        const before = entry.index.metadata;
+        {
+            try entry.index.beginBulkIngestSession();
+            defer entry.index.abortBulkIngestSession();
+            const Probe = struct {
+                checks: usize = 0,
+                fn check(ptr: *const anyopaque) !void {
+                    const probe: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    probe.checks += 1;
+                    if (probe.checks >= 9) return error.Canceled;
+                }
+            };
+            var probe = Probe{};
+            entry.index.construction_cancellation = .{ .ptr = &probe, .check_fn = Probe.check };
+            defer entry.index.construction_cancellation = null;
+            try std.testing.expectError(error.Canceled, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..192], opts, 2, 80));
+        }
+        try std.testing.expectEqual(before.node_count, entry.index.metadata.node_count);
+        try std.testing.expectEqual(before.root_node, entry.index.metadata.root_node);
+        try std.testing.expectEqual(before.active_count, entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..192], opts, 2, 80);
+        try std.testing.expectEqual(@as(u64, 192), entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
     if (scenario == .opposing) {
         // Two full leaves, then a window whose first or last pair
         // straddles the boundary between opposite directions.
@@ -48922,6 +48986,12 @@ fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixe
             vectors[2 * i + 1] = 0;
         }
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..4], opts, 1, 1);
+        vectors[8] = 0;
+        try std.testing.expectError(error.NonUnitVector, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[4..8], opts, 2, 80));
+        try std.testing.expectEqual(@as(u64, 4), entry.index.stats().active_count);
+        try std.testing.expectEqual(@as(u64, 0), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expect(!entry.run_policy.streaming);
+        vectors[8] = -1;
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[4..8], opts, 2, 80);
         try std.testing.expectEqual(@as(u64, 4), entry.index.getWriteProfile().appended_run_rows);
         try std.testing.expectEqual(@as(u64, 8), entry.index.stats().active_count);
@@ -48935,7 +49005,18 @@ fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixe
             vectors[2 * i + 1] = 0;
         }
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..33], opts, 1, 1);
-        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[33..65], opts, 2, 80);
+        // The existing internal child's range changes in the overlay.
+        // Ancestors must see that staged range before the batch commits.
+        {
+            try entry.index.beginBulkIngestSession();
+            errdefer entry.index.abortBulkIngestSession();
+            try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[33..65], opts, 2, 80);
+            try entry.index.finishBulkIngestSessionWithOptions(.{ .compact = false });
+        }
+        var range = (try entry.index.getNodeSplitRange(entry.index.metadata.root_node)) orelse return error.TestUnexpectedResult;
+        defer range.deinit(entry.index.alloc);
+        try std.testing.expectEqualStrings(doc_keys[0], range.min_key);
+        try std.testing.expectEqualStrings(doc_keys[64], range.max_key);
         try std.testing.expectEqual(@as(u64, 32), entry.index.getWriteProfile().appended_run_rows);
         var txn = try entry.index.beginRuntimeReadTxn();
         defer txn.abort();
