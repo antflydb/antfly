@@ -333,7 +333,7 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
     dependent = "context_dependent"
     base = cluster.data_api_urls[0]
     cluster._enroll_store_roots()
-    with requests.Session() as session:
+    with requests.Session() as session, requests.Session() as recovered_session:
         for table in (source, dependent):
             _create_cluster_table_when_admitted(
                 cluster, session, table, {"num_shards": 1}
@@ -376,19 +376,32 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
                 offline_metadata=0 if recovered else None,
             )
 
+        last_output = {}
+
         def output_contains(origin, title, *, excludes=""):
-            response = session.get(
-                f"{origin}/tables/{dependent}/documents/person",
-                params={"fields": "_artifacts.brief", "consistency": "read_index"},
-                timeout=10,
-            )
+            try:
+                response = session.get(
+                    f"{origin}/tables/{dependent}/documents/person",
+                    params={"fields": "_artifacts.brief", "consistency": "read_index"},
+                    timeout=10,
+                )
+            except requests.ConnectionError as exc:
+                if session is not recovered_session:
+                    raise
+                # Only the read-only convergence probe can retry a reset.
+                # An unexpected process exit must fail immediately.
+                cluster.assert_processes_alive(offline_metadata=0, offline_data=(0,))
+                last_output[origin] = str(exc)
+                return False
             if response.status_code in (404, 503, 504):
+                last_output[origin] = (response.status_code, response.text[:256])
                 return False
             response.raise_for_status()
             value = response.json().get("_artifacts", {}).get("brief", {}).get("value")
             if isinstance(value, str):
                 value = json.loads(value)
             statement = value.get("statement", "") if isinstance(value, dict) else ""
+            last_output[origin] = (response.status_code, statement[:512])
             return title in statement and (not excludes or excludes not in statement)
 
         write_title("Acme Alpha")
@@ -399,6 +412,7 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             inserts={"person": {"org": "acme", "body": "person one"}},
         )
         assert wait_until(lambda: output_contains(base, "Acme Alpha"), timeout_s=90), (
+            last_output,
             echo_generator.inputs,
             echo_generator.errors,
             cluster.debug_logs(),
@@ -406,21 +420,34 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
         if cold:
             # The new source mutation must discover the original dependency
             # without another write to the dependent or the original gateway.
+            # Drop connections to the old processes before reusing their ports.
+            session.close()
             cluster.restart_cold_majority(metadata=True)
             cluster.restart_cold_majority(metadata=False)
+            session = recovered_session
             base = cluster.data_api_urls[1]
 
         # The publisher can be current while another voter missed promotion
         # of the dependency intent. Check every surviving gateway.
         survivors = cluster.data_api_urls[1:] if cold else cluster.data_api_urls
         write_title("Acme Beta", recovered=cold)
-        assert wait_until(
-            lambda: all(
+        last_output.clear()
+
+        def all_updated():
+            # Observe every survivor on each poll even when the first one
+            # is stale. Only results from the same poll can satisfy the check.
+            updated = [
                 output_contains(origin, "Acme Beta", excludes="Acme Alpha")
                 for origin in survivors
-            ),
-            timeout_s=90,
-        ), (echo_generator.inputs, echo_generator.errors, cluster.debug_logs())
+            ]
+            return all(updated)
+
+        assert wait_until(all_updated, timeout_s=90), (
+            last_output,
+            echo_generator.inputs,
+            echo_generator.errors,
+            cluster.debug_logs(),
+        )
 
         artifacts = f"{base}/tables/{dependent}/artifacts"
 
