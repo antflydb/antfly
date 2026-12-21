@@ -4249,7 +4249,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.RestoreStagingScopeChanged, Fixtures.apply(&first.server, admit, assignment, stale));
         var mixed = admit;
         mixed.deletes = &.{"doc:a"};
-        try std.testing.expectError(error.InvalidOnlineMergeCommand, current.authority(mixed, placement, group));
+        try std.testing.expectError(error.InvalidOnlineMergeCommand, current.authority(a, mixed, placement, group));
         const missing_json = try reader.execute(a, group, binding.table, .{ .scope = scope, .operation = .{ .status = .donor } }, assignment, .{});
         defer a.free(missing_json);
         const missing = try std.json.parseFromSlice(merge_io.SourceStatus, a, missing_json, .{});
