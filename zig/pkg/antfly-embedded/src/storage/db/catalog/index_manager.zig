@@ -48836,6 +48836,15 @@ test "dense repair read retains source cut across scratch recycling and native g
 }
 
 test "dense replay subtrees require durable debt and preserve identities across internal splits" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", true);
+}
+
+test "dense replay subtrees keep one-bit and squared L2 indexes on ordinary replay under debt" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":1,\"leaf_size\":16,\"branching_factor\":8}", false);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", false);
+}
+
+fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -48856,7 +48865,7 @@ test "dense replay subtrees require durable debt and preserve identities across 
         .{
             .name = "dv_v1",
             .kind = .dense_vector,
-            .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}",
+            .config_json = config,
         },
     });
     const entry = manager.denseIndex("dv_v1") orelse return error.IndexNotFound;
@@ -48892,6 +48901,15 @@ test "dense replay subtrees require durable debt and preserve identities across 
 
     try std.testing.expect(entry.index.hasExternalVectorLoader());
     const opts: StoreBatchOptions = .{ .mode = .bulk_ingest };
+    if (!eligible) {
+        // Same bootstrap and outstanding debt as the positive control.
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..128], opts, 2, 80);
+        try std.testing.expectEqual(@as(u64, 128), entry.index.stats().active_count);
+        try std.testing.expectEqual(@as(u64, 0), entry.index.getWriteProfile().appended_run_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
     for (0..count / 64) |window| {
         if (window == 2) {
             const Probe = struct {

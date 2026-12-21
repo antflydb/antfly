@@ -1,6 +1,6 @@
 # Streamed HBC segment experiment
 
-This standalone test compares incremental insertion, coalesced insertion and independent sampled Lloyd trees. It uses cosine distance, four-bit RaBitQ with rotation, 128-member leaves, fanout 16 and one external float32 vector source. The database experiment is opt-in. No persisted option or default changes. The streamed e-means builder requires squared L2.
+This standalone test compares incremental insertion, coalesced insertion and independent sampled Lloyd trees. It uses cosine distance, four-bit RaBitQ with rotation, 128-member leaves, fanout 16 and one external float32 vector source. The [database replay policy](#database-replay) attaches new leaves to a single existing tree. Independent streamed trees remain a standalone experiment. The streamed e-means builder requires squared L2.
 
 ## Reproduce
 
@@ -107,7 +107,9 @@ Repeat with `coalesced 4096`. For 131,072 rows use `global 32768` for four trees
 
 ## Database replay
 
-Set `ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=1` at server startup to test the `attached` strategy. Enable `ANTFLY_BENCH_METRICS=1` for `antfly_bench_replay_subtrees` counts. Always check that these counts are nonzero in a treatment run. Remove the experiment variable to use ordinary replay on subsequent writes. Existing published leaves remain readable either way.
+Adaptive leaf construction is enabled by default for eligible external four-bit cosine HBC indexes. Set `ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0` at server startup to disable it for subsequent replay. Unset the variable or set it to `1` to restore adaptive selection. The setting does not force every window to use the new path. It changes neither the on-disk format nor existing leaves. Turning it off does not undo earlier placement decisions.
+
+For diagnostics, set `ANTFLY_BENCH_HBC_WRITE_PROFILE=1` and inspect `antfly_bench_replay_subtrees` counts. Confirm that an enabled trial attaches rows and a disabled trial attaches none. Keep profiling settings consistent when comparing performance.
 
 The derived worker uses this strategy only for admitted catch-up of an external four-bit cosine HBC index with an exact-vector loader. An index can enter catch-up when at least 32 source sequence numbers remain beyond the current window, or when the current window alone contains at least eight leaves of embedding writes. While behind, windows of at least two leaves remain eligible through the final window. This counts coalesced small writes even when their last record reaches the durable target. These numbers are scheduling heuristics. The source journal and normal index publication still determine visibility.
 
@@ -119,6 +121,7 @@ Run from `zig/` with the normal repository toolchain.
 zig test lib/vectorindex/src/hbc_segments.zig
 zig build index-manager-test -- --test-filter 'dense replay subtrees'
 zig build dense-replay-construction-test
+ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 zig build dense-replay-construction-test
 ```
 
 Keep recall against exhaustive cosine search separate from restart equivalence. Changing the builder can change approximate results. Reopening a fixed generation must reproduce its ordered hits. The database regression uses a populated index, explicit embeddings, delayed replay, updates and deletion. The standalone fixture measures the HBC portion without text, primary-store or HTTP costs.
@@ -141,7 +144,7 @@ export ANTFLY_DENSE_FIXTURE_DIR="$fixture"
 ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 \
   ANTFLY_DENSE_FIXTURE_OUTPUT="$fixture/control-db" \
   zig-out/bin/dense_stack_bench --dims 768 --batch-size 4096
-ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=1 \
+env -u ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES \
   ANTFLY_DENSE_FIXTURE_REQUIRE_ATTACH=1 \
   ANTFLY_DENSE_FIXTURE_OUTPUT="$fixture/attached-db" \
   zig-out/bin/dense_stack_bench --dims 768 --batch-size 4096
