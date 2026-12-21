@@ -1040,7 +1040,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
             const quorum = try self.statementWait(read);
-            try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.statement_v1_batch_floor, protocol.statement_v1_profile, protocol.statement_install_format });
+            // Raising the decoder floor requires every voter. Reading an
+            // already sealed drain only requires a capable local decoder
+            // and matching quorum prefixes. The result carries no work
+            // authority and cannot authorize a protocol proposal.
+            if (drain != null) {
+                const capability = self.peer.config;
+                if (capability.decoder_version < protocol.statement_v1_batch_floor or
+                    capability.statement_profile != protocol.statement_v1_profile or
+                    capability.statement_install_format != protocol.statement_install_format)
+                    return error.ApplicationDecoderUnavailable;
+            } else try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.statement_v1_batch_floor, protocol.statement_v1_profile, protocol.statement_install_format });
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             var initial: WorkObservation = .{ .mount = self, .prefix_only = drain != null };
             const index = try quorum.run(.admission, observeWork, .{ self, &initial, entropy.interface() });

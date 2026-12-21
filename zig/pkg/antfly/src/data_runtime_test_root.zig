@@ -2127,6 +2127,19 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
     }
 }
 
+test "QuePaxa shard work transfers between voters after a durable statement drain" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    defer a.free(root);
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.run, .{ io, dir.dir, root, true });
+    try scenario.await(io);
+}
+
 test "QuePaxa shard work transfers between voters" {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
@@ -2140,7 +2153,7 @@ test "QuePaxa shard work transfers between voters" {
         var scenario = try io.concurrent(QuePaxaWorkHandoff.prepareLiveFixtureRoots, .{ io, fixture });
         return scenario.await(io);
     }
-    var scenario = try io.concurrent(QuePaxaWorkHandoff.run, .{ io, dir.dir, root });
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.run, .{ io, dir.dir, root, false });
     try scenario.await(io);
 }
 
@@ -2375,7 +2388,7 @@ const QuePaxaWorkHandoff = struct {
                 },
                 .binding = replica_binding,
                 .executor = self.port.executor(),
-                .peer = .{ .key = @splat(71), .endpoints = @splat(transport.Routes.quepaxa_peer), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000, .decoder_version = mounted.decoder_version },
+                .peer = .{ .key = @splat(71), .endpoints = @splat(transport.Routes.quepaxa_peer), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000, .statement_profile = @import("common/data_raft_protocol.zig").statement_v1_profile, .statement_install_format = @import("common/data_raft_protocol.zig").statement_install_format, .decoder_version = mounted.decoder_version },
                 .apply = &self.apply,
                 .projection = &self.projection,
                 .split_authority = split_authority,
@@ -3482,7 +3495,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqualStrings(expected, row.bytes());
     }
 
-    fn run(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+    fn run(io: std.Io, dir: std.Io.Dir, root: []const u8, drain_only: bool) !void {
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
         var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
         var catalog_fixture = Catalog{ .snapshot = .{
@@ -3542,6 +3555,47 @@ const QuePaxaWorkHandoff = struct {
         const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
         try std.testing.expectEqual(suspended.encode(), producer_before);
         try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
+
+        if (drain_only) {
+            var descriptor = try voters[0].bound.owner.loadDescriptorWithDeadline(a, group, binding.table, null);
+            defer descriptor.deinit(a);
+            var request = mounted.TableHost.StatementRead{
+                .owner = voters[0].bound.owner,
+                .table = binding.table,
+                .descriptor = descriptor,
+                .fence = fence,
+                .participant = null,
+                .deadline_ns = std.math.maxInt(u64),
+            };
+            const cut = try original.ensureBaselineProtocol(request, try original.observeBaseline(request));
+            const drain = @import("data/statement_route.zig").Drain{
+                .group = group,
+                .table_id = binding.table_id,
+                .logical = @splat(41),
+                .preparation = @splat(42),
+            };
+            const bytes = try std.json.Stringify.valueAlloc(a, drain, .{});
+            defer a.free(bytes);
+            const entropy: std.Random.IoSource = .{ .io = io };
+            const replica = voters[0].replica;
+            const committed = try replica.peer.submitAtPrefix(.{
+                .config = replica.log.config,
+                .cut = .{ .index = cut.index, .hash = cut.hash },
+            }, 754, bytes, entropy.interface(), 128, &replica.checkpoint, 128);
+            network.isolated.store(members[0].node_id, .release);
+            var local_descriptor = try voters[1].bound.owner.loadDescriptorWithDeadline(a, group, binding.table, null);
+            defer local_descriptor.deinit(a);
+            request.owner = voters[1].bound.owner;
+            request.descriptor = local_descriptor;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, successor.observeBaseline(request));
+            const recovered = try successor.observeDrainedBaseline(request, drain.logical);
+            try std.testing.expectEqual(committed.cut.index, recovered.index);
+            try std.testing.expectEqualDeep(committed.cut.hash, recovered.hash);
+            try std.testing.expectEqual(members[1].node_id, recovered.placement.node);
+            try std.testing.expectError(error.PrefixChanged, successor.ensureBaselineProtocol(request, recovered));
+            try std.testing.expectEqual(committed.cut.index, try voters[1].replica.appliedIndex());
+            return;
+        }
 
         const successor_port = successor_dispatch.server.artifactPublicationPort();
         const acquire_successor = successor_port.acquire_work_fn.?;
