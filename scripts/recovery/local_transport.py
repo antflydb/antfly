@@ -146,6 +146,7 @@ FOCUSED = {
         "test_backup_restore": {
             "test_raft_encrypted_frozen_generation": (None,),
             "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
+            "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
             "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),
             "test_encrypted_lost_volume_recovery": (
                 "raft-document",

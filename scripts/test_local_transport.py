@@ -325,7 +325,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-replica-recovery", 21, {"antfly"}),
+        ("encrypted-replica-recovery", 22, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),

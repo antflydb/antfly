@@ -37,3 +37,27 @@ test "status group index preserves local membership, order and first range" {
     defer absent.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), absent.groups.len);
 }
+
+test "status group index limits cold observations to local replaying replacements with a barrier" {
+    const Intent = struct {
+        record: struct { local_node_id: u64 = 1, group_id: u64 },
+        serving_state: enum { replaying, serving } = .replaying,
+        relocation_source_store_id: u64 = 2,
+        relocation_target_sequence: u64 = 46,
+    };
+    const intents = [_]Intent{
+        .{ .record = .{ .group_id = 1 } },
+        .{ .record = .{ .group_id = 2 }, .serving_state = .serving },
+        .{ .record = .{ .group_id = 3 }, .relocation_source_store_id = 0 },
+        .{ .record = .{ .group_id = 4 }, .relocation_target_sequence = 0 },
+        .{ .record = .{ .group_id = 2, .local_node_id = 3 } },
+    };
+    var ranges: [4]Index.Group = undefined;
+    for (&ranges, 1..) |*range, id| range.* = .{ .table_id = 8, .group_id = id };
+    var index = try Index.init(std.testing.allocator, &intents, 1, false, &ranges);
+    defer index.deinit(std.testing.allocator);
+    const local = index.forTable(8);
+    try std.testing.expectEqual(@as(usize, 4), local.len);
+    try std.testing.expectEqual(@as(?u64, 46), local[0].replay_target);
+    for (local[1..]) |group| try std.testing.expect(group.replay_target == null);
+}

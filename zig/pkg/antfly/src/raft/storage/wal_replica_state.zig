@@ -651,6 +651,10 @@ pub const WalReplicaState = struct {
     }
 
     pub fn seedConfStateIfEmpty(self: *WalReplicaState, peers: []const raft_engine.core.types.NodeId) !void {
+        return self.seedMembershipIfEmpty(peers, &.{});
+    }
+
+    pub fn seedMembershipIfEmpty(self: *WalReplicaState, peers: []const raft_engine.core.types.NodeId, learners: []const raft_engine.core.types.NodeId) !void {
         if (peers.len == 0) return;
         var initial_state = try self.store.storage().initialState(self.alloc);
         defer initial_state.deinit(self.alloc);
@@ -664,6 +668,7 @@ pub const WalReplicaState = struct {
         }
         const conf_state = raft_engine.core.ConfState{
             .voters = @constCast(peers),
+            .learners = @constCast(learners),
         };
         try self.setConfState(conf_state);
     }

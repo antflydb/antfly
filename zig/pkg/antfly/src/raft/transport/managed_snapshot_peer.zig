@@ -254,6 +254,7 @@ pub const Access = struct {
     // Directory grants share a configured transfer key across groups. Bind
     // each proof to the exact table namespace and a separate protocol domain.
     directory_namespace: ?[24]u8 = null,
+    replacement: ?Replacement = null,
 
     fn protocolVersion(self: *const Access) u16 {
         return if (self.directory_namespace != null) protocol.raft_portable_native_snapshot_protocol_version else protocol.native_managed_snapshot_protocol_version;
@@ -274,7 +275,12 @@ pub const Access = struct {
         const metadata = cut.metadata;
         const conf = metadata.conf_state;
         if (metadata.index == 0 or metadata.term == 0 or metadata.term > cut.leader_term or
-            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or
+            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0) return error.ManagedSnapshotPeerRejected;
+        if (self.replacement) |change| {
+            errdefer std.log.debug("replacement checkpoint rejected index={} term={} voters={} learners={}", .{ metadata.index, cut.leader_term, conf.voters.len, conf.learners.len });
+            if (self.directory_namespace == null or !change.matches(conf.voters, conf.learners) or
+                !std.mem.eql(u8, &self.membership, &try change.digest(cut.leader_term))) return error.ManagedSnapshotPeerRejected;
+        } else if (conf.learners.len != 0 or
             !std.mem.eql(u8, &self.membership, &try membershipDigest(conf.voters, cut.leader_term))) return error.ManagedSnapshotPeerRejected;
     }
 
@@ -683,6 +689,118 @@ pub fn directoryRoster(intents: []const @import("../reconciler.zig").PlacementIn
     return voters;
 }
 
+/// During a drain the placement peers include one non-voting replacement.
+/// Keep the original voters in the checkpoint, and bind the learner and
+/// relocation separately so the grant cannot be reused after promotion.
+pub const Replacement = struct {
+    incoming: u64,
+    incoming_store: u64,
+    outgoing: u64,
+    outgoing_store: u64,
+    generation: u64,
+    voters_digest: [32]u8,
+    barrier: [32]u8 = @splat(0),
+
+    pub fn matches(self: Replacement, voters: []const u64, learners: []const u64) bool {
+        if (learners.len != 1 or learners[0] != self.incoming) return false;
+        const actual = membershipDigest(voters, 1) catch return false;
+        return std.mem.eql(u8, &self.voters_digest, &actual);
+    }
+
+    fn digest(self: Replacement, term: u64) ![32]u8 {
+        if (term == 0) return error.ManagedSnapshotPeerRejected;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/raft/directory-replacement/v1");
+        hash.update(&self.voters_digest);
+        hash.update(&self.barrier);
+        for ([_]u64{ term, self.incoming, self.incoming_store, self.outgoing, self.outgoing_store, self.generation }) |value| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, value, .big);
+            hash.update(&buf);
+        }
+        return hash.finalResult();
+    }
+
+    pub fn membership(self: Replacement, t: Transfer, role: Role, status: @import("raft_engine").core.Status, durable_version: u16) ![32]u8 {
+        try t.validate();
+        const conf = status.conf_state;
+        errdefer std.log.debug("replacement membership rejected group={} local={} leader={?} term={} voters={} learners={} applied={}", .{ t.group, status.id, status.soft.leader_id, status.hard.current_term, conf.voters.len, conf.learners.len, status.applied_index });
+        if (t.bootstrap_read or t.cohort != null or status.group_id != t.group or
+            status.id != (if (role == .source) t.from else t.to) or status.soft.leader_id != t.from or
+            t.to != self.incoming or t.from == self.outgoing or
+            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or
+            !self.matches(conf.voters, conf.learners) or std.mem.indexOfScalar(u64, conf.voters, t.from) == null)
+            return error.ManagedSnapshotPeerRejected;
+        if (role == .source) {
+            if (status.soft.role != .leader) return error.ManagedSnapshotPeerRejected;
+            if (durable_version < protocol.raft_portable_native_snapshot_protocol_version)
+                return error.SnapshotTransferProtocolUpgradeRequired;
+        } else if (status.soft.role != .follower) return error.ManagedSnapshotPeerRejected;
+        return self.digest(status.hard.current_term);
+    }
+};
+
+const Placement = @import("../reconciler.zig").PlacementIntent;
+
+/// Accept only a complete, single-slot handoff. The catalog stores all
+/// peers in each row and derives the learner from the replaying state.
+pub fn directoryReplacement(intents: []const Placement, group: u64) !?Replacement {
+    var source: ?Placement = null;
+    var target: ?Placement = null;
+    for (intents) |item| {
+        if (item.record.group_id != group) continue;
+        switch (item.serving_state) {
+            .serving => {},
+            .draining => if (source != null) return error.InvalidPrimaryKeyPolicyBinding else {
+                source = item;
+            },
+            .replaying => if (target != null) return error.InvalidPrimaryKeyPolicyBinding else {
+                target = item;
+            },
+            else => return error.InvalidPrimaryKeyPolicyBinding,
+        }
+    }
+    if (source == null and target == null) return null;
+    const old = source orelse return error.InvalidPrimaryKeyPolicyBinding;
+    const new = target orelse return error.InvalidPrimaryKeyPolicyBinding;
+    if (new.relocation_generation == 0 or old.relocation_generation == 0 or
+        new.relocation_source_node_id != old.record.local_node_id or new.relocation_source_store_id != old.store_id or
+        new.record.replica_id != old.record.replica_id) return error.InvalidPrimaryKeyPolicyBinding;
+    const max = @import("../storage/snapshot_metadata.zig").max_members_per_set;
+    var nodes: [max]u64 = undefined;
+    var stores: [max]u64 = undefined;
+    var count: usize = 0;
+    const peers = try membershipDigest(new.peer_node_ids, 1);
+    for (intents) |item| {
+        const rec = item.record;
+        if (rec.group_id != group) continue;
+        if (count == max or rec.replica_id == 0 or rec.initial_fk_root_generation != 0 or
+            rec.backup_restore_bootstrap != null or rec.bootstrap_mode == .fetch_snapshot or rec.snapshot_bootstrap != null or
+            item.learner_node_ids.len != 0 or item.store_id == 0 or
+            std.mem.indexOfScalar(u64, stores[0..count], item.store_id) != null or
+            !std.mem.eql(u8, &peers, &try membershipDigest(item.peer_node_ids, 1))) return error.InvalidPrimaryKeyPolicyBinding;
+        if (item.serving_state == .serving and (rec.replica_id == old.record.replica_id or
+            (item.relocation_generation == 0 and (item.relocation_source_node_id != 0 or item.relocation_source_store_id != 0 or item.relocation_applied_sequence != 0)) or
+            (item.relocation_generation != 0 and (item.relocation_source_node_id == 0 or item.relocation_source_store_id == 0 or
+                item.relocation_source_node_id == rec.local_node_id or item.relocation_source_store_id == item.store_id))))
+            return error.InvalidPrimaryKeyPolicyBinding;
+        stores[count] = item.store_id;
+        nodes[count] = rec.local_node_id;
+        count += 1;
+    }
+    if (!std.mem.eql(u8, &peers, &try membershipDigest(nodes[0..count], 1))) return error.InvalidPrimaryKeyPolicyBinding;
+    const index = std.mem.indexOfScalar(u64, nodes[0..count], new.record.local_node_id) orelse return error.InvalidPrimaryKeyPolicyBinding;
+    nodes[index] = nodes[count - 1];
+    return .{
+        .incoming = new.record.local_node_id,
+        .incoming_store = new.store_id,
+        .outgoing = old.record.local_node_id,
+        .outgoing_store = old.store_id,
+        .generation = new.relocation_generation,
+        .voters_digest = try membershipDigest(nodes[0 .. count - 1], 1),
+    };
+}
+
 pub fn directoryVoters(intents: []const @import("../reconciler.zig").PlacementIntent, t: Transfer, identity: enrollment.Identity) ![]const u64 {
     if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
     _ = try directoryRoster(intents, t.group);
@@ -1040,4 +1158,49 @@ test "directory transfer distinguishes serving watermarks from relocation" {
     roster[2].learner_node_ids = &.{};
     roster[2].serving_state = .draining;
     try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
+}
+
+test "directory replacement grants bind one replaying learner to the incumbent voter set" {
+    const t = std.testing;
+    const peers = [_]u64{ 1, 2, 3, 4 };
+    var rows: [4]Placement = undefined;
+    for (&rows, peers) |*row, id| row.* = .{
+        .record = .{ .group_id = 31, .replica_id = @intCast(@min(id, 3)), .local_node_id = id },
+        .store_id = 10 + id,
+        .peer_node_ids = &peers,
+    };
+    rows[2].serving_state = .draining;
+    rows[2].relocation_generation = 6;
+    rows[3].serving_state = .replaying;
+    rows[3].relocation_generation = 17;
+    rows[3].relocation_source_node_id = 3;
+    rows[3].relocation_source_store_id = 13;
+    const change = (try directoryReplacement(&rows, 31)).?;
+    const transfer: Transfer = .{ .group = 31, .from = 1, .to = 4, .generation = @splat(7) };
+    var voters = [_]u64{ 3, 1, 2 };
+    var learner = [_]u64{4};
+    var donor: @import("raft_engine").core.Status = .{
+        .id = 1,
+        .group_id = 31,
+        .soft = .{ .role = .leader, .leader_id = 1 },
+        .hard = .{ .current_term = 4, .commit_index = 17 },
+        .conf_state = .{ .voters = &voters, .learners = &learner },
+    };
+    var receiver = donor;
+    receiver.id = 4;
+    receiver.soft.role = .follower;
+    const required = protocol.raft_portable_native_snapshot_protocol_version;
+    const grant = try change.membership(transfer, .source, donor, required);
+    try t.expectEqual(grant, try change.membership(transfer, .recipient, receiver, 0));
+    try t.expectError(error.SnapshotTransferProtocolUpgradeRequired, change.membership(transfer, .source, donor, required - 1));
+    donor.conf_state.learners = &.{};
+    try t.expectError(error.ManagedSnapshotPeerRejected, change.membership(transfer, .source, donor, required));
+    learner[0] = 5;
+    try t.expectError(error.ManagedSnapshotPeerRejected, change.membership(transfer, .recipient, receiver, 0));
+    rows[3].relocation_generation += 1;
+    const replaced = (try directoryReplacement(&rows, 31)).?;
+    try t.expect(!std.mem.eql(u8, &grant, &try replaced.digest(4)));
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryReplacement(rows[0..3], 31));
+    rows[3].relocation_source_store_id = 11;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryReplacement(&rows, 31));
 }

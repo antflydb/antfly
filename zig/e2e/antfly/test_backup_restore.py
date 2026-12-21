@@ -6513,7 +6513,7 @@ def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
     return reference
 
 
-def _encrypted_frozen_cluster(binary, monkeypatch, work):
+def _encrypted_frozen_cluster(binary, monkeypatch, work, *, data_voters=3):
     from test_encrypted_volume_recovery import keyring
 
     monkeypatch.setenv("TMPDIR", str(work))
@@ -6524,6 +6524,7 @@ def _encrypted_frozen_cluster(binary, monkeypatch, work):
         monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(rings[role]))
     cluster = MetadataPgwireRecoveryCluster(
         binary,
+        data_voters=data_voters,
         backend="raft",
         root_parent=work,
         protect_primary=True,
@@ -6731,13 +6732,24 @@ def _raft_counter(cluster, session, index, name):
 def test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter(
     monkeypatch, request
 ):
+    _check_frozen_install(monkeypatch, request, replacement=False)
+
+
+@e2e_resource("antfly_process")
+def test_raft_encrypted_frozen_checkpoint_installs_on_replacement(monkeypatch, request):
+    _check_frozen_install(monkeypatch, request, replacement=True)
+
+
+def _check_frozen_install(monkeypatch, request, *, replacement):
     """Force a snapshot install and verify the receiver re-encrypted both cuts."""
     from encrypted_volumes import encrypted_image
 
     psycopg = pytest.importorskip("psycopg")
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("raft-frozen-install") as work, requests.Session() as session:
-        cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
+        cluster, rings = _encrypted_frozen_cluster(
+            binary, monkeypatch, work, data_voters=4 if replacement else 3
+        )
         counter = partial(_raft_counter, cluster, session)
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
@@ -6761,7 +6773,7 @@ def test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter(
                     paths = list(
                         cluster.root.rglob("table-db.frozen-import-*.enrolled")
                     )
-                    return paths if len(paths) == len(cluster.data_node_ids) else None
+                    return paths if len(paths) == 3 else None
 
                 markers = wait_until(enrollments, timeout_s=45)
                 assert markers, cluster.debug_logs()
@@ -6770,21 +6782,27 @@ def test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter(
                     m.stem.removeprefix("table-db.frozen-import-") for m in markers
                 }
                 leader = int(cluster.wait_for_group_leader(group)["leader_store_id"])
-                laggard = next(i for i in (1, 2) if cluster.data_node_ids[i] != leader)
-                node = cluster.data_node_ids[laggard]
+                original = {int(m.parent.parent.name.split("-")[1]) for m in markers}
+                assert leader in original and len(original) == 3
+                outgoing = max(original - {leader})
+                if replacement:
+                    (node,) = set(cluster.data_node_ids) - original
+                else:
+                    node = outgoing
+                receiver = cluster.data_node_ids.index(node)
                 replica = cluster.root / f"data-{node}-replicas"
                 identity = (replica / "root_identity.checkpoint").read_bytes()
-                ((primary, owner), _) = _table_directory_stores(
-                    replica, group, identity, "raft"
-                )
-                archive = primary / f"frozen-archive-{scope}"
+                target = replica / f"group-{group}"
+                archive = target / "table-db" / f"frozen-archive-{scope}"
                 assert not archive.exists()
-                proc = cluster.data_procs[laggard]
-                proc.kill()
-                proc.wait(timeout=10)
+                if replacement:
+                    assert not target.exists()
+                else:
+                    proc = cluster.data_procs[receiver]
+                    proc.kill()
+                    proc.wait(timeout=10)
 
-                # Compact beyond the follower's last append. The initial sibling
-                # import cannot satisfy the installed archive assertions below.
+                # Compact before the new voter joins or the offline voter returns.
                 leader_index = cluster.data_node_ids.index(leader)
                 publications = "snapshot_compaction_completions"
                 before = counter(leader_index, publications)
@@ -6801,7 +6819,34 @@ def test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter(
                     lambda: counter(leader_index, publications) >= before + 2,
                     timeout_s=45,
                 ), cluster.debug_logs()
-                cluster.restart_crashed_node(metadata=False, index=laggard)
+                voters = original
+                if replacement:
+                    from test_scaling import _metadata_mutation_once
+
+                    assert not target.exists()
+                    _metadata_mutation_once(
+                        cluster.metadata_admin_urls,
+                        "PUT",
+                        f"/internal/v1/nodes/{outgoing}/shutdown",
+                        operation="replace frozen table voter",
+                        json_body={"type": "remove", "reason": "e2e"},
+                    )
+                    voters = original - {outgoing} | {node}
+
+                    # No writes while the new learner catches up. Both the
+                    # installed checkpoint and its membership must be fresh.
+                    def applied():
+                        snapshots = cluster.metadata_snapshots(request_timeout_s=3)
+                        return len(snapshots) == len(
+                            cluster.metadata_admin_urls
+                        ) and all(
+                            snap and _raft_roster_applied(snap, {group: voters})
+                            for snap in snapshots
+                        )
+
+                    assert wait_until(applied, timeout_s=100), cluster.debug_logs()
+                else:
+                    cluster.restart_crashed_node(metadata=False, index=receiver)
                 assert (
                     db.execute(
                         "UPDATE frozen_transfer SET amount = 94 WHERE id = 1"
@@ -6810,13 +6855,16 @@ def test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter(
                 )
                 assert wait_until(
                     lambda: (
-                        counter(laggard, "directory_checkpoint_installs") > 0
+                        counter(receiver, "directory_checkpoint_installs") > 0
                         and (archive / "directory.key").is_file()
                     ),
                     timeout_s=90,
                 ), cluster.debug_logs()
 
             def inspect():
+                ((primary, owner), _) = _table_directory_stores(
+                    replica, group, identity, "raft"
+                )
                 _assert_markers_absent(replica, [historical.encode(), live.encode()])
                 history = hashlib.sha256(
                     b"antfly/raft/frozen-primary/v1\x00" + owner.encode()
@@ -6844,8 +6892,13 @@ def test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter(
                         frozen=True,
                     )
 
+            if replacement:
+                # Require the new member for quorum on the first cold read.
+                voters = {node, leader}
             cluster.restart_cold_majority(
-                metadata=False, voters=(0, 1, 2), inspect_stopped=inspect
+                metadata=False,
+                voters=tuple(cluster.data_node_ids.index(n) for n in sorted(voters)),
+                inspect_stopped=inspect,
             )
             with cluster.connect() as db:
 

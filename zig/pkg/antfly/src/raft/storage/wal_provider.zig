@@ -269,7 +269,19 @@ pub const WalReplicaProvider = struct {
                 try controlled.validate_recovered_entry(controlled.validator_context, entry);
             }
         }
-        try state.seedConfStateIfEmpty(desc.initial_voters orelse desc.group.raft_config.peers);
+        // A replacement may need a checkpoint before it can replay the
+        // learner admission entry. Seed only the local non-voting role when
+        // it is the sole extra peer of an empty, protected replica.
+        const initial = desc.initial_voters orelse desc.group.raft_config.peers;
+        const local_id = desc.group.local_node_id;
+        const routes = desc.group.raft_config.peers;
+        const learner = desc.initial_voters != null and routes.len == initial.len + 1 and
+            std.mem.indexOfScalar(u64, initial, local_id) == null and
+            std.mem.indexOfScalar(u64, routes, local_id) != null and state.emptyForManagedBootstrap();
+        if (learner) {
+            for (initial) |id| if (std.mem.indexOfScalar(u64, routes, id) == null) return error.InvalidPrimaryKeyPolicyBinding;
+        }
+        try state.seedMembershipIfEmpty(initial, if (learner) &.{local_id} else &.{});
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
         desc.recover_persisted_snapshot = state.completedAppliedIndex() < state.store.snapshot_state.metadata.index;

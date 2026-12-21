@@ -4174,6 +4174,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed checkpoint snapshot routes negotiate",
             "Raft directory grant",
             "directory transfer distinguishes",
+            "directory replacement grants",
             "hosted checkpoint signer",
             "hosted checkpoint floor",
             "checkpoint policy activation persists",

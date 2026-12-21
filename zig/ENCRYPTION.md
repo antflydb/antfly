@@ -10323,9 +10323,23 @@ index recorded for future relocation. A replacement voter also retains its
 relocation generation and source after cutover. Directory compaction and
 transfer accept that history when every placement is serving and each
 placement lists exactly the current voter set. An incomplete source
-identity, duplicate placement, learner, draining voter or mismatched roster
-blocks the grant. Catalog-pinned bootstrap
-requires the managed WAL path.
+identity, duplicate placement or mismatched roster blocks the grant.
+Catalog-pinned bootstrap requires the managed WAL path.
+
+During a planned drain, the directory transfer path supports one replaying
+learner paired with one draining voter in the same replica slot. Both ends
+must agree on the incumbent voters, the learner, the outgoing node and
+store, the relocation generation and any active metadata reallocation
+barrier. The donor must be a serving leader. The outgoing voter keeps its
+vote until membership changes but cannot sign or receive a replacement
+transfer. Joint consensus and multiple learners remain ineligible.
+
+A checkpoint from before learner admission cannot install on the new
+node. The leader can request a fresh checkpoint on the first transfer
+attempt even without new client writes. This refresh may run before the
+usual minimum interval, while retaining the configured log tail. The
+recipient verifies that the authenticated checkpoint includes it as a
+learner before Raft can install the snapshot.
 
 With all four settings configured, `ANTFLY_RAFT_CHECKPOINT_ENTRIES`
 sets both the retained entry count and minimum compaction interval to
@@ -11256,7 +11270,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 21-case recovery check from the repository root with the E2E
+Run the 22-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -11278,8 +11292,17 @@ stops a follower after the frozen import and forces two more compactions.
 It checks the install counter and the newly installed frozen archive on
 that voter, authenticates the archive and live directory with separate
 owners, then checks the current row after cold restart. The follower
-already had the initial import. This leaves installation on a blank
-voter and QuePaxa recovery of frozen rows unqualified.
+already had the initial import.
+
+The replacement case, `test_raft_encrypted_frozen_checkpoint_installs_on_replacement`,
+drains a nonleader after compaction and requires an initially empty
+fourth node to catch up without another client write. Once the learner
+reaches its replay target, the refresh worker can sample the installed
+root through the storage owner within its DB open budget. Promotion still
+requires the document watermark. The test checks the new roster across
+metadata replicas, verifies the encrypted archive and restarts a quorum
+including the incoming voter. QuePaxa recovery of frozen rows remains
+unqualified.
 
 The first test opens two serializable transactions before the import.
 Both read the original frozen values after publication. The read-only

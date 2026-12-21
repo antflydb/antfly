@@ -496,6 +496,7 @@ const SnapshotCandidate = struct {
     applied_index: core.types.Index,
     incarnation: u64,
     enqueue_sequence: u64,
+    learner_refresh: bool = false,
     conf_state: core.types.ConfState,
     retry_attempt: u8 = 0,
     retry_after_ns: u64 = 0,
@@ -2338,6 +2339,20 @@ pub const MultiRaft = struct {
         };
     }
 
+    /// The existing checkpoint may predate an admitted learner. Refresh
+    /// it even on an idle group, retaining the normal applied log tail.
+    pub fn requestLearnerCheckpoint(self: *MultiRaft, group_id: core.types.GroupId) !void {
+        if (self.cfg.applied_log_retained_entries == 0) return;
+        const grp = self.groups.getPtr(group_id) orelse return error.UnknownGroup;
+        if (!grp.snapshotTransferAdmitted()) return error.NotLeader;
+        const current = grp.status();
+        if (current.conf_state.learners.len != 1 or current.applied_index == 0) return;
+        const incarnation = self.group_incarnations.get(group_id) orelse return error.UnknownGroup;
+        try self.queueSnapshotCandidate(group_id, current.applied_index, incarnation, current.conf_state, false);
+        const queued = self.snapshot_candidates.getPtr(group_id).?;
+        if (queued.conf_state.eql(current.conf_state)) queued.learner_refresh = true;
+    }
+
     fn queueSnapshotCandidate(
         self: *MultiRaft,
         group_id: core.types.GroupId,
@@ -2361,6 +2376,7 @@ pub const MultiRaft = struct {
             };
         } else if (applied_index > candidate.value_ptr.applied_index) {
             const cloned_conf_state = try conf_state.clone(self.alloc);
+            if (!candidate.value_ptr.conf_state.eql(conf_state)) candidate.value_ptr.learner_refresh = false;
             candidate.value_ptr.conf_state.deinit(self.alloc);
             candidate.value_ptr.conf_state = cloned_conf_state;
             candidate.value_ptr.applied_index = applied_index;
@@ -2457,7 +2473,7 @@ pub const MultiRaft = struct {
                 continue;
             }
             const compacted_index = first_index - 1;
-            if (self.cfg.applied_log_compaction_min_interval_entries > 0 and
+            if (!selected.learner_refresh and self.cfg.applied_log_compaction_min_interval_entries > 0 and
                 compact_index - compacted_index < self.cfg.applied_log_compaction_min_interval_entries)
             {
                 self.removeSnapshotCandidate(group_id);
