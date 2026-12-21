@@ -15,12 +15,15 @@
 
 """Exercise the native AWS KMS wire protocol through an encrypted database."""
 
+import base64
 import hashlib
 import json
+import multiprocessing
 import os
 import secrets
 import shutil
 import ssl
+import struct
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -394,6 +397,47 @@ def test_sdk_strict_pq_directory_rewrap(require_native, tmp_path, kms, monkeypat
     _directory_rewrap(tmp_path, kms, strict_env=monkeypatch)
 
 
+def _check_directory_search(db, term, expected):
+    result = db.search({"full_text_search": {"match": term, "field": "term"}, "limit": 2})
+    hits = [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+    assert hits == expected, db.status()["stats"]["indexes"]
+
+
+def _directory_vectors(i):
+    return {"dense": [i + 0.125, 1.375, 3.125, 4.625], "sparse": {"indices": [7 + i], "values": [1.375]}}
+
+
+def _directory_edge(target):
+    return {"index_name": "links", "source": "patient", "target": target, "edge_type": "refers"}
+
+
+def _check_directory_indexes(db, swapped):
+    active, inactive = ("row3", "row2") if swapped else ("row2", "row3")
+    outgoing = db.edges("links", "patient", "refers", af.GraphDirection.OUT)
+    incoming = db.edges("links", active, "refers", af.GraphDirection.IN)
+    assert [base64.b64decode(edge["target_b64"]) for edge in outgoing] == [active.encode()]
+    assert [base64.b64decode(edge["source_b64"]) for edge in incoming] == [b"patient"]
+    assert not db.edges("links", inactive, "refers", af.GraphDirection.IN)
+
+    indexes = {i["name"]: i for i in db.status()["stats"]["indexes"]}
+    for name in ("dense", "sparse"):
+        index = indexes[name]
+        assert index["doc_count"] == 32 and not index["repair_degraded"] and not index.get("load_error"), index
+        assert not index["replay_catch_up_required"], index
+        for i, expected in enumerate(("other", "patient") if swapped else ("patient", "other")):
+            result = db.search({"embeddings": {name: _directory_vectors(i)[name]}, "indexes": [name], "limit": 1})
+            assert [h["_id"] for h in result["responses"][0]["hits"]["hits"]] == [expected], (name, i)
+
+
+def _cold_directory_read(root, recovery, options, first, second):
+    with af.open(root, mode=af.OpenMode.READONLY, directory_keyring=recovery, **options) as db:
+        assert db.lookup("patient")["version"] == (2 if second else 1)
+        _check_directory_search(db, first, [] if second else ["patient"])
+        if second:
+            _check_directory_search(db, second, ["patient"])
+        _check_directory_indexes(db, swapped=bool(second))
+
+
 def _directory_rewrap(tmp_path, kms, *, strict_env=None):
     binary = os.environ.get("ANTFLY_BINARY")
     if binary is None:
@@ -407,20 +451,40 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
     root = tmp_path / "primary"
     options = dict(storage=af.Storage.DIRECTORY, directory_owner="rotation-fixture")
 
-    def check_search(db, term, expected):
-        result = db.search({"full_text_search": {"match": term, "field": "term"}, "limit": 2})
-        hits = [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
-        assert hits == expected, db.status()["stats"]["indexes"]
+    def segment_hashes():
+        return {
+            path: hashlib.sha256(path.read_bytes()).digest()
+            for path in root.rglob("*")
+            if path.suffix in {".seg", ".afps", ".tbl"} and path.is_file()
+        }
 
     first, second = "before" + secrets.token_hex(12), "after" + secrets.token_hex(12)
     with af.open(root, directory_keyring=writer, **options) as db:
         mounted = len(calls)
         db.add_index({"name": "full_text_index_v0", "type": "full_text", "config_json": {"field": "term"}})
-        db.batch_json({"inserts": {"patient": {"version": 1, "term": first}}, "sync_level": "query"})
-        check_search(db, first, ["patient"])
+        db.add_index({"name": "links", "kind": "graph", "config_json": "{}"})
+        for name in ("dense", "sparse"):
+            config = {"field": name, "external": True}
+            if name == "dense":
+                config.update(dims=4, metric="l2_squared")
+            db.add_index({"name": name, "kind": name + "_vector", "config_json": json.dumps(config)})
+        rows = {f"row{i}": {"term": "control", "_embeddings": _directory_vectors(i)} for i in range(2, 32)}
+        rows["patient"] = {"version": 1, "term": first, "_embeddings": _directory_vectors(0)}
+        rows["other"] = {"term": "control", "_embeddings": _directory_vectors(1)}
+        db.batch_json({"inserts": rows, "graph_writes": [_directory_edge("row2")], "sync_level": "full_index"})
+        db.run_until_idle()
+        _check_directory_search(db, first, ["patient"])
+        _check_directory_indexes(db, swapped=False)
     assert len(calls) == mounted
-    segments = {path: hashlib.sha256(path.read_bytes()).digest() for path in root.rglob("*.seg")}
-    assert segments and all(first.encode() not in path.read_bytes() for path in segments)
+    segments = segment_hashes()
+    assert any(p.suffix == ".seg" for p in segments)
+    assert any(p.suffix == ".afps" and "dense" in p.parts for p in segments)
+    assert any(p.suffix == ".tbl" and "sparse" in p.parts for p in segments)
+    for lane in ("forward", "reverse"):
+        assert any(p.suffix == ".tbl" and "links" in p.parts and lane in p.parts for p in segments)
+    for path in segments:
+        data = path.read_bytes()
+        assert first.encode() not in data and struct.pack("<4f", *_directory_vectors(0)["dense"]) not in data
     envelope = root / "directory.key"
     original = envelope.read_bytes()
     assert original[:8] == b"AFSE\x02\x00\x02\x00"
@@ -443,7 +507,8 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
     assert envelope.read_bytes() == original
     with af.open(root, mode=af.OpenMode.READONLY, directory_keyring=writer, **options) as db:
         assert db.lookup("patient")["version"] == 1
-        check_search(db, first, ["patient"])
+        _check_directory_search(db, first, ["patient"])
+        _check_directory_indexes(db, swapped=False)
     denied.remove(RECOVERY)
     before = len(calls)
     subprocess.run(command, check=True, timeout=120)
@@ -455,11 +520,21 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
     published = envelope.read_bytes()
     assert published[:8] == b"AFSE\x02\x00\x02\x00"
     assert published != original
-    assert {path: hashlib.sha256(path.read_bytes()).digest() for path in root.rglob("*.seg")} == segments
+    # The writer is still authorized here. Neither its own keyring nor the
+    # two-key transition ring can open the rewrapped store without the successor.
+    denied.add(RECOVERY)
+    before = len(calls)
+    for keyring in (writer, recovery):
+        with pytest.raises(af.errors.AntflyError):
+            af.open(root, mode=af.OpenMode.READONLY, directory_keyring=keyring, **options)
+    assert calls[before:] == [("TrentService.Decrypt", RECOVERY)]
+    denied.remove(RECOVERY)
+    assert envelope.read_bytes() == published
+    assert segment_hashes() == segments
     writer.unlink()
     denied.add(WRITER)
+    recovery = ring("recovery", RECOVERY, cipher="aes256-gcm")
     if strict_env is not None:
-        recovery = ring("recovery", RECOVERY, cipher="aes256-gcm")
         _use_recovery_identity(strict_env, recovery_env)
     before = len(calls)
     subprocess.run(command, check=True, timeout=120)
@@ -468,24 +543,52 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
     wrong_owner = [*command[:4], "different-owner", *command[5:]]
     assert subprocess.run(wrong_owner, capture_output=True, timeout=120).returncode != 0
     assert envelope.read_bytes() == published
+
+    def verify_cold(updated=None):
+        opened = len(calls)
+        child = multiprocessing.get_context("spawn").Process(
+            target=_cold_directory_read, args=(root, recovery, options, first, updated)
+        )
+        child.start()
+        child.join(60)
+        if child.is_alive():
+            child.kill()
+            child.join()
+            pytest.fail("encrypted directory readback timed out")
+        assert child.exitcode == 0
+        assert calls[opened:] == [("TrentService.Decrypt", RECOVERY)]
+
+    # Verify the successor before any writable mount can rebuild the indexes.
+    verify_cold()
+    assert segment_hashes() == segments
     opened = len(calls)
     with af.open(root, directory_keyring=recovery, **options) as db:
         assert db.lookup("patient")["version"] == 1
-        check_search(db, first, ["patient"])
+        _check_directory_search(db, first, ["patient"])
+        _check_directory_indexes(db, swapped=False)
         before = len(calls)
         assert subprocess.run(command, capture_output=True, timeout=120).returncode != 0
         assert len(calls) == before
-        db.batch_json({"inserts": {"patient": {"version": 2, "term": second}}, "sync_level": "query"})
-        check_search(db, first, [])
-        check_search(db, second, ["patient"])
+        # Exchange the nearest neighbors so stale postings cannot satisfy the probes.
+        updates = {
+            "patient": {"version": 2, "term": second, "_embeddings": _directory_vectors(1)},
+            "other": {"term": "control", "_embeddings": _directory_vectors(0)},
+        }
+        db.batch_json(
+            {
+                "inserts": updates,
+                "graph_deletes": [_directory_edge("row2")],
+                "graph_writes": [_directory_edge("row3")],
+                "sync_level": "full_index",
+            }
+        )
+        db.run_until_idle()
+        _check_directory_search(db, first, [])
+        _check_directory_search(db, second, ["patient"])
+        _check_directory_indexes(db, swapped=True)
     assert calls[opened:] == [("TrentService.Decrypt", RECOVERY)]
-    opened = len(calls)
-    with af.open(root, mode=af.OpenMode.READONLY, directory_keyring=recovery, **options) as db:
-        assert db.lookup("patient")["version"] == 2
-        check_search(db, first, [])
-        check_search(db, second, ["patient"])
-    assert calls[opened:] == [("TrentService.Decrypt", RECOVERY)]
-    assert all(second.encode() not in path.read_bytes() for path in root.rglob("*.seg"))
+    verify_cold(second)
+    assert all(second.encode() not in path.read_bytes() for path in segment_hashes())
 
 
 @pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)

@@ -15243,19 +15243,30 @@ request. The private ML-DSA-87 test identity requires the explicit
 `require_mlkem1024_mldsa87` profile. The other seven SDK KMS tests
 use an explicit `compatible` policy on a classical loopback control.
 
-Directory rotation preserved the hashes of the encrypted text segments.
-The recovery identity opened the directory with the writer denied.
-The read-write and read-only mounts each used one KMS decrypt request.
-No additional KMS calls were observed for text queries or updating
-the indexed row. One initial control run returned the old term after
+The directory rotation fixture writes 32 rows with text, dense and
+sparse vector indexes and a graph edge. Rewrapping preserved the hashes
+of the text segments, dense posting segments and table runs, including
+both graph directions. Denying the successor after publication blocked
+both the writer-only and two-key transition rings while the writer was
+still authorized. With the writer then denied and removed, a fresh
+read-only process verified the indexes before any writable reopen.
+The successor swapped two rows' vectors, replaced a text term and
+redirected the edge. A second fresh process checked both nearest
+neighbors for each vector index, the old and new text results, and
+both directions of the graph including removal of the old reverse edge.
+Each successor mount used one KMS decrypt. Updates and queries required
+no additional KMS requests. This fixture covers embedded directories
+on local storage. Cluster membership changes require separate drills.
+
+One initial text-only control run returned the old term after
 immediate close and reopen. The assertion remains in the suite. The
 result did not recur in 25 paired KMS reruns or 1,400 local-key cycles.
 The local-key stress logs included cancelled background index appends
 and WAL tail repairs. The cause of the stale result remains unresolved.
 
-That control omitted the query wait. The rotation fixture now requests
-`query` for both writes and checks the old and new postings before close
-and on read-only reopen. All 18 local SDK transport cases passed. A
+That control omitted the query wait. The mixed-index fixture requests
+`full_index` for both writes and drains outstanding work before checking
+results. All 18 local SDK transport cases passed. A
 separate 400-cycle local-key run with the query wait observed no stale
 results. The encrypted merge regression also checks 32 replacements and
 32 deletions across a cold reopen of a 1,024-row directory. These checks
