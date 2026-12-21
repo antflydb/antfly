@@ -51,7 +51,7 @@ const ColdInput = struct {
         defer std.posix.munmap(map);
         const pages = try bio.evictSyncedFixtureIo(alloc, self.io, self.file, map);
         std.debug.print("cold_input pages={} resident=0\n", .{pages});
-        return try self.sample();
+        return try bio.Device.baselineFile(self.io, "/sys/fs/cgroup/io.stat", self.device);
     }
 
     fn finish(optional: ?ColdInput, initial: ?bio.Device, name: []const u8, elapsed: u64) !void {
@@ -655,6 +655,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     var service = Service{ .io = io, .host = &host, .live = if (resume_index) try host.recover(epoch) else .{ .layout = .{ .epoch = epoch } } };
     var live = true;
     defer if (live) service.live.release(&host);
+    service.high_water = service.live.layout.len;
     const recovered_rows = service.live.layout.through();
     if (resume_index) {
         if (cold != null) return error.InvalidColdResume;
