@@ -351,6 +351,7 @@ test {
     _ = @import("patch_transformer_bf16.zig");
     _ = @import("gated_delta_recurrence.zig");
     _ = @import("grouped_q4_0_projection.zig");
+    _ = @import("dense_bf16_projection.zig");
     _ = @import("rms_q8_1.zig");
 }
 
