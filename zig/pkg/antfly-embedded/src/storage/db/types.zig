@@ -2124,7 +2124,7 @@ pub const QualitySummary = struct {
         return n;
     }
 };
-pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review };
+pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so

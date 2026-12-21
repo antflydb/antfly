@@ -47,7 +47,6 @@ jobs:
       build_contract_schema: ${{ steps.source-contract.outputs.build_contract_schema }}
       embedded_zig_source: ${{ steps.profile.outputs.embedded_zig_source }}
       runtime_products: ${{ steps.profile.outputs.runtime_products }}
-      apple_provider_bundle: ${{ steps.source-contract.outputs.apple_provider_bundle }}
       build_profile: ${{ steps.profile.outputs.build_profile }}
       build_cli_snapshot: ${{ steps.profile.outputs.build_cli_snapshot }}
       channel: ${{ steps.channel.outputs.channel }}
@@ -166,6 +165,8 @@ jobs:
             .github/actions/prepare-zig-dependencies
             scripts/ci/prepare_zig_dependencies.py
             scripts/ci/zig-dependencies.json
+            scripts/packaging/build_zig_release_archive.sh
+            scripts/packaging/verify_native_archives.py
           sparse-checkout-cone-mode: false
 
       - name: Install Linux build dependencies
@@ -226,10 +227,18 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
           RUNTIME_PRODUCTS: ${{ needs.release-plan.outputs.runtime_products }}
-          APPLE_PROVIDER_BUNDLE: ${{ needs.release-plan.outputs.apple_provider_bundle }}
+          BUILD_CONTRACT_SCHEMA: ${{ needs.release-plan.outputs.build_contract_schema }}
+          CONTROLLER_ROOT: release-controller
+          PLATFORM: ${{ toJSON(matrix) }}
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
+          # Schema 7 guarantees the current source layout and build helpers.
+          # Keep historical contracts on their versioned archive builders.
+          builder=(scripts/packaging/build_zig_release_archive.sh)
+          if [ "$BUILD_CONTRACT_SCHEMA" = 7 ]; then
+            builder=("$CONTROLLER_ROOT/scripts/packaging/build_zig_release_archive.sh" --source-root "$PWD")
+          fi
           while IFS= read -r product; do
             build_args=(
               --version "$version"
@@ -242,7 +251,7 @@ jobs:
             if [ -n "${{ matrix.zig_jobs }}" ]; then
               build_args+=(--jobs "${{ matrix.zig_jobs }}")
             fi
-            if [ "${{ matrix.archive_os }}" = Darwin ] && [ "$APPLE_PROVIDER_BUNDLE" = true ]; then
+            if [ "${{ matrix.archive_os }}" = Darwin ] && [ "$BUILD_CONTRACT_SCHEMA" = 7 ]; then
               build_args+=(--apple-providers true --apple-bridge-dir "$PWD/zig/lib/apple_native/prebuilt/arm64")
             fi
             prefix=antfly
@@ -252,11 +261,11 @@ jobs:
             fi
             archive="${prefix}_${version}_${{ matrix.archive_os }}_${{ matrix.archive_arch }}${{ matrix.archive_suffix }}.tar.gz"
             build_args+=(--archive-name "$archive")
-            scripts/packaging/build_zig_release_archive.sh "${build_args[@]}"
+            "${builder[@]}" "${build_args[@]}"
           done < <(jq -r '.[]' <<< "$RUNTIME_PRODUCTS")
-          if [ "${{ matrix.archive_os }}" = Darwin ] && [ "$APPLE_PROVIDER_BUNDLE" = true ]; then
-            python3 scripts/packaging/verify_native_archives.py --archive-dir dist/release-archives \
-              --platform '{"archive_os":"Darwin","archive_arch":"arm64","archive_suffix":"","apple_providers":true}' \
+          if [ "$BUILD_CONTRACT_SCHEMA" = 7 ]; then
+            python3 "$CONTROLLER_ROOT/scripts/packaging/verify_native_archives.py" --archive-dir dist/release-archives \
+              --platform "$(jq -c '.apple_providers = (.archive_os == "Darwin")' <<< "$PLATFORM")" \
               --products "$RUNTIME_PRODUCTS"
           fi
 

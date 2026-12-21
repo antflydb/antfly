@@ -202,3 +202,115 @@ final database speculative-OCR implementation; the receipt includes binary and
 weight hashes. This establishes an inference batching benefit, not the final
 database pipeline's speedup. All six-model residency, sustained utilization and
 A100 claims remain outside this small experiment.
+
+## Text detection and composition
+
+The image read endpoint accepts `task: "detect"` for location-only work. A single-stage detector can infer the task from its installed stages. A multistage model defaults to recognition. The database selects detection for `ocr.detector` automatically. Detection returns empty text and typed `regions` with pixel boxes in left, top, right, bottom order, an upper-left origin and confidence. A region may include a label and a polygon of 3–64 finite pixel points. All vertices travel with the result through batching, detachment and client decoding. Successful empty detection is an empty array. A prompt, output budget, artifact retention or second detector is invalid for an explicit detect request.
+
+Installed reader_tasks metadata constrains the tasks a model can serve. Check it against executable stages before advertising a detector. Inferred detection and explicit detection use the same argument checks and report zero generated tokens. A location-only response says nothing about whether the pixels contain readable text.
+
+For a standalone read, clients including GrepAF can send a reader model and a separate `detector` model ID to one inference server. The request admits the image batch once. Each stage checks its model contract and uses the request cancellation context. The detector runs first on the same image bytes. Copy its bounded geometry out of the result workspace before releasing its model. The reader consumes the full image and returns its own `regions`. Each result carries `detector` and `detections` separately. This does not transcribe crops. A configured multistage OCR model can recognize individual regions internally. Database enrichment separately owns durable crop selection, review and publication. Clients should forward these contracts instead of scheduling independent retries.
+
+Use the existing endpoint resolver for each database component. An explicit URL selects that endpoint. Otherwise an available linked provider wins over the default endpoint. A named inference connection supplies its configured endpoint. Standalone deployments configured with `inference.api_url` disable the linked provider to isolate execution. A detector in such a deployment needs a reachable inference service hosting it. Use a separate CPU service URL for the detector and the shared GPU endpoint for the primary reader when appropriate. Backend selection belongs to the deployment. A reader setting must never override process isolation.
+
+### Shared inference deployment
+
+For a managed deployment, prefer a shared CPU reader pool for text detectors and GPU reader pools for grounding and recovery. Let users supply model IDs without URLs. Antfly enrichment submits separate operations so each request has a single destination and an independent admission and usage record. The proxy chooses a compatible replica and enforces credentials, quotas and capacity. It must preserve detection regions and grounding output. It has no document state and cannot decide when OCR is complete.
+
+Before enabling this configuration, publish pinned detector artifacts, advertise the supported task and route each model on both read and write paths. Account for image detection independently of generated tokens. Track queue and execution time, bytes transferred, utilization and cold starts by model. Compare total time including uploads against an isolated sidecar before changing topology. A standalone composed request requires a serving runtime that can resolve and admit both models. A proxy that only authorizes the primary model must reject unsupported composition until it can enforce both models' permissions and account for both stages. Do not silently drop detector options or forward a second model across unrelated trust boundaries.
+
+### Native CPU execution for document readers
+
+Keep preprocessing, graph execution and heatmap decoding separately measurable. The imported ONNX path uses the same convolution, activation and reduction operations as other native models. No operator inspects a checkpoint name. The shared graph interpreter keeps short-lived shape metadata on the stack and falls back to the allocator for larger values.
+
+For ungrouped spatial convolutions, lower complete output-row bands. Aim for 4 MiB of columns, allowing one larger scanline where necessary. Preserve the existing limit on supported geometry. Keep the full reduction dimension within each matrix product. BLAS writes into the original output stride. Portable GEMM uses a contiguous output band before scattering. Pointwise convolution still consumes the original planes directly. This bounds scratch independently of page height. It does not bound the size of the output itself.
+
+Independent planes, rows and activation chunks share the deployed CPU budget. Respect `ANTFLY_INFERENCE_CPU_THREADS` on Linux and macOS. Respect process affinity and cgroup limits on Linux. Use the existing worker lifecycle and join outstanding work before returning an error. A model with a cheap detection stage can still spend most of its time preparing the image or waiting for capacity.
+
+A native backend can temporarily reuse free blocks from a process allocator while a graph is running. Match both length and alignment. Bypass custom, quota and observing allocators. Each outstanding allocation retains its owner, including tensors that outlive the last session. Concurrent graph runs share at most 48 cached blocks and 32 MiB of **free** memory per shared backend. Cache contention falls back to the backing allocator. The last run drains the cache. Keep live tensor bytes and free workspace bytes separate when sizing the service.
+
+### CPU activation fusion
+
+Match a gate product only when it multiplies the very same input that produced the gate. A pooled channel gate has a different input and must remain separate. Preserve the supplied HardSigmoid coefficients, operand order, clipping and intermediate F32 roundings. Apply immutable scalar scale and offset pairs adjacent to the product in the same loop when no other forward consumer needs those intermediates. Count graph outputs as uses. A live branch, channel vector, trainable scale or conversion prevents folding that stage. Keep ONNX HardSwish on its original division path.
+
+Both the graph interpreter and the native partition executor use the same exact GELU operation. Only the last consumer of a unique writable dense tensor can reuse it. Borrowed inputs, weights, aliases and mapped tensors retain independent output storage. Compute the erf form for exact GELU. Substituting tanh changes the detector heatmap.
+
+On macOS 15 or later, eligible large convolutions split lowering and BLAS together by output band. Each worker saves and restores its own BLAS threading mode. Keep the full reduction on one worker and restore settings before returning the worker to the caller. Smaller convolutions keep their normal matrix dispatch.
+
+The final native ONNX pass in `graph/native_image_fusion.zig` owns two rewrites. A convolution can apply a channel offset or normalization and then an activation while its result is still hot. A channel residual can compute the gated product and add the original plane in one pass. Match static F32 NCHW axes and preserve operand order. A graph output or second live consumer protects the intermediate. Recompute liveness after the rewrite and retain all externally bound IDs.
+
+Four shared programs in `ops/native_compute.zig` handle the new execution paths. `ConvPost` adds offsets after the full reduction and preserves the individual steps of normalization, hard activations, ReLU and exact GELU. `ChannelResidualRows` keeps the gate distinct and never writes through a borrowed plane. `PointwiseBands` partitions large 1×1 products across the existing pool with strided inputs and outputs. `MaxPool2x2Rows` schedules independent rows. Existing spatial and depthwise programs apply aligned post operations in the worker. Irregular tails keep the reference order. The depthwise strip path uses clipped shuffles for supported 3×3, 5×5 and 7×7 geometries. Keep cached weights immutable and avoid folding channel offsets into the initial bias, which changes rounding.
+
+In the v5 mobile graph the new gate fusion reduced standalone multiplies from 40 to 16 and separate scalar affine operations from 52 to 4. The 34 hard activations remained. Each v6 graph has 13 different-input gates that cannot use the self-product rule. Never infer the gate identity from the output shape. A four-thread alternating trial on the maintenance branch measured 31.76 → 26.26 ms for mobile, 18.59 → 18.63 ms for tiny and 38.53 → 37.98 ms for small when adding the adjacent scalar stages and using the shared GELU path. The host had competing builds. Treat the v6 differences as noise.
+
+### CPU schedule experiments
+
+The following paired trials used the same local Apple M4 Max under varying background load. Compare only within each trial. Values give warm median milliseconds in v5 mobile, v6 tiny and v6 small order.
+
+| Change | Before | After | Decision |
+|---|---|---|---|
+| Reuse freed workspace blocks with the SMP allocator | 52.26, 29.53, 52.08 | 46.06, 26.77, 47.64 | Keep bounded reuse |
+| Split spatial bands across four workers | 16.32, 11.00, 21.26 | 14.61, 10.17, 19.14 | Keep on supported BLAS |
+| Joinable shared helpers with bounded spinning on macOS | 15.90, 11.08, 20.88 | 19.05, 13.03, 27.50 | Reject |
+
+A separate Darwin dispatch experiment improved tiny from 19.24 to 16.94 ms but regressed small from 31.27 to 36.79 ms. Retain the existing caller-owned scheduler on macOS. Repeat on the deployment CPU before drawing conclusions about hosted throughput.
+
+See the [CPU qualification procedure](../pdf/content-aware-ocr.md#cpu-qualification) for the reference inputs and speed gate.
+
+### Warm detector graph measurements before convolution post operations
+
+Apple M4 Max, native CPU, stripped Zig 0.17.0 ReleaseFast, Metal disabled, ORT 1.32.0 CPU execution provider. Each cell is a median over 26 measured samples in the alternating run described above. Other compilations were active on this host. Input SHA-256 was `d428a5e48b9185f5bd8a65c2943b122107fed276b3d8cc2968f358cb2ece9faa`. The comparator checks the weights against the export pins in `scripts/bench/paddle_reference.py`.
+
+| Export | Threads | Native ms | ORT ms | Maximum absolute error |
+|---|---:|---:|---:|---:|
+| v5-mobile | 1 | 20.94 | 33.67 | 1.9e-05 |
+| v6-tiny | 1 | 16.02 | 20.77 | 5.36e-05 |
+| v6-small | 1 | 33.11 | 43.37 | 2.83e-05 |
+| v5-mobile | 4 | 14.11 | 14.63 | 1.79e-05 |
+| v6-tiny | 4 | 10.55 | 6.99 | 5.36e-05 |
+| v6-small | 4 | 21.72 | 17.95 | 2.83e-05 |
+
+No pixel crossed a detection threshold. All single-thread cells met the speed target. The four-thread comparison failed the performance gate. Repeat on an idle deployment-class host before sizing a pool. Graph timing alone cannot establish request latency or text recall.
+
+### Warm graphs with convolution post operations
+
+The same graph gate, input digest and thread budgets were used again on the M4 Max. No detection threshold crossings occurred.
+
+| Export | Threads | Native ms | ORT ms | Maximum absolute error |
+|---|---:|---:|---:|---:|
+| v5-mobile | 1 | 18.70 | 31.11 | 1.9e-05 |
+| v6-tiny | 1 | 13.53 | 20.57 | 5.36e-05 |
+| v6-small | 1 | 26.80 | 42.32 | 2.83e-05 |
+| v5-mobile | 4 | 10.60 | 12.56 | 1.79e-05 |
+| v6-tiny | 4 | 8.99 | 9.62 | 5.36e-05 |
+| v6-small | 4 | 18.16 | 19.46 | 2.83e-05 |
+
+All six comparisons passed in this run. Earlier four-thread runs were mixed, with tiny and small at 9.08 and 16.28 ms against 7.61 and 15.57 ms before the latest depthwise scheduling changes. A separate alternating four-thread comparison of the frozen native binary with the new one measured 19.42 → 22.40, 19.82 → 14.90 and 29.81 → 23.66 ms for mobile, tiny and small respectively. Mobile regressed in that window. Concurrent compilations made the four-thread results variable. Require repeated trials on idle deployment hardware before selecting a worker count.
+
+A repeat on the same binaries measured 20.25/33.74, 15.09/23.53, 28.53/46.13 ms at one thread and 12.97/13.32, 9.19/8.34, 13.87/15.95 ms at four threads. Each pair is native/ORT, in mobile, tiny and small order. Tiny missed the four-thread target on the repeat. No score crossed the threshold.
+
+Profile by convolution shape and thread budget at the deployed resolution. Measure packing, lowering, compute and time waiting for helpers separately. Prefer reusing prepared weights and avoiding full-frame temporary layouts over adding more elementwise passes. Recheck retained memory with multiple resident sessions and compare actual decoded regions as well as heatmap errors.
+
+### Read timeouts and retry ownership
+
+Keep `INFERENCE_TIMEOUT` and HTTP 504 on the wire. A reader can supply
+`phase` when it knows how far the request progressed. Phase is monotonic
+across the batch. Once any image entered execution, a later model lookup
+cannot turn its timeout into a cold start. This reports model execution on
+any device. The client cannot deduce GPU state from a socket timeout.
+
+| Evidence | Enrichment error | Automatic action for a primary read |
+|---|---|---|
+| Explicit starting, busy or admission refusal with a retryable 503 | `InferenceCapacityUnavailable` | Wait with backoff and respect the retry hint. Keep document attempts available. |
+| Retryable native deadline during `loading_model` | `ReadModelLoadTimeout` | Use the separate, bounded admission wait budget. |
+| Retryable native deadline during `executing` | `ReadExecutionTimeout` | Permit at most one further attempt within the request budget. |
+| Socket timeout, HTTP 408, or 504 without reliable phase evidence | `ReadRequestTimeout` | Apply the normal request retry budget. |
+
+The owner still enforces cancellation and its absolute deadline. A peer's
+explicit nonretryable cancellation rejects the request. HTTP reader calls
+reserve up to 2 seconds, capped at 5 percent of the remaining time, to
+receive the provider's response before the transport expires. Neither the
+HTTP client nor a fallback loop should replay a spent request. Preserve
+typed failures on framed finals and on refusals before the first frame.
+Retry state belongs to the database. A recovery timeout can be recorded
+against the retained primary page so an eligible repair can resume recovery.
