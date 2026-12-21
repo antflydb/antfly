@@ -468,6 +468,44 @@ def selected_checkpoint_dir(root):
     return root / f"quepaxa-wal-{selection[4:20].hex()}"
 
 
+def write_identified_batch(batch_url, group, key, count, payload, attempts, retries):
+    deadline = time.monotonic() + 35
+    # Every retry retains the same public identity and exact request bytes.
+    # Replaying an increment after a lost acknowledgement must apply once.
+    headers = {
+        "Content-Type": "application/json",
+        "Idempotency-Key": f"{group}:{key}-{count}",
+    }
+    while True:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, (key, count, retries)
+        attempts.append(time.monotonic_ns())
+        try:
+            status, body = json_request(
+                batch_url,
+                "POST",
+                payload,
+                headers=headers,
+                timeout=min(8, remaining),
+            )
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            retries["transport"] += 1
+        else:
+            if status == 201:
+                result = json.loads(body)
+                assert result["status"] == "committed", result
+                return result
+            # Cutover can surface a batch conflict. Keep the key if
+            # any earlier attempt had an ambiguous outcome.
+            assert status in (503, 504) or (status, body) in (
+                (409, b"batch transaction conflicted"),
+                (409, b"write outcome unknown"),
+                (429, b"write capacity exhausted"),
+            ), (key, count, status, body)
+            retries[str(status)] += 1
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+
 def exercise_public_cutover_traffic(
     group, writer, reader, cutover, *, operation="relocation", clients=4, warm_seconds=0
 ):
@@ -475,41 +513,9 @@ def exercise_public_cutover_traffic(
     keys = [f"{operation}-{client}" for client in range(clients)]
 
     def write(key, count, payload, attempts, retries):
-        deadline = time.monotonic() + 35
-        # Every retry retains the same public identity and exact request bytes.
-        # Replaying an increment after a lost acknowledgement must apply once.
-        headers = {
-            "Content-Type": "application/json",
-            "Idempotency-Key": f"{group}:{key}-{count}",
-        }
-        while True:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0, (key, count, retries)
-            attempts.append(time.monotonic_ns())
-            try:
-                status, body = json_request(
-                    batch_url,
-                    "POST",
-                    payload,
-                    headers=headers,
-                    timeout=min(8, remaining),
-                )
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
-                retries["transport"] += 1
-            else:
-                if status == 201:
-                    result = json.loads(body)
-                    assert result["status"] == "committed", result
-                    return result
-                # Cutover can surface a batch conflict. Keep the key if
-                # any earlier attempt had an ambiguous outcome.
-                assert status in (503, 504) or (status, body) in (
-                    (409, b"batch transaction conflicted"),
-                    (409, b"write outcome unknown"),
-                    (429, b"write capacity exhausted"),
-                ), (key, count, status, body)
-                retries[str(status)] += 1
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        return write_identified_batch(
+            batch_url, group, key, count, payload, attempts, retries
+        )
 
     for key in keys:
         result = write(
@@ -4538,13 +4544,14 @@ def assert_public_sql_recovery(
 
 
 SCRATCH_VOLUME_BYTES = 256 * 1024 * 1024
+SNAPSHOT_VOLUME_BYTES = 2 * 1024**3
 # tmpfs can use its remaining blocks directly. Keep room for small control
 # records while leaving less than one of the large fixture WAL writes.
 LINUX_SCRATCH_RESERVE_BYTES = 512 * 1024
 
 
 @contextmanager
-def isolated_full_disk_volume(home):
+def isolated_full_disk_volume(home, *, size_bytes=SCRATCH_VOLUME_BYTES):
     """Mount a bounded scratch filesystem for one voter."""
     root = home.parent
     home.mkdir()
@@ -4555,7 +4562,7 @@ def isolated_full_disk_volume(home):
             "-t",
             "tmpfs",
             "-o",
-            f"size={SCRATCH_VOLUME_BYTES},mode=0700,nodev,nosuid,noexec",
+            f"size={size_bytes},mode=0700,nodev,nosuid,noexec",
             "tmpfs",
             str(home),
         ]
@@ -4567,7 +4574,7 @@ def isolated_full_disk_volume(home):
                 "hdiutil",
                 "create",
                 "-size",
-                f"{SCRATCH_VOLUME_BYTES // (1024 * 1024)}m",
+                f"{size_bytes // (1024 * 1024)}m",
                 "-fs",
                 "APFS",
                 "-volname",
@@ -4603,20 +4610,22 @@ def isolated_full_disk_volume(home):
 
 
 @contextmanager
-def isolate_initialized_store(path, original):
+def isolate_initialized_store(path, original, *, size_bytes=SCRATCH_VOLUME_BYTES):
     # Enrollment already completed. Move the store while the voter is
     # offline, then copy its durable contents to the scratch filesystem.
     path.rename(original)
-    with isolated_full_disk_volume(path):
+    with isolated_full_disk_volume(path, size_bytes=size_bytes):
         assert path.stat().st_dev != original.stat().st_dev
         shutil.copytree(original, path, dirs_exist_ok=True)
         yield
 
 
-def exhaust_scratch_volume(home, *, reserve=0):
+def exhaust_scratch_volume(home, *, reserve=0, size_bytes=SCRATCH_VOLUME_BYTES):
     capacity = shutil.disk_usage(home).total
-    if not home.is_mount() or not 0 < capacity <= SCRATCH_VOLUME_BYTES:
-        raise RuntimeError("Expected a dedicated 256 MiB scratch filesystem")
+    if not home.is_mount() or not 0 < capacity <= size_bytes:
+        raise RuntimeError(
+            f"Expected a dedicated scratch filesystem of at most {size_bytes} bytes"
+        )
     device = home.stat().st_dev
     filler = home / ".antfly-wal-pressure"
     # Reaching ENOSPC with 1 MiB writes alone can leave room for small WAL records.
@@ -4827,6 +4836,8 @@ def assert_initial_placement(
     read_voters=1,
     voter_rejoin=False,
     voter_replacement=None,
+    snapshot_repair_mib=0,
+    snapshot_repair_pressure=False,
     data_voters=3,
     previous_replacement_data_binary=None,
 ):
@@ -6047,21 +6058,25 @@ def assert_initial_placement(
             flush=True,
         )
 
-    def assert_live_voter_snapshot_repair(stores, group):
+    def assert_live_voter_snapshot_repair(stores, group, storage_name):
         donor, witness, *_, lagging = ids
         batch_path = "/db/v1/tables/placed/batch"
         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
 
         def await_selector(voter, checkpoint_kinds):
             home = cluster.root / f"data-{voter}"
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + 60 + snapshot_repair_mib
             while time.monotonic() < deadline:
                 for path in home.rglob("quepaxa-voter-wal.v1"):
                     if f"group-{group}" not in path.parts:
                         continue
                     selection = path.read_bytes()
                     if selection[:4] in checkpoint_kinds:
-                        return selection
+                        generation = (
+                            path.parent / f"quepaxa-wal-{selection[4:20].hex()}"
+                        )
+                        image = generation / "quepaxa-compaction-snapshot.v1"
+                        return selection, image.stat().st_size
                 if processes[voter].poll() is not None:
                     break
                 time.sleep(0.2)
@@ -6081,6 +6096,32 @@ def assert_initial_placement(
         processes[lagging].kill()
         processes[lagging].wait(timeout=15)
 
+        # Generate one batch at a time. Every document is distinct, and none
+        # exists on the receiver's original disk. Recompute the expected bytes
+        # independently of the server after installation.
+        def payload(key):
+            raw = hashlib.shake_256(key.encode()).digest(192 * 1024)
+            return base64.b64encode(raw).decode("ascii")
+
+        retries = Counter()
+        for batch in range(snapshot_repair_mib):
+            keys = [f"snapshot-{batch}-{i}" for i in range(4)]
+            rows = {key: {"payload": payload(key)} for key in keys}
+            receipt = write_identified_batch(
+                writer,
+                group,
+                "snapshot-seed",
+                batch,
+                {"inserts": rows, "sync_level": "write"},
+                [],
+                retries,
+            )
+            assert receipt["inserted"] == len(rows), (batch, receipt)
+            if (batch + 1) % 32 == 0:
+                print(f"Committed {batch + 1} MiB on the surviving voters.", flush=True)
+
+        if retries:
+            print(f"Snapshot seed retries by cause: {dict(retries)}", flush=True)
         headers = {"Idempotency-Key": f"{group}:snapshot-repair-increment"}
         increment = increment_cutover_counter("first")
         status, body = json_request(writer, "POST", increment, headers=headers)
@@ -6100,20 +6141,58 @@ def assert_initial_placement(
         processes[donor].wait(timeout=15)
         start_data(donor, compact_group=group)
         stores = await_data_restarts(stores, (donor,), read_path, 2)
-        donor_selection = await_selector(donor, (b"QWG1", b"QWG3"))
+        donor_selection, donor_size = await_selector(donor, (b"QWG1", b"QWG3"))
 
         # Only the compacted donor can supply the missing snapshot. A full
         # data quorum returns after this live process selects the new image.
         for voter in ids[1:-1]:
             processes[voter].kill()
             processes[voter].wait(timeout=15)
+        filler = None
+        if snapshot_repair_pressure:
+            # Keep staging and the live DB on the same device for atomic
+            # generation exchange. Leave room for the WAL and selector but
+            # less than the 1 GiB index reserve.
+            group_home = cluster.root / f"data-{lagging}/data/replicas/group-{group}"
+            fault_resources.enter_context(
+                isolate_initialized_store(
+                    group_home,
+                    cluster.root / "group-before-mount",
+                    size_bytes=SNAPSHOT_VOLUME_BYTES,
+                )
+            )
+            filler = exhaust_scratch_volume(
+                group_home, reserve=768 * 1024**2, size_bytes=SNAPSHOT_VOLUME_BYTES
+            )
         start_data(lagging)
         stores = await_data_restarts(stores, (lagging,))
         receiver_pid = processes[lagging].pid
-        installed = await_selector(lagging, (b"QWG2",))
+        installed, installed_size = await_selector(lagging, (b"QWG2",))
         assert installed[60:100] == donor_selection[60:100]
+        assert installed_size == donor_size > 0, (installed_size, donor_size)
+        print(f"Installed a {installed_size}-byte native snapshot.", flush=True)
         assert processes[lagging].pid == receiver_pid
         assert processes[lagging].poll() is None
+
+        if filler is not None:
+            marker = f"QuePaxa replica open deferred group_id={group} err=RaftApplyWriterUnavailable"
+            deadline = time.monotonic() + 60
+            while marker not in logs[lagging].read_text(errors="replace"):
+                assert processes[lagging].poll() is None, (
+                    "receiver exited during repair"
+                )
+                assert time.monotonic() < deadline, (
+                    "receiver did not report capacity denial"
+                )
+                time.sleep(0.2)
+            assert "err=CapacityUnavailable" in logs[lagging].read_text(
+                errors="replace"
+            )
+            restore_scratch_volume_space(filler)
+            print(
+                "Released receiver capacity after index admission was deferred.",
+                flush=True,
+            )
 
         start_data(witness)
         stores = await_data_restarts(stores, (witness,), read_path, 2)
@@ -6139,6 +6218,37 @@ def assert_initial_placement(
         for voter in (lagging, donor):
             assert_mixed_document(
                 stores[voter]["api_url"], "first", 3, False, cold=True
+            )
+        assert processes[lagging].pid == receiver_pid
+        assert processes[lagging].poll() is None
+        if snapshot_repair_mib:
+            processes[lagging].kill()
+            processes[lagging].wait(timeout=15)
+            start_data(lagging)
+            stores = await_data_restarts(stores, (lagging,), read_path, 3)
+            # A public lookup may route to the donor. Require the repaired
+            # voter's own projection to supply every byte after reopening.
+            base = (
+                stores[lagging]["api_url"]
+                + f"/internal/v1/groups/{group}/tables/{quote(storage_name, safe='')}/documents/"
+            )
+            for batch in range(snapshot_repair_mib):
+                for i in range(4):
+                    key = f"snapshot-{batch}-{i}"
+                    status, body = json_request(
+                        base + key + "?consistency=read_index",
+                        "GET",
+                        headers={
+                            "X-Antfly-Trusted-Principal": service_token(
+                                cluster.credentials
+                            )
+                        },
+                    )
+                    assert status == 200, (key, status, body[:512])
+                    assert json.loads(body)["payload"] == payload(key), key
+            print(
+                f"Verified {snapshot_repair_mib * 4} documents after cold restart.",
+                flush=True,
             )
         print(
             "A running data voter selected the donor checkpoint, recovered the original receipt, and committed a fresh write.",
@@ -9673,7 +9783,10 @@ def assert_initial_placement(
                             if voter_replacement in ("automatic", "outage"):
                                 assert_five_voter_replacement(stores, intents)
                             elif voter_replacement == "live-snapshot-repair":
-                                assert_live_voter_snapshot_repair(stores, shard)
+                                (table,) = last["tables"]
+                                assert_live_voter_snapshot_repair(
+                                    stores, shard, table["name"]
+                                )
                             else:
                                 assert_five_voter_data(stores, shard)
                             return intents
@@ -11117,6 +11230,8 @@ def exercise_placed(
     sql_fk_partition=False,
     sql_session=False,
     voter_replacement=None,
+    snapshot_repair_mib=0,
+    snapshot_repair_pressure=False,
     previous_replacement_metadata_binary=None,
     mixed_metadata_crash=False,
     **workload,
@@ -11178,6 +11293,8 @@ def exercise_placed(
             sql_fk_partition=sql_fk_partition,
             sql_session=sql_session,
             voter_replacement=voter_replacement,
+            snapshot_repair_mib=snapshot_repair_mib,
+            snapshot_repair_pressure=snapshot_repair_pressure,
             mixed_catalog_crash=crash_catalog_writer if mixed_metadata_crash else None,
             **workload,
         )
@@ -11795,6 +11912,17 @@ if __name__ == "__main__":
         const="root-loss",
         help="Replace one reserved successor root after sealing and recover with the other two",
     )
+    parser.add_argument(
+        "--snapshot-repair-pressure",
+        action="store_true",
+        help="Block index rebuild on an isolated receiver filesystem, then release space",
+    )
+    parser.add_argument(
+        "--snapshot-repair-mib",
+        type=int,
+        default=0,
+        help="Write and verify this many MiB of document fields during live voter snapshot repair",
+    )
     qualification.add_argument(
         "--live-voter-snapshot-repair",
         dest="voter_replacement",
@@ -12122,6 +12250,20 @@ if __name__ == "__main__":
         help="Sample data and metadata voter CPU and RSS during --mixed-rows (requires psutil)",
     )
     args = parser.parse_args()
+    if args.snapshot_repair_pressure and (
+        sys.platform not in ("darwin", "linux")
+        or args.root is None
+        or not 1 <= args.snapshot_repair_mib <= 32
+    ):
+        parser.error(
+            "--snapshot-repair-pressure requires macOS or Linux, an empty --root and --snapshot-repair-mib between 1 and 32"
+        )
+    if args.snapshot_repair_mib < 0 or (
+        args.snapshot_repair_mib and args.voter_replacement != "live-snapshot-repair"
+    ):
+        parser.error(
+            "--snapshot-repair-mib requires a nonnegative size and --live-voter-snapshot-repair"
+        )
     if args.mixed_resources and not args.mixed_rows:
         parser.error("--mixed-resources requires --mixed-rows")
     if (args.native_fk_image_loss or args.native_fk_store_loss) and not args.sql_temp:
@@ -12491,6 +12633,8 @@ if __name__ == "__main__":
                 read_concurrency=args.mixed_read_concurrency,
                 read_voters=args.mixed_read_voters,
                 voter_rejoin=args.voter_rejoin,
+                snapshot_repair_mib=args.snapshot_repair_mib,
+                snapshot_repair_pressure=args.snapshot_repair_pressure,
                 voter_replacement=five_voter_modes.get(
                     args.voter_replacement, args.voter_replacement
                 ),

@@ -1822,6 +1822,32 @@ that donor reachable. It checks the published checkpoint and verifies
 that the same data process recovers the original receipt and commits a
 fresh write once a quorum is available.
 
+Add `--snapshot-repair-mib N` to write N MiB of distinct document fields
+while the receiver is offline. Each batch has its own idempotency key.
+The fixture compares the selected snapshot sizes and anchors, checks a
+lost-reply retry and a fresh write, then restarts the repaired voter. It
+checks every document directly on that voter's group endpoint using the
+physical table name. A gateway could otherwise read from the donor.
+
+On macOS or Linux, use an empty root and `--snapshot-repair-pressure` with
+1–32 MiB of fields to test an index build denied by the disk reserve.
+The fixture mounts an isolated 2 GiB filesystem for the receiver group.
+Linux requires permission to mount tmpfs. The example uses a stripped
+combined executable.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly \
+  --data-binary zig-out/bin/antfly --metadata-backend quepaxa --data-backend quepaxa \
+  --live-voter-snapshot-repair --snapshot-repair-mib 8 --snapshot-repair-pressure \
+  --root .zig-cache/receiver-capacity
+```
+
+The macOS arm64 stripped Debug run installed an 8,424,263-byte snapshot.
+The default full-text index could not load below its disk reserve. The
+receiver deferred the mount, recovered in the same process when space
+returned and verified all 32 documents after a cold restart. The original
+build had exited during the same capacity denial.
+
 Use `--mounted-compaction` with the same binaries to exercise
 `--quepaxa-compact-group` on a serving data voter. The scenario inserts 128
 distinct documents with 8 KiB of generated payload each, stops a peer, and
