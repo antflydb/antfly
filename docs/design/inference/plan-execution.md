@@ -1913,16 +1913,33 @@ What changed to get here:
   Max with Qwen3-0.6B, four sequential 64-token server requests take 1.32 s
   instead of 16.8 s, and four concurrent ones 1.30 s instead of 19.3 s, with
   the same text; one 64-token request takes 0.35 s against 4.3 s. With
-  `ANTFLY_INFERENCE_PLANNED_BATCH=1`, concurrent Metal requests for a model
-  a planned step serves are admitted together: setup, steps and cleanup take
+  planned batching (`ANTFLY_INFERENCE_PLANNED_BATCH=0` turns it off),
+  concurrent Metal requests for a model a planned step serves are admitted
+  together: setup, steps and cleanup take
   the model's step lane, and the scheduler hands several sequences' decode
   steps to one planned forward (`planned_batch.zig`). They share one
   session-owned `MetalCompute` (`getCoordinatedMetalComputeBackend`). A
   request-built compute holds the shared provider for its life, so before
   this the second concurrent request failed with `QueueFull`. It stays
   alive between requests, and an ordinary request retires it while it is
-  idle. The four concurrent requests give the same text in 3.07 s, slower
-  than turn-taking planned steps, so the switch stays off. On CUDA the same
+  idle. A batched step first ran slower than turn-taking (3.1 s against
+  1.6 s for four 85-token requests): its two to four rows fell to the
+  multi-row K-quant matrix kernels, 108 us a Q4_K projection against 8.6 us
+  for the row GEMV one row takes. On Metal the row GEMV description's grid
+  now carries the input row on its second axis, so up to
+  `row_gemv.batch_rows_max` (8) rows are one launch and each row gets the
+  bits it gets alone; a vocabulary head the row grid does not take runs as
+  one single-row launch a row. With the same text in every mode on an M4
+  Max:
+
+  | Concurrent requests | Turn-taking | Batched before | Batched |
+  | --- | --- | --- | --- |
+  | 1 | 0.34 s | 0.33 s | 0.33 s |
+  | 4 | 1.30–1.32 s | 2.82–2.89 s | 0.95–0.98 s |
+  | 8 | 2.60–2.63 s | 5.64–5.71 s | 1.92–1.94 s |
+
+  Planned batching is therefore on by default on Metal. A step still
+  launches attention once a sequence and takes at most four requests. On CUDA the same
   admission failed concurrent requests with `InvalidBatchDecodeState`, so
   CUDA keeps its cooperative path.
 - **Requests after the first.** The pipeline keeps its plain-KV step

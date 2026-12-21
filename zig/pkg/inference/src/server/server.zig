@@ -19239,15 +19239,15 @@ pub const Node = struct {
         // Metal: admission is shared, setup, steps and cleanup take
         // the model's step lane, and the scheduler hands decode steps of
         // several sequences to one planned forward (`planned_batch.zig`).
-        // Opt-in (ANTFLY_INFERENCE_PLANNED_BATCH=1); exclusive requests
-        // otherwise. On CUDA the scheduled step fails concurrent requests
+        // ANTFLY_INFERENCE_PLANNED_BATCH=0 restores exclusive requests.
+        // On CUDA the scheduled step fails concurrent requests
         // with InvalidBatchDecodeState, so CUDA keeps its cooperative path.
         const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and backend_kind == .metal and
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
             effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
             !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
             @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", false);
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", true);
         const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });
