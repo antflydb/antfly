@@ -429,6 +429,15 @@ pub const Codec = struct {
 /// sum over dimensions of code level * query, for byte-aligned widths
 /// (2, 4, 8 bits), 16 code bytes per step.
 fn phasedDot(code: []const u8, phase: []const f32, bits: u8) f32 {
+    // prepare only constructs query phases for byte-aligned widths. Dispatch
+    // once per row so every SIMD shift and phase offset has a fixed width.
+    return switch (bits) {
+        inline 2, 4, 8 => |width| phasedDotWidth(code, phase, width),
+        else => unreachable,
+    };
+}
+
+fn phasedDotWidth(code: []const u8, phase: []const f32, comptime bits: u8) f32 {
     const lanes = 16;
     const V8 = @Vector(lanes, u8);
     const VF = @Vector(lanes, f32);
@@ -439,8 +448,7 @@ fn phasedDot(code: []const u8, phase: []const f32, bits: u8) f32 {
     var j: usize = 0;
     while (j + lanes <= nb) : (j += lanes) {
         const bytes: V8 = code[j..][0..lanes].*;
-        var t: usize = 0;
-        while (t < per_byte) : (t += 1) {
+        inline for (0..per_byte) |t| {
             const shift: @Vector(lanes, u3) = @splat(@intCast(t * bits));
             const levels = (bytes >> shift) & @as(V8, @splat(mask));
             const qv: VF = phase[t * nb + j ..][0..lanes].*;
@@ -449,8 +457,7 @@ fn phasedDot(code: []const u8, phase: []const f32, bits: u8) f32 {
     }
     var total = @reduce(.Add, acc);
     while (j < nb) : (j += 1) {
-        var t: usize = 0;
-        while (t < per_byte) : (t += 1) {
+        inline for (0..per_byte) |t| {
             const level: u8 = (code[j] >> @intCast(t * bits)) & mask;
             total += @as(f32, @floatFromInt(level)) * phase[t * nb + j];
         }
@@ -570,6 +577,41 @@ test "rabitq_ex: more bits estimate distances more accurately, bounds mostly hol
         prev_err = mean_err;
         try testing.expect(within * 100 >= n * 70);
         if (bits >= 4) try testing.expect(recon_err / n < 0.05);
+    }
+}
+
+test "rabitq_ex: specialized phases preserve lane accumulation and scalar tails bit for bit" {
+    var prng = std.Random.DefaultPrng.init(403);
+    const rand = prng.random();
+    var bytes: [1536]u8 = undefined;
+    rand.bytes(&bytes);
+    var phases: [1536]f32 = undefined;
+    for (&phases) |*v| v.* = rand.float(f32) - 0.5;
+    for ([_]u8{ 2, 4, 8 }) |bits| {
+        const levels_per_byte = 8 / @as(usize, bits);
+        for ([_]usize{ 1, 15, 16, 17, 31, 32, 33, 192, 384 }) |len| {
+            const code = bytes[0..len];
+            const phase = phases[0 .. len * levels_per_byte];
+            // Decode independently, in the original block/phase/lane order.
+            var lanes: [16]f32 = @splat(0);
+            var j: usize = 0;
+            while (j + 16 <= len) : (j += 16) {
+                for (0..levels_per_byte) |t| {
+                    for (0..16) |lane| {
+                        const level = getBits(code, (j + lane) * 8 + t * bits, bits);
+                        lanes[lane] += @as(f32, @floatFromInt(level)) * phase[t * len + j + lane];
+                    }
+                }
+            }
+            var expected = @reduce(.Add, @as(@Vector(16, f32), lanes));
+            while (j < len) : (j += 1) {
+                for (0..levels_per_byte) |t| {
+                    const level = getBits(code, j * 8 + t * bits, bits);
+                    expected += @as(f32, @floatFromInt(level)) * phase[t * len + j];
+                }
+            }
+            try testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(phasedDot(code, phase, bits))));
+        }
     }
 }
 
