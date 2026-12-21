@@ -72,6 +72,52 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     }
 }
 
+test "QuePaxa HTTP session compare marks only the matching proposal and preserves read failure evidence" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Driver = adapter.TestDriver;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/sessions", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const source = adapter.adminSource(&first);
+    const call = source.vtable.system_catalog.?;
+    const bytes = try Driver.sessionRecord.encode(tmp, .{ .changes = &.{.{ .key = "session", .expected = null, .value = "new" }} });
+    const compare: Driver.catalogCall = .{ .transaction_session_compare = .{
+        .identity = .{ .group = group, .incarnation = @splat('4') },
+        .frame = try Driver.sessionWire.encodeBytes(tmp, bytes),
+    } };
+    var submitted = false;
+    const request: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, request, compare));
+    try std.testing.expect(!submitted);
+    for (&cluster.peers) |*peer| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = antfly.metadata.topology_protocol.transaction_sessions_version;
+    }
+    try std.testing.expectEqualStrings("true", try call(source.ptr, tmp, request, compare));
+    try std.testing.expect(submitted);
+    submitted = false;
+    try std.testing.expectEqualStrings("false", try call(source.ptr, tmp, request, compare));
+    try std.testing.expect(!submitted);
+
+    cluster.stop(1);
+    cluster.stop(2);
+    first.max_rounds = 2;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, request, compare));
+    try std.testing.expect(!submitted);
+}
+
 test "QuePaxa HTTP named-type retry uses its catalog journal after voter recovery" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

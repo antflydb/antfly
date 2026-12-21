@@ -6778,6 +6778,21 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     var submitted = false;
     try std.testing.expectError(error.NotLeader, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
     try std.testing.expect(!submitted);
+    // Only the owner outcome distinguishes a failed compare read from a
+    // lost post-proposal observation with the very same HTTP status and body.
+    _ = client.withSettingAuthority("session-test-secret", "session-test");
+    const compare: @import("../system_catalog/server_call.zig").Call = .{ .transaction_session_compare = .{
+        .identity = .{ .group = 1, .incarnation = @splat('1') },
+        .frame = "c2Vzc2lvbg",
+    } };
+    fixture.body = @errorName(error.MetadataSnapshotUnavailable);
+    try std.testing.expectError(error.NotLeader, client.forwardSystemCatalogObserved("http://owner", compare, forwarding, true, &submitted));
+    try std.testing.expect(!submitted);
+    fixture.outcome = routes.Routes.raft_mutation_outcome_unknown;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", compare, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+    submitted = false;
+    fixture.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
     fixture.status = system_catalog.httpStatus(error.ConstraintRetirementRequired);
     try std.testing.expectEqual(@as(u16, 409), fixture.status);
     fixture.body = "ConstraintRetirementRequired";

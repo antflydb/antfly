@@ -151,6 +151,9 @@ fn transactionSessionCall(svc: *service.MetadataHttpService, a: std.mem.Allocato
             const rejected = try a.dupe(u8, "false");
             errdefer a.free(rejected);
             var submitted = false;
+            // The read and decoder enrollment above cannot mutate the session.
+            // Preserve the Raft admission evidence even if result lookup fails.
+            defer if (submitted) request.markSQLSubmission();
             const applied = svc.proposeSessionCommandObserved(frame, term, &submitted, request) catch |err|
                 return if (submitted) error.MetadataMutationOutcomeUnknown else err;
             a.free(if (applied) rejected else accepted);
@@ -9871,6 +9874,7 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
             if (fixture.mode != .preflight) context.markSQLSubmission();
             if (fixture.mode == .not_applied) return error.MetadataMutationNotApplied;
+            if (fixture.mode == .preflight) return error.MetadataSnapshotUnavailable;
             return error.DeadlineExceeded;
         }
     };
@@ -9881,6 +9885,7 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
     const issuer = "sql-submission-fixture";
     var server = MetadataHttpServer.init(a, .{ .setting_authority_secret = secret, .setting_authority_issuer = issuer }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog } });
     const calls = [_]Call{
+        .{ .transaction_session_compare = .{ .identity = .{ .group = 1, .incarnation = @splat('1') }, .frame = "c2Vzc2lvbg" } },
         .{ .mutate = .{ .mutation = .{ .action = .create, .kind = .database, .name = "submission" } } },
         .{ .sql_type_mutate = .{
             .admission = .{ .nonce = @splat(1), .head = 0 },

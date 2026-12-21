@@ -83,6 +83,8 @@ fn retryUnapplied(
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const retry = retryUnapplied;
+    pub const sessionRecord = @import("transaction_session_record.zig");
+    pub const sessionWire = transaction_sessions;
     pub const notifications = @import("../system_catalog/sql_notifications.zig");
     pub const notificationCursor = notification_maintenance.Cursor;
     pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
@@ -604,7 +606,11 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
-                return self.proposeTransitionCommandWithReceiptObserved(command, null);
+                // A failed quorum compare is safe to rediscover. Once the
+                // matching session change reaches proposal, a lost reply is
+                // ambiguous unless the slot proves another command won.
+                const submitted = if (command == .apply_transaction_sessions) self.request.sql_completion_submission else null;
+                return self.proposeTransitionCommandWithReceiptObserved(command, submitted);
             }
 
             pub fn proposeTransitionCommandWithReceiptObserved(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {
