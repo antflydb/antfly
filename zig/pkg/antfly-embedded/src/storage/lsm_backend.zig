@@ -691,7 +691,7 @@ pub const Backend = struct {
     pub var test_deep_mutable_snapshots: bool = false;
     /// One-shot commit fault for outcome-classification tests.
     pub const TestCommitFault = struct {
-        at: enum { reserve_rotation, before_wal_append, after_wal_append, after_publish },
+        at: enum { reserve_rotation, before_immutable_build, before_wal_append, after_wal_append, after_publish },
         err: anyerror,
     };
     pub var test_commit_fault: if (builtin.is_test) ?TestCommitFault else void = if (builtin.is_test) null else {};
@@ -1661,6 +1661,7 @@ pub const Backend = struct {
     // A memory waiter only requests rotation of the current WAL-backed
     // generation. Rotation by any other path satisfies this request.
     mutable_relief_requested: bool = false,
+    relief_retry_at_ns: u64 = 0,
     // Cached score used by best-effort maintenance scheduling and metrics.
     // A value of 1 can still mean "known debt, exact score not refreshed yet".
     cached_maintenance_hint: CounterU64 = .init(1),
@@ -2977,6 +2978,9 @@ pub const Backend = struct {
         // The pre-WAL path already identified concrete debt. Keep run
         // overlap scoring and plan selection on the worker.
         if (self.admissionWorkPending() and self.background_executor.canRunDetached()) {
+            // The runtime probe already owns the next attempt. Rejected
+            // writers must not fill the queue with premature retries.
+            if (self.reliefRetryDelay() != 0 and self.background_executor.probe_runtime != null) return;
             if (self.maintenance_job_in_flight) {
                 self.admission_wake_during_turn = true;
                 return;
@@ -3510,7 +3514,7 @@ pub const Backend = struct {
         if (!self.manifest_checkpoint_build_in_flight and self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue()) {
             return try self.manifest_journal.runCheckpoint(self);
         }
-        if (self.wal_checkpoint_pending and self.walCheckpointRetryDueLocked()) {
+        if (self.wal_checkpoint_pending and self.reliefRetryDelay() == 0 and self.walCheckpointRetryDueLocked()) {
             if (try self.runWalPressureMaintenanceStepLocked()) return true;
         }
         self.maintenance_io_budget_remaining = if (self.options.background_io_budget_bytes > 0)
@@ -3518,14 +3522,27 @@ pub const Backend = struct {
         else
             null;
         defer self.maintenance_io_budget_remaining = null;
-        if (self.mutable_relief_requested and !self.manifestReliefBusy()) {
-            self.mutable_relief_requested = false;
-            if (self.mutable.entryCount() != 0) {
-                try self.rotateMutableToImmutable();
+        // Retry a failed immutable prefix before rotating newer writes.
+        // Independent cleanup and compaction remain runnable during backoff.
+        if (self.relief_retry_at_ns != 0 and self.reliefRetryDelay() == 0 and !self.manifestReliefBusy()) {
+            self.relief_retry_at_ns = 0;
+            if (self.activeImmutableMemtableCount() != 0 and self.immutable_flush_debt != 0)
                 return self.flushMaintenanceWindow(true, false);
-            }
         }
-        if (self.manifest_relief_credit != null and !self.manifestReliefBusy()) {
+        if (self.mutable_relief_requested and !self.manifestReliefBusy() and self.reliefRetryDelay() == 0) {
+            if (self.mutable.entryCount() != 0) {
+                // Only successful transfer consumes the request. An idle
+                // writer may never return to schedule another turn.
+                self.rotateMutableToImmutable() catch |err| {
+                    self.deferReliefRetryLocked();
+                    return err;
+                };
+            }
+            self.mutable_relief_requested = false;
+            if (self.activeImmutableMemtableCount() != 0)
+                return self.flushMaintenanceWindow(true, false);
+        }
+        if (self.manifest_relief_credit != null and !self.manifestReliefBusy() and self.reliefRetryDelay() == 0) {
             if (try self.relieveManifestCredit()) return true;
         }
         // Reconciliation has its own fair lane. An unknown SST never means
@@ -3541,7 +3558,7 @@ pub const Backend = struct {
         // This prevents the import from reaching hard L0 pressure and then
         // repeatedly rewriting its entire overlapping lower-level base.
         if (self.bulkIngestActive()) {
-            if (self.immutablePressureFlushDue() and try self.flushMaintenanceWindow(true, false)) return true;
+            if (self.reliefRetryDelay() == 0 and self.immutablePressureFlushDue() and try self.flushMaintenanceWindow(true, false)) return true;
             if (!self.bulkTieredL0MaintenanceDueLocked() or self.optionalMaintenanceDeferredLocked())
                 return bulk_retired or (self.tombstoneReconcileDelayLocked() orelse 1) == 0;
             const compacted = try compaction_mod.compactBulkL0TierScheduledBeforeSequence(
@@ -3578,11 +3595,11 @@ pub const Backend = struct {
             mutable_size_flush_required or
             mutable_wal_flush_required;
         const immutable_flush_required = self.shouldFlushImmutableForIdleLocked() or self.immutablePressureFlushDue();
-        if (mutable_flush_required) {
+        if (mutable_flush_required and self.reliefRetryDelay() == 0) {
             try self.rotateMutableToImmutable();
         }
         var flushed = false;
-        if (self.activeImmutableMemtableCount() > 0) {
+        if (self.activeImmutableMemtableCount() > 0 and self.reliefRetryDelay() == 0) {
             // A size boundary ends one mutable generation, not the configured
             // durable publication window. Keep that WAL-backed epoch visible
             // in the immutable queue so adjacent generations can share one
@@ -4641,7 +4658,9 @@ pub const Backend = struct {
     }
 
     fn workerOwnsOrderedFlush(self: *const Backend) bool {
-        return self.root_dir != null and self.options.wal_enabled and !self.options.foreground_soft_compaction and
+        // The foreground compaction preference applies to ordinary writes.
+        // A durable ordered writer delegates even count-based rotation.
+        return self.root_dir != null and self.options.wal_enabled and
             (self.options.maintenance_waker != null or self.background_executor.canRunDetached());
     }
 
@@ -4724,21 +4743,7 @@ pub const Backend = struct {
                 wal_mod.encodedStateRecordLen(incoming)
             else
                 wal_mod.encodedStateRecordLen(bulk));
-            if (self.options.wal_hard_limit_bytes != 0 and encoded > self.options.wal_hard_limit_bytes) {
-                self.write_stats.wal_pressure_rejections +|= 1;
-                return error.WalRecordTooLarge;
-            }
-            if (try self.snapshotWalRetentionForPressureLocked()) |retention| {
-                if (self.walRetentionWouldExceedHardAfterAppend(retention, encoded)) {
-                    self.wal_pressure_blocked = true;
-                    if (self.activeImmutableMemtableCount() != 0) {
-                        self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
-                        self.scheduleImmutableFlushJob();
-                    }
-                    self.scheduleWalCheckpointRetryLocked(.hard_pressure, false);
-                    return error.WriterLocked;
-                }
-            }
+            try self.prepareWalAppendForPressureLocked(encoded, true);
         }
         if (!self.workerOwnsOrderedFlush()) return;
         // Ordered application cannot compact synchronously. Respect explicit
@@ -5458,7 +5463,7 @@ pub const Backend = struct {
     }
 
     fn scheduleImmutableFlushJob(self: *Backend) void {
-        if (self.activeImmutableMemtableCount() == 0) return;
+        if (self.activeImmutableMemtableCount() == 0 or self.reliefRetryDelay() != 0) return;
         if (self.closing.load(.acquire)) return;
         // A partial window is already durable in the WAL and query-visible in
         // the immutable queue. Do not launch a force-draining job for it: the
@@ -5487,10 +5492,16 @@ pub const Backend = struct {
         defer self.mu.unlock();
         const executor = self.background_executor;
         const runtime = executor.probe_runtime orelse return;
-        runtime.disarmOwnerMaintenanceProbe(executor.owner_id);
-        if (self.closing.load(.acquire) or self.optional_merge_stopping.load(.acquire)) return;
+        if (self.closing.load(.acquire) or self.optional_merge_stopping.load(.acquire)) {
+            runtime.disarmOwnerMaintenanceProbe(executor.owner_id);
+            return;
+        }
+        // Backoff must not suppress an independent refused flush.
+        const pending = self.relief_retry_at_ns != 0;
+        const ready = pending and self.reliefRetryDelay() == 0 and !self.maintenance_job_in_flight and !self.manifestReliefBusy();
+        if (!pending) runtime.disarmOwnerMaintenanceProbe(executor.owner_id);
         if (self.retry_flush_submit) self.submitTurnLocked(.flush);
-        if (self.retry_maintenance_submit) self.submitTurnLocked(.maintenance);
+        if (self.retry_maintenance_submit or ready) self.submitTurnLocked(.maintenance);
     }
 
     fn submitTurnLocked(self: *Backend, comptime turn: MaintenanceTurn) void {
@@ -5631,13 +5642,22 @@ pub const Backend = struct {
     // before the build drops mu. Detached workers must never install their
     // private budget on the backend across that unlock.
     fn flushMaintenanceWindow(self: *Backend, force: bool, detached: bool) !bool {
-        if (self.immutable_flush_build_in_flight) return false;
+        if (self.immutable_flush_build_in_flight or self.reliefRetryDelay() != 0) return false;
         const target = self.immutableFlushWindowCount(force);
         if (target == 0) return false;
+        // The build can fail after rotation and before any durable output.
+        // A strict budget refusal returns false and never arms this retry.
+        errdefer if (self.workerOwnsOrderedFlush() and self.activeImmutableMemtableCount() != 0) {
+            self.immutable_flush_debt = @max(self.immutable_flush_debt, @min(target, self.activeImmutableMemtableCount()));
+            self.deferReliefRetryLocked();
+        };
+        // An external scheduler and a private detached lane have different
+        // budget ledgers but both must yield before compaction.
+        const worker_turn = detached or self.workerOwnsOrderedFlush();
         const configured = self.options.background_io_budget_bytes;
         const remaining = if (detached) configured else self.maintenance_io_budget_remaining orelse
-            return self.flushImmutablePrefix(target, false, detached);
-        if (configured == 0) return self.flushImmutablePrefix(target, false, detached);
+            return self.flushImmutablePrefix(target, false, worker_turn);
+        if (configured == 0) return self.flushImmutablePrefix(target, false, worker_turn);
         var count: usize = 0;
         var bytes: u64 = 0;
         for (self.activeImmutableMemtables()[0..target]) |state| {
@@ -5655,7 +5675,7 @@ pub const Backend = struct {
             self.background_io_reserved_bytes +|= bytes;
             if (bytes > configured) self.background_io_oversized_jobs +|= 1;
         } else self.reserveMaintenanceIoBudgetAssumeAdmitted(bytes);
-        return self.flushImmutablePrefix(count, false, detached);
+        return self.flushImmutablePrefix(count, false, worker_turn);
     }
 
     fn flushOldestImmutableMemtable(self: *Backend) !bool {
@@ -5677,8 +5697,9 @@ pub const Backend = struct {
         return self.flushImmutablePrefix(@min(1, self.activeImmutableMemtableCount()), true, false);
     }
 
-    fn flushImmutablePrefix(self: *Backend, window_count: usize, charge_maintenance: bool, detached: bool) !bool {
+    fn flushImmutablePrefix(self: *Backend, window_count: usize, charge_maintenance: bool, worker_turn: bool) !bool {
         if (window_count == 0) return false;
+        try takeTestCommitFault(.before_immutable_build);
         const state = self.immutable_memtables.items[self.immutable_head];
         var estimated_io_bytes: u64 = 0;
         for (self.activeImmutableMemtables()[0..window_count]) |window_state| {
@@ -5686,7 +5707,7 @@ pub const Backend = struct {
         }
         if (charge_maintenance and !self.tryReserveMaintenanceIoBudget(estimated_io_bytes)) return false;
         if (self.root_dir != null and self.storage != null) {
-            return try self.flushOldestImmutableMemtableUnlockedBuild(window_count, detached);
+            return try self.flushOldestImmutableMemtableUnlockedBuild(window_count, worker_turn);
         }
         const start_ns = self.writeStatsNowNs();
         const input_entries = state.entryCount();
@@ -5719,13 +5740,13 @@ pub const Backend = struct {
 
         if (self.bulkIngestActive()) {
             self.markManifestDirty();
-            if (self.writePressureDuringBulkIngestEnabled()) {
+            if (!worker_turn and self.writePressureDuringBulkIngestEnabled()) {
                 try self.enforceWritePressure();
             }
             return true;
         }
-        try self.enforceWritePressure();
-        if (self.options.foreground_soft_compaction) {
+        if (!worker_turn) try self.enforceWritePressure();
+        if (!worker_turn and self.options.foreground_soft_compaction) {
             try self.maybeCompactRuns();
         }
         if (self.root_dir != null) {
@@ -5734,7 +5755,7 @@ pub const Backend = struct {
         return true;
     }
 
-    fn flushOldestImmutableMemtableUnlockedBuild(self: *Backend, window_count: usize, detached: bool) !bool {
+    fn flushOldestImmutableMemtableUnlockedBuild(self: *Backend, window_count: usize, worker_turn: bool) !bool {
         if (self.activeImmutableMemtableCount() == 0) return false;
         if (self.immutable_flush_build_in_flight) return false;
         std.debug.assert(window_count > 0 and window_count <= self.activeImmutableMemtableCount());
@@ -5839,17 +5860,17 @@ pub const Backend = struct {
         if (self.immutable_flush_debt != 0 and !self.immutable_flush_job_in_flight) self.scheduleImmutableFlushJob();
         if (self.bulkIngestActive()) {
             self.markManifestDirty();
-            if (self.writePressureDuringBulkIngestEnabled()) {
+            if (!worker_turn and self.writePressureDuringBulkIngestEnabled()) {
                 try self.enforceWritePressure();
             }
             return true;
         }
         @import("db/write_stall_trace.zig").sourcePhase("lsm_window_pressure");
-        // A detached flush has already installed its run. A hard L0 cap
+        // A worker flush has already installed its run. A hard L0 cap
         // must gate new admissions, never suppress the durable manifest
         // for this generation. Schedule compaction as its own worker turn.
-        if (!detached) try self.enforceWritePressure();
-        if (self.options.foreground_soft_compaction) {
+        if (!worker_turn) try self.enforceWritePressure();
+        if (!worker_turn and self.options.foreground_soft_compaction) {
             try self.maybeCompactRuns();
         }
         @import("db/write_stall_trace.zig").sourcePhase("lsm_window_manifest");
@@ -6485,7 +6506,7 @@ pub const Backend = struct {
     }
 
     fn admissionWorkPending(self: *const Backend) bool {
-        return self.manifest_relief_credit != null or self.mutable_relief_requested;
+        return self.manifest_relief_credit != null or self.mutable_relief_requested or self.relief_retry_at_ns != 0;
     }
 
     fn manifestReliefBusy(self: *const Backend) bool {
@@ -6671,7 +6692,7 @@ pub const Backend = struct {
         const encoded_bytes: u64 = @intCast(wal_mod.encodedStateRecordLen(state));
         const trace = @import("db/write_stall_trace.zig");
         trace.sourcePhase("lsm_wal_pressure");
-        if (wal_enabled) try self.prepareWalAppendForPressureLocked(encoded_bytes);
+        if (wal_enabled) try self.prepareWalAppendForPressureLocked(encoded_bytes, ordered and self.workerOwnsOrderedFlush());
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         var charged = false;
         errdefer if (charged) self.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -6682,7 +6703,7 @@ pub const Backend = struct {
                 trace.sourcePhase("lsm_candidate");
                 candidate.* = try self.mutable.preparePublication(self.allocator, state);
                 const cap = self.options.max_deferred_immutable_bytes;
-                if (ordered and cap != 0 and self.workerOwnsOrderedFlush() and self.shouldDeferCommitFlush()) {
+                if (ordered and cap != 0 and self.workerOwnsOrderedFlush()) {
                     // The prepared root includes replacements, shared payloads
                     // and allocator slack. A sum of input sizes cannot tell
                     // whether this successor can fit in the deferred queue.
@@ -8697,7 +8718,7 @@ pub const Backend = struct {
         if (!self.wal_checkpoint_pending) return null;
         if (self.wal_checkpoint_retry_reason != .checkpoint_failure and
             !self.walRetentionPressureEnabled()) return null;
-        const delay_ns = self.walCheckpointRetryRemainingNsLocked();
+        const delay_ns = @max(self.reliefRetryDelay(), self.walCheckpointRetryRemainingNsLocked());
         if (delay_ns == 0) self.cached_maintenance_hint.store(1, .release);
         return delay_ns;
     }
@@ -8809,7 +8830,7 @@ pub const Backend = struct {
         self.write_stats.wal_pressure_ns +|= self.writeStatsElapsedNs(start_ns);
     }
 
-    fn prepareWalAppendForPressureLocked(self: *Backend, incoming_bytes: u64) !void {
+    fn prepareWalAppendForPressureLocked(self: *Backend, incoming_bytes: u64, yieldable: bool) !void {
         if (!self.walRetentionPressureEnabled()) return;
         if (self.options.wal_hard_limit_bytes > 0 and incoming_bytes > self.options.wal_hard_limit_bytes) {
             self.write_stats.wal_pressure_rejections +|= 1;
@@ -8822,6 +8843,15 @@ pub const Backend = struct {
             return;
         }
 
+        if (yieldable) {
+            self.wal_pressure_blocked = true;
+            if (self.activeImmutableMemtableCount() != 0) {
+                self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
+                self.scheduleImmutableFlushJob();
+            }
+            self.scheduleWalCheckpointRetryLocked(.hard_pressure, false);
+            return error.WriterLocked;
+        }
         self.checkpointCommittedStateForWalAdmissionLocked() catch |err| {
             self.write_stats.wal_pressure_failures +|= 1;
             self.wal_pressure_blocked = true;
@@ -9671,18 +9701,38 @@ pub const Backend = struct {
         return @max(1, debt);
     }
 
+    fn deferReliefRetryLocked(self: *Backend) void {
+        if (self.closing.load(.acquire) or self.optional_merge_stopping.load(.acquire) or self.manifest_recovery_required) return;
+        self.relief_retry_at_ns = platform_time.monotonicNs() +| maintenance_admission_retry_ns;
+        if (self.options.maintenance_waker != null) return;
+        const executor = self.background_executor;
+        const runtime = executor.probe_runtime orelse return;
+        runtime.armOwnerMaintenanceProbe(executor.owner_id, .{ .ptr = self, .run = retryTurnSubmission }) catch return;
+    }
+
+    fn reliefRetryDelay(self: *const Backend) u64 {
+        if (self.relief_retry_at_ns == 0) return 0;
+        return self.relief_retry_at_ns -| platform_time.monotonicNs();
+    }
+
     fn nextMaintenanceWakeDelayNsLocked(self: *Backend) ?u64 {
+        const other = self.independentMaintenanceDelayLocked();
+        if (self.manifest_recovery_required or !self.admissionWorkPending() or self.manifestReliefBusy()) return other;
+        const delay = self.reliefRetryDelay();
+        return @min(delay, other orelse delay);
+    }
+
+    fn independentMaintenanceDelayLocked(self: *Backend) ?u64 {
         if (self.retired_ledger_snapshots != null and !self.ledger_reclaim_in_flight) return 0;
         if (@import("lsm_backend/memtable_reclamation.zig").pending(self)) return 0;
         if (self.manifest_recovery_required) return null;
-        if (self.admissionWorkPending() and !self.manifestReliefBusy()) return 0;
 
         // Keep the advertised deadline consistent with runMaintenanceStepLocked:
         // an open bulk session exposes only resource/durability checkpoints.
         // In particular, a due routine task must not keep an external worker
         // spinning while bulk mode intentionally suppresses that task.
         if (self.bulkIngestActive()) {
-            if (self.immutablePressureFlushDue()) return 0;
+            if (self.reliefRetryDelay() == 0 and self.immutablePressureFlushDue()) return 0;
             var delay = self.bulkPlanningWakeDelayLocked();
             if (self.outputCleanupDelayLocked()) |candidate|
                 delay = if (delay) |current| @min(current, candidate) else candidate;
@@ -9697,7 +9747,7 @@ pub const Backend = struct {
             return delay;
         }
 
-        if (self.immutablePressureFlushDue()) return 0;
+        if (self.reliefRetryDelay() == 0 and self.immutablePressureFlushDue()) return 0;
         var delay_ns = self.nextObsoleteReclaimDelayNsLocked();
         if (self.outputCleanupDelayLocked()) |candidate| delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
         // Retired owners still need bounded reclamation turns even after a
@@ -9753,10 +9803,7 @@ pub const Backend = struct {
             self.bulkIngestActive()) return null;
 
         const now_ns = self.nowNs();
-        const delay_ns = if (self.mutable_idle_flush_deadline_ns <= now_ns)
-            0
-        else
-            self.mutable_idle_flush_deadline_ns - now_ns;
+        const delay_ns = @max(self.reliefRetryDelay(), self.mutable_idle_flush_deadline_ns -| now_ns);
         if (delay_ns == 0) self.cached_maintenance_hint.store(1, .release);
         return delay_ns;
     }
@@ -9771,10 +9818,7 @@ pub const Backend = struct {
             self.bulkIngestActive()) return null;
 
         const now_ns = self.nowNs();
-        const delay_ns = if (self.immutable_idle_flush_deadline_ns <= now_ns)
-            0
-        else
-            self.immutable_idle_flush_deadline_ns - now_ns;
+        const delay_ns = @max(self.reliefRetryDelay(), self.immutable_idle_flush_deadline_ns -| now_ns);
         if (delay_ns == 0) self.cached_maintenance_hint.store(1, .release);
         return delay_ns;
     }
@@ -11319,27 +11363,30 @@ fn implementationTests() type {
         }
 
         test "lsm ordered deferred byte cap refuses indivisible candidate before WAL" {
-            var lane = WindowFlushLane{};
-            const executor = BackgroundExecutor.initLane(lane.lane(), 795);
-            const a = std.testing.allocator;
-            var storage = storage_io.MemoryStorage.init(a);
-            defer storage.deinit();
-            var backend = try Backend.open(a, "/ordered-cap", .{
-                .storage = storage.storage(),
-                .background_executor = &executor,
-                .flush_threshold = 1,
-                .defer_flush_on_commit = true,
-                .max_deferred_immutable_bytes = 1,
-            });
-            defer backend.close();
-            var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
-            defer write.abort();
-            try write.put(.{}, "key", "value");
-            try std.testing.expectError(error.ResourceBudgetExceeded, write.commit());
-            try std.testing.expectEqual(0, backend.write_stats.wal_append_records);
-            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
-            try std.testing.expectEqual(0, backend.write_publication_attempts);
-            try std.testing.expect(lane.submitted_job == null);
+            for ([_]bool{ false, true }) |foreground| {
+                var lane = WindowFlushLane{};
+                const executor = BackgroundExecutor.initLane(lane.lane(), 795);
+                const a = std.testing.allocator;
+                var storage = storage_io.MemoryStorage.init(a);
+                defer storage.deinit();
+                var backend = try Backend.open(a, "/ordered-cap", .{
+                    .storage = storage.storage(),
+                    .background_executor = &executor,
+                    .flush_threshold = 1,
+                    .foreground_soft_compaction = foreground,
+                    .defer_flush_on_commit = true,
+                    .max_deferred_immutable_bytes = 1,
+                });
+                defer backend.close();
+                var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+                defer write.abort();
+                try write.put(.{}, "key", "value");
+                try std.testing.expectError(error.ResourceBudgetExceeded, write.commit());
+                try std.testing.expectEqual(0, backend.write_stats.wal_append_records);
+                try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+                try std.testing.expectEqual(0, backend.write_publication_attempts);
+                try std.testing.expect(lane.submitted_job == null);
+            }
         }
 
         test "lsm ordered bulk hint and soft WAL pressure leave physical work to owner" {
@@ -11468,6 +11515,139 @@ fn implementationTests() type {
             try retry.commit();
             try std.testing.expectEqual(before + 1, backend.write_stats.wal_append_records);
             try std.testing.expectEqualSlices(u8, &payload, try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "seed"));
+        }
+
+        test "lsm ordered worker retains failed rotation despite foreground compaction preference" {
+            const a = std.testing.allocator;
+            var handle = try background_runtime_mod.BackendRuntimeHandle.init(a, .{ .backend = .manual });
+            defer handle.deinit();
+            const runtime = handle.ptr();
+            const owner = try runtime.allocOwnerId();
+            defer runtime.durable_jobs.closeOwner(owner);
+            var lane = WindowFlushLane{};
+            var executor = BackgroundExecutor.initLane(lane.lane(), owner);
+            executor.probe_runtime = runtime;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/rotation-retry", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .foreground_soft_compaction = true,
+                .flush_threshold = 1,
+            });
+            defer backend.close();
+            var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+            try write.put(.{}, "key", "committed");
+            try write.commit();
+            try std.testing.expectEqual(0, backend.runs.count());
+            const job = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer job.deinit(job.ptr);
+            Backend.test_commit_fault = .{ .at = .reserve_rotation, .err = error.OutOfMemory };
+            defer Backend.test_commit_fault = null;
+            try std.testing.expectError(error.OutOfMemory, job.run(job.ptr));
+            try std.testing.expect(backend.mutable_relief_requested);
+            try std.testing.expect(backend.relief_retry_at_ns != 0);
+            backend.relief_retry_at_ns = std.math.maxInt(u64);
+            for (0..8) |_| {
+                var blocked = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+                defer blocked.abort();
+                try blocked.put(.{}, "key", "blocked");
+                try std.testing.expectError(error.WriterLocked, blocked.commit());
+            }
+            _ = try backend.runMaintenanceStep();
+            try std.testing.expectEqual(0, backend.write_stats.immutable_rotations);
+            try std.testing.expectEqual(0, backend.runs.count());
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            try std.testing.expect(lane.submitted_job == null);
+            backend.relief_retry_at_ns = 1;
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            const rotation = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer rotation.deinit(rotation.ptr);
+            Backend.test_commit_fault = .{ .at = .before_immutable_build, .err = error.InputOutput };
+            try std.testing.expectError(error.InputOutput, rotation.run(rotation.ptr));
+            try std.testing.expectEqual(1, backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(1, backend.write_stats.immutable_rotations);
+            try std.testing.expectEqualStrings("committed", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+            backend.relief_retry_at_ns = std.math.maxInt(u64);
+            for (0..8) |_| {
+                var blocked = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+                defer blocked.abort();
+                try blocked.put(.{}, "key", "blocked");
+                try std.testing.expectError(error.WriterLocked, blocked.commit());
+            }
+            _ = try backend.runMaintenanceStep();
+            try std.testing.expectEqual(0, backend.runs.count());
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            try std.testing.expect(lane.submitted_job == null);
+            backend.relief_retry_at_ns = 1;
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            const retry = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer retry.deinit(retry.ptr);
+            try retry.run(retry.ptr);
+            // The probe remains armed until the worker consumes the request.
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            try std.testing.expectEqual(0, try runtime.durable_jobs.poll(1));
+            try std.testing.expect(!backend.mutable_relief_requested);
+            try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqual(1, backend.write_stats.wal_append_records);
+            try std.testing.expectEqualStrings("committed", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+        }
+
+        test "lsm blocked rotation lets another owner recover on the same overloaded lane" {
+            const a = std.testing.allocator;
+            var handle = try background_runtime_mod.BackendRuntimeHandle.init(a, .{ .backend = .manual });
+            defer handle.deinit();
+            const runtime = handle.ptr();
+            var lane = WindowFlushLane{};
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var stores: [2]Backend = undefined;
+            var open: usize = 0;
+            defer for (stores[0..open]) |*store| {
+                runtime.durable_jobs.closeOwner(store.background_executor.owner_id);
+                store.close();
+            };
+            for (&stores, [_][]const u8{ "/slow", "/healthy" }) |*store, path| {
+                var executor = BackgroundExecutor.initLane(lane.lane(), try runtime.allocOwnerId());
+                executor.probe_runtime = runtime;
+                store.* = try Backend.open(a, path, .{
+                    .storage = storage.storage(),
+                    .background_executor = &executor,
+                    .flush_threshold = 1,
+                    .defer_flush_on_commit = false,
+                });
+                open += 1;
+            }
+            var first = try stores[0].beginBatchWithOptions(.{ .try_write_gate = true });
+            try first.put(.{}, "key", "slow");
+            try first.commit();
+            const parked = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer parked.deinit(parked.ptr);
+            Backend.test_commit_fault = .{ .at = .reserve_rotation, .err = error.OutOfMemory };
+            defer Backend.test_commit_fault = null;
+            try std.testing.expectError(error.OutOfMemory, parked.run(parked.ptr));
+            stores[0].relief_retry_at_ns = std.math.maxInt(u64);
+            lane.refusals = 1;
+            var second = try stores[1].beginBatchWithOptions(.{ .try_write_gate = true });
+            try second.put(.{}, "key", "healthy");
+            try second.commit();
+            try std.testing.expect(lane.submitted_job == null);
+            // One probe per pass. The delayed owner must yield the next turn.
+            for (0..2) |_| try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            const healthy = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer healthy.deinit(healthy.ptr);
+            try std.testing.expectEqual(stores[1].background_executor.owner_id, healthy.owner_id);
+            try healthy.run(healthy.ptr);
+            try std.testing.expectEqual(1, stores[1].write_stats.immutable_flushes);
+            try std.testing.expectEqual(0, stores[0].write_stats.immutable_flushes);
+            try std.testing.expectEqualStrings("slow", try stores[0].getMergedWithMutable(&stores[0].mutable, .{}, "key"));
+            try std.testing.expectEqualStrings("healthy", try stores[1].getMergedWithMutable(&stores[1].mutable, .{}, "key"));
+            try std.testing.expect(!lane.overflow);
         }
 
         test "lsm maintenance owner retries refused submission without another foreground write" {
@@ -11833,6 +12013,10 @@ fn implementationTests() type {
                 try first.put("key", "first");
                 try first.commit();
                 const attempts = backend.write_publication_attempts;
+                // The final serialized guard must delegate too, even if the
+                // optimistic preflight saw a different retention sample.
+                try std.testing.expectError(error.WriterLocked, backend.prepareWalAppendForPressureLocked(64, true));
+                try std.testing.expectEqual(0, backend.write_stats.wal_pressure_admission_checkpoints);
                 wakes = 0;
                 {
                     var next = try bound.beginBatchWithOptions(options);
