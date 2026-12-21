@@ -417,6 +417,7 @@ pub fn invokeInferenceConnectionWithRequest(
         var response = try http.?.requestToWriter(.POST, url, .{
             .headers = headers,
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = if (std.mem.eql(u8, operation, "read")) 2000 else 0,
             .attempt_observer = request.attempt_observer,
             .body_stream = .{ .context = &transport.upload, .read = protocol.Queue.read },
             .timeout_ms = timeout_ms,
@@ -426,10 +427,10 @@ pub fn invokeInferenceConnectionWithRequest(
             .cookies_enabled = false,
         }, &transport, null, null);
         defer response.deinit();
-        if (transport.capacityRefused(null)) {
+        if (transport.status == 504 or transport.status == 408 or transport.capacityRefused(null)) {
             const response_body = try alloc.dupe(u8, transport.refusal_body.items);
             errdefer alloc.free(response_body);
-            return .{ .status = 503, .body = response_body, .retry_after = if (response.header("Retry-After")) |value| try alloc.dupe(u8, value) else null };
+            return .{ .status = transport.status, .body = response_body, .retry_after = if (response.header("Retry-After")) |value| try alloc.dupe(u8, value) else null };
         }
         const final = transport.final orelse return error.InferenceTransportUnavailable;
         if (!transport.parser.complete()) return error.InvalidDocumentCheckpoint;
@@ -448,6 +449,7 @@ pub fn invokeInferenceConnectionWithRequest(
         }, url, .{
             .headers = headers,
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = if (std.mem.eql(u8, operation, "read")) 2000 else 0,
             .attempt_observer = request.attempt_observer,
             .borrowed_body = if (request.body_source.read == null) body else null,
             .body_stream = if (request.body_source.read != null) .{ .context = @constCast(&request.body_source), .read = readInvocationBody } else null,
@@ -470,6 +472,7 @@ pub fn invokeInferenceConnectionWithRequest(
     }, url, .{
         .headers = headers,
         .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+        .response_reserve_ms = if (std.mem.eql(u8, operation, "read")) 2000 else 0,
         .attempt_observer = request.attempt_observer,
         .body = body,
         .timeout_ms = timeout_ms,

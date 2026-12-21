@@ -39,6 +39,7 @@ pub const Identity = struct {
     producer: []const u8,
     unit: []const u8,
     fingerprint: ?[]const u8 = null,
+    source_url: ?[]const u8 = null,
 };
 pub const Owned = struct {
     arena: std.heap.ArenaAllocator,
@@ -126,6 +127,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     const provenance_value = object.get("provenance") orelse return error.InvalidDocumentExtractionManifest;
     if (provenance_value != .object) return error.InvalidDocumentExtractionManifest;
     const provenance = provenance_value.object;
+    if (expected.source_url) |url| if (!std.mem.eql(u8, try string(provenance, "source_url"), url)) return error.InvalidDocumentExtractionManifest;
     if (version == .v5 and (object.contains("ocr_render_policy") or provenance.contains("ocr_render_policy"))) return error.InvalidDocumentExtractionManifest;
     var unit: extraction.Unit = .{ .unit_id = undefined, .unit_type = undefined, .text = undefined, .method = undefined };
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types, @typeInfo(extraction.Unit).@"struct".field_attrs) |reflected_name, field_type, field_attrs| {

@@ -290,3 +290,27 @@ Four comparisons passed. Mobile and tiny missed the four-thread latency target. 
 A repeat on the same binaries measured 18.25/30.74, 14.51/20.26, 28.89/43.35 ms at one thread and 12.27/11.27, 10.00/8.14, 16.24/16.35 ms at four threads. Each pair is native/ORT, in mobile, tiny and small order. Tiny missed the four-thread target on the repeat. No score crossed the threshold.
 
 Profile by convolution shape and thread budget at the deployed resolution. Measure packing, lowering, compute and time waiting for helpers separately. Prefer reusing prepared weights and avoiding full-frame temporary layouts over adding more elementwise passes. Recheck retained memory with multiple resident sessions and compare actual decoded regions as well as heatmap errors.
+
+### Read timeouts and retry ownership
+
+Keep `INFERENCE_TIMEOUT` and HTTP 504 on the wire. A reader can supply
+`phase` when it knows how far the request progressed. Phase is monotonic
+across the batch. Once any image entered execution, a later model lookup
+cannot turn its timeout into a cold start. This reports model execution on
+any device. The client cannot deduce GPU state from a socket timeout.
+
+| Evidence | Enrichment error | Automatic action for a primary read |
+|---|---|---|
+| Explicit starting, busy or admission refusal with a retryable 503 | `InferenceCapacityUnavailable` | Wait with backoff and respect the retry hint. Keep document attempts available. |
+| Retryable native deadline during `loading_model` | `ReadModelLoadTimeout` | Use the separate, bounded admission wait budget. |
+| Retryable native deadline during `executing` | `ReadExecutionTimeout` | Permit at most one further attempt within the request budget. |
+| Socket timeout, HTTP 408, or 504 without reliable phase evidence | `ReadRequestTimeout` | Apply the normal request retry budget. |
+
+The owner still enforces cancellation and its absolute deadline. A peer's
+explicit nonretryable cancellation rejects the request. HTTP reader calls
+reserve up to 2 seconds, capped at 5 percent of the remaining time, to
+receive the provider's response before the transport expires. Neither the
+HTTP client nor a fallback loop should replay a spent request. Preserve
+typed failures on framed finals and on refusals before the first frame.
+Retry state belongs to the database. A recovery timeout can be recorded
+against the retained primary page so an eligible repair can resume recovery.

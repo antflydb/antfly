@@ -1807,6 +1807,7 @@ class PdfOcrE2EServer:
         self._png_hashes: set[str] = set()
         self.recovery_model: str | None = None
         self.truncate_reads = False
+        self.read_failures: list[tuple[int, dict]] = []
         self.generator_model: str | None = None
         self.generator_calls = []
         self.generator_text = "FOOTER"
@@ -2080,6 +2081,18 @@ class PdfOcrE2EServer:
                             "images": request_images,
                         }
                     )
+                    failure = (
+                        outer.read_failures.pop(0) if outer.read_failures else None
+                    )
+                if failure is not None:
+                    code, envelope = failure
+                    raw = json.dumps(envelope).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if outer.truncate_reads:
                     for item in data:
                         item.update(status="truncated", finish_reason="length")

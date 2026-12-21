@@ -35,6 +35,9 @@ pub const Page = struct {
     reader: []const u8 = "",
     generated: []const document.OcrReaderRegion = &.{},
     missing: []const PixelBox = &.{},
+    // Indices into detections, kept for review rather than sent through
+    // individual recognition calls without row or column context.
+    ambiguous_table: []const u16 = &.{},
     candidates: []const Candidate = &.{},
     recovery_reader: []const u8 = "",
 };
@@ -86,7 +89,7 @@ pub fn coversNative(unit: document.Unit, page: Page) bool {
     for (page.detections) |det| {
         if (det.confidence < 0.9) return false;
         for (unit.text_regions, 0..) |region, i| {
-            if (!meaningful[i]) continue;
+            if (meaningful[i] == .invalid) continue;
             const t = region.bbox;
             if (covered(det.bbox, .{ (t[0] - b[0]) * scale, h - (t[3] - b[1]) * scale, (t[2] - b[0]) * scale, h - (t[1] - b[1]) * scale })) break;
         } else return false;
@@ -158,8 +161,9 @@ fn pageBox(unit: document.Unit, det: Detection) ?PixelBox {
 
 // Validate each span once per page. A malformed or oversized span list
 // cannot authorize a skip. Bound total UTF-8 scanning even for aliases.
-fn retainedSpans(unit: document.Unit) [1024]bool {
-    var meaningful: [1024]bool = @splat(false);
+const SpanKind = enum { invalid, text, table };
+fn retainedSpans(unit: document.Unit) [1024]SpanKind {
+    var meaningful: [1024]SpanKind = @splat(.invalid);
     if (unit.text_regions.len > meaningful.len) return meaningful;
     var remaining = unit.text.len;
     for (unit.text_regions, 0..) |region, i| {
@@ -168,21 +172,107 @@ fn retainedSpans(unit: document.Unit) [1024]bool {
         const bytes = unit.text[span[0]..span[1]];
         if (bytes.len > remaining) break;
         remaining -= bytes.len;
-        meaningful[i] = document.hasMeaningfulOcrContent(bytes);
+        if (!document.hasMeaningfulOcrContent(bytes)) continue;
+        const literal = std.mem.trim(u8, bytes, &std.ascii.whitespace);
+        meaningful[i] = if ((std.mem.startsWith(u8, literal, "<table>") or std.mem.startsWith(u8, literal, "<table ")) and std.mem.endsWith(u8, literal, "</table>")) .table else .text;
     }
     return meaningful;
 }
 
-const Coverage = enum { outside, ambiguous, matched };
+// Only infer a geometric correspondence for a simple, completely filled
+// grid. Never synthesize text, assign recovered cells, or use this on the
+// native skip path. Uncertain tables keep their original review evidence.
+const TableGrid = struct {
+    rows: usize = 0,
+    columns: usize = 0,
 
-fn coverage(unit: document.Unit, det: Detection, meaningful: *const [1024]bool) Coverage {
+    fn take(s: *[]const u8, token: []const u8) bool {
+        const input = std.mem.trimStart(u8, s.*, &std.ascii.whitespace);
+        if (!std.mem.startsWith(u8, input, token)) return false;
+        s.* = input[token.len..];
+        return true;
+    }
+
+    fn parse(text: []const u8) ?TableGrid {
+        var rest = text;
+        if (!take(&rest, "<table>") and !take(&rest, "<table border=\"1\" class=\"dataframe\">")) return null;
+        var grid = TableGrid{};
+        const header = take(&rest, "<thead>");
+        var in_header = header;
+        var body = !header and take(&rest, "<tbody>");
+        while (take(&rest, "<tr>") or take(&rest, "<tr style=\"text-align: right;\">")) {
+            var cols: usize = 0;
+            while (take(&rest, if (in_header) "<th>" else "<td>")) {
+                const end = std.mem.indexOfScalar(u8, rest, '<') orelse return null;
+                const cell = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
+                // Empty generated headers contain no literal evidence.
+                if (if (in_header) cell.len != 0 else std.mem.indexOfAny(u8, cell, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == null) return null;
+                rest = rest[end..];
+                if (!take(&rest, if (in_header) "</th>" else "</td>")) return null;
+                cols += 1;
+            }
+            if (!take(&rest, "</tr>") or cols < 2 or cols > 64 or (grid.columns != 0 and grid.columns != cols)) return null;
+            grid.columns = cols;
+            if (in_header) {
+                if (!take(&rest, "</thead>")) return null;
+                in_header = false;
+                body = take(&rest, "<tbody>");
+            } else grid.rows += 1;
+        }
+        if (in_header or grid.rows < 2 or grid.rows * grid.columns > 1024 or (body and !take(&rest, "</tbody>")) or !take(&rest, "</table>") or std.mem.trim(u8, rest, &std.ascii.whitespace).len != 0) return null;
+        return grid;
+    }
+
+    fn lessY(_: void, a: PixelBox, b: PixelBox) bool {
+        return a[1] + a[3] < b[1] + b[3];
+    }
+    fn lessX(_: void, a: PixelBox, b: PixelBox) bool {
+        return a[0] < b[0];
+    }
+
+    fn matches(grid: TableGrid, boxes: []PixelBox) bool {
+        if (grid.rows * grid.columns != boxes.len) return false;
+        std.mem.sort(PixelBox, boxes, {}, lessY);
+        var left: [64]f64 = @splat(0);
+        var right: [64]f64 = @splat(std.math.inf(f64));
+        var last_center: f64 = -std.math.inf(f64);
+        for (0..grid.rows) |i| {
+            const row = boxes[i * grid.columns ..][0..grid.columns];
+            std.mem.sort(PixelBox, row, {}, lessX);
+            var top: f64 = 0;
+            var bottom = std.math.inf(f64);
+            for (row, 0..) |box, j| {
+                if (j != 0 and row[j - 1][2] > box[0]) return false;
+                left[j] = @max(left[j], box[0]);
+                right[j] = @min(right[j], box[2]);
+                if (left[j] >= right[j]) return false;
+                top = @max(top, box[1]);
+                bottom = @min(bottom, box[3]);
+            }
+            if (top >= bottom or top <= last_center) return false;
+            last_center = (top + bottom) * 0.5;
+            for (row) |box| if (bottom - top < (box[3] - box[1]) * 0.5) return false;
+        }
+        return true;
+    }
+};
+
+const Coverage = union(enum) { outside, ambiguous, matched, table: usize };
+
+fn coverage(unit: document.Unit, det: Detection, meaningful: *const [1024]SpanKind) Coverage {
     const target = pageBox(unit, det) orelse return .outside;
     if (unit.text_regions.len > meaningful.len) return .outside;
     var status: Coverage = .outside;
     for (unit.text_regions, 0..) |region, i| {
-        if (!meaningful[i]) continue;
+        if (meaningful[i] == .invalid) continue;
+        const overlap = intersectionArea(target, region.bbox);
+        if (overlap <= 0) continue;
+        if (meaningful[i] == .table and overlap >= 0.7 * (target[2] - target[0]) * (target[3] - target[1])) {
+            status = if (status == .outside) .{ .table = i } else .ambiguous;
+            continue;
+        }
         if (covered(target, region.bbox)) return .matched;
-        if (intersectionArea(target, region.bbox) > 0) status = .ambiguous;
+        status = .ambiguous;
     }
     return status;
 }
@@ -197,19 +287,34 @@ pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
     var boxes: std.ArrayList(PixelBox) = .empty;
     // Spend the crop budget on wholly unrepresented locations first.
     // Keep ambiguous overlaps for review, even when the budget runs out.
+    var uncertain: std.ArrayList(u16) = .empty;
     if (page.detections.len != 0) {
         const meaningful = retainedSpans(unit.*);
+        const groups = try scratch.alloc(std.ArrayList(u16), @min(unit.text_regions.len, meaningful.len));
+        @memset(groups, .empty);
         var ambiguous: std.ArrayList(PixelBox) = .empty;
-        for (page.detections) |det| switch (coverage(unit.*, det, &meaningful)) {
+        for (page.detections, 0..) |det, index| switch (coverage(unit.*, det, &meaningful)) {
+            .table => |id| try groups[id].append(scratch, @intCast(index)),
             .outside => try boxes.append(scratch, det.bbox),
             .ambiguous => try ambiguous.append(scratch, det.bbox),
             .matched => {},
         };
+        for (groups, 0..) |group, i| {
+            if (group.items.len == 0) continue;
+            const span = unit.text_regions[i].span;
+            if (TableGrid.parse(unit.text[span[0]..span[1]])) |grid| {
+                const cells = try scratch.alloc(PixelBox, group.items.len);
+                for (cells, group.items) |*cell, id| cell.* = page.detections[id].bbox;
+                if (grid.matches(cells)) continue;
+            }
+            try uncertain.appendSlice(scratch, group.items);
+        }
         try boxes.appendSlice(scratch, ambiguous.items);
     }
+    page.ambiguous_table = uncertain.items;
     page.missing = boxes.items;
     page.missing = try withCaptionHints(scratch, page, unit.text);
-    if (page.missing.len != 0 or document.hasUncoveredDetection(unit.*)) try save(a, unit, page);
+    if (page.missing.len != 0 or page.ambiguous_table.len != 0 or document.hasUncoveredDetection(unit.*)) try save(a, unit, page);
 }
 
 const recovery = @import("ocr_region_recovery.zig");
@@ -298,4 +403,34 @@ test "content aware OCR spends the last recovery slot outside a coarse text bloc
     try std.testing.expectEqual(@as(usize, 2), both.count);
     try std.testing.expectEqual(@as(u32, 0), both.boxes[1].top);
     try std.testing.expect(document.hasUncoveredDetection(unit));
+}
+
+test "content aware OCR requires retained cells and aligned rows before clearing a coarse grid" {
+    const html = "<table><tr><td>One</td><td>Two</td></tr><tr><td>Three</td><td>Four</td></tr></table>";
+    try std.testing.expect(TableGrid.parse("<table><tr><td></td><td>2</td></tr><tr><td>3</td><td>4</td></tr></table>") == null);
+    try std.testing.expect(TableGrid.parse("<table><tr><td colspan=\"2\">1</td></tr><tr><td>3</td><td>4</td></tr></table>") == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var regions = [_]document.TextRegion{.{ .span = .{ 0, html.len }, .bbox = .{ 0, 60, 100, 100 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .method = @constCast("ocr_text"), .text = @constCast(html ++ " [REDACTED]"), .page_bbox = .{ 0, 0, 100, 100 }, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .ocr_effective_render_dpi = 72, .text_regions = &regions, .ocr_attempted = true, .extraction_status = @constCast("completed"), .ocr_output_quality = @constCast("{}") };
+    var cells: [5]Detection = @splat(.{ .bbox = .{ 2, 4, 24, 10 }, .text = "", .confidence = 0.95, .coordinate_space = "image_pixels_top_left" });
+    cells[1].bbox = .{ 50, 4, 74, 10 };
+    cells[2].bbox = .{ 5, 20, 23, 28 };
+    cells[3].bbox = .{ 56, 20, 80, 28 };
+    cells[4].bbox = .{ 2, 75, 35, 85 };
+    for ([_]usize{ 4, 3, 5 }) |n| {
+        try save(a, &unit, .{ .width = 100, .height = 100, .detections = cells[0..n] });
+        try reconcile(a, &unit);
+        try std.testing.expectEqual(n != 4, document.hasUncoveredDetection(unit));
+        try std.testing.expectEqual(n == 5, (try plan(a, unit, 100, 100, 4)) != null);
+        const reasons = document.pageQuality(unit).reasons;
+        try std.testing.expectEqualStrings("redaction_marker", reasons[reasons.len - 1]);
+        if (n == 3) try std.testing.expect(document.pageTasks(unit).?.ocr == .partial);
+    }
+    cells[3].bbox = .{ 80, 20, 90, 28 };
+    try save(a, &unit, .{ .width = 100, .height = 100, .detections = cells[0..4] });
+    try reconcile(a, &unit);
+    try std.testing.expect(document.hasUncoveredDetection(unit));
+    try std.testing.expect((try plan(a, unit, 100, 100, 4)) == null);
 }

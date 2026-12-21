@@ -153,3 +153,41 @@ For the storage test `content aware OCR replays paired detector and grounded rea
 On 19 historical problem pages the native v6 tiny, v6 small and v5 mobile readers overlapped 633, 638 and 632 of 651 high-confidence lines from an independent OCR engine at the default 960-pixel limit. Use the configured model thresholds and require one box to cover at least half the line. A common 0.5 confidence floor reduces those counts to 630, 632 and 632. Page stamps and short tokens were excluded. The sample contains many dense numeric rows. This only measures spatial overlap and cannot establish recognition accuracy. Median warm local PNG-to-regions times with four threads on the M4 Max were 65.1, 95.2 and 83.1 ms respectively, after two warmup pages under variable load.
 
 Pairing both v6 outputs with ten saved grounding responses from the same image bytes routed all six known omissions to detector recovery. Three of the other four pages also had unmatched regions. At four crops per page, tiny planned 34 crops and small planned 27 across the ten pages. No alternate reader ran during replay. Compare actual recovered words, verification outcomes, 4B time and total calls on a separate candidate artifact before enabling bulk processing. Include accepted pages and true negatives to measure unnecessary retries.
+
+### Table evidence and optional recovery
+
+A successful grounding pass may still omit words. Compare the detected
+regions to literal spans, excluding generated descriptions. A retained
+rectangular HTML table can account for a group of cell detections only
+when its grid and the geometry agree. Keep uncertain cells in the
+unresolved evidence and flag the page for review. A coarse table box alone
+cannot localize missing text to a particular cell. Plan recovery for
+independent uncovered regions outside the table, and keep unrelated
+quality reasons intact. Replay retained cases by setting
+`ANTFLY_TEST_RETAINED_GRIDS` to a local grid fixture when running the
+`content aware OCR` enrichment tests.
+
+With content-aware routing, speculative detector and photograph detail
+reads share a 120-second deadline per page, subject to the earlier owner
+deadline. Each read uses at most 1024 output tokens and honors smaller
+limits. The primary and ordinary full-page recovery retain their own
+configured limits. A description or a detector miss alone cannot establish
+complete transcription.
+
+### Restoring legacy PDF page digests
+
+Use `selection: "page_digests"` on the artifact reprocess endpoint for a
+completed PDF whose manifest already records the original PDF digest.
+Reopen the source and verify its bytes, document, producer, source locator,
+fingerprint, ordered page identities, stored payload fingerprints and page
+geometry. Stream verified pages through the normal publication path with
+the original text and the verified digest. The repair has no reader
+fallback. A failed page, incompatible review, missing required evidence
+or inconsistent binding stops repair. Already-bound pages can be
+republished, so target only records that require repair.
+
+A checksummed `ARD1` intent requires a matching stamped selective receipt
+even after restart or retry. Legacy `ARP1` intents keep their existing
+meaning. Ordered deployments require the content-aware protocol floor
+before accepting repair. Wait for publication of the new generation,
+then verify page text and citations against the saved baseline.

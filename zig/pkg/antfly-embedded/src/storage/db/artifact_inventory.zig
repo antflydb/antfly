@@ -73,7 +73,7 @@ pub const Binding = struct {
     effect_protocol: u16 = 14,
 
     pub fn valid(self: Binding) bool {
-        return self.epoch != 0 and ((self.effect_protocol >= 14 and self.effect_protocol <= scalar_window_retirement_protocol) or self.effect_protocol == ocr_recovery_protocol or self.effect_protocol == visual_description_protocol);
+        return self.epoch != 0 and ((self.effect_protocol >= 14 and self.effect_protocol <= scalar_window_retirement_protocol) or (self.effect_protocol >= ocr_recovery_protocol and self.effect_protocol <= max_effect_protocol));
     }
 
     /// Protocol 16 extends protocol 15's receipt-backed stream witnesses.
