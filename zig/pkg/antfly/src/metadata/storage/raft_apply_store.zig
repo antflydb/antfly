@@ -22985,6 +22985,8 @@ pub const RaftApplyStore = struct {
         if ((try self.systemCatalogMeta(alloc, group_id)).revision != command.expected_revision) return error.RowPolicyCatalogChanged;
         var admitted = command;
         admitted.publication = null;
+        admitted.enable_on_put = false;
+        if (command.enable_on_put and command.change != .put) return error.InvalidRowPolicyRecord;
         const table_id = switch (command.change) {
             .put => |record| record.table_id,
             .drop => |identity| identity.table_id,
@@ -22996,12 +22998,13 @@ pub const RaftApplyStore = struct {
         var publication: ?std.json.Parsed(sql_policies.PublicationCommand) = null;
         defer if (publication) |*value| value.deinit();
         if (status.value) |prior| {
-            if (prior.phase == .active) {
-                const begin_bytes = try self.sqlPolicyBeginCommandJson(alloc, group_id, .{ .table_id = table_id, .enable = true, .expected_revision = command.expected_revision });
-                defer alloc.free(begin_bytes);
-                publication = try std.json.parseFromSlice(sql_policies.PublicationCommand, alloc, begin_bytes, .{});
-                admitted.publication = publication.?.value.change.begin;
-            } else if (prior.phase != .disabled) return error.RowPolicyCatalogChanged;
+            if (prior.phase != .active and prior.phase != .disabled) return error.RowPolicyCatalogChanged;
+        }
+        if (command.enable_on_put or (status.value != null and status.value.?.phase == .active)) {
+            const begin_bytes = try self.sqlPolicyBeginCommandJson(alloc, group_id, .{ .table_id = table_id, .enable = true, .expected_revision = command.expected_revision, .expected_incarnation = command.expected_incarnation });
+            defer alloc.free(begin_bytes);
+            publication = try std.json.parseFromSlice(sql_policies.PublicationCommand, alloc, begin_bytes, .{});
+            admitted.publication = publication.?.value.change.begin;
         }
         var output: std.Io.Writer.Allocating = .init(alloc);
         defer output.deinit();

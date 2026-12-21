@@ -240,7 +240,20 @@ pub const State = struct {
         const pending = commit.propagation_pending or commit.visibility_pending or commit.visibility_repair_required;
         return .{ .affected = input.len, .status = if (pending) 202 else 200, .body = "", .outcome = if (commit.visibility_repair_required) .committed_repair_required else if (pending) .committed_pending else .committed };
     }
-    const callbacks: catalog.Backend.VTable = .{ .resolve = resolve, .scan = scan, .open_scan = cursor, .open_statement = statement, .prepare_mutations = prepare, .mutate = publish, .mutate_prepared = publish, .checkpoint = check };
+    // Logical SQL keys are validated by the ordinary unique constraints.
+    // Only the authenticated statement can supply the physical prefix.
+    fn generateRowId(ptr: *anyopaque, a: A) !S {
+        const self = from(ptr);
+        const generate = self.native.vtable.generate_row_id orelse return error.SqlRowIdentityRequired;
+        const suffix = try generate(self.native.ptr, a);
+        if (!self.access.entry.tenant_keys) return suffix;
+        defer a.free(suffix);
+        const key = try std.mem.concat(a, u8, &.{ self.access.bounds.from, suffix });
+        try self.access.key(key);
+        return key;
+    }
+
+    const callbacks: catalog.Backend.VTable = .{ .resolve = resolve, .generate_row_id = generateRowId, .scan = scan, .open_scan = cursor, .open_statement = statement, .prepare_mutations = prepare, .mutate = publish, .mutate_prepared = publish, .checkpoint = check };
 };
 
 // Resolved SQL privilege information also exists on tables where the

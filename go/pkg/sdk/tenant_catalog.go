@@ -101,10 +101,10 @@ func (p TenantPlacementPlan) requests() (map[string]placementRequest, error) {
 		return nil, errors.New("invalid tenant placement scope")
 	}
 	switch p.Mode {
-	case "shared", "dedicated":
-	case "observe", "automatic", "indexes", "retire":
+	case "shared", "dedicated", "observe", "automatic":
+	case "indexes", "retire":
 		if len(p.Targets) != 1 {
-			return nil, errors.New("grouped placement requires an explicit owner")
+			return nil, errors.New("index copies and retirement require a single pair")
 		}
 	default:
 		return nil, errors.New("unknown tenant placement mode")
@@ -154,6 +154,88 @@ func (p TenantPlacementPlan) requests() (map[string]placementRequest, error) {
 func (p TenantPlacementPlan) Validate() error { _, err := p.requests(); return err }
 
 var ErrPlacementConflict = errors.New("tenant placement generation or identity conflict")
+
+// TenantKeyRequest declares the mandatory owner policy. Wait for its
+// serving generation before activating the table in the tenant profile.
+func TenantKeyRequest(table, column string) (SQLRequest, error) {
+	if !tenantIdentifier.MatchString(table) || !tenantIdentifier.MatchString(column) || table == migrationControl || column == "_id" {
+		return SQLRequest{}, errors.New("invalid tenant table or key")
+	}
+	return SQLRequest{Statement: fmt.Sprintf(`ALTER TABLE "%s" SET TENANT KEY ("%s")`, table, column)}, nil
+}
+
+// TenantPlacementStatus separates requested placement from serving ownership.
+type TenantPlacementStatus struct {
+	Root       uint64 `json:"root,string"`
+	Target     uint64 `json:"target,string"`
+	Generation uint64 `json:"generation,string"`
+	Mode       string `json:"mode"`
+	Text       bool   `json:"text"`
+	Vector     bool   `json:"vector"`
+	Owner      string `json:"owner"`
+	Epoch      uint64 `json:"epoch,string"`
+}
+
+// ShowTenantPlacement reads the complete placement group as a local operator.
+func (c *AntflyClient) ShowTenantPlacement(ctx context.Context, tenant string) ([]TenantPlacementStatus, error) {
+	if _, err := NewTenantPartition(tenant); err != nil {
+		return nil, err
+	}
+	value, _ := json.Marshal(tenant)
+	res, err := c.ExecuteSQL(ctx, SQLRequest{Statement: "SHOW TENANT $1 PLACEMENT", Parameters: []json.RawMessage{value}})
+	if err != nil {
+		return nil, err
+	}
+	var raw string
+	var result []TenantPlacementStatus
+	if res == nil || res.CommandTag != "SHOW" || len(res.Columns) != 1 || res.Columns[0].Name != "placement" ||
+		len(res.Rows) != 1 || len(res.Rows[0]) != 1 || json.Unmarshal(res.Rows[0][0], &raw) != nil || len(raw) > 8192 ||
+		json.Unmarshal([]byte(raw), &result) != nil || len(result) < 1 || len(result) > 8 {
+		return nil, errors.New("invalid tenant placement response")
+	}
+	var previous uint64
+	for _, row := range result {
+		switch row.Mode {
+		case "automatic", "observe", "dedicated", "shared", "indexes", "retire":
+		default:
+			return nil, errors.New("invalid placement mode in response")
+		}
+		if row.Root <= previous || row.Target == 0 || row.Root == row.Target || row.Generation != result[0].Generation ||
+			row.Mode != result[0].Mode || (row.Owner != "shared" && row.Owner != "dedicated") ||
+			(row.Owner == "dedicated" && row.Epoch == 0) || (row.Mode == "indexes") != (row.Text || row.Vector) {
+			return nil, errors.New("inconsistent tenant placement response")
+		}
+		previous = row.Root
+	}
+	return result, nil
+}
+
+// SetTenantPlacement preserves the enrolled worker, thresholds and group.
+// Success acknowledges the intent. Inspect the owner separately, including
+// after a transport error. Pass nil to use the latest generation.
+func (c *AntflyClient) SetTenantPlacement(ctx context.Context, tenant, mode string, expected *uint64) error {
+	if _, err := NewTenantPartition(tenant); err != nil {
+		return err
+	}
+	switch mode {
+	case "shared", "dedicated", "automatic", "observe", "text", "vector", "indexes", "retire":
+	default:
+		return errors.New("unknown tenant placement mode")
+	}
+	value, _ := json.Marshal(tenant)
+	statement := "ALTER TENANT $1 SET PLACEMENT = '" + mode + "'"
+	if expected != nil {
+		statement += " IF GENERATION " + strconv.FormatUint(*expected, 10)
+	}
+	res, err := c.ExecuteSQL(ctx, SQLRequest{Statement: statement, Parameters: []json.RawMessage{value}})
+	if err != nil {
+		return err
+	}
+	if res == nil || res.CommandTag != "ALTER TENANT" || res.MutationOutcome != "committed" {
+		return errors.New("placement publication unconfirmed")
+	}
+	return nil
+}
 
 func (r placementRequest) changed(raw []byte) (bool, error) {
 	if raw == nil {

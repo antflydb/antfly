@@ -10304,6 +10304,34 @@ pub const AntflyApiHandler = struct {
                 .transaction_status = .idle,
             });
         }
+        if (sql_compiler.tenantPlacement(parsed.arena.allocator(), request.statement orelse "") catch return jsonErrorResponse(ctx, 400, "invalid tenant placement statement")) |cmd| {
+            if (owner_mode or mode != .statement or identity == null or tenant_lease != null or request.connection_id != null or request.session_id != null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > 8192)
+                return jsonErrorResponse(ctx, 403, "placement requires a standalone local operator statement");
+            var admission = self.api_server.acquireSqlExecution(cmd.mode != null) catch return sqlOverloadedResponse(ctx);
+            defer admission.release();
+            try ctx.setHeader("cache-control", "no-store");
+            const result = @import("sql/catalog/tenant_placement.zig").execute(parsed.arena.allocator(), self.api_server, identity.?, operationContext(ctx, identity), cmd, request.parameters orelse &.{}) catch |err| switch (err) {
+                error.Forbidden => return jsonErrorResponse(ctx, 403, "tenant placement is not authorized"),
+                error.VersionConflict => return jsonErrorResponse(ctx, 409, "tenant placement changed"),
+                error.InvalidSqlParameters, error.InvalidConfig, error.SqlProgramLimitExceeded => return jsonErrorResponse(ctx, 400, "unsupported tenant placement"),
+                else => return jsonErrorResponse(ctx, 503, "tenant placement unavailable, check serving state before retrying"),
+            };
+            if (result) |status| return ctx.status(200).json(sql_wire.SQLResponse{
+                .columns = &.{.{ .name = "placement", .type = .string }},
+                .rows = &.{&.{.{ .string = status }}},
+                .rows_affected = 0,
+                .command_tag = "SHOW",
+                .transaction_status = .idle,
+            });
+            return ctx.status(200).json(sql_wire.SQLResponse{
+                .columns = &.{},
+                .rows = &.{},
+                .rows_affected = 0,
+                .command_tag = "ALTER TENANT",
+                .mutation_outcome = .committed,
+                .transaction_status = .idle,
+            });
+        }
         const dml = @import("sql/execution/tenant_dml.zig");
         if (tenant_lease != null and dml.candidate(request.statement orelse "")) {
             if (request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null) return jsonErrorResponse(ctx, 403, "tenant write requires default scope");

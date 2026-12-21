@@ -79,9 +79,73 @@ func TestTenantPlacementNative(t *testing.T) {
 			t.Fatalf("publish attempt %d: %v", i+1, err)
 		}
 	}
+	if err := admin.SetTenantPlacement(t.Context(), plan.TenantID, plan.Mode, &plan.Generation); err != nil {
+		t.Fatal(err)
+	}
+	status, err := admin.ShowTenantPlacement(t.Context(), plan.TenantID)
+	if err != nil || len(status) != len(plan.Targets) || status[0].Generation != plan.Generation || status[0].Mode != plan.Mode || status[0].Owner != "shared" {
+		t.Fatalf("placement readback: %v, %v", status, err)
+	}
 	plan.Mode = "shared"
 	if err := admin.ApplyTenantPlacement(t.Context(), plan); !errors.Is(err, ErrPlacementConflict) {
 		t.Fatalf("expected a same-generation conflict, got %v", err)
+	}
+}
+
+func TestTenantPlacementStatements(t *testing.T) {
+	request, err := TenantKeyRequest("documents", "account")
+	if err != nil || request.Statement != `ALTER TABLE "documents" SET TENANT KEY ("account")` {
+		t.Fatal(request, err)
+	}
+	for _, key := range []string{"_id", "a, b", "account); SELECT 1", ""} {
+		if _, err := TenantKeyRequest("docs", key); err == nil {
+			t.Fatal(key)
+		}
+	}
+	c := new(AntflyClient)
+	if c.SetTenantPlacement(t.Context(), "a", "shared'; SELECT 1", nil) == nil {
+		t.Fatal("unexpected SQL mode")
+	}
+	if _, err := c.ShowTenantPlacement(t.Context(), ""); err == nil {
+		t.Fatal("missing tenant")
+	}
+}
+
+func TestTenantPlacementSQL(t *testing.T) {
+	const tenant = "O'Neill / east"
+	const rows = `[{"root":"1","target":"18446744073709551615","generation":"8","mode":"automatic","owner":"shared","epoch":"0"}]`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call SQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+			t.Error(err)
+			return
+		}
+		var got string
+		if len(call.Parameters) != 1 || json.Unmarshal(call.Parameters[0], &got) != nil || got != tenant || strings.Contains(call.Statement, tenant) {
+			t.Error("expected a bound tenant")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if call.Statement == "SHOW TENANT $1 PLACEMENT" {
+			data, _ := json.Marshal(rows)
+			fmt.Fprintf(w, `{"command_tag":"SHOW","columns":[{"name":"placement","type":"string"}],"rows":[[%s]],"rows_affected":0}`, data)
+			return
+		}
+		if call.Statement != "ALTER TENANT $1 SET PLACEMENT = 'dedicated' IF GENERATION 8" {
+			t.Errorf("unexpected statement %s", call.Statement)
+		}
+		fmt.Fprint(w, `{"command_tag":"ALTER TENANT","columns":[],"rows":[],"mutation_outcome":"committed","rows_affected":0}`)
+	}))
+	defer server.Close()
+	c, err := NewAntflyClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := c.ShowTenantPlacement(t.Context(), tenant)
+	if err != nil || len(state) != 1 || state[0].Target != ^uint64(0) {
+		t.Fatal(state, err)
+	}
+	if err := c.SetTenantPlacement(t.Context(), tenant, "dedicated", &state[0].Generation); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -93,6 +157,13 @@ func TestTenantPlacementPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := reqs["c1/1/t/YS9i/placement"]
+	for _, mode := range []string{"automatic", "observe"} {
+		group := plan
+		group.Mode = mode
+		if err := group.Validate(); err != nil {
+			t.Fatalf("group %s: %v", mode, err)
+		}
+	}
 	if len(r.Members) != 2 || r.Members[0].Source != "a" || r.Members[1].Root != ^uint64(0) {
 		t.Fatal(r)
 	}

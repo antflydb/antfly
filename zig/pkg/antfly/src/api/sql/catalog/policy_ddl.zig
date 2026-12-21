@@ -128,6 +128,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     const logical = try target.resourceNameAlloc(alloc);
     defer alloc.free(logical);
     if (server.cfg.auth_enabled and identity == null) return error.Forbidden;
+    if (ddl.tenant_key != null and (!server.cfg.auth_enabled or !server_mod.ApiHttpServer.tenantOperator(identity orelse return error.Forbidden))) return error.Forbidden;
     if (identity) |authenticated| if (!(try server_mod.tablePermissionCurrentlyAllowed(authenticated, logical, .admin))) return error.Forbidden;
     if (!server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
     // Publication is a separate topology-fenced operation; never turn a
@@ -146,6 +147,20 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     if (resolved.tables.len != 1) return error.InvalidSqlBackendResponse;
     if (expected_id) |id| if (id != (if (resolved.tables[0]) |t| t.table_id else 0)) return error.CatalogGenerationChanged;
     const physical = resolved.tables[0] orelse return error.TableNotFound;
+    // Bracket the publication read with the two catalog revision checks.
+    // A retried SET must never mistake a disabled draft for a serving key.
+    const key_status: ?policies.PublicationStamp = if (ddl.tenant_key) |column| blk: {
+        if (server.tenantProfile()) |profile| {
+            if (physical.table_id == profile.grants_table_id) return error.Forbidden;
+            for (profile.tables) |entry| if (entry.table_id == physical.table_id and
+                (entry.shared_reference or !std.mem.eql(u8, entry.tenant_column, column))) return error.Forbidden;
+        }
+        var internal = context;
+        internal.row_policy_install_authority = true;
+        internal.setting_admin = true;
+        const bytes = try server.source.systemCatalog(a, internal, .{ .policy_publication_status = physical.table_id });
+        break :blk try std.json.parseFromSliceLeaky(?policies.PublicationStamp, a, bytes, .{});
+    } else null;
     const known = if (bound) |objects| objects.policy else null;
     const state = try definitionCut(server, a, context, .{ .table_id = physical.table_id, .name = ddl.name, .id = if (known) |p| if (p.id != 0) p.id else null else null });
     if (resolved.revision != state.revision) return error.CatalogGenerationChanged;
@@ -185,7 +200,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
             break :blk .{ .expected_revision = state.revision, .change = .{ .drop = .{ .id = record.id, .generation = record.generation, .table_id = physical.table_id } } };
         },
         .create, .alter => blk: {
-            if (ddl.action == .create and prior != null) return error.CatalogAlreadyExists;
+            if (ddl.action == .create and prior != null and ddl.tenant_key == null) return error.CatalogAlreadyExists;
             if (ddl.action == .alter and prior == null) return error.CatalogNotFound;
             if (prior) |record| if (record.schema_version != table.schema_version or !std.mem.eql(u8, &record.schema_digest, &schema_digest)) return error.RowPolicyCatalogChanged;
             const principal = if (identity) |authenticated| server_mod.transactionPrincipal(authenticated) orelse authenticated.username else "internal_admin";
@@ -216,6 +231,22 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
                 .check_uses_using = if (ddl.action == .create) !ddl.check_specified and commands.update else if (ddl.check_specified) false else prior.?.check_uses_using,
             };
             try record.validate(table, schema_digest, view);
+            if (ddl.tenant_key) |column| {
+                const ordinal = for (table.columns, 0..) |field, i| {
+                    if (field.type == .string and std.mem.eql(u8, field.name, column)) break i;
+                } else return error.InvalidRowPolicyRecord;
+                const document = table.storage_mode == .document;
+                if (!record.isTenantBoundaryOn(ordinal, document, column)) return error.InvalidRowPolicyRecord;
+                if (prior) |existing| {
+                    if (!existing.isTenantBoundaryOn(ordinal, document, column)) return error.CatalogAlreadyExists;
+                    if (key_status) |stamp| switch (stamp.phase) {
+                        .active => return .{},
+                        .pending_install, .serving_install => return .{ .mutation_outcome = .committed_pending },
+                        .disabled => {},
+                        else => return error.RowPolicyCatalogChanged,
+                    };
+                }
+            }
             break :blk .{ .expected_revision = state.revision, .change = .{ .put = record } };
         },
     };
@@ -223,7 +254,13 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     if (bound) |objects| change.expected_schema_version = objects.schema_version;
     var internal_context = context;
     internal_context.setting_admin = true;
+    if (ddl.tenant_key != null) {
+        internal_context.row_policy_install_authority = true;
+        change.enable_on_put = true;
+        change.expected_schema_version = table.schema_version;
+    }
     _ = try server.source.systemCatalog(a, internal_context, .{ .policy_definition_mutate = change });
+    if (change.enable_on_put) return .{ .mutation_outcome = .committed_pending };
     for (state.policy_publications) |publication| if (publication.table_id == physical.table_id and publication.phase == .active)
         return .{ .mutation_outcome = .committed_pending };
     return .{};

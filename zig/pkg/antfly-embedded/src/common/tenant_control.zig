@@ -104,7 +104,7 @@ pub const Request = struct {
                 std.mem.startsWith(u8, self.worker, "api-key:") and self.worker.len > 8) or
             std.mem.indexOfScalar(u8, self.worker, 0) != null or
             (self.mode == .indexes) != (self.text or self.vector) or
-            self.members.len > 8 or (self.members.len > 0 and self.mode != .shared and self.mode != .dedicated) or
+            self.members.len > 8 or (self.members.len > 0 and (self.mode == .indexes or self.mode == .retire)) or
             (self.cold_windows orelse 2) < 2) return error.InvalidConfig;
         inline for (@typeInfo(Work).@"struct".field_names) |f| {
             const hot = @field(self.promote, f);

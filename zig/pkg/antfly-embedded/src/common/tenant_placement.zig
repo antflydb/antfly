@@ -85,7 +85,9 @@ pub const Observation = struct {
         if ((self.work == null) != (work_sample == null)) return reset;
         if (self.epoch != owner.epoch or self.generation != p.generation) return reset;
         if (sequence < self.sequence) return error.VersionConflict;
-        if ((self.moving and (request == null or request.?.mode != .observe)) or now -| self.at_ms < p.window_ms) return self;
+        // Group members keep sampling until the common decision is durable.
+        // A single cold member must not latch an old vote for demotion.
+        if ((self.moving and (request == null or (request.?.mode != .observe and request.?.members.len == 0))) or now -| self.at_ms < p.window_ms) return self;
         if (now - self.at_ms >= @as(u64, p.window_ms) * 2 or (owner.epoch != 0 and now -| owner.moved_ms < p.cooldown_ms)) return reset;
         const work = @as(u128, sequence - self.sequence) * p.window_ms;
         const duration: u128 = now - self.at_ms;
@@ -180,6 +182,8 @@ pub const Policy = struct {
     // The inventory bounds cost. All automatic workers in a cluster
     // share a durable start-rate limit, independent of ingress count.
     automatic_slots: u16 = 0,
+    /// Permit local administrators to manage preauthorized catalog pairs.
+    sql_management: bool = false,
     transfers: ?control.Budget = null,
     migration_interval_ms: u32 = 60000,
     /// Unserved destinations only. Classification for layout cannot
@@ -194,6 +198,7 @@ pub const Policy = struct {
     revision: ?S = null,
 
     pub fn validate(self: Policy, tenant_keys: bool) !void {
+        if (self.sql_management and (self.transfers == null or self.automatic_slots == 0)) return error.InvalidConfig;
         if (self.transfers) |b| try b.validate();
         if (self.revision) |value| {
             if (value.len != 64) return error.InvalidConfig;

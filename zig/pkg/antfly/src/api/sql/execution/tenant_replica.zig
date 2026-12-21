@@ -164,28 +164,95 @@ pub fn progress(a: std.mem.Allocator, status: S, applied: u64, head: u64, n: usi
     return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .status = status, .sequence = applied, .head = head, .rows_affected = n }, .{}) };
 }
 
+// A group consumes one start permit. Keep its direction until every
+// checkpoint is ready, even if the pressure disappears mid-copy. Owner
+// epochs, unlike generation, change on every automatic round trip.
+const Decision = struct {
+    generation: u64,
+    dedicated: bool,
+    epochs: [8]u64 = @splat(0),
+
+    fn applies(self: Decision, plan: routing.Request, owner: placement.Owner) bool {
+        if (self.generation != plan.generation or self.dedicated != (owner.target == owner.partition)) return false;
+        for (plan.members, 0..) |m, i| if (m.root == plan.root) return self.epochs[i] == owner.epoch;
+        return false;
+    }
+};
+
+fn decideGroup(x: Access, stream: Stream, owner: placement.Owner, plan: routing.Request, now: u64, tx: *Control) !?Decision {
+    const profile = x.server.tenantProfile() orelse return error.Forbidden;
+    var decision = Decision{ .generation = plan.generation, .dedicated = owner.target == owner.partition };
+    for (plan.members, 0..) |m, i| {
+        if (m.root == plan.root) {
+            decision.epochs[i] = owner.epoch;
+            continue;
+        }
+        const entry = profile.partitionFor(m.root, x.tenant) orelse return error.Forbidden;
+        if (entry.table_id != m.target or entry.partition.?.mode != .catalog) return error.Forbidden;
+        const part = entry.partition.?;
+        const prefix = try std.fmt.allocPrint(x.a, "c1/{d}/{s}", .{ m.root, x.bounds.from });
+        const key = try std.fmt.allocPrint(x.a, "{s}placement", .{prefix});
+        const row = try Stream.read(x, stream.name, key) orelse return null;
+        const other = try routing.parseRequest(x.a, row.json, entry);
+        if (!controller.sameGroup(plan, other)) return null;
+        try tx.observe(x.a, key, row);
+        const fence = try std.fmt.allocPrint(x.a, "{s}handoff", .{prefix});
+        const sealed = try Stream.read(x, stream.name, fence);
+        const route = if (sealed) |r| try std.json.parseFromSliceLeaky(placement.Owner, x.a, r.json, .{}) else placement.Owner{ .target = m.root, .partition = m.target, .epoch = 0, .moved_ms = 0 };
+        if ((sealed != null and route.epoch == 0) or decision.dedicated != try route.dedicated(m.root, m.target)) return null;
+        if (route.epoch != 0 and now -| route.moved_ms < part.cooldown_ms) return null;
+        try tx.observe(x.a, fence, sealed);
+        decision.epochs[i] = route.epoch;
+        // Any hot member promotes. Every member must independently show
+        // recent, sustained low demand before we let the group return.
+        if (decision.dedicated) {
+            const observation = try std.fmt.allocPrint(x.a, "c1/{d}/{s}observation", .{ m.target, x.bounds.from });
+            const sample = try Stream.read(x, stream.name, observation) orelse return null;
+            const vote = try std.json.parseFromSliceLeaky(placement.Observation, x.a, sample.json, .{});
+            if (!vote.moving or vote.generation != plan.generation or vote.epoch != route.epoch or
+                vote.at_ms > now or now - vote.at_ms >= @as(u64, part.window_ms) * 2) return null;
+            try tx.observe(x.a, observation, sample);
+        }
+    }
+    return decision;
+}
+
 // Only an enrolled replica job drives automatic transfers. The active
 // owner's stream is sampled independently of changes made by the copier.
 // A decision and its budget reservation commit in the same transaction.
 fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.Partition, request: ?routing.Request, now: u64, attempt: @import("tenant_jobs.zig").Attempt, cuts: *Adapter.TenantPolicies, adapter: *Adapter, tx: *Control) !bool {
     const a = x.a;
     const key = try std.fmt.allocPrint(a, "{s}observation", .{stream.prefix});
+    const grouped = request != null and request.?.mode == .automatic and request.?.members.len != 0;
+    const decision_key = if (grouped) try std.fmt.allocPrint(a, "c1/{d}/{s}decision", .{ request.?.members[0].root, x.bounds.from }) else "";
+    if (grouped) {
+        const decision = try Stream.read(x, stream.name, decision_key);
+        try tx.observe(a, decision_key, decision);
+        if (decision) |r| {
+            const saved = try std.json.parseFromSliceLeaky(Decision, a, r.json, .{});
+            if (saved.applies(request.?, owner)) return true;
+        }
+    }
     const row = try Stream.read(x, stream.name, key);
     const previous = if (row) |value| try std.json.parseFromSliceLeaky(placement.Observation, a, value.json, .{}) else placement.Observation{ .epoch = owner.epoch, .generation = rule.generation, .at_ms = now, .sequence = stream.state.sequence };
     const work = if (request) |r| try controller.workload(x, stream, r) else null;
     const next = try previous.measure(rule, owner, stream.state.sequence, now, request, work);
     const execute = request == null or request.?.mode != .observe;
     try tx.observe(a, key, row);
-    if (row != null and std.meta.eql(previous, next)) return next.moving and execute;
+    if (row != null and std.meta.eql(previous, next)) return !grouped and next.moving and execute;
     if (next.moving and execute) {
-        const budget = "placement/v1/start";
-        const token = try Stream.read(x, stream.name, budget);
-        if (token) |r| {
-            const prior = try std.json.parseFromSliceLeaky(struct { at_ms: u64 }, a, r.json, .{});
-            if (now -| prior.at_ms < x.server.tenantProfile().?.placement.migration_interval_ms) return false;
+        const decision = if (grouped) try decideGroup(x, stream, owner, request.?, now, tx) else null;
+        if (!grouped or decision != null) {
+            const budget = "placement/v1/start";
+            const token = try Stream.read(x, stream.name, budget);
+            if (token) |r| {
+                const prior = try std.json.parseFromSliceLeaky(struct { at_ms: u64 }, a, r.json, .{});
+                if (now -| prior.at_ms < x.server.tenantProfile().?.placement.migration_interval_ms) return false;
+            }
+            try tx.observe(a, budget, token);
+            try tx.put(a, budget, .{ .at_ms = now });
+            if (decision) |value| try tx.put(a, decision_key, value);
         }
-        try tx.observe(a, budget, token);
-        try tx.put(a, budget, .{ .at_ms = now });
     }
     try tx.put(a, key, next);
     // This is a monotonic observation, not a snapshot. A concurrent write

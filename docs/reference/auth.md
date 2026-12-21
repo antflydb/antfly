@@ -499,6 +499,44 @@ for each phase of the mutation, including old-row reads, normalization and
 relational integrity checks. Direct document mutations, delegated view proofs and
 administrative jobs remain unavailable to that credential.
 
+### Declaring a tenant key
+
+Use a local administrator on an authenticated instance. For a new table
+with tenant-wide application access, submit each statement separately.
+
+```sql
+CREATE TABLE documents (
+    tenant_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    content TEXT,
+    PRIMARY KEY (tenant_id, id)
+);
+CREATE POLICY app_access ON documents AS PERMISSIVE FOR ALL TO PUBLIC
+    USING (true) WITH CHECK (true);
+ALTER TABLE documents SET TENANT KEY (tenant_id);
+```
+
+The permissive policy is an explicit choice. Narrow it when the application
+requires additional access restrictions. The final statement creates the
+restrictive `antfly_tenant_key` policy for all commands and starts row-level
+security publication in the same metadata commit. Both existing and new
+images must match `auth_attribute('tenant_id')`. Use a string column with a
+lowercase SQL identifier. Repeating the declaration for the same column
+is safe. A conflicting column or policy definition is rejected.
+
+Wait for the serving policy generation and catalog epoch before enrolling
+the immutable table ID, verifying grants and enabling tenant access. For a
+fresh relational table, use `tenant_keys` and `native_sql_writes` as below.
+Verify the physical key layout before enabling prefix routing on an existing
+table. The command cannot rewrite old data or grant table privileges.
+For normal SQL inserts the database generates a tenant-prefixed storage ID
+when `_id` is omitted. The application can use its logical key directly.
+
+```sql
+INSERT INTO documents (tenant_id, id, content) VALUES ('acme', 'one', 'First');
+SELECT content FROM documents WHERE id = 'one';
+```
+
 ### SQL writes on existing tables
 
 For a permanent relational or document table, configure `grants_table_id`
@@ -1011,6 +1049,56 @@ generation with `retire` deletes the inactive tenant copy. A worker can
 also call `SyncTenantReplica` one page at a time for indexing or retirement.
 See the [controller design](../design/tenant-placement-controller.md)
 for group publication, failure handling and retention.
+
+### Managing placement with SQL
+
+To give a local database operator control after enrollment, set
+`tenant_isolation.placement.sql_management` to `true`. It defaults to
+`false` and requires transfer limits and automatic slots. Choose a single
+writer for desired state. Stop any external publisher before switching.
+Upgrade all participating nodes first. Keep a continuous `replicate` job
+running for each pair under the approved worker's own credential.
+
+Use one statement per request to `POST /db/v1/sql` with a local
+administrator outside a tenant session. The tenant pgwire listener accepts
+application queries only. Use a literal tenant or bind it as `$1`.
+
+```sql
+SHOW TENANT 'store-7' PLACEMENT;
+ALTER TENANT 'store-7' SET PLACEMENT = 'dedicated' IF GENERATION 1;
+ALTER TENANT 'store-7' SET PLACEMENT = 'automatic';
+ALTER TENANT 'store-7' SET PLACEMENT = 'shared';
+```
+
+`SHOW` returns a JSON array in the `placement` column. Compare desired
+`mode` and `generation` with serving `owner` and `epoch` for each root.
+IDs and counters are decimal strings. `ALTER` acknowledges the catalog
+commit. Wait for the serving owner before relying on a completed move.
+After a lost response, read the current generation and state. A stale
+condition returns HTTP 409. Reissuing the same mode without a condition
+does not create a new generation.
+
+An exact catalog pair with a configured principal can start at generation
+zero. Pooled pairs and groups require an initial SDK plan. SQL addresses
+the complete matching enrollment, either one pair or a declared group of
+two to eight pairs. All members must agree on generation, worker, mode
+and membership. Use `observe` to collect measurements without moving, or
+`automatic` for pressure-driven ownership. On a single pair with a shared
+owner use `text`, `vector` or `indexes` for the corresponding secondaries
+or `retire` to remove an inactive copy. A dedicated owner in a pool can
+share its table with other tenants. Choose exclusive resources separately.
+
+Go clients can build the tenant key declaration with `sdk.TenantKeyRequest`
+and submit it with `ExecuteSQL`. After initial enrollment, the operator
+can use the generation from a status read to avoid overwriting a change.
+
+```go
+state, err := operator.ShowTenantPlacement(ctx, "store-7")
+if err != nil {
+    return err
+}
+return operator.SetTenantPlacement(ctx, "store-7", "automatic", &state[0].Generation)
+```
 
 ### Moving a tenant between protected tables
 

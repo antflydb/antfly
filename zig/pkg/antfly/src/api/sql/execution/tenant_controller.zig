@@ -83,6 +83,15 @@ pub fn retire(x: Access, dest: Stream, owner: placement.Owner, limit: u8, req: d
     return replica.progress(a, if (done) "retired" else "retiring", dest.state.sequence, dest.state.sequence, keys.len);
 }
 
+pub fn sameGroup(plan: control.Request, other: control.Request) bool {
+    if (plan.generation != other.generation or plan.mode != other.mode or
+        !eq(u8, plan.worker, other.worker) or plan.members.len != other.members.len) return false;
+    for (plan.members, other.members) |l, r| {
+        if (l.root != r.root or l.target != r.target or !eq(u8, l.source, r.source)) return false;
+    }
+    return true;
+}
+
 // The last ready member publishes every handoff in one transaction. The
 // other workers need no rendezvous in memory and cannot publish a subset.
 pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source: S, tx: *docs.Control, cuts: *Adapter.TenantPolicies, adapter: *Adapter) !void {
@@ -103,8 +112,7 @@ pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source:
         var origin = try Stream.open(root);
         var dest = try Stream.open(child);
         const other = try desired(child, origin, tx);
-        if (other.generation != plan.generation or other.mode != plan.mode or
-            !eq(u8, try std.json.Stringify.valueAlloc(a, other.members, .{}), try std.json.Stringify.valueAlloc(a, plan.members, .{}))) return error.VersionConflict;
+        if (!sameGroup(plan, other)) return error.VersionConflict;
         const fence = try std.fmt.allocPrint(a, "{s}handoff", .{origin.prefix});
         const row = try Stream.read(child, origin.name, fence);
         var route = if (row) |r| try std.json.parseFromSliceLeaky(placement.Owner, a, r.json, .{}) else placement.Owner{ .epoch = 0, .target = member.root, .partition = member.target, .moved_ms = 0 };

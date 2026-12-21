@@ -2687,12 +2687,11 @@ pub fn validateBoundPolicy(alloc: std.mem.Allocator, store: anytype, group: u64,
     if (try tables_api.schemaVersion(table.schema_json) != expected) return error.CatalogGenerationChanged;
 }
 
-/// Durable draft-only policy mutation. The authorization is a body-bound
-/// administrator service grant; this transition never installs an owner
-/// bundle or flips the serving publication. Ambiguous outcomes require a
-/// status read rather than replaying an uncertain command.
+/// A body-bound administrator grant can store a draft or enqueue installation
+/// with the definition. Only owner acknowledgments can advance serving state.
+/// Ambiguous outcomes require a status read before retrying.
 pub fn mutatePolicyDefinition(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: @import("antfly_local_sources").system_catalog_policies.Command) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
+    if (!context.setting_admin or (command.enable_on_put and !context.row_policy_install_authority)) return error.Forbidden;
     try context.ensureActive();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_row_policy_intent_version);
     svc.lockCatalogMutation();

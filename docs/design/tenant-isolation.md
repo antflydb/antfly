@@ -26,6 +26,24 @@ Other restrictive policies and credential filters still apply. A matching
 permissive policy must also exist. Approve a shared reference table separately
 and only when every authorized tenant may read every row.
 
+Use [SET TENANT KEY](../reference/auth.md#declaring-a-tenant-key) to express
+that invariant on a new or existing table. The SQL compiler constructs both
+predicates from a single column identifier and a fixed authenticated claim.
+Admin admission validates the bound policy and catalog revision. The same
+metadata proposal stores the definition and begins a topology-fenced
+publication. A lost receipt can be reconciled by repeating the declaration
+on the same table ID. A serving matching key succeeds without incrementing
+the generation. A different definition under that name is a conflict.
+Keep the relation offline until owner acknowledgement and inventory
+enrollment. A policy declaration never changes the encoding of old keys.
+
+For a tenant-keyed SQL insert without an explicit storage ID, generate an
+opaque row identity under the authenticated tenant prefix. Logical primary
+keys and unique constraints continue to use native SQL enforcement.
+Require the owner in every uniqueness domain before admitting writes.
+Retain explicit storage IDs for existing integrations and validate their
+prefix on each write. Both paths check the proposed tenant column.
+
 Use separate authorization domains for ordinary application documents and
 for collections with mixed contribution permissions. The document dispatcher
 refuses audience-scoped membership tables. Keep raw evidence, resolver, grant

@@ -82,6 +82,26 @@ maintenance. Logical authorization always applies.
    convergence. Neither the proxy nor the controller may invent a route
    from any earlier signal.
 
+## Database and deployment responsibilities
+
+The logical tenant key, physical primary prefix, secondary indexes, write
+owner, consensus placement and compute isolation are independent choices.
+Declaring a key installs the mandatory row policy. The authenticated SQL
+writer can generate the physical prefix. An ordinary query keeps its
+logical table name as these choices change.
+
+[Operator SQL](../reference/auth.md#managing-placement-with-sql) edits
+existing catalog plans under a deployment opt-in. Exact single-pair slots
+can bootstrap from a pinned principal. A pool needs an approved worker
+per tenant. No SQL option can nominate a host, table ID or credential.
+An update retains the worker, targets and pressure thresholds. It checks
+all request versions, content digests and owner epochs in one transaction.
+Status reads revalidate that same read set before returning. Membership
+changes require explicit provisioning. A deployment controller supplies
+inventory, budgets and placement constraints and may own publication
+instead of enabling operator SQL. It never authorizes an application row
+from a placement observation.
+
 ## Observation, admission and movement
 
 Start a continuous replica job in `observe` mode. Each interval measures
@@ -155,9 +175,14 @@ old route by writing its cached checkpoint.
   worker requesting cutover resolves every relation again and checks
   permissions and checkpoints in the same direction. Publish all owner
   records and invalidate the positions in one control transaction. A
-  concurrent writer holds the group back. Automatic group selection and
-  discovery of arbitrary foreign-key dependencies remain outside this
-  protocol.
+  concurrent writer holds the group back. In automatic mode any hot
+  member can promote the group. Returning to shared requires sustained
+  low demand on every member. A cold vote expires after two observation
+  windows. The controller records a common direction and the vector of
+  owner epochs under the lowest root, in the transaction that reserves
+  one migration start. All workers resume that decision across retries.
+  An owner change or a higher plan generation invalidates it. Declare
+  group dependencies explicitly before enabling movement.
 * **Return and retirement.** Publish a higher-generation `shared` request.
   Reverse the copy and replay before flipping the active owner. Keep the
   old copy during the rollback interval. Use `retire` only after the root

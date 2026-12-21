@@ -410,6 +410,52 @@ pub const CompiledScalar = struct {
     }
 };
 
+/// Operator commands are outside transaction/session SQL. Reuse the SQL
+/// lexer and literal parser, including quoted strings and single-statement
+/// validation, without sending administrative state into the plan cache.
+pub const TenantPlacement = struct {
+    tenant: ast.Value,
+    mode: ?[]const u8 = null,
+    expected: ?u64 = null,
+};
+
+pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlacement {
+    var words = std.mem.tokenizeAny(u8, sql, " \t\r\n");
+    const first = words.next() orelse return null;
+    const alter = std.ascii.eqlIgnoreCase(first, "ALTER");
+    if ((!alter and !std.ascii.eqlIgnoreCase(first, "SHOW")) or !std.ascii.eqlIgnoreCase(words.next() orelse return null, "TENANT")) return null;
+    if (sql.len > 4096) return error.SqlLimitExceeded;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const lexed = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, 16, null) catch return error.InvalidSqlSyntax;
+    const tokens = switch (lexed) {
+        .tokens => |list| list.items,
+        .diagnostic => return error.InvalidSqlSyntax,
+    };
+    var diagnostic: Diagnostic = .{};
+    var p: Parser = .{ .alloc = a, .source = sql, .tokens = tokens, .limits = .{ .max_parameters = 1 }, .diagnostic = &diagnostic, .control = null };
+    if (!p.ddlWord(first) or !p.ddlWord("TENANT")) return null;
+    if (!p.peek(.string) and !p.peek(.placeholder)) return null;
+    var result: TenantPlacement = .{ .tenant = try p.value() };
+    if (alter and !p.keyword(.set)) return error.InvalidSqlSyntax;
+    if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
+    if (alter) {
+        try p.expect(.eq);
+        if (!p.peek(.string)) return error.InvalidSqlSyntax;
+        result.mode = (try p.value()).string;
+        if (p.ddlWord("IF")) {
+            if (!p.ddlWord("GENERATION") or !p.peek(.number)) return error.InvalidSqlSyntax;
+            const digits = p.tokens[p.pos].text;
+            for (digits) |d| if (!std.ascii.isDigit(d)) return error.InvalidSqlSyntax;
+            result.expected = std.fmt.parseInt(u64, digits, 10) catch return error.InvalidSqlSyntax;
+            p.pos += 1;
+        }
+    }
+    _ = p.take(.semicolon);
+    if (p.pos != tokens.len) return error.InvalidSqlSyntax;
+    return result;
+}
+
 pub fn compileScalar(allocator: std.mem.Allocator, sql: []const u8, limits: Limits) Error!CompiledScalar {
     return compileScalarControlled(allocator, sql, limits, null);
 }
@@ -5807,6 +5853,32 @@ const Parser = struct {
             if (self.keyword(.table)) {
                 _ = self.keyword(.only);
                 const target = try self.name();
+                const after_target = self.pos;
+                if (self.keyword(.set) and self.ddlWord("TENANT")) {
+                    if (!self.ddlWord("KEY")) return self.fail(error.InvalidSqlSyntax, "SET TENANT requires KEY");
+                    try self.expect(.lparen);
+                    const column = try self.identifier();
+                    try self.expect(.rparen);
+                    if (column.len == 0 or column.len > 63 or std.mem.eql(u8, column, "_id"))
+                        return self.fail(error.InvalidSqlSyntax, "tenant key requires a user column");
+                    for (column, 0..) |c, i| if (c != '_' and !std.ascii.isLower(c) and !(i > 0 and std.ascii.isDigit(c)))
+                        return self.fail(error.InvalidSqlSyntax, "invalid tenant key column");
+                    const claim = try self.scalarNode(.{ .literal = .{ .string = "tenant_id" } });
+                    const tenant = try self.scalarNode(.{ .call = .{ .name = "auth_attribute", .args = try self.alloc.dupe(*const ast.Scalar, &.{claim}) } });
+                    const guard = try self.scalarNode(.{ .binary = .{ .op = .eq, .left = try self.scalarNode(.{ .column = column }), .right = tenant } });
+                    return .{ .policy_ddl = .{
+                        .action = .create,
+                        .tenant_key = column,
+                        .name = "antfly_tenant_key",
+                        .table = target,
+                        .permissive = false,
+                        .using_specified = true,
+                        .using = guard,
+                        .check_specified = true,
+                        .with_check = guard,
+                    } };
+                }
+                self.pos = after_target;
                 const change: ?@FieldType(ast.PolicyDdl, "action") = if (self.ddlWord("ENABLE")) .enable else if (self.ddlWord("DISABLE")) .disable else null;
                 if (change) |action| {
                     if (!self.ddlWord("ROW") or !self.ddlWord("LEVEL") or !self.ddlWord("SECURITY"))
@@ -6194,6 +6266,38 @@ test "constraint name provenance distinguishes explicit identifiers from generat
     var altered = try compile(std.testing.allocator, "ALTER TABLE t ADD CONSTRAINT sql_unique_0 UNIQUE (email)", .{});
     defer altered.deinit();
     try std.testing.expect(altered.statement.catalog_ddl.schema_change.?.generatedConstraintName() == null);
+}
+
+test "tenant SQL declarations lower to one boundary and a bounded control request" {
+    var key = try compile(std.testing.allocator, "ALTER TABLE public.accounts SET TENANT KEY (org)", .{});
+    defer key.deinit();
+    const policy = key.statement.policy_ddl;
+    try std.testing.expectEqualStrings("org", policy.tenant_key.?);
+    try std.testing.expect(!policy.permissive and policy.command == .all and policy.using.? == policy.with_check.?);
+    try std.testing.expectEqualStrings("org", policy.using.?.binary.left.column);
+    try std.testing.expectEqualStrings("auth_attribute", policy.using.?.binary.right.call.name);
+    try std.testing.expectEqualStrings("tenant_id", policy.using.?.binary.right.call.args[0].literal.string);
+    if (compile(std.testing.allocator, "ALTER TABLE accounts SET ENABLE ROW LEVEL SECURITY", .{})) |invalid| {
+        var parsed = invalid;
+        defer parsed.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expect(err == error.InvalidSqlSyntax or err == error.UnsupportedSqlShape);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const move = (try tenantPlacement(a, "alter tenant 'O''Neill' set placement = 'automatic' IF GENERATION 18446744073709551615;")).?;
+    try std.testing.expectEqualStrings("O'Neill", move.tenant.string);
+    try std.testing.expectEqualStrings("automatic", move.mode.?);
+    try std.testing.expectEqual(std.math.maxInt(u64), move.expected.?);
+    const show = (try tenantPlacement(a, "SHOW TENANT $1 PLACEMENT")).?;
+    try std.testing.expect(show.tenant.parameter == 1 and show.mode == null);
+    try std.testing.expect(try tenantPlacement(a, "SHOW TENANT MIGRATION FENCE $1 ON $2") == null);
+    for ([_][]const u8{
+        "ALTER TENANT $1 SET PLACEMENT = 'shared'; SELECT 1",
+        "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION -1",
+        "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 18446744073709551616",
+        "SHOW TENANT $1 PLACEMENT extra",
+    }) |bad| try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, bad));
 }
 
 test "policy DDL parses draft definitions and never accepts publication commands" {

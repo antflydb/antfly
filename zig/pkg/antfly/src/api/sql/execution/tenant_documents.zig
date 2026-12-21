@@ -487,9 +487,12 @@ pub const Control = struct {
     }
     pub fn commit(self: Control, x: Access, stream: Stream) !void {
         try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
-        try x.context.ensureActive();
-        const writer = x.server.table_writes orelse return error.ReadUnavailable;
-        const result = try writer.commitTransactionWithCancellation(x.a, &.{.{ .table_name = stream.name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, x.context.cancellation) orelse return error.ReadUnavailable;
+        return self.commitControl(x.a, x.server, x.context, stream.name);
+    }
+    pub fn commitControl(self: Control, a: A, server: *Server, context: Context, name: S) !void {
+        try context.ensureActive();
+        const writer = server.table_writes orelse return error.ReadUnavailable;
+        const result = try writer.commitTransactionWithCancellation(a, &.{.{ .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, context.cancellation) orelse return error.ReadUnavailable;
         switch (result) {
             .conflict => return error.VersionConflict,
             .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) return error.ReadUnavailable,

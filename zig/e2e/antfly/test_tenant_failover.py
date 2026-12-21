@@ -311,7 +311,9 @@ def test_tenant_quota_process_loss(tenant_cluster):
     c.assert_processes_alive()
 
 
-def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant_docs"):
+def _install_tenant_policy(
+    c, admin, table_id, column="tenant_id", table="tenant_docs", *, declarative=False
+):
     if c.backend == "quepaxa":
         # Each catalog voter can serve a linearizable status read. The
         # public SQL endpoint belongs to a data process on this backend.
@@ -337,19 +339,22 @@ def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant
     ddl(
         f"CREATE POLICY app_access ON {table} AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)"
     )
-    test = {"term": {column: {"$auth": "metadata.tenant_id"}}}
-    ddl(
-        "CREATE TENANT POLICY $1 ON $2",
-        {
-            "name": "tenant_boundary",
-            "mode": "restrictive",
-            "operations": ["select", "insert", "update", "delete"],
-            "using": test,
-            "with_check": test,
-        },
-        table,
-    )
-    ddl(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+    if declarative:
+        ddl(f'ALTER TABLE "{table}" SET TENANT KEY ("{column}")')
+    else:
+        test = {"term": {column: {"$auth": "metadata.tenant_id"}}}
+        ddl(
+            "CREATE TENANT POLICY $1 ON $2",
+            {
+                "name": "tenant_boundary",
+                "mode": "restrictive",
+                "operations": ["select", "insert", "update", "delete"],
+                "using": test,
+                "with_check": test,
+            },
+            table,
+        )
+        ddl(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
 
     def serving():
         response = requests.post(
@@ -375,6 +380,17 @@ def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant
 
     pin = wait_until(serving, timeout_s=60)
     assert pin
+    if declarative:
+        ddl(f"ALTER TABLE {table} SET TENANT KEY ({column})")
+        assert serving() == pin
+        for bad in ["label", "_id", "account, label", "auth_attribute('tenant_id')"]:
+            rejected = admin.post(
+                sql_base + "/sql",
+                json={"statement": f"ALTER TABLE {table} SET TENANT KEY ({bad})"},
+                timeout=15,
+            )
+            assert 400 <= rejected.status_code < 500, rejected.text[:240]
+        assert serving() == pin
     return pin
 
 
@@ -488,7 +504,9 @@ def _install_document_cluster(
                 _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
             if placement is not None:
                 _seed_cluster_docs_when_writable(c, admin, "tenant_stage", docs)
-        pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"], column)
+        pin = _install_tenant_policy(
+            c, admin, c.table_ids["tenant_docs"], column, declarative=partition_indexes
+        )
         if storage_mode == "relational":
             pin["native_sql_writes"] = True
         if documents:
@@ -669,6 +687,28 @@ def _quepaxa_case(mode):
     )
 
 
+def _placement_sql(
+    base, statement="SHOW TENANT $1 PLACEMENT", params=("t0",), expected=200
+):
+    response = requests.post(
+        base + "/sql",
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        json={"statement": statement, "parameters": list(params)},
+        timeout=20,
+    )
+    assert response.status_code == expected, (
+        statement,
+        response.status_code,
+        response.text[:350],
+    )
+    if expected == 200:
+        result = response.json()
+        if result["command_tag"] == "SHOW":
+            return json.loads(result["rows"][0][0])
+        assert result["command_tag"] == "ALTER TENANT"
+        assert result["mutation_outcome"] == "committed"
+
+
 @pytest.mark.parametrize(
     "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
 )
@@ -696,6 +736,7 @@ def test_tenant_placement_catalog(tenant_cluster):
         [root, child],
         placement={
             "automatic_slots": 1,
+            "sql_management": True,
             "document_units": 8,
             "transfers": {"page_rows": 2, "meter_reads": True},
         },
@@ -761,12 +802,29 @@ def test_tenant_placement_catalog(tenant_cluster):
         return True
 
     sql("SELECT label FROM tenant_copy", expected=403)
+    sql("ALTER TENANT 't0' SET PLACEMENT = 'dedicated'", expected=403)
+    sql("SHOW TENANT 't0' PLACEMENT", expected=403)
+    base = endpoints[0]
+    _placement_sql(base, expected=403)
     write("first")
     desired(1, "indexes", text=True, vector=True)
+    _placement_sql(base, params=("t1",), expected=403)
+    _placement_sql(
+        base, "ALTER TENANT $1 SET PLACEMENT = 'text'; SELECT 1", expected=400
+    )
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'invalid'", expected=400)
+    _placement_sql(
+        base,
+        "ALTER TENANT $1 SET PLACEMENT = 'dedicated' IF GENERATION 0",
+        expected=409,
+    )
+    assert _placement_sql(base)[0]["generation"] == "1"
     assert sql("SELECT label FROM tenant_copy")["rows"] == []
     step("caught_up")
     assert wait_until(lambda: search("first"), timeout_s=30)
-    desired(2, "indexes", text=True)
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'text' IF GENERATION 1")
+    _placement_sql(base, "alter tenant 't0' set placement = 'text';", ())
+    assert _placement_sql(base)[0]["generation"] == "2"
     search("first", stale=True)
     step("caught_up")
     assert wait_until(lambda: search("first"), timeout_s=30)
@@ -775,17 +833,25 @@ def test_tenant_placement_catalog(tenant_cluster):
     assert sql("SELECT label FROM tenant_copy")["rows"] == [["first"]]
     step("caught_up")
     assert wait_until(lambda: search("changed"), timeout_s=30)
-    desired(3, "dedicated")
+    _placement_sql(base, "ALTER TENANT 't0' SET PLACEMENT = 'dedicated'", ())
+    pending = _placement_sql(base)[0]
+    assert pending["mode"] == "dedicated" and pending["owner"] == "shared"
     step("cutover")
+    assert _placement_sql(base)[0]["owner"] == "dedicated"
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'retire'", expected=409)
     write("promoted")
     assert sql("SELECT label FROM tenant_copy")["rows"] == [["promoted"]]
-    desired(4, "shared")
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 3")
     step("cutover")
     write("root")
-    desired(5, "retire")
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'retire'")
     step("retired")
     assert sql("SELECT label FROM tenant_copy")["rows"] == []
     assert sql("SELECT label FROM tenant_docs")["rows"] == [["root"]]
+    _placement_sql(base, "ALTER TENANT 't0' SET PLACEMENT = 'automatic'", ())
+    status = _placement_sql(base)[0]
+    assert status["mode"] == "automatic" and status["epoch"] == "2"
+    assert status["generation"] == "6"
     c.assert_processes_alive()
 
 
@@ -818,6 +884,11 @@ def test_tenant_group_cutover(tenant_cluster):
                 "pooled": True,
                 "mode": "catalog",
                 "name": replica,
+                "window_ms": 2500,
+                "windows": 2,
+                "cooldown_ms": 5000,
+                "promote_writes": 1,
+                "demote_writes": 0,
             },
         )
         members.append(
@@ -825,7 +896,14 @@ def test_tenant_group_cutover(tenant_cluster):
         )
     members.sort(key=lambda member: member["root"])
     _activate_tenant_tables(
-        c, tables, placement={"automatic_slots": 2, "transfers": {}}
+        c,
+        tables,
+        placement={
+            "automatic_slots": 2,
+            "transfers": {},
+            "sql_management": True,
+            "migration_interval_ms": 1000,
+        },
     )
     grant, sql, command = _tenant_worker(
         c,
@@ -916,6 +994,38 @@ def test_tenant_group_cutover(tenant_cluster):
     for _, _, name, replica in pairs:
         sql(f"UPDATE {name} SET label='moved' WHERE _id=$1", [key])
         assert sql(f"SELECT label FROM {replica}")["rows"] == [["moved"]]
+    base = endpoints[leader - 1]
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'automatic' IF GENERATION 1")
+    assert [r["generation"] for r in _placement_sql(base)] == ["2", "2"]
+
+    def owners(epoch, owner):
+        result = _placement_sql(base)
+        assert len(result) == 2
+        assert result[0]["owner"] == result[1]["owner"]
+        return all(r["epoch"] == str(epoch) and r["owner"] == owner for r in result)
+
+    for _, _, name, replica in pairs:
+        command(
+            "SUBMIT TENANT JOB",
+            {"id": "balance", "task": "replicate", "source": name},
+            table=replica,
+        )
+    # A busy sibling prevents a cold member from demoting the group.
+    for i in range(17):
+        sql("UPDATE tenant_more SET label=$1 WHERE _id=$2", [f"busy{i}", key])
+        assert owners(1, "dedicated")
+        time.sleep(0.7)
+    assert wait_until(lambda: owners(2, "shared"), timeout_s=75)
+    # Pressure on one member suffices to promote the whole family.
+    for i in range(45):
+        if owners(3, "dedicated"):
+            break
+        sql("UPDATE tenant_docs SET label=$1 WHERE _id=$2", [f"busy{i}", key])
+        time.sleep(0.7)
+    assert wait_until(lambda: owners(3, "dedicated"), timeout_s=45)
+    for _, _, _, replica in pairs:
+        command("CANCEL TENANT JOB", {"id": "balance"}, table=replica)
+    assert sql("SELECT label FROM tenant_more")["rows"] == [["busy16"]]
     c.assert_processes_alive()
 
 
@@ -1196,7 +1306,8 @@ def test_tenant_placement_observe(tenant_cluster):
 @pytest.mark.parametrize(
     "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
 )
-def test_tenant_partition_automatic(tenant_cluster):
+@pytest.mark.parametrize("catalog", [False, True])
+def test_tenant_partition_automatic(tenant_cluster, catalog):
     """A bounded worker promotes a busy owner and returns an idle one."""
     c = tenant_cluster
     base = _install_document_cluster(c, 2, documents=True, indexed_writes=True)[0]
@@ -1208,7 +1319,7 @@ def test_tenant_partition_automatic(tenant_cluster):
         partition={
             "tenant_id": "t0",
             "name": "tenant_copy",
-            "mode": "automatic",
+            "mode": "catalog" if catalog else "automatic",
             "window_ms": 2500,
             "windows": 2,
             "cooldown_ms": 8000,
@@ -1216,11 +1327,29 @@ def test_tenant_partition_automatic(tenant_cluster):
             "demote_writes": 0,
         },
     )
-    _activate_tenant_tables(
-        c,
-        tables,
-        placement={"automatic_slots": 1, "migration_interval_ms": 1000},
-    )
+    placement = {"automatic_slots": 1, "migration_interval_ms": 1000}
+    if catalog:
+        placement.update(sql_management=True, transfers={})
+    _activate_tenant_tables(c, tables, placement=placement)
+    if catalog:
+        assert _placement_sql(base)[0]["generation"] == "0"
+        _placement_sql(
+            base, "ALTER TENANT $1 SET PLACEMENT = 'automatic' IF GENERATION 0"
+        )
+        _placement_sql(
+            base,
+            "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 0",
+            expected=409,
+        )
+        _placement_sql(
+            base,
+            "ALTER TENANT $1 SET PLACEMENT = 'automatic'",
+            params=("t1",),
+            expected=403,
+        )
+        assert _placement_sql(base)[0]["generation"] == "1"
+    else:
+        _placement_sql(base, expected=403)
     grant, sql, command = _tenant_worker(c, base, ["tenant_docs", "tenant_copy"])
     grant()
     command(
@@ -1274,6 +1403,9 @@ def test_tenant_partition_automatic(tenant_cluster):
     write("promoted")
     assert sql("SELECT label FROM tenant_copy")["rows"] == [["promoted"]]
     assert wait_until(lambda: owner(root, 2), timeout_s=60)
+    if catalog:
+        status = _placement_sql(base)[0]
+        assert status["mode"] == "automatic" and status["owner"] == "shared"
     write("demoted")
     assert sql("SELECT label FROM tenant_docs")["rows"] == [["demoted"]]
     assert sql("SELECT label FROM tenant_copy")["rows"] == [["promoted"]]
@@ -2143,6 +2275,13 @@ def test_tenant_pgwire_transactions(tenant_cluster):
         autocommit=True,
         connect_timeout=10,
     ) as conn:
+        identifier = conn.execute(
+            "INSERT INTO native_rows (account,label,embedding) VALUES ('t0','generated','[1,0]') RETURNING _id"
+        ).fetchone()[0]
+        assert identifier.startswith(f"t/{_encode(b't0')}/")
+        conn.execute("DELETE FROM native_rows WHERE label='generated'")
+        with pytest.raises(psycopg.Error):
+            conn.execute("ALTER TENANT 't0' SET PLACEMENT = 'automatic'")
         with pytest.raises(psycopg.Error):
             conn.execute("BEGIN READ WRITE")
         grant(sql_transactions=True)
@@ -2443,6 +2582,52 @@ def test_tenant_exclusive_sql(tenant_cluster):
     assert sql("SELECT label FROM native_rows")["rows"] == [["visible"]]
 
 
+def test_tenant_sql_primary_key(tenant_cluster):
+    """A logical composite primary key needs no caller-supplied storage key."""
+    c = tenant_cluster
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_grants", {"num_shards": 1}
+        )
+        leader = c.metadata_stable_leader_id(timeout_s=30)
+        assert leader
+        endpoint = c.metadata_admin_urls[leader - 1] + ANTFLY_PUBLIC_API_ROOT
+        create = admin.post(
+            endpoint + "/sql",
+            json={
+                "statement": "CREATE TABLE documents (tenant_id TEXT NOT NULL, id TEXT NOT NULL, content TEXT, PRIMARY KEY (tenant_id,id))"
+            },
+            timeout=30,
+        )
+        assert create.ok, create.text[:300]
+
+        def relation():
+            c.assert_processes_alive()
+            try:
+                response = admin.get(endpoint + "/tables/documents", timeout=10)
+            except requests.ConnectionError:
+                return None
+            if response.ok:
+                return int(response.json()["table_id"])
+
+        table_id = wait_until(relation, timeout_s=30)
+        assert table_id, create.text[:300]
+        pin = _install_tenant_policy(
+            c, admin, table_id, table="documents", declarative=True
+        )
+    pin["native_sql_writes"] = True
+    base = _activate_tenant_tables(c, [pin])[0]
+    grant, sql, _ = _tenant_worker(c, base, ["documents"])
+    grant()
+    statement = "INSERT INTO documents (tenant_id,id,content) VALUES ($1,'one','first')"
+    sql(statement, ["t1"], expected=403)
+    assert sql(statement, ["t0"])["rows_affected"] == 1
+    sql(statement, ["t0"], expected=409)
+    assert sql("SELECT id, content FROM documents")["rows"] == [["one", "first"]]
+    _placement_sql(base, expected=403)
+
+
 def test_tenant_native_sql_writes(tenant_cluster):
     c = tenant_cluster
     base = _install_document_cluster(c, 2, documents=True, native=True)[0]
@@ -2461,6 +2646,15 @@ def test_tenant_native_sql_writes(tenant_cluster):
         own = _native_key("t0", "same") if scoped else "own-key"
         query = f"SELECT label FROM {table} ORDER BY label"
         assert sql(query)["rows"] == [["visible"]]
+        if scoped:
+            automatic = f"INSERT INTO {table} (account,label,embedding) VALUES ($1,'generated','[1,0]') RETURNING _id"
+            sql(automatic, ["t1"], 403)
+            generated = sql(automatic, ["t0"])["rows"][0][0]
+            assert generated.startswith(f"t/{_encode(b't0')}/")
+            assert (
+                sql(f"DELETE FROM {table} WHERE label='generated'")["rows_affected"]
+                == 1
+            )
         insert = f"INSERT INTO {table} (_id,account,label,embedding) VALUES ($1,$2,'new','[1,0]')"
         sql(insert, [own, "t1"], 403)
         if scoped:

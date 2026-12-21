@@ -290,6 +290,8 @@ pub const max_stored_definitions = max_definitions + 1;
 pub const capacity_checked_version: u16 = 2;
 
 pub const Command = struct {
+    /// Admission-only. Converted to a fenced publication before replication.
+    enable_on_put: bool = false,
     version: u16 = 1,
     expected_revision: u64,
     expected_incarnation: ?[16]u8 = null,
@@ -305,6 +307,7 @@ pub const Command = struct {
     }
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (comptime std.mem.eql(u8, field, "enable_on_put")) return !self.enable_on_put;
         if (comptime std.mem.eql(u8, field, "expected_incarnation") or std.mem.eql(u8, field, "expected_schema_version")) return @field(self, field) == null;
         return std.mem.eql(u8, field, "publication") and self.publication == null;
     }
