@@ -742,6 +742,35 @@ pub const RaftApplyStore = struct {
         return try self.groupStoreLocked(shard, group_id, !self.read_only);
     }
 
+    // A single committed observation needs a stable store lifetime, not
+    // exclusive ownership of the stripe. Reuse snapshot retirement pins.
+    // Transitions spanning multiple transactions still require their fence.
+    fn pinPublishedGroup(self: *RaftApplyStore, group_id: u64) !?*GroupStore {
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requirePublishedStoreLocked(shard, group_id);
+        const cached = shard.stores.get(group_id);
+        if (cached == null) {
+            if (shard.generation_preparations.contains(group_id)) return error.RaftApplyWriterUnavailable;
+            try shard.generation_preparations.putNoClobber(self.alloc, group_id, .append);
+        }
+        defer if (cached == null) self.finishGenerationPreparationLocked(shard, group_id);
+        const store = cached orelse (try self.acquireGroupStoreLocked(shard, group_id, !self.read_only, true)) orelse return null;
+        // Placement and shutdown can change while the path is opening.
+        try self.requirePublishedStoreLocked(shard, group_id);
+        store.last_access = self.nextGroupStoreAccess();
+        try self.retainSnapshotReaderLocked(shard, group_id);
+        return store;
+    }
+
+    fn retainSnapshotReaderLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) !void {
+        const readers = try shard.snapshot_readers.getOrPut(self.alloc, group_id);
+        if (!readers.found_existing) readers.value_ptr.* = 0;
+        readers.value_ptr.* = try std.math.add(usize, readers.value_ptr.*, 1);
+    }
+
     fn releaseSnapshotReader(self: *RaftApplyStore, group_id: u64) void {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -899,12 +928,8 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn workAssignment(self: *RaftApplyStore, group_id: u64) !?shard_work.Assignment {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return null;
+        defer self.releaseSnapshotReader(group_id);
         var key_buf: [128]u8 = undefined;
         return loadWorkAssignment(&group_store.store, self.alloc, try workAssignmentKey(&key_buf, group_id));
     }
@@ -943,12 +968,8 @@ pub const RaftApplyStore = struct {
 
     fn readInstalledStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !InstalledRoute {
         if (!self.native_source_delegate or group_id == 0) return error.StorageKernelOwnerUnavailable;
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const mounted = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingTimelineBaseline;
+        const mounted = (try self.pinPublishedGroup(group_id)) orelse return error.MissingTimelineBaseline;
+        defer self.releaseSnapshotReader(group_id);
         var buf: [160]u8 = undefined;
         var txn = try mounted.store.beginReadTxn();
         defer txn.abort();
@@ -1050,12 +1071,8 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn raftBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return 0;
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return 0;
+        defer self.releaseSnapshotReader(group_id);
         return try shard_state_store.currentRaftBatchProtocolVersion(&group_store.store, self.alloc, group_id);
     }
 
@@ -1064,12 +1081,8 @@ pub const RaftApplyStore = struct {
     /// even a writer with a stale catalog cannot append an ordinary row
     /// between the drain and install or after the timeline takes over.
     pub fn legacyBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return 0;
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return 0;
+        defer self.releaseSnapshotReader(group_id);
         var txn = try group_store.store.beginReadTxn();
         defer txn.abort();
         if (try shard_state_store.statementDrainTxn(&txn, group_id) != null) return error.TopologyChanged;
@@ -1082,12 +1095,8 @@ pub const RaftApplyStore = struct {
     pub fn committedNormalEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, max_bytes: usize) ![]u8 {
         if (group_id == 0 or term == 0 or index == 0 or max_bytes == 0 or
             max_bytes > @import("../../storage/data_raft_projection_wire.zig").max_committed_entry_bytes) return error.InvalidDataApplyBatch;
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.NotFound;
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return error.NotFound;
+        defer self.releaseSnapshotReader(group_id);
         var read = try group_store.store.beginReadTxn();
         defer read.abort();
         var identity_buf: [176]u8 = undefined;
@@ -1947,12 +1956,8 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn topologyRejection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64) !?@import("../../storage/data_raft_projection_wire.zig").TopologyRejection {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return null;
+        defer self.releaseSnapshotReader(group_id);
         var key_buf: [176]u8 = undefined;
         const raw = group_store.store.get(alloc, try @import("online_topology_arbitration.zig").rejectionKey(&key_buf, group_id, index)) catch |err| switch (err) {
             error.NotFound => return null,
@@ -1968,12 +1973,8 @@ pub const RaftApplyStore = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
     ) !?shard_state_store.AppliedMergeSourceState {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return null;
+        defer self.releaseSnapshotReader(group_id);
         return try shard_state_store.currentMergeSourceState(&group_store.store, alloc, group_id);
     }
 
@@ -1987,12 +1988,8 @@ pub const RaftApplyStore = struct {
     ) !@import("../merge_membership_admission.zig").Observation {
         const admission = @import("../merge_membership_admission.zig");
         const arbitration = @import("online_topology_arbitration.zig");
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return .{};
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return .{};
+        defer self.releaseSnapshotReader(group_id);
         var txn = try group_store.store.beginReadTxn();
         defer txn.abort();
         var result: admission.Observation = .{};
@@ -2045,12 +2042,8 @@ pub const RaftApplyStore = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
     ) !?merge_state.State {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return null;
+        defer self.releaseSnapshotReader(group_id);
         return try shard_state_store.currentMergeReceiverState(&group_store.store, alloc, group_id);
     }
 
@@ -2063,12 +2056,8 @@ pub const RaftApplyStore = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
     ) !SplitControlObservation {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requirePublishedStoreLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return .{};
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return .{};
+        defer self.releaseSnapshotReader(group_id);
 
         var txn = try group_store.store.beginReadTxn();
         defer txn.abort();
@@ -2431,14 +2420,9 @@ pub const RaftApplyStore = struct {
         const protocol_version = try shard_state_store.snapshotProtocolVersion(&txn, self.alloc, group_id);
         const requires_native = protocol_version >= @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version;
 
-        const readers = try shard.snapshot_readers.getOrPut(self.alloc, group_id);
-        if (!readers.found_existing) readers.value_ptr.* = 0;
-        readers.value_ptr.* = try std.math.add(usize, readers.value_ptr.*, 1);
-        const prepared = std.heap.page_allocator.create(PreparedSnapshot) catch |err| {
-            readers.value_ptr.* -= 1;
-            if (readers.value_ptr.* == 0) _ = shard.snapshot_readers.remove(group_id);
-            return err;
-        };
+        const prepared = try std.heap.page_allocator.create(PreparedSnapshot);
+        errdefer std.heap.page_allocator.destroy(prepared);
+        try self.retainSnapshotReaderLocked(shard, group_id);
         prepared.* = .{
             .owner = self,
             .txn = txn,
@@ -7721,6 +7705,45 @@ test "data raft durable projection does not monopolize a colliding group stripe"
 
 test "data raft cold store open reserves its slot without blocking a colliding group" {
     try testProjectionIsolation(true);
+}
+
+test "data raft cold protocol observation keeps a sibling writable and fences the opening path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/protocol-isolation", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try RaftApplyStore.init(std.heap.smp_allocator, .{ .root_dir = root });
+    defer store.deinit();
+    store.max_cached_group_stores_per_shard = 2;
+    const entry = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=") }});
+    defer a.free(entry);
+    var park = RaftApplyStore.ProjectionPark{ .group = 1, .cold_open = true };
+    store.test_park_projection = &park;
+    var reader = try std.testing.io.concurrent(RaftApplyStore.raftBatchProtocolVersionForRequest, .{ &store, 1 });
+    var joined = false;
+    defer if (!joined) {
+        park.release.store(true, .release);
+        _ = reader.await(std.testing.io) catch {};
+    };
+    var attempts: usize = 0;
+    while (!park.started.load(.acquire) and attempts < 100_000) : (attempts += 1) platform.time.yieldBriefly();
+    try std.testing.expect(park.started.load(.acquire));
+    const stripe = store.batchShard(1);
+    try std.testing.expect(stripe.mutex.tryLock());
+    stripe.mutex.unlock(store.runtimeIo());
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, store.workAssignment(1));
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, store.writeBatch(1, 1, entry));
+    const sibling = 1 + batch_shard_count;
+    try store.writeBatch(sibling, 1, entry);
+    try std.testing.expectEqual(@as(u64, 1), (try store.observeMergeMembership(a, sibling)).applied_index);
+    park.release.store(true, .release);
+    joined = true;
+    _ = try reader.await(std.testing.io);
+    try std.testing.expectEqual(0, stripe.snapshot_readers.count());
+    try std.testing.expectEqual(0, stripe.generation_preparations.count());
+    try std.testing.expectEqual(0, stripe.opening_stores);
+    try store.writeBatch(1, 1, entry);
 }
 
 fn testProjectionIsolation(cold_open: bool) !void {

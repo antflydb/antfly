@@ -442,6 +442,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft snapshot staging blocks only the target group",
         "data raft durable projection does not monopolize a colliding group stripe",
         "data raft cold store open reserves its slot without blocking a colliding group",
+        "data raft cold protocol observation keeps a sibling writable and fences the opening path",
         "data state machine defers durable projection resource exhaustion",
         "file replica catalog rejects an existing truncated empty file",
         "file replica catalog rejects checksum mismatch and missing footer",
