@@ -755,7 +755,7 @@ pub const RoutedExperts = struct {
 // BF16 routing logits often tie at the eighth expert. The pinned reference
 // partitions descending probabilities around rank seven, then sorts the first
 // seven entries. A stable low-index tie break chooses different expert weights.
-fn partitionTopEight(probabilities: *const [128]f32) [8]u32 {
+pub fn partitionTopEight(probabilities: *const [128]f32) [8]u32 {
     var indices: [128]u32 = undefined;
     for (&indices, 0..) |*id, i| id.* = @intCast(i);
     var begin: usize = 0;
