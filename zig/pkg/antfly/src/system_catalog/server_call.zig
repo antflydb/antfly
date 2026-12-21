@@ -539,7 +539,7 @@ pub const Call = union(enum) {
     /// Calls whose native owners report the first possible durable effect.
     pub fn tracksSQLSubmission(self: @This()) bool {
         return switch (self) {
-            .transaction_session_compare => true,
+            .transaction_session_compare, .sql_lock_mutate, .sql_prepared_mutate => true,
             .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_write, .sql_graph_preparation_admit => true,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,

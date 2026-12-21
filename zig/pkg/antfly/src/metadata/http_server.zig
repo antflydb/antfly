@@ -9886,6 +9886,25 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
     var server = MetadataHttpServer.init(a, .{ .setting_authority_secret = secret, .setting_authority_issuer = issuer }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog } });
     const calls = [_]Call{
         .{ .transaction_session_compare = .{ .identity = .{ .group = 1, .incarnation = @splat('1') }, .frame = "c2Vzc2lvbg" } },
+        .{ .sql_lock_mutate = .{
+            .admission = .{ .nonce = @splat(1), .head = 0 },
+            .incarnation = @splat(2),
+            .standalone = false,
+            .database = 1,
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .backend = .{ .incarnation = @splat(2), .id = @splat(3), .fence = 1 },
+            .operation = .close_step,
+        } },
+        .{ .sql_prepared_mutate = .{
+            .admission = .{ .nonce = @splat(1), .head = 0 },
+            .incarnation = @splat(2),
+            .database_id = 1,
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .operation = .{ .acknowledge_receipt = .{
+                .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(3), .admission_digest = @splat(4), .expires_at_unix_ns = 10 },
+                .txn_id = @splat(5),
+            } },
+        } },
         .{ .mutate = .{ .mutation = .{ .action = .create, .kind = .database, .name = "submission" } } },
         .{ .sql_type_mutate = .{
             .admission = .{ .nonce = @splat(1), .head = 0 },
