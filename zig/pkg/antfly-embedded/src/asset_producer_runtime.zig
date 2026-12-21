@@ -3872,7 +3872,7 @@ pub const Runtime = struct {
             for (items) |*item| readers.deinitResult(a, item);
             a.free(items);
         }
-        if (input.images) return try encodeImageResults(a, request.content_type, items);
+        if (input.images) return try encodeImageResults(a, .read, request.content_type, items);
         return try encodeReaderResults(a, request.content_type, items);
     }
     const ReadBody = struct { body: []u8, images: bool = false };
@@ -3989,7 +3989,7 @@ pub const Runtime = struct {
         }
         if (cfg_parsed.value.provider == .apple and isJsonContentType(request.content_type))
             return encodeAppleAsset(alloc, results);
-        return try encodeImageResults(alloc, request.content_type, results);
+        return try encodeImageResults(alloc, if (request.reader_task == .detect) .detect else .read, request.content_type, results);
     }
 
     fn recordLeaseExecution(self: *Runtime, lease: remote_capabilities.CapabilityLease) !void {
@@ -6581,7 +6581,13 @@ fn parseReaderSource(alloc: Allocator, source_text: []const u8, source_parts_jso
 
 // Older endpoints can label empty or misaligned OCR as complete. Validate
 // image transcripts before either JSON serialization or buffer transfer.
-fn checkOcrResult(alloc: Allocator, result: *readers.Result) !void {
+fn checkImageResult(alloc: Allocator, task: readers.Task, result: *readers.Result) !void {
+    // Detection returns regions and no transcript. Preserve explicit failures
+    // for requireComplete and the per-item error path below.
+    if (task == .detect) {
+        if (result.completion == .complete and result.text.len != 0) return error.InvalidReaderResponse;
+        return;
+    }
     if (result.completion == .complete and try @import("antfly_documents").tabular.unresolvedOcr(alloc, result.text))
         result.completion = .unresolved;
 }
@@ -6589,7 +6595,7 @@ fn checkOcrResult(alloc: Allocator, result: *readers.Result) !void {
 // v0.3.12 documents this additional field for Apple JSON assets only.
 // Reader transport and page enrichment always consume the typed array.
 fn encodeAppleAsset(a: Allocator, results: []readers.Result) ![]u8 {
-    for (results) |*result| try checkOcrResult(a, result);
+    for (results) |*result| try checkImageResult(a, .read, result);
     try readers.requireComplete(results);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -6612,8 +6618,8 @@ fn encodeAppleAsset(a: Allocator, results: []readers.Result) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn encodeImageResults(alloc: Allocator, content_type: []const u8, results: []readers.Result) ![]u8 {
-    for (results) |*result| try checkOcrResult(alloc, result);
+fn encodeImageResults(alloc: Allocator, task: readers.Task, content_type: []const u8, results: []readers.Result) ![]u8 {
+    for (results) |*result| try checkImageResult(alloc, task, result);
     return encodeReaderResults(alloc, content_type, results);
 }
 
@@ -6660,7 +6666,7 @@ fn encodeReaderPageBatch(
     }
     for (requests, items, 0..) |request, *item, i| {
         const result = &results[i];
-        try checkOcrResult(alloc, result);
+        try checkImageResult(alloc, if (request.reader_task == .detect) .detect else .read, result);
         item.* = .{
             .identity = .{
                 .item_id = request.item_id,
@@ -6675,6 +6681,23 @@ fn encodeReaderPageBatch(
         initialized += 1;
     }
     return .{ .items = items, .execution = execution };
+}
+
+test "asset producer runtime preserves remote reader detection without accepting empty OCR" {
+    const a = std.testing.allocator;
+    const requests = [_]asset_producer.Request{
+        .{ .producer_type = .reader, .reader_task = .detect, .config_json = "", .source_text = "", .content_type = "application/json" },
+        .{ .producer_type = .reader, .reader_task = .detect, .config_json = "", .source_text = "", .content_type = "application/json" },
+    };
+    var results = [_]readers.Result{ .{ .text = "" }, .{ .text = "", .completion = .unresolved } };
+    const single = try encodeImageResults(a, .detect, "application/json", results[0..1]);
+    defer a.free(single);
+    try std.testing.expect(std.mem.indexOf(u8, single, "\"regions\":[]") != null);
+    var batch = try encodeReaderPageBatch(a, &requests, &results, .{ .requested_items = 2, .serial_items = 2 });
+    defer batch.deinit(a);
+    try std.testing.expectEqualStrings(single, batch.items[0].result.value);
+    try std.testing.expectEqual(error.DocumentUnresolved, batch.items[1].result.item_error.cause);
+    try std.testing.expectError(error.DocumentUnresolved, encodeImageResults(a, .read, "application/json", results[0..1]));
 }
 
 test "asset producer runtime preserves remote reader healthy pages beside unresolved ones" {
@@ -11407,7 +11430,7 @@ test "index document checkpoint producer refuses incomplete image transcripts be
     for ([_][]const u8{ "text/plain", "application/json" }) |content_type| {
         for ([_][]const u8{ "", "  ", "<table><tr><td>A<td>B<tr><td>B</table>" }) |text| {
             var items = [_]readers.Result{.{ .text = text }};
-            try std.testing.expectError(error.DocumentUnresolved, encodeImageResults(a, content_type, &items));
+            try std.testing.expectError(error.DocumentUnresolved, encodeImageResults(a, .read, content_type, &items));
             try std.testing.expectEqualStrings(text, items[0].text);
         }
     }

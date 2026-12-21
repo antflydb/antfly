@@ -10858,7 +10858,11 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             var item: readers_api.Result = .{ .text = try allocator.dupe(u8, result.text) };
             errdefer readers_api.deinitResult(allocator, &item);
-            item.completion = try imageCompletion(allocator, result.text, result.completion);
+            if (request.task == .detect) {
+                try validateDetections(result);
+            } else {
+                item.completion = try imageCompletion(allocator, result.text, result.completion);
+            }
             item.fields_json = try readerFieldsJsonAlloc(allocator, result.fields);
             item.regions = try readerRegionsAlloc(allocator, result.regions);
             out[i] = item;
@@ -10951,7 +10955,9 @@ pub const Node = struct {
         defer result.deinit(work);
         if (cancellation.failure()) |failure| return failure;
         try control.check();
-        for (result.items) |*item| item.completion = try imageCompletion(work, item.text, item.completion);
+        if (request.task == .read) {
+            for (result.items) |*item| item.completion = try imageCompletion(work, item.text, item.completion);
+        }
         if (!request.allow_incomplete) try readers_api.requireComplete(result.items);
         return cloneReaderBatchResult(allocator, result);
     }
@@ -12189,6 +12195,7 @@ pub const Node = struct {
         if (results.len != image_datas.len) return error.InvalidReadResultCount;
 
         for (results, 0..) |result, i| {
+            if (task == .detect) try validateDetections(result);
             const result_allocator = if (result_allocators) |allocators| allocators[i] else allocator;
             var item: readers_api.Result = .{
                 .text = try result_allocator.dupe(u8, result.text),
@@ -23943,6 +23950,18 @@ pub const Node = struct {
         return out;
     }
 
+    // Detection succeeds with an empty transcript, including when no boxes
+    // were found. Never pass its result through transcript quality checks.
+    fn detectionObject(a: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
+        return .{
+            .object = "read",
+            .index = @intCast(index),
+            .status = "complete",
+            .text = "",
+            .regions = try copyDetections(a, result),
+        };
+    }
+
     pub fn readImages(self: *Node, ctx: *httpx.Context) !httpx.Response {
         var request_entropy: [16]u8 = undefined;
         ctx.io.random(&request_entropy);
@@ -24404,7 +24423,6 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
-                if (detecting and results_out[i].regions == null) results_out[i].regions = &.{};
                 if (body.detector) |name| {
                     results_out[i].detector = name;
                     results_out[i].detections = evidence[i];
@@ -24496,10 +24514,12 @@ pub const Node = struct {
 
         var completion_tokens: usize = 0;
         for (results, 0..) |result, i| {
-            if (detecting) validateDetections(result) catch |err| return inferenceFailureResponse(ctx, err);
-            completion_tokens += estimateTextTokens(result.text);
-            results_out[i] = try toApiReadObject(alloc, result, i);
-            if (detecting and results_out[i].regions == null) results_out[i].regions = &.{};
+            if (detecting) {
+                results_out[i] = detectionObject(alloc, result, i) catch |err| return inferenceFailureResponse(ctx, err);
+            } else {
+                completion_tokens += estimateTextTokens(result.text);
+                results_out[i] = try toApiReadObject(alloc, result, i);
+            }
             if (body.detector) |name| {
                 results_out[i].detector = name;
                 results_out[i].detections = evidence[i];
@@ -56375,6 +56395,30 @@ test "standalone OCR preserves truncation and rejects empty or ragged generative
             try std.testing.expectEqualStrings(text, item.text);
         }
     }
+}
+
+test "reader task detection accepts empty transcripts only for validated detections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var result = readers_mod.Result{ .allocator = a, .text = "" };
+    const empty = try Node.detectionObject(a, result, 0);
+    try std.testing.expectEqualStrings("complete", empty.status.?);
+    try std.testing.expectEqual(0, empty.regions.?.len);
+    try std.testing.expectEqual(.unresolved, try Node.imageCompletion(a, "", .complete));
+
+    var regions = [_]readers_mod.Region{.{ .text = "", .bbox = .{ 1, 2, 3, 4 }, .confidence = 0.9, .coordinate_space = .image_pixels_top_left }};
+    result.regions = &regions;
+    const item = try Node.detectionObject(a, result, 1);
+    try std.testing.expectEqualStrings("complete", item.status.?);
+    try std.testing.expectEqualStrings("", item.text);
+    try std.testing.expectEqual(1, item.regions.?.len);
+    try std.testing.expectEqual(1, item.index);
+    result.completion = .unresolved;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
+    result.completion = .complete;
+    regions[0].confidence = null;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
 }
 
 test "reader task detection isolates typed image evidence and rejects non-image inputs" {
