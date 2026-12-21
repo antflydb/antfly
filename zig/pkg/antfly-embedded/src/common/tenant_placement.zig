@@ -27,7 +27,10 @@ pub const Groups = enum { shared, dedicated, coalesce, partition };
 pub const Partition = struct {
     tenant_id: S,
     name: S,
-    mode: enum { shared, dedicated, automatic },
+    mode: enum { shared, dedicated, automatic, catalog },
+    /// Catalog pools multiplex the same protected destination. An exact
+    /// per-tenant control record and an authorized worker are still required.
+    pooled: bool = false,
     generation: u64 = 1,
     /// Reserved data processes. Enforced by the deployment controller.
     isolate: bool = false,
@@ -38,7 +41,8 @@ pub const Partition = struct {
     cooldown_ms: u32 = 900000,
 
     pub fn validate(self: Partition) !void {
-        if (self.tenant_id.len == 0 or self.tenant_id.len > 256 or std.mem.indexOfScalar(u8, self.tenant_id, 0) != null or
+        if (self.pooled != (self.tenant_id.len == 0) or (self.pooled and (self.mode != .catalog or self.isolate)) or
+            self.tenant_id.len > 256 or std.mem.indexOfScalar(u8, self.tenant_id, 0) != null or
             !std.unicode.utf8ValidateSlice(self.tenant_id) or self.name.len == 0 or self.name.len > 63 or
             self.generation == 0 or self.promote_writes <= self.demote_writes or self.window_ms < 1000 or self.windows < 2 or
             self.cooldown_ms < self.window_ms) return error.InvalidConfig;
@@ -69,20 +73,29 @@ pub const Observation = struct {
     sequence: u64,
     streak: u8 = 0,
     moving: bool = false,
+    work: ?control.Work = null,
+    pressure: ?std.meta.FieldEnum(control.Work) = null,
 
     pub fn sample(self: Observation, p: Partition, owner: Owner, sequence: u64, now: u64) !Observation {
-        const reset: Observation = .{ .epoch = owner.epoch, .generation = p.generation, .at_ms = now, .sequence = sequence };
+        return self.measure(p, owner, sequence, now, null, null);
+    }
+
+    pub fn measure(self: Observation, p: Partition, owner: Owner, sequence: u64, now: u64, request: ?control.Request, work_sample: ?control.Work) !Observation {
+        const reset: Observation = .{ .epoch = owner.epoch, .generation = p.generation, .at_ms = now, .sequence = sequence, .work = work_sample };
+        if ((self.work == null) != (work_sample == null)) return reset;
         if (self.epoch != owner.epoch or self.generation != p.generation) return reset;
         if (sequence < self.sequence) return error.VersionConflict;
-        if (self.moving or now -| self.at_ms < p.window_ms) return self;
+        if ((self.moving and (request == null or request.?.mode != .observe)) or now -| self.at_ms < p.window_ms) return self;
         if (now - self.at_ms >= @as(u64, p.window_ms) * 2 or (owner.epoch != 0 and now -| owner.moved_ms < p.cooldown_ms)) return reset;
         const work = @as(u128, sequence - self.sequence) * p.window_ms;
         const duration: u128 = now - self.at_ms;
-        const trigger = if (owner.target == owner.partition) work <= duration * p.demote_writes else work >= duration * p.promote_writes;
+        const dedicated = owner.target == owner.partition;
         var next = reset;
+        if (request) |r| next.pressure = try control.Work.signal(self.work orelse return error.InvalidConfig, work_sample orelse return error.InvalidConfig, r, now - self.at_ms, p.window_ms, dedicated);
+        const trigger = if (dedicated) next.pressure == null and work <= duration * p.demote_writes else next.pressure != null or work >= duration * p.promote_writes;
         if (trigger) {
             next.streak = self.streak +| 1;
-            next.moving = next.streak >= p.windows;
+            next.moving = next.streak >= (if (dedicated and request != null) request.?.cold_windows orelse p.windows else p.windows);
         }
         return next;
     }
@@ -114,6 +127,7 @@ test "move decisions need consecutive measured windows and expire across owners 
 }
 
 pub const Limits = struct {
+    document_units: ?u16 = null,
     concurrency: ?u16 = null,
     reserved_slots: u16 = 0,
     maintenance_concurrency: ?u16 = null,
@@ -141,7 +155,7 @@ pub const Limits = struct {
         if (self.cluster_concurrency == 0 or (self.cluster_concurrency orelse 0) > 256 or self.requests_per_minute == 0) return error.InvalidConfig;
         if (self.memory_bytes == 0 or self.scan_rows == 0 or self.evidence_rows == 0 or self.evidence_rows > 65536 or
             self.evidence_bytes == 0 or self.evidence_bytes > 24 << 20) return error.InvalidConfig;
-        if (self.concurrency == 0 or self.maintenance_concurrency == 0 or self.candidates == 0 or
+        if (self.document_units == 0 or self.concurrency == 0 or self.maintenance_concurrency == 0 or self.candidates == 0 or
             self.candidates > 16384 or self.posting_bytes == 0 or self.result_bytes == 0 or self.timeout_ms == 0) return error.InvalidConfig;
         inline for (.{ self.index_read_bytes, self.index_write_bytes }) |n| {
             if (n == 0 or n > 16 << 20) return error.InvalidConfig;
@@ -166,21 +180,24 @@ pub const Policy = struct {
     // The inventory bounds cost. All automatic workers in a cluster
     // share a durable start-rate limit, independent of ingress count.
     automatic_slots: u16 = 0,
+    transfers: ?control.Budget = null,
     migration_interval_ms: u32 = 60000,
     /// Unserved destinations only. Classification for layout cannot
     /// substitute for admitting the table through the policy registry.
     staging_table_ids: []const u64 = &.{},
     overrides: []const Rule = &.{},
     shared_slots: ?u32 = null,
+    document_units: ?u32 = null,
     // Opaque deployment acknowledgement, never routing authority.
     revision: ?S = null,
 
     pub fn validate(self: Policy, tenant_keys: bool) !void {
+        if (self.transfers) |b| try b.validate();
         if (self.revision) |value| {
             if (value.len != 64) return error.InvalidConfig;
             for (value) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidConfig;
         }
-        if (self.shared_slots == 0 or self.overrides.len > 4096) return error.InvalidConfig;
+        if (self.document_units == 0 or self.shared_slots == 0 or self.overrides.len > 4096) return error.InvalidConfig;
         const a = std.heap.page_allocator;
         var tenants: std.StringHashMapUnmanaged(void) = .empty;
         defer tenants.deinit(a);
@@ -219,7 +236,11 @@ pub const Policy = struct {
         std.mem.sort(Rule, rules, {}, Rule.before);
         const staging = try a.dupe(u64, self.staging_table_ids);
         errdefer a.free(staging);
-        return .{ .automatic_slots = self.automatic_slots, .migration_interval_ms = self.migration_interval_ms, .overrides = rules, .staging_table_ids = staging, .shared_slots = self.shared_slots, .revision = if (self.revision) |r| try a.dupe(u8, r) else null };
+        var copy = self;
+        copy.overrides = rules;
+        copy.staging_table_ids = staging;
+        copy.revision = if (self.revision) |r| try a.dupe(u8, r) else null;
+        return copy;
     }
     pub fn deinit(self: Policy, a: A) void {
         a.free(self.staging_table_ids);
@@ -245,6 +266,16 @@ pub const Policy = struct {
         return .{ .tenant_id = tenant };
     }
 };
+
+pub const control = @import("tenant_control.zig");
+
+test "serving clone retains transfer limits and metering" {
+    const policy = Policy{ .automatic_slots = 3, .document_units = 9, .transfers = .{ .concurrent = 2, .page_rows = 4, .meter_reads = true } };
+    const serving = try policy.clone(std.testing.allocator);
+    defer serving.deinit(std.testing.allocator);
+    try std.testing.expectEqual(policy.transfers, serving.transfers);
+    try std.testing.expectEqual(policy.document_units, serving.document_units);
+}
 
 const Span = struct {
     start: S,

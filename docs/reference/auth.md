@@ -918,6 +918,77 @@ for rollout acknowledgement. See the
 [placement design](../design/tenant-placement.md) for transition checks
 and the limits of physical isolation.
 
+### Catalog placement
+
+Use the [protected pair prerequisites](#moving-a-tenant-between-protected-tables)
+below. Set `partitioned: true` on the original relation. To reuse one
+enrolled destination across tenants, enable `server_jobs` there, omit
+`replica_principal` and add the following fields to its serving entry.
+
+```json
+{
+  "replica_source": 42,
+  "partition": {"mode":"catalog","name":"documents_hot","pooled":true,"tenant_id":""}
+}
+```
+
+Set these fields under `tenant_isolation.placement`. Start with metering
+disabled unless the controller will use read load. The example allows
+two in-flight moves across a single pooled destination.
+
+```json
+{
+  "automatic_slots": 1,
+  "transfers": {
+    "concurrent": 2,
+    "lease_ms": 60000,
+    "bytes_per_second": 104857600,
+    "page_rows": 64,
+    "meter_reads": true
+  },
+  "document_units": 128,
+  "overrides": [{"tenant_id":"store-7","limits":{"document_units":16}}]
+}
+```
+
+The transfer object is required for catalog targets. With an empty
+object the defaults are one active move, 60 seconds, 100 MiB per
+second, 64 rows and no read meter. Supported bounds are 1–256 moves,
+1–300 seconds, at least 2 MiB per second and 1–128 baseline rows.
+Document work limits are optional and independent of the transfer budget.
+
+After verifying all serving pins, use a private operator client to publish
+a plan. Replace the three physical IDs with the verified live IDs.
+
+```go
+plan := sdk.TenantPlacementPlan{
+    TenantID: "store-7", GrantsTableID: 10, Generation: 1,
+    Mode: "observe", Worker: "basic:store7-copy",
+    Targets: []sdk.TenantPlacementTarget{{
+        Source: "documents", Root: 42, Destination: "documents_hot", Target: 57,
+    }},
+    Promote: sdk.TenantWorkThresholds{Reads: 20000, WriteBytes: 64 << 20},
+    Demote: sdk.TenantWorkThresholds{Reads: 2000, WriteBytes: 8 << 20},
+    ColdWindows: 6,
+}
+if err := operator.ApplyTenantPlacement(ctx, plan); err != nil {
+    return err
+}
+```
+
+The named worker needs a tenant-bound local account, table permissions
+on both relations, and a current grant with `replicate: true` for the pool.
+Submit the continuous job described below as that worker. Observe its
+private `observation` record before increasing the generation and changing
+the mode to `automatic`. Read counters are approximate. Use `indexes`
+with `Text` or `Vector` to serve a secondary while retaining primary writes.
+Enable adaptive search on both tables and configure the corresponding
+native indexes on the target. After returning to `shared`, a higher
+generation with `retire` deletes the inactive tenant copy. A worker can
+also call `SyncTenantReplica` one page at a time for indexing or retirement.
+See the [controller design](../design/tenant-placement-controller.md)
+for group publication, failure handling and retention.
+
 ### Moving a tenant between protected tables
 
 Use two durable, tenant-keyed document tables in `default.public`.

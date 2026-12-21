@@ -17,13 +17,17 @@ change the cost of serving a tenant without changing its credentials.
 | How to distribute primary data | Metadata range planner | Ordinary size policy | Protect the tenant's two range boundaries |
 | Which data nodes to use | Placement planner and membership protocol | Shared eligible nodes | Reserve a pool for a dedicated range or whole physical tables |
 | Which table serves a tenant | Replicated owner record | Logical root | Activate an enrolled table, then return to the root |
-| When to switch owners | Authorized replica worker | Explicit mode | Sustained write activity within a configured budget |
+| When to switch owners | Authorized replica worker | Explicit mode | Sustained measured load within a configured budget |
 | How much work to admit | Serving node and optional replicated quota | Existing engine limits | Per-tenant limits independent of placement |
 
 The [tenant isolation design](tenant-isolation.md) defines authorization.
 The [operator reference](../reference/auth.md#tenant-placement-and-limits)
 defines configuration. The [gateway contract](tenant-gateway.md) describes
 rollout. Neither an index hit nor a dedicated range grants access.
+
+See the [placement controller](tenant-placement-controller.md) for catalog
+pools, secondary indexes, multi-table cutover, capacity controls, design
+precedents and remaining deployment boundaries.
 
 ## What makes an index usable
 

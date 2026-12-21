@@ -236,7 +236,7 @@ func TestQueryTenantDocumentsIndexStats(t *testing.T) {
 			t.Errorf("unexpected query %s %s %+v", r.Method, r.URL.Path, q)
 		}
 		if calls == 1 {
-			_, _ = w.Write([]byte(`{"responses":[{"status":200,"table":"docs","hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"t/YQ/MQ","_score":1}]}}],"index_stats":{"generation":3,"sequence":4,"complete":true,"plan":"angular","candidates":2,"visible":1,"recall_at_k":0.75}}`))
+			_, _ = w.Write([]byte(`{"responses":[{"status":200,"table":"docs","hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"t/YQ/MQ","_score":1}]}}],"index_stats":{"generation":3,"sequence":4,"complete":true,"plan":"hbc","secondary":true,"candidates":2,"visible":1,"recall_at_k":0.75}}`))
 		} else {
 			_, _ = w.Write([]byte(`{"responses":[{"status":200,"table":"docs"}],"index_stats":{"plan":"angular","complete":false,"recall_at_k":1}}`))
 		}
@@ -248,7 +248,7 @@ func TestQueryTenantDocumentsIndexStats(t *testing.T) {
 	}
 	q := TenantDocumentQuery{Vector: []float32{1, 0}, Indexed: true, IndexStats: true, AuditRecall: true}
 	result, err := c.QueryTenantDocuments(t.Context(), "docs", q)
-	if err != nil || len(result.Hits.Hits) != 1 || result.IndexStats.Plan != "angular" || *result.IndexStats.RecallAtK != 0.75 {
+	if err != nil || len(result.Hits.Hits) != 1 || result.IndexStats.Plan != "hbc" || !result.IndexStats.Secondary || *result.IndexStats.RecallAtK != 0.75 {
 		t.Fatalf("query failed %+v %v", result, err)
 	}
 	if _, err = c.QueryTenantDocuments(t.Context(), "docs", q); err == nil {

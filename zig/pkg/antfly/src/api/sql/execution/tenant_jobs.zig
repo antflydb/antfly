@@ -114,7 +114,7 @@ pub const Attempt = struct {
         var record = self.record;
         if (finish) {
             record.status = .completed;
-            if (record.queued) tx.deletes = try clearMarker(x.a, self.id);
+            if (record.queued) tx.deletes = try std.mem.concat(x.a, S, &.{ tx.deletes, try clearMarker(x.a, self.id) });
         }
         record.affected = std.math.add(usize, record.affected, n) catch return error.SqlProgramLimitExceeded;
         try tx.observe(x.a, self.id, self.row);

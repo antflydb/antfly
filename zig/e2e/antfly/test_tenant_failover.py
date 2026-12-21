@@ -658,6 +658,246 @@ def _activate_tenant_tables(
     return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
 
 
+def _quepaxa_case(mode):
+    return pytest.param(
+        mode,
+        marks=pytest.mark.skipif(
+            os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
+            reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
+def test_tenant_placement_catalog(tenant_cluster):
+    """Use one protected pool, exercise read fencing, and retire only t0."""
+    c = tenant_cluster
+    endpoints = _install_document_cluster(
+        c, 2, documents=True, indexed_writes=True, partition_indexes=True
+    )
+    root, child = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    root.update(partitioned=True, adaptive_search=True)
+    child.update(
+        adaptive_search=True,
+        native_text_index="words",
+        native_vector_index="dense",
+        partition={
+            "tenant_id": "",
+            "pooled": True,
+            "name": "tenant_copy",
+            "mode": "catalog",
+        },
+    )
+    _activate_tenant_tables(
+        c,
+        [root, child],
+        placement={
+            "automatic_slots": 1,
+            "document_units": 8,
+            "transfers": {"page_rows": 2, "meter_reads": True},
+        },
+    )
+    grant, sql, command = _tenant_worker(
+        c, endpoints[0], ["tenant_docs", "tenant_copy"], replication=True
+    )
+    grant(replicate=True)
+    key = _native_key("t0", "a")
+    prefix = f"c1/{root['table_id']}/t/{_encode(b't0')}/"
+
+    def desired(generation, mode, **settings):
+        with requests.Session() as admin:
+            admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            _seed_cluster_docs_when_writable(
+                c,
+                admin,
+                "tenant_grants",
+                {
+                    prefix + "placement": {
+                        "target": child["table_id"],
+                        "root": root["table_id"],
+                        "generation": generation,
+                        "worker": "basic:tenant-worker",
+                        "mode": mode,
+                        **settings,
+                    }
+                },
+            )
+
+    def write(label):
+        sql("UPDATE tenant_docs SET label=$1 WHERE _id=$2", [label, key])
+
+    def step(status):
+        for _ in range(10):
+            result = command(
+                "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, table="tenant_copy"
+            )
+            if result["status"] == status:
+                return
+        raise AssertionError(result)
+
+    def search(label, *, stale=False):
+        res = requests.post(
+            endpoints[0] + "/tables/tenant_docs/query",
+            headers=_headers("t0", "tenant_docs"),
+            json={
+                "fields": ["label"],
+                "full_text": "label:" + label,
+                "index_stats": True,
+            },
+            timeout=10,
+        )
+        if stale:
+            assert res.status_code in (409, 503), res.text[:200]
+            return False
+        if res.status_code in (409, 503):
+            return False
+        assert res.ok, res.text[:200]
+        result = res.json()
+        assert result["index_stats"]["secondary"]
+        assert result["responses"][0]["hits"]["hits"][0]["_source"]["label"] == label
+        return True
+
+    sql("SELECT label FROM tenant_copy", expected=403)
+    write("first")
+    desired(1, "indexes", text=True, vector=True)
+    assert sql("SELECT label FROM tenant_copy")["rows"] == []
+    step("caught_up")
+    assert wait_until(lambda: search("first"), timeout_s=30)
+    desired(2, "indexes", text=True)
+    search("first", stale=True)
+    step("caught_up")
+    assert wait_until(lambda: search("first"), timeout_s=30)
+    write("changed")
+    search("first", stale=True)
+    assert sql("SELECT label FROM tenant_copy")["rows"] == [["first"]]
+    step("caught_up")
+    assert wait_until(lambda: search("changed"), timeout_s=30)
+    desired(3, "dedicated")
+    step("cutover")
+    write("promoted")
+    assert sql("SELECT label FROM tenant_copy")["rows"] == [["promoted"]]
+    desired(4, "shared")
+    step("cutover")
+    write("root")
+    desired(5, "retire")
+    step("retired")
+    assert sql("SELECT label FROM tenant_copy")["rows"] == []
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [["root"]]
+    c.assert_processes_alive()
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
+def test_tenant_group_cutover(tenant_cluster):
+    """A member which changed after staging must hold the entire group back."""
+    c = tenant_cluster
+    endpoints = _install_document_cluster(
+        c,
+        2,
+        documents=True,
+        indexed_writes=True,
+        transaction_tables=("tenant_more", "tenant_more_copy"),
+    )
+    tables = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    root, more, more_copy, child = tables
+    pairs = [
+        (root, child, "tenant_docs", "tenant_copy"),
+        (more, more_copy, "tenant_more", "tenant_more_copy"),
+    ]
+    members = []
+    for source, target, name, replica in pairs:
+        source.update(partitioned=True)
+        target.update(
+            replica_source=source["table_id"],
+            partition={
+                "tenant_id": "",
+                "pooled": True,
+                "mode": "catalog",
+                "name": replica,
+            },
+        )
+        members.append(
+            {"root": source["table_id"], "target": target["table_id"], "source": name}
+        )
+    members.sort(key=lambda member: member["root"])
+    _activate_tenant_tables(
+        c, tables, placement={"automatic_slots": 2, "transfers": {}}
+    )
+    grant, sql, command = _tenant_worker(
+        c,
+        endpoints[0],
+        ["tenant_docs", "tenant_more", "tenant_copy", "tenant_more_copy"],
+        replication=True,
+    )
+    grant(replicate=True)
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                f"c1/{m['root']}/t/{_encode(b't0')}/placement": {
+                    "root": m["root"],
+                    "target": m["target"],
+                    "worker": "basic:tenant-worker",
+                    "mode": "dedicated",
+                    "generation": 1,
+                    "members": members,
+                }
+                for m in members
+            },
+        )
+        for m in members:
+            path = f"c1/{m['root']}/t/{_encode(b't0')}/placement"
+            stored = admin.get(
+                c.data_api_urls[0]
+                + "/tables/tenant_grants/documents/"
+                + path.replace("/", "%2F"),
+                timeout=10,
+            )
+            assert stored.ok, stored.text[:160]
+            assert stored.json()["members"] == members
+    for _, _, _, replica in pairs:
+        assert sql(f"SELECT label FROM {replica}")["rows"] == []
+    key = _native_key("t0", "a")
+    sql(
+        "INSERT INTO tenant_more (_id,account,label,embedding) VALUES ($1,'t0','other','[1,0]')",
+        [key],
+    )
+
+    def stage(name, replica):
+        for _ in range(10):
+            result = command("SYNC TENANT REPLICA", {"source": name}, table=replica)
+            if result["status"] == "caught_up":
+                return
+        raise AssertionError((name, result))
+
+    for _, _, name, replica in pairs:
+        stage(name, replica)
+    sql("UPDATE tenant_more SET label='new' WHERE _id=$1", [key])
+    command(
+        "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, 503, table="tenant_copy"
+    )
+    sql("UPDATE tenant_docs SET label='staged' WHERE _id=$1", [key])
+    assert sql("SELECT label FROM tenant_copy")["rows"] != [["staged"]]
+    for _, _, name, replica in pairs:
+        stage(name, replica)
+    assert (
+        command(
+            "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, table="tenant_copy"
+        )["status"]
+        == "cutover"
+    )
+    for _, _, name, replica in pairs:
+        sql(f"UPDATE {name} SET label='moved' WHERE _id=$1", [key])
+        assert sql(f"SELECT label FROM {replica}")["rows"] == [["moved"]]
+    c.assert_processes_alive()
+
+
 def test_tenant_partition_round_trip(tenant_cluster):
     """Change writers twice without changing the application's table name."""
     c = tenant_cluster
@@ -841,14 +1081,95 @@ def test_tenant_partition_round_trip(tenant_cluster):
     c.assert_processes_alive()
 
 
-def _quepaxa_case(mode):
-    return pytest.param(
-        mode,
-        marks=pytest.mark.skipif(
-            os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
-            reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-        ),
+def test_tenant_placement_observe(tenant_cluster):
+    """Read pressure is measurable without moving a writer or admitting a large query."""
+    c = tenant_cluster
+    base = _install_document_cluster(c, 2, documents=True, indexed_writes=True)[0]
+    root, child = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    root["partitioned"] = True
+    child["partition"] = {
+        "mode": "catalog",
+        "pooled": True,
+        "tenant_id": "",
+        "name": "tenant_copy",
+        "window_ms": 3000,
+        "windows": 2,
+    }
+    _activate_tenant_tables(
+        c,
+        [root, child],
+        placement={
+            "automatic_slots": 1,
+            "transfers": {"meter_reads": True},
+            "overrides": [{"tenant_id": "t1", "limits": {"document_units": 3}}],
+        },
     )
+    grant, _, command = _tenant_worker(
+        c, base, ["tenant_docs", "tenant_copy"], replication=True
+    )
+    grant(replicate=True)
+    prefix = f"c1/{root['table_id']}/t/{_encode(b't0')}/"
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                prefix + "placement": {
+                    "root": root["table_id"],
+                    "target": child["table_id"],
+                    "mode": "observe",
+                    "generation": 1,
+                    "worker": "basic:tenant-worker",
+                    "promote": {"reads": 1},
+                }
+            },
+        )
+
+        def control(name):
+            res = admin.get(
+                c.data_api_urls[0]
+                + "/tables/tenant_grants/documents/"
+                + (prefix + name).replace("/", "%2F"),
+                timeout=10,
+            )
+            if res.status_code == 404:
+                return {}
+            assert res.ok, res.text[:160]
+            return res.json()
+
+        def query(payload, *, tenant="t0"):
+            return requests.post(
+                base + "/tables/tenant_docs/query",
+                headers=_headers(tenant, "tenant_docs"),
+                json=payload,
+                timeout=10,
+            )
+
+        # One input unit and three vector units exceed t1's ceiling.
+        assert (
+            query({"vector": [1, 0], "fields": ["label"]}, tenant="t1").status_code
+            == 429
+        )
+        job = {"id": "sample"}
+        command(
+            "SUBMIT TENANT JOB",
+            {**job, "task": "replicate", "source": "tenant_docs"},
+            table="tenant_copy",
+        )
+        assert wait_until(lambda: control("observation"), timeout_s=35)
+
+        def hot():
+            res = query({"fields": ["label"], "limit": 1})
+            assert res.ok, res.text[:160]
+            return control("observation").get("moving")
+
+        assert wait_until(hot, timeout_s=35, interval_s=0.4)
+        assert control("work")["reads"] >= 2
+        assert not control("handoff")
+        command("CANCEL TENANT JOB", job, table="tenant_copy")
+    c.assert_processes_alive()
 
 
 @pytest.mark.parametrize(
@@ -1615,6 +1936,7 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
                 for line in c.debug_logs().splitlines()
                 if "tenant document request unavailable" in line
                 or "tenant job request" in line
+                or "tenant replica phase=" in line
             ][-4:],
         )
         return response.json()

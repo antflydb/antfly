@@ -42,6 +42,8 @@ func TestTenantWork(t *testing.T) {
 		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":1}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":0}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":1,"head":2,"rows_affected":0}`},
+		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"retiring","sequence":3,"head":3,"rows_affected":4}`},
+		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"retired","sequence":4,"head":4,"rows_affected":0}`},
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req SQLRequest
@@ -116,6 +118,9 @@ func TestTenantWork(t *testing.T) {
 	}
 	if _, err := c.SyncTenantReplica(ctx, "docs", "replica"); err == nil {
 		t.Fatal("accepted inconsistent source position")
+	}
+	if err := c.RunTenantReplica(ctx, "docs", "replica", time.Second); err != nil {
+		t.Fatal(err)
 	}
 	server.Close()
 	if len(replies) != 0 {

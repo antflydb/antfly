@@ -31,6 +31,8 @@ fn eq(a: S, b: S) bool {
 }
 const Handoff = struct { target: u64 };
 const placement = @import("antfly_local_sources").common_config.TenantProfile.placement_types;
+const routing = @import("tenant_routing.zig");
+const controller = @import("tenant_controller.zig");
 
 fn fenceKey(x: Access, id: u64) !S {
     return std.fmt.allocPrint(x.a, "c1/{d}/{s}handoff", .{ id, x.bounds.from });
@@ -56,7 +58,7 @@ pub fn admit(x: Access, stream: Stream, tx: *Control) !void {
     try tx.observe(x.a, key, row);
 }
 
-const Position = struct {
+pub const Position = struct {
     source: u64,
     principal: S,
     source_generation: u64,
@@ -71,31 +73,41 @@ const Position = struct {
     applied: u64,
 };
 
-fn page(x: Access, after: S, limit: u8) ![]const S {
+pub fn page(x: Access, after: S, limit: u8) ![]const S {
     if (after.len != 0) try x.key(after);
     const reader = x.server.table_reads orelse return error.ReadUnavailable;
-    const result = (try reader.scan(x.a, x.table.physical_name, if (after.len == 0) x.bounds.from else after, x.bounds.to, .{
+    // Enumerate the union through policy-bound owner sessions. Only retain
+    // keys across pages. Hydration reads the current image under its own cut.
+    const view = (try reader.openRelationalRead(x.a, x.table.physical_name, if (after.len == 0) x.bounds.from else after, x.bounds.to, .{
         .inclusive_from = after.len == 0,
         .exclusive_to = true,
         .limit = limit,
         .include_documents = true,
-        .include_all_fields = true,
+        .relational_query = .{ .fields = &.{}, .auto_index = true, .page_bytes = 256 << 10, .schema_version = x.table.schema_version },
         .row_policy_principal_proof = x.proof,
         .row_policy_database = "default",
         .execution_deadline_ns = x.context.deadline_ns,
         .cancellation = x.context.cancellation,
-    }, .read_index)) orelse return error.ReadUnavailable;
+    }, .read_index)) orelse return error.SqlStatementReadUnavailable;
+    defer view.deinit();
     var keys: std.ArrayList(S) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, result.ndjson, '\n');
     var last = after;
-    while (lines.next()) |line| {
-        const key = (try std.json.parseFromSliceLeaky(struct { _id: S }, x.a, line, .{ .ignore_unknown_fields = true }))._id;
-        try x.key(key);
-        if (keys.items.len >= limit or !std.mem.lessThan(u8, last, key)) return error.InvalidSqlBackendResponse;
-        try keys.append(x.a, key);
-        last = key;
+    // An owner may advance past filtered rows without returning any keys.
+    for (0..4096) |_| {
+        try x.context.ensureActive();
+        var chunk = try view.next(x.server.owner_alloc, limit);
+        defer chunk.deinit();
+        if (chunk.rows.len > limit) return error.InvalidSqlBackendResponse;
+        for (chunk.rows) |row| {
+            if (row.schema_version != x.table.schema_version) return error.PreparedGenerationChanged;
+            try x.key(row.id);
+            if (!std.mem.lessThan(u8, last, row.id)) return error.InvalidSqlBackendResponse;
+            last = try x.a.dupe(u8, row.id);
+            try keys.append(x.a, last);
+        }
+        if (keys.items.len != 0 or chunk.after == null) return keys.items;
     }
-    return keys.items;
+    return error.SqlProgramLimitExceeded;
 }
 
 // Never skip a short page. If either nonempty input runs out, resume the
@@ -148,22 +160,24 @@ pub fn sourceAccess(x: *Access, adapter: *Adapter, source: S, id: u64) !Access {
     return src;
 }
 
-fn progress(a: std.mem.Allocator, status: S, applied: u64, head: u64, n: usize) !docs.Response {
+pub fn progress(a: std.mem.Allocator, status: S, applied: u64, head: u64, n: usize) !docs.Response {
     return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .status = status, .sequence = applied, .head = head, .rows_affected = n }, .{}) };
 }
 
 // Only an enrolled replica job drives automatic transfers. The active
 // owner's stream is sampled independently of changes made by the copier.
 // A decision and its budget reservation commit in the same transaction.
-fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.Partition, now: u64, attempt: @import("tenant_jobs.zig").Attempt, cuts: *Adapter.TenantPolicies, adapter: *Adapter, tx: *Control) !bool {
+fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.Partition, request: ?routing.Request, now: u64, attempt: @import("tenant_jobs.zig").Attempt, cuts: *Adapter.TenantPolicies, adapter: *Adapter, tx: *Control) !bool {
     const a = x.a;
     const key = try std.fmt.allocPrint(a, "{s}observation", .{stream.prefix});
     const row = try Stream.read(x, stream.name, key);
     const previous = if (row) |value| try std.json.parseFromSliceLeaky(placement.Observation, a, value.json, .{}) else placement.Observation{ .epoch = owner.epoch, .generation = rule.generation, .at_ms = now, .sequence = stream.state.sequence };
-    const next = try previous.sample(rule, owner, stream.state.sequence, now);
+    const work = if (request) |r| try controller.workload(x, stream, r) else null;
+    const next = try previous.measure(rule, owner, stream.state.sequence, now, request, work);
+    const execute = request == null or request.?.mode != .observe;
     try tx.observe(a, key, row);
-    if (row != null and std.meta.eql(previous, next)) return next.moving;
-    if (next.moving) {
+    if (row != null and std.meta.eql(previous, next)) return next.moving and execute;
+    if (next.moving and execute) {
         const budget = "placement/v1/start";
         const token = try Stream.read(x, stream.name, budget);
         if (token) |r| {
@@ -186,30 +200,45 @@ fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.
 // Controllers can run different profiles during a rolling deployment. Once
 // the new generation is observed, every old in-flight step must conflict,
 // even if the new desired state already matches the serving owner.
-fn pinIntent(x: Access, stream: Stream, fence: S, rule: placement.Partition, tx: *Control) !void {
-    const Intent = struct { table_id: u64, rule: placement.Partition };
+const Intent = struct { table_id: u64, rule: placement.Partition, request: ?routing.Request = null };
+
+pub fn requireIntent(x: Access, stream: Stream, fence: S, rule: placement.Partition, request: routing.Request, tx: ?*Control) !routing.Pin {
+    const key = try std.fmt.allocPrint(x.a, "{s}/intent", .{fence});
+    const row = try Stream.read(x, stream.name, key) orelse return error.ReadUnavailable;
+    const saved = try std.json.parseFromSliceLeaky(Intent, x.a, row.json, .{});
+    const desired = Intent{ .table_id = x.table.id, .rule = rule, .request = request };
+    if (!eq(try std.json.Stringify.valueAlloc(x.a, saved, .{}), try std.json.Stringify.valueAlloc(x.a, desired, .{}))) return error.VersionConflict;
+    if (tx) |t| try t.observe(x.a, key, row);
+    if (row.version == 0 or row.expected_content_digest == null) return error.Forbidden;
+    return .{ .control = stream.name, .key = key, .version = row.version, .digest = row.expected_content_digest, .active = x.table.id };
+}
+
+fn pinIntent(x: Access, stream: Stream, fence: S, rule: placement.Partition, request: ?routing.Request, tx: *Control) !void {
     const a = x.a;
+    const desired = Intent{ .table_id = x.table.id, .rule = rule, .request = request };
     const key = try std.fmt.allocPrint(a, "{s}/intent", .{fence});
     var row = try Stream.read(x, stream.name, key);
     if (row) |r| {
         const prior = try std.json.parseFromSliceLeaky(Intent, a, r.json, .{});
         if (prior.table_id != x.table.id or prior.rule.generation > rule.generation) return error.VersionConflict;
         if (prior.rule.generation == rule.generation) {
-            if (!eq(try std.json.Stringify.valueAlloc(a, prior.rule, .{}), try std.json.Stringify.valueAlloc(a, rule, .{}))) return error.VersionConflict;
+            if (!eq(try std.json.Stringify.valueAlloc(a, prior, .{}), try std.json.Stringify.valueAlloc(a, desired, .{}))) return error.VersionConflict;
             return tx.observe(a, key, row);
         }
     }
     var change = try Control.init(x);
+    if (request != null) try change.guards.appendSlice(a, tx.guards.items[1..]);
     try change.observe(a, key, row);
-    try change.put(a, key, Intent{ .table_id = x.table.id, .rule = rule });
+    try change.put(a, key, desired);
     try change.commit(x, stream);
     row = try Stream.read(x, stream.name, key);
     const saved = try std.json.parseFromSliceLeaky(Intent, a, (row orelse return error.VersionConflict).json, .{});
-    if (saved.table_id != x.table.id or saved.rule.generation != rule.generation) return error.VersionConflict;
+    if (!eq(try std.json.Stringify.valueAlloc(a, saved, .{}), try std.json.Stringify.valueAlloc(a, desired, .{}))) return error.VersionConflict;
     try tx.observe(a, key, row);
 }
 
-fn checkPool(x: Access, rule: placement.Partition) !void {
+pub fn checkPool(x: Access, rule: placement.Partition) !void {
+    if (rule.pooled) return;
     const profile = x.server.tenantProfile() orelse return error.Forbidden;
     const pool = profile.placement.forTenant(rule.tenant_id);
     if (pool.consensus_groups != .partition) return;
@@ -225,6 +254,14 @@ fn checkPool(x: Access, rule: placement.Partition) !void {
 }
 
 pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
+    var phase: S = "bind";
+    return advancePage(access, cuts, adapter, req, body, &phase) catch |err| {
+        if (comptime @import("builtin").mode == .debug) std.log.warn("tenant replica phase={s} err={s}", .{ phase, @errorName(err) });
+        return err;
+    };
+}
+
+fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, req: docs.Route, body: S, phase: *S) !docs.Response {
     var x = access;
     const a = x.a;
     const id = x.entry.replica_source orelse return error.Forbidden;
@@ -233,13 +270,17 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const source = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = input.source });
     var src = try sourceAccess(&x, adapter, source, id);
     if (req.attempt) |attempt| if (attempt.record.sources.len != 1 or attempt.record.sources[0] != id) return error.Forbidden;
+    phase.* = "streams";
     var origin = try Stream.open(src);
     var dest = try Stream.open(x);
     var tx = try Control.init(x);
     const fence = try fenceKey(x, id);
     const sealed = try Stream.read(x, dest.name, fence);
     var route = placement.Owner{ .partition = x.table.id, .target = id, .epoch = 0, .moved_ms = 0 };
-    const managed = x.entry.partition;
+    var managed = x.entry.partition;
+    var request: ?routing.Request = null;
+    const budget = x.server.tenantProfile().?.placement.transfers;
+    const limit = if (managed != null and budget != null) @min(input.limit, budget.?.page_rows) else input.limit;
     const job_access = x;
     if (managed) |p| {
         if (!(cuts.cuts.get(id) orelse return error.Forbidden).portable or !(cuts.cuts.get(x.table.id) orelse return error.Forbidden).portable) return error.Forbidden;
@@ -248,19 +289,36 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             if (route.epoch == 0) return error.Forbidden;
         }
         const dedicated = try route.dedicated(id, x.table.id);
-        try pinIntent(x, dest, fence, p, &tx);
+        if (p.mode == .catalog) {
+            const r = try controller.desired(x, origin, &tx);
+            request = r;
+            managed.?.generation = r.generation;
+        }
+        phase.* = "intent";
+        try pinIntent(x, dest, fence, managed.?, request, &tx);
         try tx.observe(a, fence, sealed);
+        const goal: placement.control.Goal = if (request) |r| r.mode else switch (p.mode) {
+            .automatic => .automatic,
+            .dedicated => .dedicated,
+            .shared => .shared,
+            .catalog => unreachable,
+        };
+        if (goal == .retire) {
+            if (dedicated) return error.VersionConflict;
+            return controller.retire(x, dest, route, limit, req, &tx, cuts, adapter);
+        }
+        if (goal == .indexes and dedicated) return error.VersionConflict;
         if (dedicated) {
             std.mem.swap(Access, &x, &src);
             std.mem.swap(Stream, &origin, &dest);
         }
-        if (p.mode == .automatic) {
+        if (goal == .automatic or goal == .observe) {
             const attempt = req.attempt orelse return error.Forbidden;
             if (!attempt.continuous()) return error.Forbidden;
             const now: u64 = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_ms));
-            if (!try automatic(job_access, origin, route, p, now, attempt, cuts, adapter, &tx))
+            if (!try automatic(job_access, origin, route, managed.?, request, now, attempt, cuts, adapter, &tx))
                 return progress(a, "caught_up", origin.state.sequence, origin.state.sequence, 0);
-        } else if (dedicated == (p.mode == .dedicated)) {
+        } else if (goal != .indexes and dedicated == (goal == .dedicated)) {
             if (req.attempt) |attempt| if (!attempt.continuous()) {
                 try attempt.done(job_access, &tx, 0);
                 try cuts.validate(adapter);
@@ -279,6 +337,7 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         }
         return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .status = "cutover", .sequence = origin.state.sequence, .head = origin.state.sequence, .rows_affected = 0 }, .{}) };
     }
+    phase.* = "position";
     if (managed == null) try tx.observe(a, fence, null);
     const key = if (managed != null) try std.fmt.allocPrint(a, "{s}partition/{d}", .{ dest.prefix, route.epoch }) else try std.fmt.allocPrint(a, "{s}replica", .{dest.prefix});
     const prior = try Stream.read(x, dest.name, key);
@@ -302,16 +361,18 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         pos.source_epoch != from.epoch or pos.target_epoch != to.epoch or pos.source_schema != from.schema or pos.target_schema != to.schema) return error.Forbidden;
     if (pos.applied != dest.state.sequence or pos.sequence > origin.state.sequence) return error.VersionConflict;
     const previous = pos;
-    const keys = if (!pos.copied) try baseline(x, src, &pos, input.limit) else replay(x, origin, &pos) catch |err| blk: {
+    phase.* = if (pos.copied) "replay" else "baseline";
+    const keys = if (!pos.copied) try baseline(x, src, &pos, limit) else replay(x, origin, &pos) catch |err| blk: {
         if (managed == null or err != error.CursorExpired) return err;
         // Full merge scans include destination-only keys, so restarting
         // also removes deletes lost when the source ring wrapped.
         pos.copied = false;
         pos.after = "";
         pos.sequence = origin.state.sequence;
-        break :blk try baseline(x, src, &pos, input.limit);
+        break :blk try baseline(x, src, &pos, limit);
     };
     if (keys.len > 128) return error.CursorExpired;
+    phase.* = "hydrate";
     var data: docs.Batch = .{};
     var deletes: std.ArrayList(S) = .empty;
     for (keys) |k| {
@@ -330,8 +391,12 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const n = data.inserts.object.count() + deletes.items.len;
     if (n != 0) pos.applied = std.math.add(u64, pos.applied, 1) catch return error.SqlProgramLimitExceeded;
     const caught_up = pos.copied and pos.sequence == origin.state.sequence;
-    const handoff = (req.op == .cutover or (managed != null and req.attempt != null and req.attempt.?.continuous())) and caught_up;
+    const grouped = request != null and request.?.members.len != 0;
+    const secondary = request != null and request.?.mode == .indexes;
+    const handoff = !secondary and (!grouped or (prior != null and n == 0 and previous.copied and previous.sequence == pos.sequence)) and (req.op == .cutover or (managed != null and req.attempt != null and req.attempt.?.continuous())) and caught_up;
     if (handoff) {
+        phase.* = "handoff";
+        if (grouped) try controller.group(job_access, request.?, route, input.source, &tx, cuts, adapter);
         try tx.pin(a, origin);
         if (managed) |rule| {
             if (x.table.id == route.partition) try checkPool(x, rule);
@@ -341,17 +406,21 @@ pub fn advance(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             try tx.put(a, fence, route);
         } else try tx.put(a, fence, Handoff{ .target = x.table.id });
     }
-    const finish_job = if (req.attempt) |attempt| caught_up and !attempt.continuous() else false;
+    const finish_job = if (req.attempt) |attempt| caught_up and !attempt.continuous() and (!grouped or req.op != .cutover or handoff) else false;
     if (finish_job or handoff or prior == null or !std.meta.eql(previous, pos)) {
+        phase.* = "admit";
+        if (managed != null and budget != null) try controller.charge(x, dest, &tx, fence, data, caught_up);
         if (req.attempt) |attempt| try attempt.advance(job_access, &tx, n, finish_job);
         if (managed != null and handoff) {
             if (prior != null) tx.deletes = try std.mem.concat(a, S, &.{ tx.deletes, &.{key} });
         } else try tx.put(a, key, pos);
         if (n == 0) {
+            phase.* = "checkpoint";
             try tx.pin(a, dest);
             try cuts.validate(adapter);
             try tx.commit(x, dest);
         } else {
+            phase.* = "commit";
             const result = try docs.commitCoordinated(x, cuts, adapter, req, data, &.{}, dest, &.{}, &tx);
             if (result.status == 202) return error.ReadUnavailable;
         }

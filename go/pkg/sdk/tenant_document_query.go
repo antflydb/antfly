@@ -47,6 +47,7 @@ type TenantDocumentQuery struct {
 // counts logical key and term bytes, excluding storage engine overhead.
 type TenantDocumentIndexStats struct {
 	Plan              string   `json:"plan"`
+	Secondary         bool     `json:"secondary,omitempty"`
 	Sequence          uint64   `json:"sequence"`
 	Generation        uint64   `json:"generation"`
 	Complete          bool     `json:"complete"`

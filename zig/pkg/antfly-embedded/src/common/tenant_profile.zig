@@ -268,8 +268,9 @@ pub const Profile = struct {
                         if (r.consensus_groups == .partition and r.node_ids.len >= 3 and std.mem.eql(u8, r.tenant_id, partition.tenant_id)) break;
                     } else return error.InvalidConfig;
                 }
-                if (entry.replica_source == null or entry.replica_principal == null or entry.sql_transactions) return error.InvalidConfig;
-                if (partition.mode == .automatic) {
+                if (entry.replica_source == null or partition.pooled != (entry.replica_principal == null) or entry.sql_transactions) return error.InvalidConfig;
+                if (partition.mode == .catalog and self.placement.transfers == null) return error.InvalidConfig;
+                if (partition.mode == .automatic or partition.mode == .catalog) {
                     if (!entry.server_jobs) return error.InvalidConfig;
                     automatic += 1;
                     if (automatic > self.placement.automatic_slots) return error.InvalidConfig;
@@ -373,10 +374,14 @@ pub const Profile = struct {
     }
 
     pub fn partitionFor(self: Profile, root: u64, tenant: []const u8) ?Table {
+        var pool: ?Table = null;
         for (self.tables) |entry| if (entry.replica_source == root) {
-            if (entry.partition) |p| if (std.mem.eql(u8, p.tenant_id, tenant)) return entry;
+            if (entry.partition) |p| {
+                if (std.mem.eql(u8, p.tenant_id, tenant)) return entry;
+                if (p.pooled) pool = entry;
+            }
         };
-        return null;
+        return pool;
     }
 };
 
@@ -391,32 +396,36 @@ pub const Admission = struct {
     pub const Lease = struct {
         owner: *Admission,
         key: [32]u8,
+        units: u16,
         pub fn release(self: Lease) void {
             self.owner.mutex.lockUncancelable(std.Options.debug_io);
             defer self.owner.mutex.unlock(std.Options.debug_io);
             const count = self.owner.active.getPtr(self.key).?;
             // Slots within a tenant are interchangeable. Return borrowed
             // capacity first, independent of request completion order.
-            if (count.shared != 0) {
-                self.owner.shared_active -= 1;
-                count.shared -= 1;
-            }
-            count.total -= 1;
+            const returned = @min(count.shared, self.units);
+            self.owner.shared_active -= returned;
+            count.shared -= returned;
+            count.total -= self.units;
             if (count.total == 0) _ = self.owner.active.remove(self.key);
         }
     };
 
     pub fn acquire(self: *Admission, a: Allocator, tenant: []const u8, limit: u16) !Lease {
-        return self.admit(a, tenant, limit, null, 0);
+        return self.admit(a, tenant, limit, null, 0, 1);
     }
 
     pub fn acquireRequest(self: *Admission, a: Allocator, tenant: []const u8, profile: Profile) !Lease {
         const limits = profile.placement.forTenant(tenant).limits;
-        return self.admit(a, tenant, limits.concurrency orelse profile.max_concurrent_requests, profile.placement.shared_slots, limits.reserved_slots);
+        return self.admit(a, tenant, limits.concurrency orelse profile.max_concurrent_requests, profile.placement.shared_slots, limits.reserved_slots, 1);
     }
 
-    fn admit(self: *Admission, a: Allocator, tenant: []const u8, limit: u16, shared: ?u32, reserved: u16) !Lease {
-        if (tenant.len == 0 or limit == 0) return error.Forbidden;
+    pub fn acquireUnits(self: *Admission, a: Allocator, tenant: []const u8, limit: ?u16, shared: ?u32, units: u16) !Lease {
+        return self.admit(a, tenant, limit orelse std.math.maxInt(u16), shared, 0, units);
+    }
+
+    fn admit(self: *Admission, a: Allocator, tenant: []const u8, limit: u16, shared: ?u32, reserved: u16, units: u16) !Lease {
+        if (tenant.len == 0 or limit == 0 or units == 0) return error.Forbidden;
         var key: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(tenant, &key, .{});
         self.mutex.lockUncancelable(std.Options.debug_io);
@@ -425,20 +434,18 @@ pub const Admission = struct {
         // unseen tenant IDs must not grow the live request map.
         const existing = self.active.getPtr(key);
         const current: Counts = if (existing) |counts| counts.* else .{};
-        if (current.total >= limit) return error.TenantOverloaded;
-        const borrow = current.total >= reserved;
-        if (borrow and self.shared_active >= (shared orelse std.math.maxInt(u32))) return error.TenantOverloaded;
+        if (units > limit -| current.total) return error.TenantOverloaded;
+        const borrow = units -| (reserved -| current.total);
+        if (borrow > @as(usize, shared orelse std.math.maxInt(u32)) -| self.shared_active) return error.TenantOverloaded;
         const slot = existing orelse blk: {
             const entry = try self.active.getOrPut(a, key);
             entry.value_ptr.* = .{};
             break :blk entry.value_ptr;
         };
-        slot.total += 1;
-        if (borrow) {
-            slot.shared += 1;
-            self.shared_active += 1;
-        }
-        return .{ .owner = self, .key = key };
+        slot.total += units;
+        slot.shared += borrow;
+        self.shared_active += borrow;
+        return .{ .owner = self, .key = key, .units = units };
     }
 
     pub fn deinit(self: *Admission, a: Allocator) void {
@@ -461,6 +468,21 @@ test "profile refuses ambiguous, missing, stale and deactivated table generation
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{ shared, shared } }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 1 }} }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 2, .shared_reference = true, .tenant_keys = true }} }).validate());
+}
+
+test "weighted document requests release their exact charge and never enqueue" {
+    const a = std.testing.allocator;
+    var gate: Admission = .{};
+    defer gate.deinit(a);
+    const large = try gate.acquireUnits(a, "a", 6, 8, 5);
+    try std.testing.expectError(error.TenantOverloaded, gate.acquireUnits(a, "a", 6, 8, 2));
+    try std.testing.expectError(error.TenantOverloaded, gate.acquireUnits(a, "b", null, 8, 4));
+    try std.testing.expectEqual(1, gate.active.count());
+    const small = try gate.acquireUnits(a, "a", 6, 8, 1);
+    large.release();
+    const b = try gate.acquireUnits(a, "b", null, 8, 7);
+    small.release();
+    b.release();
 }
 
 test "reserved tenant slots survive shared saturation and return borrowed slots first" {

@@ -33,8 +33,9 @@ pub const Pin = struct {
     version: u64,
     digest: ?[32]u8,
     active: u64,
+    epoch: u64 = 0,
 
-    fn read(a: A, adapter: *Adapter, control: S, key: S) !?local.api_table_read_source.LookupResponse {
+    pub fn read(a: A, adapter: *Adapter, control: S, key: S) !?local.api_table_read_source.LookupResponse {
         try adapter.context.ensureActive();
         return (adapter.server.table_reads orelse return error.ReadUnavailable).lookup(a, control, key, .{
             .include_primary_digest = true,
@@ -53,6 +54,32 @@ pub const Pin = struct {
     }
 };
 
+pub const Request = Profile.placement_types.control.Request;
+
+pub fn parseRequest(a: A, raw: S, entry: Profile.Table) !Request {
+    if (raw.len > 4096) return error.Forbidden;
+    const request = std.json.parseFromSliceLeaky(Request, a, raw, .{}) catch return error.Forbidden;
+    const part = entry.partition orelse return error.Forbidden;
+    try request.validate(entry.replica_source orelse return error.Forbidden, entry.table_id, part.generation);
+    if (entry.replica_principal) |principal| if (!eq(u8, principal, request.worker)) return error.Forbidden;
+    if ((request.text and entry.native_text_index == null) or (request.vector and entry.native_vector_index == null)) return error.Forbidden;
+    return request;
+}
+
+fn worker(adapter: *Adapter, a: A, entry: Profile.Table, tenant: S, principal: S) !bool {
+    const part = entry.partition orelse return false;
+    if (!part.pooled) return eq(u8, tenant, part.tenant_id) and eq(u8, entry.replica_principal orelse return false, principal);
+    const config = adapter.server.tenantProfile() orelse return false;
+    const root = entry.replica_source orelse return false;
+    if ((config.partitionFor(root, tenant) orelse return false).table_id != entry.table_id) return false;
+    const control = try grants.controlTable(a, adapter.server, adapter.context, config.grants_table_id orelse return false);
+    const bounds = try authority.tenant_scope.Range.init(a, tenant, null);
+    const key = try std.fmt.allocPrint(a, "c1/{d}/{s}placement", .{ root, bounds.from });
+    const row = try Pin.read(a, adapter, control, key) orelse return false;
+    const request = try parseRequest(a, row.json, entry);
+    return eq(u8, request.worker, principal);
+}
+
 // A retained binding must still have this request's own route. In
 // particular, an old prepared plan cannot bypass a subsequent switch.
 pub fn verify(adapter: *Adapter, a: A, entry: Profile.Table) !void {
@@ -61,8 +88,10 @@ pub fn verify(adapter: *Adapter, a: A, entry: Profile.Table) !void {
     if (entry.partition) |part| {
         const caller = adapter.identity.* orelse return error.Forbidden;
         const tenant = try authority.tenantFromMetadata(a, caller.metadata_json) orelse return error.Forbidden;
-        if (!eq(u8, tenant, part.tenant_id)) return error.Forbidden;
-        if (eq(u8, entry.replica_principal orelse return error.Forbidden, caller.credential_principal)) return;
+        if (!part.pooled and !eq(u8, tenant, part.tenant_id)) return error.Forbidden;
+        if (adapter.binding_partition == entry.table_id) return;
+        if (cuts.owners.get(entry.replica_source.?)) |pin| if (pin.active == entry.table_id) return;
+        if (try worker(adapter, a, entry, tenant, caller.credential_principal)) return;
     }
     const pin = cuts.owners.get(entry.replica_source orelse entry.table_id) orelse return error.Forbidden;
     if (pin.active != entry.table_id) return error.VersionConflict;
@@ -78,9 +107,9 @@ pub fn destination(adapter: *Adapter, a: A, binding: Table, entry: Profile.Table
     if (!eq(u8, scope.database, "default") or !eq(u8, scope.namespace, "public") or binding.storage_mode != .document or
         binding.partition_family != null or binding.external_base_source != null) return error.Forbidden;
     if (entry.partition) |part| {
-        if (!eq(u8, tenant, part.tenant_id) or !eq(u8, scope.name, part.name)) return error.Forbidden;
+        if ((!part.pooled and !eq(u8, tenant, part.tenant_id)) or !eq(u8, scope.name, part.name)) return error.Forbidden;
         // Only the enrolled copy worker can address an inactive partition.
-        if (adapter.binding_partition != entry.table_id and !eq(u8, entry.replica_principal orelse return error.Forbidden, caller.credential_principal)) return error.Forbidden;
+        if (adapter.binding_partition != entry.table_id and !try worker(adapter, a, entry, tenant, caller.credential_principal)) return error.Forbidden;
         return null;
     }
     if (adapter.binding_partition != null) return error.Forbidden;
@@ -99,6 +128,7 @@ pub fn destination(adapter: *Adapter, a: A, binding: Table, entry: Profile.Table
             if (doc.version == 0 or doc.json.len > 1024) return error.Forbidden;
             const owner = try std.json.parseFromSliceLeaky(Profile.placement_types.Owner, a, doc.json, .{});
             if (owner.epoch == 0) return error.Forbidden;
+            pin.epoch = owner.epoch;
             if (try owner.dedicated(entry.table_id, if (candidate) |t| t.table_id else owner.partition)) {
                 if (candidate == null) return error.Forbidden;
                 pin.active = owner.target;

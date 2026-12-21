@@ -24,6 +24,13 @@ any serving pod. Unconfigured deployments omit the header. This confirms
 intent only. Report physical convergence separately after inspecting the
 range map, replica rosters and pending transitions.
 
+Send [catalog requests](tenant-placement-controller.md) only over an
+operator connection after the serving configuration is acknowledged.
+Keep worker identities, placement keys and physical destinations out of
+application claims. Continue addressing the logical root while copying,
+replaying, promoting and retiring. An issuer can disable credentials
+independently of a pending placement.
+
 ## Rollout
 
 1. Bootstrap the local operator on a private listener. Create the private

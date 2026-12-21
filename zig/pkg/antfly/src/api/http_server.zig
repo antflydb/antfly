@@ -4575,7 +4575,9 @@ pub const ApiHttpServer = struct {
     connections_cache: connections_api.Cache = .{ .alloc = undefined },
     local_resource_manager: resource_manager_mod.ResourceManager,
     tenant_admission: common_config.TenantAdmission = .{},
+    tenant_work: common_config.TenantProfile.placement_types.control.Meter = .{},
     tenant_maintenance: common_config.TenantAdmission = .{},
+    tenant_document_units: common_config.TenantAdmission = .{},
     tenant_search_activity: @import("sql/execution/tenant_search_activity.zig").Activity = .{},
     tenant_jobs: @import("sql/execution/tenant_jobs.zig").Recovery = .{},
     shared_resource_manager: ?*resource_manager_mod.ResourceManager,
@@ -5597,6 +5599,7 @@ pub const ApiHttpServer = struct {
         self.incoming_graph_routes.deinit();
         self.tenant_admission.deinit(self.owner_alloc);
         self.tenant_maintenance.deinit(self.owner_alloc);
+        self.tenant_document_units.deinit(self.owner_alloc);
         self.local_resource_manager.deinit(self.owner_alloc);
         self.table_definition_cache.deinit();
         self.* = undefined;

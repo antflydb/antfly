@@ -54,6 +54,7 @@ pub const RestoreProgress = struct {
 };
 
 pub const Head = struct {
+    write_bytes: ?u64 = null,
     sequence: u64 = 0,
     durable_from: ?u64 = null,
     indexed: bool = false,

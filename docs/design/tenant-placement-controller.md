@@ -1,0 +1,198 @@
+# Tenant placement controller
+
+Experimental. Read the [isolation contract](tenant-isolation.md), [index and
+range rules](tenant-placement.md) and [operator example](../reference/auth.md#catalog-placement)
+before enrolling a pair.
+
+## Independent decisions
+
+At admission the server resolves one authenticated tenant, credential,
+application table and serving policy. Storage choices never relax those
+checks. The stable name belongs to a logical relation. An owner record
+selects a physical table, a candidate index can live elsewhere, and each
+range has its own replica set. A single busy tenant can span many groups.
+A group can hold thousands of small tenants. Both Raft and QuePaxa keep
+the range or shard as the replication unit.
+
+These are service intents. The database accepts explicit policy fields.
+A deployment may combine them differently for each workload.
+
+| Intent | Typical starting configuration | Evidence before advertising it |
+| --- | --- | --- |
+| Shared | Tenant-leading keys and SQL indexes, adaptive postings, shared ranges | Serving pins, grants and filtered reads |
+| Optimized | Hot posting lists or a text or HBC secondary, shared primary | Current index coverage, recall and query cost |
+| Dedicated | Protect both prefix boundaries or move to an exclusive enrolled destination | Complete voter coverage and a committed owner |
+| Isolated | Reserve data processes and constrain pod resources and placement | Healthy disjoint voter sets, scheduler and host evidence |
+| Private | Separate deployment and administrative, backup and compute domains | Independent deployment verification |
+
+Do not infer exclusivity from a mode name. In a pooled destination
+`dedicated` selects the second owner, which may itself serve other tenants.
+For a physical index with its own corpus or vector graph, enroll a table
+for one tenant. A pooled engine still shares statistics, caches and graph
+maintenance. Logical authorization always applies.
+
+## Why choose this boundary
+
+* CockroachDB [replicates ranges](https://www.cockroachlabs.com/docs/stable/architecture/replication-layer) and can
+  [split on sustained load](https://www.cockroachlabs.com/docs/stable/load-based-splitting).
+  Its [serverless architecture](https://www.cockroachlabs.com/blog/how-we-built-cockroachdb-serverless/)
+  separates serving SQL from shared storage. Keep placement and execution
+  budgets independent even when a deployment runs them together.
+* Elastic's [multi-tenant indexing experience](https://www.elastic.co/blog/found-multi-tenancy)
+  illustrates idle shard cost. [Routing partitions](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/mapping-routing-field)
+  narrow fanout. A [filtered alias](https://www.elastic.co/docs/manage-data/data-store/aliases)
+  does not filter a direct ID lookup. Enforce identity at every access path.
+* [Qdrant tiered multitenancy](https://qdrant.tech/documentation/manage-data/multitenancy/)
+  provides a precedent for promotion from a fallback shard.
+  [Citus tenant isolation with cascading colocation](https://docs.citusdata.com/en/stable/develop/api_udf.html#isolate-tenant-to-new-shard)
+  motivates a declared set of tables that must move together.
+* Spanner separates [tenancy patterns](https://docs.cloud.google.com/spanner/docs/implement-multi-tenancy)
+  from [hot split measurements](https://docs.cloud.google.com/spanner/docs/introspection/hot-split-statistics).
+  A hot split is evidence for a routing decision. It cannot identify a
+  tenant without an unambiguous key range.
+* [OpenSearch workload groups](https://docs.opensearch.org/latest/tuning-your-cluster/workload-management/workload-group-throttling/)
+  motivate separate resource admission for shared searches.
+  [Kubernetes CPU Manager](https://kubernetes.io/docs/concepts/resource-management/resource-managers/)
+  illustrates why whole CPUs and limits alone cannot prove a host policy.
+
+## Enrollment and desired state
+
+1. Reserve capacity and provision the destination as an operator. Mark
+   unserved tables as staging where required. Create the schema and native
+   indexes, publish the restrictive policy and pin both immutable table
+   IDs. Verify the deployment on every participant. No user request creates
+   tables, shards, accounts or placement policy.
+2. Choose an exact tenant binding or one pool per root. Exact bindings
+   win over a pool. Keep the binding stable through ownership changes.
+   Bind the worker to one tenant with a live grant and local permissions.
+   Pool workers require replication delegation. The empty configuration
+   tenant on a pool never becomes a credential or an unscoped scan.
+3. The operator stores a request at
+   `c1/<root>/t/<base64url-tenant>/placement` in the private grants table.
+   The encoding has no padding. This is sparse state for selected tenants.
+   An ordinary tenant needs no request. A worker pins the normalized intent
+   at `handoff/intent` under the same prefix. The request includes root,
+   target, worker, mode and positive generation. The serving rule sets the
+   generation floor. Reject an older generation or a same-generation
+   rewrite. Increase the generation for changes to either input.
+4. A placement write means **requested**. Profile acknowledgement means
+   **loaded**. Job progress and matching stream heads mean **caught up**
+   at one instant. Only the committed `handoff` at the logical root
+   changes the owner. A topology sample separately establishes physical
+   convergence. Neither the proxy nor the controller may invent a route
+   from any earlier signal.
+
+## Observation, admission and movement
+
+Start a continuous replica job in `observe` mode. Each interval measures
+committed change sequences and optionally written key and value bytes on
+the active owner. With `meter_reads`, successful document lookups, scans
+and searches also contribute response bytes, read count, text and vector
+queries, measured candidates, posting bytes read and elapsed service
+microseconds where available. Service time includes waits. This sample
+does not measure CPU usage, disk traffic or all SQL workloads.
+
+The ingress meter has 64 buckets with four identities each. It coalesces
+for at least one second, flushes on a later read, expires idle samples at
+one minute and can lose samples on eviction, restart or transaction
+conflict. Persisting a sample uses the request deadline and a conditional
+control write. The meter is off by default. Use durable quotas for
+enforcement. Never use an estimate for billing, identity or correctness.
+
+In `automatic` mode, promote after consecutive hot windows on any enabled
+dimension. Demote only after all dimensions, including writes, stay cold.
+Use a higher promotion threshold, independent cold-window count and
+cooldown. Normalize counts by elapsed time. Reset streaks across owner
+epochs, generations and long gaps. Observe and verify the thresholds
+before enabling automatic movement. Sustained writes may delay handoff.
+
+Admission has independent layers.
+
+* Request slots, reserved slots, per-tenant maintenance limits and optional
+  replicated quotas apply at their existing boundaries. Optional
+  `document_units` adds a per-process gate and per-tenant ceiling for
+  concurrent document work. Each started 64 KiB of request body costs one
+  unit, with a minimum of one. Add zero for a lookup, three for a vector
+  query or maintenance, and one for other operations. Release the full
+  charge on every exit and before scheduling child work. Exhaustion
+  returns overload without an unbounded queue. This is an estimate.
+* `automatic_slots` bounds enrolled automatic or catalog targets.
+  `migration_interval_ms` spaces automatic starts across the deployment.
+  The optional transfer ledger at `placement/v1/transfers` limits active
+  moves and serialized batch bytes in wall-clock seconds. Pages renew a
+  lease in the same transaction as progress. A caught-up or retired
+  transfer releases its slot. Expiry permits replacement after a crash.
+  It grants no ownership. Single-page transfers also respect saturation.
+  Clocks should be synchronized. The ledger bounds committed work and
+  cannot prevent speculative reads or count replication amplification.
+* Size the byte budget for the largest replay event. The row cap controls
+  baseline and retirement pages. Replay consumes one complete source
+  event. An oversized batch needs a larger budget or smaller writes.
+  The ledger is a shared contention point only for managed transfers.
+
+## Consistency and rollback
+
+Copy a bounded merge of source and destination keys, including deletes,
+then replay changes. Restart the merge after a ring gap. Validate source
+and target schemas, policy cuts, grant, intent, stream positions and owner
+epoch. Commit the final state with predicates covering the observed heads.
+On conflict, reread and retry with backoff. A lost response is safe to
+resolve by reading the current owner. An old worker cannot reactivate an
+old route by writing its cached checkpoint.
+
+* **Index-only placement.** In `indexes` mode, copy the protected documents
+  into the enrolled table and maintain its configured native indexes.
+  Select text and vector independently. The primary remains the writer.
+  A whole-tenant search uses a current secondary only for candidate IDs.
+  Verify the pinned request and worker intent, policies, schema, generation
+  and both heads. Hydrate and score at the primary. Recheck after the read.
+  If the copy lags, use an eligible primary plan or reject a required text
+  operation. Replaying until current restores eligibility. This design
+  pays for a physical row copy.
+* **A group of relations.** Supply the same ordered list of two through
+  eight root IDs, destination IDs and source names, mode, worker and
+  generation on all members. Stage each with `SYNC TENANT REPLICA`. A
+  worker requesting cutover resolves every relation again and checks
+  permissions and checkpoints in the same direction. Publish all owner
+  records and invalidate the positions in one control transaction. A
+  concurrent writer holds the group back. Automatic group selection and
+  discovery of arbitrary foreign-key dependencies remain outside this
+  protocol.
+* **Return and retirement.** Publish a higher-generation `shared` request.
+  Reverse the copy and replay before flipping the active owner. Keep the
+  old copy during the rollback interval. Use `retire` only after the root
+  is active. Each bounded delete is owner-fenced and updates the inactive
+  stream and indexes. Stop the worker after `retired`. Preserve the owner
+  epoch, enrollment and generation watermark. Retirement leaves physical
+  tables, historical logs, backups and external consumers under their own
+  retention rules. Never roll back by removing the logical root marker.
+
+## Scope and validation
+
+The controller currently moves protected document relations in
+`default.public`. It requires provisioned destinations, approved jobs and
+compatible schemas. The next steps for unattended provisioning are a
+durable capacity reservation, idempotent schema and policy installation,
+readiness verification, then a separately authorized drain and eventual
+DDL cleanup. Keep allocator authority out of the copy worker. General SQL
+table families, graph and knowledge artifacts need their own consistent
+snapshot, provenance, replay and coverage contracts before joining a move.
+
+For stronger resource isolation, collect per-tenant queue, CPU, cache,
+compaction, disk and tail-latency signals at the execution and storage
+owners. Calibrate admission against measured costs and split execution
+pools when separate scheduling or failure domains are required. Enforce
+volume, zone and process placement in the deployment layer. Use a private
+deployment when shared ingress, metadata, storage or backup resources
+violate the service contract.
+
+Run the [placement suites](tenant-placement.md#verification) and
+`test_tenant_placement_catalog` and `test_tenant_group_cutover` in
+`zig/e2e/antfly/test_tenant_failover.py`. The 100,000-identity unit test
+bounds meter state only. For capacity qualification, measure 1k, 10k and
+100k registered tenants with a skewed hot set. Compare throughput, p99
+latency and recall against exact authorized search during promotion and
+demotion. Exercise ring wrap, duplicate workers, revocation, lost replies
+and interrupted group moves with deterministic fault schedules. Repeat
+the operator rollout on Kind and verify actual host losses on separate
+machines before claiming cross-host isolation.

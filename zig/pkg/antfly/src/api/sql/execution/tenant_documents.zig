@@ -230,21 +230,38 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     if (held) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);
     var cuts: sql.Adapter.TenantPolicies = .{ .allocator = a };
     var adapter: sql.Adapter = .{ .server = server, .identity = identity, .context = active, .tenant_policies = &cuts };
-    const access = try bindAccess(a, &adapter, req, before, tenant, bounds, name);
+    var access = try bindAccess(a, &adapter, req, before, tenant, bounds, name);
     const table = access.table;
+    const start = @import("antfly_platform").time.monotonicNs();
+    // Reserve before execution. This independent gate can shed expensive
+    // work without consuming every slot available for point lookups.
+    const weighted = config.placement.document_units != null or limits.document_units != null;
+    const base_units: u16 = @intCast(1 + (body.len -| 1) / 65536);
+    var units = if (weighted and req.op != .query and req.op != .search)
+        try server.tenant_document_units.acquireUnits(server.owner_alloc, tenant, limits.document_units, config.placement.document_units, base_units + @as(u16, if (background) 3 else if (req.op == .lookup) 0 else 1))
+    else
+        null;
+    defer if (units) |slot| slot.release();
+    var work: profile.placement_types.control.Work = .{};
     const response: Response = switch (req.op) {
         .lookup => try access.lookup(req.key, query),
         .scan => .{ .body = try access.scan(body, false), .ndjson = true },
         .query, .search => blk: {
             const engine = local.sql_runtime.tenant_retrieval.document_search;
             const input = try engine.Input.parse(a, body, req.op == .search, name);
+            if (weighted) {
+                const extra: u16 = if (input == .query and input.query.vector != null) 3 else 1;
+                units = try server.tenant_document_units.acquireUnits(server.owner_alloc, tenant, limits.document_units, config.placement.document_units, base_units + extra);
+            }
             if (input == .query) {
                 const q = input.query;
-                if (q.full_text != null and access.entry.native_text_index == null) return error.Forbidden;
+                work.text_queries = @intFromBool(q.full_text != null or q.text != null);
+                work.vector_queries = @intFromBool(q.vector != null);
+                if (q.full_text != null and access.entry.native_text_index == null and !(access.entry.partitioned and access.entry.adaptive_search)) return error.Forbidden;
                 if (q.index_stats and (!access.entry.adaptive_search or req.tool_grant != null or !try wholeTenant(access, &cuts))) return error.Forbidden;
                 if (access.entry.adaptive_search and (q.indexed or q.index_stats or q.full_text != null or
                     (q.text != null and q.vector == null and q.query == null and q.filter_query == null)))
-                    break :blk .{ .body = try adaptive.query(access, input, name, try wholeTenant(access, &cuts)) };
+                    break :blk .{ .body = try adaptive.query(access, input, name, try wholeTenant(access, &cuts), &adapter, &work) };
             }
             const rows = if (input == .query and input.query.indexed)
                 try postings.candidates(access, input.query)
@@ -258,6 +275,13 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
         .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => try mutate(access, &cuts, &adapter, req, body),
     };
     if (limits.result_bytes != null and response.body.len > limits.result_bytes.? and (req.op == .query or req.op == .search or req.op == .scan or req.op == .lookup)) return error.SqlProgramLimitExceeded;
+    if (config.placement.transfers) |budget| if (budget.meter_reads and req.attempt == null and (req.op == .lookup or req.op == .scan or req.op == .search or req.op == .query)) {
+        work.reads = 1;
+        work.read_bytes = response.body.len;
+        work.service_us = (@import("antfly_platform").time.monotonicNs() -| start) / std.time.ns_per_us;
+        access.caller = adapter.identity.* orelse return error.Forbidden;
+        @import("tenant_controller.zig").record(access, work) catch {};
+    };
     if (held) |q| {
         held = null;
         try q.release();
@@ -267,6 +291,8 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     try before.recheck(try grants.capture(a, server, caller.*, active));
     if (req.op == .raw_changes) try delivery.authorizeReplication(access, &cuts);
     if (response.pending_job) |id| {
+        if (units) |slot| slot.release();
+        units = null;
         // The worker takes its own leases. Let it run even with a per-tenant
         // concurrency limit of one, including on a synchronous runtime.
         if (maintenance) |slot| slot.release();
@@ -550,6 +576,12 @@ pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Rou
         try tx.writes.append(x.a, .{ .key = try stream.state.slot(x.a, stream.prefix, seq), .value = try std.json.Stringify.valueAlloc(x.a, record, .{ .emit_null_optional_fields = false }) });
     }
     var head = stream.state;
+    if (x.server.tenantProfile().?.placement.transfers != null and (x.entry.partitioned or x.entry.partition != null)) {
+        var bytes = head.write_bytes orelse 0;
+        for (writes) |w| bytes +|= w.key.len + w.value.len;
+        for (data.deletes) |key| bytes +|= key.len;
+        head.write_bytes = bytes;
+    }
     head.sequence = seq;
     head.indexed = x.entry.search_index;
     if (x.entry.adaptive_search) {

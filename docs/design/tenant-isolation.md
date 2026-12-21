@@ -7,6 +7,8 @@ and [source knowledge](source-knowledge.md#contribution-access-on-shared-entitie
 for the requirements on shared evidence.
 
 See the [gateway contract](tenant-gateway.md) for issuer and rollout responsibilities.
+The [placement controller](tenant-placement-controller.md) keeps the same
+authorization checks across owner changes and secondary index reads.
 
 ## Security contract
 

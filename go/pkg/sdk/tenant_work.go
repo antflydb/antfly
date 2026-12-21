@@ -195,6 +195,10 @@ func (c *AntflyClient) advanceTenantReplica(ctx context.Context, source, target 
 	}
 	switch result.Status {
 	case "copying", "replaying":
+	case "retiring", "retired":
+		if cutover || result.Sequence != result.Head {
+			return nil, errors.New("invalid retirement progress")
+		}
 	case "cutover", "caught_up":
 		if result.Sequence != result.Head || cutover && result.Status != "cutover" {
 			return nil, errors.New("incomplete tenant replica position")
@@ -225,7 +229,7 @@ func (c *AntflyClient) RunTenantReplica(ctx context.Context, source, target stri
 			return err
 		}
 		switch progress.Status {
-		case "cutover":
+		case "cutover", "retired":
 			return nil
 		case "caught_up":
 			select {
@@ -238,7 +242,8 @@ func (c *AntflyClient) RunTenantReplica(ctx context.Context, source, target stri
 }
 
 // CutoverTenantReplica catches up and atomically transfers tenant writes.
-// This is a permanent handoff. Reissue after a lost reply to check its state.
+// Reissue after a lost reply to check its state. For a managed group,
+// stage all members with SyncTenantReplica before requesting cutover.
 func (c *AntflyClient) CutoverTenantReplica(ctx context.Context, source, target string) (*TenantReplicaProgress, error) {
 	for {
 		if err := ctx.Err(); err != nil {

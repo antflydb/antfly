@@ -339,7 +339,7 @@ fn recallAtK(a: A, sample: S, reference: S) !f64 {
     return @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(expected.len));
 }
 
-pub fn query(x: Access, input: engine.Input, name: S, whole: bool) !S {
+pub fn query(x: Access, input: engine.Input, name: S, whole: bool, adapter: *@import("execution.zig").Adapter, work: *@import("antfly_local_sources").common_config.TenantProfile.placement_types.control.Work) !S {
     const postings = @import("tenant_postings.zig");
     const start = time.monotonicNs();
     const q = input.query;
@@ -352,15 +352,21 @@ pub fn query(x: Access, input: engine.Input, name: S, whole: bool) !S {
         layout.Plan.scan;
     var budget: Budget = .{};
     var ids: engine.Terms = .empty;
+    const secondary = if (whole and (q.full_text != null or (q.vector != null and plan != .scan)))
+        try @import("tenant_controller.zig").secondary(x, adapter, stream, q.full_text != null)
+    else
+        null;
+    const index_owner = if (secondary) |s| s.access else x;
     if (q.full_text != null) {
+        if (index_owner.entry.native_text_index == null) return error.Forbidden;
         if (!state.complete or state.schema != x.table.schema_version) return error.VersionConflict;
-        ids = try native(x, q);
+        ids = try native(index_owner, q);
         plan = .full_text;
     } else if (plan != .scan) {
         // A scoped HBC top K is sound only for a whole-tenant reader.
         // Never fill K with forbidden rows and filter the shortlist later.
-        const hbc: ?engine.Terms = if (whole and q.vector != null and x.entry.native_vector_index != null)
-            native(x, q) catch |err| switch (err) {
+        const hbc: ?engine.Terms = if (whole and q.vector != null and index_owner.entry.native_vector_index != null)
+            native(index_owner, q) catch |err| switch (err) {
                 error.IndexNotFound, error.IndexRebuilding, error.DenseSnapshotNeedsPrimary, error.UnsupportedSqlExecution, error.SqlStatementReadUnavailable, error.IncompletePublishedSnapshot => null,
                 else => return err,
             }
@@ -391,11 +397,15 @@ pub fn query(x: Access, input: engine.Input, name: S, whole: bool) !S {
         const exact = try engine.run(x.a, full, input, x.tenant, x.bounds.from, x.entry.tenant_column, name, x.context);
         break :blk try recallAtK(x.a, result, exact);
     };
+    if (secondary) |s| try s.recheck(adapter);
     try postings.recheck(x, stream);
+    work.candidates = if (plan == .scan) std.mem.countScalar(u8, rows, '\n') else ids.count();
+    work.index_bytes = budget.bytes_read;
     if (!q.index_stats) return result;
     const visible = std.mem.countScalar(u8, rows, '\n');
     const stats = .{
         .plan = plan,
+        .secondary = secondary != null,
         .sequence = stream.state.sequence,
         .generation = state.generation,
         .complete = state.complete and state.schema == x.table.schema_version,
