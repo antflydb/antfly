@@ -1902,6 +1902,7 @@ pub const Backend = struct {
     reclaiming_memory: ?*ReclaimingMemory = null,
     gc_maintenance_turn: u8 = 0,
     l0_skipped_turns: u8 = 0,
+    l0_retry_at_ns: u64 = 0,
     l0_relief_requested: bool = false,
     tombstone_gc_retry_after_ns: u64 = 0,
 
@@ -3652,17 +3653,28 @@ pub const Backend = struct {
                     _ = try compaction_mod.compactTombstonesScheduled(Backend, self, score);
             }
         }
-        // Hard L0/WAL bounds remain authoritative even while latency-sensitive
-        // derived replay is active. This path may compact or reject writes when
-        // debt crosses those limits; only optional soft compaction is deferred.
-        try self.enforceWritePressure();
+        // Keep hard WAL protection. A denied scheduled merge cannot
+        // fall through to the synchronous writer's unbudgeted L0 path.
+        // A standalone owner without a worker or admission budgets
+        // still owns synchronous hard-limit relief.
+        try self.enforcePressureLocked(self.options.maintenance_waker != null or
+            self.background_executor.canRunDetached() or self.options.resource_manager != null or
+            self.options.background_io_budget_bytes != 0);
+        if (reserved_turn and self.compaction_stats.compactions == before_compactions and
+            self.directory_planning_slices == planning_slices_before and
+            self.activeImmutableMemtableCount() != 0 and self.reliefRetryDelay() == 0)
+        {
+            // A denied merge can still leave room for a flush. Never
+            // reset the turn's budget when handing it back to the queue.
+            flushed = try self.flushMaintenanceWindow(immutable_flush_required or mutable_idle_flush_required or mutable_wal_flush_required, false);
+        }
         if (self.root_dir != null and (self.manifest_dirty or self.obsolete_manifest_dirty or self.hasReclaimableObsoletePathsLocked())) {
             try self.persistManifestLocked();
         }
 
         _ = self.refreshCachedMaintenanceHintLocked();
 
-        return bulk_retired or self.compaction_stats.compactions != before_compactions or
+        return flushed or bulk_retired or self.compaction_stats.compactions != before_compactions or
             (self.tombstoneReconcileDelayLocked() orelse 1) == 0 or
             self.directory_planning_slices != planning_slices_before or
             self.write_stats.manifest_writes != before_manifest_writes or
@@ -3743,6 +3755,7 @@ pub const Backend = struct {
             return;
         }
         self.l0_skipped_turns +|= 1;
+        self.l0_retry_at_ns = platform_time.monotonicNs() +| maintenance_admission_retry_ns;
     }
 
     fn takeL0TurnLocked(self: *Backend) bool {
@@ -9072,6 +9085,10 @@ pub const Backend = struct {
     }
 
     fn enforceWritePressure(self: *Backend) anyerror!void {
+        return self.enforcePressureLocked(false);
+    }
+
+    fn enforcePressureLocked(self: *Backend, scheduled: bool) anyerror!void {
         if (self.bulkIngestActive() and !self.writePressureDuringBulkIngestEnabled()) return;
         if (self.write_pressure_enforcing) return;
         self.write_pressure_enforcing = true;
@@ -9100,6 +9117,14 @@ pub const Backend = struct {
         while (pressure.overHardLimit(hard_runs, hard_bytes) and steps < max_steps) {
             const before_step_compactions = self.compaction_stats.compactions;
             const byte_hard = hard_bytes > 0 and pressure.bytes > hard_bytes;
+            if (scheduled) {
+                // One bounded admission per maintenance step. On denial
+                // leave pressure visible to pre-WAL admission and yield.
+                _ = try compaction_mod.compactL0ToLimitScheduled(Backend, self, if (byte_hard) 0 else @min(target_runs, hard_runs), self.maintenanceScoreLocked());
+                steps += self.compaction_stats.compactions - before_step_compactions;
+                pressure = self.snapshotL0PressureLocked();
+                break;
+            }
             const delta_seal_due = self.bulkL0DeltaSealDueLocked(pressure.bytes);
             const sealed = if (!byte_hard and delta_seal_due)
                 try compaction_mod.compactBulkL0DeltaSeal(Backend, self, 2)
@@ -9810,7 +9835,8 @@ pub const Backend = struct {
         if (self.reliefRetryDelay() == 0 and self.immutablePressureFlushDue()) return 0;
         var delay_ns = self.nextObsoleteReclaimDelayNsLocked();
         if (self.l0_skipped_turns != 0 and self.l0SoftPressureLocked()) {
-            delay_ns = @min(delay_ns orelse maintenance_admission_retry_ns, maintenance_admission_retry_ns);
+            const delay = self.l0_retry_at_ns -| platform_time.monotonicNs();
+            delay_ns = @min(delay_ns orelse delay, delay);
         }
         if (self.outputCleanupDelayLocked()) |candidate| delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
         // Retired owners still need bounded reclamation turns even after a
@@ -16936,6 +16962,12 @@ fn implementationTests() type {
             backend.options.background_io_allow_oversized_single_job = false;
             const before = backend.compaction_stats.compactions;
             const reserved = backend.background_io_reserved_bytes;
+            _ = try backend.runMaintenanceStep();
+            try std.testing.expect(backend.l0_skipped_turns != 0);
+            backend.l0_retry_at_ns = 1;
+            const skipped = backend.l0_skipped_turns;
+            _ = try backend.runReadyMaintenanceStepBestEffort(true);
+            try std.testing.expect(backend.l0_skipped_turns > skipped);
             for (0..64) |_| {
                 _ = try backend.runMaintenanceStep();
                 if (backend.background_io_denied_jobs != 0) break;
@@ -16943,7 +16975,15 @@ fn implementationTests() type {
             try std.testing.expect(backend.background_io_denied_jobs != 0);
             try std.testing.expectEqual(before, backend.compaction_stats.compactions);
             try std.testing.expectEqual(reserved, backend.background_io_reserved_bytes);
-            backend.options.background_io_budget_bytes = 0;
+            backend.options.l0_hard_limit_runs = 2;
+            try std.testing.expect(backend.l0HardPressureLocked());
+            for (0..8) |_| {
+                makeAdmissionRetriesDueForTest(&backend);
+                _ = try backend.runMaintenanceStep();
+            }
+            try std.testing.expectEqual(before, backend.compaction_stats.compactions);
+            try std.testing.expectEqual(reserved, backend.background_io_reserved_bytes);
+            backend.options.background_io_budget_bytes = 1024 * 1024;
             for (0..128) |_| {
                 makeAdmissionRetriesDueForTest(&backend);
                 _ = try backend.runMaintenanceStep();
