@@ -344,6 +344,14 @@ pub fn Controller(comptime Host: type) type {
             self.publication.lockUncancelable(self.io);
             defer self.publication.unlock(self.io);
             if (self.stopping.load(.acquire)) return error.Cancelled;
+            // A candidate can finish after the worker failed or the producer
+            // drained. Recheck admission here even if waitForSlot succeeded.
+            {
+                self.gate.lockUncancelable(self.io);
+                defer self.gate.unlock(self.io);
+                if (self.failure) |err| return err;
+                if (self.drained and merge == null) return error.Cancelled;
+            }
             // publication serializes all writers. No reader can mutate live.
             var next = self.live;
             if (merge) |m| {
@@ -358,7 +366,12 @@ pub fn Controller(comptime Host: type) type {
                 try next.layout.append(epoch, span.start, span.end);
                 next.runs[next.layout.len - 1] = candidate;
             }
-            try self.host.persist(&next.layout);
+            self.host.persist(&next.layout) catch |err| {
+                // Fence queued publishers before releasing publication, even
+                // if the failed replacement has an uncertain durable outcome.
+                self.recordFailure(err);
+                return err;
+            };
             self.gate.lockUncancelable(self.io);
             self.live = next;
             self.high_water = @max(self.high_water, next.layout.len);
@@ -380,7 +393,7 @@ pub fn Controller(comptime Host: type) type {
             while (true) {
                 self.gate.lockUncancelable(self.io);
                 const plan = while (true) {
-                    if (self.stopping.load(.acquire)) {
+                    if (self.failure != null or self.stopping.load(.acquire)) {
                         self.gate.unlock(self.io);
                         return;
                     }
@@ -400,13 +413,14 @@ pub fn Controller(comptime Host: type) type {
                 try self.publish(merged, span, input.layout.epoch, .{ .view = &input, .plan = plan });
             }
         }
+        fn recordFailure(self: *Self, err: anyerror) void {
+            self.gate.lockUncancelable(self.io);
+            defer self.gate.unlock(self.io);
+            if (self.failure == null) self.failure = err;
+            self.changed.broadcast(self.io);
+        }
         pub fn run(self: *Self) void {
-            self.mergeLoop() catch |err| {
-                self.gate.lockUncancelable(self.io);
-                defer self.gate.unlock(self.io);
-                self.failure = err;
-                self.changed.broadcast(self.io);
-            };
+            self.mergeLoop() catch |err| self.recordFailure(err);
         }
     };
 }
@@ -481,4 +495,18 @@ test "pinned reader and new append survive a paused worker and failed manifest" 
         for (&initial) |*item| try std.testing.expectEqual(@as(usize, 0), item.refs.load(.acquire));
         for (fixture.merged[0..fixture.built]) |item| try std.testing.expectEqual(@as(usize, 0), item.refs.load(.acquire));
     }
+}
+
+test "failed manifest fences already admitted appends" {
+    const io = std.testing.io;
+    var host = Fixture{ .io = io, .fail = true };
+    var service = Controller(Fixture){ .io = io, .host = &host, .live = .{ .layout = .{ .epoch = 1 } } };
+    var candidate = Fixture.Run{};
+    defer host.release(&candidate);
+    const span = Span{ .start = 0, .end = 10, .generation = 0 };
+    try std.testing.expectError(error.InterruptedPublication, service.publish(&candidate, span, 1, null));
+    host.fail = false;
+    try std.testing.expectError(error.InterruptedPublication, service.publish(&candidate, span, 1, null));
+    try std.testing.expectError(error.InterruptedPublication, service.waitForSlot());
+    try std.testing.expectEqual(@as(u64, 0), service.live.layout.through());
 }

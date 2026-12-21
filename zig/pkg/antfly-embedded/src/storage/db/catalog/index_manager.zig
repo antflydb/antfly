@@ -46670,15 +46670,19 @@ test "observed full text analyzer metadata reads legacy analyzer-only format" {
 }
 
 test "dense replay subtrees require durable debt and preserve identities across internal splits" {
-    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", true);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", true, false);
+}
+
+test "dense replay subtrees follow the closer internal branch beside a shallow leaf" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", true, true);
 }
 
 test "dense replay subtrees keep one-bit and squared L2 indexes on ordinary replay under debt" {
-    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":1,\"leaf_size\":16,\"branching_factor\":8}", false);
-    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", false);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":1,\"leaf_size\":16,\"branching_factor\":8}", false, false);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", false, false);
 }
 
-fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool) !void {
+fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool, mixed: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -46713,8 +46717,9 @@ fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool) !void {
     const writes = try alloc.alloc(mapper.DenseEmbeddingWrite, count);
     defer alloc.free(writes);
     const doc_keys = try alloc.alloc([]u8, count);
+    var initialized: usize = 0;
     defer {
-        for (doc_keys) |key| alloc.free(key);
+        for (doc_keys[0..initialized]) |key| alloc.free(key);
         alloc.free(doc_keys);
     }
     const vectors = try alloc.alloc(f32, count * 2);
@@ -46722,6 +46727,7 @@ fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool) !void {
 
     for (writes, 0..) |*write, i| {
         doc_keys[i] = try std.fmt.allocPrint(alloc, "doc:{d:0>6}", .{i});
+        initialized += 1;
         const vector = vectors[i * 2 ..][0..2];
         vector[0] = @as(f32, @floatFromInt((i + 1) % 257)) / 257.0;
         vector[1] = @as(f32, @floatFromInt((i * 17) % 263)) / 263.0;
@@ -46735,6 +46741,32 @@ fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool) !void {
 
     try std.testing.expect(entry.index.hasExternalVectorLoader());
     const opts: StoreBatchOptions = .{ .mode = .bulk_ingest };
+    if (mixed) {
+        // The 16 negative rows fit a leaf. The 17 positive rows split.
+        for (0..65) |i| {
+            vectors[2 * i] = if (i < 16) -1 else 1;
+            vectors[2 * i + 1] = 0;
+        }
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..33], opts, 1, 1);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[33..65], opts, 2, 80);
+        try std.testing.expectEqual(@as(u64, 32), entry.index.getWriteProfile().appended_run_rows);
+        var txn = try entry.index.beginRuntimeReadTxn();
+        defer txn.abort();
+        var root = try entry.index.loadNode(&txn, entry.index.metadata.root_node);
+        defer root.deinit(entry.index.alloc);
+        try std.testing.expectEqual(@as(usize, 2), root.children.len);
+        var deeper = false;
+        for (root.children) |id| {
+            var child = try entry.index.loadNode(&txn, id);
+            defer child.deinit(entry.index.alloc);
+            if (!child.is_leaf) {
+                try std.testing.expectEqual(@as(usize, 4), child.children.len);
+                deeper = true;
+            }
+        }
+        try std.testing.expect(deeper);
+        return;
+    }
     if (!eligible) {
         // Same bootstrap and outstanding debt as the positive control.
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);

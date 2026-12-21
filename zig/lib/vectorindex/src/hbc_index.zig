@@ -1965,12 +1965,14 @@ pub fn computeNodeSplitRange(self: anytype, txn: anytype, node: *const types.Nod
                 continue;
             }
             if (std.mem.order(u8, metadata, min_key.?) == .lt) {
+                const replacement = try self.alloc.dupe(u8, metadata);
                 self.alloc.free(min_key.?);
-                min_key = try self.alloc.dupe(u8, metadata);
+                min_key = replacement;
             }
             if (std.mem.order(u8, metadata, max_key.?) == .gt) {
+                const replacement = try self.alloc.dupe(u8, metadata);
                 self.alloc.free(max_key.?);
-                max_key = try self.alloc.dupe(u8, metadata);
+                max_key = replacement;
             }
         }
 
@@ -9480,11 +9482,11 @@ pub fn splitInternalWithOptions(
             .is_leaf = false,
             .level = node.level + 1,
             .parent = 0,
-            .centroid = try self.alloc.dupe(f32, root_centroid),
-            .children = try self.alloc.dupe(u64, root_children),
+            .centroid = root_centroid,
+            .children = root_children,
             .members = &.{},
         };
-        defer new_root.deinit(self.alloc);
+
         new_root.covering_radius = try computeInternalCoveringRadius(self, txn, &new_root);
         try saveNodeWithOptions(self, txn, &new_root, options, now_fn, elapsed_fn);
         self.metadata.root_node = new_root_id;
@@ -10826,29 +10828,32 @@ fn attachReplayCluster(self: anytype, txn: anytype, inputs: []const bulk_build.P
     var parent = try loadNode(self, txn, self.metadata.root_node);
     defer parent.deinit(a);
     var depth: usize = 0;
-    while (true) : (depth += 1) {
-        if (parent.is_leaf or parent.children.len == 0 or depth >= 128) return error.Corrupted;
+    const leaf_level = while (true) : (depth += 1) {
+        if (parent.is_leaf or parent.children.len == 0 or depth >= self.metadata.node_count) return error.Corrupted;
+        // Recursive builds can mix leaves and internal children. Only stop
+        // when the closest child is itself a leaf.
         var nearest: u64 = 0;
+        var level: ?u16 = null;
         var distance = std.math.inf(f32);
         for (parent.children) |child_id| {
-            var child = try loadNode(self, txn, child_id);
-            defer child.deinit(a);
-            if (child.is_leaf) {
-                nearest = 0;
-                break;
-            }
+            var handle = try loadMutationNodeReadHandle(self, txn, child_id);
+            defer handle.deinit(a);
+            const child = handle.ptr();
+            if (child.centroid.len != center.len) return error.Corrupted;
             const d = vec.distance(center, child.centroid, self.config.metric);
             if (d < distance) {
                 distance = d;
                 nearest = child_id;
+                level = if (child.is_leaf) child.level else null;
             }
         }
-        if (nearest == 0) break;
+        if (nearest == 0) return error.Corrupted;
+        if (level) |l| break l;
         const next = try loadNode(self, txn, nearest);
         parent.deinit(a);
         parent = next;
-    }
-    var built = try buildBulkLeafIndexed(self, txn, self.nextNodeId(), inputs, indexes, parent.id, 0);
+    };
+    var built = try buildBulkLeafIndexed(self, txn, self.nextNodeId(), inputs, indexes, parent.id, leaf_level);
     defer built.deinit(a);
     try parent.ensureUnbacked(a);
     const children = try a.alloc(u64, parent.children.len + 1);
