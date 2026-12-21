@@ -108,11 +108,17 @@ The [scheduler](../../pkg/antfly/src/api/http_server.zig) passes its original sh
 
 The shard token does not authorize a separate catalog change. Witness cleanup, job failure and final definition replacement use conditional catalog transitions. The [witness cleanup test](../../pkg/antfly/src/metadata/storage/apply_store.zig) passed in the stripped Debug transaction suite. It verifies both admission orders, including a child that retains its reference only in the old read schema. The parent keeps the required support index while either schema still references it. Temporary relations retain their native owner path.
 
+## Deferred work across a shard remount
+
+Native callbacks can hold a database lease while queueing TTL observations, retained transaction recovery or artifact controls. Acquiring a QuePaxa assignment from that callback can wait on the same database. The [server](../../pkg/antfly/src/data/runtime.zig) records the group and local registration generation at enqueue without waiting for quorum or keeping the mount open. A worker that already has an assignment retains it.
+
+The [table host](../../pkg/antfly/src/data/quepaxa_table.zig) compares the registration with the entry pinned for the quorum call. Retirement closes admission. Reopening even the same group on the same peer and WAL changes the local generation. The [linked runtime test](../../pkg/antfly/src/data_runtime_test_root.zig) checks a sibling group, an absent mount and a reopened registration. This check covers the delay before acquisition. The committed assignment still fences publication after acquisition.
+
 ## Queued relational TTL observations
 
 The [TTL coordinator](../../pkg/antfly/src/api/relational_ttl.zig) checks the table identity, schema version, expiry policy and range before planning a deletion. It supplies the original row version and digest of the stored bytes to the transaction. The [distributed coordinator](../../pkg/antfly/src/api/distributed_txn.zig) requires a delete of the observed key on the scheduled table and group before BEGIN. The [data server](../../pkg/antfly/src/data/runtime.zig) then submits that participant through the fenced writer. The worker can acquire its first QuePaxa assignment after observation, so the row predicate matters even when the assignment is current.
 
-The transaction fixture rewrites the target with the same key and expiry. It checks that the queued observation deletes nothing and a fresh observation can expire the updated row. It also changes a dependent row during cascade planning. These local transaction checks leave the process-level pause and reassignment schedule open.
+The transaction fixture rewrites the target with the same key and expiry. It checks that the queued observation deletes nothing and a fresh observation can expire the updated row. It also changes a dependent row during cascade planning. The [cold-quorum scenario](../../e2e/antfly/test_relational_integrity_recovery.py) identifies the actual parent owner, crashes every data process and restarts only the other two voters. Both engines expired the parent and its dependent while preserving the live pair. The test checks QuePaxa assignment advancement after the cascade so discovery cannot drive recovery. A separate pause and resume of the original process during prepare remains to be tested.
 
 ## Retirement retries and delayed failure records
 

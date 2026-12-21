@@ -536,8 +536,30 @@ pub const TableHost = struct {
     /// Obtain authority before starting producer work, allowing a new
     /// assignment after the previous holder stops answering peer probes.
     pub fn acquireAvailableWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
+        return self.acquireAvailableWorkAt(group, cancellation, null);
+    }
+
+    /// Native callbacks cannot wait for quorum while holding a DB lease.
+    /// Remember the registration without pinning the entry across queueing.
+    pub const DeferredWork = struct { group: u64, generation: u64 };
+
+    pub fn deferWork(self: *TableHost, group: u64) !DeferredWork {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const slot = self.groups.get(group) orelse return error.TableNotMounted;
+        const entry = slot.entry orelse return error.TableNotMounted;
+        if (entry.retiring) return error.TableNotMounted;
+        return .{ .group = group, .generation = entry.generation };
+    }
+
+    pub fn acquireAvailableWorkAt(self: *TableHost, group: u64, cancellation: types.CancellationToken, scheduled: ?DeferredWork) !WorkToken {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
+        // Check the very entry pinned through acquisition. A lookup before
+        // acquire would allow a reopen between the check and the quorum call.
+        if (scheduled) |work| {
+            if (work.group != group or work.generation != entry.generation) return error.ShardWorkChanged;
+        }
         return entry.work.acquire(entry.work.ptr, cancellation, .recover);
     }
 

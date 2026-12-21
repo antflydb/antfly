@@ -10874,9 +10874,15 @@ pub const DataServer = struct {
         return mounted.batchOwnedTopology(alloc, fence, table, parsed.req, context.cancellation, token, control);
     }
 
+    const DeferredWork = @import("quepaxa_table.zig").TableHost.DeferredWork;
+
     fn availableShardWork(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64) !@import("quepaxa_table.zig").WorkToken {
+        return self.availableShardWorkAt(mounted, group, null);
+    }
+
+    fn availableShardWorkAt(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64, scheduled: ?DeferredWork) !@import("quepaxa_table.zig").WorkToken {
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
-        return mounted.acquireAvailableWork(group, cancellation.token()) catch |err| switch (err) {
+        return mounted.acquireAvailableWorkAt(group, cancellation.token(), scheduled) catch |err| switch (err) {
             error.ShardWorkChanged,
             error.TableNotMounted,
             error.QuorumUnavailable,
@@ -11233,7 +11239,7 @@ pub const DataServer = struct {
                 quepaxa_work = work;
             },
         }
-        const acquire_work_token = route == .mounted and authored_work == null;
+        const scheduled = if (route == .mounted and authored_work == null) route.mounted.deferWork(group_id) catch return error.NotLeader else null;
         const require_control = authored_work == null and (route == .mounted or raft_work != null);
         const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
@@ -11245,7 +11251,7 @@ pub const DataServer = struct {
         };
         const job = try self.alloc.create(ArtifactPublicationJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .proposal = proposal, .io = io, .raft_work = raft_work, .work_token = quepaxa_work, .acquire_work_token = acquire_work_token };
+        job.* = .{ .server = self, .proposal = proposal, .io = io, .raft_work = raft_work, .work_token = quepaxa_work, .scheduled = scheduled };
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runArtifactPublicationJob, .deinit = deinitArtifactPublicationJob });
     }
 
@@ -11282,7 +11288,7 @@ pub const DataServer = struct {
         table_name: ?[]u8 = null,
         raft_work: ?RaftLocalWork = null,
         work_token: ?@import("quepaxa_table.zig").WorkToken = null,
-        acquire_work_token: bool = false,
+        scheduled: ?DeferredWork = null,
         work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
     };
 
@@ -11426,7 +11432,7 @@ pub const DataServer = struct {
         const self = job.server;
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        if (job.acquire_work_token and job.work_token == null) {
+        if (job.scheduled != null and job.work_token == null) {
             // Owner open and catalog reconciliation can enqueue this work.
             // A quorum read here may need that same owner to finish replay.
             const host = self.quepaxa_shards orelse return error.TopologyChanged;
@@ -11434,7 +11440,7 @@ pub const DataServer = struct {
                 .mounted => |table_host| table_host,
                 .unavailable, .raft => return error.TopologyChanged,
             };
-            job.work_token = try self.availableShardWork(mounted, job.proposal.group_id);
+            job.work_token = try self.availableShardWorkAt(mounted, job.proposal.group_id, job.scheduled);
         }
         if (job.raft_work) |expected| {
             try self.checkQueuedArtifactWork(job.proposal.group_id, expected, .{
@@ -11709,6 +11715,7 @@ pub const DataServer = struct {
         observation: *@import("../api/completion_recovery_queue.zig").Queue.Job,
         io: std.Io,
         raft_work: ?RaftLocalWork,
+        scheduled: ?DeferredWork,
         shard_work: ?@import("quepaxa_table.zig").WorkToken = null,
 
         fn quePaxaMount(self: *const CompletionRecoveryJob) !*@import("quepaxa_table.zig").TableHost {
@@ -11734,9 +11741,13 @@ pub const DataServer = struct {
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         // Native maintenance may hold a DB lease: defer any QuePaxa quorum
         // or ownership work until the job runs without a storage lease.
+        var scheduled: ?DeferredWork = null;
         const raft_work: ?RaftLocalWork = blk: {
             if (self.quepaxa_shards) |host| switch (host.route(request.owner.group_id)) {
-                .mounted => break :blk null,
+                .mounted => |mounted| {
+                    scheduled = mounted.deferWork(request.owner.group_id) catch return error.NotLeader;
+                    break :blk null;
+                },
                 .unavailable => return error.NotLeader,
                 .raft => {},
             };
@@ -11748,7 +11759,7 @@ pub const DataServer = struct {
         errdefer self.completion_recovery_queue.release(io, observation);
         const job = try self.alloc.create(CompletionRecoveryJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .observation = observation, .io = io, .raft_work = raft_work };
+        job.* = .{ .server = self, .observation = observation, .io = io, .raft_work = raft_work, .scheduled = scheduled };
         const owner = try self.dataServerBackgroundOwnerId(runtime);
         try runtime.durable_jobs.submit(.{ .owner_id = owner, .class = .maintenance, .ptr = job, .run = runCompletionRecoveryJob, .deinit = deinitCompletionRecoveryJob });
     }
@@ -11783,7 +11794,7 @@ pub const DataServer = struct {
         const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
         if (job.raft_work == null) {
             const mounted = job.quePaxaMount() catch return;
-            job.shard_work = self.availableShardWork(mounted, job.observation.request.owner.group_id) catch |err| switch (err) {
+            job.shard_work = self.availableShardWorkAt(mounted, job.observation.request.owner.group_id, job.scheduled orelse return) catch |err| switch (err) {
                 error.NotLeader, error.Canceled, error.Cancelled => return,
                 else => return err,
             };
@@ -11842,11 +11853,15 @@ pub const DataServer = struct {
         if (runtime.durable_jobs.executesInline()) return error.CoordinatedTtlBackpressure;
         const io = runtime.io() orelse return error.CoordinatedTtlBackpressure;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        var scheduled: ?DeferredWork = null;
         const authority: ?ShardWork = capture: {
             if (self.quepaxa_shards) |host| switch (host.route(request.group_id)) {
                 // QuePaxa may have to acquire a committed assignment. Do
                 // that on the worker lane after releasing the native lease.
-                .mounted => break :capture null,
+                .mounted => |mounted| {
+                    scheduled = mounted.deferWork(request.group_id) catch return error.NotLeader;
+                    break :capture null;
+                },
                 .unavailable => return error.NotLeader,
                 .raft => {},
             };
@@ -11860,7 +11875,7 @@ pub const DataServer = struct {
         errdefer self.relational_ttl_queue.release(io, observation);
         const job = self.alloc.create(RelationalTtlJob) catch return error.CoordinatedTtlBackpressure;
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .observation = observation, .io = io, .authority = authority };
+        job.* = .{ .server = self, .observation = observation, .io = io, .authority = authority, .scheduled = scheduled };
         const owner = try self.dataServerBackgroundOwnerId(runtime);
         runtime.durable_jobs.submit(.{
             .owner_id = owner,
@@ -11879,6 +11894,7 @@ pub const DataServer = struct {
         observation: ?*server_coordinated_ttl.Queue.Job,
         io: std.Io,
         authority: ?ShardWork,
+        scheduled: ?DeferredWork = null,
         next_candidate: usize = 0,
     };
 
@@ -11894,7 +11910,7 @@ pub const DataServer = struct {
                 .mounted => |value| value,
                 .unavailable, .raft => return,
             };
-            job.authority = .{ .quepaxa = self.availableShardWork(mount, group) catch |err| switch (err) {
+            job.authority = .{ .quepaxa = self.availableShardWorkAt(mount, group, job.scheduled orelse return) catch |err| switch (err) {
                 error.NotLeader, error.Canceled, error.Cancelled => return,
                 else => return err,
             } };

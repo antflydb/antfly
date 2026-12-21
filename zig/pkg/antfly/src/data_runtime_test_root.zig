@@ -1364,6 +1364,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
             }
             try fixture.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
             const old = first_registration.?;
+            const scheduled = try table_host.deferWork(cfg.group);
+            try std.testing.expectError(error.ShardWorkChanged, table_host.acquireAvailableWorkAt(second_cfg.group, .none, scheduled));
             var retiring = try io.concurrent(Registration.unmount, .{old});
             first_registration = null;
             defer {
@@ -1458,7 +1460,14 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 defer offline.deinit(a);
                 try std.testing.expectEqual(@as(u16, 404), offline.status);
             }
+            try std.testing.expectError(error.TableNotMounted, table_host.deferWork(cfg.group));
             first_registration = try table_host.mountReplica(&peer_routes, &mount);
+            // The same group, table, peer and WAL reopened. A queued native
+            // observation cannot claim the new mount's worker assignment.
+            const reopened = try table_host.deferWork(cfg.group);
+            try std.testing.expect(reopened.generation > scheduled.generation);
+            try std.testing.expectError(error.ShardWorkChanged, table_host.acquireAvailableWorkAt(cfg.group, .none, scheduled));
+            try std.testing.expectEqual(after_claim, log.committed);
             try std.testing.expectError(error.TableNotMounted, old.unmount());
             var online = try peer_routes.executor().execute(a, peer_request);
             defer online.deinit(a);

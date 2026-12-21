@@ -908,27 +908,48 @@ def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluste
 
         # The child has no TTL. Its disappearance requires an applied cascade.
         assert status(0, child, "due-child") == 200, cluster.debug_logs()
-        offline = cluster.data_node_ids[0]
-        if cluster.backend == "raft":
-            leader = cluster.wait_for_group_leader(groups[parent])
-            offline = int(leader["leader_store_id"])
-            assert offline in cluster.data_node_ids
-        voters = tuple(
-            index
-            for index, node_id in enumerate(cluster.data_node_ids)
-            if node_id != offline
+        group = groups[parent]
+        catalog = cluster.wait_for_metadata_work_owner()
+        snapshot = cluster.metadata_snapshot(catalog, request_timeout_s=10)
+        former = cluster.wait_for_group_work_owner(
+            session, parent, group, snapshot=snapshot
         )
+        if cluster.data_backend == "quepaxa":
+            initial = cluster.quepaxa_work_token(
+                session, parent, snapshot, group, former
+            )
+            assert initial is not None
+        voters = tuple(i for i in range(len(cluster.data_procs)) if i != former)
         assert time.monotonic() - start < 30, "parent TTL elapsed before the crash"
         cluster.restart_cold_majority(metadata=False, voters=voters)
         assert wait_until(
             lambda: all(
-                status(voter, child, "due-child") == 404
+                status(voter, parent, "due-parent") == 404
+                and status(voter, child, "due-child") == 404
                 and status(voter, child, "live-child") == 200
                 and status(voter, parent, "live-parent") == 200
                 for voter in voters
             ),
             timeout_s=100,
         ), cluster.debug_logs()
+
+        # Discovery can claim work. Wait for the actual cascade first so that
+        # the test cannot take over the shard on the scheduler's behalf.
+        successor = cluster.wait_for_group_work_owner(
+            session, parent, group, snapshot=snapshot, excluded=former, catalog=catalog
+        )
+        assert successor in voters
+        if cluster.data_backend == "quepaxa":
+            current = cluster.quepaxa_work_token(
+                session, parent, snapshot, group, successor
+            )
+            assert current is not None
+            # Same group, application, incarnation and configuration.
+            assert current[:56] == initial[:56]
+            assert current[56:64] != initial[56:64]
+            assert int.from_bytes(current[64:72], "big") > int.from_bytes(
+                initial[64:72], "big"
+            )
 
 
 @pytest.mark.parametrize(
