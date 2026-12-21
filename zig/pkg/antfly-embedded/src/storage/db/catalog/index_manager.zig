@@ -32936,9 +32936,12 @@ pub const IndexManager = struct {
         durable: u64,
     ) !void {
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
+        // A canceled final window must still use catch-up placement on retry.
+        var policy = entry.run_policy;
         const attach = entry.external and entry.index.leann == null and batch_options.mode == .bulk_ingest and
-            entry.run_policy.attachReplay(durable, through, writes.len, entry.index.config.leaf_size);
+            policy.attachReplay(durable, through, writes.len, entry.index.config.leaf_size);
         if (writes.len != 0) try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, attach);
+        entry.run_policy = policy;
     }
 
     fn applyDenseEmbeddingWritesEntry(
@@ -48836,19 +48839,23 @@ test "dense repair read retains source cut across scratch recycling and native g
 }
 
 test "dense replay subtrees require durable debt and preserve identities across internal splits" {
-    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", true, false);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .ordinary);
 }
 
 test "dense replay subtrees follow the closer internal branch beside a shallow leaf" {
-    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", true, true);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .mixed);
 }
 
 test "dense replay subtrees keep one-bit and squared L2 indexes on ordinary replay under debt" {
-    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":1,\"leaf_size\":16,\"branching_factor\":8}", false, false);
-    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", false, false);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":1,\"leaf_size\":16,\"branching_factor\":8}", .ineligible);
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .ineligible);
 }
 
-fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool, mixed: bool) !void {
+test "dense replay subtrees split a directory containing a cancelling cosine pair" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":2,\"branching_factor\":2}", .opposing);
+}
+
+fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixed, ineligible, opposing }) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -48875,7 +48882,7 @@ fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool, mixed: bool) !v
     const entry = manager.denseIndex("dv_v1") orelse return error.IndexNotFound;
 
     const previous_threshold_cache = hbc_bulk_ingest_bulk_build_min_items_cache.load(.monotonic);
-    hbc_bulk_ingest_bulk_build_min_items_cache.store(33, .monotonic);
+    hbc_bulk_ingest_bulk_build_min_items_cache.store(if (scenario == .opposing) 5 else 33, .monotonic);
     defer hbc_bulk_ingest_bulk_build_min_items_cache.store(previous_threshold_cache, .monotonic);
     const count = 64 * 12;
     const index_name = try alloc.dupe(u8, "dv_v1");
@@ -48907,7 +48914,21 @@ fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool, mixed: bool) !v
 
     try std.testing.expect(entry.index.hasExternalVectorLoader());
     const opts: StoreBatchOptions = .{ .mode = .bulk_ingest };
-    if (mixed) {
+    if (scenario == .opposing) {
+        // Two full leaves, then a window whose first or last pair
+        // straddles the boundary between opposite directions.
+        for (0..8) |i| {
+            vectors[2 * i] = if (i < 2 or i == 4) -1 else 1;
+            vectors[2 * i + 1] = 0;
+        }
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..4], opts, 1, 1);
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[4..8], opts, 2, 80);
+        try std.testing.expectEqual(@as(u64, 4), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expectEqual(@as(u64, 8), entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        return;
+    }
+    if (scenario == .mixed) {
         // The 16 negative rows fit a leaf. The 17 positive rows split.
         for (0..65) |i| {
             vectors[2 * i] = if (i < 16) -1 else 1;
@@ -48933,7 +48954,7 @@ fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool, mixed: bool) !v
         try std.testing.expect(deeper);
         return;
     }
-    if (!eligible) {
+    if (scenario == .ineligible) {
         // Same bootstrap and outstanding debt as the positive control.
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..128], opts, 2, 80);
@@ -48955,21 +48976,27 @@ fn verifyDenseReplaySubtrees(config: []const u8, eligible: bool, mixed: bool) !v
             var probe = Probe{};
             entry.index.construction_cancellation = .{ .ptr = &probe, .check_fn = Probe.check };
             defer entry.index.construction_cancellation = null;
-            try std.testing.expectError(error.Canceled, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[128..192], opts, 3, 80));
+            try std.testing.expectError(error.Canceled, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[128..192], opts, 80, 80));
+            try std.testing.expect(entry.run_policy.streaming);
             try std.testing.expectEqual(@as(u64, 128), entry.index.stats().active_count);
             try std.testing.expectEqual(@as(u64, 1), entry.index.getWriteProfile().appended_run_count);
             try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
         }
-        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[window * 64 ..][0..64], opts, window + 1, if (window == 0) 1 else 80);
+        // Retry the same final window without fresh debt. A later burst
+        // starts another catch-up period.
+        const through = if (window < 2) window + 1 else 78 + window;
+        const durable: u64 = if (window == 0) 1 else if (window <= 2) 80 else 160;
+        try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[window * 64 ..][0..64], opts, through, durable);
+        if (window == 2) try std.testing.expect(!entry.run_policy.streaming);
         try std.testing.expectEqual(@as(u64, window), entry.index.getWriteProfile().appended_run_count);
         try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
     }
     try std.testing.expectEqual(@as(u64, count), entry.index.stats().active_count);
     try std.testing.expectEqual(@as(u64, count - 64), entry.index.getWriteProfile().appended_run_rows);
-    try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..128], opts, 13, 80);
+    try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[64..128], opts, 90, 160);
     try std.testing.expectEqual(@as(u64, count), entry.index.stats().active_count);
     try std.testing.expectEqual(@as(u64, count - 64), entry.index.getWriteProfile().appended_run_rows);
-    try manager.applyDenseEmbeddingReplay(&store, "dv_v1", &.{}, opts, 80, 80);
+    try manager.applyDenseEmbeddingReplay(&store, "dv_v1", &.{}, opts, 160, 160);
     try std.testing.expect(!entry.run_policy.streaming);
     try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
 }
