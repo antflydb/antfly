@@ -7007,6 +7007,12 @@ pub const DB = struct {
         });
         const runtime = self.promotion_owner_bundle.runtime.?;
         runtime.catalog = self.core.index_manager;
+        if (self.secret_store) |store| {
+            if (self.owned_row_policy_authority_issuer) |issuer| {
+                if (self.owned_row_policy_authority_secret) |secret|
+                    runtime.destination_access = .{ .store = store, .issuer = issuer, .secret = secret };
+            }
+        }
         self.promotion_runtime = runtime;
         self.async_context.promotion_runtime = runtime;
         // Patch the resolution stage's append context so journaling a resolution
