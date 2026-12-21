@@ -490,7 +490,7 @@ func (c *AntflyClient) StageTenantIndex(ctx context.Context, job TenantIndexJob)
 
 // Amortize the write barrier across immutable pages. Each object still
 // receives a separate exact readback, including the final manifest.
-func (c *AntflyClient) stageTenantIndex(ctx context.Context, job *TenantIndexJob, ordinals tenantOrdinals) (*TenantPublication, error) {
+func (c *AntflyClient) tenantPageBatch(ctx context.Context) (tenantPageWriter, func() error) {
 	pending := map[string]string{}
 	size := 0
 	flush := func() error {
@@ -514,6 +514,11 @@ func (c *AntflyClient) stageTenantIndex(ctx context.Context, job *TenantIndexJob
 		size += len(data)
 		return nil
 	}
+	return enqueue, flush
+}
+
+func (c *AntflyClient) stageTenantIndex(ctx context.Context, job *TenantIndexJob, ordinals tenantOrdinals) (*TenantPublication, error) {
+	enqueue, flush := c.tenantPageBatch(ctx)
 	ref, err := job.stageWithOrdinals(ctx, enqueue, ordinals, flush)
 	if err != nil {
 		return nil, err

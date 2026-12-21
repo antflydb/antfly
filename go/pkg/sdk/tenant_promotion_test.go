@@ -217,6 +217,7 @@ func TestTenantPromotion(t *testing.T) {
 			}
 			pages := map[string]string{}
 			prefix, _ := tenantPagePrefix(target.TenantID, true)
+			relocationBatches := 0
 			version := uint64(73)
 			commits := 0
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -252,12 +253,17 @@ func TestTenantPromotion(t *testing.T) {
 						t.Error("bad staging")
 					}
 					isACL := false
+					relocation := false
 					for k, v := range batch.Inserts {
+						relocation = relocation || strings.HasPrefix(k, prefix)
 						isACL = strings.Contains(v.Body, `"grant_key"`)
 						if !strings.HasPrefix(k, "p1/") && !(scenario == "knowledge" && strings.HasPrefix(k, prefix)) {
 							t.Error("unchecked grant update")
 						}
 						pages[k] = v.Body
+					}
+					if relocation {
+						relocationBatches++
 					}
 					if scenario == "conflict" || scenario == "acl conflict" && isACL {
 						grant.Enabled = false
@@ -363,6 +369,12 @@ func TestTenantPromotion(t *testing.T) {
 				check(4)
 				original := *grant.Publication
 				bitmap, deadline := grant.AccessDigest, grant.AccessExpires
+				record := pages["p1/"+bitmap]
+				delete(pages, "p1/"+bitmap)
+				if _, err = c.MoveTenantIndex(ctx, target.TenantID, target.Principal, version, true); err == nil || commits != 3 || relocationBatches != 0 {
+					t.Fatal("copied without a visibility record", err)
+				}
+				pages["p1/"+bitmap] = record
 				var block string
 				for k, page := range pages {
 					if strings.Contains(page, `"values"`) {
@@ -390,6 +402,9 @@ func TestTenantPromotion(t *testing.T) {
 						t.Fatal("failed layout change or lost ACL", v, err)
 					}
 					check(4)
+				}
+				if relocationBatches != 4 {
+					t.Fatal("expected one child batch and one root per forward move", relocationBatches)
 				}
 				// A watcher opened before relocation must still be able to revoke.
 				provider.err = errors.New("catalog unavailable")

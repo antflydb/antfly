@@ -204,19 +204,8 @@ func (m *tenantManifest) change(ctx context.Context, read tenantPageReader, bits
 		if err := read(ctx, m.Pages[i], &p); err != nil {
 			return err
 		}
-		if p.TenantID != m.TenantID || p.AudienceID != m.AudienceID || p.Collection != m.Collection || p.Generation != m.Generation ||
-			(m.Version >= 4 && len(p.Owners) != len(p.Rows)) || (m.Version == 3 && len(p.Owners) != 0) || len(p.Rows) != m.PageRows[i] || len(p.Revisions) != len(p.Rows) || p.Rows[len(p.Rows)-1][0] != m.LastIDs[i] {
-			return errors.New("invalid contribution page")
-		}
-		last := ""
-		if i > 0 {
-			last = m.LastIDs[i-1]
-		}
-		for _, r := range p.Rows {
-			if r[0] <= last {
-				return errors.New("unordered contribution directory")
-			}
-			last = r[0]
+		if err := m.validateContributionPage(i, &p); err != nil {
+			return err
 		}
 		for _, id := range selected {
 			j := sort.Search(len(p.Rows), func(j int) bool { return p.Rows[j][0] >= id })
@@ -250,6 +239,25 @@ func (c *AntflyClient) writeVisibility(ctx context.Context, key string, version 
 		return 0, errors.New("contribution authorization expired")
 	}
 	return c.replaceTenantGrant(ctx, key, version, grant)
+}
+
+func (m *tenantManifest) validateContributionPage(i int, p *tenantIndexPage) error {
+	if p.TenantID != m.TenantID || p.AudienceID != m.AudienceID || p.Collection != m.Collection || p.Generation != m.Generation ||
+		(m.Version >= 4 && len(p.Owners) != len(p.Rows)) || (m.Version == 3 && len(p.Owners) != 0) || len(p.Rows) == 0 ||
+		len(p.Rows) != m.PageRows[i] || len(p.Revisions) != len(p.Rows) || p.Rows[len(p.Rows)-1][0] != m.LastIDs[i] {
+		return errors.New("invalid contribution page")
+	}
+	last := ""
+	if i > 0 {
+		last = m.LastIDs[i-1]
+	}
+	for j, r := range p.Rows {
+		if !tenantKeyValid(r[0]) || r[0] <= last || p.Revisions[j] == 0 {
+			return errors.New("invalid contribution directory entry")
+		}
+		last = r[0]
+	}
+	return nil
 }
 
 func (c *AntflyClient) contributionDirectory(ctx context.Context, tenant, audience string, pub TenantPublication) (*tenantManifest, error) {

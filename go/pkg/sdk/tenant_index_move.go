@@ -70,7 +70,7 @@ func (c *AntflyClient) MoveTenantIndex(ctx context.Context, tenant, principal st
 	if err != nil {
 		return 0, err
 	}
-	if err = c.copyTenantPages(ctx, tenant, grant.AudienceID, *pub, from, to); err != nil {
+	if err = c.copyTenantPages(ctx, tenant, key, grant, from, to); err != nil {
 		return 0, err
 	}
 	// Never derive a new approval, change the publication digest or extend a
@@ -82,7 +82,8 @@ func (c *AntflyClient) MoveTenantIndex(ctx context.Context, tenant, principal st
 	return c.replaceTenantGrant(ctx, key, version, grant)
 }
 
-func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, audience string, pub TenantPublication, from, to string) error {
+func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, grantKey string, grant TenantGrant, from, to string) error {
+	pub, audience := *grant.Publication, grant.AudienceID
 	invalid := errors.New("incomplete or mismatched tenant publication")
 	remaining := 24 << 20
 	get := func(digest string, dst any) (string, error) {
@@ -106,12 +107,32 @@ func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, audience str
 	}
 	if m.TenantID != tenant || m.AudienceID != audience || m.Collection != pub.Collection || m.Generation != pub.Generation ||
 		m.Rows < 0 || m.Rows > 65536 || len(m.Pages) > 512 || m.Version < 1 || m.Dimensions < 1 || m.Dimensions > 1024 ||
-		(m.Version >= 3 && (!m.contributionVersionValid() || m.MembershipTableID != pub.TableID)) {
+		(m.Version >= 3) != (grant.AccessDigest != "") {
 		return invalid
 	}
+	if m.Version >= 3 {
+		if m.MembershipTableID != pub.TableID || !m.contributionVersionValid() || len(m.PageRows) != len(m.Pages) || len(m.LastIDs) != len(m.Pages) {
+			return invalid
+		}
+		// The visibility record never moves. Verify the original approval
+		// before staging children and fence it again at the grant commit.
+		var acl tenantVisibility
+		if err := c.readTenantPage(ctx, grant.AccessDigest, &acl); err != nil {
+			return err
+		}
+		if acl.GrantKey != grantKey || acl.Publication != pub.Digest || acl.Revision != grant.Revision || acl.Expires != grant.AccessExpires || acl.Expires <= time.Now().Unix() {
+			return invalid
+		}
+		if _, err := acl.decode(m.Rows); err != nil {
+			return err
+		}
+	} else if m.Authority != nil || m.MembershipTableID != 0 || len(m.PageRows) != 0 || len(m.LastIDs) != 0 {
+		return invalid
+	}
+	enqueue, flush := c.tenantPageBatch(ctx)
 	scope := TenantIndexScope{TenantID: tenant, AudienceID: audience, Collection: pub.Collection, Generation: pub.Generation, TableID: pub.TableID, Dimensions: m.Dimensions}
 	count, blocks := 0, 0
-	for _, key := range m.Pages {
+	for i, key := range m.Pages {
 		var p tenantIndexPage
 		raw, err := get(key, &p)
 		if err != nil {
@@ -120,6 +141,11 @@ func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, audience str
 		if p.TenantID != tenant || p.AudienceID != audience || p.Collection != pub.Collection || p.Generation != pub.Generation || len(p.Rows) == 0 ||
 			len(p.Rows) > 2048 || count+len(p.Rows) > m.Rows || (m.Version == 1 && len(p.Vectors) != 0) {
 			return invalid
+		}
+		if m.Version >= 3 {
+			if err := m.validateContributionPage(i, &p); err != nil {
+				return err
+			}
 		}
 		covered := 0
 		for _, ref := range p.Vectors {
@@ -139,7 +165,7 @@ func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, audience str
 			if block.Scope != scope || block.Start != count+covered || len(block.Values) != ref.Rows {
 				return invalid
 			}
-			if err = c.writeTenantPage(ctx, to+ref.Digest, payload); err != nil {
+			if err = enqueue(ctx, to+ref.Digest, payload); err != nil {
 				return err
 			}
 			covered += ref.Rows
@@ -147,13 +173,16 @@ func (c *AntflyClient) copyTenantPages(ctx context.Context, tenant, audience str
 		if m.Version >= 2 && covered != len(p.Rows) {
 			return invalid
 		}
-		if err = c.writeTenantPage(ctx, to+key, raw); err != nil {
+		if err = enqueue(ctx, to+key, raw); err != nil {
 			return err
 		}
 		count += len(p.Rows)
 	}
 	if count != m.Rows {
 		return invalid
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 	return c.writeTenantPage(ctx, to+pub.Digest, root)
 }
