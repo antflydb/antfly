@@ -168,6 +168,7 @@ func TenantKeyRequest(table, column string) (SQLRequest, error) {
 // TenantPlacementStatus separates requested placement from serving ownership.
 type TenantPlacementStatus struct {
 	Phase         string `json:"phase,omitempty"`
+	BlockedAt     string `json:"blocked_at,omitempty"`
 	BlockedReason string `json:"blocked_reason,omitempty"`
 	RowsMoved     uint64 `json:"rows_moved,string,omitempty"`
 	Root          uint64 `json:"root,string"`
@@ -247,6 +248,7 @@ type TenantRekeyStatus struct {
 	TableID       uint64 `json:"table_id,string"`
 	Generation    uint64 `json:"generation,string"`
 	Phase         string `json:"phase"`
+	BlockedAt     string `json:"blocked_at,omitempty"`
 	BlockedReason string `json:"blocked_reason"`
 	RowsMoved     uint64 `json:"rows_moved,string"`
 }

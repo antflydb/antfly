@@ -157,6 +157,87 @@ func TestTenantPlacementSQL(t *testing.T) {
 	}
 }
 
+func TestTenantWorkerNative(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 3 || args[0] != "tenant-worker" {
+		t.Skip("requires the native migration fixture")
+	}
+	admin := tenantFixtureClient(t, args[1], "admin", os.Getenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"))
+	var spec TenantWorkerSpec
+	if err := json.Unmarshal([]byte(args[2]), &spec); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	wrong := spec
+	wrong.GrantsTableID++
+	if _, err := admin.CreateTenantWorker(ctx, wrong); !errors.Is(err, ErrPlacementConflict) {
+		t.Fatal(err)
+	}
+	v, err := admin.CreateTenantWorker(ctx, spec)
+	if err != nil || v == 0 {
+		t.Fatal(err)
+	}
+	if _, err := admin.CreateTenantWorker(ctx, spec); !errors.Is(err, ErrTenantGrantConflict) {
+		t.Fatal(err)
+	}
+	if err := admin.SetTenantMigration(ctx, spec.TenantID, "documents", "running", spec.Worker, 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; ; i++ {
+		s, err := admin.ShowTenantMigration(ctx, spec.TenantID, "documents")
+		if err != nil || s.TableID != spec.Tables["documents"] || s.Generation != 1 || i >= 100 {
+			t.Fatal(s, err)
+		}
+		if s.Phase == "ready" {
+			if s.RowsMoved != 1 {
+				t.Fatal(s)
+			}
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if _, err := admin.RevokeTenantWorker(ctx, spec, v+1); !errors.Is(err, ErrTenantGrantConflict) {
+		t.Fatal(err)
+	}
+	if _, err := admin.RevokeTenantWorker(ctx, spec, v); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.CreateTenantWorker(ctx, spec); !errors.Is(err, ErrTenantGrantConflict) {
+		t.Fatal(err)
+	}
+}
+
+func TestTenantWorkerValidation(t *testing.T) {
+	for _, name := range []string{"admin", "api-key:db", "basic:admin", "basic:../other", "basic:", "basic:*"} {
+		if _, _, err := (TenantWorkerSpec{TenantID: "store", Worker: name, GrantsTableID: 1}).grant(); err == nil {
+			t.Fatal(name)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			if strings.Contains(r.URL.Path, "/tenant_grants/") {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, `{"table_id":"%d"}`, map[string]int{"docs": 1, "tenant_grants": 2}[path.Base(r.URL.Path)])
+			return
+		}
+		if r.URL.Path != "/auth/v1/users/copy" {
+			t.Error("unexpected grant creation", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer srv.Close()
+	c, err := NewAntflyClient(srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.CreateTenantWorker(t.Context(), TenantWorkerSpec{TenantID: "store", Worker: "basic:copy", Tables: map[string]uint64{"docs": 1}, GrantsTableID: 2, Rekey: true}); err == nil {
+		t.Fatal("adopted existing account")
+	}
+}
+
 func TestTenantPlacementPublication(t *testing.T) {
 	plan := TenantPlacementPlan{TenantID: "a/b", GrantsTableID: 7, Generation: 1, Mode: "dedicated", Worker: "basic:copy",
 		Targets: []TenantPlacementTarget{{"b", "bb", ^uint64(0), 5}, {"a", "aa", 1, 4}}}
