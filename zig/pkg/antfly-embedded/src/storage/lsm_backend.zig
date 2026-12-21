@@ -1722,6 +1722,10 @@ pub const Backend = struct {
     optional_compaction_resume_ns: u64 = 0,
     immutable_flush_job_in_flight: bool = false,
     immutable_flush_build_in_flight: bool = false,
+    // Close waits for unlocked flush owners and waiters. Neither owns a
+    // read version, so they must not hold back obsolete-file reclamation.
+    immutable_flush_users: usize = 0,
+    immutable_published: u64 = 0,
     immutable_flush_completion: ImmutableFlushCompletion = .{},
     maintenance_job_in_flight: bool = false,
     manifest_checkpoint_build_in_flight: bool = false,
@@ -2066,9 +2070,9 @@ pub const Backend = struct {
     fn waitForGenerationReadersToDrain(self: *Backend) void {
         while (true) {
             const locked = runtime_mod.lockBackend(Backend, self);
-            const active_readers = self.active_readers;
+            const drained = self.active_readers == 0 and self.immutable_flush_users == 0;
             runtime_mod.unlockBackend(Backend, self, locked);
-            if (active_readers == 0) return;
+            if (drained) return;
             platform.time.yieldBriefly();
         }
     }
@@ -2308,9 +2312,7 @@ pub const Backend = struct {
             store.adopt(&revision);
             try directory.put(self, revision);
         }
-        std.mem.swap(RunStore, &self.runs, store);
-        self.invalidateReadVersion();
-        self.publishRunDirectory(directory);
+        try self.publishRunVersionLocked(store, directory);
         directory_owned = false;
         credit.commit();
         self.markManifestDirty();
@@ -3082,25 +3084,19 @@ pub const Backend = struct {
         const soft_limit = self.effectiveL0SoftLimitRuns();
         if (soft_limit == 0) return 0;
         const limit = @min(soft_limit, compaction_mod.max_exact_l0_overlap_runs);
-        const l0_count = self.overlapScoringL0Count(limit);
+        // Take both the aggregate and the bounds from one publication.
+        const directory = if (self.run_directory_dirty) null else self.run_directory;
+        const l0_count = if (directory) |root| root.levelStats(0).count else self.runs.l0Files();
         if (l0_count > limit) return 0;
         var scratch: [compaction_mod.max_exact_l0_overlap_runs]Run = undefined;
         const l0_runs = scratch[0..l0_count];
-        for (l0_runs, 0..) |*run, rank| run.* = self.runs.at(rank).*;
+        for (l0_runs, 0..) |*run, rank| {
+            run.* = if (directory) |root| root.at(rank).run.* else self.runs.at(rank).*;
+        }
         if (self.l0_overlap_cache.lookup(l0_runs, threshold)) |cached| return cached;
         const result = compaction_mod.largestL0OverlapRunCount(l0_runs, threshold);
         self.l0_overlap_cache.store(l0_runs, threshold, result);
         return result;
-    }
-
-    // Do not walk an overloaded L0 merely to decide not to score it. Ordinary
-    // publications maintain the aggregate; cold/test roots need at most
-    // limit + 1 probes, independent of the size of the backlog.
-    fn overlapScoringL0Count(self: *const Backend, limit: usize) usize {
-        if (!self.run_directory_dirty) if (self.run_directory) |directory| return directory.levelStats(0).count;
-        var count: usize = 0;
-        while (count < self.runs.count() and count <= limit and self.runs.at(count).level == 0) : (count += 1) {}
-        return count;
     }
 
     fn maintenanceScoreLocked(self: *Backend) u64 {
@@ -4728,6 +4724,8 @@ pub const Backend = struct {
     fn waitForImmutableFlushBuildLocked(self: *Backend) bool {
         if (!self.immutable_flush_build_in_flight or !supports_waitable_immutable_flush) return false;
         const observed = self.immutable_flush_completion.snapshot();
+        self.immutable_flush_users += 1;
+        defer self.immutable_flush_users -= 1;
         runtime_mod.unlockBackend(Backend, self, true);
         self.immutable_flush_completion.waitForChange(observed);
         const relocked = runtime_mod.lockBackend(Backend, self);
@@ -4963,8 +4961,7 @@ pub const Backend = struct {
         _ = try self.writeRunSetManifestSnapshotInTurnLocked(self.root_dir.?, prospective_runs.items, manifest_start_ns, false, manifest_turn.waited);
 
         for (prospective_runs.items) |*run| {
-            prepared_store.adopt(run);
-            prepared_store.find(run).?.commitOutput();
+            prepared_store.adoptStaged(run).commitOutput();
         }
 
         for (old_runs.items, 0..) |*run, i| {
@@ -5037,14 +5034,26 @@ pub const Backend = struct {
     /// released. Never certify a manifest-only image of a partial cut.
     fn flushCheckpointCutLocked(self: *Backend) !void {
         while (true) {
+            try self.flushBufferedCutLocked();
+            if (self.mutable.entryCount() == 0 and self.activeImmutableMemtableCount() == 0) return;
+        }
+    }
+
+    /// A flush owes the caller only the FIFO prefix present at entry. Count
+    /// actual publications (including a concurrent builder's), so a continuous
+    /// stream of later writes cannot keep extending the foreground wait.
+    fn flushBufferedCutLocked(self: *Backend) !void {
+        if (self.closing.load(.acquire)) return error.BackendClosing;
+        if (self.mutable.entryCount() > 0) try self.rotateMutableToImmutable();
+        const start = self.immutable_published;
+        const required = self.activeImmutableMemtableCount();
+        while (self.immutable_published -% start < required) {
             if (self.closing.load(.acquire)) return error.BackendClosing;
-            if (self.mutable.entryCount() > 0) try self.rotateMutableToImmutable();
-            if (self.activeImmutableMemtableCount() == 0) return;
             if (self.immutable_flush_build_in_flight) {
                 if (!self.waitForImmutableFlushBuildLocked()) return error.WouldBlock;
                 continue;
             }
-            // Explicit checkpoint work is outside background admission. Pass
+            // Explicit flush work is outside background admission. Pass
             // that distinction down rather than overriding the shared budget
             // across an unlocked build, where maintenance can run concurrently.
             _ = try self.flushImmutableMemtableWindowWithAdmission(true, false);
@@ -5312,6 +5321,7 @@ pub const Backend = struct {
         directory = null;
         self.noteImmutablePublishedForWal(state);
         self.immutable_head += 1;
+        self.immutable_published +%= 1;
         self.retireImmutableMemtable(state);
         self.compactImmutableMemtableQueue();
         self.clearImmutableIdleFlushDeadlineIfEmptyLocked();
@@ -5355,6 +5365,10 @@ pub const Backend = struct {
         const reserved_run_id_end = self.next_run_id;
         self.immutable_flush_build_in_flight = true;
 
+        // The in-flight flag serializes builders. A lifecycle pin also keeps
+        // close from freeing the queue and storage during the unlocked build.
+        self.immutable_flush_users += 1;
+        defer self.immutable_flush_users -= 1;
         runtime_mod.unlockBackend(Backend, self, true);
 
         var build_result: std.ArrayListUnmanaged(Run) = .empty;
@@ -5418,6 +5432,7 @@ pub const Backend = struct {
         directory = null;
         for (states_newest_first) |window_state| self.noteImmutablePublishedForWal(window_state);
         self.immutable_head += window_count;
+        self.immutable_published +%= window_count;
         for (states_newest_first) |window_state| self.retireImmutableMemtable(@constCast(window_state));
         self.compactImmutableMemtableQueue();
         self.clearImmutableIdleFlushDeadlineIfEmptyLocked();
@@ -5456,12 +5471,26 @@ pub const Backend = struct {
     /// The caller owns a quiescent candidate. Preserve atomic manifest and
     /// reader handoff while removing per-L0-run cursor residency at publication.
     pub fn consolidateFreshSnapshot(self: *Backend) !bool {
+        return (try self.consolidateFreshSnapshotAbove(null)).changed;
+    }
+
+    /// Check the fanout limit inside the existing consolidation operation.
+    /// The ordinary no-op path reads two root aggregates and does no reclamation.
+    pub fn consolidateFreshSnapshotAbove(self: *Backend, limit: ?usize) !struct { before: usize, after: usize, changed: bool } {
         const locked = runtime_mod.lockBackend(Backend, self);
+        const before = self.runs.count();
+        if (limit) |max_runs| {
+            if (before <= max_runs or self.runs.l0Files() != before) {
+                self.mu.unlock();
+                return .{ .before = before, .after = before, .changed = false };
+            }
+        }
         defer runtime_mod.unlockBackend(Backend, self, locked);
         if (self.options.backend.read_only) return error.ReadOnly;
-        if (self.bulkIngestActive()) return false;
+        if (self.bulkIngestActive()) return .{ .before = before, .after = before, .changed = false };
         try self.flushBufferedWritesWithOptionsLocked(.{ .compact = false });
-        return compaction_mod.consolidateFreshSnapshot(Backend, self);
+        const changed = try compaction_mod.consolidateFreshSnapshot(Backend, self);
+        return .{ .before = before, .after = self.runs.count(), .changed = changed };
     }
 
     /// Seal a quiescent handoff's durable recovery closure, not just its live
@@ -6048,7 +6077,7 @@ pub const Backend = struct {
         for (outputs) |run| wire +|= 192 +| (if (run.path) |path| path.len else 0) +| run.smallest_key.len +| run.largest_key.len +|
             (if (run.smallest_namespace_name) |name| name.len else 0) +| (if (run.largest_namespace_name) |name| name.len else 0);
         for (0..plan.source_len + plan.target_len) |i| {
-            wire +|= 20 +| (if (run_store_mod.planAt(self, plan, i).path) |path| path.len else 0);
+            wire +|= 20 +| (if (run_store_mod.planGet(&self.runs, plan, i).path) |path| path.len else 0);
         }
         return self.admitCompactionMetadataBytes(wire);
     }
@@ -6101,7 +6130,7 @@ pub const Backend = struct {
         if (self.run_directory_dirty or self.manifest_journal.sequence == null) return false;
         const live = self.run_directory orelse return false;
         const durable = self.manifest_directory orelse return false;
-        return live.tree.root == durable.tree.root;
+        return self.directoryMatchesWriter(live) and live.tree.root == durable.tree.root;
     }
 
     fn writeRunSetManifestSnapshotLocked(self: *Backend, root_dir: []const u8, runs: []const Run, start_ns: u64, live: bool) !u64 {
@@ -6739,7 +6768,7 @@ pub const Backend = struct {
         // Seed on the first SST publication even if the table has never been
         // read. Otherwise write-only ingestion would defer a full rebuild to
         // its first reader. Empty stores themselves need no directory charge.
-        if (self.run_directory_dirty and self.runs.count() != 0) try self.ensureRunDirectory();
+        if (self.runs.count() != 0) try self.ensureRunDirectory();
         const prepared = if (self.runs.count() == 0)
             try RunDirectory.create(self.allocator)
         else if (self.run_directory) |directory|
@@ -6748,14 +6777,14 @@ pub const Backend = struct {
             return null;
         errdefer prepared.destroy(self.allocator);
         if (removed) |plan| {
-            for (0..plan.source_len + plan.target_len) |i| try prepared.remove(self.allocator, run_store_mod.planAt(self, plan, i));
+            for (0..plan.source_len + plan.target_len) |i| try prepared.remove(self.allocator, try run_store_mod.planAt(self, plan, i));
         }
         for (added) |run| try prepared.put(self, run);
         return prepared;
     }
 
     pub fn prepareRunDirectoryMove(self: *Backend, source: *const Run, level: u32) !?*RunDirectory {
-        if (self.run_directory_dirty) try self.ensureRunDirectory();
+        try self.ensureRunDirectory();
         const directory = self.run_directory orelse return null;
         const prepared = try directory.fork(self.allocator);
         errdefer prepared.destroy(self.allocator);
@@ -6766,18 +6795,37 @@ pub const Backend = struct {
         return prepared;
     }
 
+    /// Install a prepared pair without yielding. The caller takes back the
+    /// previous writer root for retirement only after both roots are visible.
+    pub fn publishRunVersionLocked(self: *Backend, store: *RunStore, directory: *RunDirectory) !void {
+        if (store.count() != directory.count() or store.l0Files() != directory.levelStats(0).count or
+            store.totalBytes() != directory.total_run_bytes) return error.CompactionPlanningStale;
+        std.mem.swap(RunStore, &self.runs, store);
+        self.invalidateReadVersion();
+        self.publishRunDirectory(directory);
+    }
+
     pub fn publishRunDirectory(self: *Backend, prepared: ?*RunDirectory) void {
         const directory = prepared orelse return;
+        if (!self.run_directory_dirty and self.run_directory != null) self.invalidateReadVersion();
+        directory.writer_root = @intFromPtr(self.runs.tree.root);
+        directory.generation = self.run_directory_generation;
         if (self.run_directory) |old| self.retireRunDirectory(old);
         self.run_directory = directory;
         self.run_directory_dirty = false;
+    }
+
+    fn directoryMatchesWriter(self: *const Backend, directory: *const RunDirectory) bool {
+        return directory.writer_root == @intFromPtr(self.runs.tree.root) and
+            directory.generation == self.run_directory_generation and directory.count() == self.runs.count();
     }
 
     /// Cold initialization/full administrative rewrites rebuild once. Normal
     /// flushes, compactions and level moves publish only their metadata delta.
     fn ensureRunDirectory(self: *Backend) !void {
         if (!self.run_directory_dirty) if (self.run_directory) |directory| {
-            if (directory.count() == self.runs.count()) return;
+            if (self.directoryMatchesWriter(directory)) return;
+            self.invalidateReadVersion();
         };
         const directory = try RunDirectory.create(self.allocator);
         errdefer directory.destroy(self.allocator);
@@ -8642,7 +8690,7 @@ pub const Backend = struct {
 
     fn flushBufferedWritesWithOptionsLocked(self: *Backend, options: BulkIngestFinishOptions) !void {
         if (self.mutable.entryCount() > 0 or self.activeImmutableMemtableCount() > 0) {
-            try self.flushMutable();
+            try self.flushBufferedCutLocked();
         }
         try self.runForegroundCompactionBudget(options);
         if (options.compact) {
@@ -8660,9 +8708,10 @@ pub const Backend = struct {
             if ((options.flush or self.shouldFlushMemtablesOnLastBulkIngestFinish()) and
                 (self.mutable.entryCount() > 0 or self.activeImmutableMemtableCount() > 0))
             {
-                if (!try self.directIngestMutableAtBulkFinishIfPossible()) {
-                    try self.flushMutable();
-                }
+                // Replay can advance its applied watermark as soon as this
+                // returns. Join any outstanding build and drain the full cut
+                // even when a maintenance worker has spent its I/O budget.
+                if (!try self.directIngestMutableAtBulkFinishIfPossible()) try self.flushBufferedCutLocked();
             }
             _ = try self.mergeBulkIngestWindowLocked();
             try self.runForegroundCompactionBudget(options);
@@ -8684,9 +8733,7 @@ pub const Backend = struct {
         errdefer self.active_bulk_ingest_batches += 1;
         if (self.active_bulk_ingest_batches == 0) {
             if (self.mutable.entryCount() > 0 or self.activeImmutableMemtableCount() > 0) {
-                if (!try self.directIngestMutableAtBulkFinishIfPossible()) {
-                    try self.flushMutable();
-                }
+                if (!try self.directIngestMutableAtBulkFinishIfPossible()) try self.flushBufferedCutLocked();
             }
             _ = try self.mergeBulkIngestWindowLocked();
             try self.finalizeDeferredRunWork(.{ .force_soft_compaction = options.compact });
@@ -23202,13 +23249,31 @@ fn implementationTests() type {
             try appendSyntheticLevelRunsForTest(&backend, 0, 1024, 1);
             var runs = backend.runs.cursor();
             while (runs.next()) |run| run.state = .{};
-            try std.testing.expectEqual(@as(usize, 9), backend.overlapScoringL0Count(8));
+            try std.testing.expectEqual(@as(usize, 1024), backend.runs.l0Files());
+            try std.testing.expectEqual(@as(usize, 0), backend.largestL0OverlapRunCountLocked());
+            try std.testing.expect(!backend.l0_overlap_cache.valid);
             const locked = runtime_mod.lockBackend(Backend, &backend);
             defer runtime_mod.unlockBackend(Backend, &backend, locked);
             _ = try backend.planningDirectory();
-            try std.testing.expectEqual(@as(usize, 1024), backend.overlapScoringL0Count(8));
+            try std.testing.expectEqual(@as(usize, 1024), backend.run_directory.?.levelStats(0).count);
             try std.testing.expectEqual(@as(usize, 0), backend.largestL0OverlapRunCountLocked());
             try std.testing.expect(!backend.l0_overlap_cache.valid);
+        }
+
+        test "lsm publication snapshot supplies both L0 count and overlap bounds" {
+            var backend = Backend.init(std.testing.allocator, .{ .l0_overlap_compact_threshold_runs = 2, .l0_hard_limit_runs = 16 });
+            defer backend.close();
+            try appendSyntheticLevelRunsForTest(&backend, 0, 3, 1);
+            var runs = backend.runs.cursor();
+            while (runs.next()) |run| run.state = .{};
+            const locked = runtime_mod.lockBackend(Backend, &backend);
+            defer runtime_mod.unlockBackend(Backend, &backend, locked);
+            _ = try backend.planningDirectory();
+            // Stage a differently sized writer root before publishing its directory.
+            try backend.runs.remove(backend.allocator, backend.runs.at(0));
+            try std.testing.expectEqual(@as(usize, 3), backend.largestL0OverlapRunCountLocked());
+            backend.invalidateReadVersion();
+            try std.testing.expectEqual(@as(usize, 2), backend.largestL0OverlapRunCountLocked());
         }
 
         test "lsm overlap scoring aggregate scaling benchmark" {
@@ -24445,6 +24510,134 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings("old", batch_values[0][0].?);
                 try std.testing.expectEqualStrings("old", batch_values[1][0].?);
             }
+        }
+
+        test "lsm publication snapshot at bulk finish includes queued writes with depleted maintenance budget" {
+            const allocator = std.testing.allocator;
+            const root = "__antfly_lite/tables/test/indexes/chunk_vectors";
+            for ([_]bool{ false, true }) |compact| {
+                var storage = storage_io.MemoryStorage.init(allocator);
+                defer storage.deinit();
+                const options = Options{ .storage = storage.storage(), .wal_enabled = false, .flush_threshold = 1024, .compact_threshold_runs = 1000, .background_io_allow_oversized_single_job = false };
+                var backend = try Backend.open(allocator, root, options);
+                defer backend.close();
+                try backend.beginBulkIngestSession();
+                for ([_][]const u8{ "queued", "tail" }, 0..) |key, i| {
+                    var write = try backend.beginWrite();
+                    errdefer write.abort();
+                    try write.put(.{}, key, key);
+                    try write.commit();
+                    if (i == 0) try backend.rotateMutableToImmutable();
+                }
+                backend.maintenance_io_budget_remaining = 0;
+                try backend.finishBulkIngestSessionWithOptions(.{ .compact = compact, .flush = true });
+                try std.testing.expectEqual(@as(?u64, 0), backend.maintenance_io_budget_remaining);
+                try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
+                try std.testing.expectEqual(@as(usize, 0), backend.mutable.entryCount());
+                var read_options = options;
+                read_options.backend.read_only = true;
+                var reopened = try Backend.open(allocator, root, read_options);
+                defer reopened.close();
+                var read = try reopened.beginRead();
+                defer read.abort();
+                try std.testing.expectEqualStrings("queued", try read.get(.{}, "queued"));
+                try std.testing.expectEqualStrings("tail", try read.get(.{}, "tail"));
+            }
+        }
+
+        test "lsm publication snapshot repairs the journal before recovery flushes the WAL" {
+            const allocator = std.testing.allocator;
+            var memory = storage_io.MemoryStorage.init(allocator);
+            defer memory.deinit();
+            const storage = memory.storage();
+            const root = "__antfly_lite/tables/test/indexes/chunk_vectors";
+            const options = Options{ .storage = storage, .flush_threshold = 1, .recovery_replay_flush_threshold = 1, .compact_threshold_runs = 1000 };
+            const checkpoint = blk: {
+                var backend = try Backend.open(allocator, root, options);
+                defer backend.close();
+                var write = try backend.beginWrite();
+                errdefer write.abort();
+                try write.put(.{}, "base", "before");
+                try write.commit();
+                try backend.sync(true);
+                break :blk backend.manifest_journal.descriptor.?.checkpoint;
+            };
+            const journal = try repository_mod.manifest_set.pathAlloc(allocator, root, checkpoint, .journal);
+            defer allocator.free(journal);
+            try storage.appendFileAbsolute(allocator, journal, "short tail", true);
+            var state: State = .{};
+            defer state.deinit(allocator);
+            try state.upsert(allocator, .{}, "edit", "after", false);
+            _ = try wal_mod.appendStateWithOptions(storage, allocator, root, &state, false, .{});
+            var recovered = try Backend.open(allocator, root, options);
+            defer recovered.close();
+            try std.testing.expect(recovered.write_stats.wal_replay_recovery_flushes > 0);
+            try std.testing.expectEqual(checkpoint, recovered.manifest_journal.descriptor.?.checkpoint);
+            try std.testing.expect(recovered.write_stats.manifest_edits > 0);
+            var diagnostic: repository_mod.manifest_set.Diagnostic = .{};
+            try std.testing.expectEqual(@as(u64, 0), try repository_mod.inspectManifest(storage, allocator, root, &diagnostic));
+            var read_options = options;
+            read_options.backend.read_only = true;
+            read_options.wal_enabled = false;
+            var reopened = try Backend.open(allocator, root, read_options);
+            defer reopened.close();
+            var read = try reopened.beginRead();
+            defer read.abort();
+            try std.testing.expectEqualStrings("before", try read.get(.{}, "base"));
+            try std.testing.expectEqualStrings("after", try read.get(.{}, "edit"));
+        }
+
+        test "lsm publication snapshot bulk flush joins the builder without chasing later writes" {
+            if (!supports_waitable_immutable_flush or builtin.single_threaded) return;
+            var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+            defer storage.deinit();
+            var backend = try Backend.open(std.testing.allocator, "/bulk-cut", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1024 * 1024,
+                .direct_bulk_ingest = false,
+                .wal_enabled = false,
+            });
+            defer backend.close();
+            try backend.beginBulkIngestSession();
+            const Builder = struct {
+                fn put(target: *Backend, key: []const u8) !void {
+                    var write = try target.beginWrite();
+                    errdefer write.abort();
+                    try write.put(.{}, key, key);
+                    try write.commit();
+                }
+
+                fn complete(target: *Backend) !void {
+                    defer {
+                        const locked = runtime_mod.lockBackend(Backend, target);
+                        target.finishImmutableFlushBuildLocked();
+                        runtime_mod.unlockBackend(Backend, target, locked);
+                    }
+                    const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+                    while (platform_time.monotonicNs() < deadline) {
+                        const locked = runtime_mod.lockBackend(Backend, target);
+                        const waiting = target.immutable_flush_users != 0;
+                        runtime_mod.unlockBackend(Backend, target, locked);
+                        if (waiting) return put(target, "later");
+                        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                    }
+                    return error.TestFlushDidNotWait;
+                }
+            };
+            try Builder.put(&backend, "before");
+            try backend.rotateMutableToImmutable();
+            try std.testing.expectEqual(@as(usize, 1), backend.activeImmutableMemtableCount());
+            backend.immutable_flush_build_in_flight = true;
+            var completion = std.testing.io.concurrent(Builder.complete, .{&backend}) catch |err| {
+                backend.finishImmutableFlushBuildLocked();
+                return err;
+            };
+            const result = backend.finishBulkIngestSessionWithOptions(.{ .flush = true, .compact = false });
+            try completion.await(std.testing.io);
+            try result;
+            try std.testing.expectEqual(@as(usize, 0), backend.immutable_flush_users);
+            try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(@as(usize, 1), backend.mutable.entryCount());
         }
 
         test "lsm native checkpoint waits for in-flight immutable publication and includes the mutable tail" {

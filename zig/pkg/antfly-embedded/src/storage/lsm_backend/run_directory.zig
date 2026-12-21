@@ -268,7 +268,15 @@ pub const Directory = struct {
     generations: generation_index.Tree = .{},
     total_run_bytes: u64 = 0,
     memory_run_count: usize = 0,
+    // Identity only. A pinned directory never dereferences the writer tree
+    // and does not keep its mutable caches alive.
+    writer_root: usize = 0,
+    generation: u64 = 0,
     retired_next: ?*Directory = null,
+
+    pub fn samePublication(self: *const Directory, other: *const Directory) bool {
+        return self.tree.root == other.tree.root and self.writer_root == other.writer_root and self.generation == other.generation;
+    }
 
     pub fn create(allocator: std.mem.Allocator) !*Directory {
         const self = try allocator.create(Directory);
@@ -285,6 +293,8 @@ pub const Directory = struct {
         out.generations = self.generations.fork();
         out.total_run_bytes = self.total_run_bytes;
         out.memory_run_count = self.memory_run_count;
+        out.writer_root = self.writer_root;
+        out.generation = self.generation;
         return out;
     }
     pub fn destroy(self: *Directory, allocator: std.mem.Allocator) void {
@@ -382,7 +392,13 @@ pub const Directory = struct {
 
     pub fn put(self: *Directory, backend: anytype, run: Run) !void {
         const allocator = backend.allocator;
-        const previous = find(self.tree.root, .{ .run = &run });
+        // The journal addresses runs by ID, while the read tree also orders
+        // by level, visibility and lower bound. Moves must remove the prior
+        // key first. One ID probe also supplies the old aggregate values.
+        const previous = IdTree.find(self.ids.root, .{ .run = &run });
+        if (previous) |node| {
+            if (compare(node.entry, .{ .run = &run }) != .eq) return error.DuplicateRun;
+        }
         try self.tree.prepare(allocator);
         try self.ids.prepare(allocator);
         try self.bounds.prepare(allocator);
@@ -1242,6 +1258,14 @@ test "run directory path copies preserve pinned epochs through inserts removals 
         }
     };
     try candidate.validateChangesSince(snapshot, Validator.validate);
+    {
+        const existing = candidate.at(0);
+        var moved = existing.run.*;
+        moved.level += 1;
+        try std.testing.expectError(error.DuplicateRun, candidate.put(&backend, moved));
+        try std.testing.expectEqual(@as(?usize, 0), candidate.resolve(existing));
+        try std.testing.expectEqual(existing.run, candidate.byId(moved.id).?);
+    }
     {
         const overlapping = try candidate.fork(allocator);
         defer overlapping.destroy(allocator);
