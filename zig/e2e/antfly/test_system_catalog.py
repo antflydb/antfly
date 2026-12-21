@@ -3783,19 +3783,29 @@ def _assert_graph_metric_identity(api, *, cluster=None):
     )
     metric = "/indexes/graph_idx/graph-metrics/rank"
 
-    def published(table_path):
-        response = api._request(
-            "POST",
-            table_path + "/query",
-            {"limit": 0, "graph_metric": {"index": "graph_idx", "metric": "rank"}},
-        )
-        if response.status_code == 503:
-            return None
-        assert response.status_code == 200, response.text
-        result = response.json()["responses"][0]["graph_metric_results"]["rank"]
-        return result["status"] if result["status"]["state"] == "fresh" else None
+    def await_publication(table_path):
+        last = None
 
-    initial = wait_until(lambda: published(path), timeout_s=30)
+        def published():
+            nonlocal last
+            response = api._request(
+                "POST",
+                table_path + "/query",
+                {"limit": 0, "graph_metric": {"index": "graph_idx", "metric": "rank"}},
+            )
+            if response.status_code == 503:
+                last = (503, response.text[:512])
+                return None
+            assert response.status_code == 200, response.text
+            result = response.json()["responses"][0]["graph_metric_results"]["rank"]
+            last = result["status"]
+            return last if last["state"] == "fresh" else None
+
+        status = wait_until(published, timeout_s=30)
+        assert status is not None, (table_path, last)
+        return status
+
+    initial = await_publication(path)
     assert initial and not initial["maintenance_paused"], initial
     # Give the short route a different table with the same leaf name and
     # metric as the renamed table in the explicitly selected database.
@@ -3810,7 +3820,7 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         default_path + "/indexes/graph_idx",
         {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
     )
-    default_initial = wait_until(lambda: published(default_path), timeout_s=30)
+    default_initial = await_publication(default_path)
     assert default_initial and not default_initial["maintenance_paused"]
     paused = api.post(path + metric + ":pause", {})
     assert paused["status"]["maintenance_paused"] is True
@@ -3823,11 +3833,11 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         read_committed_document(api, renamed + "/documents/probe", 404)
     assert api.get(renamed)["table_id"] == original_id
     assert api._request("POST", path + metric + ":resume", {}).status_code == 404
-    recovered = wait_until(lambda: published(renamed), timeout_s=30)
+    recovered = await_publication(renamed)
     assert recovered and recovered["maintenance_paused"], recovered
     for resource in (renamed, renamed + "/indexes", renamed + "/indexes/graph_idx"):
         assert "_graph_metric_controls" not in json.dumps(api.get(resource))
-    other = wait_until(lambda: published(default_path), timeout_s=30)
+    other = await_publication(default_path)
     assert other and not other["maintenance_paused"], other
     other_paused = api.post(default_path + metric + ":pause", {})
     assert other_paused["status"]["maintenance_paused"] is True, other_paused
@@ -3840,10 +3850,10 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         cluster.restart_cold_majority(metadata=False, voters=(0, 2))
         api = type(api)(api.s, cluster.data_api_urls[0], None)
         read_committed_document(api, renamed + "/documents/probe", 404)
-        reopened = wait_until(lambda: published(renamed), timeout_s=30)
+        reopened = await_publication(renamed)
         assert reopened and not reopened["maintenance_paused"], reopened
     assert api.get(default_path)["table_id"] == default_id
-    other = wait_until(lambda: published(default_path), timeout_s=30)
+    other = await_publication(default_path)
     assert other and other["maintenance_paused"], other
     other_resumed = api.post(default_path + metric + ":resume", {})
     assert other_resumed["status"]["maintenance_paused"] is False, other_resumed
