@@ -1339,8 +1339,14 @@ fn runQuePaxaRoutedRestart() !void {
             try second_replica.startFollowing();
             const suspended = try second_replica.mount.acquireWork(.none);
             try std.testing.expectEqual(@as(u64, 4), suspended.generation);
+            // Recover an unobserved claim reply across reopen and a later
+            // row. The previous generation identifies the original claim.
+            try std.testing.expectEqualDeep(suspended, try second_replica.mount.claimWork(0, .none));
+            try std.testing.expectEqual(@as(u64, 5), try second_replica.appliedIndex());
             const replacement = try second_replica.mount.claimWork(suspended.generation, .none);
-            try std.testing.expect(replacement.generation > suspended.generation);
+            try std.testing.expectEqual(@as(u64, 6), replacement.generation);
+            try std.testing.expectEqualDeep(replacement, try second_replica.mount.claimWork(suspended.generation, .none));
+            try std.testing.expectError(error.ShardWorkChanged, second_replica.mount.claimWork(0, .none));
             const publish: app.db.types.BatchRequest = .{
                 .writes = &.{.{ .key = "zulu", .value = "{\"count\":25}" }},
                 .sync_level = .write,

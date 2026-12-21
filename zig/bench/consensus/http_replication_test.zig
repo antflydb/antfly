@@ -1623,10 +1623,39 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     const dir = cluster.dir.dir;
     const cp = "quepaxa-applied.v1";
     const journal = "quepaxa-results.v1";
+    const Capture = struct {
+        peer: *Group,
+        proof: Group.AppliedPrefix = undefined,
+
+        pub fn open(self: *@This(), index: u64) !void {
+            self.proof = try self.peer.appliedPrefixLocked(index);
+        }
+    };
+    var capture = Capture{ .peer = p };
+    var first: Group.AppliedPrefix = undefined;
+    var second: Group.AppliedPrefix = undefined;
     {
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .create, observer);
         defer sink.deinit();
-        try std.testing.expectEqual(@as(u64, 1), try p.submitResult(1, "success", rng.random(), 32, &sink, 2));
+        try std.testing.expectEqual(@as(u64, 0), try p.readSnapshot(&sink, rng.random(), 2, 32, &capture));
+        first = capture.proof;
+        const result = try p.submitAtPrefix(first, 1, "success", rng.random(), 32, &sink, 2);
+        try std.testing.expectEqual(@as(u64, 1), result.cut.index);
+        try std.testing.expectEqual(@as(u64, 1), try p.readSnapshot(&sink, rng.random(), 2, 32, &capture));
+        second = capture.proof;
+        try std.testing.expectEqualDeep(result, second);
+        // Even at the same numeric slot, a different history or owner
+        // configuration cannot authorize a new mutation.
+        var stale = second;
+        stale.cut.hash[0] ^= 1;
+        try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        stale = second;
+        stale.config.application += 1;
+        try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        stale = second;
+        stale.config.incarnation = @as([32]u8, @splat(1));
+        try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        try std.testing.expectEqual(@as(u64, 1), p.log.committed);
         try dir.rename(cp, dir, "previous", io);
         try dir.createDir(io, cp, .default_dir);
         if (p.submitResult(2, "reject", rng.random(), 32, &sink, 2)) |_| return error.ExpectedCheckpointFailure else |_| {}
@@ -1673,6 +1702,15 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         defer sink.deinit();
         try std.testing.expectEqual(@as(u64, 3), try p.submitResult(3, "later", rng.random(), 32, &sink, 1));
         try std.testing.expectEqual(3, watch.applications);
+        // Simulate a lost reply for both outcomes. A fresh caller with only
+        // the admitted predecessor, ID and payload can resolve the original
+        // outcome after reopen and a later write, without a new round.
+        try std.testing.expectEqual(@as(u64, 1), (try p.submitAtPrefix(first, 1, "success", rng.random(), 0, &sink, 0)).cut.index);
+        try std.testing.expectError(error.IntentConflict, p.submitAtPrefix(second, 2, "reject", rng.random(), 0, &sink, 0));
+        try std.testing.expectError(error.PrefixChanged, p.submitResultAfter(2, 2, "reject", rng.random(), 0, &sink, 0));
+        try std.testing.expectError(error.RequestConflict, p.submitAtPrefix(first, 1, "changed", rng.random(), 0, &sink, 0));
+        try std.testing.expectEqual(@as(u64, 3), p.log.committed);
+        try std.testing.expectEqual(3, watch.applications);
         try file.writePositionalAll(io, "bad", 0);
         try std.testing.expectError(error.InvalidApplicationResult, sink.raftReturnOutcome(group_id, 1, Log.digest(1, "success"), try p.log.prefixHash(1)));
         var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 0 };
@@ -1681,6 +1719,33 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     }
     try file.setLength(io, end);
     try std.testing.expectError(error.InvalidApplicationResultsLength, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+
+    // Resolve the same lost replies on a different voter with an independent
+    // checkpoint and no connection to the original submitter.
+    cluster.stop(0);
+    cluster.stop(2);
+    try cluster.recover(2);
+    const cold = &cluster.peers[2];
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    var recovered: Watch = .{};
+    var other_machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    var replica = try Cursor.openWithResults(io, other.dir, cold.log, other_machine.stateMachine(), .create, .{
+        .ptr = &recovered,
+        .apply = Watch.apply,
+        .rejection = Watch.rejection,
+    });
+    defer replica.deinit();
+    if (cold.log.committed < second.cut.index) {
+        try std.testing.expectError(error.MissingCommittedPrefix, cold.submitAtPrefix(second, 2, "reject", rng.random(), 0, &replica, 0));
+    }
+    var cold_capture = Capture{ .peer = cold };
+    try std.testing.expectEqual(@as(u64, 3), try cold.readSnapshot(&replica, rng.random(), 3, 64, &cold_capture));
+    try std.testing.expectEqual(3, recovered.applications);
+    try std.testing.expectEqual(@as(u64, 1), (try cold.submitAtPrefix(first, 1, "success", rng.random(), 0, &replica, 0)).cut.index);
+    try std.testing.expectError(error.IntentConflict, cold.submitAtPrefix(second, 2, "reject", rng.random(), 0, &replica, 0));
+    try std.testing.expectEqual(3, recovered.applications);
+    try std.testing.expectEqual(@as(u64, 3), cold.log.committed);
 }
 
 test "QuePaxa HTTP table snapshot restores one authenticated cut and original command outcomes" {

@@ -646,6 +646,52 @@ pub fn Peer(comptime Log: type) type {
             return self.applicationResult(index, request_id, bytes, sink, max_entries);
         }
 
+        /// A predecessor authorized by a native visibility observation.
+        /// The voter receiving a retry may differ, but the ordered roster,
+        /// application, parent, snapshot base and incarnation must match.
+        /// Internal only. This is not a transferable authorization token.
+        pub const AppliedPrefix = struct {
+            config: Log.Config,
+            cut: FrozenPrefix,
+        };
+
+        /// Call from readSnapshot's capture while the peer lock protects
+        /// both application progress and the prefix chain.
+        pub fn appliedPrefixLocked(self: *Self, index: u64) !AppliedPrefix {
+            return .{ .config = self.log.config, .cut = .{ .index = index, .hash = try self.log.prefixHash(index) } };
+        }
+
+        /// Compare the complete admitted history in the same critical
+        /// section that starts the proposal. An exact receipt can win after
+        /// later slots, but a new command may only win at the original slot.
+        /// A replacement voter must readSnapshot before replay. Local lag
+        /// alone says nothing about whether the admitted history changed.
+        pub fn submitAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !AppliedPrefix {
+            try self.validateProposalSize(bytes.len);
+            const value = Log.digest(request_id, bytes);
+            const started = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                var expected = admission.config;
+                expected.node = self.log.config.node;
+                if (!std.meta.eql(expected, self.log.config)) return error.PrefixChanged;
+                if (admission.cut.index > self.log.committed) return error.MissingCommittedPrefix;
+                const hash = self.log.prefixHash(admission.cut.index) catch |err| switch (err) {
+                    error.SnapshotRequired => return error.PrefixChanged,
+                    else => return err,
+                };
+                if (!std.mem.eql(u8, &hash, &admission.cut.hash)) return error.PrefixChanged;
+                break :blk try self.startLocked(admission.cut.index, request_id, bytes, false, value);
+            };
+            const index = try self.finishAfter(started, value, random, max_rounds);
+            try self.applyThrough(index, sink, max_entries);
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const applied = try self.appliedPrefixLocked(index);
+            try sink.checkResult(self.log.config.group, index, value, applied.cut.hash);
+            return applied;
+        }
+
         /// Read the journal for an exact, locally completed command under the
         /// same lock used to publish and validate the application checkpoint.
         pub fn commandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {

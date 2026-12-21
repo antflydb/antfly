@@ -1220,11 +1220,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             mount: *Self,
             assignment: ?shard_work.Assignment = null,
             decision: u256 = 0,
+            prefix: Peer.AppliedPrefix = undefined,
 
             pub fn open(capture: *WorkObservation, index: u64) !void {
                 const self = capture.mount;
                 const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                 const group = self.peer.log.config.group;
+                capture.prefix = try self.peer.appliedPrefixLocked(index);
                 capture.assignment = null;
                 capture.decision = 0;
                 const assignment = (try projection.workAssignment(group)) orelse return;
@@ -1543,7 +1545,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             var observation: WorkObservation = .{ .mount = self };
-            var prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
+            const prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
             if (prefix == 0) {
                 if (expected_generation != 0) return error.ShardWorkChanged;
                 const barrier = try self.binding.activation(self.peer.alloc);
@@ -1551,7 +1553,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, @as(u128, 0), barrier, random, self.max_rounds })) |_| {} else |err| {
                     if (err != error.PrefixChanged) return err;
                 }
-                prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
+                _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
             }
             const previous = if (observation.assignment) |assignment| assignment.generation else 0;
             if (observation.assignment) |assignment| {
@@ -1562,15 +1564,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const claim = shard_work.Claim{ .previous = previous, .node = config.node };
             const command = claim.encode();
             const request_id = random.int(u128) | 1;
-            const index = quorum.run(.admission, Peer.submitResultAfter, .{
-                self.peer, prefix, request_id, &command, random, self.max_rounds, self.sink, self.max_entries,
+            const applied = quorum.run(.admission, Peer.submitAtPrefix, .{
+                self.peer, observation.prefix, request_id, &command, random, self.max_rounds, self.sink, self.max_entries,
             }) catch |err| switch (err) {
                 error.PrefixChanged => return error.ShardWorkChanged,
                 else => return err,
             };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
             const token = try self.requireLocalWork(observation);
-            if (token.generation != index) return error.ShardWorkChanged;
+            if (token.generation != applied.cut.index) return error.ShardWorkChanged;
             return token;
         }
 
