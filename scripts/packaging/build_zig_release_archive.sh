@@ -231,7 +231,6 @@ mkdir -p "$prefix" "$stage" "$local_cache" "$cache_root/global" "$out_dir"
 zig_build_options=(
   -Dtarget="$target"
   -Doptimize="$optimize"
-  -Dstrip="$strip"
   -Dcpu=baseline
   -Dantfly-version="$version"
   -Dmetal="$metal"
@@ -277,7 +276,7 @@ run_zig_build_steps() {
   if [ -n "$jobs" ]; then
     command+=("-j$jobs")
   fi
-  command+=("${zig_build_options[@]}" "$@" "${zig_install_args[@]}")
+  command+=("${zig_build_options[@]}" -Dstrip="$strip" "$@" "${zig_install_args[@]}")
   ZIG_GLOBAL_CACHE_DIR="$cache_root/global" "${command[@]}"
 }
 
@@ -325,6 +324,11 @@ run_zig_build_steps_with_retry() {
   cd "$repo_root/zig"
   if [ "$product" = embedded ]; then
     run_zig_build_steps_with_retry archive libantfly
+  elif [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
+    # Link the server once. Keep the ordinary strip policy on the other
+    # products so their artifacts still match the standalone builds.
+    strip=false run_zig_build_steps_with_retry symbols antfly
+    run_zig_build_steps_with_retry archive libantfly grep
   else
     run_zig_build_steps_with_retry archive antfly libantfly grep
   fi
@@ -337,7 +341,12 @@ if [ ! -f "$lite_lib_prefix_path" ]; then
 fi
 if [ "$product" = server ]; then
   test -x "$prefix/bin/antfly"
-  cp "$prefix/bin/antfly" "$stage/antfly"
+  if [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
+    bash "$(dirname "${BASH_SOURCE[0]}")/stage_server_symbols.sh" \
+      "$target" "$prefix/bin/antfly" "$stage/antfly" "$ANTFLY_RELEASE_SYMBOLS_DIR" "$strip"
+  else
+    cp "$prefix/bin/antfly" "$stage/antfly"
+  fi
   test -x "$prefix/bin/antfly-grep"
   cp "$prefix/bin/antfly-grep" "$stage/antfly-grep"
 fi
