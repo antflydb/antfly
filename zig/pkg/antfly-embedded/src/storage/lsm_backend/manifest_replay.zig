@@ -155,6 +155,21 @@ const Reader = struct {
         return out;
     }
 
+    // A record can be rejected before replay reaches the checksum. Finish
+    // the outer CRC only on that error path to distinguish damaged bytes
+    // from a well-formed edit that disagrees with its predecessor.
+    fn diagnoseRejectedFrame(self: *Reader) void {
+        self.inner = null;
+        var scratch: [4096]u8 = undefined;
+        while (self.remaining.? != 0) {
+            const n: usize = @intCast(@min(self.remaining.?, scratch.len));
+            self.read(scratch[0..n]) catch return;
+        }
+        self.remaining = null;
+        const checksum = self.int(u32) catch return;
+        if (checksum != self.outer.final()) self.diagnostic.check = "frame_payload_checksum";
+    }
+
     /// Returns false only for an incomplete final frame. Header corruption is
     /// never treated as a torn tail. Check complete length before any mutation.
     fn frame(self: *Reader, catalog: *Catalog, checkpoint: bool, sealed: bool) !bool {
@@ -178,15 +193,25 @@ const Reader = struct {
             if (sealed) return error.InvalidManifest;
             return false;
         }
-        self.diagnostic.check = "frame_records";
+        self.diagnostic.check = "frame_removed_runs";
         self.remaining = len;
         self.outer = Crc32.init();
+        self.readFramePayload(catalog, checkpoint) catch |err| {
+            if (self.remaining != null and (err == error.InvalidManifest or err == error.UnsupportedVersion))
+                self.diagnoseRejectedFrame();
+            return err;
+        };
+        return true;
+    }
+
+    fn readFramePayload(self: *Reader, catalog: *Catalog, checkpoint: bool) !void {
         const removed_runs = try self.int(u32);
         if (removed_runs > self.remaining.? / 8 or (checkpoint and removed_runs != 0)) return error.InvalidManifest;
         for (0..removed_runs) |_| {
             var old = catalog.runs.fetchRemove(try self.int(u64)) orelse return error.InvalidManifest;
             old.value.deinit(self.allocator);
         }
+        self.diagnostic.check = "frame_removed_paths";
         const removed_paths = try self.int(u32);
         if (removed_paths > self.remaining.? / 4 or (checkpoint and removed_paths != 0)) return error.InvalidManifest;
         for (0..removed_paths) |_| {
@@ -195,6 +220,7 @@ const Reader = struct {
             var old = catalog.paths.fetchRemove(path) orelse return error.InvalidManifest;
             old.value.deinit(self.allocator);
         }
+        self.diagnostic.check = "frame_manifest_header";
         self.inner = Crc32.init();
         var magic: [8]u8 = undefined;
         try self.read(&magic);
@@ -202,10 +228,15 @@ const Reader = struct {
         const version = try self.int(u32);
         if (version != manifest.version and version != 10 and version != 9) return error.UnsupportedVersion;
         const next_id = try self.int(u64);
-        if (!checkpoint and next_id < catalog.next_run_id) return error.InvalidManifest;
+        if (!checkpoint and next_id < catalog.next_run_id) {
+            self.diagnostic.check = "frame_next_run_id";
+            return error.InvalidManifest;
+        }
+        self.diagnostic.check = "frame_record_counts";
         const runs = try self.int(u32);
         const paths = try self.int(u32);
         if (runs > self.remaining.? / @as(u64, if (version >= 11) 112 else if (version >= 10) 92 else 84) or paths > self.remaining.? / 12) return error.InvalidManifest;
+        self.diagnostic.check = "frame_run_metadata";
         for (0..runs) |_| {
             var entry = try self.run(version);
             errdefer entry.deinit(self.allocator);
@@ -214,6 +245,7 @@ const Reader = struct {
             if (slot.found_existing) slot.value_ptr.deinit(self.allocator);
             slot.value_ptr.* = entry;
         }
+        self.diagnostic.check = "frame_obsolete_paths";
         for (0..paths) |_| {
             const deadline = try self.int(u64);
             const path_len = try self.int(u32);
@@ -233,7 +265,6 @@ const Reader = struct {
         if (try self.int(u32) != self.outer.final()) return error.InvalidManifest;
         catalog.next_sequence = std.math.add(u64, catalog.next_sequence, 1) catch return error.InvalidManifest;
         catalog.next_run_id = next_id;
-        return true;
     }
 };
 
@@ -386,6 +417,34 @@ test "streaming replay validates large records with bounded reads and allocation
         try set.replace(allocator, storage, checkpoint, raw);
         try std.testing.expectError(error.InvalidManifest, load(allocator, checked, root, descriptor, 2 * 1024 * 1024));
         raw[offset] ^= 1;
+    }
+}
+
+test "lsm publication snapshot distinguishes missing inputs from damaged complete frames" {
+    const allocator = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(allocator);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/rejected-frame";
+    try storage.createDirPath(root);
+    const descriptor = set.Descriptor{ .checkpoint = 1, .first_segment = 1, .sequence = 0 };
+    const base = try manifest.encodeJournalFrameAlloc(allocator, 0, true, &.{}, &.{}, .{ .next_run_id = 3, .runs = &.{} });
+    defer allocator.free(base);
+    const path = try set.pathAlloc(allocator, root, 1, .checkpoint);
+    defer allocator.free(path);
+    try set.replace(allocator, storage, path, base);
+    const segment = try set.pathAlloc(allocator, root, 1, .journal);
+    defer allocator.free(segment);
+    const edit = try manifest.encodeJournalFrameAlloc(allocator, 1, false, &.{2}, &.{}, .{ .next_run_id = 4, .runs = &.{} });
+    defer allocator.free(edit);
+    for ([_][]const u8{ "frame_removed_runs", "frame_payload_checksum" }) |expected| {
+        try set.createSegment(allocator, storage, root, 1, 1);
+        try storage.appendFileAbsolute(allocator, segment, edit, true);
+        var diagnostic: set.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 4096, &diagnostic));
+        try std.testing.expectEqualStrings(expected, diagnostic.check);
+        try std.testing.expectEqual(@as(u64, set.header_len), diagnostic.offset);
+        edit[28] ^= 1;
     }
 }
 
