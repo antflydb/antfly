@@ -5761,6 +5761,22 @@ static void antfly_metal_encoder_timing_resolve(id<MTLCommandBuffer> cb) {
         intervals,
         frame_nanos / 1e6,
         (double)timed / 1e6);
+    // A server never reaches the exit report, so a window of frames can ask
+    // for its own table: printed and cleared every N frames.
+    static long window = -1;
+    if (window < 0) {
+        const char *value = getenv("ANTFLY_METAL_TRACE_ENCODER_TIMING_WINDOW_FRAMES");
+        window = value != NULL ? strtol(value, NULL, 10) : 0;
+        if (window < 0) window = 0;
+    }
+    if (window > 0 && antfly_metal_encoder_timing_frames >= (uint64_t)window) {
+        antfly_metal_encoder_timing_print();
+        antfly_metal_encoder_timing_table_count = 0;
+        antfly_metal_encoder_timing_frames = 0;
+        antfly_metal_encoder_timing_frame_nanos = 0;
+        antfly_metal_encoder_timing_timed_nanos = 0;
+        antfly_metal_encoder_timing_dropped = 0;
+    }
 }
 
 // A frame encoder with stage-boundary timestamps, or nil to fall back to the
