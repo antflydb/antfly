@@ -20,6 +20,7 @@ const pdf_build = @import("../../lib/pdf/build_support.zig");
 const image_build = @import("../../lib/image/build_support.zig");
 const lib_sql_build_support = @import("../../lib/sql/build_support.zig");
 const yacc_build = @import("../../lib/yacc/build_support.zig");
+const vector_build = @import("../../lib/vector/build_support.zig");
 const tools_build = @import("../../tools/build_support.zig");
 const pkg_antfly_build_codegen = @import("../openapi.zig");
 const addOpenApiRootCheckStep = pkg_antfly_build_codegen.addOpenApiRootCheckStep;
@@ -657,6 +658,12 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     vector_mod.addImport("protobuf", protobuf_mod);
     vector_mod.addImport("antfly_tile", tile_mod);
+    vector_build.addX86Kernels(b, vector_mod, .{
+        .root = b.path("lib/vector"),
+        .tile_root = b.path("lib/tile/src/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const hash_mod = b.createModule(.{
         .root_source_file = b.path("lib/hash/src/mod.zig"),
         .target = target,

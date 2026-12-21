@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const math = std.math;
 const go_rand = @import("go_rand.zig");
+const x86 = @import("x86.zig");
 
 /// Distance metric for computing similarity between vectors.
 /// Wire-compatible with antfly.lib.vector.DistanceMetric protobuf enum.
@@ -273,11 +274,15 @@ pub fn norm(v: []const f32) f32 {
 /// Compute the dot product of two vectors.
 pub fn dot(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
+    if (comptime x86.enabled) {
+        if (a.len >= x86.min_dims and x86.hasAvx2()) return x86.kernels.antfly_vector_avx2_dot(a.ptr, b.ptr, a.len);
+    }
     return @import("antfly_tile").scoring.dot(a, b);
 }
 
 pub fn batchDot(query: []const f32, candidates: []const []const f32, dots: []f32) void {
-    @import("antfly_tile").scoring.batchDot(query, candidates, dots);
+    std.debug.assert(candidates.len <= dots.len);
+    for (candidates, dots[0..candidates.len]) |candidate, *out| out.* = dot(query, candidate);
 }
 
 /// Compute dst = a - b.
@@ -377,9 +382,9 @@ pub fn distanceToQueryF16(
     metric: DistanceMetric,
 ) f32 {
     return switch (metric) {
-        .l2_squared => distanceToQueryF16Metric(query, query_measure, candidate, candidate_scale, .l2_squared, false).distance,
-        .inner_product => distanceToQueryF16Metric(query, query_measure, candidate, candidate_scale, .inner_product, false).distance,
-        .cosine => distanceToQueryF16Metric(query, query_measure, candidate, candidate_scale, .cosine, false).distance,
+        .l2_squared => scoreF16(query, query_measure, candidate, candidate_scale, .l2_squared, false).distance,
+        .inner_product => scoreF16(query, query_measure, candidate, candidate_scale, .inner_product, false).distance,
+        .cosine => scoreF16(query, query_measure, candidate, candidate_scale, .cosine, false).distance,
     };
 }
 
@@ -582,7 +587,7 @@ test "float16 widening is exact for every encoding" {
     }
 }
 
-const ProjectionScore = struct { distance: f32, norm_squared: f32 };
+pub const ProjectionScore = struct { distance: f32, norm_squared: f32 };
 
 /// Upper query norm computed once per scoring request. Accumulate in f64 so
 /// subnormal or large f32 components cannot silently invalidate a certificate.
@@ -607,9 +612,9 @@ pub fn certifiedDistanceToQueryF16(
     metric: DistanceMetric,
 ) BoundedDistance {
     const scored = switch (metric) {
-        .l2_squared => distanceToQueryF16Metric(query, query_measure, candidate, candidate_scale, .l2_squared, true),
-        .inner_product => distanceToQueryF16Metric(query, query_measure, candidate, candidate_scale, .inner_product, true),
-        .cosine => distanceToQueryF16Metric(query, query_measure, candidate, candidate_scale, .cosine, true),
+        .l2_squared => scoreF16(query, query_measure, candidate, candidate_scale, .l2_squared, true),
+        .inner_product => scoreF16(query, query_measure, candidate, candidate_scale, .inner_product, true),
+        .cosine => scoreF16(query, query_measure, candidate, candidate_scale, .cosine, true),
     };
     var bounded = boundedDistanceFromProjectionMetadata(scored.distance, query_norm_upper, error_norm, decoded_norm_lower_bound, metric);
     // Four SIMD accumulators each consume at most ceil(dims/32) terms.
@@ -636,7 +641,28 @@ pub fn certifiedDistanceToQueryF16(
     return bounded;
 }
 
-fn distanceToQueryF16Metric(
+fn scoreF16(
+    query: []const f32,
+    query_measure: f32,
+    candidate: []const f16,
+    candidate_scale: f32,
+    comptime metric: DistanceMetric,
+    comptime certify: bool,
+) ProjectionScore {
+    std.debug.assert(query.len == candidate.len);
+    if (comptime x86.enabled) {
+        if (x86.hasAvx2()) {
+            var score: ProjectionScore = undefined;
+            score.distance = x86.kernels.antfly_vector_avx2_f16_score(@intCast(@backingInt(metric)), certify, query.ptr, query_measure, candidate.ptr, candidate_scale, query.len, &score.norm_squared);
+            return score;
+        }
+    }
+    return distanceToQueryF16Metric(query, query_measure, candidate, candidate_scale, metric, certify);
+}
+
+/// Kernel body shared with the x86 objects; other callers use
+/// `distanceToQueryF16` or `certifiedDistanceToQueryF16`.
+pub fn distanceToQueryF16Metric(
     query: []const f32,
     query_measure: f32,
     candidate: []const f16,
@@ -775,6 +801,9 @@ pub fn validateUnitVectorSet(vectors: *const Set) !void {
 /// L2 squared distance between two vectors.
 pub fn l2SquaredDistance(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
+    if (comptime x86.enabled) {
+        if (a.len >= x86.min_dims and x86.hasAvx2()) return x86.kernels.antfly_vector_avx2_l2_squared(a.ptr, b.ptr, a.len);
+    }
     return l2SquaredDistanceGeneric(a, b);
 }
 
@@ -1036,4 +1065,33 @@ test "exact projection screening declines unsafe magnitudes and degenerate norms
     // reconstruction error reaches the lower norm endpoint.
     const ambiguous = certifiedDistanceToQueryF16(&query, 1, projectionQueryNormUpper(&query), &half, 1, 1, 1, .cosine);
     try std.testing.expectEqual(math.inf(f32), ambiguous.error_bound);
+}
+
+test "vector kernels are bit-identical to the portable schedule" {
+    var prng = std.Random.DefaultPrng.init(0x51d3);
+    const random = prng.random();
+    var a: [200]f32 = undefined;
+    var b: [200]f32 = undefined;
+    var half: [200]f16 = undefined;
+    for (&a, &b, &half) |*x, *y, *h| {
+        x.* = random.floatNorm(f32);
+        y.* = random.floatNorm(f32);
+        h.* = @floatCast(y.*);
+    }
+    const bits = struct {
+        fn of(value: f32) u32 {
+            return @bitCast(value);
+        }
+    }.of;
+    for (1..a.len + 1) |n| {
+        const query = a[0..n];
+        try std.testing.expectEqual(bits(@import("antfly_tile").scoring.dot(query, b[0..n])), bits(dot(query, b[0..n])));
+        try std.testing.expectEqual(bits(l2SquaredDistanceGeneric(query, b[0..n])), bits(l2SquaredDistance(query, b[0..n])));
+        inline for ([_]DistanceMetric{ .l2_squared, .inner_product, .cosine }) |metric| inline for ([_]bool{ false, true }) |certify| {
+            const expected = distanceToQueryF16Metric(query, 3.5, half[0..n], 1.25, metric, certify);
+            const actual = scoreF16(query, 3.5, half[0..n], 1.25, metric, certify);
+            try std.testing.expectEqual(bits(expected.distance), bits(actual.distance));
+            try std.testing.expectEqual(bits(expected.norm_squared), bits(actual.norm_squared));
+        };
+    }
 }

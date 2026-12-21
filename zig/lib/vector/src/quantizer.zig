@@ -45,6 +45,27 @@ const estimate_cancellation_stride = 64;
 /// Ascending, disjoint half-open physical row ranges. A range scan retains the
 /// full leaf centroid and prepares the query only once, without visiting gaps.
 pub const ScoreRange = struct { start: usize, end: usize };
+
+/// Bit products for up to one cancellation stride of accepted rows. Acceptance
+/// is evaluated for the whole batch, in row order, before its first score is
+/// written, so `accepts` must not depend on earlier `write` calls.
+const BitProductBatch = struct {
+    rows: [estimate_cancellation_stride]usize = undefined,
+    products: [estimate_cancellation_stride]u32 = undefined,
+    len: usize = 0,
+
+    fn load(self: *BitProductBatch, qs: *const proto.RaBitQuantizedVectorSet, planes: [4][]const u64, output: anytype, start: usize, end: usize) void {
+        std.debug.assert(end - start <= estimate_cancellation_stride);
+        self.len = 0;
+        for (start..end) |row| {
+            if (!acceptsScore(output, row)) continue;
+            self.rows[self.len] = row;
+            self.len += 1;
+        }
+        rabitq.bitProducts(qs.codes.data, planes[0].len, self.rows[0..self.len], planes, self.products[0..self.len]);
+    }
+};
+
 fn acceptsScore(output: anytype, index: usize) bool {
     const T = switch (@typeInfo(@TypeOf(output))) {
         .pointer => |p| p.child,
@@ -768,10 +789,13 @@ pub const RaBitQuantizer = struct {
         const query_centroid_distance = prepared.query_centroid_distance;
         if (query_centroid_distance == 0) return self.calcCentroidDistances(qs, output, cancellation, score_ranges);
         const width = rabitq.codeWidth(self.dims);
-        const temp_q1 = prepared.scratch.q1[0..width];
-        const temp_q2 = prepared.scratch.q2[0..width];
-        const temp_q3 = prepared.scratch.q3[0..width];
-        const temp_q4 = prepared.scratch.q4[0..width];
+        const planes = [4][]const u64{
+            prepared.scratch.q1[0..width],
+            prepared.scratch.q2[0..width],
+            prepared.scratch.q3[0..width],
+            prepared.scratch.q4[0..width],
+        };
+        var batch: BitProductBatch = .{};
         const squared_centroid_norm = prepared.squared_centroid_norm;
         const query_centroid_dot_product = prepared.query_centroid_dot_product;
         const term1_scale = prepared.term1_scale;
@@ -782,90 +806,78 @@ pub const RaBitQuantizer = struct {
             .l2_squared => {
                 const query_centroid_distance_sq = query_centroid_distance * query_centroid_distance;
                 for (score_ranges) |range| {
-                    for (range.start..range.end) |i| {
-                        if ((i - range.start) % estimate_cancellation_stride == 0) if (cancellation) |token| try token.check();
-                        if (!acceptsScore(output, i)) continue;
-                        const code = qs.codes.atConst(i);
-                        const bit_product: f32 = @floatFromInt(rabitq.bitProduct(
-                            code,
-                            temp_q1,
-                            temp_q2,
-                            temp_q3,
-                            temp_q4,
-                        ));
-                        const estimator = (term1_scale * bit_product +
-                            term2_scale * @as(f32, @floatFromInt(qs.code_counts[i])) -
-                            term34) * qs.quantized_dot_products[i];
-                        const data_centroid_distance = qs.centroid_distances[i];
-                        const multiplier = 2.0 * data_centroid_distance * query_centroid_distance;
-                        var distance = data_centroid_distance * data_centroid_distance +
-                            query_centroid_distance_sq -
-                            multiplier * estimator;
-                        var error_bound = multiplier / self.sqrt_dims;
+                    var start: usize = range.start;
+                    while (start < range.end) : (start += estimate_cancellation_stride) {
+                        if (cancellation) |token| try token.check();
+                        batch.load(qs, planes, output, start, @min(start + estimate_cancellation_stride, range.end));
+                        for (batch.rows[0..batch.len], batch.products[0..batch.len]) |i, product| {
+                            const bit_product: f32 = @floatFromInt(product);
+                            const estimator = (term1_scale * bit_product +
+                                term2_scale * @as(f32, @floatFromInt(qs.code_counts[i])) -
+                                term34) * qs.quantized_dot_products[i];
+                            const data_centroid_distance = qs.centroid_distances[i];
+                            const multiplier = 2.0 * data_centroid_distance * query_centroid_distance;
+                            var distance = data_centroid_distance * data_centroid_distance +
+                                query_centroid_distance_sq -
+                                multiplier * estimator;
+                            var error_bound = multiplier / self.sqrt_dims;
 
-                        if (distance < 0) {
-                            error_bound = @max(error_bound + distance, 0);
-                            distance = 0;
+                            if (distance < 0) {
+                                error_bound = @max(error_bound + distance, 0);
+                                distance = 0;
+                            }
+
+                            output.write(i, distance, error_bound);
                         }
-
-                        output.write(i, distance, error_bound);
                     }
                 }
             },
             .inner_product => {
                 for (score_ranges) |range| {
-                    for (range.start..range.end) |i| {
-                        if ((i - range.start) % estimate_cancellation_stride == 0) if (cancellation) |token| try token.check();
-                        if (!acceptsScore(output, i)) continue;
-                        const code = qs.codes.atConst(i);
-                        const bit_product: f32 = @floatFromInt(rabitq.bitProduct(
-                            code,
-                            temp_q1,
-                            temp_q2,
-                            temp_q3,
-                            temp_q4,
-                        ));
-                        const estimator = (term1_scale * bit_product +
-                            term2_scale * @as(f32, @floatFromInt(qs.code_counts[i])) -
-                            term34) * qs.quantized_dot_products[i];
-                        const data_centroid_distance = qs.centroid_distances[i];
-                        const multiplier = data_centroid_distance * query_centroid_distance;
-                        const inner_product = multiplier * estimator +
-                            qs.centroid_dot_products[i] + query_centroid_dot_product - squared_centroid_norm;
-                        output.write(i, -inner_product, multiplier / self.sqrt_dims);
+                    var start: usize = range.start;
+                    while (start < range.end) : (start += estimate_cancellation_stride) {
+                        if (cancellation) |token| try token.check();
+                        batch.load(qs, planes, output, start, @min(start + estimate_cancellation_stride, range.end));
+                        for (batch.rows[0..batch.len], batch.products[0..batch.len]) |i, product| {
+                            const bit_product: f32 = @floatFromInt(product);
+                            const estimator = (term1_scale * bit_product +
+                                term2_scale * @as(f32, @floatFromInt(qs.code_counts[i])) -
+                                term34) * qs.quantized_dot_products[i];
+                            const data_centroid_distance = qs.centroid_distances[i];
+                            const multiplier = data_centroid_distance * query_centroid_distance;
+                            const inner_product = multiplier * estimator +
+                                qs.centroid_dot_products[i] + query_centroid_dot_product - squared_centroid_norm;
+                            output.write(i, -inner_product, multiplier / self.sqrt_dims);
+                        }
                     }
                 }
             },
             .cosine => {
                 for (score_ranges) |range| {
-                    for (range.start..range.end) |i| {
-                        if ((i - range.start) % estimate_cancellation_stride == 0) if (cancellation) |token| try token.check();
-                        if (!acceptsScore(output, i)) continue;
-                        const code = qs.codes.atConst(i);
-                        const bit_product: f32 = @floatFromInt(rabitq.bitProduct(
-                            code,
-                            temp_q1,
-                            temp_q2,
-                            temp_q3,
-                            temp_q4,
-                        ));
-                        const estimator = (term1_scale * bit_product +
-                            term2_scale * @as(f32, @floatFromInt(qs.code_counts[i])) -
-                            term34) * qs.quantized_dot_products[i];
-                        const data_centroid_distance = qs.centroid_distances[i];
-                        const multiplier = data_centroid_distance * query_centroid_distance;
-                        const inner_product = multiplier * estimator +
-                            qs.centroid_dot_products[i] + query_centroid_dot_product - squared_centroid_norm;
-                        var distance = 1.0 - inner_product;
-                        var eb = multiplier / self.sqrt_dims;
-                        if (distance < 0) {
-                            eb = @max(eb + distance, 0);
-                            distance = 0;
-                        } else if (distance > 2) {
-                            eb = @max(@min(eb - (distance - 2), 2), 0);
-                            distance = 2;
+                    var start: usize = range.start;
+                    while (start < range.end) : (start += estimate_cancellation_stride) {
+                        if (cancellation) |token| try token.check();
+                        batch.load(qs, planes, output, start, @min(start + estimate_cancellation_stride, range.end));
+                        for (batch.rows[0..batch.len], batch.products[0..batch.len]) |i, product| {
+                            const bit_product: f32 = @floatFromInt(product);
+                            const estimator = (term1_scale * bit_product +
+                                term2_scale * @as(f32, @floatFromInt(qs.code_counts[i])) -
+                                term34) * qs.quantized_dot_products[i];
+                            const data_centroid_distance = qs.centroid_distances[i];
+                            const multiplier = data_centroid_distance * query_centroid_distance;
+                            const inner_product = multiplier * estimator +
+                                qs.centroid_dot_products[i] + query_centroid_dot_product - squared_centroid_norm;
+                            var distance = 1.0 - inner_product;
+                            var eb = multiplier / self.sqrt_dims;
+                            if (distance < 0) {
+                                eb = @max(eb + distance, 0);
+                                distance = 0;
+                            } else if (distance > 2) {
+                                eb = @max(@min(eb - (distance - 2), 2), 0);
+                                distance = 2;
+                            }
+                            output.write(i, distance, eb);
                         }
-                        output.write(i, distance, eb);
                     }
                 }
             },

@@ -37,6 +37,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const vec = @import("vector.zig");
+const x86 = @import("x86.zig");
 
 pub const max_bits: u8 = 8;
 
@@ -428,7 +429,14 @@ pub const Codec = struct {
 
 /// sum over dimensions of code level * query, for byte-aligned widths
 /// (2, 4, 8 bits), 16 code bytes per step.
-fn phasedDot(code: []const u8, phase: []const f32, bits: u8) f32 {
+pub fn phasedDot(code: []const u8, phase: []const f32, bits: u8) f32 {
+    if (comptime x86.enabled) {
+        if (x86.hasAvx2()) return x86.kernels.antfly_vector_avx2_phased_dot(code.ptr, code.len, phase.ptr, bits);
+    }
+    return phasedDotPortable(code, phase, bits);
+}
+
+fn phasedDotPortable(code: []const u8, phase: []const f32, bits: u8) f32 {
     // prepare only constructs query phases for byte-aligned widths. Dispatch
     // once per row so every SIMD shift and phase offset has a fixed width.
     return switch (bits) {
@@ -707,4 +715,18 @@ test "rabitq_ex: golden-section levels match the exact sweep" {
             try testing.expect(worst < 1e-3);
         }
     }
+}
+
+test "rabitq_ex: phased dot is bit-identical across kernels" {
+    var prng = std.Random.DefaultPrng.init(0x9a5ed);
+    const random = prng.random();
+    var code: [67]u8 = undefined;
+    var phase: [code.len * 4]f32 = undefined;
+    random.bytes(&code);
+    for (&phase) |*v| v.* = random.floatNorm(f32);
+    for ([_]u8{ 2, 4, 8 }) |bits| for (1..code.len + 1) |n| {
+        const planes = phase[0 .. n * (8 / bits)];
+        const expected = phasedDotPortable(code[0..n], planes, bits);
+        try testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(phasedDot(code[0..n], planes, bits))));
+    };
 }

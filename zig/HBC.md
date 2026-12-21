@@ -94,6 +94,13 @@ projection and float32 scoring kernels, and declines pruning at unsafe
 magnitudes. Its norm guard shares the score traversal. The request's query norm
 is computed once, and the finite exact max-heap provides an O(1) cutoff per wave.
 
+Release binaries target the x86-64 baseline. On Linux, `lib/vector` selects
+AVX2 or AVX-512 builds of the RaBitQ, extended-code, float16 and float32
+scoring kernels at run time (`lib/vector/src/x86.zig`). They compile the same
+sources without FMA, so scores and certified bounds do not depend on the CPU.
+RaBitQ scans score accepted rows in batches of 64, so a score consumer's
+`accepts` must depend only on row order, never on earlier `write` calls.
+
 The opt-in `benchmark exact search cache and certified scoring` test measures
 both policies through production scorers against brute-force top-k. Enable it
 with `ANTFLY_BENCH_EXACT_POLICY=1`, use a ReleaseFast storage test build, and

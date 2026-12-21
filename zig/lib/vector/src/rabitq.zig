@@ -27,6 +27,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const math = std.math;
+const x86 = @import("x86.zig");
 
 // SIMD vector width: 4 u64s = 256 bits (matches AVX2 / 2x NEON).
 const simd_width = 4;
@@ -126,6 +127,54 @@ pub fn bitProduct(code: []const u64, q1: []const u64, q2: []const u64, q3: []con
     }
 
     return @intCast(sum1 + (sum2 << 1) + (sum4 << 2) + (sum8 << 3));
+}
+
+/// `bitProduct` of each listed row of a row-major code matrix. One call covers
+/// a batch so that runtime kernel selection stays outside the row loop.
+pub fn bitProducts(codes: []const u64, width: usize, rows: []const usize, planes: [4][]const u64, products: []u32) void {
+    std.debug.assert(products.len == rows.len);
+    if (rows.len == 0) return;
+    if (std.debug.runtime_safety) {
+        for (planes) |plane| std.debug.assert(plane.len == width);
+        for (rows) |row| std.debug.assert((row + 1) * width <= codes.len);
+    }
+    if (comptime x86.enabled) {
+        const pointers = [4][*]const u64{ planes[0].ptr, planes[1].ptr, planes[2].ptr, planes[3].ptr };
+        switch (x86.level()) {
+            .avx512 => return x86.kernels.antfly_vector_avx512_bit_products(codes.ptr, width, rows.ptr, rows.len, &pointers, products.ptr),
+            .avx2 => return x86.kernels.antfly_vector_avx2_bit_products(codes.ptr, width, rows.ptr, rows.len, &pointers, products.ptr),
+            .portable => {},
+        }
+    }
+    for (rows, products) |row, *product|
+        product.* = bitProduct(codes[row * width ..][0..width], planes[0], planes[1], planes[2], planes[3]);
+}
+
+/// `bitProducts` for targets with a hardware or byte-shuffle vector popcount:
+/// weighted counts stay in `lanes` accumulators and reduce once per row.
+pub fn bitProductRows(comptime lanes: usize, codes: [*]const u64, width: usize, rows: []const usize, planes: [4][*]const u64, products: []u32) void {
+    comptime std.debug.assert(lanes == 4 or lanes == 8);
+    for (rows, products) |row, *product| {
+        const code = codes[row * width ..][0..width];
+        var total: u64 = 0;
+        var i: usize = 0;
+        inline for (if (lanes == 8) .{ 8, 4 } else .{4}) |n| {
+            const V = @Vector(n, u64);
+            var sum: V = @splat(0);
+            while (i + n <= width) : (i += n) {
+                const word: V = code[i..][0..n].*;
+                inline for (0..4) |bit| {
+                    const plane: V = planes[bit][i..][0..n].*;
+                    sum += @as(V, @popCount(word & plane)) << @splat(bit);
+                }
+            }
+            total += @reduce(.Add, sum);
+        }
+        while (i < width) : (i += 1) {
+            inline for (0..4) |bit| total += @as(u64, @popCount(code[i] & planes[bit][i])) << bit;
+        }
+        product.* = @intCast(total);
+    }
 }
 
 /// Quantizes unit vectors into 1-bit codes.
@@ -470,4 +519,39 @@ test "quantizeVectors 384 dims" {
     // Half positive, half negative => 192 bits set.
     const expect = std.testing.expect;
     try expect(code_counts[0] == 192);
+}
+
+test "bitProducts matches bitProduct for every width, row list and kernel" {
+    const max_width = 27;
+    const count = 9;
+    var prng = std.Random.DefaultPrng.init(0xb17);
+    var codes: [max_width * count]u64 = undefined;
+    var plane_words: [4][max_width]u64 = undefined;
+    prng.fill(std.mem.sliceAsBytes(&codes));
+    prng.fill(std.mem.sliceAsBytes(&plane_words));
+    // Saturated rows and planes reach the largest possible product.
+    @memset(codes[0..max_width], std.math.maxInt(u64));
+    const rows = [_]usize{ 0, 1, 3, 4, 8 };
+    for ([_]bool{ false, true }) |saturated| {
+        if (saturated) for (&plane_words) |*plane| @memset(plane, std.math.maxInt(u64));
+        for (1..max_width + 1) |width| {
+            const planes = [4][]const u64{ plane_words[0][0..width], plane_words[1][0..width], plane_words[2][0..width], plane_words[3][0..width] };
+            const pointers = [4][*]const u64{ planes[0].ptr, planes[1].ptr, planes[2].ptr, planes[3].ptr };
+            var expected: [rows.len]u32 = undefined;
+            for (rows, &expected) |row, *out| out.* = bitProduct(codes[row * width ..][0..width], planes[0], planes[1], planes[2], planes[3]);
+            var actual: [rows.len]u32 = undefined;
+            bitProducts(codes[0 .. count * width], width, &rows, planes, &actual);
+            try std.testing.expectEqual(expected, actual);
+            inline for (.{ 4, 8 }) |lanes| {
+                bitProductRows(lanes, &codes, width, &rows, pointers, &actual);
+                try std.testing.expectEqual(expected, actual);
+            }
+            if (comptime x86.enabled) {
+                if (x86.hasAvx2()) {
+                    x86.kernels.antfly_vector_avx2_bit_products(&codes, width, &rows, rows.len, &pointers, &actual);
+                    try std.testing.expectEqual(expected, actual);
+                }
+            }
+        }
+    }
 }

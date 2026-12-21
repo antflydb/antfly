@@ -603,6 +603,12 @@ pub fn create(b: *std.Build) ?Artifacts {
     const vector_kernel_mod = b.createModule(.{ .root_source_file = b.path("lib/vector/src/quantizer.zig"), .target = target, .optimize = optimize });
     vector_kernel_mod.addImport("protobuf", protobuf_mod);
     vector_kernel_mod.addImport("antfly_tile", shared.tile_mod);
+    @import("lib/vector/build_support.zig").addX86Kernels(b, vector_kernel_mod, .{
+        .root = b.path("lib/vector"),
+        .tile_root = b.path("lib/tile/src/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const vector_kernel_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = vector_kernel_mod, .filters = buildArguments(b) orelse &.{} });
     const run_vector_kernel_tests = b.addRunArtifact(vector_kernel_tests);
     b.step("lib-vector-kernel-test", "Run standalone quantizer kernel tests (no external recall fixtures)").dependOn(&run_vector_kernel_tests.step);

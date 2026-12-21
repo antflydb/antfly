@@ -24,4 +24,5 @@ pub const vector = @import("vector.zig");
 test {
     _ = @import("quantizer_recall_test.zig");
     _ = @import("rabitq_ex.zig");
+    _ = @import("x86.zig");
 }
