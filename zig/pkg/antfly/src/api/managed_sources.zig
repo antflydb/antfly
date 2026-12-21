@@ -136,8 +136,15 @@ pub fn configure(a: A, server: *api.ApiHttpServer, physical: []const u8, bound_i
     }
     const raw = try std.json.Stringify.valueAlloc(a, parsed.value.replication_sources, .{});
     defer a.free(raw);
-    const authorizer: authorization.Authorizer = .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled };
-    const sealed = try authorization.sealReplicationSourcesJsonForPrincipalAlloc(a, raw, physical, api.storedDestinationPrincipal(identity), authorizer);
+    const authorizer: authorization.Authorizer = server.cfg.destinationAuthorizer();
+    if (!(api.replicationDestinationsAllowedForIdentity(a, identity, raw) catch |err| switch (err) {
+        error.StoredDestinationCredentialUnsupported => return error.Forbidden,
+        else => return err,
+    })) return error.Forbidden;
+    const sealed = authorization.sealReplicationSourcesJsonForPrincipalAlloc(a, raw, physical, api.destinationGrantPrincipal(identity), authorizer) catch |err| switch (err) {
+        error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported => return error.Forbidden,
+        else => return err,
+    };
     defer a.free(sealed);
     if (table.storage.engine == .object) @import("../metadata/replication_backfill.zig").validateLakeSourceDefinition(a, physical, sealed, source_count, authorizer) catch |err| switch (err) {
         error.UnsupportedReplicationRoute, error.UnsupportedReplicationSource => return error.UnsupportedOperation,
