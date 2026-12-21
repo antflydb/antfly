@@ -43,12 +43,16 @@ fn timings(stage: []const u8, ns: []u64) void {
 }
 
 fn query(db: *db_mod.DB, q: []const f32, max_id: usize) !Top {
+    return queryEffort(db, q, max_id, 0.5);
+}
+
+fn queryEffort(db: *db_mod.DB, q: []const f32, max_id: usize, effort: f32) !Top {
     var result = try db.search(a, .{
         .index_name = "dense_idx",
         .query = .{ .dense_knn = .{ .vector = q, .k = k } },
         .limit = k,
         .include_stored = false,
-        .search_effort = 0.5,
+        .search_effort = effort,
     });
     defer result.deinit();
     if (result.hits.len != k) {
@@ -62,6 +66,39 @@ fn query(db: *db_mod.DB, q: []const f32, max_id: usize) !Top {
         ids[i] = id;
     }
     return ids;
+}
+
+fn effortSweep(io: std.Io, queries: []const f32, truth: []const Top, rows: usize, dims: usize, paths: [2][]const u8) !void {
+    const efforts = [_]u8{ 20, 25, 30, 35, 40, 45, 50 };
+    var dbs: [paths.len]db_mod.DB = undefined;
+    var opened: usize = 0;
+    defer for (dbs[0..opened]) |*db| db.close();
+    for (paths, &dbs) |path, *db| {
+        try std.Io.Dir.cwd().access(io, path, .{});
+        db.* = try db_mod.DB.open(a, path, .{ .identity_namespace = identity, .online_source_authority = .native, .open_mode = .writer_no_replay, .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+        opened += 1;
+        const entry = db.core.index_manager.denseIndex("dense_idx") orelse return error.MissingIndex;
+        if (entry.index.stats().active_count != rows or !(try entry.index.verifyTreeLinks()).consistent()) return error.IncompleteReplay;
+    }
+    // Warm both trees on identical requests. Alternate the first tree and
+    // rotate the first effort so no setting always sees the cold query.
+    for (truth, 0..) |_, i| {
+        for (&dbs) |*db| _ = try query(db, queries[i * dims ..][0..dims], rows);
+    }
+    for (truth, 0..) |oracle, i| {
+        for (0..efforts.len) |offset| {
+            const pct = efforts[(offset + i) % efforts.len];
+            for (0..2) |side| {
+                const arm = (side + i + offset) % 2;
+                const start = clock();
+                const top = try queryEffort(&dbs[arm], queries[i * dims ..][0..dims], rows, @as(f32, @floatFromInt(pct)) / 100.0);
+                const elapsed = clock() - start;
+                var hits: usize = 0;
+                for (top) |id| hits += @intFromBool(std.mem.indexOfScalar(u64, &oracle, id) != null);
+                std.debug.print("effort arm={} query={} pct={} hits={} ns={}\n", .{ arm, i, pct, hits, elapsed });
+            }
+        }
+    }
 }
 
 const Probes = struct {
@@ -132,6 +169,10 @@ pub fn run(init: std.process.Init, path: []const u8, dims: usize, batch_size: us
         if (id == 0 or id > rows or std.mem.indexOfScalar(u64, ids[0..i], id) != null) return error.InvalidTruth;
     };
     const output = init.environ_map.get("ANTFLY_DENSE_FIXTURE_OUTPUT") orelse return error.MissingOutput;
+    if (init.environ_map.get("ANTFLY_DENSE_FIXTURE_SWEEP")) |attached| {
+        if (std.mem.eql(u8, output, attached)) return error.InvalidShape;
+        return effortSweep(io, queries, truth, rows, dims, .{ output, attached });
+    }
     try std.Io.Dir.cwd().createDir(io, output, .fromMode(0o700));
     const cfg = try std.fmt.allocPrint(a, "{{\"field\":\"embedding\",\"dims\":{d},\"external\":true,\"metric\":\"cosine\",\"leaf_size\":128,\"branching_factor\":16,\"quantization_bits\":4}}", .{dims});
     defer a.free(cfg);
