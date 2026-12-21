@@ -1491,6 +1491,9 @@ pub const ResourceManager = struct {
     dense_driver_admission: DenseWorkAdmission.Queue = .{},
     dense_aggregate_admission: bool = false,
     dense_scan_rotation: bool = false,
+    post_ingest_reclaim: bool = false,
+    trim_lock: std.atomic.Mutex = .unlocked,
+    trimmed_write_epoch: u64 = 0,
     dense_timed_scan_rotation: bool = false,
     dense_scan_windows: bool = false,
     dense_phase_admission: bool = false,
@@ -1649,6 +1652,7 @@ pub const ResourceManager = struct {
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .post_ingest_reclaim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM"),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
             .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
@@ -1934,9 +1938,11 @@ pub const ResourceManager = struct {
         if (slot.retiring and slot.in_flight == 0) slot.* = .{};
     }
 
+    const ReclaimDebt = struct { total: u64, slice: u64 };
+
     // Callback return values can include logical slice credit. Only ledger
     // deficits establish whether both host and requester admission now fit.
-    fn allocationReclaimDebt(self: *ResourceManager, requester: Slice, additional_bytes: u64) struct { total: u64, slice: u64 } {
+    fn allocationReclaimDebt(self: *ResourceManager, requester: Slice, additional_bytes: u64) ReclaimDebt {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const memory_hard = self.memory.budget.hard_limit_bytes;
@@ -1966,7 +1972,73 @@ pub const ResourceManager = struct {
     /// logical slice relief never substitutes for required host memory relief.
     pub fn reclaimForAllocation(self: *ResourceManager, requester: Slice, additional_bytes: u64) u64 {
         if (additional_bytes == 0) return 0;
-        const targets = self.allocationReclaimDebt(requester, additional_bytes);
+        return self.reclaimToTarget(requester, additional_bytes, null);
+    }
+
+    const trim_step_bytes = 16 * 1024 * 1024;
+
+    /// One manager owns the budgets for all its indexes. Trim retained scratch
+    /// before node caches, only after writes have quiesced, outside DB admission.
+    /// A new write re-arms the pass. Never force an active lease to be returned.
+    pub fn trimAfterIngest(self: *ResourceManager) u64 {
+        if (!self.post_ingest_reclaim) return 0;
+        return self.trimAfterIngestAt(platform_time.monotonicNs());
+    }
+
+    fn trimAfterIngestAt(self: *ResourceManager, now: u64) u64 {
+        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        if (epoch == 0 or now -| epoch < 2 * std.time.ns_per_s or !self.trim_lock.tryLock()) return 0;
+        defer self.trim_lock.unlock();
+        if (self.trimmed_write_epoch >= epoch or self.trimBusy(epoch)) return 0;
+        var freed: u64 = 0;
+        for ([_]Slice{ .dense_search_working_set, .hbc_node_metadata_cache, .lsm_block_table_cache }) |slice| {
+            if (self.trimBusy(epoch)) return freed;
+            lockAtomic(&self.mutex);
+            const state = &self.slices[sliceIndex(slice)];
+            const used = state.used_bytes;
+            const excess = self.idleExcessLocked(slice);
+            self.mutex.unlock();
+            if (excess == 0) continue;
+            const bytes = self.reclaimToTarget(slice, 0, .{ .epoch = epoch, .floor = used -| (trim_step_bytes - freed) });
+            freed +|= bytes;
+            // Reclaimers can free an indivisible object larger than requested.
+            // Continue in a later turn only if this one made progress.
+            if (freed >= trim_step_bytes) return freed;
+        }
+        if (!self.trimBusy(epoch)) self.trimmed_write_epoch = epoch;
+        return freed;
+    }
+
+    fn trimBusy(self: *ResourceManager, epoch: u64) bool {
+        return self.physical_maintenance_stopping.load(.acquire) or
+            self.foreground_write_quiet_until_ns.load(.acquire) != epoch or
+            self.maintenancePressure() != .idle or
+            self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0;
+    }
+
+    const Trim = struct { epoch: u64, floor: u64 };
+
+    // The host ledger is authoritative for aggregate pressure. In particular,
+    // logical slice usage includes mappings which must not be counted twice.
+    fn idleExcessLocked(self: *ResourceManager, slice: Slice) u64 {
+        const state = &self.slices[sliceIndex(slice)];
+        const local = state.budget.soft_limit_bytes;
+        const host = self.memory.budget.soft_limit_bytes;
+        const local_debt = if (local == 0) 0 else state.used_bytes -| local;
+        const host_debt = if (host == 0) 0 else self.memory.used_bytes -| host;
+        return @min(state.used_bytes, @max(local_debt, host_debt));
+    }
+
+    fn reclaimDebt(self: *ResourceManager, requester: Slice, additional_bytes: u64, trim: ?Trim) ReclaimDebt {
+        const guard = trim orelse return self.allocationReclaimDebt(requester, additional_bytes);
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        const excess = @min(self.idleExcessLocked(requester), self.slices[sliceIndex(requester)].used_bytes -| guard.floor);
+        return .{ .total = excess, .slice = excess };
+    }
+
+    fn reclaimToTarget(self: *ResourceManager, requester: Slice, additional_bytes: u64, trim: ?Trim) u64 {
+        const targets = self.reclaimDebt(requester, additional_bytes, trim);
         if (targets.total == 0) return 0;
         var debt = targets;
 
@@ -2000,7 +2072,7 @@ pub const ResourceManager = struct {
                 if (debt.slice != 0) break;
                 if (candidate_slice == requester) continue;
             }
-            if (candidate_slice == requester and
+            if (trim == null and candidate_slice == requester and
                 candidate_slice != .dense_search_working_set and
                 candidate_slice != .hbc_node_metadata_cache and
                 candidate_slice != .relational_preparation_working_set and
@@ -2026,6 +2098,9 @@ pub const ResourceManager = struct {
                 self.reclaimer_mutex.unlock();
 
                 for (0..scan_len) |offset| {
+                    if (trim) |guard| {
+                        if (self.trimBusy(guard.epoch)) break;
+                    }
                     lockAtomic(&self.reclaimer_mutex);
                     const index = (start_cursor + offset) % scan_len;
                     const slot = &self.reclaimers.items[index];
@@ -2043,7 +2118,9 @@ pub const ResourceManager = struct {
                         .weight = slot.weight,
                     };
                     slot.in_flight += 1;
-                    const remaining_target = debt.total;
+                    // New allocations can raise measured debt during a pass.
+                    // A background trim must not chase a moving target.
+                    const remaining_target = if (trim != null) @min(debt.total, targets.total -| reclaimed) else debt.total;
                     if (pass == 0 and remaining_weight > invocation.weight) divided_target = true;
                     const fair_target = if (pass != 0 or remaining_weight <= invocation.weight)
                         remaining_target
@@ -2054,10 +2131,11 @@ pub const ResourceManager = struct {
 
                     reclaimed +|= invocation.reclaim(invocation.context, fair_target);
                     self.releaseReclaimerInvocation(invocation);
-                    debt = self.allocationReclaimDebt(requester, additional_bytes);
+                    if (trim != null and reclaimed >= targets.total) break;
+                    debt = self.reclaimDebt(requester, additional_bytes, trim);
                     if (debt.total == 0) break;
                 }
-                if (debt.total == 0 or reclaimed == before_pass or !divided_target) break;
+                if (debt.total == 0 or reclaimed == before_pass or !divided_target or (trim != null and reclaimed >= targets.total)) break;
             }
             if (debt.total == 0) break;
         }
@@ -6248,6 +6326,83 @@ test "adaptive HBC benefit retains miss cost through all-hit samples" {
     });
     const after = manager.hbc_cache_benefit[@backingInt(HbcCacheClass.vector)].score;
     try std.testing.expect(after >= before);
+}
+
+test "post-ingest trim respects active leases and aggregate soft limits across owners" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        bytes: u64 = 0,
+        pinned: bool = false,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.pinned) return 0;
+            const amount = @min(target, self.bytes);
+            self.manager.observeUsage(.hbc_node_metadata_cache, &self.bytes, self.bytes - amount);
+            return amount;
+        }
+    };
+    var budgets = Options.defaultBudgets();
+    const step = ResourceManager.trim_step_bytes;
+    budgets[sliceIndex(.hbc_node_metadata_cache)] = .{ .soft_limit_bytes = step, .hard_limit_bytes = 4 * step };
+    var manager = ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(std.testing.allocator);
+    var a = Owner{ .manager = &manager, .pinned = true };
+    var b = Owner{ .manager = &manager };
+    const key_a = try manager.registerReclaimer(.hbc_node_metadata_cache, &a, Owner.trim);
+    defer manager.unregisterReclaimer(key_a);
+    const key_b = try manager.registerReclaimer(.hbc_node_metadata_cache, &b, Owner.trim);
+    defer manager.unregisterReclaimer(key_b);
+    manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, step);
+    manager.observeUsage(.hbc_node_metadata_cache, &b.bytes, step + 11);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    var writer = manager.beginForegroundWrite();
+    writer.release();
+    const epoch = manager.foreground_write_quiet_until_ns.load(.acquire);
+    const later = epoch + 3 * std.time.ns_per_s;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(2));
+    writer = manager.beginForegroundWrite();
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(later));
+    writer.release();
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(step, manager.trimAfterIngestAt(later));
+    try std.testing.expectEqual(11, manager.trimAfterIngestAt(later));
+    try std.testing.expectEqual(step, a.bytes);
+    try std.testing.expectEqual(0, b.bytes);
+    manager.observeUsage(.hbc_node_metadata_cache, &b.bytes, 17);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(later));
+    manager.foreground_write_quiet_until_ns.store(2, .release);
+    try std.testing.expectEqual(17, manager.trimAfterIngestAt(later));
+    manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, 0);
+}
+
+test "post-ingest trim follows aggregate debt even below individual soft limits" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        accounted: u64 = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const released = @min(target, self.accounted);
+            self.manager.observeUsage(.lsm_block_table_cache, &self.accounted, self.accounted - released);
+            return released;
+        }
+    };
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 100, .hard_limit_bytes = 150 } });
+    defer manager.deinit(std.testing.allocator);
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimer(.lsm_block_table_cache, &owner, Owner.trim);
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.lsm_block_table_cache, &owner.accounted, 80);
+    var live = try manager.reserve(.dense_apply_working_set, 35);
+    defer live.release();
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    manager.physical_maintenance_stopping.store(false, .release);
+    try std.testing.expectEqual(15, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(65, owner.accounted);
+    try std.testing.expectEqual(100, manager.snapshot().memory.used_bytes);
+    manager.observeUsage(.lsm_block_table_cache, &owner.accounted, 0);
 }
 
 test "foreground admission reclaims cache bytes and retries atomically" {

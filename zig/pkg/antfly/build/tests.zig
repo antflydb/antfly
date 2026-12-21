@@ -4022,6 +4022,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "adaptive HBC benefit retains miss cost through all-hit samples",
         "resource manager apportions reclaim across weighted cache owners",
         "resource manager invokes reclaimers without holding registry mutex",
+        "post-ingest trim",
         "foreground admission reclaims cache bytes and retries atomically",
         "classified batch chooses foreground requester when cache slice is first",
         "resource-managed mapped residency evicts cold segments and preserves hot mappings",
@@ -4209,7 +4210,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, rabitq_tests, "install-passage-rabitq-bench", "Build the scoped HBC precision comparison", "passage-rabitq-bench");
     const passage_page_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "cold reverse ordinal misses", "db dense filter hydration only looks up required hit ordinals", "sorted local passage probes reuse a compressed block within the batch", "flat routed search leaves the unrelated upper tree cold", "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "typed doc values coverage retries a failed", "eight cold proof readers", "contended immutable proof" },
+        .filters = &.{ "native dense constraints", "cold reverse ordinal misses", "db dense filter hydration only looks up required hit ordinals", "sorted local passage probes reuse a compressed block within the batch", "flat routed search leaves the unrelated upper tree cold", "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "typed doc values coverage retries a failed", "eight cold proof readers", "contended immutable proof" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_page_tests, "install-filtered-passage-bench", "Install the filtered passage query reproducer", "filtered-passage-bench");

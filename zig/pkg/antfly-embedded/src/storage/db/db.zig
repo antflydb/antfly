@@ -7408,6 +7408,7 @@ pub const DB = struct {
         };
         const cancellation: ?types.CancellationToken = if (manager) |m| .fromAtomic(&m.physical_maintenance_stopping) else null;
         if (cancellation) |token| try token.check();
+        if (manager) |m| _ = m.trimAfterIngest();
         var replication_mutation = if (self.replicationMutationBarrier()) |barrier|
             if (cancellation) |token| try barrier.acquireSharedChecked(Stop{ .token = token }) else barrier.acquireShared()
         else
@@ -7461,6 +7462,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("runLsmMaintenanceStepBestEffort", .{self});
         if (self.core.index_manager.resource_manager) |manager| {
             if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+            _ = manager.trimAfterIngest();
         }
         // Use the same debt and due-work signals as the admitted path. Idle
         // polls must not advance the replay revision seen by hybrid readers.

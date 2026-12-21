@@ -214,7 +214,6 @@ var hbc_defer_bulk_quantized_rebuild_cache: std.atomic.Value(u8) = .init(0);
 var bench_hbc_metrics_cache: std.atomic.Value(u8) = .init(0);
 var bench_text_metrics_cache: std.atomic.Value(u8) = .init(0);
 var bench_text_profile_cache: std.atomic.Value(u8) = .init(0);
-var bench_memory_attribution_cache: std.atomic.Value(u8) = .init(0);
 var bench_memory_layout_detail_cache: std.atomic.Value(u8) = .init(0);
 var bench_memory_attribution_every_cache: std.atomic.Value(usize) = .init(0);
 var bench_memory_attribution_counter: platform.atomic.Value(u64) = .init(0);
@@ -10737,6 +10736,7 @@ pub const IndexManager = struct {
         batch_segments: usize,
     ) void {
         if (!memoryAttributionSampleDue()) return;
+        hbc_mod.logBenchMemory(self.hbc_cache, self.resource_manager);
 
         const memory = process_memory.snapshot();
         const text_stats = self.snapshotTextMemoryAttributionWithDetail(memoryLayoutDetailEnabled());
@@ -32321,24 +32321,7 @@ pub const IndexManager = struct {
         return enabled;
     }
 
-    fn memoryAttributionEnabled() bool {
-        const cached = bench_memory_attribution_cache.load(.monotonic);
-        if (cached != 0) return cached == 2;
-        if (comptime builtin.os.tag == .freestanding) {
-            bench_memory_attribution_cache.store(1, .monotonic);
-            return false;
-        }
-        const raw_z = getenv("ANTFLY_BENCH_MEMORY_ATTRIBUTION") orelse {
-            bench_memory_attribution_cache.store(1, .monotonic);
-            return false;
-        };
-        const raw = std.mem.span(raw_z);
-        const enabled = !(std.mem.eql(u8, raw, "0") or
-            std.ascii.eqlIgnoreCase(raw, "false") or
-            std.ascii.eqlIgnoreCase(raw, "no"));
-        bench_memory_attribution_cache.store(if (enabled) 2 else 1, .monotonic);
-        return enabled;
-    }
+    const memoryAttributionEnabled = hbc_mod.memoryAttributionEnabled;
 
     fn memoryAttributionSampleDue() bool {
         if (!memoryAttributionEnabled()) return false;
