@@ -78,6 +78,14 @@ pub const Config = struct {
     /// the total elapsed work is still included in backpressure telemetry.
     manual_producer_assistance: bool = false,
     clock: platform_clock.Clock = platform_clock.Clock.real(),
+
+    /// Even at a zero low watermark a nonempty index retains one segment.
+    /// Reserve the remainder for a single producer after repair handoff.
+    pub fn repairSegmentLimit(config: Config) usize {
+        if (!config.enabled or config.max_pending_segments == 0) return std.math.maxInt(usize);
+        const retained = @max(1, @min(config.resume_pending_segments, config.max_pending_segments -| 1));
+        return std.math.cast(usize, retained) orelse std.math.maxInt(usize);
+    }
 };
 
 pub const BackpressureOutcome = enum {
@@ -334,6 +342,7 @@ const PlatformTextMergeRuntime = struct {
     ) !TextMergeRuntime {
         const io = backend_runtime.io();
         if (config.enabled and io == null) return error.MissingBackendRuntimeIo;
+        if (config.enabled and config.max_pending_segments == 1) return error.InvalidTextMergeBackpressureConfig;
         if (config.enabled and
             (config.max_pending_segments != 0 or config.max_pending_bytes != 0) and
             config.backpressure_max_wait_ms == 0)
@@ -371,8 +380,7 @@ const PlatformTextMergeRuntime = struct {
     pub fn producerSegmentReservationLimit(self: *const TextMergeRuntime) usize {
         const high = self.config.max_pending_segments;
         if (!self.config.enabled or high == 0) return std.math.maxInt(usize);
-        const retained_baseline = @min(self.config.resume_pending_segments, high - 1);
-        const limit = high - retained_baseline;
+        const limit = high -| self.config.repairSegmentLimit();
         return std.math.cast(usize, limit) orelse std.math.maxInt(usize);
     }
 

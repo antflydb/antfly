@@ -2501,7 +2501,7 @@ pub const Opened = struct {
                 const index = old.readerIndexForGenerationShard(reader.generation, reader.shard_id) orelse return false;
                 if (old.blocks[index].shared != reuse.after.blocks[i].shared) return false;
                 if (old.shared_catalog) |catalog| if (catalog.membership) |membership| {
-                    @memcpy(dest, membership.words[membership.offsets[index]..membership.offsets[index + 1]]);
+                    membership.copySegment(index, dest);
                     return true;
                 };
                 // This retained block predates the filter. Leave it searchable
@@ -3511,7 +3511,15 @@ pub const Opened = struct {
         return try selected.toOwnedSlice(self.store.alloc);
     }
 
+    fn ownsCatalogExclusively(self: *const Opened) bool {
+        // WAL successors and compaction clones retain the catalog once,
+        // leaving the individual mapping reference counts unchanged.
+        const catalog = self.shared_catalog orelse return true;
+        return catalog.refs.load(.acquire) == 1;
+    }
+
     fn discardShardResidentPages(self: *const Opened, shard: usize, selection: CompactionMerge.Selection) void {
+        if (!self.ownsCatalogExclusively()) return;
         const manifest = self.store.manifest orelse return;
         const start = self.shard_offsets[shard];
         const end = self.shard_offsets[shard + 1];
@@ -10332,6 +10340,14 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
     var filtered = try Store.openWithBlocks(a, disk.storage(), root);
     defer filtered.deinit();
     try filtered.prepareSourceCatalogWithBase(null, true);
+    {
+        var checkpoint = try filtered.clone(a);
+        defer checkpoint.deinit();
+        // Block ownership alone would let compaction evict serving pages.
+        try std.testing.expectEqual(1, checkpoint.blocks[0].shared.refs.load(.acquire));
+        try std.testing.expect(!checkpoint.ownsCatalogExclusively());
+    }
+    try std.testing.expect(filtered.ownsCatalogExclusively());
     const initial = filtered.shared_catalog.?.membership.?;
     try std.testing.expect(initial.mayContain(0, vector_block.keyHash("old")));
     // Count negative probes rather than assuming any particular missing
