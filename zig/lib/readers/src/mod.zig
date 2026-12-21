@@ -470,6 +470,7 @@ pub const Reader = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
+        accepts_detection: bool = false,
         accepts_audio: bool = false,
         accepts_documents: bool = false,
         read: *const fn (ptr: *anyopaque, alloc: Allocator, req: Request) anyerror![]Result,
@@ -477,17 +478,23 @@ pub const Reader = struct {
         deinit: *const fn (ptr: *anyopaque) void,
     };
 
-    pub fn read(self: Reader, alloc: Allocator, req: Request) ![]Result {
+    fn validateInput(self: Reader, req: Request) !void {
+        if (req.task == .detect) {
+            if (!self.vtable.accepts_detection) return error.UnsupportedReaderProvider;
+            if (req.audio != null or req.documents.len != 0 or req.images.len == 0) return error.InvalidDocumentSource;
+        }
         if (req.audio != null and !self.vtable.accepts_audio) return error.UnsupportedAudioInput;
         if (req.audio != null and (req.images.len > 0 or req.documents.len > 0)) return error.InvalidDocumentSource;
         if (req.documents.len > 0 and !self.vtable.accepts_documents) return error.UnsupportedDocumentFormat;
+    }
+
+    pub fn read(self: Reader, alloc: Allocator, req: Request) ![]Result {
+        try self.validateInput(req);
         return try self.vtable.read(self.ptr, alloc, req);
     }
 
     pub fn readReported(self: Reader, alloc: Allocator, req: Request) !BatchResult {
-        if (req.audio != null and !self.vtable.accepts_audio) return error.UnsupportedAudioInput;
-        if (req.audio != null and (req.images.len > 0 or req.documents.len > 0)) return error.InvalidDocumentSource;
-        if (req.documents.len > 0 and !self.vtable.accepts_documents) return error.UnsupportedDocumentFormat;
+        try self.validateInput(req);
         if (self.vtable.read_reported) |reported| return try reported(self.ptr, alloc, req);
         const items = try self.read(alloc, req);
         return .{ .items = items, .execution = .{ .requested_items = items.len, .serial_items = items.len } };
@@ -720,6 +727,7 @@ pub fn readEncodedWithConfigReported(
     request: EncodedRequest,
     options: RemoteOptions,
 ) !BatchResult {
+    if (request.task == .detect and cfg.provider != .antfly) return error.UnsupportedReaderProvider;
     if (cfg.provider == .apple) return apple.readEncoded(alloc, cfg, request, options);
     if (cfg.provider != .antfly) return error.UnsupportedReaderProvider;
     const reader = try AntflyReaderState.init(alloc, http, cfg, options);
@@ -932,7 +940,7 @@ const AntflyReaderState = struct {
         if (cfg.bearer_token orelse cfg.api_key) |token| {
             try state.setBearer(token);
         }
-        return .{ .ptr = state, .vtable = &.{ .accepts_audio = true, .accepts_documents = true, .read = read, .read_reported = readReported, .deinit = deinit } };
+        return .{ .ptr = state, .vtable = &.{ .accepts_detection = true, .accepts_audio = true, .accepts_documents = true, .read = read, .read_reported = readReported, .deinit = deinit } };
     }
 
     pub fn deinit(ptr: *anyopaque) void {
@@ -1054,7 +1062,7 @@ const AntflyReaderState = struct {
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
-        var batch = try decodeReadBatch(alloc, response_body, req.images.len);
+        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task);
         batch.response_body_bytes = response_body.len;
         return batch;
     }
@@ -1141,7 +1149,7 @@ const AntflyReaderState = struct {
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
-        var batch = try decodeReadBatch(alloc, response_body, req.images.len);
+        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task);
         errdefer batch.deinit(alloc);
         batch.response_body_bytes = response_body.len;
         for (batch.items, req.images) |*item, original| {
@@ -1966,6 +1974,39 @@ pub fn documentBatchResult(a: Allocator, json: []const u8) !BatchResult {
     return decodeReadBatch(a, json, null);
 }
 
+fn decodeImageBatch(a: Allocator, json: []const u8, count: usize, task: Task) !BatchResult {
+    if (task == .detect) return decodeCheckedBatch(a, json, count, checkDetection);
+    return decodeReadBatch(a, json, count);
+}
+
+// Before decoding into Result, distinguish explicit empty evidence from a
+// peer that omitted detection entirely. Keep incomplete items for the caller.
+fn checkDetection(_: Allocator, row: std.json.Value, text: []const u8) !void {
+    const regions = row.object.get("regions") orelse return error.InvalidReadResultCount;
+    if (text.len != 0 or regions != .array or regions.array.items.len > 1024) return error.InvalidReadResultCount;
+}
+
+test "remote detection requires explicit evidence only for successful detector items" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"object":"list","model":"reader","data":[{"object":"read","index":0,"text":""
+    ;
+    const suffix =
+        \\}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+    ;
+    inline for (.{ "", ",\"regions\":null", ",\"regions\":{}" }) |field| {
+        try std.testing.expectError(error.InvalidReadResultCount, decodeImageBatch(a, prefix ++ field ++ suffix, 1, .detect));
+    }
+    var empty = try decodeImageBatch(a, prefix ++ ",\"regions\":[]" ++ suffix, 1, .detect);
+    defer empty.deinit(a);
+    try std.testing.expectEqual(0, empty.items[0].regions.len);
+    var incomplete = try decodeImageBatch(a, prefix ++ ",\"status\":\"unresolved\"" ++ suffix, 1, .detect);
+    defer incomplete.deinit(a);
+    try std.testing.expectError(error.DocumentUnresolved, requireComplete(incomplete.items));
+    var legacy = try decodeImageBatch(a, prefix ++ suffix, 1, .read);
+    defer legacy.deinit(a);
+}
+
 /// Lossless, shared URI/attachment/document decoder. Image requests enforce
 /// their exact indexed cardinality; document requests retain page order.
 fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !BatchResult {
@@ -2513,4 +2554,15 @@ test "reader task detection transports typed regions and preserves response owne
     try std.testing.expect(regions[0].polygon.?.ptr != batch.items[0].regions[0].polygon.?.ptr);
     try std.testing.expectEqual([2]f64{ 31, 40 }, regions[0].polygon.?[2]);
     try std.testing.expect(regions[0].label.?.ptr != batch.items[0].regions[0].label.?.ptr);
+}
+
+test "detection cannot fall through to transcription or a document provider" {
+    const a = std.testing.allocator;
+    var http = httpx.Client.init(a, std.testing.io);
+    defer http.deinit();
+    const reader = try initReader(a, &http, .{ .provider = .antfly, .model = "detector", .api_url = "http://localhost" });
+    defer reader.deinit();
+    try std.testing.expectError(error.InvalidDocumentSource, reader.readReported(a, .{ .task = .detect, .audio = "audio" }));
+    try std.testing.expectError(error.InvalidDocumentSource, reader.read(a, .{ .task = .detect }));
+    try std.testing.expectError(error.UnsupportedReaderProvider, readEncodedWithConfigReported(a, &http, .{ .provider = .apple }, .{ .task = .detect, .images = &.{} }, .{}));
 }
