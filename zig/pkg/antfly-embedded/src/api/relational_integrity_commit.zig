@@ -2541,6 +2541,7 @@ pub fn prepareWithCoverageControlled(alloc: Allocator, source: reads.TableReadSo
 /// the distributed commit call itself. Preserve that distinction at the API.
 pub fn preparationError(err: anyerror) anyerror {
     return switch (err) {
+        error.ReadUnavailable,
         error.ReadIndexTimeout,
         error.CatalogRoutingSnapshotTimeout,
         error.CatalogRoutingUnavailable,
@@ -2577,7 +2578,7 @@ fn prepareWithCoverageOnce(alloc: Allocator, source: reads.TableReadSource, meta
 }
 
 test "distributed txn integrity preparation read barrier failure is precommit unavailability" {
-    inline for (.{ error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.MetadataSnapshotHeadMismatch, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
+    inline for (.{ error.ReadUnavailable, error.ReadIndexTimeout, error.CatalogRoutingSnapshotTimeout, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.MetadataSnapshotHeadMismatch, error.Timeout, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.DistributedQueryUnavailable, error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress, error.ConcurrencyUnavailable, error.ResourceTemporarilyUnavailable }) |err| {
         try std.testing.expectEqual(error.IntegrityCatalogUnavailable, preparationError(err));
     }
     try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, preparationError(error.DeadlineExceeded));

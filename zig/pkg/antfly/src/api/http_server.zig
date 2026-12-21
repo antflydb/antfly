@@ -18217,6 +18217,9 @@ pub const ApiHttpServer = struct {
             error.HASyncCommitWaitMissingContext,
             error.HASyncCommitWaitStandbyNotInPolicy,
             => return error.HAWriteDurabilityPending,
+            // A failed strong read during commit can follow dispatch.
+            // Only PreDecisionReadUnavailable proves non-admission.
+            error.ReadUnavailable,
             error.RaftBatchWriteOutcomeUnknown,
             error.DeadlineExceeded,
             error.Canceled,
@@ -49392,7 +49395,9 @@ test "api http server routes table batches through the batch commit hook" {
     try std.testing.expectEqual(@as(usize, 0), writes.transaction_calls);
     try std.testing.expectEqual(@as(usize, 0), writes.batch_calls);
 
-    const unknown_causes = [_]anyerror{ error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
+    // The same failed barrier has a different contract before dispatch.
+    try std.testing.expectEqual(error.PreDecisionReadUnavailable, ApiHttpServer.precommitIntegrityPreparationError(error.ReadUnavailable));
+    const unknown_causes = [_]anyerror{ error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
         const calls_before = writes.batch_commit_calls;
