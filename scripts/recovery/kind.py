@@ -237,6 +237,8 @@ def _count(row, field, expected):
 LITE_REJECTIONS = {
     "old_key_on_successor": "Unavailable",
     "new_key_on_original": "Unavailable",
+    "wrong_rekey_pin": "BackupArtifactIntegrityMismatch",
+    "stale_restore_pin": "SourceFileChanged",
     "torn_successor": "EndOfStream",
     "archive_key_on_destination": "Unavailable",
     "no_destination_key": "LiteFileKeyRequired",

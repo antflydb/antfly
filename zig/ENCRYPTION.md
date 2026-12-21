@@ -14203,13 +14203,18 @@ exit with code 1, emit no data and report `LiteFileKeyRequired`. A missing
 file, unrelated error or failed process cannot establish key enforcement.
 
 The kind Lite receipt includes both authenticated archive descriptors
-and records five rejection checks. Offline replay requires different
-stream IDs and ciphertext digests. It checks both directions of the key
-swap, rejection of a torn successor archive and rejection of the wrong
-or missing destination key. Regenerate older kind Lite receipts that
-lack these fields. Linux arm64 binary `9dfb7c70c826` passed the expanded
-drill and offline receipt replay in a disposable single-node kind cluster.
-This exercises pod and volume replacement on one host.
+and seven rejection checks. A wrong source digest must prevent the
+rotation pod from publishing a successor. The recovery pod must reject
+the successor when given the original digest, then restore it with the
+verified successor digest. The other checks cover both directions of
+the key swap, a torn successor and the wrong or missing destination key.
+Offline replay requires different stream IDs and ciphertext digests
+and checks the exact rejection diagnostics. Regenerate earlier receipts
+that omit these checks.
+
+The stripped Linux arm64 Debug binary `c5076a2202f5` passed the four-pod
+drill and offline receipt replay on a disposable single-node kind cluster.
+This verifies pod and volume replacement on one host.
 
 The kind report hashes the complete canonical JSON source for
 `document_sha256`. Older kind reports

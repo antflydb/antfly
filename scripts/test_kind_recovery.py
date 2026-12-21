@@ -85,6 +85,8 @@ def lite_report():
         rejections={
             "old_key_on_successor": "Unavailable",
             "new_key_on_original": "Unavailable",
+            "wrong_rekey_pin": "BackupArtifactIntegrityMismatch",
+            "stale_restore_pin": "SourceFileChanged",
             "torn_successor": "EndOfStream",
             "archive_key_on_destination": "Unavailable",
             "no_destination_key": "LiteFileKeyRequired",
@@ -109,6 +111,8 @@ def lite_report():
         (None, "rejections", {}),
         ("rejections", "no_destination_key", "FileNotFound"),
         ("rejections", "torn_successor", "Unavailable"),
+        ("rejections", "wrong_rekey_pin", "Unavailable"),
+        ("rejections", "stale_restore_pin", "Unavailable"),
         ("original_archive", "sha256", "b" * 64),
         ("original_archive", "key_dependency", {}),
         ("original_archive", "wrapping_key_id", "replacement"),

@@ -213,8 +213,7 @@ def drill(kubeconfig, cluster, image):
             start("rotate", {"vault": False}, ["original", "replacement"]) == binary,
             "binary changed",
         )
-        run(
-            "rotate",
+        rekey = (
             "--no-agent",
             "backup",
             "rekey",
@@ -227,6 +226,9 @@ def drill(kubeconfig, cluster, image):
             "--new-keyring",
             key("replacement"),
         )
+        denied("rotate", "wrong_rekey_pin", *rekey, "--source-sha256", "0" * 64)
+        kubectl("exec", "rotate", "--", "test", "!", "-e", rotated)
+        run("rotate", *rekey, "--source-sha256", before["sha256"])
         after = verify("rotate", rotated, "replacement")
         require(
             before["stream_id"] != after["stream_id"]
@@ -287,17 +289,18 @@ def drill(kubeconfig, cluster, image):
             "sh",
             rotated,
         )
-        for invalid, control in (
-            (original, "new_key_on_original"),
-            ("torn.afe", "torn_successor"),
+        for invalid, control, flags in (
+            (original, "new_key_on_original", ()),
+            ("torn.afe", "torn_successor", ()),
+            (rotated, "stale_restore_pin", ("--source-sha256", before["sha256"])),
         ):
-            denied("restore", control, *restore_args(invalid))
+            denied("restore", control, *restore_args(invalid), *flags)
             kubectl("exec", "restore", "--", "test", "!", "-e", target)
             require(
                 not kubectl("exec", "restore", "--", "ls", "-A", "staging"),
                 "failed restore left staged content",
             )
-        run("restore", *restore_args(rotated))
+        run("restore", *restore_args(rotated), "--source-sha256", after["sha256"])
         kubectl("exec", "restore", "--", "rmdir", "staging")
         denied(
             "restore",
