@@ -1689,10 +1689,10 @@ pub const PendingGc = struct {
                 const handles = selected.plan.input_handles orelse return true;
                 if (self.refreshed == handles.len) return true;
                 const old = handles[self.refreshed];
-                const run = self.directory.?.byId(old.run.id) orelse return error.CompactionPlanningStale;
-                const rank = self.directory.?.rankOf(run).?;
+                const refreshed = self.directory.?.handleById(old.run.id) orelse return error.CompactionPlanningStale;
+                const rank = self.directory.?.resolve(refreshed) orelse return error.CompactionPlanningStale;
                 @constCast(selected.plan.run_indices.?)[self.refreshed] = rank;
-                @constCast(handles)[self.refreshed] = self.directory.?.at(rank).retain();
+                @constCast(handles)[self.refreshed] = refreshed.retain();
                 old.release(backend.allocator);
                 self.refreshed += 1;
             }
@@ -1760,14 +1760,15 @@ pub const PendingGc = struct {
                 result.reservation = progress.output_reservation;
                 progress.output_reservation = null;
             } else if (self.job.split) {
+                const anchor = self.job.anchor;
+                const rank = self.directory.resolve(anchor) orelse return error.CompactionPlanningStale;
                 if (self.job.output_manager) |manager| result.reservation = try manager.reserve(.lsm_table_builder_working_set, @sizeOf(Directory.Handle) + @sizeOf(usize));
                 errdefer if (result.reservation) |*lease| lease.release();
                 const handles = try allocator.alloc(Directory.Handle, 1);
                 errdefer allocator.free(handles);
                 const indices = try allocator.alloc(usize, 1);
-                const anchor = self.job.anchor;
                 handles[0] = anchor.retain();
-                indices[0] = self.directory.rankOf(anchor.run).?;
+                indices[0] = rank;
                 result.plan = .{ .source_level = anchor.run.level, .source_start = 0, .source_len = 1, .target_start = 1, .target_len = 0, .output_level = anchor.run.level, .run_indices = indices, .input_handles = handles, .split_gc = true };
             }
             result.gc_objective_handles = component.handles;
@@ -2466,13 +2467,15 @@ fn directoryClosure(allocator: std.mem.Allocator, directory: *const Directory, s
         var cursor = directory.readCursor();
         var selected: usize = 0;
         while (cursor.next()) |handle| {
-            if (handle.run.id != handles.items[selected].run.id) continue;
+            if (handle.revision != handles.items[selected].revision) continue;
             indices[selected] = cursor.rank - 1;
             selected += 1;
             if (selected == handles.items.len) break;
         }
-        std.debug.assert(selected == handles.items.len);
-    } else for (handles.items, indices) |handle, *index| index.* = directory.rankOf(handle.run).?;
+        if (selected != handles.items.len) return error.CompactionPlanningStale;
+    } else for (handles.items, indices) |handle, *index| {
+        index.* = directory.resolve(handle) orelse return error.CompactionPlanningStale;
+    }
     const owned = try handles.toOwnedSlice(allocator);
     for (owned) |handle| _ = handle.retain();
     var plan = CompactionPlan{ .source_level = anchor.run.level, .source_start = 0, .source_len = source_len, .target_start = source_len, .target_len = owned.len - source_len, .output_level = anchor.run.level +| 1, .run_indices = indices, .input_handles = owned, .partition_key = wholeKeyspace };
@@ -2485,6 +2488,45 @@ fn directoryClosure(allocator: std.mem.Allocator, directory: *const Directory, s
         plan.tombstone_gc = true;
     }
     return .{ .plan = plan };
+}
+
+test "directory closure rejects missing and replaced overlap revisions in both rank paths" {
+    const Fixture = struct {
+        allocator: std.mem.Allocator,
+        pub fn retainRunSnapshotRef(_: *@This(), _: *Run) !void {}
+        pub fn releaseRunSnapshotRef(_: *@This(), _: *Run) void {}
+        fn put(self: *@This(), directory: *Directory, id: u64, level: u32) !void {
+            try directory.put(self, .{ .id = id, .level = level, .size_bytes = 1, .path = @constCast("closure.sst"), .smallest_namespace_name = null, .smallest_key = @constCast("a"), .largest_namespace_name = null, .largest_key = @constCast("z"), .entry_count = 1, .bloom_filter = null, .state = null });
+        }
+    };
+    const allocator = std.testing.allocator;
+    var fixture = Fixture{ .allocator = allocator };
+    for ([_]usize{ 0, 8 }) |padding| {
+        for ([_]bool{ false, true }) |replace| {
+            const directory = try Directory.create(allocator);
+            defer directory.destroy(allocator);
+            try fixture.put(directory, 1, 0);
+            try fixture.put(directory, 2, 1);
+            for (0..padding) |i| try fixture.put(directory, 3 + i, 2);
+            const old = try directory.fork(allocator);
+            defer old.destroy(allocator);
+            if (replace) {
+                try fixture.put(directory, 2, 1);
+            } else {
+                try directory.remove(allocator, directory.byId(2).?);
+            }
+            // Fault injection: discovery still sees the old overlap, while
+            // the read tree either lacks it or holds a different revision.
+            std.mem.swap(@TypeOf(directory.bounds), &directory.bounds, &old.bounds);
+            const seeds = [_]Directory.Handle{directory.at(0)};
+            var budget: DirectoryPlanningBudget = .{};
+            try std.testing.expectError(error.CompactionPlanningStale, directoryClosure(allocator, directory, &seeds, 0, &budget));
+            var job = try ClosureJob.init(allocator, directory, &seeds, 0, false);
+            defer job.deinit(allocator);
+            try std.testing.expectError(error.CompactionPlanningStale, job.step(allocator, 1024));
+            try std.testing.expectEqual(@as(usize, 1), job.emitted);
+        }
+    }
 }
 
 fn selectDirectoryPlan(backend: anytype, l0_limit: usize, l0_only: bool, max_bytes: u64, allow_oversized: bool, stats: *CompactionSelectionStats) !?SelectedPlan {
@@ -7222,7 +7264,11 @@ pub fn reconcileTombstonesStep(backend: anytype) anyerror!bool {
     if (backend.pending_tombstone_reconcile == null) {
         const handle = directory.nextUnknownTombstone(backend.tombstone_reconcile_after_rank) orelse
             directory.nextUnknownTombstone(0) orelse return false;
-        backend.tombstone_reconcile_after_rank = directory.rankOf(handle.run).? + 1;
+        const rank = directory.resolve(handle) orelse {
+            zig017_return_error = error.CompactionPlanningStale;
+            return error.CompactionPlanningStale;
+        };
+        backend.tombstone_reconcile_after_rank = rank + 1;
         backend.pending_tombstone_reconcile = (PendingTombstoneReconcile.create(backend, handle) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
