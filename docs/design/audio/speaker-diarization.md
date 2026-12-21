@@ -146,7 +146,7 @@ Configured in `zig/lib/transcribing/src/mod.zig`:
 | OpenAI | Rejected (`whisper-1`); `gpt-4o-transcribe-diarize` is not supported. |
 | Cloudflare | Rejected. |
 | Apple | Rejected. |
-| antfly (remote Antfly inference) | Passes the flag through. |
+| antfly (remote Antfly Inference) | Passes the flag through. |
 
 ### Gap coverage
 

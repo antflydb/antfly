@@ -69,6 +69,52 @@ class NativeArchivesTests(unittest.TestCase):
                 else:
                     verify(root, platform, ["embedded"])
 
+    def test_runtime_archives_exclude_both_grep_names_and_support_files(self):
+        platform = {
+            "archive_os": "Linux",
+            "archive_arch": "arm64",
+            "archive_suffix": "_gnu",
+        }
+        header = b"\x7fELF\x02\x01" + bytes(12) + (183).to_bytes(2, "little")
+        for product in ("server", "embedded"):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                prefix = "antfly" if product == "server" else "antfly-embedded"
+                path = root / f"{prefix}_test_Linux_arm64_gnu.tar.gz"
+                names = [
+                    "lib/libantfly.so",
+                    "include/antfly.h",
+                    "lib/pkgconfig/libantfly.pc",
+                    "README.md",
+                    "LICENSE",
+                    "THIRD_PARTY_NOTICES.md",
+                ]
+                if product == "server":
+                    names.append("antfly")
+                for extra in (
+                    None,
+                    "grepaf",
+                    "antfly-grep",
+                    "bin/antfly-grep",
+                    "completions/grepaf.bash",
+                    "share/antfly-grep/schema/file.json",
+                    "share/man/man1/grepaf.1",
+                ):
+                    with self.subTest(product=product, extra=extra):
+                        with tarfile.open(path, "w:gz") as archive:
+                            for name in names + ([extra] if extra else []):
+                                member = tarfile.TarInfo("./" + name)
+                                member.mode = 0o755
+                                member.size = len(header)
+                                archive.addfile(member, io.BytesIO(header))
+                        if extra:
+                            with self.assertRaisesRegex(
+                                ValueError, "independent grep asset"
+                            ):
+                                verify(root, platform, [product])
+                        else:
+                            verify(root, platform, [product])
+
     def test_apple_enabled_darwin_archive_requires_a_valid_bridge(self):
         platform = {
             "archive_os": "Darwin",
@@ -115,7 +161,7 @@ class NativeArchivesTests(unittest.TestCase):
             "archive_arch": "arm64",
             "archive_suffix": "",
         }
-        limit = 96 * 1024**2
+        limit = 104 * 1024**2
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "antfly-embedded_test_Darwin_arm64.tar.gz"
@@ -136,9 +182,9 @@ class NativeArchivesTests(unittest.TestCase):
                     member.size = len(header)
                     member.mode = 0o755
                     archive.addfile(member, io.BytesIO(header))
-            for size in (94765184, limit - 1, limit, limit + 1):
+            for size in (94_765_184, 100_846_416, limit - 1, limit, limit + 1):
                 with self.subTest(size=size), tarfile.open(path) as archive:
-                    # Include RC.13's measured size and the exact budget boundary
+                    # Exercise both measured RC sizes and the exact budget boundary
                     # without allocating a full library payload.
                     members = archive.getmembers()
                     members[0].size = size
@@ -156,6 +202,6 @@ class NativeArchivesTests(unittest.TestCase):
                             verify(root, platform, ["embedded"])
                         else:
                             with self.assertRaisesRegex(
-                                ValueError, f"{size} bytes.*96MiB"
+                                ValueError, f"{size} bytes.*104MiB"
                             ):
                                 verify(root, platform, ["embedded"])

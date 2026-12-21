@@ -486,7 +486,7 @@ or query-cache records, and credentialed requests do not follow redirects.
 
 Set `scan_only: true` on a table when an adapter projects the grep document after reading the underlying table. The CLI then evaluates its pattern locally over ordered pages and still applies configured permission and scope filters.
 
-Exact searches request `Prefer: retained-snapshot`. Standalone Lite captures a bounded, expiring local checkpoint on this request. Ordinary ordered first pages on Lite continue to use live reads. Older Lite servers report that retained reads are unavailable. The server release archive includes the matching grep executable.
+Exact searches request `Prefer: retained-snapshot`. Standalone Lite captures a bounded, expiring local checkpoint on this request. Ordinary ordered first pages on Lite continue to use live reads. Older Lite servers report that retained reads are unavailable.
 
 Exact searches enumerate projected documents in stable ID order and replay
 `remote_snapshot` with each typed `_sort` cursor. Missing, changed or expired
@@ -940,7 +940,7 @@ python3 ../scripts/packaging/package_grep_release.py --binary zig-out/bin/grepaf
 
 The archive includes the executable, its SHA-256 manifest, Apache license,
 third-party notices, all four shell completion files, a man page, connection and
-document schemas, and compatibility documentation. The server archive includes the executable.
+document schemas, and compatibility documentation. Install grepaf from its own release.
 Cross-target archives copy generated tooling without executing the target binary. CLI regression tests compare every generated asset with the
 current CLI output. Regenerate `generated/` using `--generate` after flag changes.
 The server E2E artifact includes grep so real-server tests use the same checkout.

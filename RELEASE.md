@@ -51,6 +51,8 @@ workflow `rust-sdk-release.yml`, environment `crates-io` before publication.
 `grepaf/vX.Y.Z` for stable versions and
 `grepaf/vX.Y.Z-{alpha,beta,rc}.N` for prereleases. These tags publish the
 standalone CLI independently of the Antfly server and embedded library.
+The runtime archives exclude both `grepaf` and its former name `antfly-grep`,
+including their standalone completions, manuals and schemas.
 Previously published prereleases keep their original tags and archive names.
 
 To request a release after these workflows have merged to `main`:
@@ -577,6 +579,20 @@ a local convenience.
   container-identity record and release objects.
 
 ## Release qualification before tagging
+
+For build contract 7, qualification and release use the archive builder and
+verifier from the pinned controller. The source checkout supplies the code,
+build helpers, Apple bridge, assets, licenses and commit timestamp. Older
+contracts keep their versioned builders. The Darwin server and embedded
+archives each require a `libantfly.dylib` strictly smaller than 104 MiB.
+Check the uploaded linker maps before changing that budget.
+
+If a build fails before the release ledger is sealed and the fix affects
+only controller packaging, merge the fix on `main` and re-run the original
+**Release request** for the unchanged tag. Its completion triggers a new
+**Release build** using the current controller and rebuilds every target.
+Retrying a job in the old build keeps the old controller. Once a ledger
+exists, use the exact-ledger recovery procedure.
 
 Select `ci:linux-release` and/or `ci:darwin-release` on a PR, then use the
 normal `/ci run <sha>` approval. The trusted controller and suite wiring must
