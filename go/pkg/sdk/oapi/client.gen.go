@@ -35,6 +35,7 @@ import (
 
 	stdjson "encoding/json"
 
+	"github.com/antflydb/antfly/go/pkg/sdk/internal/hybridtls"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/oapi-codegen/runtime"
 )
@@ -65749,8 +65750,8 @@ func NewClient(server string, opts ...ClientOption) (*Client, error) {
 		client.Server += "/"
 	}
 	// create httpClient, if not already present
-	if client.Client == nil {
-		client.Client = &http.Client{}
+	if h, ok := client.Client.(*http.Client); client.Client == nil || (ok && h == nil) {
+		client.Client = hybridtls.DefaultClient()
 	}
 	return &client, nil
 }

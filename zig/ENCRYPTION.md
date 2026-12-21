@@ -3955,8 +3955,12 @@ uv run --project zig/e2e/antfly pytest -q \
   zig/e2e/antfly/test_post_quantum_ingress.py
 ```
 
-Go applications can use `sdk.NewHybridTLSHTTPClient` to require
-X25519MLKEM768 or SecP384r1MLKEM1024 on HTTP API links. Use
+The Go SDK requires TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024
+for SDK-owned HTTPS connections. The generated database, admin and query
+clients share this default with inference, request admission and tenant
+failover. Callers providing a transport own its TLS policy. Explicit HTTP
+URLs still use plaintext. Use `sdk.NewHybridTLSHTTPClient` to require
+HTTPS for the initial request as well as redirects. Use
 `sdk.NewMLKEM1024TLSHTTPClient` to require the latter group. This includes
 both database and inference endpoints when the consolidated SDK shares
 the transport. Qualification of each deployment includes its other
@@ -3964,6 +3968,15 @@ SDK runtimes, internal API links, and certificate chains. Record the
 actual group on each endpoint and require a classical-only handshake
 to fail before enabling the policy in production.
 [Go SDK](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [CLI TLS policy](../docs/reference/cli-packaging.md#connecting-to-the-antfly-api) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [NIST ML-KEM](https://csrc.nist.gov/pubs/fips/203/final)
+
+Local Go tests check the offered groups on the wire with and without
+admission. The tenant test switches between two trusted loopback origins,
+one per hybrid group, and checks exact tenant results in both directions.
+A third origin with a trusted certificate and only classical X25519
+receives no HTTP request. Run these checks from `go/pkg/sdk` with
+`go test -count=1 -run 'DefaultClientHello|TenantReaderHybridOrigins|HybridTLS|MLKEM1024' .`.
+The deployed probe still needs two trusted origins and an isolated fixture.
+[Deployment procedure](../docs/reference/auth.md#checking-deployed-search-endpoints)
 
 Hybrid key establishment protects session confidentiality. For
 post-quantum server authentication, supply a PEM with an ML-DSA-87 leaf

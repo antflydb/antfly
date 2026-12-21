@@ -35,10 +35,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"net"
 	"net/http"
-	"slices"
-	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/internal/hybridtls"
 )
 
 // NewHybridTLSHTTPClient returns an HTTP client that requires HTTPS and hybrid
@@ -46,7 +45,7 @@ import (
 // A nil rootCAs uses the system certificate roots. The caller owns the returned
 // client and can call CloseIdleConnections when it is no longer needed.
 func NewHybridTLSHTTPClient(rootCAs *x509.CertPool) *http.Client {
-	return newHybridTLSHTTPClient(rootCAs, []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}, nil)
+	return newHybridTLSHTTPClient(rootCAs, nil, nil)
 }
 
 // NewMLKEM1024TLSHTTPClient returns an HTTP client that requires HTTPS,
@@ -59,29 +58,11 @@ func NewMLKEM1024TLSHTTPClient(rootCAs *x509.CertPool) *http.Client {
 }
 
 func newHybridTLSHTTPClient(rootCAs *x509.CertPool, groups []tls.CurveID, verifyPeer func(tls.ConnectionState) error) *http.Client {
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		TLSClientConfig: &tls.Config{
-			RootCAs:          rootCAs,
-			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: slices.Clone(groups),
-			VerifyConnection: func(state tls.ConnectionState) error {
-				if !slices.Contains(groups, state.CurveID) {
-					return errors.New("antfly hybrid TLS requires an allowed ML-KEM key exchange")
-				}
-				if verifyPeer != nil {
-					return verifyPeer(state)
-				}
-				return nil
-			},
-		},
-	}
+	transport := hybridtls.NewTransport(&tls.Config{
+		RootCAs:          rootCAs,
+		CurvePreferences: groups,
+		VerifyConnection: verifyPeer,
+	})
 	return &http.Client{Transport: &hybridTLSTransport{Transport: transport}}
 }
 

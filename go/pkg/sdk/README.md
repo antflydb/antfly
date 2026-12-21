@@ -24,11 +24,16 @@ go get github.com/antflydb/antfly/go/pkg/sdk
 
 ## Require hybrid post-quantum TLS
 
-Use `NewHybridTLSHTTPClient` when the API endpoint must negotiate
-X25519MLKEM768 or SecP384r1MLKEM1024. The client requires HTTPS and
-TLS 1.3, verifies the endpoint certificate and hostname, and refuses
-plaintext redirects. Pass a trusted certificate pool for a private CA
-or `nil` to use the system roots.
+SDK-owned HTTPS connections require TLS 1.3 and either X25519MLKEM768 or
+SecP384r1MLKEM1024. This applies to the generated clients, database,
+inference, admin, tenant reader and model downloads. A classical-only
+endpoint fails before receiving an HTTP request. Verify every TLS terminator
+before upgrading. Explicit `http://` URLs remain plaintext. A caller-supplied
+HTTP client or transport controls its own TLS policy.
+
+Use `NewHybridTLSHTTPClient` to require HTTPS even for the initial URL.
+It verifies the certificate and hostname, and refuses plaintext redirects.
+Pass a trusted certificate pool for a private CA or `nil` for system roots.
 
 ```go
 httpClient := sdk.NewHybridTLSHTTPClient(nil)

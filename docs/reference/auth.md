@@ -1776,8 +1776,11 @@ Dense or high-dimensional collections can hit memory limits first. The
 original `SEARCH TENANT` command retains its 4,095-row limit.
 
 Use `sdk.NewTenantReader` with distinct trusted HTTPS origins in the
-same cluster, one bearer credential and a per-host timeout. Its two
-search methods retry a failed connection or retryable service error
+same cluster, one bearer credential and a per-host timeout. A nil transport
+requires TLS 1.3 and hybrid ML-KEM key exchange on every attempt. If you
+supply a transport, you control its TLS policy and connection lifetime.
+The tenant indexer and the authorizer's upstream HTTPS connection use
+the same hybrid requirement. Both reader search methods retry a failed connection or retryable service error
 on the next endpoint. They do not replay writes, authorization denials
 or quota errors. Redirects are disabled. Failover can observe newer data
 or a newer grant. Each host independently authorizes the new attempt.
@@ -2456,7 +2459,8 @@ deployment separately to establish capacity and host fault tolerance.
 
 #### Checking deployed search endpoints
 
-To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
+The probe requires hybrid TLS on both origins and verifies certificates
+against system roots. To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
 to a test reader's bearer credential. Only supply trusted endpoints of
 the same cluster. Save a reference from an isolated dataset as
 `reference.json`. For the single-contribution example above, use

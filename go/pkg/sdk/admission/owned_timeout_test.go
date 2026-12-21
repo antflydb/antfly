@@ -17,7 +17,9 @@ package admission
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -39,9 +41,6 @@ func TestOwnedOperationDeadlineAndBodyLifetime(t *testing.T) {
 				observed = request.Context()
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("body"))}, nil
 			})
-			previous := http.DefaultTransport
-			http.DefaultTransport = transport
-			defer func() { http.DefaultTransport = previous }()
 			var next Doer
 			if mode == "typed_nil" {
 				next = (*http.Client)(nil)
@@ -53,6 +52,10 @@ func TestOwnedOperationDeadlineAndBodyLifetime(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
+			// Substitute only the final network hop after creating the owned pool.
+			if mode != "borrowed" {
+				client.next.(*http.Client).Transport = transport
+			}
 			ctx := context.Background()
 			var original time.Time
 			if mode == "shorter_caller" || mode == "longer_caller" {
@@ -105,5 +108,27 @@ func TestOwnedOperationDeadlineAndBodyLifetime(t *testing.T) {
 				t.Fatal("body close canceled the caller context")
 			}
 		})
+	}
+}
+
+func TestOwnedTransportRequiresVerifiedHybridTLS(t *testing.T) {
+	for _, transport := range []*http.Transport{
+		{DialTLS: func(string, string) (net.Conn, error) { panic("unexpected dial") }},
+		{DialTLSContext: func(context.Context, string, string) (net.Conn, error) { panic("unexpected dial") }},
+		{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+	} {
+		if _, err := WithOwnedTransport(transport, nil); err == nil {
+			t.Fatal("accepted incompatible TLS policy")
+		}
+	}
+	cfg := &tls.Config{CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024}}
+	c, err := WithOwnedTransport(&http.Transport{TLSClientConfig: cfg}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	owned := c.next.(*http.Client).Transport.(*http.Transport).TLSClientConfig
+	if cfg.MinVersion != 0 || owned.MinVersion != tls.VersionTLS13 || len(owned.CurvePreferences) != 1 || owned.CurvePreferences[0] != tls.SecP384r1MLKEM1024 {
+		t.Fatal("changed caller settings or broadened the group policy")
 	}
 }
