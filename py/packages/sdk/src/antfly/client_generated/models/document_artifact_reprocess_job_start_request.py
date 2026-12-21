@@ -27,9 +27,11 @@ class DocumentArtifactReprocessJobStartRequest:
         selection (DocumentArtifactReprocessJobStartRequestSelection | Unset): all explicitly regenerates selected
             source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction
             artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped.
-            needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds
-            reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify
-            inference completion. Default: DocumentArtifactReprocessJobStartRequestSelection.ALL.
+            needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests
+            republishes completed PDF pages without inference after verifying the original PDF digest and all stored page
+            identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair.
+            Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion. Default:
+            DocumentArtifactReprocessJobStartRequestSelection.ALL.
         from_key (str | Unset): Exclusive lower bound source document key. Default: ''.
         to_key (str | Unset): Inclusive upper bound source document key, or empty for the end of the table/range.
             Default: ''.

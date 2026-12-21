@@ -421,8 +421,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_httpx_json_test_step = b.step("lib-httpx-json-test", "Run standalone lib/httpx JSON helper tests");
     lib_httpx_json_test_step.dependOn(&run_httpx_json_tests.step);
 
-    // HTTPX includes std.testing.fuzz cases. Zig's native runner supplies
-    // the corpus pass for ordinary unit tests as well as the fuzz entry point.
+    // The HTTP protocol corpus uses std.testing.fuzz, which needs Zig's default runner.
     const httpx_tests = b.addTest(.{
         .root_module = httpx_mod,
         .filters = selectTestFilters(b, &.{}),
@@ -932,6 +931,15 @@ pub fn create(b: *std.Build) ?Artifacts {
         .link_libc = link_libc,
     }) }));
     error_identity_step.dependOn(&error_status_run.step);
+    const storage_status_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("pkg/antfly-embedded/src/runtime_failure_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    error_identity_step.dependOn(&b.addRunArtifact(storage_status_tests).step);
     const provider_failure_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod.import_table.get("antfly_inference_provider_failure").?,

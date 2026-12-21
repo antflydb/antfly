@@ -98,7 +98,7 @@ recognition, English, and no language correction. Inputs can be HTTP(S) URLs or
 inline `data:image/...;base64,...` URIs; local file URLs are blocked.
 
 Plain-text output contains the recognized lines. With `content_type:
-"application/json"`, the reader returns its result array with `regions_json`:
+"application/json"`, the reader returns typed `regions` with
 text, confidence, and bounding boxes in image pixels from the top left.
 
 Vision recognizes text; it does not rebuild tables or multi-column layouts, and

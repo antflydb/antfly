@@ -7,6 +7,7 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.inference_read_request_cache_dtype import InferenceReadRequestCacheDtype
+from ..models.inference_read_request_task import InferenceReadRequestTask
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -26,6 +27,11 @@ class InferenceReadRequest:
         Attributes:
             model (str): Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR
                 storage remains models_dir/transcribers/. Example: lightonai/LightOnOCR-3-0.8B.
+            task (InferenceReadRequestTask | Unset): Image task. Read transcribes the image. Detect returns text locations
+                in regions without transcription and accepts no prompt, token budget or second detector. Omit to infer detection
+                for detector-only models.
+            detector (str | Unset): Independent detector model for an image read. Run it before full-frame recognition and
+                return its evidence in detections.
             metadata_only (bool | Unset): Return document source fingerprints and page counts without processing pages.
             audio_options (InferenceAudioReadOptions | Unset): Recognition options, checked against every selected backend
                 and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma
@@ -64,6 +70,8 @@ class InferenceReadRequest:
     """
 
     model: str
+    task: InferenceReadRequestTask | Unset = _attrs_field(default=UNSET, kw_only=True)
+    detector: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     metadata_only: bool | Unset = UNSET
     audio_options: InferenceAudioReadOptions | Unset = UNSET
     audio: str | Unset = UNSET
@@ -77,6 +85,12 @@ class InferenceReadRequest:
 
     def to_dict(self) -> dict[str, Any]:
         model = self.model
+
+        task: str | Unset = UNSET
+        if not isinstance(self.task, Unset):
+            task = self.task.value
+
+        detector = self.detector
 
         metadata_only = self.metadata_only
 
@@ -117,6 +131,10 @@ class InferenceReadRequest:
                 "model": model,
             }
         )
+        if task is not UNSET:
+            field_dict["task"] = task
+        if detector is not UNSET:
+            field_dict["detector"] = detector
         if metadata_only is not UNSET:
             field_dict["metadata_only"] = metadata_only
         if audio_options is not UNSET:
@@ -146,6 +164,15 @@ class InferenceReadRequest:
 
         d = dict(src_dict)
         model = d.pop("model")
+
+        _task = d.pop("task", UNSET)
+        task: InferenceReadRequestTask | Unset
+        if isinstance(_task, Unset):
+            task = UNSET
+        else:
+            task = InferenceReadRequestTask(_task)
+
+        detector = d.pop("detector", UNSET)
 
         metadata_only = d.pop("metadata_only", UNSET)
 
@@ -191,6 +218,8 @@ class InferenceReadRequest:
 
         inference_read_request = cls(
             model=model,
+            task=task,
+            detector=detector,
             metadata_only=metadata_only,
             audio_options=audio_options,
             audio=audio,

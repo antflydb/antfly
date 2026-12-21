@@ -113,7 +113,7 @@ not wire up the current server runtime.
 
 `Reader.VTable`, `Transcriber.VTable`, and `Generator.VTable` already provide
 interfaces suitable for native implementations. The reader contract has text,
-`fields_json`, `regions_json`, and page/source identity. The transcriber reuses
+`fields_json`, typed `regions`, and page/source identity. Only the Apple JSON asset output emits the legacy `regions_json` field for released clients. The transcriber reuses
 the audio library's request/response types. Generation has synchronous complete
 responses at this layer; streaming needs separate wiring and cancellation tests.
 

@@ -104,6 +104,10 @@ const mappings = [_]Mapping{
     .{ .status = .storage_owner_admission_pending, .err = error.StorageOwnerAdmissionPending },
     .{ .status = .raft_apply_writer_unavailable, .err = error.RaftApplyWriterUnavailable },
     .{ .status = .read_transient_failure, .err = error.ReadTransientFailure },
+    .{ .status = .read_request_timeout, .err = error.ReadRequestTimeout },
+    .{ .status = .read_execution_timeout, .err = error.ReadExecutionTimeout },
+    .{ .status = .read_model_load_timeout, .err = error.ReadModelLoadTimeout },
+    .{ .status = .inference_capacity_unavailable, .err = error.InferenceCapacityUnavailable },
     .{ .status = .read_request_failed, .err = error.ReadRequestFailed },
     .{ .status = .invalid_gcs_url, .err = error.InvalidGcsUrl },
     .{ .status = .gcs_connection_not_found_or_out_of_scope, .err = error.GcsConnectionNotFoundOrOutOfScope },
@@ -1613,7 +1617,7 @@ test "catalog object annotation namespace diagnostics retain exact identity acro
 }
 
 test "reader failures and scoped GCS failures retain exact storage boundary identity" {
-    inline for (.{ error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
         const failure = failureFromError(expected, .storage_owner, abi.abi_version, 4);
         try std.testing.expect(failure.status != .internal);
         try validateFailureEnvelope(failure.status, &failure, abi.abi_version);

@@ -296,6 +296,9 @@ pub const RequestOptions = struct {
     /// request headers, after quota, connection setup and send-lock waits.
     /// Retries and redirects consume the same request-wide deadline.
     remaining_timeout_header: ?[]const u8 = null,
+    /// Leave bounded time for the peer to return a structured deadline
+    /// response. Never deduct more than 5% of a short remaining budget.
+    response_reserve_ms: u64 = 0,
     headers: ?[]const [2][]const u8 = null,
     body: ?[]const u8 = null,
     /// Body borrowed only until the synchronous request call returns. Unlike
@@ -1473,6 +1476,7 @@ pub const Client = struct {
         req.attempt_observer = reqOpts.attempt_observer orelse self.config.attempt_observer;
         req.attempt_result_observer = reqOpts.attempt_result_observer orelse self.config.attempt_result_observer;
         req.remaining_timeout_header = reqOpts.remaining_timeout_header;
+        req.response_reserve_ms = reqOpts.response_reserve_ms;
         req.delivery_observer = reqOpts.delivery_observer;
 
         try self.applyRequestHeaders(&req.headers, reqOpts.headers);
@@ -1595,6 +1599,7 @@ pub const Client = struct {
         req.attempt_observer = reqOpts.attempt_observer orelse self.config.attempt_observer;
         req.attempt_result_observer = reqOpts.attempt_result_observer orelse self.config.attempt_result_observer;
         req.remaining_timeout_header = reqOpts.remaining_timeout_header;
+        req.response_reserve_ms = reqOpts.response_reserve_ms;
         req.delivery_observer = reqOpts.delivery_observer;
 
         try self.applyRequestHeaders(&req.headers, reqOpts.headers);
@@ -2336,7 +2341,8 @@ pub const Client = struct {
             const now = @divFloor(Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms);
             const remaining: u64 = @intCast(@max(1, @as(i96, deadline) - now));
             var buffer: [20]u8 = undefined;
-            try req.headers.set(name, try std.fmt.bufPrint(&buffer, "{d}", .{remaining}));
+            const forwarded = remaining - @min(req.response_reserve_ms, remaining / 20);
+            try req.headers.set(name, try std.fmt.bufPrint(&buffer, "{d}", .{forwarded}));
         };
     }
 
@@ -7391,6 +7397,13 @@ test "admitted transport reports submission and refreshes forwarded remaining de
     try client.prepareRequestSend(&req, now + 1000);
     const first = try std.fmt.parseInt(u64, req.headers.get("X-Remaining-Ms").?, 10);
     try std.testing.expect(first > 0 and first <= 1000);
+    req.response_reserve_ms = 2000;
+    try client.prepareRequestSend(&req, now + 300000);
+    const reserved = try std.fmt.parseInt(u64, req.headers.get("X-Remaining-Ms").?, 10);
+    try std.testing.expect(reserved > 297000 and reserved <= 298000);
+    try client.prepareRequestSend(&req, now + 1000);
+    const short = try std.fmt.parseInt(u64, req.headers.get("X-Remaining-Ms").?, 10);
+    try std.testing.expect(short > 0 and short <= 950);
     try client.prepareRequestSend(&req, now + 100);
     const second = try std.fmt.parseInt(u64, req.headers.get("X-Remaining-Ms").?, 10);
     try std.testing.expect(second > 0 and second <= 100 and second < first);

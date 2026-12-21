@@ -1719,6 +1719,10 @@ pub fn encodedImageProviderMetadata(
 ) inference_bridge.ReadEncodedImagesRequest {
     return .{
         .model = model,
+        .task = switch (request.task) {
+            .read => .read,
+            .detect => .detect,
+        },
         .image_count = request.images.len,
         .prompt = request.prompt,
         .max_tokens = request.max_tokens,

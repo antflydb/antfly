@@ -280,6 +280,7 @@ pub const BackendContext = union(enum) {
 };
 
 pub const SharedBackendContext = struct {
+    workspace: ?*@import("dense_workspace.zig").DenseWorkspace = null,
     /// Stable cold provider metadata; no per-request/native-kernel heap owner.
     operations: @import("../execution/operation_owner.zig").Owner = .{},
     allocator: std.mem.Allocator,
@@ -303,15 +304,19 @@ pub const SharedBackendContext = struct {
         return initImpl(allocator, requested, io);
     }
     fn initImpl(allocator: std.mem.Allocator, requested: BackendType, io: ?std.Io) !*SharedBackendContext {
+        const workspace = @import("dense_workspace.zig").DenseWorkspace.forBackend(allocator, requested == .native);
+        errdefer if (workspace) |pool| pool.release();
+        const effective = if (workspace) |pool| pool.allocator() else allocator;
         const shared = try allocator.create(SharedBackendContext);
         errdefer allocator.destroy(shared);
-        var context = try BackendContext.init(allocator, requested, io);
+        var context = try BackendContext.init(effective, requested, io);
         shared.* = .{ .allocator = allocator, .backend = context.computeBackend(), .ctx = context };
         if (requested == .native) {
             if (comptime build_options.enable_native) shared.ctx.native.compute.shared_operation_owner = &shared.operations;
         } else if (requested == .cuda) {
             if (comptime build_options.enable_cuda) shared.ctx.cuda.shared_operation_owner = &shared.operations;
         }
+        shared.workspace = workspace;
         return shared;
     }
 
@@ -329,6 +334,7 @@ pub const SharedBackendContext = struct {
         // Last SharedContext reference: no pinned reader can remain here.
         self.managed_metal_cache.store(null, .release);
         self.ctx.deinitWithCleanup(self.allocator, current);
+        if (self.workspace) |pool| pool.release();
         self.allocator.destroy(self);
     }
 

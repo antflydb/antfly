@@ -59,7 +59,7 @@ func TestMigrationStagingAndAdmission(t *testing.T) {
 				t.Error(path)
 			}
 			raw, _ := json.Marshal(b)
-			if !strings.Contains(string(raw), "model_input") || !strings.Contains(string(raw), "accurate"+rev) {
+			if !strings.Contains(string(raw), "model_input") || !strings.Contains(string(raw), "accurate"+rev) || !strings.Contains(string(raw), "detector"+rev) || !strings.Contains(string(raw), "grounding") || !strings.Contains(string(raw), "content_aware") {
 				t.Error(string(raw))
 			}
 			ex, _ := b["execution"].(map[string]any)
@@ -97,7 +97,10 @@ func TestMigrationStagingAndAdmission(t *testing.T) {
 	if run("--action", "advance", "--job", "7", "--to-key", "z") == nil || run("--action", "start", "--batch-size", "0") == nil || run("--action", "advance") == nil || run("--action", "stage", "--reader-config", reader, "--recovery-model", "alias"+rev) == nil {
 		t.Fatal("unsafe migration admitted")
 	}
-	stage := []string{"--action", "stage", "--reader-config", reader, "--recovery-model", "test/accurate" + rev}
+	stage := []string{"--action", "stage", "--reader-config", reader, "--recovery-model", "test/accurate" + rev, "--grounding", "--detector-model", "test/detector" + rev}
+	if run("--action", "stage", "--detector-model", "mutable") == nil || run("--action", "start", "--grounding") == nil || run("--action", "build", "--coverage", "available") == nil {
+		t.Fatal("unsafe stage or build flags")
+	}
 	if err := run(stage...); err != nil {
 		t.Fatal(err)
 	}
@@ -532,5 +535,67 @@ func TestDistinctCombinedRanks(t *testing.T) {
 	}
 	if len(seen) != 35 {
 		t.Fatal(seen)
+	}
+}
+
+func TestBuildCandidateRequiresSeparateBindingsAndNeverPromotes(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", "")
+	for _, mode := range []string{"missing", "active", "misbound", "existing", "incomplete"} {
+		t.Run(mode, func(t *testing.T) {
+			state := t.TempDir()
+			writeAppendState(t, state, []corpusRecord{{ID: "doc", Document: map[string]any{"url": "gs://test/example.pdf"}}}, corpusConfig{Profile: "pdf"})
+			var creates atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus")
+				if r.Method != "GET" && (mode != "missing" || r.Method != "POST" || !strings.HasPrefix(path, "/indexes/")) {
+					t.Errorf("unexpected write %s %s", r.Method, path)
+					return
+				}
+				switch path {
+				case "/artifacts":
+					fmt.Fprint(w, `{"artifacts":[{"name":"document_units_v2","kind":"asset"},{"name":"document_chunks_v2","kind":"chunk","source_artifact_name":"document_units_v2"}]}`)
+				case "":
+					fmt.Fprint(w, `{"indexes":{"full_text_index_v1":{"type":"full_text"}}}`)
+				case "/indexes/full_text_index_v1":
+					fmt.Fprintf(w, `{"status":{"doc_count":1,"milestones":{"complete":{"reached":%t},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":%t},"queryable":{"reached":true}}}}}`, mode != "incomplete", mode != "incomplete")
+				case "/index-aliases/document_search":
+					idx := "document_text"
+					if mode == "active" {
+						idx = "document_text_v2"
+					}
+					json.NewEncoder(w).Encode(map[string]string{"index": idx})
+				case "/indexes/document_units_text_v2", "/indexes/document_text_v2":
+					if r.Method == "POST" {
+						creates.Add(1)
+						fmt.Fprint(w, "{}")
+						return
+					}
+					if mode == "missing" || (mode == "misbound" && path == "/indexes/document_units_text_v2") {
+						http.NotFound(w, r)
+						return
+					}
+					artifact := "document_chunks_v2"
+					if path == "/indexes/document_units_text_v2" || mode == "misbound" {
+						artifact = "document_units_v2"
+					}
+					fmt.Fprintf(w, `{"config":{"type":"full_text","field":"text","sources":[{"artifact":"%s"}]}}`, artifact)
+				default:
+					t.Errorf("unexpected scan or alias change %s", path)
+				}
+			}))
+			defer server.Close()
+			var out strings.Builder
+			err := runMigration([]string{"--action", "build", "--url", server.URL, "--table", "grepstein_corpus", "--pipeline", "v2", "--state", state}, &out)
+			if (err == nil) != (mode == "missing" || mode == "existing") {
+				t.Fatalf("build %s: %v", mode, err)
+			}
+			expected := int32(0)
+			if mode == "missing" {
+				expected = 2
+			}
+			if creates.Load() != expected || (err == nil && !strings.Contains(out.String(), `"qualified": false`)) {
+				t.Fatal(creates.Load(), out.String())
+			}
+		})
 	}
 }

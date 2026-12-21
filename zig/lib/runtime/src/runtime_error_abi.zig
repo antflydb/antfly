@@ -1340,28 +1340,31 @@ pub const Detail = enum(c_int) {
     sql_dependent_objects_exist = 1237,
     capacity_unavailable = 1238,
     resolver_merge_namespace_change = 1239,
-    incompatible_timeline = 1240,
-    invalid_timeline_owner = 1241,
-    duplicate_timeline_baseline = 1242,
-    duplicate_timeline_vote = 1243,
-    invalid_timeline_position = 1244,
-    missing_timeline_baseline = 1245,
-    missing_timeline_clock = 1246,
-    missing_timeline_decision = 1247,
-    missing_timeline_vote = 1248,
-    stale_timeline_assignment = 1249,
-    stale_timeline_close = 1250,
-    timeline_decision_required = 1251,
-    timeline_sealed = 1252,
-    retained_read_sequence_mismatch = 1253,
-    invalid_timeline_baseline = 1254,
-    invalid_timeline_decision = 1255,
-    invalid_timeline_record = 1256,
-    unsupported_timeline_effect = 1257,
-    timeline_capacity_exceeded = 1258,
-    timeline_drain_required = 1259,
-    statement_floor_pending = 1260,
-    join_worker_owned_locally = 1261,
+    read_request_timeout = 1240,
+    read_execution_timeout = 1241,
+    read_model_load_timeout = 1242,
+    incompatible_timeline = 1243,
+    invalid_timeline_owner = 1244,
+    duplicate_timeline_baseline = 1245,
+    duplicate_timeline_vote = 1246,
+    invalid_timeline_position = 1247,
+    missing_timeline_baseline = 1248,
+    missing_timeline_clock = 1249,
+    missing_timeline_decision = 1250,
+    missing_timeline_vote = 1251,
+    stale_timeline_assignment = 1252,
+    stale_timeline_close = 1253,
+    timeline_decision_required = 1254,
+    timeline_sealed = 1255,
+    retained_read_sequence_mismatch = 1256,
+    invalid_timeline_baseline = 1257,
+    invalid_timeline_decision = 1258,
+    invalid_timeline_record = 1259,
+    unsupported_timeline_effect = 1260,
+    timeline_capacity_exceeded = 1261,
+    timeline_drain_required = 1262,
+    statement_floor_pending = 1263,
+    join_worker_owned_locally = 1264,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1492,6 +1495,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidDocumentExtractionConfig => status(.invalid_argument, .invalid_document_extraction_config),
         error.DocumentExtractionModelRequired => status(.invalid_argument, .document_extraction_model_required),
         error.ReadTransientFailure => status(.retryable, .read_transient_failure),
+        error.ReadRequestTimeout => status(.retryable, .read_request_timeout),
+        error.ReadExecutionTimeout => status(.retryable, .read_execution_timeout),
+        error.ReadModelLoadTimeout => status(.retryable, .read_model_load_timeout),
         error.ReadRequestFailed => status(.invalid_argument, .read_request_failed),
         error.InvalidGcsUrl => status(.invalid_argument, .invalid_gcs_url),
         error.GcsConnectionNotFoundOrOutOfScope => status(.forbidden, .gcs_connection_not_found_or_out_of_scope),
@@ -2925,6 +2931,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_alias_graph_conflict => "IndexAliasGraphConflict",
         .hierarchy_cursor_stale => "HierarchyCursorStale",
         .read_transient_failure => "ReadTransientFailure",
+        .read_request_timeout => "ReadRequestTimeout",
+        .read_execution_timeout => "ReadExecutionTimeout",
+        .read_model_load_timeout => "ReadModelLoadTimeout",
         .read_request_failed => "ReadRequestFailed",
         .invalid_gcs_url => "InvalidGcsUrl",
         .gcs_connection_not_found_or_out_of_scope => "GcsConnectionNotFoundOrOutOfScope",
@@ -4709,7 +4718,7 @@ test "reader failures preserve retry semantics and GCS failures preserve scope s
     try std.testing.expectEqual(@backingInt(Code.retryable), statusFromError(error.ReadTransientFailure).code);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), statusFromError(error.ReadRequestFailed).code);
     try std.testing.expectEqual(@backingInt(Code.forbidden), statusFromError(error.GcsConnectionNotFoundOrOutOfScope).code);
-    inline for (.{ error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
         try std.testing.expectEqual(expected, errorFromStatus(statusFromError(expected)));
     }
 }
@@ -5028,6 +5037,12 @@ test "ranked and timeline callbacks retain typed owner failures" {
         error.StatementFloorPending,
         error.JoinWorkerOwnedLocally,
     }) |err| {
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
+}
+
+test "reader deadlines retain their stable runtime identity" {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
     }
 }

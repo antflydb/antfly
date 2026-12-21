@@ -1377,6 +1377,10 @@ pub fn linkedInferenceInvokeProvider(context: *const inference_bridge.ProviderIn
             );
             defer decoded.deinit(alloc);
             const encoded_request = readers.EncodedRequest{
+                .task = switch (decoded.metadata.value.task) {
+                    .read => .read,
+                    .detect => .detect,
+                },
                 .images = decoded.images,
                 .prompt = decoded.metadata.value.prompt,
                 .max_tokens = decoded.metadata.value.max_tokens,

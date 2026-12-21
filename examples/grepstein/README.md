@@ -370,6 +370,11 @@ It does not attest which weights served a request. An absent record gives no
 evidence of an alternate invocation. New units with this metadata use the
 `duf11` fingerprint. Upgrade readers before writing them.
 
+In the private reviewer, expand a page to see proposed crop transcriptions.
+Compare each suggestion with the source at the listed coordinates before entering a correction.
+The reviewer checks the recovery receipt, configured reader digest and raster
+bounds. Suggestions stay out of the correction field and public search.
+
 #### Rolling out OCR recovery diagnostics
 
 Upgrade all replicas before relying on per-page recovery diagnostics. Ordered
@@ -1565,6 +1570,28 @@ matching PDF digests. Review any reported fingerprint or page changes. After
 approval, run `migrate_pdf v2 start --batch-size 25` without key bounds and
 advance the **new** job through the corpus. Accepted complete pages from the
 pilot can be reused. Job success alone does not prove coverage.
+
+To evaluate a new literal pipeline, give it an unused suffix. The `stage`
+command above also accepts `--content-aware`, `--grounding` and
+`--detector-model` with an immutable detector revision. Grounding and
+detection each enable content-aware routing. They require the pinned
+reader and recovery configuration. Omit those flags to retain the
+existing recipe.
+
+For an early search comparison, run `migrate_pdf v2 build` once the
+source inventory is sealed and the alias points at the serving index.
+This creates missing physical page and chunk indexes and can be rerun.
+The result reports `qualified: false`. Keep queries on the serving alias
+while comparing the candidate directly. Check page coverage, literal
+identifiers, citations, relevance and latency before promotion.
+
+For a completed legacy PDF with a verified manifest digest and missing
+page digests, save its manifest and page baseline first. POST
+`{"selection":"page_digests","exact_key":"<source key>"}` to
+`/tables/<table>/artifacts/document_units_v2/reprocess`. The server
+checks the original bytes and page bindings without calling a reader.
+Check the new published generation, page digests and unchanged text before
+advancing. Missing manifest evidence needs separate review.
 
 Freeze source writes and catalog changes for the final inventory and cutover.
 Attach discovers the single versioned document index (for example,

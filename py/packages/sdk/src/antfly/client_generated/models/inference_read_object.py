@@ -35,6 +35,8 @@ class InferenceReadObject:
         text (str): Extracted text from the image Example: Invoice Total: $123.45.
         object_ (InferenceReadObjectObject):
         index (int): Original input image index.
+        detections (list[InferenceTextRegion] | Unset): Image-space detector evidence separate from recognition regions.
+        detector (str | Unset): Model selected for independent detection.
         audio (InferenceAudioReadMetadata | None | Unset):
         source_id (str | Unset): Original document source ID.
         number (int | Unset): One-based original page or slide number.
@@ -71,6 +73,8 @@ class InferenceReadObject:
     text: str
     object_: InferenceReadObjectObject
     index: int
+    detections: list[InferenceTextRegion] | Unset = _attrs_field(default=UNSET, kw_only=True)
+    detector: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     audio: InferenceAudioReadMetadata | None | Unset = UNSET
     source_id: str | Unset = UNSET
     number: int | Unset = UNSET
@@ -105,6 +109,15 @@ class InferenceReadObject:
         object_ = self.object_.value
 
         index = self.index
+
+        detections: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.detections, Unset):
+            detections = []
+            for detections_item_data in self.detections:
+                detections_item = detections_item_data.to_dict()
+                detections.append(detections_item)
+
+        detector = self.detector
 
         audio: dict[str, Any] | None | Unset
         if isinstance(self.audio, Unset):
@@ -226,6 +239,10 @@ class InferenceReadObject:
                 "index": index,
             }
         )
+        if detections is not UNSET:
+            field_dict["detections"] = detections
+        if detector is not UNSET:
+            field_dict["detector"] = detector
         if audio is not UNSET:
             field_dict["audio"] = audio
         if source_id is not UNSET:
@@ -290,6 +307,17 @@ class InferenceReadObject:
         object_ = InferenceReadObjectObject(d.pop("object"))
 
         index = d.pop("index")
+
+        _detections = d.pop("detections", UNSET)
+        detections: list[InferenceTextRegion] | Unset = UNSET
+        if _detections is not UNSET:
+            detections = []
+            for detections_item_data in _detections:
+                detections_item = InferenceTextRegion.from_dict(detections_item_data)
+
+                detections.append(detections_item)
+
+        detector = d.pop("detector", UNSET)
 
         def _parse_audio(data: object) -> InferenceAudioReadMetadata | None | Unset:
             if data is None:
@@ -474,6 +502,8 @@ class InferenceReadObject:
             text=text,
             object_=object_,
             index=index,
+            detections=detections,
+            detector=detector,
             audio=audio,
             source_id=source_id,
             number=number,

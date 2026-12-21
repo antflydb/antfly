@@ -464,6 +464,11 @@ components:
         recovery_generator:
           $ref: '../shared/generating.yaml#/components/schemas/AntflyGeneratorConfig'
           description: Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+        detector:
+          $ref: '#/components/schemas/DocumentExtractionReaderConfig'
+        content_aware:
+          type: boolean
+          description: Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     DocumentExtractionReaderConfig:
       type: object
       required: [provider]

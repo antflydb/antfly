@@ -224,8 +224,8 @@ pub fn convertNodeWithScope(
         .QuantizeLinear => convertQuantizeLinear(builder, node, inputs),
         .DynamicQuantizeLinear => convertDynamicQuantizeLinear(builder, inputs, extra_outputs),
         .MatMulInteger => convertMatMulInteger(builder, node, inputs),
-        .AveragePool => convertAveragePool(builder, node, inputs),
-        .MaxPool => convertMaxPool(builder, node, inputs),
+        .AveragePool => convertWindowPool(builder, node, inputs, false),
+        .MaxPool => convertWindowPool(builder, node, inputs, true),
         .GlobalAveragePool => convertGlobalAveragePool(builder, inputs),
 
         // Phase 4
@@ -2250,7 +2250,15 @@ fn convertHardSigmoid(builder: *Builder, node: *const NodeProto, input: NodeId) 
     const cmp_lo = try broadcastBinaryOp(builder, .less_than, shifted, zero);
     const clipped_lo = try selectOp(builder, cmp_lo, zero, shifted);
     const cmp_hi = try broadcastBinaryOp(builder, .less_than, one, clipped_lo);
-    return selectOp(builder, cmp_hi, one, clipped_lo);
+    const decomposed = try selectOp(builder, cmp_hi, one, clipped_lo);
+    if (!builder.fuse_hard_activations or dtype != .f32) return decomposed;
+    return builder.graph.addNode(.{
+        .op = .{ .fused_hard_activation = .{ .swish = false, .alpha = alpha, .beta = beta } },
+        .output_shape = builder.graph.node(input).output_shape,
+        .inputs = .{ input, null_node, null_node, null_node },
+        .num_inputs = 1,
+        .vjp_alternate = decomposed,
+    });
 }
 
 // ── Phase 2: Batch MatMul ───────────────────────────────────────────
@@ -3208,6 +3216,25 @@ fn convertConv(builder: *Builder, node: *const NodeProto, inputs: []const NodeId
         }
     }
 
+    const auto_pad = getString(node.attributes, "auto_pad", "NOTSET");
+    const lower = std.mem.eql(u8, auto_pad, "SAME_LOWER");
+    if (lower or std.mem.eql(u8, auto_pad, "SAME_UPPER")) {
+        if (pads_attr.len != 0) return error.InvalidAttribute;
+        for (0..num_spatial) |axis| {
+            const length = x_shape.dim(@intCast(2 + axis));
+            const kernel = w_shape.dim(@intCast(2 + axis));
+            const step: i64 = conv_attrs.strides[axis];
+            if (step <= 0 or kernel <= 0) return error.InvalidAttribute;
+            if (length <= 0 and step != 1) return error.UnsupportedOp;
+            // SAME output is ceil(input / stride). Unit stride is independent of dynamic dimensions.
+            const remainder = if (step == 1) 0 else @mod(length - 1, step);
+            const span = std.math.mul(i64, kernel - 1, conv_attrs.dilations[axis]) catch return error.InvalidAttribute;
+            const total = std.math.cast(i32, @max(0, span - remainder)) orelse return error.InvalidAttribute;
+            const half = @divTrunc(total, 2);
+            conv_attrs.padding[axis] = if (lower) .{ total - half, half } else .{ half, total - half };
+        }
+    } else if (!std.mem.eql(u8, auto_pad, "NOTSET") and !std.mem.eql(u8, auto_pad, "VALID")) return error.InvalidAttribute;
+
     // Compute output spatial dims
     // out_dim = (in_dim + pad_begin + pad_end - dilation*(kernel-1) - 1) / stride + 1
     var out_dims: [8]i64 = @splat(0);
@@ -3262,7 +3289,11 @@ fn addConvBias(builder: *Builder, conv_result: NodeId, bias: NodeId, out_shape: 
         for (2..out_shape.rank()) |i| bias_dims[i] = 1;
         const reshaped_bias_shape = Shape{ .dtype = bias_shape.dtype, .dims = bias_dims, .rank_ = out_shape.rank_ };
         const reshaped_bias = try builder.reshape(bias, reshaped_bias_shape);
-        return builder.add(conv_result, reshaped_bias);
+        // A channel bias cannot determine symbolic batch or spatial extents.
+        // Explicitly broadcast static bias along channel axis. A flat modulo
+        // broadcast would add successive channels to consecutive pixels.
+        const aligned = if (out_shape.numElements() != null) try broadcastTo(builder, reshaped_bias, out_shape) else reshaped_bias;
+        return addElementwiseWithShape(builder, .add, conv_result, aligned, out_shape);
     }
     return builder.add(conv_result, bias);
 }
@@ -4009,7 +4040,7 @@ fn sliceAxisStatic(builder: *Builder, input: NodeId, axis: u8, start: i64, end: 
     });
 }
 
-fn convertAveragePool(builder: *Builder, node: *const NodeProto, inputs: []const NodeId) ConvertError!NodeId {
+fn convertWindowPool(builder: *Builder, node: *const NodeProto, inputs: []const NodeId, maximum: bool) ConvertError!NodeId {
     if (inputs.len != 1) return error.MissingInput;
     const in_shape = builder.graph.node(inputs[0]).output_shape;
     const PoolAttrs = ml.graph.node.AveragePoolAttrs;
@@ -4028,7 +4059,8 @@ fn convertAveragePool(builder: *Builder, node: *const NodeProto, inputs: []const
     if (ceil_mode != 0 and ceil_mode != 1) return error.InvalidAttribute;
     const include_pad = getInt(node.attributes, "count_include_pad", 0);
     if (include_pad != 0 and include_pad != 1) return error.InvalidAttribute;
-    var attrs = PoolAttrs{ .num_spatial = spatial, .count_include_pad = include_pad == 1 };
+    if (maximum and (ceil_mode != 0 or node.outputs.len > 1 and node.outputs[1].len != 0)) return error.UnsupportedOp;
+    var attrs = PoolAttrs{ .maximum = maximum, .num_spatial = spatial, .count_include_pad = include_pad == 1 };
     const auto_pad = getString(node.attributes, "auto_pad", "NOTSET");
     attrs.auto_pad = if (std.mem.eql(u8, auto_pad, "NOTSET"))
         .explicit
@@ -4099,40 +4131,6 @@ fn convertAveragePool(builder: *Builder, node: *const NodeProto, inputs: []const
         .inputs = .{ inputs[0], null_node, null_node, null_node },
         .num_inputs = 1,
     });
-}
-
-fn convertMaxPool(builder: *Builder, node: *const NodeProto, inputs: []const NodeId) ConvertError!NodeId {
-    // MaxPool: reduce_max over spatial window
-    const in_shape = builder.graph.node(inputs[0]).output_shape;
-    const kernel = getInts(node.attributes, "kernel_shape");
-    const strides = getInts(node.attributes, "strides");
-
-    if (kernel.len == 0) return error.InvalidAttribute;
-
-    const num_spatial = in_shape.rank() - 2;
-
-    // Compute output shape
-    var out_dims: [8]i64 = @splat(0);
-    out_dims[0] = in_shape.dim(0);
-    out_dims[1] = in_shape.dim(1);
-    for (0..num_spatial) |i| {
-        const in_d = in_shape.dim(@intCast(i + 2));
-        const k: i64 = if (i < kernel.len) kernel[i] else 1;
-        const s: i64 = if (i < strides.len) strides[i] else 1;
-        out_dims[i + 2] = @divTrunc(in_d - k, s) + 1;
-    }
-    const out_shape = Shape{ .dtype = in_shape.dtype, .dims = out_dims, .rank_ = in_shape.rank_ };
-
-    // Approximate: reduce_max over spatial axes
-    var spatial_axes: [8]u8 = undefined;
-    for (0..num_spatial) |i| spatial_axes[i] = @intCast(i + 2);
-    const reduced = try builder.reduceMax(inputs[0], spatial_axes[0..num_spatial]);
-
-    const red_shape = builder.graph.node(reduced).output_shape;
-    if (red_shape.rank_ != out_shape.rank_) {
-        return builder.reshape(reduced, out_shape);
-    }
-    return reduced;
 }
 
 fn convertGlobalAveragePool(builder: *Builder, inputs: []const NodeId) ConvertError!NodeId {
@@ -4230,7 +4228,15 @@ fn convertHardSwish(builder: *Builder, input: NodeId) ConvertError!NodeId {
     const cmp_hi = try broadcastBinaryOp(builder, .less_than, six, clipped_lo);
     const clipped = try selectOp(builder, cmp_hi, six, clipped_lo);
     const scaled = try broadcastBinaryOp(builder, .div, clipped, six);
-    return broadcastBinaryOp(builder, .mul, input, scaled);
+    const decomposed = try broadcastBinaryOp(builder, .mul, input, scaled);
+    if (!builder.fuse_hard_activations or dtype != .f32) return decomposed;
+    return builder.graph.addNode(.{
+        .op = .{ .fused_hard_activation = .{ .swish = true } },
+        .output_shape = builder.graph.node(input).output_shape,
+        .inputs = .{ input, null_node, null_node, null_node },
+        .num_inputs = 1,
+        .vjp_alternate = decomposed,
+    });
 }
 
 // ── Phase 4: Logical Ops ───────────────────────────────────────────
@@ -9197,4 +9203,23 @@ test "ONNX division by sqrt exposes inverse root without changing broadcast rank
     const broadcast = g.node(try convertDiv(&b, higher_rank_one, root));
     try std.testing.expectEqual(.div, std.meta.activeTag(broadcast.op));
     try std.testing.expectEqual(@as(u8, 3), broadcast.output_shape.rank());
+}
+
+test "dynamic biased convolution and SAME_UPPER max pool preserve spatial dimensions" {
+    const a = std.testing.allocator;
+    var g = Graph.init(a);
+    defer g.deinit();
+    var builder = Builder.init(&g);
+    const x = try builder.parameter("x", Shape.init(.f32, &.{ -1, 3, -1, -1 }));
+    const w = try builder.parameter("w", Shape.init(.f32, &.{ 8, 3, 2, 2 }));
+    const bias = try builder.parameter("bias", Shape.init(.f32, &.{8}));
+    var attrs = [_]AttributeProto{
+        .{ .name = "kernel_shape", .ints = @constCast(&[_]i64{ 2, 2 }) },
+        .{ .name = "auto_pad", .s = "SAME_UPPER" },
+    };
+    const conv = try convertNode(a, &builder, &.{ .op_type = "Conv", .attributes = &attrs }, &.{ x, w, bias }, null);
+    const pool = try convertNode(a, &builder, &.{ .op_type = "MaxPool", .attributes = &attrs }, &.{conv}, null);
+    for ([_]NodeId{ conv, pool }) |id| try std.testing.expectEqualSlices(i64, &.{ -1, 8, -1, -1 }, g.node(id).output_shape.dims[0..4]);
+    try std.testing.expect(g.node(pool).op.average_pool.maximum);
+    try std.testing.expectEqual(@as(usize, 7), g.node(pool).op.average_pool.spatialOutput(0, 7).?.size);
 }

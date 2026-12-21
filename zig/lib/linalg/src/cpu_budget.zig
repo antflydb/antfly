@@ -97,10 +97,10 @@ fn hierarchyLimit(mount: []const u8, root: []const u8, process: []const u8, v2: 
 }
 
 pub fn effective(affinity: usize) usize {
-    // Linux affinity, environment and cgroup quotas have the same contract on
-    // Arm and x86. Architecture must not bypass the process worker ceiling.
-    if (comptime builtin.os.tag != .linux) return affinity;
-    var result: usize = @max(1, @min(affinity, 8));
+    // Respect explicit CPU budgets on both Apple and Linux hosts. Keep
+    // the host's default outside Linux when no limit was requested.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return affinity;
+    var result: usize = if (builtin.os.tag == .linux) @max(1, @min(affinity, 8)) else affinity;
     if (builtin.link_libc) {
         if (std.c.getenv("ANTFLY_INFERENCE_CPU_THREADS")) |raw| {
             const n = std.fmt.parseUnsigned(usize, std.mem.span(raw), 10) catch @panic("invalid ANTFLY_INFERENCE_CPU_THREADS");
@@ -108,6 +108,7 @@ pub fn effective(affinity: usize) usize {
             result = @min(result, n);
         }
     }
+    if (comptime builtin.os.tag != .linux) return result;
     var cgroup_buf: [8192]u8 = undefined;
     const cgroups = read("/proc/self/cgroup", &cgroup_buf) orelse return result;
     var v1_path: ?[]const u8 = null;

@@ -33,6 +33,7 @@ const DType = shape_mod.DType;
 /// subgraph, storing the decomposed root in vjp_alternate. This enables
 /// autograd without hand-written VJPs for fused ops (GoMLX pattern).
 pub const Builder = struct {
+    fuse_hard_activations: bool = false,
     graph: *Graph,
     /// When true, `layerNorm` emits the fused op with NO `vjp_alternate`, so
     /// lowering keeps it fused and autodiff differentiates it via the custom

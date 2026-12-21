@@ -39,6 +39,9 @@ const transient_names = [_][]const u8{
     "ConnectionTimedOut",
     "TlsTransportReadFailed",
     "Timeout",
+    "ReadRequestTimeout",
+    "ReadExecutionTimeout",
+    "ReadModelLoadTimeout",
     // The managed embedding adapters' normalized name for a local provider's
     // admission refusal (see managed_embedder.normalizeLocalEmbeddingError).
     // Distinct from EmbedTransientFailure, which stays a real provider
@@ -77,6 +80,7 @@ pub fn isAdmissionRefusalName(name: []const u8) bool {
         std.mem.eql(u8, name, "InferenceCapacityUnavailable") or
         // Discovery/activation failed before this document executed.
         std.mem.eql(u8, name, "RemoteCapabilityDiscoveryTransient") or
+        std.mem.eql(u8, name, "ReadModelLoadTimeout") or
         std.mem.eql(u8, name, "QueueFull") or
         // The managed embedding adapters' distinct identity for a local
         // provider's admission refusal, preserved separately from
@@ -197,6 +201,9 @@ pub const transient_hint = "temporary failure; run repair again";
 
 /// The next step for an operator, keyed by the recorded error name.
 pub fn hint(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "ReadExecutionTimeout")) return "the reader began execution and exceeded its deadline. Check page complexity and output length before retrying";
+    if (std.mem.eql(u8, name, "ReadRequestTimeout")) return "the read request deadline elapsed. Check provider availability and request logs before resubmitting";
+    if (std.mem.eql(u8, name, "ReadModelLoadTimeout")) return "the reader timed out loading its model. Check pool readiness and model residency";
     if (isTransientName(name)) return transient_hint;
     if (std.mem.eql(u8, name, "MemoryBudgetExceeded"))
         return "the request can never fit the configured inference memory budget; raise --inference-scratch-budget-mb (or the other inference memory budget flags) or use a smaller model, then run repair again";

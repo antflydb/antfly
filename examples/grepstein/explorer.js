@@ -176,6 +176,16 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
           text.textContent = data.text;
           text.className = "quote lines";
         }
+        if (!signal.aborted && admin && data.review_evidence) {
+          const evidence = data.review_evidence;
+          more.append(element("strong", "Unverified OCR suggestions"));
+          more.append(element("p", "Compare each crop with the original before publishing. " +
+            evidence.recovery_reader + " · " + evidence.width + " × " + evidence.height + " pixels, measured from the top left."));
+          for (const candidate of evidence.candidates) {
+            more.append(element("small", "Crop [" + candidate.box.join(", ") + "]"));
+            more.append(element("pre", candidate.text));
+          }
+        }
         const overlay = !map && regionMap({...data, generated:info.generated, method:data.method ?? info.method});
         if (!signal.aborted && overlay) more.append(overlay);
       }).catch(error => {
