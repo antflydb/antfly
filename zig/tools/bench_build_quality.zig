@@ -22,16 +22,19 @@ const std = @import("std");
 const isolate = @import("antfly_hbc_isolate_root");
 const hbc = isolate.hbc;
 const Allocator = std.mem.Allocator;
-const Source = struct {
+pub const Source = struct {
     values: []const f32,
     dims: usize,
     count: usize,
+    start: usize = 0,
+    loads: ?*std.atomic.Value(u64) = null,
     file: ?std.Io.File,
     io: std.Io,
 
-    fn loadInto(ctx: *anyopaque, id: u64, _: []const u8, scratch: []f32) ![]const f32 {
+    pub fn loadInto(ctx: *anyopaque, id: u64, _: []const u8, scratch: []f32) ![]const f32 {
         const self: *@This() = @ptrCast(@alignCast(ctx));
-        if (id == 0 or id > self.count or scratch.len < self.dims) return error.NotFound;
+        if (id <= self.start or id - self.start > self.count or scratch.len < self.dims) return error.NotFound;
+        if (self.loads) |counter| _ = counter.fetchAdd(1, .monotonic);
         const offset = (id - 1) * self.dims;
         if (self.file) |file| {
             const bytes = std.mem.sliceAsBytes(scratch[0..self.dims]);
@@ -41,7 +44,7 @@ const Source = struct {
         return self.values[offset..][0..self.dims];
     }
 
-    fn load(ctx: *anyopaque, alloc: Allocator, id: u64, _: []const u8) ![]f32 {
+    pub fn load(ctx: *anyopaque, alloc: Allocator, id: u64, _: []const u8) ![]f32 {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         const values = try alloc.alloc(f32, self.dims);
         errdefer alloc.free(values);
@@ -49,7 +52,7 @@ const Source = struct {
         if (loaded.ptr != values.ptr) @memcpy(values, loaded);
         return values;
     }
-    fn loadMatrix(ctx: *anyopaque, ids: []const u64, metadata: []const ?[]const u8, positions: []const usize, matrix: []f32, scratch: []f32, dims: usize, index: *hbc.HBCIndex, transform: hbc.HBCIndex.ExternalVectorTransformFn) !void {
+    pub fn loadMatrix(ctx: *anyopaque, ids: []const u64, metadata: []const ?[]const u8, positions: []const usize, matrix: []f32, scratch: []f32, dims: usize, index: *hbc.HBCIndex, transform: hbc.HBCIndex.ExternalVectorTransformFn) !void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         if (ids.len != metadata.len or ids.len != positions.len or dims != self.dims) return error.InvalidFixture;
         for (ids, positions) |id, position| {
@@ -104,7 +107,7 @@ fn fullBuild(idx: *hbc.HBCIndex, train: []const f32, dims: usize) !void {
     }, 64 * 1024 * 1024, isolate.platform_time.monotonicNs, elapsed);
 }
 
-fn spooledBuild(idx: *hbc.HBCIndex, source: Source, path: []const u8, options: hbc.HBCIndex.SpoolBuildOptions) !void {
+pub fn spooledBuild(idx: *hbc.HBCIndex, source: Source, path: []const u8, options: hbc.HBCIndex.SpoolBuildOptions) !void {
     const io = source.io;
     const a = idx.alloc;
     const spool_path = try std.fmt.allocPrint(a, "{s}/bulk-spool", .{path});
@@ -121,12 +124,15 @@ fn spooledBuild(idx: *hbc.HBCIndex, source: Source, path: []const u8, options: h
     try output.enableSample(a, 16 * 32, options.sample_bytes, idx.rng.intN(std.math.maxInt(usize)));
     var read_buffer: [64 * 1024]u8 = undefined;
     var reader = source.file.?.reader(io, &read_buffer);
+    try reader.seekTo(source.start * source.dims * @sizeOf(f32));
     const vector = try a.alloc(f32, source.dims);
     defer a.free(vector);
-    for (0..source.count) |i| {
+    const transformed = try a.alloc(f32, source.dims);
+    defer a.free(transformed);
+    for (source.start..source.start + source.count) |i| {
         try reader.interface.readSliceAll(std.mem.sliceAsBytes(vector));
         var key: [24]u8 = undefined;
-        try output.append(i + 1, try std.fmt.bufPrint(&key, "doc:{d:0>10}", .{i}), vector);
+        try output.append(i + 1, try std.fmt.bufPrint(&key, "doc:{d:0>10}", .{i}), idx.transformVector(vector, transformed));
     }
     const root = try output.finish(io);
     output_open = false;
