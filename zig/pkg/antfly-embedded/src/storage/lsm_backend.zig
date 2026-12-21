@@ -1658,6 +1658,9 @@ pub const Backend = struct {
     // Requested capacity only. It is never added to the reserved ledger:
     // a refused writer has no ticket and owns no WAL sequence.
     manifest_relief_credit: ?u64 = null,
+    // A memory waiter only requests rotation of the current WAL-backed
+    // generation. Rotation by any other path satisfies this request.
+    mutable_relief_requested: bool = false,
     // Cached score used by best-effort maintenance scheduling and metrics.
     // A value of 1 can still mean "known debt, exact score not refreshed yet".
     cached_maintenance_hint: CounterU64 = .init(1),
@@ -2967,6 +2970,14 @@ pub const Backend = struct {
             self.wakeMaintenanceWorker();
             return;
         }
+        // The pre-WAL path already identified concrete debt. Keep run
+        // overlap scoring and plan selection on the worker.
+        if (self.admissionWorkPending() and self.background_executor.canRunDetached()) {
+            if (!self.closing.load(.acquire) and !self.optional_merge_stopping.load(.acquire) and
+                !self.immutable_flush_job_in_flight and !self.immutable_flush_build_in_flight)
+                self.submitTurnLocked(.maintenance);
+            return;
+        }
         self.scheduleMaintenanceJobIfNeededLocked();
     }
 
@@ -3135,7 +3146,7 @@ pub const Backend = struct {
         if (self.retired_run_stores != null or self.store_reclaimer != null) score +|= 1;
         if (self.obsolete_run_count != 0 and (self.obsolete_run_drain_remaining != 0 or self.obsolete_run_pin_epoch != file_pin_release_epoch.load(.acquire))) score +|= 1;
         if (self.manifest_journal.checkpointDue() and self.manifest_journal.sequence != null) score += 1;
-        if (self.manifest_relief_credit != null) score +|= 1;
+        if (self.admissionWorkPending()) score +|= 1;
         const directory = if (!self.run_directory_dirty) self.run_directory else null;
 
         const soft_limit_l0_runs = self.effectiveL0SoftLimitRuns();
@@ -3499,6 +3510,13 @@ pub const Backend = struct {
         else
             null;
         defer self.maintenance_io_budget_remaining = null;
+        if (self.mutable_relief_requested and !self.manifestReliefBusy()) {
+            self.mutable_relief_requested = false;
+            if (self.mutable.entryCount() != 0) {
+                try self.rotateMutableToImmutable();
+                return self.flushMaintenanceWindow(true, false);
+            }
+        }
         if (self.manifest_relief_credit != null and !self.manifestReliefBusy()) {
             if (try self.relieveManifestCredit()) return true;
         }
@@ -4654,11 +4672,11 @@ pub const Backend = struct {
             (self.options.maintenance_waker == null and !self.background_executor.canRunDetached())) return;
         // Admit against the projected WAL, including a segment rotation.
         // The existing hard-pressure worker owns the durable checkpoint.
-        // Mixed batches can change shape during deduplication, so only
-        // preflight a known single record here.
+        // Both writers drain appends before a put or delete. Later appends
+        // join the same mutable batch, so admission sizes exactly one record.
+        std.debug.assert(incoming.entryCount() == 0 or bulk.entryCount() == 0);
         if (self.options.wal_enabled and self.root_dir != null and
-            (self.options.wal_hard_limit_bytes != 0 or self.options.wal_hard_limit_segments != 0) and
-            (incoming.entryCount() == 0 or bulk.entryCount() == 0))
+            (self.options.wal_hard_limit_bytes != 0 or self.options.wal_hard_limit_segments != 0))
         {
             const encoded: u64 = @intCast(if (incoming.entryCount() != 0)
                 wal_mod.encodedStateRecordLen(incoming)
@@ -4680,19 +4698,29 @@ pub const Backend = struct {
                 }
             }
         }
-        if (!self.shouldDeferCommitFlush() or self.activeImmutableMemtableCount() == 0) return;
+        if (!self.shouldDeferCommitFlush()) return;
         const count_limit = self.options.max_deferred_immutable_memtables;
         const byte_limit = self.options.max_deferred_immutable_bytes;
         const incoming_bytes = estimateStateBytes(incoming) +| estimateStateBytes(bulk);
         const count_full = count_limit != 0 and self.activeImmutableMemtableCount() >= count_limit;
         const bytes_full = byte_limit != 0 and
             self.activeImmutableMemtableBytes() +| incoming_bytes +| estimateStateBytes(&self.mutable) > byte_limit;
-        const global_full = if (self.options.resource_manager) |manager|
-            manager.admissionDecision(.lsm_in_memory_state, incoming_bytes).pressure == .hard
-        else
-            false;
-        if (!count_full and !bytes_full and !global_full) return;
+        const global_full = if (self.options.resource_manager) |manager| blk: {
+            const decision = manager.admissionDecision(.lsm_in_memory_state, incoming_bytes);
+            if (decision.pressure == .hard and decision.hard_limit_bytes != 0 and incoming_bytes > decision.hard_limit_bytes)
+                return error.ResourceBudgetExceeded;
+            break :blk decision.pressure == .hard;
+        } else false;
         const budget = self.options.background_io_budget_bytes;
+        if (self.activeImmutableMemtableCount() == 0) {
+            if (!global_full or self.mutable.entryCount() == 0) return;
+            if (budget != 0 and !self.options.background_io_allow_oversized_single_job and
+                self.mutable.estimatedLogicalBytes() *| 2 > budget) return error.ResourceBudgetExceeded;
+            self.mutable_relief_requested = true;
+            self.notePotentialMaintenanceDebtLocked();
+            return error.WriterLocked;
+        }
+        if (!count_full and !bytes_full and !global_full) return;
         if (budget != 0 and !self.options.background_io_allow_oversized_single_job and
             estimatedFlushIoBytes(self.activeImmutableMemtables()[0]) > budget) return error.ResourceBudgetExceeded;
         self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
@@ -5299,6 +5327,7 @@ pub const Backend = struct {
         try self.immutable_wal_ranges.ensureUnusedCapacity(self.allocator, 1);
         rotated.* = try self.mutable.toStateMove(self.allocator);
         self.immutable_memtables.appendAssumeCapacity(rotated);
+        self.mutable_relief_requested = false;
         self.active_immutable_logical_bytes +|= rotated_logical_bytes;
         self.immutable_wal_ranges.appendAssumeCapacity(self.mutable_wal_range);
         self.mutable_wal_range = .{};
@@ -5379,7 +5408,7 @@ pub const Backend = struct {
             // Yield the lane to other owners. Never spin on a denied budget.
             if (progressed) {
                 self.scheduleImmutableFlushJob();
-                if (self.manifest_relief_credit != null or (self.wal_pressure_blocked and self.wal_checkpoint_pending))
+                if (self.admissionWorkPending() or (self.wal_pressure_blocked and self.wal_checkpoint_pending))
                     self.scheduleMaintenanceJobIfNeededLocked();
             }
         }
@@ -5400,7 +5429,7 @@ pub const Backend = struct {
         const pending_memory = @import("lsm_backend/memtable_reclamation.zig").pending(self);
         const ledger_cleanup = after_reclamation and (pending_ledger or pending_memory);
         if (self.options.backend.read_only and !ledger_cleanup) return;
-        if (self.manifest_relief_credit == null and self.bulkIngestActive() and !ledger_cleanup and self.outputCleanupDelayLocked() == null and self.pending_bulk_plan == null and self.retired_bulk_plans == null and self.tombstoneReconcileDelayLocked() == null and !self.wal_checkpoint_pending and !self.bulkTieredL0MaintenanceDueLocked() and !(self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue())) return;
+        if (!self.admissionWorkPending() and self.bulkIngestActive() and !ledger_cleanup and self.outputCleanupDelayLocked() == null and self.pending_bulk_plan == null and self.retired_bulk_plans == null and self.tombstoneReconcileDelayLocked() == null and !self.wal_checkpoint_pending and !self.bulkTieredL0MaintenanceDueLocked() and !(self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue())) return;
         const score = self.maintenanceScoreLocked() - @intFromBool(pending_ledger and !after_reclamation) - @intFromBool(pending_memory and !after_reclamation);
         if (self.options.maintenance_waker != null) {
             if (score != 0) self.wakeMaintenanceWorker();
@@ -5409,7 +5438,7 @@ pub const Backend = struct {
         if (self.maintenance_job_in_flight) return;
         if (!self.bulkIngestActive() and !ledger_cleanup) {
             if (self.immutable_flush_job_in_flight or self.immutable_flush_build_in_flight) return;
-            if (self.activeImmutableMemtableCount() > 0 and self.manifest_relief_credit == null) return;
+            if (self.activeImmutableMemtableCount() > 0 and !self.admissionWorkPending()) return;
         }
         if (!self.background_executor.canRunDetached()) return;
         if (!self.bulkIngestActive() and score == 0 and !self.hasReclaimableObsoletePathsLocked()) return;
@@ -6318,6 +6347,10 @@ pub const Backend = struct {
         if (!self.manifestCreditFits(wire)) return error.ResourceBudgetExceeded;
         self.manifest_reserved_mutation_bytes += wire;
         return .{ .backend = self, .bytes = wire };
+    }
+
+    fn admissionWorkPending(self: *const Backend) bool {
+        return self.manifest_relief_credit != null or self.mutable_relief_requested;
     }
 
     fn manifestReliefBusy(self: *const Backend) bool {
@@ -9462,7 +9495,7 @@ pub const Backend = struct {
         if (self.retired_ledger_snapshots != null and !self.ledger_reclaim_in_flight) return 0;
         if (@import("lsm_backend/memtable_reclamation.zig").pending(self)) return 0;
         if (self.manifest_recovery_required) return null;
-        if (self.manifest_relief_credit != null and !self.manifestReliefBusy()) return 0;
+        if (self.admissionWorkPending() and !self.manifestReliefBusy()) return 0;
 
         // Keep the advertised deadline consistent with runMaintenanceStepLocked:
         // an open bulk session exposes only resource/durability checkpoints.
@@ -10884,6 +10917,55 @@ fn implementationTests() type {
             try std.testing.expect(!backend.immutable_flush_job_in_flight);
             try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
             try std.testing.expectEqual(@as(usize, 1), backend.runs.count());
+        }
+
+        test "lsm ordered admission sends a full mutable generation to a worker before WAL" {
+            const a = std.testing.allocator;
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            var lane = WindowFlushLane{};
+            const executor = BackgroundExecutor.initLane(lane.lane(), 791);
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/ordered-mutable-debt", .{
+                .storage = storage.storage(),
+                .resource_manager = &manager,
+                .background_executor = &executor,
+                .flush_threshold = 10000,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_memtables = 8,
+            });
+            defer backend.close();
+            var bound = try backend.runtimeStore(a, .{ .name = "docs" });
+            defer bound.deinit();
+            const opts = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+            const payload = @as([128 * 1024]u8, @splat(7));
+            var first = try bound.beginBatchWithOptions(opts);
+            try first.put("seed", &payload);
+            try first.commit();
+            try std.testing.expectEqual(1, backend.mutable.entryCount());
+            const before = backend.write_stats.wal_append_records;
+            const budget = &manager.slices[@backingInt(resource_manager_mod.Slice.lsm_in_memory_state)].budget;
+            budget.hard_limit_bytes = manager.sliceStats(.lsm_in_memory_state).used_bytes;
+            for (0..4) |_| {
+                var next = try bound.beginBatchWithOptions(opts);
+                defer next.abort();
+                try next.put("second", "value");
+                try std.testing.expectError(error.WriterLocked, next.commit());
+            }
+            try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            try std.testing.expect(backend.mutable_relief_requested);
+            const job = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer job.deinit(job.ptr);
+            try job.run(job.ptr);
+            try std.testing.expect(!backend.mutable_relief_requested);
+            try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
+            var retry = try bound.beginBatchWithOptions(opts);
+            try retry.put("second", "value");
+            try retry.commit();
+            try std.testing.expectEqual(before + 1, backend.write_stats.wal_append_records);
+            try std.testing.expectEqualSlices(u8, &payload, try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "seed"));
         }
 
         test "lsm maintenance owner retries refused submission without another foreground write" {
