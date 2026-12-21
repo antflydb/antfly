@@ -1792,10 +1792,19 @@ What changed to get here:
   its views). It gives the live executor's token ids on E2B and E4B, and
   E2B's greedy text matches llama.cpp. On an M4 Max, back to back, E4B
   decodes at 79.1 to 80.1 tokens per second against 78.9 to 79.8 for the
-  executor; E2B at 139.4 and 139.1 against 146.5 and 148.1. Each E2B step
-  records about a thousand plan nodes and Metal does not relaunch frames,
-  so the executor keeps Gemma for now. `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`
-  alone does not send the CLI to the pipeline: the automatic prepared
+  executor. E2B was 5% behind at first (139 against 147). Both paths
+  encode one compute encoder of 143 scopes per step; the planned step
+  added a blit encoder for two small device copies (the final hidden row's
+  defensive snapshot and a 4-byte scalar). Small aligned copies inside an
+  open frame now run as a compute dispatch (`antfly_buffer_copy4`,
+  `ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY` restores the blit), so a
+  planned E2B step has no blit and the same GPU time per frame as the
+  executor. Alternating runs of 200 tokens still leave the planned step
+  0.4% to 1.9% behind (133.0 against 133.5 on one prompt, 136.8 against
+  139.4 on another), so the executor keeps Gemma for now. The planned step
+  is selected with `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1
+  ANTFLY_GPT_PLAIN_KV=1`; `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0` alone
+  does not send the CLI to the pipeline, because the automatic prepared
   runtime still takes Gemma 4.
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
