@@ -33,6 +33,7 @@ import test_online_merge_recovery as merge_faults
 from conftest import internal_service_headers, setting_authority_header
 from helpers import (
     PhaseTimings,
+    ddl_publication_pending,
     execute_distributed_sql,
     retryable_precommit_read,
     wait_for_ddl_restore,
@@ -53,6 +54,8 @@ def test_precommit_read_retry_requires_idle_statement_without_receipt():
     }
     assert retryable_precommit_read(diagnostic)
     for change in (
+        {"ddl_receipt": {}},
+        {"code": "57014"},
         {"transaction_id": "recorded"},
         {"transaction_status": "active"},
         {"transaction_status": None},
@@ -1377,20 +1380,6 @@ def test_initial_fk_publishes_sql_identity_counter(
             )["rows"] == [*rows, [generated, reference]]
 
 
-def _ddl_publication_pending(diagnostic):
-    return (
-        diagnostic.get("code") == "53300"
-        and diagnostic.get("retryable") is True
-        and diagnostic.get("transaction_status") == "idle"
-        and diagnostic.get("transaction_id") is None
-        and diagnostic.get("ddl_receipt") is None
-        and diagnostic.get("message")
-        == "The relation catalog publication is not ready to authorize this DDL. "
-        "No schema change was admitted. Wait for catalog publication, "
-        "then retry the complete DDL."
-    )
-
-
 def test_ddl_retry_requires_explicit_nonadmission_without_receipt():
     diagnostic = {
         "code": "53300",
@@ -1402,7 +1391,7 @@ def test_ddl_retry_requires_explicit_nonadmission_without_receipt():
             "then retry the complete DDL."
         ),
     }
-    assert _ddl_publication_pending(diagnostic)
+    assert ddl_publication_pending(diagnostic)
     for change in (
         {"transaction_status": "active"},
         {"transaction_id": "recorded"},
@@ -1411,7 +1400,7 @@ def test_ddl_retry_requires_explicit_nonadmission_without_receipt():
         {"message": "DDL outcome unknown."},
         {"retryable": False},
     ):
-        assert not _ddl_publication_pending(diagnostic | change)
+        assert not ddl_publication_pending(diagnostic | change)
 
 
 def _submit_ddl_when_admitted(session, base, statement):
@@ -1421,7 +1410,9 @@ def _submit_ddl_when_admitted(session, base, statement):
         )
         if response.status_code == 503:
             diagnostic = response.json()
-            if _ddl_publication_pending(diagnostic):
+            if ddl_publication_pending(diagnostic) or retryable_precommit_read(
+                diagnostic
+            ):
                 return None
         return response
 
@@ -1672,12 +1663,20 @@ def test_initial_fk_is_enforced_through_a_new_partition(
                 response.text if response is not None else None,
                 cluster.debug_logs(),
             )
-            assert wait_until(
-                lambda: (
-                    session.get(f"{base}/tables/{name}", timeout=5).status_code == 200
-                ),
-                timeout_s=90,
-            ), cluster.debug_logs()
+            last = None
+
+            def visible():
+                nonlocal last
+                observed = session.get(f"{base}/tables/{name}", timeout=5)
+                last = (observed.status_code, observed.text[:256])
+                return observed.status_code == 200
+
+            assert wait_until(visible, timeout_s=90), (
+                name,
+                response.text[:512],
+                last,
+                cluster.debug_logs(),
+            )
 
         create(f"CREATE TABLE {target} (id bigint PRIMARY KEY)", target)
         assert backups._wait_for_constraints_enforced(session, base, target), (

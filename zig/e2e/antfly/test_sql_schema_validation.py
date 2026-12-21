@@ -41,11 +41,19 @@ three_by_three_backup_cluster = replicated_cluster_fixture
 
 def _wait_validation(client, path, token, logs, *, failure=False):
     deadline = time.monotonic() + 45
+    last_response = None
+    last_progress = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise AssertionError(
-                ("Schema publication polling timed out", token, logs())
+                (
+                    "Schema publication polling timed out",
+                    token,
+                    last_response,
+                    last_progress,
+                    logs(),
+                )
             )
         # Re-read only the original receipt. Never repeat the ALTER on timeout.
         try:
@@ -59,6 +67,7 @@ def _wait_validation(client, path, token, logs, *, failure=False):
                 raise
             time.sleep(0.1)
             continue
+        last_response = observed.status_code
         if observed.status_code in (503, 504) and time.monotonic() < deadline:
             time.sleep(0.1)
             continue
@@ -68,6 +77,7 @@ def _wait_validation(client, path, token, logs, *, failure=False):
             logs(),
         )
         progress = observed.json()
+        last_progress = progress
         assert progress["schema_validation_token"] == token
         if progress["state"] == "succeeded":
             assert not failure, progress
@@ -83,7 +93,6 @@ def _wait_validation(client, path, token, logs, *, failure=False):
             assert failure and progress["failure"] == "not_null_violation", progress
             return progress
         assert progress["state"] in ("pending", "admission_unknown"), progress
-        assert time.monotonic() < deadline, (progress, logs())
         time.sleep(0.05)
 
 
@@ -210,6 +219,18 @@ def test_distributed_sql_validation_receipts_survive_cold_majorities(
         def sql(origin, query):
             return execute_distributed_sql(cluster, session, origin, query)
 
+        def validate(*, allowed_error_code=None):
+            # Both attempts scan the current rows before admission. Only
+            # retry an explicit idle precommit read failure without a receipt.
+            return execute_distributed_sql(
+                cluster,
+                session,
+                reader,
+                statement,
+                retry_precommit_read=True,
+                allowed_error_code=allowed_error_code,
+            )
+
         created = sql(
             writer, "CREATE TABLE usage_records(id BIGINT PRIMARY KEY, status TEXT)"
         )
@@ -227,9 +248,7 @@ def test_distributed_sql_validation_receipts_survive_cold_majorities(
         read = "SELECT status FROM usage_records ORDER BY id"
         before = sql(reader, read)["rows"]
         assert before == [[None], ["open"]]
-        validation = execute_distributed_sql(
-            cluster, session, reader, statement, allowed_error_code="23502"
-        )
+        validation = validate(allowed_error_code="23502")
         if validation.get("code") != "23502":
             rejected = validation["ddl_receipt"]["schema_validation_token"]
             _wait_validation(
@@ -237,7 +256,7 @@ def test_distributed_sql_validation_receipts_survive_cold_majorities(
             )
         assert sql(observer, read)["rows"] == before
         sql(writer, "UPDATE usage_records SET status='ready' WHERE id=1")
-        accepted = sql(reader, statement)["ddl_receipt"]
+        accepted = validate()["ddl_receipt"]
         token = accepted["schema_validation_token"]
         progress = _wait_validation(
             session, observer + scoped, token, cluster.debug_logs
