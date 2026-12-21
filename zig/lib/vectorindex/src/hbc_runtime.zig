@@ -475,6 +475,7 @@ pub const BatchVectorLookup = struct {
 
 pub const BatchInsertOptions = struct {
     append_replay_subtree: bool = false,
+    refine_replay_pairs: bool = false,
     /// Share one authoritative transformed leaf matrix between centroid and
     /// payload refresh on eager batch deletes. Does not defer either refresh.
     reuse_delete_vectors: bool = false,

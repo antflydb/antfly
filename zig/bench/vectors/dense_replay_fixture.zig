@@ -78,7 +78,10 @@ fn effortSweep(io: std.Io, queries: []const f32, truth: []const Top, rows: usize
         db.* = try db_mod.DB.open(a, path, .{ .identity_namespace = identity, .online_source_authority = .native, .open_mode = .writer_no_replay, .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
         opened += 1;
         const entry = db.core.index_manager.denseIndex("dense_idx") orelse return error.MissingIndex;
-        if (entry.index.stats().active_count != rows or !(try entry.index.verifyTreeLinks()).consistent()) return error.IncompleteReplay;
+        const stats = entry.index.stats();
+        const links = try entry.index.verifyTreeLinks();
+        if (stats.active_count != rows or !links.consistent()) return error.IncompleteReplay;
+        std.debug.print("effort_tree arm={} nodes={} rows={}\n", .{ opened - 1, links.nodes_visited, stats.active_count });
     }
     // Warm both trees on identical requests. Alternate the first tree and
     // rotate the first effort so no setting always sees the cold query.

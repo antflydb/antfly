@@ -10903,7 +10903,7 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
             ((left + 1) / 2)
         else
             @min(left, capacity);
-        try appendReplayWindow(self, txn, items, order[offset..][0..count], inputs[0..count], matrix[0 .. count * dims], prepared[0..count]);
+        try appendReplayWindow(self, txn, items, order[offset..][0..count], inputs[0..count], matrix[0 .. count * dims], prepared[0..count], options.refine_replay_pairs);
         offset += count;
     }
     self.metadata.active_count = try std.math.add(u64, self.metadata.active_count, items.len);
@@ -10921,6 +10921,7 @@ fn appendReplayWindow(
     inputs: []bulk_build.PreparedBulkBuildInput,
     matrix: []f32,
     prepared: []PreparedBatchInsert,
+    refine_pairs: bool,
 ) !void {
     const dims: usize = self.config.dims;
     for (order, 0..) |slot, i| {
@@ -10952,6 +10953,7 @@ fn appendReplayWindow(
         _ = try routeBatchInsertsToLeaves(self, txn, matrix, inputs.len, false, prepared, &routing.scratch);
     }
     for (prepared, order) |point, *slot| slot.* = point.item_index;
+    if (refine_pairs) try refineReplayPairs(self, inputs, order);
     var cursor: usize = 0;
     while (cursor < prepared.len) {
         try self.checkConstruction();
@@ -10961,6 +10963,60 @@ fn appendReplayWindow(
         const end = cursor + if (remaining > n and remaining - n < n / 2) (remaining + 1) / 2 else n;
         try attachReplayCluster(self, txn, inputs, order[cursor..end]);
         cursor = end;
+    }
+}
+
+/// Experiment with improving leaf cohesion without fetching historical
+/// payloads. For two fixed centers, assigning the largest cosine margins
+/// to the left minimizes total loss subject to both leaf capacities.
+/// Preserve the original order for ties and the existing small-tail rule.
+fn refineReplayPairs(self: anytype, inputs: []const bulk_build.PreparedBulkBuildInput, order: []usize) !void {
+    const leaf: usize = self.config.leaf_size;
+    if (order.len <= leaf) return;
+    const dims: usize = self.config.dims;
+    const Margin = struct {
+        index: usize,
+        rank: usize,
+        score: f32,
+        fn prefer(_: void, a: @This(), b: @This()) bool {
+            return if (a.score == b.score) a.rank < b.rank else a.score > b.score;
+        }
+    };
+    const capacity = @min(2 * leaf, order.len);
+    const scratch_bytes = 2 * dims * @sizeOf(f32) + capacity * @sizeOf(Margin);
+    addApplyWorkspaceBytes(self, scratch_bytes);
+    defer releaseApplyWorkspaceBytes(self, scratch_bytes);
+    const centers = try self.alloc.alloc(f32, 2 * dims);
+    defer self.alloc.free(centers);
+    const margins = try self.alloc.alloc(Margin, capacity);
+    defer self.alloc.free(margins);
+    const left = centers[0..dims];
+    const right = centers[dims..];
+    var start: usize = 0;
+    while (order.len - start > leaf) {
+        try self.checkConstruction();
+        const remaining = order.len - start;
+        const n = if (remaining < leaf + leaf / 2) (remaining + 1) / 2 else leaf;
+        const m = if (remaining - n > leaf and remaining - n < leaf + leaf / 2)
+            (remaining - n + 1) / 2
+        else
+            @min(leaf, remaining - n);
+        const pair = order[start..][0 .. n + m];
+        @memset(centers, 0);
+        for (pair, 0..) |index, i| vec.add(if (i < n) left else right, inputs[index].transformed);
+        normalizeCentroidForMetric(self, left);
+        normalizeCentroidForMetric(self, right);
+        const keys = margins[0..pair.len];
+        for (pair, keys, 0..) |index, *key, i| {
+            const v = inputs[index].transformed;
+            const score = vec.dot(v, left) - vec.dot(v, right);
+            if (!std.math.isFinite(score)) return error.InvalidVector;
+            key.* = .{ .index = index, .rank = i, .score = score };
+        }
+        std.mem.sort(Margin, keys, {}, Margin.prefer);
+        for (pair, keys) |*slot, key| slot.* = key.index;
+        start += n;
+        if (remaining <= leaf + leaf / 2) break;
     }
 }
 

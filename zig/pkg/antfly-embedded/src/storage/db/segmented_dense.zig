@@ -23,6 +23,7 @@ const policy = @import("query/search_exec.zig");
 const types = @import("types.zig");
 const hbc = @import("../hbc_adapter.zig");
 const segments = @import("antfly_vectorindex").hbc_segments;
+pub const Device = @import("../benchmark_device_io.zig").Device;
 const vec = @import("antfly_vector").vector;
 const now = @import("antfly_platform").time.monotonicNs;
 const Atomic = std.atomic.Value;
@@ -516,6 +517,11 @@ pub const Store = struct {
         if (self.merger != null) return error.AlreadyStarted;
         self.merger = try std.Thread.spawn(.{}, Controller.run, .{&self.service});
     }
+    pub fn publishedMerges(self: *Store) usize {
+        self.service.gate.lockUncancelable(self.io);
+        defer self.service.gate.unlock(self.io);
+        return self.service.merges;
+    }
     pub fn consolidate(self: *Store) !void {
         try self.finishWrites();
         if (self.merger == null) try self.startMerges();
@@ -541,15 +547,32 @@ pub const Store = struct {
             return cut.admits(std.mem.bytesToValue(u64, data[0..8]));
         }
     };
+    const Reader = struct {
+        view: Controller.View,
+        cut: Cut,
+        fn release(reader: *Reader) void {
+            reader.view.release(reader.cut.store);
+            reader.* = undefined;
+        }
+    };
+    fn pin(self: *Store, tenant: u64) Reader {
+        // Reading the durable frontier *after* the manifest pin can only
+        // extend the exact suffix. An older query keeps the old versions.
+        const view = self.service.pin();
+        return .{ .view = view, .cut = .{ .store = self, .tenant = tenant, .end = self.end.load(.acquire) } };
+    }
     pub fn search(self: *Store, tenant: u64, q: []const f32, dest: []Hit, effort: f32) ![]const Hit {
+        var reader = self.pin(tenant);
+        defer reader.release();
+        return searchPinned(&reader, q, dest, effort);
+    }
+    fn searchPinned(reader: *Reader, q: []const f32, dest: []Hit, effort: f32) ![]const Hit {
+        const self = reader.cut.store;
+        var cut = reader.cut;
+        const view = &reader.view;
         if (q.len != self.cfg.dims or dest.len == 0 or !(effort >= 0 and effort <= 1)) return error.InvalidRequest;
         for (q) |x| if (!std.math.isFinite(x)) return error.InvalidVector;
         const start = now();
-        var view = self.service.pin();
-        defer view.release(self);
-        // Reading the durable frontier *after* the manifest pin can only
-        // extend the exact suffix. An older query keeps the old versions.
-        var cut = Cut{ .store = self, .tenant = tenant, .end = self.end.load(.acquire) };
         var top = Top{ .dest = dest };
         for (view.items()) |r| {
             // Apply the DB policy independently to each tree. A raw HBC
@@ -621,6 +644,11 @@ pub fn exercise(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
         const store = try Store.open(a, io, path, opts);
         defer store.close();
         try std.testing.expectEqual(@as(usize, 256), store.end.load(.acquire));
+        var prior = store.pin(1);
+        defer prior.release();
+        var before: [10]Hit = undefined;
+        try std.testing.expectEqual(@as(usize, 10), (try Store.searchPinned(&prior, &q, &before, 1)).len);
+        try std.testing.expectEqual(@as(u64, 1), before[0].id);
         const vecs = [_]Mutation{
             .{ .tenant = 1, .id = 1, .vector = &other },
             .{ .tenant = 1, .id = 2, .vector = null },
@@ -635,15 +663,17 @@ pub fn exercise(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
         for (&batch, 0..) |*m, i| m.* = .{ .tenant = 1, .id = 258 + i, .vector = &cold };
         try store.append(&batch);
         try store.finishWrites();
-        var old = store.service.pin();
-        defer old.release(store);
-        try std.testing.expectEqual(@as(usize, 3), old.layout.len);
+        var old = store.pin(1);
+        defer old.release();
+        try std.testing.expectEqual(@as(usize, 3), old.view.layout.len);
         const top = try store.search(1, &q, &hits, 1);
         try std.testing.expectEqual(@as(u64, 257), top[0].id);
         for (top) |hit| try std.testing.expect(hit.id != 1 and hit.id != 2);
+        const before_merge = hits;
         try store.consolidate();
         try std.testing.expectEqual(@as(usize, 1), store.service.live.layout.len);
-        try std.testing.expect((try old.runs[0].index.verifyTreeLinks()).consistent());
+        try std.testing.expectEqualSlices(Hit, &before, try Store.searchPinned(&prior, &q, &hits, 1));
+        try std.testing.expectEqualSlices(Hit, &before_merge, try Store.searchPinned(&old, &q, &hits, 1));
         const merged = try store.search(1, &q, &hits, 1);
         try std.testing.expectEqual(@as(usize, expected.len), merged.len);
         @memcpy(&expected, merged);
@@ -659,5 +689,14 @@ pub fn exercise(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
         try std.testing.expectEqual(@as(u64, 1), scoped[0].id);
         try store.append(&.{.{ .tenant = 2, .id = 1, .vector = null }});
         try std.testing.expectEqual(@as(usize, 0), (try store.search(2, &q, &hits, 1)).len);
+        try std.testing.expectEqualSlices(Hit, &expected, try store.search(1, &q, &hits, 1));
+    }
+    {
+        const store = try Store.open(a, io, path, opts);
+        defer store.close();
+        try std.testing.expectEqual(@as(usize, 0), (try store.search(2, &q, &hits, 1)).len);
+        try store.consolidate();
+        try std.testing.expectEqual(@as(usize, 0), (try store.search(2, &q, &hits, 1)).len);
+        try std.testing.expectEqual(@as(u64, 257), (try store.search(1, &q, &hits, 1))[0].id);
     }
 }

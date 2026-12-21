@@ -23,6 +23,19 @@ const time = antfly.platform_time.monotonicNs;
 const A = std.heap.c_allocator;
 const K = 100;
 const Top = [K]u64;
+
+// Optional Linux cgroup counters. Missing, reset or unaccounted device
+// samples must never be reported as a zero-cost interval.
+const Traffic = struct {
+    previous: ?seg.Device,
+    fn mark(self: *Traffic, io: std.Io, label: []const u8) !void {
+        const earlier = self.previous orelse return;
+        const current = try seg.Device.sampleWithIo(io) orelse return error.MissingDeviceCounter;
+        const delta = try current.difference(earlier);
+        self.previous = current;
+        std.debug.print("segment device stage={s} reads={} writes={} bytes_read={} bytes_written={}\n", .{ label, delta.reads, delta.writes.?, delta.bytes, delta.written.? });
+    }
+};
 fn report(label: []const u8, samples: []u64) void {
     if (samples.len == 0) return;
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
@@ -87,7 +100,7 @@ const Monitor = struct {
                 continue;
             }
             if (topK(m.s, m.f.at(slot))) |ids| {
-                lat[ok % lat.len] = time() - t;
+                lat[ok % lat.len] = time() - now;
                 ok += 1;
                 if (std.mem.eql(u8, m.label, "merging")) {
                     const oracle = &m.f.truth[slot % m.f.truth.len];
@@ -132,6 +145,7 @@ pub fn run(io: std.Io, source: std.Io.File, output: []const u8, rows: usize, dim
     {
         const s = try seg.Store.open(A, io, output, cfg);
         defer s.close();
+        var traffic = Traffic{ .previous = try seg.Device.sampleWithIo(io) };
         var m = Monitor{ .s = s, .f = f, .label = "ingestion" };
         var worker: ?std.Thread = null;
         defer if (worker) |t| m.join(t);
@@ -146,9 +160,11 @@ pub fn run(io: std.Io, source: std.Io.File, output: []const u8, rows: usize, dim
             try s.append(changes[0..count]);
             lat[cursor / n] = time() - t;
             cursor += count;
+            if (cursor % 8192 == 0 or cursor == rows) std.debug.print("ack rows={} elapsed_ns={} sealed={}\n", .{ cursor, time() - begin, s.seal_rows.load(.acquire) });
             if (worker == null) worker = try std.Thread.spawn(.{}, Monitor.run, .{&m});
         }
         const ack = time();
+        const at_ack = s.publishedMerges();
         if (s.end.load(.acquire) != rows) return error.MissingVersion;
         _ = try topK(s, f.at(0));
         const visible = time();
@@ -157,12 +173,15 @@ pub fn run(io: std.Io, source: std.Io.File, output: []const u8, rows: usize, dim
         m.join(worker.?);
         worker = null;
         if (m.errors != 0) return error.ProbeFailures;
+        try traffic.mark(io, "ingestion");
         var view = s.service.pin();
         const count = view.layout.len;
         view.release(s);
         report("write", lat);
+        std.debug.print("segment merges_at_ack={} merges_at_seal={}\n", .{ at_ack, s.publishedMerges() });
         std.debug.print("segment rows={} ack_ns={} searchable_probe_ns={} sealed_ns={} runs={} seal_rows={} seal_ns={}\n", .{ rows, ack - begin, visible - begin, sealed - begin, count, s.seal_rows.load(.acquire), s.seal_ns.load(.acquire) });
         try f.measure(s, "sealed", expected, false);
+        try traffic.mark(io, "sealed");
         var merging = Monitor{ .s = s, .f = f, .label = "merging" };
         const merge_start = time();
         const monitor = try std.Thread.spawn(.{}, Monitor.run, .{&merging});
@@ -171,8 +190,10 @@ pub fn run(io: std.Io, source: std.Io.File, output: []const u8, rows: usize, dim
             try s.consolidate();
         }
         if (merging.errors != 0) return error.ProbeFailures;
-        std.debug.print("segment merged_ns={} merges={} live={} rewritten={} checkpoint_bytes={} merge_work_ns={}\n", .{ time() - merge_start, s.service.merges, s.service.concurrent_merges, s.merge_rows.load(.acquire), s.checkpoint_bytes.load(.acquire), s.merge_ns.load(.acquire) });
+        try traffic.mark(io, "merging");
+        std.debug.print("segment merged_ns={} merges={} live={} rewritten={} checkpoint_bytes={} merge_work_ns={} peak_runs={}\n", .{ time() - merge_start, s.service.merges, s.service.concurrent_merges, s.merge_rows.load(.acquire), s.checkpoint_bytes.load(.acquire), s.merge_ns.load(.acquire), s.service.high_water });
         try f.measure(s, "consolidated", expected, false);
+        try traffic.mark(io, "consolidated");
     }
     const restart = time();
     const reopened = try seg.Store.open(A, io, output, cfg);

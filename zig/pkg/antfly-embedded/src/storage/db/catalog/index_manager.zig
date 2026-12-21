@@ -33926,6 +33926,7 @@ pub const IndexManager = struct {
         }
         var opts = denseHbcBatchOptions(batch_options, all_vector_ids_new, entry.index.hasExternalVectorLoader());
         opts.append_replay_subtree = attach and deletes.len == 0 and all_vector_ids_new;
+        opts.refine_replay_pairs = opts.append_replay_subtree and environmentFlag("ANTFLY_EXPERIMENT_REFINE_REPLAY_PAIRS", false);
         try entry.index.batchApplyOptions(items, deletes, opts);
         logBenchHbcWrite(self.alloc, "batch_apply", entry, items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
     }

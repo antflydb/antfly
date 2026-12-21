@@ -252,3 +252,32 @@ bytes sum logical file sizes at build time, including intermediate runs.
 Device I/O, WAL traffic and retained size need separate counters. The tiny
 tenant regression covers update, deletion, interrupted publication and
 reader pinning. Run it with `zig build dense-replay-construction-test`.
+
+For per-stage Linux I/O, set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the data
+device's major and minor numbers, such as `8:0`. Give the process its own
+cgroup and ensure that the device already has an entry in
+`/sys/fs/cgroup/io.stat`. Counters cover all work on that device in the
+cgroup, including overlapping workers. The fixture fails on missing or
+decreasing counters. It omits device output when no device is configured.
+`merges_at_ack` and `merges_at_seal` sample the published merge count.
+`live` also includes merges completed during the sealed scoring pass
+before the controller receives a drain request.
+
+### Local placement experiment
+
+To test the bounded placement pass, build a fresh attached tree with
+`ANTFLY_EXPERIMENT_REFINE_REPLAY_PAIRS=1`. The default is off. Each
+depth-first pair of adjacent leaf groups gets a cosine centroid per group.
+Sort their new vectors by relative affinity to the two centroids and keep
+both group sizes fixed. Walk adjacent pairs from left to right, allowing
+a boundary to exchange vectors without reading any existing leaf payload.
+Equal scores keep their previous order. Scratch space is proportional to two
+centroids and at most two leaves of scores and row indices.
+
+Use the same replay fixture with that setting disabled and enabled. Keep
+`ANTFLY_DENSE_FIXTURE_REQUIRE_ATTACH=1` on both arms, record the number
+and size of attached windows, and use disposable copies for paired requests.
+The effort reducer uses the first arm at 0.50 as its reference. Check both
+coverage and search quality because a change in tree geometry can change
+approximate rankings. Repeat across seeds and insertion orders before
+drawing a conclusion about defaults.
