@@ -12,6 +12,8 @@ The follow-up sections track fixes for logical publication and subscription reco
 
 Ten distributed server cases passed in a stripped Debug build. Both Raft and QuePaxa rejected an unconfirmed pressure report at the current revision, released real history pressure and preserved feed expiry across metadata owner loss in the [changefeed suite](../../e2e/antfly/test_changefeed_cluster.py). Both also recovered private temporary relations after an owner crash and completed a single close across catalog owner loss in the [catalog suite](../../e2e/antfly/test_system_catalog.py). These cases cover failover and observation validation. They do not exercise every delayed worker after a second transfer back to the original owner.
 
+Subsequent runs with the native retirement checkpoint fix exposed intermittent failures. Both engines returned `57014` on ordinary TEMP close after an owner crash. One QuePaxa replacement insert returned `SessionWriteOutcomeUnknown` after a metadata compare lost its outcome. The handoff scenarios passed together in one repeat, then QuePaxa returned `57014` on both ordinary close and close during handoff. Keep TEMP close and transaction outcome recovery open. Never repeat the insert on the assumption that the first attempt failed.
+
 ## Enforcement shared by multiple workers
 
 | Boundary | Evidence in source | Qualification |

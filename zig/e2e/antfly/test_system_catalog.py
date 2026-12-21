@@ -4401,12 +4401,21 @@ def _temporary_owner_recovery(cluster, *, lose_catalog_owner):
                 "The SQL connection scope or setting overlay changed during this request."
             )
             assert stale.get("transaction_id") is None
-        execute(successor, select, expected_errors=("42P01",))
-        # A ready boot proves local recovery. Catalog retirement of the
-        # previous owner's private namespace can finish independently.
+        # The old namespace can retire between resolution and execution.
+        # Never allow the successor to read it, even during that transition.
+        probe = execute(successor, select, expected_errors=("42P01", "40001"))
+        if probe["code"] == "40001":
+            assert probe["message"].startswith(
+                "The table or policy definition changed before the statement"
+            )
+            assert probe.get("retryable") is True
+            assert probe.get("transaction_status") == "idle"
+            assert probe.get("transaction_id") is None
         assert wait_until(lambda: namespaces() == set(), timeout_s=45), (
             cluster.debug_logs()
         )
+        # Require definitive absence after retirement on this same connection.
+        execute(successor, select, expected_errors=("42P01",))
         execute(successor, f"CREATE TEMP TABLE {table} (n INTEGER)")
         replacement = wait_until(namespaces, timeout_s=20)
         assert (
