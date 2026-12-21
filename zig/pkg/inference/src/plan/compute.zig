@@ -1389,7 +1389,6 @@ pub const PlanCompute = struct {
             // stream capture refuses host copies). Rerun the forward with
             // this segment unframed; a genuine failure recurs there.
             if (framed and self.declineFrame(ordinal)) {
-                std.debug.print("DEBUG-DIVERGE frame-decline-node op={?s} err={s}\n", .{ if (failed_op) |o| @tagName(o) else null, @errorName(err) });
                 self.declined_op = failed_op;
                 self.declined_error = err;
                 return error.PlanDiverged;
@@ -1401,7 +1400,6 @@ pub const PlanCompute = struct {
             self.submitFrame(outputs) catch |err| {
                 // Nothing of the segment ran; rerun the forward without it.
                 if (self.declineFrame(ordinal)) {
-                    std.debug.print("DEBUG-DIVERGE frame-decline-submit err={s}\n", .{@errorName(err)});
                     self.declined_op = null;
                     self.declined_error = err;
                     return error.PlanDiverged;
@@ -1681,7 +1679,6 @@ pub const PlanCompute = struct {
 
     fn requirePredicted(self: *PlanCompute, comptime op: Op, stored: *const Wrapper(op).Arguments, result: ?CT) !CT {
         return result orelse {
-            std.debug.print("DEBUG-DIVERGE requirePredicted op={s}\n", .{@tagName(op)});
             self.outcomes.put(self.allocator, Wrapper(op).shapeKey(stored), .mixed) catch {};
             return error.PlanDiverged;
         };
@@ -3071,7 +3068,6 @@ fn Wrapper(comptime op: Op) type {
             // would be a lost write: the forward diverges instead.
             if (comptime class == .effect and Payload(R) == bool) {
                 if (!result) {
-                    std.debug.print("DEBUG-DIVERGE exec-effect-bool op={s}\n", .{name});
                     return error.PlanDiverged;
                 }
                 return;
@@ -3080,7 +3076,6 @@ fn Wrapper(comptime op: Op) type {
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
-                std.debug.print("DEBUG-DIVERGE exec-optional-null op={s}\n", .{name});
                 self.outcomes.put(self.allocator, shapeKey(stored), .mixed) catch {};
                 return error.PlanDiverged;
             } else result;
