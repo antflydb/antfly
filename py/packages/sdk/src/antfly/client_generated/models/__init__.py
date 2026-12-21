@@ -1312,6 +1312,7 @@ from .inference_read_object import InferenceReadObject
 from .inference_read_object_object import InferenceReadObjectObject
 from .inference_read_request import InferenceReadRequest
 from .inference_read_request_cache_dtype import InferenceReadRequestCacheDtype
+from .inference_read_request_task import InferenceReadRequestTask
 from .inference_read_response import InferenceReadResponse
 from .inference_read_response_document import InferenceReadResponseDocument
 from .inference_read_response_events_item import InferenceReadResponseEventsItem
@@ -4264,6 +4265,7 @@ __all__ = (
     "InferenceReadObjectObject",
     "InferenceReadRequest",
     "InferenceReadRequestCacheDtype",
+    "InferenceReadRequestTask",
     "InferenceReadResponse",
     "InferenceReadResponseDocument",
     "InferenceReadResponseEventsItem",

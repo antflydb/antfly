@@ -17,11 +17,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -53,7 +56,53 @@ func (regions *pageRegionsList) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// Only the selected page crosses the admin boundary. The stored evidence
+// includes descriptions and raw detector metadata. Neither is a proposed edit.
+type reviewCandidate struct {
+	Box  []int  `json:"box"`
+	Text string `json:"text"`
+}
+type reviewCandidates struct {
+	Width  int               `json:"width"`
+	Height int               `json:"height"`
+	Reader string            `json:"recovery_reader"`
+	Items  []reviewCandidate `json:"candidates"`
+}
+
+func (g pageGeometry) reviewCandidates() *reviewCandidates {
+	receipt := g.Recovery
+	if receipt.Route != "detected" || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
+		return nil
+	}
+	var page struct {
+		Version int `json:"version"`
+		reviewCandidates
+	}
+	if json.Unmarshal([]byte(g.Grounding), &page) != nil || page.Version != 1 || page.Width <= 0 || page.Height <= 0 || page.Width != g.Width || page.Height != g.Height || len(page.Items) == 0 || len(page.Items) > receipt.Calls || len(page.Reader) == 0 || len(page.Reader) > 1024 {
+		return nil
+	}
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(page.Reader))) != receipt.ModelHash {
+		return nil
+	}
+	for _, item := range page.Items {
+		b := item.Box
+		if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > page.Width || b[3] > page.Height || len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {
+			return nil
+		}
+	}
+	return &page.reviewCandidates
+}
+
 type pageGeometry struct {
+	Width     int    `json:"ocr_rendered_width"`
+	Height    int    `json:"ocr_rendered_height"`
+	Grounding string `json:"grounded_page_json"`
+	Recovery  struct {
+		Calls     int
+		Route     string
+		Outcome   string
+		ModelHash string `json:"configured_model_sha256"`
+	} `json:"ocr_recovery"`
 	Method  string          `json:"method"`
 	Page    int             `json:"page_number"`
 	Box     [4]float64      `json:"page_bbox"`
@@ -133,7 +182,7 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			body["limit"] = n
 			body["fields"] = []string{"provenance.page_number", "provenance.page_bbox", "provenance.text_regions", "provenance.method"}
 			if admin {
-				body["fields"] = append(body["fields"].([]string), "text")
+				body["fields"] = append(body["fields"].([]string), "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.ocr_recovery", "provenance.grounded_page_json")
 			}
 			if skip {
 				body["fields"] = []string{"unit_id"}
@@ -207,6 +256,9 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			}
 			if admin {
 				out["text"] = hit.Source.Text
+				if suggestions := geometry.reviewCandidates(); suggestions != nil {
+					out["review_evidence"] = suggestions
+				}
 			}
 			json.NewEncoder(w).Encode(out)
 			return

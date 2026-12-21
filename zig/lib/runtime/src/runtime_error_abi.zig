@@ -1340,43 +1340,46 @@ pub const Detail = enum(c_int) {
     sql_dependent_objects_exist = 1237,
     capacity_unavailable = 1238,
     resolver_merge_namespace_change = 1239,
-    unsupported_protected_document = 1240,
-    protected_field_too_large = 1241,
-    managed_primary_key_policy_unavailable = 1242,
-    managed_operation_id_conflict = 1243,
-    managed_operation_id_expired = 1244,
-    checkpoint_leader_unavailable = 1245,
-    invalid_checkpoint_activation = 1246,
-    invalid_checkpoint_verifier = 1247,
-    checkpoint_activation_changed = 1248,
-    checkpoint_policy_already_activated = 1249,
-    incomplete_checkpoint_activation = 1250,
-    invalid_checkpoint_proof_policy = 1251,
-    checkpoint_proof_downgrade = 1252,
-    managed_write_outcome_unknown = 1253,
-    invalid_managed_apply_identity = 1254,
-    managed_row_outside_range = 1255,
-    invalid_managed_row_command = 1256,
-    invalid_protected_row = 1257,
-    native_restore_manifest_required = 1258,
-    invalid_lite_write_cipher_policy = 1259,
-    lite_write_cipher_policy_mismatch = 1260,
-    backup_write_cipher_policy_mismatch = 1261,
-    remote_unavailable = 1262,
-    invalid_lsm_wal_cipher = 1263,
-    lsm_directory_write_cipher_mismatch = 1264,
-    native_backup_restore_keyring_unavailable = 1265,
-    upstream_response_truncated = 1266,
-    invalid_protected_document_key = 1267,
-    protected_field_required = 1268,
-    native_primary_retired = 1269,
-    metadata_unavailable = 1270,
-    managed_private_value_too_large = 1271,
-    invalid_native_primary_readiness = 1272,
-    invalid_replica_state = 1273,
-    invalid_primary_key_policy_binding = 1274,
-    backend_runtime_unavailable = 1275,
-    application_decoder_unavailable = 1276,
+    read_request_timeout = 1240,
+    read_execution_timeout = 1241,
+    read_model_load_timeout = 1242,
+    unsupported_protected_document = 1243,
+    protected_field_too_large = 1244,
+    managed_primary_key_policy_unavailable = 1245,
+    managed_operation_id_conflict = 1246,
+    managed_operation_id_expired = 1247,
+    checkpoint_leader_unavailable = 1248,
+    invalid_checkpoint_activation = 1249,
+    invalid_checkpoint_verifier = 1250,
+    checkpoint_activation_changed = 1251,
+    checkpoint_policy_already_activated = 1252,
+    incomplete_checkpoint_activation = 1253,
+    invalid_checkpoint_proof_policy = 1254,
+    checkpoint_proof_downgrade = 1255,
+    managed_write_outcome_unknown = 1256,
+    invalid_managed_apply_identity = 1257,
+    managed_row_outside_range = 1258,
+    invalid_managed_row_command = 1259,
+    invalid_protected_row = 1260,
+    native_restore_manifest_required = 1261,
+    invalid_lite_write_cipher_policy = 1262,
+    lite_write_cipher_policy_mismatch = 1263,
+    backup_write_cipher_policy_mismatch = 1264,
+    remote_unavailable = 1265,
+    invalid_lsm_wal_cipher = 1266,
+    lsm_directory_write_cipher_mismatch = 1267,
+    native_backup_restore_keyring_unavailable = 1268,
+    upstream_response_truncated = 1269,
+    invalid_protected_document_key = 1270,
+    protected_field_required = 1271,
+    native_primary_retired = 1272,
+    metadata_unavailable = 1273,
+    managed_private_value_too_large = 1274,
+    invalid_native_primary_readiness = 1275,
+    invalid_replica_state = 1276,
+    invalid_primary_key_policy_binding = 1277,
+    backend_runtime_unavailable = 1278,
+    application_decoder_unavailable = 1279,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1515,6 +1518,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidDocumentExtractionConfig => status(.invalid_argument, .invalid_document_extraction_config),
         error.DocumentExtractionModelRequired => status(.invalid_argument, .document_extraction_model_required),
         error.ReadTransientFailure => status(.retryable, .read_transient_failure),
+        error.ReadRequestTimeout => status(.retryable, .read_request_timeout),
+        error.ReadExecutionTimeout => status(.retryable, .read_execution_timeout),
+        error.ReadModelLoadTimeout => status(.retryable, .read_model_load_timeout),
         error.ReadRequestFailed => status(.invalid_argument, .read_request_failed),
         error.InvalidGcsUrl => status(.invalid_argument, .invalid_gcs_url),
         error.GcsConnectionNotFoundOrOutOfScope => status(.forbidden, .gcs_connection_not_found_or_out_of_scope),
@@ -2963,6 +2969,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_alias_graph_conflict => "IndexAliasGraphConflict",
         .hierarchy_cursor_stale => "HierarchyCursorStale",
         .read_transient_failure => "ReadTransientFailure",
+        .read_request_timeout => "ReadRequestTimeout",
+        .read_execution_timeout => "ReadExecutionTimeout",
+        .read_model_load_timeout => "ReadModelLoadTimeout",
         .read_request_failed => "ReadRequestFailed",
         .invalid_gcs_url => "InvalidGcsUrl",
         .gcs_connection_not_found_or_out_of_scope => "GcsConnectionNotFoundOrOutOfScope",
@@ -4811,7 +4820,7 @@ test "reader failures preserve retry semantics and GCS failures preserve scope s
     try std.testing.expectEqual(@backingInt(Code.retryable), statusFromError(error.ReadTransientFailure).code);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), statusFromError(error.ReadRequestFailed).code);
     try std.testing.expectEqual(@backingInt(Code.forbidden), statusFromError(error.GcsConnectionNotFoundOrOutOfScope).code);
-    inline for (.{ error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
         try std.testing.expectEqual(expected, errorFromStatus(statusFromError(expected)));
     }
 }
@@ -5119,6 +5128,12 @@ test "native backup recovery key waits retain their runtime boundary identity" {
 
 test "storage capacity and resolver namespace errors survive compiled callbacks" {
     inline for (.{ error.CapacityUnavailable, error.ResolverMergeNamespaceChange }) |err| {
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
+}
+
+test "reader deadlines retain their stable runtime identity" {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
     }
 }
