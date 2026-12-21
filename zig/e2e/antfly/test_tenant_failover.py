@@ -964,6 +964,33 @@ def test_tenant_partition_pool(tenant_cluster):
         },
     )
     pool = [7, 8, 9]
+    if c.backend == "quepaxa":
+        # Exercise routing through an ingress which has just retired its
+        # local copy. The first roster depends on node registration order.
+        def initial_voters():
+            for snapshot in c.metadata_snapshots():
+                if not snapshot:
+                    continue
+                groups = {
+                    r["group_id"]
+                    for r in snapshot["ranges"]
+                    if r["table_id"] == child["table_id"]
+                }
+                for intent in snapshot["placement_intents"]:
+                    if (
+                        intent["record"]["group_id"] in groups
+                        and len(intent["peer_node_ids"]) == 3
+                    ):
+                        return intent["peer_node_ids"]
+            return None
+
+        peers = wait_until(initial_voters, timeout_s=30)
+        assert peers
+        ingress = min(peers)
+        base = c.data_api_urls[ingress - 4]
+        if ingress in pool:
+            pool[pool.index(ingress)] = 4
+    shared = sorted(set(range(4, 10)) - set(pool))
     rule = {"tenant_id": "t0", "consensus_groups": "partition", "node_ids": pool}
     _activate_tenant_tables(c, tables, placement={"overrides": [rule]})
 
@@ -971,7 +998,7 @@ def test_tenant_partition_pool(tenant_cluster):
         return c.fully_replicated_topology(
             "tenant_copy", shard_count=1, node_ids=pool
         ) and all(
-            c.fully_replicated_topology(name, shard_count=1)
+            c.fully_replicated_topology(name, shard_count=1, node_ids=shared)
             for name in ("tenant_grants", "tenant_docs")
         )
 
@@ -998,6 +1025,13 @@ def test_tenant_partition_pool(tenant_cluster):
             break
     else:
         raise AssertionError("dedicated pool did not accept the tenant")
+    # Losing a successful acknowledgement must not start a reverse copy.
+    assert (
+        command(
+            "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, table="tenant_copy"
+        )["status"]
+        == "cutover"
+    )
     assert sql("SELECT label FROM tenant_copy")["rows"] == [["before"]]
     sql(
         "UPDATE tenant_docs SET label=$1 WHERE _id=$2",
@@ -1526,7 +1560,9 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         # Data and metadata listeners have independent local account stores.
         ingresses = [
-            c.data_urls[0] if c.backend == "quepaxa" else c.metadata_admin_urls[0]
+            c.data_urls[c.data_api_urls.index(base)]
+            if c.backend == "quepaxa"
+            else c.metadata_admin_urls[0]
         ]
         if isinstance(c, PgwireBackupCluster) or getattr(c, "tools", False):
             ingresses.append(c.data_urls[0])

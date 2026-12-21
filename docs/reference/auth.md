@@ -965,7 +965,10 @@ For explicit placement set `mode` to `dedicated` or `shared`. Increment
 `generation` on every change to the partition rule. Keep the same job,
 or advance manually with `SYNC TENANT REPLICA` and repeat
 `CUTOVER TENANT REPLICA` until the response says `cutover`. Use the
-original source and destination arguments in either direction. The
+original source and destination arguments in either direction. If a
+placement change returns HTTP 503 or its acknowledgement is lost, retry
+the same cutover with bounded backoff under the same desired mode and
+generation. Repeating a completed cutover leaves its owner in place. The
 application continues using `documents`. The SQL gateway signs its
 original ID. Local users require permissions on both relations when
 routed. Only the named worker may address the copy directly.

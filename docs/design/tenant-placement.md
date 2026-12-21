@@ -302,6 +302,14 @@ to move existing voters between pools. Every successor requires a fresh
 eligible root. A node's original admission file can outlive a change
 of membership. Verify current public voters at the new epoch.
 
+A former voter can remain an SQL ingress. Keep the local retirement fence
+so that direct owner requests cannot reopen old data. When coordinating
+a transaction, use the current QuePaxa roster to ask a serving voter to
+verify the catalog route and quorum. If that roster is unavailable or
+conflicts with a local Raft replica, fail the operation. The pool test
+sends cutover and subsequent writes through a former voter and repeats
+the acknowledged cutover to verify that the owner stays in place.
+
 ### Process isolation
 
 Choose `consensus_groups: partition` to reserve a pool for entire

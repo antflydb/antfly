@@ -20146,7 +20146,10 @@ pub const DataServer = struct {
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
-        if (comptime kind == .owner) try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context);
+        // A retired voter keeps a local fence against reopening its old
+        // storage. It can still coordinate transactions through the current
+        // QuePaxa roster. Never treat this marker as a Raft fallback.
+        const remote_only = kind == .owner and try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context) == .unmounted;
         const observed: struct { local: bool, node: u64, leader: ?u64, hosted: bool } = blk: {
             try self.lockHistoryRaftOwner(context);
             defer self.data_raft_mutex.unlock();
@@ -20154,6 +20157,7 @@ pub const DataServer = struct {
             const host = raft.host.http_host.host;
             break :blk .{ .local = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = host.leaderId(group), .hosted = host.raftStatus(group) != null };
         };
+        if (remote_only and (observed.local or observed.hosted)) return error.StorageReadTemporarilyUnavailable;
         if (observed.local) return switch (kind) {
             .control => historyControlOperation(self, alloc, fence, table, input, context),
             .page => historyPageOperation(self, alloc, fence, table, input, context),
@@ -20184,7 +20188,9 @@ pub const DataServer = struct {
         const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
         const peers = try metadata.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
-        const target = if (kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+        const quepaxa_probe = kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group);
+        if (remote_only and !quepaxa_probe) return error.StorageReadTemporarilyUnavailable;
+        const target = if (quepaxa_probe)
             try peers.quepaxaHistoryProbeVoter(group, observed.node)
         else
             try peers.historyControlLeader(group, observed.node, observed.leader, observed.hosted);
@@ -20248,13 +20254,15 @@ pub const DataServer = struct {
         return self.historyLocalRead(alloc, fence, table, .owner, input, context);
     }
 
-    fn qualifyQuePaxaHistoryOwner(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, context: antfly.public_api.operation.RequestContext) !void {
-        const host = self.quepaxa_shards orelse return;
+    const HistoryOwnerRoute = enum { raft, unmounted };
+
+    fn qualifyQuePaxaHistoryOwner(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, context: antfly.public_api.operation.RequestContext) !HistoryOwnerRoute {
+        const host = self.quepaxa_shards orelse return .raft;
         const group = fence.route.group_id;
         const mounted = switch (host.route(group)) {
             .mounted => |value| value,
-            .unavailable => return error.StorageReadTemporarilyUnavailable,
-            .raft => return,
+            .unavailable => return .unmounted,
+            .raft => return .raft,
         };
         // Ordinary 2PC may proceed after a mounted voter confirms the exact
         // route and a fresh quorum. This profile cannot publish certificates.
@@ -20352,7 +20360,8 @@ pub const DataServer = struct {
         fence.admission_deadline_ns = context.deadline_ns;
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
-        if (comptime kind == .owner) try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context);
+        if (kind == .owner and try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context) == .unmounted)
+            return error.StorageReadTemporarilyUnavailable;
         while (true) {
             try context.ensureActive();
             var result = (switch (kind) {
