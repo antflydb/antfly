@@ -17,6 +17,7 @@ package sdk
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -29,8 +30,52 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+// Keep diagnostics independent of server messages, SQL text and row data.
+func tenantProbeOutcome(err error) string {
+	var sql *SQLExecutionError
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, ErrTenantOperationUnavailable):
+		return "unavailable"
+	case errors.Is(err, errTenantDelivery):
+		return "inconsistent"
+	case errors.Is(err, errTenantBackup):
+		return "invalid_backup"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "truncated"
+	case errors.As(err, &sql):
+		return "sql"
+	default:
+		return "other"
+	}
+}
+
+func TestTenantProbeOutcome(t *testing.T) {
+	for err, want := range map[error]string{
+		nil: "ok",
+		errors.Join(errors.New("private"), ErrTenantOperationUnavailable): "unavailable",
+		errTenantBackup:          "invalid_backup",
+		errTenantDelivery:        "inconsistent",
+		context.DeadlineExceeded: "timeout",
+		context.Canceled:         "canceled",
+		io.ErrUnexpectedEOF:      "truncated",
+		&SQLExecutionError{Diagnostic: SQLDiagnostic{Message: "private"}}: "sql",
+		errors.New("private"): "other",
+	} {
+		if got := tenantProbeOutcome(err); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	}
+}
 
 // The Python fixture runs each phase in a fresh process. No source client,
 // cursor, or partially decoded page can survive the cluster transition.
@@ -54,7 +99,7 @@ func TestTenantLargeRestore(t *testing.T) {
 		Key      []byte
 	}
 	if err := json.NewDecoder(io.LimitReader(os.Stdin, 512)).Decode(&auth); err != nil {
-		t.Fatal(err)
+		t.Fatal(tenantProbeOutcome(err))
 	}
 	c := tenantFixtureClient(t, args[1], "tenant-worker", auth.Password)
 	ctx := t.Context()
@@ -65,30 +110,31 @@ func TestTenantLargeRestore(t *testing.T) {
 		f := createTenantStreamFile(t, args[2], "snapshot")
 		start := time.Now()
 		if _, err := c.WriteTenantSnapshot(ctx, f, "tenant_docs", pageRows, auth.Key); err != nil {
-			t.Fatal(err)
+			t.Logf("restore_phase=%s stage=export outcome=%s", args[0], tenantProbeOutcome(err))
+			t.Fatal(tenantProbeOutcome(err))
 		}
 		if err := f.Sync(); err != nil {
-			t.Fatal(err)
+			t.Fatal(tenantProbeOutcome(err))
 		}
 		size, err := f.Seek(0, io.SeekCurrent)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal(tenantProbeOutcome(err))
 		}
 		t.Logf("export including sync bytes=%d elapsed=%s", size, time.Since(start))
 		return
 	}
 	f, err := os.Open(filepath.Join(args[2], "snapshot"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(tenantProbeOutcome(err))
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil || stat.Size() <= 32<<20 {
-		t.Fatal("snapshot must exceed 32 MiB", err)
+		t.Fatal("snapshot must exceed 32 MiB", tenantProbeOutcome(err))
 	}
 	aead, err := tenantBackupCipher(auth.Key)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(tenantProbeOutcome(err))
 	}
 	restore := func(r io.ReadSeeker) (int, error) {
 		return c.RestoreTenantSnapshot(ctx, r, "t0", "tenant_docs", "tenant_restore", auth.Key)
@@ -119,7 +165,8 @@ func TestTenantLargeRestore(t *testing.T) {
 		return nil
 	})
 	if err != nil || info.rows != total {
-		t.Fatal("archive rows", err)
+		t.Logf("restore_phase=%s stage=archive rows=%d outcome=%s", args[0], info.rows, tenantProbeOutcome(err))
+		t.Fatal("archive rows", tenantProbeOutcome(err))
 	}
 	req := tenantRestoreRequest{TenantID: "t0", TenantColumn: info.column, Total: total, Archive: info.archive}
 	checkpoint := func() (tenantRestoreProgress, error) {
@@ -135,12 +182,12 @@ func TestTenantLargeRestore(t *testing.T) {
 		for range 4096 / pageRows {
 			var length [4]byte
 			if _, err := f.ReadAt(length[:], end); err != nil {
-				t.Fatal(err)
+				t.Fatal(tenantProbeOutcome(err))
 			}
 			end += 4 + int64(binary.BigEndian.Uint32(length[:]))
 		}
 		start := time.Now()
-		resumeTenantFixture(t, func() (int, error) {
+		resumeTenantFixture(t, args[0], func() (int, error) {
 			lost := &interruptedTenantSnapshot{SectionReader: io.NewSectionReader(f, 0, stat.Size()), end: end}
 			n, err := restore(lost)
 			if n == 4096 && errors.Is(err, io.EOF) {
@@ -156,25 +203,29 @@ func TestTenantLargeRestore(t *testing.T) {
 	}
 	// Registration can precede read readiness after a rolling restart.
 	// Only poll the read-only checkpoint. A successful but stale read fails.
-	progress, err := checkpoint()
-	for i := 0; i < 10 && errors.Is(err, ErrTenantOperationUnavailable); i++ {
-		time.Sleep(2 * time.Second)
+	var progress tenantRestoreProgress
+	for poll := 1; ; poll++ {
 		progress, err = checkpoint()
+		t.Logf("restore_phase=%s stage=initial poll=%d rows=%d outcome=%s", args[0], poll, progress.Rows, tenantProbeOutcome(err))
+		if poll >= 11 || !errors.Is(err, ErrTenantOperationUnavailable) {
+			break
+		}
+		time.Sleep(2 * time.Second)
 	}
 	if args[0] == "large-resume" || args[0] == "large-checkpoint" {
 		if err != nil || progress.Rows != 4096 {
-			t.Fatal("lost restore progress", progress.Rows, err)
+			t.Fatal("lost restore progress", progress.Rows, tenantProbeOutcome(err))
 		}
 		if args[0] == "large-checkpoint" {
 			return
 		}
 		start := time.Now()
-		resumeTenantFixture(t, func() (int, error) { return restore(f) }, checkpoint, progress.Rows, total)
+		resumeTenantFixture(t, args[0], func() (int, error) { return restore(f) }, checkpoint, progress.Rows, total)
 		t.Logf("reverify and restore remaining %d rows elapsed=%s", total-progress.Rows, time.Since(start))
 		return
 	}
 	if err != nil || progress.Rows != total {
-		t.Fatal("incomplete final checkpoint", progress.Rows, err)
+		t.Fatal("incomplete final checkpoint", progress.Rows, tenantProbeOutcome(err))
 	}
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
@@ -185,13 +236,14 @@ func TestTenantLargeRestore(t *testing.T) {
 			rows++
 			return hashRow(dest, key, raw)
 		})
+		t.Logf("restore_phase=%s stage=readback attempt=%d rows=%d outcome=%s", args[0], attempt, rows, tenantProbeOutcome(err))
 		if attempt < 3 && errors.Is(err, ErrTenantOperationUnavailable) {
 			t.Logf("destination unavailable after %d rows, restarting readback", rows)
 			time.Sleep(2 * time.Second)
 			continue
 		}
 		if err != nil || rows != total || !bytes.Equal(expected.Sum(nil), actual.Sum(nil)) {
-			t.Fatal("restored row mismatch", rows, err)
+			t.Fatal("restored row mismatch", rows, tenantProbeOutcome(err))
 		}
 		t.Logf("verified %d destination rows elapsed=%s", rows, time.Since(start))
 		return
@@ -200,18 +252,19 @@ func TestTenantLargeRestore(t *testing.T) {
 
 // Always re-enter through RestoreTenantSnapshot. Its initial probe reads
 // the durable checkpoint even when the previous HTTP response was lost.
-func resumeTenantFixture(t *testing.T, restore func() (int, error), checkpoint func() (tenantRestoreProgress, error), confirmed, expected int) {
+func resumeTenantFixture(t *testing.T, phase string, restore func() (int, error), checkpoint func() (tenantRestoreProgress, error), confirmed, expected int) {
 	t.Helper()
 	stalls := 0
-	for {
+	for attempt := 1; ; attempt++ {
+		t.Logf("restore_phase=%s stage=start attempt=%d stalls=%d confirmed=%d", phase, attempt, stalls, confirmed)
 		n, err := restore()
+		t.Logf("restore_phase=%s stage=write attempt=%d rows=%d outcome=%s", phase, attempt, n, tenantProbeOutcome(err))
 		if err == nil && n == expected {
 			return
 		}
 		if !errors.Is(err, ErrTenantOperationUnavailable) {
-			t.Fatal("restore stopped", n, err)
+			t.Fatal("restore stopped", n, tenantProbeOutcome(err))
 		}
-		t.Logf("tenant unavailable after %d confirmed rows, rechecking progress", n)
 		stalls++
 		// A pending coordinator record becomes eligible for presumed
 		// abort after five minutes. Allow two 30-second maintenance
@@ -220,9 +273,12 @@ func resumeTenantFixture(t *testing.T, restore func() (int, error), checkpoint f
 		// and fail on any conflict, including a still-held intent.
 		const recoveryWindow = 5*time.Minute + 2*30*time.Second
 		until := time.Now().Add(recoveryWindow)
+		polls := 0
 		for delay := 2 * time.Second; ; delay = min(30*time.Second, delay*2) {
 			time.Sleep(min(delay, time.Until(until)))
 			p, err := checkpoint()
+			polls++
+			t.Logf("restore_phase=%s stage=recovery attempt=%d poll=%d rows=%d outcome=%s", phase, attempt, polls, p.Rows, tenantProbeOutcome(err))
 			if errors.Is(err, ErrTenantOperationUnavailable) {
 				if !time.Now().Before(until) {
 					t.Fatal("checkpoint unavailable throughout recovery window", confirmed)
@@ -230,14 +286,14 @@ func resumeTenantFixture(t *testing.T, restore func() (int, error), checkpoint f
 				continue
 			}
 			if err != nil || p.Rows < max(n, confirmed) || p.Rows > expected {
-				t.Fatal("invalid checkpoint after unavailable response", p.Rows, err)
+				t.Fatal("invalid checkpoint after unavailable response", p.Rows, tenantProbeOutcome(err))
 			}
 			if p.Rows > n || !time.Now().Before(until) {
 				if p.Rows > confirmed {
 					confirmed = p.Rows
 					stalls = 0
 				}
-				t.Logf("checkpoint after unavailable response rows=%d", p.Rows)
+				t.Logf("restore_phase=%s stage=observed attempt=%d stalls=%d confirmed=%d", phase, attempt, stalls, confirmed)
 				break
 			}
 		}
@@ -245,4 +301,28 @@ func resumeTenantFixture(t *testing.T, restore func() (int, error), checkpoint f
 			t.Fatal("no checkpoint progress", confirmed)
 		}
 	}
+}
+
+func TestTenantProbeStalledCheckpoints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		attempts := 0
+		resumeTenantFixture(t, "large-resume", func() (int, error) {
+			attempts++
+			if attempts <= 3 {
+				return 4096, ErrTenantOperationUnavailable
+			}
+			return 8193, nil
+		}, func() (tenantRestoreProgress, error) {
+			if attempts == 3 {
+				return tenantRestoreProgress{Rows: 4160}, nil
+			}
+			return tenantRestoreProgress{Rows: 4096}, nil
+		}, 4096, 8193)
+		// Two unchanged checkpoints consumed full recovery windows. The
+		// third advanced on the first poll, clearing the stall count.
+		if attempts != 4 || time.Since(start) != 12*time.Minute+2*time.Second {
+			t.Fatal(attempts, time.Since(start))
+		}
+	})
 }

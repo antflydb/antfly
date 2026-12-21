@@ -1728,8 +1728,12 @@ _TENANT_MEASUREMENT = re.compile(
     r"|(?:export including sync bytes=\d+|verify and restore first \d+ rows"
     r"|reverify and restore remaining \d+ rows|verified \d+ destination rows) elapsed=[\d.hmsµun]+"
     r"|destination unavailable after \d+ rows, restarting readback"
-    r"|tenant unavailable after \d+ confirmed rows, rechecking progress"
-    r"|checkpoint after unavailable response rows=\d+)"
+    r"|restore_phase=large-(?:export|interrupt|resume|checkpoint|verify) stage=(?:"
+    r"(?:start|observed) attempt=[0-9]+ stalls=[0-9]+ confirmed=[0-9]+"
+    r"|(?:export|archive rows=[0-9]+|initial poll=[0-9]+ rows=[0-9]+"
+    r"|(?:write|readback) attempt=[0-9]+ rows=[0-9]+"
+    r"|recovery attempt=[0-9]+ poll=[0-9]+ rows=[0-9]+)"
+    r" outcome=(?:ok|unavailable|inconsistent|invalid_backup|timeout|canceled|truncated|sql|other)))"
 )
 
 
@@ -1758,14 +1762,18 @@ def _run_tenant_probe(name, *args, input, timeout, env=None):
             timeout=timeout,
             env=env,
             stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
     except subprocess.TimeoutExpired as exc:
         # TimeoutExpired carries bytes even when text mode was requested.
         _tenant_probe_metrics((exc.stdout or b"").decode(errors="replace"))
+        exc.output = None
         raise
     # The Go runner also exits successfully for a missing or skipped test.
     metrics = _tenant_probe_metrics(result.stdout)
-    result.check_returncode()
+    if result.returncode:
+        # Avoid including raw server or Go runtime output in exception reports.
+        raise subprocess.CalledProcessError(result.returncode, result.args)
     if not any(
         line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
     ):
@@ -1802,9 +1810,44 @@ def test_tenant_sdk_probe_requires_named_pass(monkeypatch, capsys):
         )
 
     monkeypatch.setattr(subprocess, "run", expire)
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
         _run_tenant_probe(name, input="secret", timeout=1)
+    assert caught.value.output is None
     assert capsys.readouterr().out.strip() == metric
+
+
+def test_tenant_restore_progress_redaction(monkeypatch, capsys):
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
+    prefix = "tenant_large_restore_test.go:250: restore_phase=large-resume stage="
+    events = [
+        "initial poll=1 rows=4096 outcome=ok",
+        "start attempt=1 stalls=0 confirmed=4096",
+        "write attempt=1 rows=4160 outcome=unavailable",
+        "recovery attempt=1 poll=2 rows=4160 outcome=ok",
+        "observed attempt=1 stalls=0 confirmed=4160",
+        "start attempt=2 stalls=0 confirmed=4160",
+        "write attempt=2 rows=4160 outcome=unavailable",
+        "observed attempt=2 stalls=1 confirmed=4160",
+    ]
+    public = [prefix + event for event in events]
+    private = [
+        "private",
+        prefix + "write attempt=2 rows=4160 outcome=private",
+        prefix + events[0] + " private",
+        prefix + "observed attempt=2 stalls=private confirmed=4160",
+    ]
+
+    def fail(command, **options):
+        assert options["stderr"] == subprocess.STDOUT
+        return subprocess.CompletedProcess(
+            command, 1, stdout="\n".join(public + private)
+        )
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        _run_tenant_probe("TestTenantLargeRestore", input="private", timeout=1)
+    assert caught.value.output is None
+    assert capsys.readouterr().out.splitlines() == public
 
 
 def test_tenant_transaction(tenant_cluster):
