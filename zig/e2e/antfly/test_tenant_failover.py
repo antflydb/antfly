@@ -1733,28 +1733,38 @@ _TENANT_MEASUREMENT = re.compile(
 )
 
 
-def _run_tenant_probe(name, *args, input, timeout, env=None):
-    result = subprocess.run(
-        [
-            os.environ["ANTFLY_TENANT_SDK_PROBE"],
-            "-test.v",
-            f"-test.run=^{name}$",
-            "--",
-            *args,
-        ],
-        input=input,
-        text=True,
-        timeout=timeout,
-        env=env,
-        stdout=subprocess.PIPE,
-    )
-    # The Go runner also exits successfully for a missing or skipped test.
+def _tenant_probe_metrics(output):
     # Only forward the probe's recovery counters, never its stdin.
     metrics = []
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         if _TENANT_MEASUREMENT.fullmatch(line):
             metrics.append(line.split(": ", 1)[1])
             print(line, flush=True)
+    return metrics
+
+
+def _run_tenant_probe(name, *args, input, timeout, env=None):
+    try:
+        result = subprocess.run(
+            [
+                os.environ["ANTFLY_TENANT_SDK_PROBE"],
+                "-test.v",
+                f"-test.run=^{name}$",
+                "--",
+                *args,
+            ],
+            input=input,
+            text=True,
+            timeout=timeout,
+            env=env,
+            stdout=subprocess.PIPE,
+        )
+    except subprocess.TimeoutExpired as exc:
+        # TimeoutExpired carries bytes even when text mode was requested.
+        _tenant_probe_metrics((exc.stdout or b"").decode(errors="replace"))
+        raise
+    # The Go runner also exits successfully for a missing or skipped test.
+    metrics = _tenant_probe_metrics(result.stdout)
     result.check_returncode()
     if not any(
         line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
@@ -1784,6 +1794,16 @@ def test_tenant_sdk_probe_requires_named_pass(monkeypatch, capsys):
             run(output)
     metric = "tenant_large_restore_test.go:50: phase=large-verify peak_rss_bytes=2345"
     run(f"{metric}\ntenant_large_restore_test.go:51: private\n--- PASS: {name} (0.02s)")
+    assert capsys.readouterr().out.strip() == metric
+
+    def expire(command, **options):
+        raise subprocess.TimeoutExpired(
+            command, options["timeout"], output=f"{metric}\nprivate".encode()
+        )
+
+    monkeypatch.setattr(subprocess, "run", expire)
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_tenant_probe(name, input="secret", timeout=1)
     assert capsys.readouterr().out.strip() == metric
 
 
@@ -2835,9 +2855,11 @@ def _check_large_tenant_restore(cluster, archive, properties):
             base,
             str(archive),
             input=json.dumps({"password": password, "key": key}),
-            # The writes include reconciliation of uncertain commits. Keep
-            # the independent read phases on the shorter deadline.
-            timeout=1200 if phase in ("large-interrupt", "large-resume") else 600,
+            # Allow the write budget plus three bounded six-minute
+            # coordinator recovery windows from resumeTenantFixture.
+            timeout=1200 + 3 * 360
+            if phase in ("large-interrupt", "large-resume")
+            else 600,
             env={**os.environ, "GOMEMLIMIT": "32MiB"},
         )
         label = phase.removeprefix("large-")

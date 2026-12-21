@@ -3992,7 +3992,7 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 
 The three ingress profiles and two-hop relay passed locally with Go 1.27.5,
 HAProxy 3.5.0 linked to OpenSSL 4.1.0, the OpenSSL 3.5.9 command, and
-Antfly package `5b123026b9b2`. The probe checks the negotiated group,
+Antfly packages `5b123026b9b2` and `01650b121fd0`. The probe checks the negotiated group,
 TLS version, cipher and verified chain. Strict clients also require
 ML-DSA-87. The relay test checks fresh connections during issuer overlap
 and after withdrawal while an existing PostgreSQL session stays open.
@@ -11243,6 +11243,41 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-tenant-sdk --binary zig/zig-out/bin/antfly
 ```
 
+The mounted SQL test for signed grants and graph evidence passed with
+stripped Debug and SDK probe `0703176189d2`. The probe exercised encrypted
+external ACLs, migration, three 10,000-entry publications and changes to
+live source permissions and revisions. The full Go probe took 523 seconds.
+This is a correctness check. The test allows 15 minutes overall.
+
+The Go migration client retries a read of the source fence up to four
+times when the server returns the specific migration fence unavailable
+response. It never resubmits the DDL during this check. A committed
+transaction awaiting recovery or visibility gets up to 30 seconds for
+readback, subject to the caller's deadline. Confirmation requires the
+same checkpoint before and after verifying every affected image and
+deletion. Unconfirmed writes still return an error.
+
+All six encrypted APFS cases passed together in 1,658 seconds on
+stripped ReleaseFast CLI `01650b121fd0` and probe `0703176189d2`.
+Independent readback verified 8,193 rows after three rolling restarts.
+Peak process RSS includes memory outside Go's 32 MiB runtime target and
+excludes server processes.
+
+| Merged run phase | Wall time | Peak SDK RSS |
+|---|---:|---:|
+| Export and sync | 52.83 s | 30.3 MiB |
+| Restore through row 4,096 and interrupt | 148.35 s | 31.1 MiB |
+| Checkpoint after voter restarts 1, 2 and 3 | 4.48, 7.65, 0.15 s | 28.4, 28.2, 27.8 MiB |
+| Reverify and resume | 1,006.75 s | 35.6 MiB |
+| Independent readback | 53.37 s | 30.2 MiB |
+
+Earlier runs separately hit an uncertain seed write, an unavailable SQL
+update and the 20-minute resume timeout. Each write phase now allows
+20 minutes plus three six-minute coordinator recovery windows. The clean
+run stayed inside the original limit. These results establish a successful
+recovery, without establishing a latency bound or eliminating intermittent
+availability failures.
+
 On encrypted APFS the six cases passed with CLI `5b123026b9b2` and
 SDK probe `4bcf97b141dc`. Independent destination readback matched all
 8,193 rows. The 32 MiB Go runtime target applied separately to each
@@ -13856,7 +13891,8 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-sql-owners --binary zig/zig-out/bin/antfly
 ```
 
-The 16 cases cover boot pins through metadata failover, distinct foreign-key
+All 16 cases passed on stripped ReleaseFast package `01650b121fd0` with
+encrypted APFS. They cover boot pins through metadata failover, distinct foreign-key
 owners, voter replacement and five combinations of private owner loss per
 backend. The fixture checks that the cluster root, voter directories and
 configured keyrings resolve onto the disposable encrypted disk before
