@@ -1266,11 +1266,18 @@ grouped heads with a sigmoid gate. `antfly-inference-dev qwen4-ops
 <model dir> <prompt> --backend native|metal` decodes greedily and prints
 the ids and text for comparison with the CUDA session's `chat`.
 
-Prefill runs several rows a step (`--prefill-chunk`, 64 by default): the
+Prefill runs several rows a step (`--prefill-chunk`, 512 by default): the
 projections, routed experts and gated attention take all rows at once,
 and the per-layer embedding and Gated DeltaNet state advance row by row
 inside the chunk. On a GB10 that takes a 1,025-token prompt from 14.1 to
-50.5 tok/s with the same ids as one row a step. Loading the 20.9 GB
+50.5 tok/s at 64 rows with the same ids as one row a step; a 904-token
+prompt runs at 24.1, 45.8 and 54.0 tok/s at 1, 64 and 512 rows, ids
+identical. On an M4 Max, 512 rows give 340-363 tok/s, and 408-425 tok/s
+once chunks above 32 rows take the SIMD row norm (one SIMD group a row;
+the scalar kernel scanned each hidden vector twice on one lane). llama.cpp
+prefills the same prompt at 811 tok/s; the remaining device time is the
+grouped expert product (about a third), the Q8_0 matrix product and the
+Gated DeltaNet step. Loading the 20.9 GB
 checkpoint takes about 128 s there, of which 71 s is reading the file and
 53 s the first touch of the mapped pages; the device upload is under 2 s.
 
