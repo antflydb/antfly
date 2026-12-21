@@ -655,10 +655,35 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
     try std.testing.expectError(error.NotLeader, source.systemCatalog(tmp, request, .{ .sql_lock_mutate = command }));
     try std.testing.expectEqualDeep(before, try second.readCut());
 
+    // Resume the paused command on its original voter with the journal
+    // untouched. Neither node equality nor a reused numeric generation
+    // from another incarnation is sufficient to authorize reclamation.
+    const returned = try first.claimWork(owner.generation);
+    const unchanged = try first.readWorkCut(returned);
+    var submitted = false;
+    var controlled = request;
+    controlled.sql_completion_submission = &submitted;
+    try std.testing.expectError(error.NotLeader, source.systemCatalog(tmp, controlled, .{ .sql_lock_mutate = command }));
+    var foreign = returned;
+    foreign.incarnation[0] ^= 1;
+    var stale = Driver.workerSource(&first, foreign, controlled);
+    const active = Driver.workerSource(&first, returned, controlled);
+    try std.testing.expect(try active.currentAuthority() != null);
+    try std.testing.expect(try source.currentAuthority() == null);
+    try std.testing.expect(try stale.currentAuthority() == null);
+    try std.testing.expectError(error.NotLeader, stale.systemCatalog(tmp, controlled, .{ .sql_lock_mutate = command }));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqualDeep(unchanged, try first.readWorkCut(returned));
+    {
+        var txn = try first_store.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect((try journal.head(tmp, &txn, scope)).used > 0);
+    }
+    const fresh = try second.claimWork(returned.generation);
     var cursor: Driver.notificationCursor = .{};
-    try adapter.reclaimSqlNotifications(&second, owner, &cursor, request);
+    try adapter.reclaimSqlNotifications(&second, fresh, &cursor, request);
     const reclaimed = try second.readCut();
-    try std.testing.expectEqual(before.index + 1, reclaimed.index);
+    try std.testing.expectEqual(fresh.generation + 1, reclaimed.index);
     try std.testing.expectEqual(reclaimed.index, try first.readBarrier());
     for ([_]*MetadataStore{ &first_store, &second_store }) |store| {
         var txn = try store.store.beginReadTxn();

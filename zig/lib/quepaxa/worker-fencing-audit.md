@@ -100,6 +100,12 @@ The [scheduler](../../pkg/antfly/src/api/http_server.zig) passes its original sh
 
 The shard token does not authorize a separate catalog change. Witness cleanup, job failure and final definition replacement still rely on the catalog’s conditional transition. Test those transitions against replaced jobs and changed definitions separately. Temporary relations retain their native owner path.
 
+## Follow-up on SQL worker authority and submission
+
+The [QuePaxa worker source](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig) checks the complete local assignment when the schema coordinator asks for its scope. The quorum read and conditional proposal still enforce ownership. The [notification reclamation test](../../bench/consensus/metadata_replication_test.zig) captures a real command, transfers ownership to another voter and back, and tries the original command and a token from a different incarnation. Both attempts fail before submission. The test verifies that the catalog prefix and pending journal survive, then a fresh owner reclaims the journal and both projections converge.
+
+The [metadata handler](../../pkg/antfly/src/metadata/http_server.zig) now waits for the engine’s submission evidence on transaction session comparisons, lock commands and prepared transactions. A failed session read can return the same HTTP status and body as an unavailable result. Only explicit non-admission or proven non-application permits rediscovery. A lost result after acceptance still requires outcome recovery.
+
 ## Follow-up on competing TEMP cleanup
 
 The [connection](../../pkg/antfly/src/api/sql/catalog/temporary_lifecycle.zig) and [metadata cleanup worker](../../pkg/antfly/src/api/sql/recovery/abandoned_temporary.zig) can reserve the same ended session’s namespace under different nonces. The connection first asks for its own receipt. If none exists, the [catalog read](../../pkg/antfly/src/metadata/retirement/scope/wire.zig) can follow the active namespace lease to the winning admission in the same transaction. It checks the database, namespace, original owner, lease incarnation and retained head. The connection also checks its own registration incarnation.

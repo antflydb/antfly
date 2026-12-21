@@ -784,7 +784,10 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn currentAuthority(self: *const @This()) !?SchemaScope {
                 const owner = self.session.catalog_worker.?;
-                if (!self.session.group.locallyHoldsWork(owner.generation)) return null;
+                // A restored catalog can reuse a generation. Compare the
+                // entire captured assignment even for this scheduling hint.
+                const current = self.session.group.localWork() orelse return null;
+                if (!std.meta.eql(current, owner)) return null;
                 return .{ .metadata_incarnation = owner.incarnation };
             }
 
