@@ -39,20 +39,8 @@ pub const External = struct {
     issuer: []const u8,
     secret: []const u8,
 
-    pub const policy_key = "antfly.trusted_principal.destinations";
-    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-    const Policy = struct {
-        issuer: []const u8,
-        tenant: []const u8,
-        issued: i64,
-        expires: i64,
-        excluded: []const []const u8,
-        grants: []const struct {
-            subject: []const u8,
-            expires: i64,
-            tables: []const []const u8,
-        },
-    };
+    const policy = @import("../common/destination_policy.zig");
+    pub const policy_key = policy.key;
 
     pub fn principalAlloc(self: External, alloc: std.mem.Allocator, tenant: []const u8, subject: []const u8) ![]u8 {
         if (self.issuer.len == 0 or tenant.len == 0 or subject.len == 0 or
@@ -62,7 +50,7 @@ pub const External = struct {
     }
 
     fn mac(self: External, domain: []const u8, bytes: []const u8) [64]u8 {
-        var h = Hmac.init(self.secret);
+        var h = std.crypto.auth.hmac.sha2.HmacSha256.init(self.secret);
         h.update(domain);
         h.update(bytes);
         var digest: [32]u8 = undefined;
@@ -70,41 +58,14 @@ pub const External = struct {
         return std.fmt.bytesToHex(digest, .lower);
     }
 
-    pub fn allowed(self: External, alloc: std.mem.Allocator, principal: []const u8, destinations: []const []const u8) bool {
-        const raw = (self.store.getOwned(alloc, policy_key) catch return false) orelse return false;
-        defer alloc.free(raw);
-        const now = @divFloor(std.Io.Timestamp.now(self.store.io, .real).nanoseconds, std.time.ns_per_s);
-        return self.verifyAt(alloc, raw, principal, destinations, @intCast(now)) catch false;
+    pub fn allowed(self: External, _: std.mem.Allocator, principal: []const u8, destinations: []const []const u8) bool {
+        return self.store.destinationAllowed(self.secret, self.issuer, principal, destinations) catch false;
     }
 
     pub fn verifyAt(self: External, alloc: std.mem.Allocator, raw: []const u8, principal: []const u8, destinations: []const []const u8, now: i64) !bool {
-        if (raw.len <= 65 or raw[64] != '.') return false;
-        const body = raw[65..];
-        const expected = self.mac("antfly.destination-policy.v1\x00", body);
-        if (!constantTimeEql(&expected, raw[0..64])) return false;
-        var parsed = try std.json.parseFromSlice(Policy, alloc, body, .{});
-        defer parsed.deinit();
-        const policy = parsed.value;
-        if (!std.mem.eql(u8, policy.issuer, self.issuer) or policy.issued > now or policy.expires <= now or
-            policy.expires -| policy.issued > 600) return false;
-        var parts = std.mem.splitScalar(u8, principal, ':');
-        if (!std.mem.eql(u8, parts.next() orelse return false, "external") or
-            !std.mem.eql(u8, parts.next() orelse return false, self.issuer) or
-            !std.mem.eql(u8, parts.next() orelse return false, policy.tenant)) return false;
-        const subject = parts.rest();
-        if (subject.len == 0 or policy.tenant.len == 0) return false;
-        for (policy.grants) |grant| {
-            if (!std.mem.eql(u8, grant.subject, subject)) continue;
-            if (grant.expires <= now) return false;
-            for (destinations) |table| {
-                for (policy.excluded) |excluded| if (std.mem.eql(u8, table, excluded)) return false;
-                for (grant.tables) |name| {
-                    if (std.mem.eql(u8, name, "*") or std.mem.eql(u8, name, table)) break;
-                } else return false;
-            }
-            return true;
-        }
-        return false;
+        var cache: policy.Cache = .{};
+        defer cache.deinit();
+        return cache.allowed(alloc, 0, raw, self.secret, self.issuer, principal, destinations, now);
     }
 };
 

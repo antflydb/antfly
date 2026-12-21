@@ -75,6 +75,13 @@ Antfly stores the issuer, tenant, and subject in the sealed destination grant
 and rechecks the live policy at execution. It never stores the request token.
 Native Basic and API-key grants continue to use the local user manager.
 
+Install the updated runtime on all workers before enabling delegation. Project
+`antfly.trusted_principal.issuer` and `antfly.trusted_principal.secret` in the
+same store used by the workers. A missing, malformed or oversized policy
+(over 512 KiB including its signature) stops delegated promotion. Retry checks
+the live policy again before resending a pending batch. Resolver catalogs with
+delegated identities use a separate envelope that older readers reject.
+
 ### API Key Secret Storage And Verification
 
 API key secrets are generated as high-entropy random values, so verification hashes them with a salted SHA-256 rather than a slow password-style KDF: each key gets its own random salt, and the stored verifier is the hash of the salt concatenated with the secret. A slow adaptive hash exists to make guessing a low-entropy human-chosen password expensive; a random 128-bit secret is already infeasible to guess, so spending extra CPU on a deliberately slow hash on every request would only add latency without adding security.
