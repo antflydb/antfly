@@ -644,7 +644,14 @@ Implementation and qualification are tracked separately.
   explicit rescheduling. Separate owner probe tests cover automatic wakeup.
   Discard 1019 through 1021 as qualification evidence. The initial fixture
   conflated cleanup and flush jobs and did not prove actual budget denial.
-- [ ] Combine slow physical I/O and exhausted maintenance credits.
+- [x] Run 1023 moved those 32 cycles onto a temporary filesystem.
+  The first resumed worker paused inside the file write callback. The
+  backend mutex remained available. A native read returned the committed
+  value and an extra ordered write yielded before WAL append. The worker
+  completed the real write after release. All 658 LSM tests and the FD
+  check passed, with 24 skips and no leaks. The pause is injected, not a
+  benchmark of slow disks.
+- [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
   remain relevant. Keep both public and internal deadline gates.

@@ -11667,12 +11667,38 @@ fn implementationTests() type {
 
         test "lsm ordered pressure cycles bound durable debt across repeated worker budget denial" {
             const alloc = std.testing.allocator;
-            var storage = storage_io.MemoryStorage.init(alloc);
-            defer storage.deinit();
+            const Hook = struct {
+                var original: *const storage_io.Storage.VTable = undefined;
+                var park = std.atomic.Value(bool).init(false);
+                var entered: std.Io.Event = .unset;
+                var release: std.Io.Event = .unset;
+
+                fn writeFile(ptr: *anyopaque, path: []const u8, bytes: []const u8) anyerror!void {
+                    if (park.swap(false, .acq_rel)) {
+                        entered.set(std.testing.io);
+                        release.waitUncancelable(std.testing.io);
+                    }
+                    try original.write_file_absolute(ptr, path, bytes);
+                }
+
+                fn run(job: background_runtime_mod.Job) anyerror!void {
+                    try job.run(job.ptr);
+                }
+            };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+            defer alloc.free(root);
+            var storage = storage_io.IoStorage.init(std.testing.io);
+            var vtable = storage.storage().vtable.*;
+            Hook.original = storage.storage().vtable;
+            vtable.write_file_absolute = Hook.writeFile;
+            Hook.entered.reset();
+            Hook.release.reset();
             var lane = WindowFlushLane{ .separate_maintenance = true };
             const executor = BackgroundExecutor.initLane(lane.lane(), 785);
-            var backend = try Backend.open(alloc, "/ordered-pressure-cycles", .{
-                .storage = storage.storage(),
+            var backend = try Backend.open(alloc, root, .{
+                .storage = .{ .ptr = storage.storage().ptr, .vtable = &vtable },
                 .background_executor = &executor,
                 .background_io_budget_bytes = 4096,
                 .background_io_allow_oversized_single_job = false,
@@ -11729,7 +11755,37 @@ fn implementationTests() type {
                 lane.submitted_job = null;
                 defer resumed.deinit(resumed.ptr);
                 try std.testing.expect(resumed.class == .commit_durable);
-                try resumed.run(resumed.ptr);
+                if (round == 0) {
+                    // Stop in the filesystem write after the worker reserved
+                    // its budget. Observe the committed value and exercise
+                    // backpressure before allowing that same write to finish.
+                    Hook.park.store(true, .release);
+                    defer Hook.park.store(false, .release);
+                    var future = try std.testing.io.concurrent(Hook.run, .{resumed});
+                    var joined = false;
+                    defer if (!joined) {
+                        Hook.release.set(std.testing.io);
+                        future.await(std.testing.io) catch {};
+                    };
+                    try Hook.entered.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+                    try std.testing.expect(backend.mu.tryLock());
+                    backend.mu.unlock();
+                    {
+                        var read_tx = try runtime_mod.BoundReadTxn(Backend).open(&backend, ns);
+                        defer read_tx.abort();
+                        try std.testing.expectEqualSlices(u8, &value, try read_tx.get("key"));
+                    }
+                    {
+                        var blocked = try backend.beginBatchWithOptions(options);
+                        defer blocked.abort();
+                        try blocked.put(ns, "key", "in-flight");
+                        try std.testing.expectError(error.WriterLocked, blocked.commit());
+                    }
+                    try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+                    Hook.release.set(std.testing.io);
+                    joined = true;
+                    try future.await(std.testing.io);
+                } else try resumed.run(resumed.ptr);
                 // Reclamation can post a separate maintenance turn. Drain
                 // that lane before the next write.
                 for (0..16) |_| {
