@@ -3907,6 +3907,11 @@ test "multi raft blocked storage head isolates healthy reads writes and ticks fo
     }
     try host.propose(1, "blocked");
     _ = try host.drainReady(8);
+    const stalled = host.groupBacklog(1);
+    try std.testing.expectEqual(.running, stalled.progress);
+    try std.testing.expectEqual(@as(u64, 2), stalled.first_index);
+    try std.testing.expectEqual(@as(u64, 1), stalled.attempts);
+    try std.testing.expectEqualStrings("ApplyWorkersBusy", stalled.retry);
     try std.testing.expect(host.applyBusy(1));
     try std.testing.expectError(error.ApplyInFlight, host.removeReplica(1));
     try std.testing.expect(!host.removeGroup(1));
@@ -3952,8 +3957,17 @@ test "ordered storage saturation and failed completion do not release a newer he
         }
     };
     var releases: usize = 0;
+    const Wake = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        fn notify(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+    var wake = Wake{};
     var pool = runtime.apply_worker.OrderedStorage(Job, 2).init(std.testing.allocator);
     defer pool.deinit();
+    pool.completion_wake = .{ .ptr = &wake, .notify = Wake.notify };
     const job = Job{ .released = &releases, .fail = false };
     try pool.submit(1, 2, 1, .{ .released = &releases, .fail = true });
     try pool.submit(2, 3, 1, job);
@@ -3963,9 +3977,10 @@ test "ordered storage saturation and failed completion do not release a newer he
     try std.testing.expectError(error.ApplyIdentityMismatch, pool.take(1, 2, 2));
     try std.testing.expect(!pool.hasCapacity());
     for (0..2000) |_| {
-        if (pool.progress(1) == .ready and pool.progress(2) == .ready) break;
+        if (wake.count.load(.acquire) == 2) break;
         sleepOneMillisecond();
     }
+    try std.testing.expectEqual(@as(usize, 2), wake.count.load(.acquire));
     try std.testing.expectError(error.SyntheticApplyFailure, pool.take(1, 2, 1));
     try std.testing.expectEqual(@as(usize, 1), releases);
     try std.testing.expect(pool.hasCapacity());

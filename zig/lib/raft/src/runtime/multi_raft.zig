@@ -278,6 +278,9 @@ const ReadyRecoveryAttempt = struct {
 };
 
 const PendingApplyTask = struct {
+    queued_ns: u64 = 0,
+    attempts: u64 = 0,
+    last_retry: ?anyerror = null,
     // Scratch links rebuilt before each drain; retained task ownership does not
     // depend on these indexes surviving compaction or group retirement.
     next_in_group: ?usize = null,
@@ -1025,6 +1028,47 @@ pub const MultiRaft = struct {
 
     pub fn group(self: *MultiRaft, group_id: core.types.GroupId) ?*group_mod.Group {
         return self.groups.getPtr(group_id);
+    }
+
+    /// Copy only counters and static labels under driver ownership. The
+    /// caller can report the blocked prefix after releasing the driver.
+    pub const GroupBacklog = struct {
+        persistence: []const u8 = "none",
+        durable_index: u64 = 0,
+        persistence_ms: u64 = 0,
+        tasks: usize = 0,
+        first_index: u64 = 0,
+        entries: usize = 0,
+        reads: usize = 0,
+        snapshot: bool = false,
+        queued_ms: u64 = 0,
+        attempts: u64 = 0,
+        retry: []const u8 = "none",
+        progress: storage_iface.ApplyProgress = .idle,
+    };
+
+    pub fn groupBacklog(self: *const MultiRaft, id: core.types.GroupId) GroupBacklog {
+        var result: GroupBacklog = .{};
+        const now = clock.monotonicNs();
+        if (self.pending_persistence.get(id)) |pending| {
+            result.persistence = @tagName(pending.kind);
+            result.durable_index = pending.operation.durable_index;
+            result.persistence_ms = (now -| pending.started_ns) / std.time.ns_per_ms;
+        }
+        if (self.hooks.state_machine) |machine| result.progress = machine.applyProgress(id);
+        for (self.pending_apply.items) |task| {
+            if (task.group_id != id) continue;
+            result.tasks += 1;
+            result.reads += task.read_states.len;
+            if (result.tasks != 1) continue;
+            result.entries = task.entries.len;
+            if (task.entries.len != 0) result.first_index = task.entries[0].index;
+            result.snapshot = task.snapshot != null;
+            result.queued_ms = (now -| task.queued_ns) / std.time.ns_per_ms;
+            result.attempts = task.attempts;
+            if (task.last_retry) |err| result.retry = @errorName(err);
+        }
+        return result;
     }
 
     pub fn listGroupIds(self: *const MultiRaft, alloc: std.mem.Allocator) ![]core.types.GroupId {
@@ -2053,6 +2097,7 @@ pub const MultiRaft = struct {
         var conf_state_owned = cloned_conf_state != null;
         errdefer if (cloned_conf_state) |*owned| if (conf_state_owned) owned.deinit(self.alloc);
         var task: PendingApplyTask = .{
+            .queued_ns = clock.monotonicNs(),
             .async_storage_apply = committed_entries.len > 0 and self.group(group_id).?.raw_node.async_storage_writes,
             .group_id = group_id,
             .snapshot = cloned_snapshot,
@@ -2192,8 +2237,10 @@ pub const MultiRaft = struct {
             }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
+            task.attempts +|= 1;
             self.applyPendingTask(task.*) catch |err| {
                 if (self.applyFailureIsRetryable(task.group_id, err)) {
+                    task.last_retry = err;
                     _ = self.apply_group_heads.remove(task.group_id);
                     continue;
                 }

@@ -95,6 +95,37 @@ retirement and then drained both blocked writes and the held read.
 The managed host still needs independent qualification. Enable the
 candidate only in local traced WAL runs with `ANTFLY_TEST_ORDERED_APPLY=1`.
 
+### Driver progress and qualification on main
+
+A storage job publishes its result before notifying the registered Raft
+progress driver through the host's lifetime-fenced WAL wake callback.
+A notification schedules collection. Only the driver can acknowledge
+the matching group, term and index after collecting the result. An
+unsuccessful attempt still needs a wake. Synchronous controls do not
+consume ordered storage slots.
+
+Run 870 passed all 14 mounted QuePaxa tests. Run 871 passed all 434
+Raft library tests including the wake count for successful and failed
+storage jobs and the blocked head diagnostics. Both suites used
+`-Dstrip=true -j1` with zero skips and zero reported leaks. The managed
+Raft host and the sustained workload remain separate gates.
+
+For the next traced #2164 run, correlate read-index failures with the
+persistence age, oldest queued index, apply attempts, worker progress
+and withheld read count. A pending quorum read may simply be queued
+behind an unfinished apply. Require zero internal timeouts before
+closing the contention investigation. These counters alone cannot
+establish the cause of the nine timeouts in run 869.
+
+The equivalent QuePaxa test uses the peer checkpoint and completion
+receipt. Require a competing command between prefix capture and
+submission to invalidate admission, and a lost reply after durable
+completion to recover the original outcome exactly once. Reopen with
+a fresh coordinator, resolve pending participants and validate a
+closed frontier on an idle peer. Repeat across split and handoff
+with the predecessor sealed. Reject stale incarnation and prefix
+proofs even when the successor reuses a numeric slot.
+
 ### December 20 QuePaxa isolation on main
 
 QuePaxa owns one application cursor per peer. The checkpoint, native

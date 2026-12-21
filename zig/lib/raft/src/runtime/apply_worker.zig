@@ -244,6 +244,7 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
             term: u64,
             index: u64,
             job: Job,
+            wake: ?storage_iface.PersistenceWake,
             future: std.Io.Future(void) = undefined,
             done: std.atomic.Value(bool) = .init(false),
             failure: ?anyerror = null,
@@ -253,10 +254,14 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
                     slot.failure = err;
                 };
                 slot.done.store(true, .release);
+                // take() joins this future. The host proxy fences notification
+                // lifetime and must never acquire the driver lock.
+                if (slot.wake) |wake| wake.notify(wake.ptr);
             }
         };
 
         io_impl: std.Io.Threaded,
+        completion_wake: ?storage_iface.PersistenceWake = null,
         slots: [width]?*Slot = @splat(null),
         alloc: std.mem.Allocator,
 
@@ -293,7 +298,7 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
                 if (item.* != null) continue;
                 const slot = try self.alloc.create(Slot);
                 errdefer self.alloc.destroy(slot);
-                slot.* = .{ .group = group, .term = term, .index = index, .job = job };
+                slot.* = .{ .group = group, .term = term, .index = index, .job = job, .wake = self.completion_wake };
                 slot.future = self.io_impl.io().concurrent(Slot.run, .{slot}) catch return error.ApplyWorkersBusy;
                 item.* = slot;
                 return;

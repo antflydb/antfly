@@ -2291,11 +2291,6 @@ pub const RaftTableApplyStateMachine = struct {
                 return self.finishStatementEntry(group_id, entry, job.record.value.table, &job.decoded);
             }
         };
-        if (can_dispatch and !self.storage_closing) {
-            if (self.workers) |*workers| {
-                if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
-            }
-        }
         var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
         var owns_record = true;
         defer if (owns_record) record.deinit();
@@ -13636,6 +13631,10 @@ pub const DataServer = struct {
         defer self.data_raft_mutex.unlock();
         const raft = self.data_raft orelse return;
         try raft.host.http_host.host.registerProgressWake(.{ .ptr = wake.ptr, .notify_fn = wake.notify_fn });
+        if (self.data_raft_apply) |sm| {
+            // Snapshot the same lifetime-fenced host proxy used by the WAL.
+            if (sm.workers) |*workers| workers.completion_wake = raft.host.http_host.host.runtime_host.persistence_wake;
+        }
     }
 
     fn releaseRaftProgressOwner(ptr: *anyopaque) void {
@@ -16584,8 +16583,13 @@ pub const DataServer = struct {
                 defer self.data_raft_mutex.unlock();
                 const group = raft.host.http_host.host.runtime_host.group(group_id) orelse break :blk null;
                 const status = group.status();
-                break :blk .{ .leader = status.soft.leader_id, .term = status.hard.current_term, .commit = status.hard.commit_index, .applied = status.applied_index };
+                break :blk .{ .backlog = if (trace_statement_rounds) raft.host.http_host.host.runtime_host.groupBacklog(group_id) else {}, .capacity = if (apply_sm.workers) |*pool| pool.hasCapacity() else true, .leader = status.soft.leader_id, .term = status.hard.current_term, .commit = status.hard.commit_index, .applied = status.applied_index };
             };
+            if (trace_statement_rounds) {
+                if (observed) |o| std.log.warn("data read-index backlog group_id={d} capacity={} persistence={s} durable_index={d} persistence_ms={d} tasks={d} first_index={d} entries={d} reads={d} snapshot={} queued_ms={d} attempts={d} retry={s} progress={s}", .{
+                    group_id, o.capacity, o.backlog.persistence, o.backlog.durable_index, o.backlog.persistence_ms, o.backlog.tasks, o.backlog.first_index, o.backlog.entries, o.backlog.reads, o.backlog.snapshot, o.backlog.queued_ms, o.backlog.attempts, o.backlog.retry, @tagName(o.backlog.progress),
+                });
+            }
             std.log.warn("data read-index wait failed error={s} group_id={d} needs_quorum={} installed={d} raft_lock_busy={} budget_ms={d} submissions={d} first_submission_ms={?} leader={?} term={?} commit={?} applied={?}", .{
                 @errorName(err),                      group_id,                           needs_quorum,                         installed,                             busy, timeout_ns / std.time.ns_per_ms, submissions, first_submission_ms,
                 if (observed) |o| o.leader else null, if (observed) |o| o.term else null, if (observed) |o| o.commit else null, if (observed) |o| o.applied else null,
