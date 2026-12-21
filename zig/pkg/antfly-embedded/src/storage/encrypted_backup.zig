@@ -600,10 +600,11 @@ pub const IndexedFile = struct {
     /// Restore uses the full-body SHA-256 only to validate a companion
     /// manifest. Without a companion, frame authentication, the terminal
     /// marker and the sparse reread pins still cover the entire stream.
-    pub fn initForPortableImport(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64) !IndexedFile {
+    pub fn initForPortableImport(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, expected: ?CiphertextIdentity) !IndexedFile {
         return initLocked(alloc, io, file, provider, max_wire, max_plain, .{
             .cache = .retain_small_body,
             .digest_without_manifest = false,
+            .expected_ciphertext = expected,
         });
     }
 
@@ -845,8 +846,18 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         const wire_size = (try file.stat(io)).size;
         const max_plain = len + fixture.manifest.len;
         const small = len < IndexedFile.resident_limit;
+        var identity: IndexedFile.CiphertextIdentity = .{ .size_bytes = wire_size, .sha256 = undefined };
         {
-            var view = try IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain);
+            const ciphertext = try a.alloc(u8, @intCast(wire_size));
+            defer a.free(ciphertext);
+            try std.testing.expectEqual(ciphertext.len, try file.readPositionalAll(io, ciphertext, 0));
+            IndexedFile.Sha256.hash(ciphertext, &identity.sha256, .{});
+        }
+        var wrong = identity;
+        wrong.sha256[0] ^= 1;
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, wrong));
+        for ([_]?IndexedFile.CiphertextIdentity{ null, identity }) |pin| {
+            var view = try IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, pin);
             defer view.deinit();
             try std.testing.expectEqual(fixture.manifest.len != 0, view.sha256 != null);
             if (view.sha256) |digest| {
@@ -862,11 +873,6 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         try std.testing.expect(try file.tryLock(io, .shared));
         defer file.unlock(io);
         {
-            const ciphertext = try a.alloc(u8, @intCast(wire_size));
-            defer a.free(ciphertext);
-            try std.testing.expectEqual(ciphertext.len, try file.readPositionalAll(io, ciphertext, 0));
-            var identity: IndexedFile.CiphertextIdentity = .{ .size_bytes = wire_size, .sha256 = undefined };
-            IndexedFile.Sha256.hash(ciphertext, &identity.sha256, .{});
             var verified = try IndexedFile.initVerifiedCiphertextUnderSharedLock(a, io, file, keys.provider(), identity, max_plain, .none);
             defer verified.deinit();
             var restored: [32]u8 = undefined;

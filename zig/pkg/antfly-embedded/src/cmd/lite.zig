@@ -808,15 +808,8 @@ fn publishRestoreFromSourceFileLocked(
     const source_stat = try source_file.stat(io);
     if (protection.archive_keyring == null) {
         if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
+        try lite_restore_staging.validateLiteRestoreArchive(allocator, io, source_path, source_file, source_stat, protection.source_sha256);
     } else if (source_stat.size > backup_files.default_input_limit) return error.BackupInputLimitExceeded;
-    try lite_restore_staging.validateLiteRestoreArchive(
-        allocator,
-        io,
-        if (binding == null) source_path else null,
-        source_file,
-        source_stat,
-        protection.source_sha256,
-    );
 
     var page_size = if (target_key) |key| key.page_size else antfly.lite.native.default_page_size;
     while (true) {
@@ -832,7 +825,7 @@ fn publishRestoreFromSourceFileLocked(
             defer lite.close();
 
             const restored = if (protection.archive_keyring) |key_path| encrypted: {
-                lite.db.importEncryptedPortableFileIntoUnpublishedEmpty(allocator, io, source_file, key_path, backup_files.default_input_limit, max_afb_file_bytes, antfly.lite.connection.embeddedRootIdentity()) catch |err| break :encrypted err;
+                lite.db.importEncryptedPortableFileIntoUnpublishedEmpty(allocator, io, source_file, key_path, backup_files.default_input_limit, max_afb_file_bytes, antfly.lite.connection.embeddedRootIdentity(), protection.source_sha256) catch |err| break :encrypted err;
                 break :encrypted lite_restore_staging.finalizeRestoredLiteDb(allocator, &lite.db);
             } else lite_restore_staging.populateUnpublishedLiteDbFromPortableFile(
                 allocator,

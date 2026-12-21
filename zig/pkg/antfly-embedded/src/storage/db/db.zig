@@ -54577,9 +54577,14 @@ pub const DB = struct {
         return self.importPortableLogicalSourceFile(alloc, io, file, file_size, target_identity, null, .none, null, &.{});
     }
 
-    pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace) !void {
-        if (comptime storage_engine.enabled) return storage_engine.call("importEncryptedPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, keyring_path, max_wire, max_plain, target_identity });
-        var source = try @import("../../common/backup_files.zig").openIndexed(alloc, io, file, keyring_path, max_wire, max_plain, .{ .portable_import = null });
+    pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace, source_sha256: ?[32]u8) !void {
+        if (comptime storage_engine.enabled) return storage_engine.call("importEncryptedPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, keyring_path, max_wire, max_plain, target_identity, source_sha256 });
+        var source = @import("../../common/backup_files.zig").openIndexed(alloc, io, file, keyring_path, max_wire, max_plain, .{ .portable_import = .{
+            .expected = if (source_sha256) |pin| .{ .size_bytes = (try file.stat(io)).size, .sha256 = pin } else null,
+        } }) catch |err| switch (err) {
+            error.BackupArtifactIntegrityMismatch => return error.SourceFileChanged,
+            else => return err,
+        };
         defer source.deinit();
         var companion_arena = std.heap.ArenaAllocator.init(alloc);
         defer companion_arena.deinit();

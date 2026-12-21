@@ -475,10 +475,18 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer if (config) |bytes| init.gpa.free(bytes);
         var secret: [4097]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret);
-        if (iterator.next()) |flag| {
-            if (!std.mem.eql(u8, flag, "--protected-authority")) return error.InvalidArguments;
-            const config_path = iterator.next() orelse return error.InvalidArguments;
-            if (iterator.next() != null) return error.InvalidArguments;
+        var authority_path: ?[]const u8 = null;
+        while (iterator.next()) |flag| {
+            const value = iterator.next() orelse return error.InvalidArguments;
+            if (std.mem.eql(u8, flag, "--source-sha256")) {
+                if (options.source_sha256 != null) return error.DuplicateArgument;
+                options.source_sha256 = try @import("antfly_local_sources").common_backup_files.parseSourceSha256(value);
+            } else if (std.mem.eql(u8, flag, "--protected-authority")) {
+                if (authority_path != null) return error.DuplicateArgument;
+                authority_path = value;
+            } else return error.InvalidArguments;
+        }
+        if (authority_path) |config_path| {
             config = try std.Io.Dir.cwd().readFileAlloc(init.io, config_path, init.gpa, .limited(64 * 1024));
             const input = std.Io.File.stdin();
             if (try input.isTty(init.io)) return error.InteractiveSigningSecret;
@@ -923,7 +931,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
-    std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--protected-authority <config.json> < signing-secret]\n", .{});
+    std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--source-sha256 HEX] [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage encrypt-session-store <stopped-data-replica-root> <primary-keyring>\n", .{});
     std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});

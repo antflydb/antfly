@@ -4757,9 +4757,11 @@ The optional pin covers the exact portable archive bytes, including the
 encrypted envelope for AFE. Supply the AFE archive keyring separately
 with `--keyring`. A digest identifies the selected generation. It provides
 no confidentiality and requires an independently trusted source. Antfly
-checks any AFB migration companion in the same bounded hashing pass and
-rechecks the open file and source path before page-size retries and
-publication. Physical `.aflite` imports reject the portable digest option.
+checks any AFB migration companion in the same bounded hashing pass.
+For AFE it verifies the ciphertext pin during frame authentication,
+without a separate hashing pass. It rechecks the open file and source
+path before page-size retries and publication. Physical `.aflite` imports
+reject the portable digest option.
 
 The stripped macOS arm64 Debug CLI `d9dc81afd829` rejected a different
 valid v0.3.10 export without changing the initialized encrypted file.
@@ -12146,13 +12148,27 @@ fresh path with a separate directory keyring.
 antfly storage export-encrypted-directory /secure/old-directory migration.afe \
   /keys/archive.json
 antfly storage restore-encrypted-directory migration.afe /secure/new-directory \
-  /keys/archive.json recovery /keys/directory.json
+  /keys/archive.json recovery /keys/directory.json --source-sha256 "$SOURCE_SHA256"
 ```
+
+Set `SOURCE_SHA256` from the trusted recovery inventory for the selected
+AFE file. The optional pin includes the key envelope. The reader checks
+it while authenticating frames and discards the private generation on
+mismatch. Supplying the authority and the digest enforces both checks.
 
 The command writes an encrypted sibling generation, verifies the complete
 archive, rebuilds its indexes and publishes the new path with no replacement.
 On success it prints a JSON object with `format` and `path`. Use the directory
 keyring and the same owner ID to cold-open the result before routing traffic.
+
+The stripped macOS arm64 Debug CLI `d3207fca2848` passed pinned
+directory cutovers from the released directory and v7 Lite export.
+Ten partial-rotation cases covered original, rewrapped and rekeyed
+archives, including backups after abrupt writer exit. With the old
+live keys removed, the recovery command rejected the previous archive
+digest even with the correct new key. Retrying with the verified digest
+restored the released records and indexes. The managed directory drill
+also verified the authority and digest together.
 
 The stripped ReleaseFast package `ca976fa18c13` exported both plaintext
 and enrolled sources on encrypted APFS under an AES-256-GCM write policy.
@@ -12169,7 +12185,7 @@ authority at restore.
 ```sh
 antfly storage restore-encrypted-directory migration.afe /secure/new-directory \
   /keys/archive.json recovery /keys/directory.json \
-  --protected-authority /keys/authority.json < /keys/authority-signing-secret
+  --source-sha256 "$SOURCE_SHA256" --protected-authority /keys/authority.json < /keys/authority-signing-secret
 ```
 
 The JSON is the same authority configuration accepted by the embedded SDK,

@@ -91,7 +91,9 @@ def seal_released(cli, original, sealed, transfer):
     if original.is_dir():
         cli("storage", "export-encrypted-directory", original, sealed, transfer)
     else:
-        cli("backup", "encrypt", "--input", original, "--out", sealed, "--keyring", transfer)
+        with original.open("rb") as stream:
+            pin = hashlib.file_digest(stream, "sha256").hexdigest()
+        cli("backup", "encrypt", "--input", original, "--out", sealed, "--keyring", transfer, "--source-sha256", pin)
     assert_protected(sealed)
 
 
@@ -312,12 +314,14 @@ def test_seal_released_lite_export_for_streamed_upgrade(require_native, tmp_path
         assert b"InvalidMagic" in failed.stdout + failed.stderr
         assert not sealed.exists()
         source.write_bytes(data)
-    subprocess.run(command, check=True)
+    subprocess.run([*command, "--source-sha256", hashlib.sha256(data).hexdigest()], check=True)
     source.unlink()
     assert_protected(sealed)
     path = tmp_path / "restored.aflite"
     with af.create(path, file_keyring=recovery) as db:
-        db.import_encrypted_file(sealed, keyring=transfer)
+        db.import_encrypted_file(
+            sealed, keyring=transfer, source_sha256=hashlib.sha256(sealed.read_bytes()).hexdigest()
+        )
     sealed.unlink()
     transfer.unlink()
     with af.open(path, mode=af.OpenMode.READONLY, file_keyring=recovery) as reader:
@@ -443,6 +447,10 @@ def test_released_cli_cutover_and_interrupted_rewrap(require_native, tmp_path, u
     cli(*restore, reject=True)
     assert not destination.exists()
     sealed.write_bytes(data)
+    cli(*restore, "--source-sha256", "0" * 64, failure=b"BackupArtifactIntegrityMismatch")
+    assert not destination.exists()
+    assert not list(tmp_path.glob("migrated.restore-stage-*"))
+    restore.extend(["--source-sha256", hashlib.sha256(data).hexdigest()])
     assert json.loads(cli(*restore)) == {"format": "directory", "path": str(destination)}
     published = snapshot(destination)
     cli(*restore, reject=True)
@@ -711,6 +719,7 @@ def test_released_cli_backup_during_partial_rotation(request, tmp_path, upgrade_
     restored = tmp_path / "restored"
     recovery = write_ring(tmp_path / "recovery.json")
     original = verify_retained(backup, archive_ring)
+    pin = original["sha256"]
     if retention != "original":
         # Replace the archive key after all live keys have been retired.
         # Prove recovery from this copy alone, including the released indexes.
@@ -725,6 +734,8 @@ def test_released_cli_backup_during_partial_rotation(request, tmp_path, upgrade_
             retention,
             "--input",
             backup,
+            "--source-sha256",
+            pin,
             "--out",
             retained,
             "--keyring",
@@ -753,8 +764,25 @@ def test_released_cli_backup_during_partial_rotation(request, tmp_path, upgrade_
         backup.unlink()
         archive_ring.unlink()
         backup, archive_ring = retained, successor
+        # The current key authenticates the new generation, but the previous
+        # inventory digest must still block publication after either rotation.
+        restore = ["storage", "restore-encrypted-directory", backup, restored, archive_ring, "recovery", recovery]
+        cli(*restore, "--source-sha256", pin, failure=b"BackupArtifactIntegrityMismatch")
+        assert not restored.exists()
+        assert not list(tmp_path.glob("restored.restore-stage-*"))
+        pin = rotated["sha256"]
 
-    cli("storage", "restore-encrypted-directory", backup, restored, archive_ring, "recovery", recovery)
+    cli(
+        "storage",
+        "restore-encrypted-directory",
+        backup,
+        restored,
+        archive_ring,
+        "recovery",
+        recovery,
+        "--source-sha256",
+        pin,
+    )
     backup.unlink()
     archive_ring.unlink()
     assert primaries(restored, "recovery", recovery, recovery).isdisjoint(before)

@@ -367,11 +367,7 @@ pub const EncryptedInput = struct {
     source: codec.Opener,
     archive: StreamArchive,
 
-    pub fn init(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8) !void {
-        return self.initWithPin(alloc, io, path, keyring, null);
-    }
-
-    pub fn initWithPin(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8, expected: ?[32]u8) !void {
+    pub fn init(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8, expected: ?[32]u8) !void {
         if (!std.mem.endsWith(u8, path, ".afe") or keyring.len == 0) return error.InvalidArgument;
         self.file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
         errdefer self.file.close(io);

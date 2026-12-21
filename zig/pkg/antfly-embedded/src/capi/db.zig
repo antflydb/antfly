@@ -4577,7 +4577,7 @@ fn importEncryptedFile(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?
     defer thread_io.deinit();
     const io = thread_io.io();
     var archive: @import("database_backup.zig").EncryptedInput = undefined;
-    archive.initWithPin(a, io, input, key_path, expected) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    archive.init(a, io, input, key_path, expected) catch |err| return encryptedArchiveError(err, @src().fn_name);
     defer archive.deinit(a, io);
     return importDatabaseImage(guard.handle, &archive.archive);
 }
@@ -5028,6 +5028,7 @@ test "capi mounted directory import rechecks writer commits under its publicatio
 }
 
 pub const EncryptedDirectoryRestore = struct {
+    source_sha256: ?[32]u8 = null,
     dest_path: []const u8,
     backup_path: []const u8,
     archive_keyring: []const u8,
@@ -5052,7 +5053,7 @@ pub fn restoreEncryptedDatabasePathToDirectory(
     // database and index handles cannot be operated on by the CLI consumer.
     if (comptime engine.enabled) return engine.call("restoreEncryptedDatabasePathToDirectory", .{ alloc, io, options });
     var input: @import("database_backup.zig").EncryptedInput = undefined;
-    try input.init(alloc, io, options.backup_path, options.archive_keyring);
+    try input.init(alloc, io, options.backup_path, options.archive_keyring, options.source_sha256);
     defer input.deinit(alloc, io);
     const authority = if (options.authority) |credentials|
         try @import("protected_tables.zig").Mount.init(alloc, credentials.config_json, credentials.signing_secret)

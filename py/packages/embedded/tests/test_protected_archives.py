@@ -972,12 +972,12 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     owner = "recovery"
     command = [binary, "storage", "restore-encrypted-directory", archive, target, archive_key, owner, directory_key]
 
-    def restore(candidate, signing_key):
+    def restore(candidate, signing_key, *flags):
         args = command
         if candidate is not None:
             config.write_text(json.dumps(candidate))
             args = [*args, "--protected-authority", config]
-        return subprocess.run(args, input=signing_key, capture_output=True, timeout=60)
+        return subprocess.run([*args, *flags], input=signing_key, capture_output=True, timeout=60)
 
     for candidate, signing_key in (
         (None, b""),
@@ -996,7 +996,13 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
         assert not target.exists()
         assert not list(tmp_path.glob("restored.restore-stage-*"))
 
-    success = restore(options, secret)
+    rejected = restore(options, secret, "--source-sha256", "0" * 64)
+    assert rejected.returncode and not rejected.stdout
+    assert not target.exists()
+    assert not list(tmp_path.glob("restored.restore-stage-*"))
+    with archive.open("rb") as stream:
+        pin = hashlib.file_digest(stream, "sha256").hexdigest()
+    success = restore(options, secret, "--source-sha256", pin)
     assert success.returncode == 0, success.stderr
     assert json.loads(success.stdout) == {"format": "directory", "path": str(target)}
     retained = tmp_path / "retention.json"

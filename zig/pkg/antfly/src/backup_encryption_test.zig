@@ -212,14 +212,14 @@ test "encrypted backup stream exposes the authenticated companion without plaint
     defer sealed_file.close(io);
     const plain_file = try tmp.dir.openFile(io, "test.afb", .{});
     defer plain_file.close(io);
-    try std.testing.expectError(error.BackupKeyRequired, files.openIndexed(alloc, io, sealed_file, null, 4096, 4096, .{ .portable_import = dst }));
-    try std.testing.expectError(error.InvalidEncryptedBackup, files.openIndexed(alloc, io, plain_file, key, 4096, 4096, .{ .portable_import = src }));
+    try std.testing.expectError(error.BackupKeyRequired, files.openIndexed(alloc, io, sealed_file, null, 4096, 4096, .{ .portable_import = .{ .path = dst } }));
+    try std.testing.expectError(error.InvalidEncryptedBackup, files.openIndexed(alloc, io, plain_file, key, 4096, 4096, .{ .portable_import = .{ .path = src } }));
     const wrong_config = try alloc.dupe(u8, config);
     defer alloc.free(wrong_config);
     const key_offset = std.mem.indexOf(u8, wrong_config, "abab").?;
     wrong_config[key_offset] = '0';
     try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = wrong_config });
-    try std.testing.expectError(error.CorruptInput, files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = dst }));
+    try std.testing.expectError(error.CorruptInput, files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = .{ .path = dst } }));
     try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = config });
     const verified_export = try std.fs.path.join(alloc, &.{ root, "invalid.afe" });
     defer alloc.free(verified_export);
@@ -229,7 +229,7 @@ test "encrypted backup stream exposes the authenticated companion without plaint
     std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
     try files.encryptArchive(alloc, io, src, verified_export, key, manifest, .{ .size = body.len, .sha256 = &std.fmt.bytesToHex(digest, .lower) });
     {
-        var opened = try files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = dst });
+        var opened = try files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = .{ .path = dst } });
         defer opened.deinit();
         var actual: [body.len]u8 = undefined;
         try std.testing.expectEqual(body.len, try opened.readAt(&actual, 0));
@@ -284,8 +284,8 @@ test "encrypted backup stream exposes the authenticated companion without plaint
     {
         const rotated_file = try tmp.dir.openFile(io, "rotated.afe", .{});
         defer rotated_file.close(io);
-        try std.testing.expectError(error.CorruptInput, files.openIndexed(alloc, io, rotated_file, key, 4096, 4096, .{ .portable_import = rotated_path }));
-        var recovered = try files.openIndexed(alloc, io, rotated_file, new_key, 4096, 4096, .{ .portable_import = rotated_path });
+        try std.testing.expectError(error.CorruptInput, files.openIndexed(alloc, io, rotated_file, key, 4096, 4096, .{ .portable_import = .{ .path = rotated_path } }));
+        var recovered = try files.openIndexed(alloc, io, rotated_file, new_key, 4096, 4096, .{ .portable_import = .{ .path = rotated_path } });
         defer recovered.deinit();
         var actual: [body.len]u8 = undefined;
         try std.testing.expectEqual(body.len, try recovered.readAt(&actual, 0));
@@ -294,7 +294,7 @@ test "encrypted backup stream exposes the authenticated companion without plaint
     }
     sealed[sealed.len - 1] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "test.afe", .data = sealed });
-    try std.testing.expectError(error.InvalidEncryptedBackup, files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = dst }));
+    try std.testing.expectError(error.InvalidEncryptedBackup, files.openIndexed(alloc, io, sealed_file, key, 4096, 4096, .{ .portable_import = .{ .path = dst } }));
     const unpublished = try std.fs.path.join(alloc, &.{ root, "unpublished.afe" });
     defer alloc.free(unpublished);
     try std.testing.expectError(error.InvalidEncryptedBackup, files.rewrap(alloc, io, dst, unpublished, key, new_key));

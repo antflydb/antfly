@@ -1435,16 +1435,16 @@ fn readPortableCompanion(
 
 /// Check the operator pin and any AFB migration companion in one bounded
 /// pass over the same descriptor that populates the unpublished database.
-/// AFE authenticates its own metadata and has no external companion.
+/// The encrypted reader checks AFE pins during frame authentication.
 pub fn validateLiteRestoreArchive(
     alloc: Allocator,
     io: std.Io,
-    companion_source: ?[]const u8,
+    companion_source: []const u8,
     source: std.Io.File,
     stat: std.Io.File.Stat,
     expected: ?[32]u8,
 ) !void {
-    var companion = if (companion_source) |path| try readPortableCompanion(alloc, path, null) else null;
+    var companion = try readPortableCompanion(alloc, companion_source, null);
     defer if (companion) |*manifest| manifest.deinit(alloc);
     if (companion == null and expected == null) return;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});

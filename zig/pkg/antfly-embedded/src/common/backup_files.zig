@@ -811,7 +811,7 @@ pub const StagedOutput = struct {
 
 pub const IndexedUse = union(enum) {
     /// Acquire and own the shared lock. Descriptor-only imports have no path.
-    portable_import: ?[]const u8,
+    portable_import: struct { path: ?[]const u8 = null, expected: ?codec.IndexedFile.CiphertextIdentity = null },
     /// The caller holds the shared lock through deinit.
     restore_locked: struct { path: []const u8, expected: ?codec.IndexedFile.CiphertextIdentity },
     inspect_locked: struct { path: []const u8, cancellation: @import("antfly_cancellation").CancellationToken },
@@ -823,13 +823,13 @@ pub const IndexedUse = union(enum) {
 pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path: ?[]const u8, max_wire: u64, max_plain: u64, use: IndexedUse) !codec.IndexedFile {
     const key = keyring_path orelse return error.BackupKeyRequired;
     const binding = try @import("backup_generation.zig").Binding.capture(io, switch (use) {
-        .portable_import => |path| path,
+        .portable_import => |options| options.path,
         .restore_locked => |options| options.path,
         .inspect_locked => |options| options.path,
     }, key);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key };
     var view = switch (use) {
-        .portable_import => try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain),
+        .portable_import => |options| try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain, options.expected),
         .restore_locked => |options| try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, .none, options.expected),
         .inspect_locked => |options| try codec.IndexedFile.initForKeyInspection(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation),
     };
@@ -921,7 +921,7 @@ test "backup preflight retained archive verification rejects replacement during 
             .restore => {
                 const file = try Dir.cwd().openFile(hooked, path, .{});
                 defer file.close(hooked);
-                try std.testing.expectError(error.SourceFileChanged, openIndexed(alloc, hooked, file, keyring, 4096, 4096, .{ .portable_import = path }));
+                try std.testing.expectError(error.SourceFileChanged, openIndexed(alloc, hooked, file, keyring, 4096, 4096, .{ .portable_import = .{ .path = path } }));
             },
         }
         try std.testing.expect(Swap.directory == null);
@@ -952,7 +952,7 @@ test "backup preflight retained archive verification rejects replacement during 
             .restore => {
                 const file = try Dir.cwd().openFile(hooked, path, .{});
                 defer file.close(hooked);
-                try std.testing.expectError(error.SourceFileChanged, openIndexed(alloc, hooked, file, keyring, 4096, 4096, .{ .portable_import = path }));
+                try std.testing.expectError(error.SourceFileChanged, openIndexed(alloc, hooked, file, keyring, 4096, 4096, .{ .portable_import = .{ .path = path } }));
             },
         }
         try std.testing.expect(Swap.directory == null);

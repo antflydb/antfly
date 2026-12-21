@@ -155,8 +155,15 @@ def test_cli_exports_stopped_directory_for_protected_restore(require_native, tmp
     assert duplicate.returncode != 0
     assert archive.read_bytes() == sealed
 
+    restore = [binary, "storage", "restore-encrypted-directory", archive, target, wrapping, "target", recipient]
+    pin = json.loads(verified.stdout)["sha256"]
+    for invalid in (["0" * 64], [pin[:-1]], [pin, "--source-sha256", pin]):
+        denied = subprocess.run([*restore, "--source-sha256", *invalid], capture_output=True, timeout=60)
+        assert denied.returncode and not denied.stdout
+        assert not target.exists()
+        assert not list(tmp_path.glob("destination.restore-stage-*"))
     restored = subprocess.run(
-        [binary, "storage", "restore-encrypted-directory", archive, target, wrapping, "target", recipient],
+        [*restore, "--source-sha256", pin],
         capture_output=True,
         text=True,
         timeout=60,
