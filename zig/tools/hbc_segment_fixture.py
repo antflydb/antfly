@@ -101,7 +101,7 @@ def check(binary: Path, fixture: Path) -> None:
             if stages != ["stage=merged", "stage=fresh"]:
                 raise RuntimeError(f"missing consolidation receipts for {mode}")
         digests = re.findall(
-            r"^ranking stage=(\w+) digest=([0-9a-f]{64})$", result.stderr, re.M
+            r"^ranking stage=(\w+) digest=([0-9a-f]{64})$", result.stderr, re.MULTILINE
         )
         expected = ["build", "merged", "fresh"] if unit == 1024 else ["build"]
         if [stage for stage, _ in digests] != expected:
@@ -139,7 +139,7 @@ def check(binary: Path, fixture: Path) -> None:
         if mode == "global" and int(counters["search"]) != 6400:
             raise RuntimeError("global shortlist did not bound external search reads")
         first = re.findall(
-            r"^first_segment through=(\d+) ready_ns=(\d+)$", result.stderr, re.M
+            r"^first_segment through=(\d+) ready_ns=(\d+)$", result.stderr, re.MULTILINE
         )
         if (
             len(first) != 1
@@ -203,7 +203,10 @@ def check(binary: Path, fixture: Path) -> None:
     if [x.name for x in manifest.parent.glob("tree-*")] != ["tree-0-4129"]:
         raise RuntimeError("published predecessors were not retired")
     again = run_tier(0, ANTFLY_BENCH_RESUME="1")
-    if "resume through=4129 parts=1" not in again or "appends=0" not in again:
+    if (
+        "resume through=4129 parts=1" not in again
+        or "appends=0 max_parts=1" not in again
+    ):
         raise RuntimeError("unexpected rebuild on reopen")
     print("tiered recovery, retirement and consolidated ranking verified")
 
