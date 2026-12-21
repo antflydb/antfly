@@ -549,6 +549,18 @@ Implementation and qualification are tracked separately.
   build steps. The 15 mounted cases include sampling the projected
   decoder floor between quorum reads and rejecting a mismatched
   observation. Eight ordered apply and 30 admission tests also passed.
+- [x] Run 1053 reproduced reuse of a stale mount after cold restart.
+  At `f40bc3a0d4`, run 1057 passed all 15 mounted tests and three
+  additional isolated repeats of the restart case. The new mount rejects
+  the old handle even at an identical prefix. Recovery reads the decoder
+  floor without another barrier and validates the drain after a second
+  restart. Legacy work and writes stop at the durable drain. This case
+  exercises a single voter with a fixture-issued drain.
+- [x] Run 1059 at `66f9690281` passed all 16 mounted cases. After
+  isolating the original voter, a surviving member verified the exact
+  fixture-issued drain index and hash through quorum reads. Ordinary
+  protocol admission still required every voter. The recovered drain
+  could not advance the protocol or append work. Five isolated repeats passed.
 - [ ] Obtain quorum-confirmed drain and install receipts across owner
   replacement before enabling automatic QuePaxa activation. A decoder
   barrier alone gives no authority to install or serve a timeline.
@@ -773,6 +785,13 @@ Implementation and qualification are tracked separately.
   reads/s. Peak combined RSS was 1,957,536 KiB and peak combined disk
   was 503,400 KiB. RSS at retirement was 1,795,280 KiB. This shorter
   run did not measure idle reclamation or qualify distributed QuePaxa.
+- [x] Run 1060 at `6c481fdecb` passed 661 LSM tests with 24 skips
+  and no failures or leaks. Failed idle and threshold rotations retain
+  work across backoff. Failed manifest relief restores the larger of the
+  consumed and concurrent requests. Ten serial repeats each of four
+  maintenance cases passed, including a blocked rotation sharing a
+  lane with another owner. This exercises injected allocation and I/O
+  failures, without simulating full cluster saturation.
 - [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
