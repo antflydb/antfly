@@ -513,15 +513,17 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     });
     const Snapshot = @import("application_snapshot.zig").Snapshot;
     const Native = struct {
-        const size = Wire.legacy_max_handoff_snapshot_bytes;
-        fn len(_: *anyopaque) u64 {
-            return size;
+        size: usize,
+        fn len(ptr: *anyopaque) u64 {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return self.size;
         }
-        fn stream(_: *anyopaque, writer: *std.Io.Writer) !void {
+        fn stream(ptr: *anyopaque, writer: *std.Io.Writer) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
             const format = @import("../replication/native_snapshot_delegate.zig");
             const header = format.snapshot_magic ++ [_]u8{format.native_version};
             try writer.writeAll(header);
-            try writer.splatByteAll(0x5a, size - header.len);
+            try writer.splatByteAll(0x5a, self.size - header.len);
         }
         fn noInline(_: *anyopaque, _: std.mem.Allocator) ![]u8 {
             return error.UnexpectedInlineSnapshot;
@@ -589,8 +591,13 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     defer archive.close(io);
     const results = try tmp.dir.createFile(io, "results", .{ .read = true });
     defer results.close(io);
-    var native: u8 = 0;
     const cut: Snapshot.Cut = .{ .group = 4, .application = 7, .index = 11, .prefix = @splat(3) };
+    // The archive and resumed spool coexist, so the full run needs 32 GiB free.
+    const at_limit = std.mem.eql(u8, std.testing.environ.getPosix("ANTFLY_TEST_QUEPAXA_MAX_SNAPSHOT") orelse "", "1");
+    var native: Native = .{ .size = if (at_limit)
+        Wire.max_handoff_snapshot_bytes - try Snapshot.encodedSize(0, 0, cut.index)
+    else
+        Wire.legacy_max_handoff_snapshot_bytes };
     const ResultJournal = @import("results.zig").Results;
     const UnusedObserver = struct {
         fn apply(_: *anyopaque, _: @import("raft_engine").runtime.storage_iface.StateMachine, _: u64, _: @import("raft_engine").core.Entry) anyerror!@import("results.zig").Observation {
@@ -639,6 +646,8 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
         .image = try Snapshot.openNativeFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
     };
     try std.testing.expect(donor.image.length > Wire.legacy_max_handoff_snapshot_bytes);
+    if (at_limit) try std.testing.expectEqual(Wire.max_handoff_snapshot_bytes, donor.image.length);
+    try std.testing.expectError(error.SnapshotTooLarge, Snapshot.openNativeFile(io, archive, key, null, donor.image.length - 1));
     const client: Download = .{
         .group = cut.group,
         .epoch = 1,
@@ -669,6 +678,11 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     try std.testing.expectEqual(donor.transferred, try spool.length(io));
     try std.testing.expect(try client.resumeApplicationSnapshot(std.testing.allocator, io, spool, cut.index, progress));
     try std.testing.expectEqualDeep(donor.image, try Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+    if (at_limit) {
+        try spool.writePositionalAll(io, "X", donor.image.length - 4096);
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+        std.debug.print("Verified resumed QuePaxa snapshot and corruption rejection at {d} bytes\n", .{donor.image.length});
+    }
 }
 
 test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {

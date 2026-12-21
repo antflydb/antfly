@@ -576,9 +576,19 @@ as `cutover_ms`. The linked transfer tests stream and authenticate a native
 package just above 1 GiB and verify that the receiver can negotiate both
 earlier transfer limits before writing the first chunk. The learner test
 also resumes a sparse file halfway through its final tag at 16 GiB,
-discards a torn tail and checks the durable offset and file length. This
-exercises 64-bit offsets. It leaves full payload authentication at the
-16 GiB limit for a larger storage fixture. [Snapshot transfer tests](../../pkg/antfly/src/quepaxa/handoff_client.zig)
+discards a torn tail and checks the durable offset and file length. The full transfer also passed on macOS arm64 in stripped Debug.
+It resumed after interruption, authenticated all 17,179,869,184 bytes and
+rejected a changed byte 4 KiB from the end. The fixture streams a synthetic
+native body with a native header and real journal receipts. Database restore
+at this size remains a separate check. [Snapshot transfer tests](../../pkg/antfly/src/quepaxa/handoff_client.zig)
+
+To run the full test from `zig/`, allow more than 32 GiB of free space for
+the archive and receiver spool. Check for the byte count in the test output.
+
+```sh
+ANTFLY_TEST_QUEPAXA_MAX_SNAPSHOT=1 zig build antfly-data-runtime-test \
+  -Dstrip=true -Doptimize=Debug -Dtest-filter='QuePaxa streams and authenticates'
+```
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter
