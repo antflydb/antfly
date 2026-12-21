@@ -1901,6 +1901,8 @@ pub const Backend = struct {
     memtable_reclaim_max_slice_ns: u64 = 0,
     reclaiming_memory: ?*ReclaimingMemory = null,
     gc_maintenance_turn: u8 = 0,
+    l0_skipped_turns: u8 = 0,
+    l0_relief_requested: bool = false,
     tombstone_gc_retry_after_ns: u64 = 0,
 
     domain_index: ?*compaction_mod.DomainIndex = null,
@@ -3585,6 +3587,10 @@ pub const Backend = struct {
                 self.obsolete_reclaim_visits != reclaim_visits_before;
         }
 
+        // Consume only the edge seen on entry. A writer arriving during
+        // file construction can independently request the next turn.
+        self.l0_relief_requested = false;
+        const reserved_turn = self.takeL0TurnLocked();
         const mutable_idle_flush_required = self.shouldFlushMutableForIdleLocked();
         const mutable_size_flush_required = self.shouldFlushMutable();
         const mutable_wal_flush_required = try self.shouldFlushMutableForWalPressureLocked();
@@ -3592,11 +3598,11 @@ pub const Backend = struct {
             mutable_size_flush_required or
             mutable_wal_flush_required;
         const immutable_flush_required = self.shouldFlushImmutableForIdleLocked() or self.immutablePressureFlushDue();
-        if (mutable_flush_required and self.reliefRetryDelay() == 0) {
+        if (!reserved_turn and mutable_flush_required and self.reliefRetryDelay() == 0) {
             try self.rotateForMaintenance();
         }
         var flushed = false;
-        if (self.activeImmutableMemtableCount() > 0 and self.reliefRetryDelay() == 0) {
+        if (!reserved_turn and self.activeImmutableMemtableCount() > 0 and self.reliefRetryDelay() == 0) {
             // A size boundary ends one mutable generation, not the configured
             // durable publication window. Keep that WAL-backed epoch visible
             // in the immutable queue so adjacent generations can share one
@@ -3617,10 +3623,13 @@ pub const Backend = struct {
             // pressure selection, so a 3.2x L0 backlog rewrote an 8.5x-overfull
             // L1 before L1 could be promoted. Use the soft L0 bound as the
             // pressure denominator while retaining overlap-triggered L0 work.
-            const defer_soft_compaction = !required_gc and self.optionalMaintenanceDeferredLocked();
-            if (!defer_soft_compaction) {
+            const defer_soft_compaction = !reserved_turn and !required_gc and self.optionalMaintenanceDeferredLocked();
+            if (defer_soft_compaction) {
+                self.noteSkippedL0TurnLocked();
+            } else {
+                self.l0_skipped_turns = 0;
                 self.gc_maintenance_turn +%= 1;
-                var compacted = self.pending_directory_closure == null and self.pending_l0_directory_closure == null and (required_gc or self.gc_maintenance_turn % 8 == 0) and (compaction_mod.nextTombstoneGcDelay(self) orelse 1) == 0 and
+                var compacted = self.pending_directory_closure == null and self.pending_l0_directory_closure == null and !reserved_turn and (required_gc or self.gc_maintenance_turn % 8 == 0) and (compaction_mod.nextTombstoneGcDelay(self) orelse 1) == 0 and
                     try compaction_mod.compactTombstonesScheduled(Backend, self, score);
                 if (!compacted) {
                     compacted = if (self.maintenanceL0TierDueLocked())
@@ -3639,7 +3648,7 @@ pub const Backend = struct {
                             try compaction_mod.maybeCompactLowerLevelsScheduled(Backend, self, score);
                     }
                 }
-                if (!compacted and self.pending_directory_closure == null and self.pending_l0_directory_closure == null)
+                if (!reserved_turn and !compacted and self.pending_directory_closure == null and self.pending_l0_directory_closure == null)
                     _ = try compaction_mod.compactTombstonesScheduled(Backend, self, score);
             }
         }
@@ -3721,6 +3730,29 @@ pub const Backend = struct {
         if (self.optional_compaction_resume_ns != std.math.maxInt(u64)) return;
         self.optional_compaction_resume_ns = if (self.storage != null) self.nowNs() +| maintenance_admission_retry_ns else 0;
         self.notePotentialMaintenanceDebtLocked();
+    }
+
+    // Both detached flush jobs and externally scheduled workers spend
+    // the same per-owner credit. Count completed windows and traffic
+    // deferrals, never score probes or rejected foreground attempts.
+    const max_l0_skips = 8;
+
+    fn noteSkippedL0TurnLocked(self: *Backend) void {
+        if (self.bulkIngestActive() or !self.l0SoftPressureLocked()) {
+            self.l0_skipped_turns = 0;
+            return;
+        }
+        self.l0_skipped_turns +|= 1;
+    }
+
+    fn takeL0TurnLocked(self: *Backend) bool {
+        if (self.l0_skipped_turns < max_l0_skips) return false;
+        if (self.closing.load(.acquire) or self.optional_merge_stopping.load(.acquire) or
+            self.optional_compaction_resume_ns == std.math.maxInt(u64) or
+            (self.optional_compaction_resume_ns != 0 and self.nowNs() < self.optional_compaction_resume_ns)) return false;
+        self.l0_skipped_turns = 0;
+        return self.l0SoftPressureLocked() and
+            (self.leveledMaintenanceL0LimitLocked() != null or self.maintenanceL0TierDueLocked());
     }
 
     pub fn optionalMaintenanceDeferredLocked(self: *Backend) bool {
@@ -4753,6 +4785,7 @@ pub const Backend = struct {
             (limits.l0_hard_limit_runs != 0 and self.runs.l0Files() > limits.l0_hard_limit_runs) or
                 (limits.l0_hard_limit_bytes != 0 and self.runs.l0Bytes() > limits.l0_hard_limit_bytes);
         if (over_limit) {
+            self.l0_relief_requested = true;
             self.notePotentialMaintenanceDebtLocked();
             self.write_stats.write_pressure_rejections +|= 1;
             return error.WriterLocked;
@@ -5554,7 +5587,16 @@ pub const Backend = struct {
             }
         }
         if (self.options.backend.read_only or self.closing.load(.acquire)) return;
-        progressed = try self.flushMaintenanceWindow(self.immutablePressureFlushDue(), true);
+        if (self.l0_skipped_turns >= max_l0_skips and !self.bulkIngestActive() and !self.optional_merge_stopping.load(.acquire)) {
+            // Give the normal scheduler one opportunity, including its
+            // admission checks. Hand the lane back even on an error or
+            // denial. A maintenance turn can service earlier cleanup.
+            progressed = true;
+            defer self.l0_skipped_turns = 0;
+            _ = try self.runMaintenanceStepLocked(false);
+        } else {
+            progressed = try self.flushMaintenanceWindow(self.immutablePressureFlushDue(), true);
+        }
         _ = self.refreshCachedMaintenanceHintLocked();
     }
 
@@ -5649,6 +5691,12 @@ pub const Backend = struct {
     // before the build drops mu. Detached workers must never install their
     // private budget on the backend across that unlock.
     fn flushMaintenanceWindow(self: *Backend, force: bool, detached: bool) !bool {
+        const flushed = try self.buildMaintenanceWindow(force, detached);
+        if (flushed) self.noteSkippedL0TurnLocked();
+        return flushed;
+    }
+
+    fn buildMaintenanceWindow(self: *Backend, force: bool, detached: bool) !bool {
         if (self.immutable_flush_build_in_flight or self.reliefRetryDelay() != 0) return false;
         const target = self.immutableFlushWindowCount(force);
         if (target == 0) return false;
@@ -6513,7 +6561,7 @@ pub const Backend = struct {
     }
 
     fn admissionWorkPending(self: *const Backend) bool {
-        return self.manifest_relief_credit != null or self.mutable_relief_requested or self.relief_retry_at_ns != 0;
+        return (self.l0_relief_requested and !self.bulkIngestActive() and self.l0HardPressureLocked()) or self.manifest_relief_credit != null or self.mutable_relief_requested or self.relief_retry_at_ns != 0;
     }
 
     fn manifestReliefBusy(self: *const Backend) bool {
@@ -9761,6 +9809,9 @@ pub const Backend = struct {
 
         if (self.reliefRetryDelay() == 0 and self.immutablePressureFlushDue()) return 0;
         var delay_ns = self.nextObsoleteReclaimDelayNsLocked();
+        if (self.l0_skipped_turns != 0 and self.l0SoftPressureLocked()) {
+            delay_ns = @min(delay_ns orelse maintenance_admission_retry_ns, maintenance_admission_retry_ns);
+        }
         if (self.outputCleanupDelayLocked()) |candidate| delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
         // Retired owners still need bounded reclamation turns even after a
         // build error or the last runnable plan disappears. Cleanup is not
@@ -11291,6 +11342,57 @@ fn implementationTests() type {
                 try std.testing.expect(backend.runs.l0Files() <= 2);
                 try std.testing.expectEqualStrings("last", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
             }
+        }
+
+        test "lsm detached flush lane shares sustained replay with scheduled L0 compaction" {
+            const a = std.testing.allocator;
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            defer manager.deinit(a);
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var lane = WindowFlushLane{};
+            const executor = BackgroundExecutor.initLane(lane.lane(), 791);
+            var backend = try Backend.open(a, "/fair-turn", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .resource_manager = &manager,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .l0_soft_limit_runs = 2,
+                .l0_hard_limit_runs = 100,
+                .compact_threshold_runs = 2,
+                .bulk_ingest_tiered_l0_fan_in = 0,
+                .max_deferred_immutable_memtables = 100,
+            });
+            defer backend.close();
+            manager.beginLatencySensitiveDerivedReplay();
+            defer manager.finishLatencySensitiveDerivedReplay();
+            var first: ?usize = null;
+            for (0..48) |i| {
+                var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+                try write.put(.{}, "key", if (i == 47) "last" else "old");
+                try write.commit();
+                if (i == 0) continue;
+                const job = lane.submitted_job orelse return error.MissingFlushTurn;
+                lane.submitted_job = null;
+                defer job.deinit(job.ptr);
+                try job.run(job.ptr);
+                try std.testing.expect(!backend.l0HardPressureLocked());
+                try std.testing.expect(backend.activeImmutableMemtableCount() != 0);
+                if (first == null and backend.compaction_stats.compactions != 0) first = i;
+            }
+            try std.testing.expect(first != null);
+            try std.testing.expect(backend.write_stats.immutable_flushes > first.?);
+            try std.testing.expect(!lane.overflow);
+            try std.testing.expectEqual(48, backend.write_stats.wal_append_records);
+            for (0..128) |_| {
+                const job = lane.submitted_job orelse break;
+                lane.submitted_job = null;
+                defer job.deinit(job.ptr);
+                try job.run(job.ptr);
+            }
+            try std.testing.expectEqual(0, backend.activeImmutableMemtableCount());
+            try std.testing.expectEqualStrings("last", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
         }
 
         test "lsm ordered writer leaves manifest retirement and hard L0 relief to detached maintenance" {
@@ -16805,6 +16907,49 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("newer", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:0"));
             try std.testing.expectEqual(@as(u64, 2), backend.write_stats.write_pressure_compactions);
             try std.testing.expectEqual(setup_overloads, backend.write_stats.write_pressure_overloads);
+        }
+
+        test "lsm external worker bounds replay deferrals and respects exhausted maintenance budget" {
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            defer manager.deinit(std.testing.allocator);
+            var backend = Backend.init(std.testing.allocator, .{
+                .flush_threshold = 1,
+                .compact_threshold_runs = 100,
+                .l0_soft_limit_runs = 1,
+                .l0_hard_limit_runs = 100,
+                .resource_manager = &manager,
+            });
+            defer backend.close();
+            for (0..3) |i| {
+                var key_buf: [16]u8 = undefined;
+                const key = try std.fmt.bufPrint(&key_buf, "doc:{d}", .{i});
+                var txn = try backend.beginWrite();
+                try txn.put(.{ .name = "docs" }, key, "value");
+                try txn.commit();
+            }
+            while (backend.activeImmutableMemtableCount() > 0) {
+                try std.testing.expect(try drainMaintenanceQuantaForTest(&backend));
+            }
+            manager.beginLatencySensitiveDerivedReplay();
+            defer manager.finishLatencySensitiveDerivedReplay();
+            backend.options.background_io_budget_bytes = 1;
+            backend.options.background_io_allow_oversized_single_job = false;
+            const before = backend.compaction_stats.compactions;
+            const reserved = backend.background_io_reserved_bytes;
+            for (0..64) |_| {
+                _ = try backend.runMaintenanceStep();
+                if (backend.background_io_denied_jobs != 0) break;
+            }
+            try std.testing.expect(backend.background_io_denied_jobs != 0);
+            try std.testing.expectEqual(before, backend.compaction_stats.compactions);
+            try std.testing.expectEqual(reserved, backend.background_io_reserved_bytes);
+            backend.options.background_io_budget_bytes = 0;
+            for (0..128) |_| {
+                makeAdmissionRetriesDueForTest(&backend);
+                _ = try backend.runMaintenanceStep();
+                if (backend.compaction_stats.compactions > before) break;
+            }
+            try std.testing.expect(backend.compaction_stats.compactions > before);
         }
 
         test "lsm backend defers soft compaction behind latency-sensitive derived replay" {
