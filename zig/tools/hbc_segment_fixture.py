@@ -84,12 +84,20 @@ def check(binary: Path, fixture: Path) -> None:
             f"{mode}-{unit}",
             "16" if unit == 1024 else "64",
         ]
+        if unit == 1024:
+            args.append("64")
         result = subprocess.run(
             args, cwd=fixture, text=True, capture_output=True, check=False
         )
         if result.returncode:
             raise RuntimeError(result.stderr)
         lines = result.stderr.splitlines()
+        if unit == 1024:
+            stages = [
+                line.split()[1] for line in lines if line.startswith("consolidation ")
+            ]
+            if stages != ["stage=merged", "stage=fresh"]:
+                raise RuntimeError(f"missing consolidation receipts for {mode}")
         records = [
             dict(re.findall(r"(\w+)=(\w+)", line))
             for line in lines

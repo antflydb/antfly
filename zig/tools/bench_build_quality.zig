@@ -108,6 +108,10 @@ fn fullBuild(idx: *hbc.HBCIndex, train: []const f32, dims: usize) !void {
 }
 
 pub fn spooledBuild(idx: *hbc.HBCIndex, source: Source, path: []const u8, options: hbc.HBCIndex.SpoolBuildOptions) !void {
+    return spoolWithMembers(idx, source, path, options, null);
+}
+
+pub fn spoolWithMembers(idx: *hbc.HBCIndex, source: Source, path: []const u8, options: hbc.HBCIndex.SpoolBuildOptions, members: anytype) !void {
     const io = source.io;
     const a = idx.alloc;
     const spool_path = try std.fmt.allocPrint(a, "{s}/bulk-spool", .{path});
@@ -132,7 +136,9 @@ pub fn spooledBuild(idx: *hbc.HBCIndex, source: Source, path: []const u8, option
     for (source.start..source.start + source.count) |i| {
         try reader.interface.readSliceAll(std.mem.sliceAsBytes(vector));
         var key: [24]u8 = undefined;
-        try output.append(i + 1, try std.fmt.bufPrint(&key, "doc:{d:0>10}", .{i}), idx.transformVector(vector, transformed));
+        const expected = try std.fmt.bufPrint(&key, "doc:{d:0>10}", .{i});
+        const label = if (comptime @TypeOf(members) == @TypeOf(null)) expected else try members.next(i + 1, expected);
+        try output.append(i + 1, label, idx.transformVector(vector, transformed));
     }
     const root = try output.finish(io);
     output_open = false;

@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Four-bit cosine HBC with one append-only ID range per sealed segment.
-//! Usage: train.f32 queries.f32 truth.u64 dims replay|coalesced|lloyd|global rows_per_unit output_dir [width_per_tree]
+//! Usage: train.f32 queries.f32 truth.u64 dims replay|coalesced|lloyd|global rows_per_unit output_dir [width_per_tree [consolidated_width]]
 //! A unit is a mutation batch for replay, or a sealed partition for Lloyd.
 //! Use rows_per_unit >= corpus size for the consolidated Lloyd reference.
 const std = @import("std");
@@ -182,11 +182,100 @@ fn rank(segments: []Segment, query: []const f32, width: u32, scratch: []f32) !To
     return ids;
 }
 
+// A sealed append-only run covers exactly its contiguous synthetic ID range.
+// Read the actual persisted identities in ascending order with bounded scratch.
+// A hole, stale identity or overlapping range invalidates the whole successor.
+const Members = struct {
+    parts: []Segment,
+    current: usize = 0,
+    next_id: u64 = 1,
+    txn: ?root.vectorindex.store.NamespaceReadTxn = null,
+    keys: [256]?[]const u8 = undefined,
+    cursor: usize = 0,
+    n: usize = 0,
+
+    fn release(self: *Members) void {
+        if (self.txn) |*txn| txn.abort();
+        self.txn = null;
+    }
+
+    pub fn next(self: *Members, id: u64, expected: []const u8) ![]const u8 {
+        if (id != self.next_id or self.current >= self.parts.len) return error.MissingMember;
+        const part = &self.parts[self.current];
+        const end = part.source.start + part.source.count;
+        if (self.cursor == self.n) {
+            self.release();
+            if (id <= part.source.start or id > end) return error.InvalidRange;
+            const idx = part.idx.?;
+            self.txn = try idx.beginRuntimeReadTxn();
+            var ids: [256]u64 = undefined;
+            self.cursor = 0;
+            self.n = @min(ids.len, end - id + 1);
+            for (ids[0..self.n], 0..) |*key, i| key.* = id + i;
+            try idx.getMetadataManySortedInTxnUncached(&self.txn.?, ids[0..self.n], self.keys[0..self.n]);
+        }
+        const key = self.keys[self.cursor] orelse return error.MissingMember;
+        if (!std.mem.eql(u8, key, expected)) return error.StaleMember;
+        self.cursor += 1;
+        self.next_id += 1;
+        if (id == end) self.current += 1;
+        return key;
+    }
+};
+
+fn verifyConsolidation(arena: std.mem.Allocator, budget: *root.memory_budget, parts: []Segment, path: []const u8, source: fixture.Source, queries: []const f32, truth: []const Top, prior: []const Top, prior_width: u32, width: u32, scratch: []f32) !void {
+    const merged_ids = try arena.alloc(Top, truth.len);
+    const times = try arena.alloc(u64, truth.len);
+    for ([_]bool{ true, false }) |merging| {
+        const name = if (merging) "merged" else "fresh";
+        var result: [1]Segment = .{.{ .source = source, .global = false, .path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ path, name }, 0) }};
+        const started = now();
+        const receiver = &result[0];
+        try receiver.open(budget);
+        defer receiver.close(budget);
+        const idx = receiver.idx.?;
+        if (merging) {
+            var members = Members{ .parts = parts };
+            defer members.release();
+            try fixture.spoolWithMembers(idx, source, receiver.path, .{ .algorithm = .lloyd }, &members);
+            if (members.current != parts.len or members.next_id != source.count + 1) return error.IncompleteMerge;
+        } else try fixture.spooledBuild(idx, source, receiver.path, .{ .algorithm = .lloyd });
+        idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+        try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(source.count, .{ .flatten = true, .make_authoritative = true });
+        try receiver.reopen(budget);
+        const built = now() - started;
+        if (merging) {
+            // Verify the original readers before retiring them. Publication
+            // here is local to the fixture and is deliberately synchronous.
+            const old = try rank(parts, queries[0..source.dims], prior_width, scratch);
+            if (!std.mem.eql(u64, &old, &prior[0])) return error.PredecessorChanged;
+            for (parts) |*seg| seg.close(budget);
+        }
+        var hits: usize = 0;
+        for (truth, 0..) |ids, i| {
+            const start = now();
+            const actual = try rank(&result, queries[i * source.dims ..][0..source.dims], width, scratch);
+            times[i] = now() - start;
+            if (merging) merged_ids[i] = actual else if (!std.mem.eql(u64, &merged_ids[i], &actual)) return error.FreshRankingDiffers;
+            for (actual) |id| hits += @intFromBool(std.mem.indexOfScalar(u64, &ids, id) != null);
+        }
+        std.mem.sort(u64, times, {}, std.sort.asc(u64));
+        try receiver.reopen(budget);
+        for (merged_ids, 0..) |ids, i| {
+            const actual = try rank(&result, queries[i * source.dims ..][0..source.dims], width, scratch);
+            if (!std.mem.eql(u64, &ids, &actual)) return error.ReopenRankingChanged;
+        }
+        std.debug.print("consolidation stage={s} count={} build_reopen_ns={} width={} hits={} total={} p50_ns={} p95_ns={} ordered=true\n", .{ name, source.count, built, width, hits, k * truth.len, times[(times.len - 1) / 2], times[(times.len * 95 - 1) / 100] });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 8 and args.len != 9) return error.ExpectedTrainQueriesTruthDimsModeUnitOutput;
-    const width = if (args.len == 9) try std.fmt.parseInt(u32, args[8], 10) else 64;
+    if (args.len < 8 or args.len > 10) return error.ExpectedTrainQueriesTruthDimsModeUnitOutput;
+    const width = if (args.len >= 9) try std.fmt.parseInt(u32, args[8], 10) else 64;
+    const merged_width = if (args.len == 10) try std.fmt.parseInt(u32, args[9], 10) else 0;
+    if (args.len == 10 and merged_width == 0) return error.InvalidWidth;
     const dims = try std.fmt.parseInt(u32, args[4], 10);
     const mode = std.meta.stringToEnum(Mode, args[5]) orelse return error.InvalidMode;
     const unit = try std.fmt.parseInt(usize, args[6], 10);
@@ -264,4 +353,5 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.eql(u64, &ids, &actual)) return error.ReopenRankingChanged;
     }
     std.debug.print("trial mode={s} dims={} count={} unit={} parts={} build_reopen_ns={} peak_admitted={} queries={} hits={} total={} p50_ns={} p95_ns={} restart_verify_ns={} ordered=true\n", .{ @tagName(mode), dims, count, unit, parts, duration, budget.peak, truth.len, matches, k * truth.len, latencies[(truth.len - 1) / 2], latencies[(truth.len * 95 - 1) / 100], reopened - restart });
+    if (merged_width != 0) try verifyConsolidation(arena, &budget, segments, args[7], .{ .values = &.{}, .count = count, .dims = dims, .io = io, .file = file }, queries, truth, expected, width, merged_width, scratch);
 }
