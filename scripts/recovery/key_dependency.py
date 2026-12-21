@@ -425,7 +425,33 @@ class EnvelopeDependency:
     @classmethod
     def directory_receipt(cls, row, *, owner, path):
         cls.check_directory_policy(row, path=path)
+        for field, width in (("store_id", 32), ("sha256", 64)):
+            value = row.get(field)
+            if not isinstance(value, str) or not re.fullmatch(
+                f"[0-9a-f]{{{width}}}", value
+            ):
+                raise ValueError(f"invalid directory receipt {field}")
         return cls.read(row, "directory_key", owner=owner, required=True)
+
+    @classmethod
+    def directory_rotation(cls, before, after, *, owner, path, predecessor, successor):
+        """Bind both independently verified receipts to the planned key change."""
+        old = cls.directory_receipt(before, owner=owner, path=path)
+        new = cls.directory_receipt(after, owner=owner, path=path)
+        if (
+            predecessor == successor
+            or old.key_reference != predecessor
+            or new.key_reference != successor
+            or before["sha256"] == after["sha256"]
+            or any(
+                before[k] != after[k]
+                for k in ("store_id", "index_format", "required_wal_cipher")
+            )
+        ):
+            raise ValueError(
+                "directory rotation did not preserve enrollment or change keys"
+            )
+        return new
 
     @classmethod
     def read(

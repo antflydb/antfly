@@ -33,7 +33,7 @@ from history_recovery import audit_compacted_history, check_history, pin_history
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from recovery.key_dependency import EnvelopeDependency  # noqa: E402
+from recovery.key_dependency import EnvelopeDependency, valid_name  # noqa: E402
 from recovery.quepaxa import Shard, data_directories, data_store_count  # noqa: E402
 
 
@@ -2727,6 +2727,17 @@ def rewrap_directories(cli, stores, previous, fresh, expected):
     before = verify_directories(cli, stores, previous)
     assert len(before) == len(stores)
     assert all(expected[path] == value for path, value in before.items())
+    # Pin the intended recipients before changing any envelope. A later
+    # read of a changed ring must not redefine a successful rotation.
+    planned = {}
+    for path, _, kind in stores:
+        if kind not in planned:
+            recipient = json.loads(fresh[kind].read_text())["active"]
+            if not valid_name(recipient):
+                raise ValueError("invalid successor reference")
+            planned[kind] = recipient
+        if before[path]["wrapping_key_id"] == planned[kind]:
+            raise ValueError("directory rotation requires a distinct successor")
     for path, owner, kind in stores:
         command = [
             cli,
@@ -2743,10 +2754,15 @@ def rewrap_directories(cli, stores, previous, fresh, expected):
         subprocess.run(command, capture_output=True, check=True, timeout=15)
         assert (path / "directory.key").read_bytes() == envelope, path
     after = verify_directories(cli, stores, fresh, previous)
-    for path, row in after.items():
-        for field in ("store_id", "index_format", "required_wal_cipher"):
-            assert before[path][field] == row[field], (path, field)
-        assert before[path]["sha256"] != row["sha256"], path
+    for path, owner, kind in stores:
+        EnvelopeDependency.directory_rotation(
+            before[path],
+            after[path],
+            owner=owner,
+            path=path,
+            predecessor=expected[path]["wrapping_key_id"],
+            successor=planned[kind],
+        )
     return after
 
 

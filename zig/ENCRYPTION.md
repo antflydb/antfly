@@ -11858,20 +11858,39 @@ otherwise confirm a commit.
 The [clustered index rotation drills](e2e/antfly/test_backup_restore.py)
 passed with stripped ReleaseFast CLI `825e11933b23` on encrypted APFS
 for Raft and QuePaxa. Each graph and vector backfill drill stopped all
-three data voters and rewrapped nine envelopes covering each voter's
-session store, table primary and change journal. Every store retained
-its ID and rejected its former keyring. The drills removed the fixture's
-old primary keyring before authenticating the stopped index files and
-restarting the voters.
+three data voters. The Raft fixture rotated 18 directory envelopes.
+Each voter had a session store, table primary, change journal, root and
+group apply stores, and consensus WAL. QuePaxa also stopped all three
+catalog voters because they share the WAL keyring with the data voters.
+Their catalog WAL and metadata apply store brought the total to 24.
+
+Before rotation the drills matched the complete set of directory
+envelopes on disk to independently constructed owner paths. The
+[shared receipt validator](../scripts/recovery/key_dependency.py)
+checks both key references, a changed envelope hash and unchanged store
+identity, index enrollment and WAL policy. The kind and hosted catalog
+drills use the same checks. Each old keyring had to fail with
+`error.Unavailable`. The drills removed the original directory keyrings
+before authenticating the stopped index files and recovering the voters.
 
 Graph probes checked outgoing and incoming edges through every data API.
 The vector drills authenticated dense posting controls and segments and
 sparse index storage, then checked both rankings after recovery. Two
 overwrites and a deletion changed the top hits and reduced coverage from
 67 to 66 rows. A second cold restart preserved the new rankings and counts.
-These are offline wrapping-key rotations for one replicated group. The
-consensus WAL and apply keys stayed in place. Online rotation during
-membership changes requires separate qualification.
+These are offline wrapping-key rotations for one replicated data group.
+The transfer key stays in place. The Raft drill checks any snapshot
+files it finds, but does not force compaction. Use the dedicated
+checkpoint catch-up drill for retained snapshot evidence. Online rotation
+during membership changes requires separate qualification.
+
+The same CLI passed the document lost-volume drill with each source
+backend on encrypted APFS. The drill pinned each stopped directory's
+store ID and matched the verifier's envelope hash against the disk
+before detaching the volume. The retirement audit reported a dependency
+while the disk was present and switched to `unverified` after detachment.
+Both results blocked retirement. The surviving quorum exported the
+documents for recovery on Raft.
 
 The embedded library `fdae6ca31d97` passed cold
 reopen and encrypted portable restore with independent keyrings, including

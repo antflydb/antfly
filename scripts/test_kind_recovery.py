@@ -20,6 +20,7 @@ import pytest
 
 from test_kind_receipts import add_receipts
 
+from recovery.key_dependency import EnvelopeDependency
 from recovery.kind import replay, qualify_report, rotation_evidence, rotation_scripts
 
 
@@ -188,6 +189,30 @@ def check(*reports):
         3,
         [("wal", "wal", "journal")],
     )
+
+
+@pytest.mark.parametrize(
+    "old,new,predecessor,successor",
+    [
+        (1, 2, "3-wal-2", "3-wal-1"),
+        (1, 2, "3-wal-1", "3-wal-3"),
+        (1, 1, "3-wal-1", "3-wal-1"),
+    ],
+)
+def test_rotation_requires_distinct_planned_recipients(
+    old, new, predecessor, successor
+):
+    before, after = report(old), report(new)
+    after["sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="directory rotation"):
+        EnvelopeDependency.directory_rotation(
+            before,
+            after,
+            owner="journal",
+            path="wal",
+            predecessor=predecessor,
+            successor=successor,
+        )
 
 
 def test_rotation_matches_owner_and_store():

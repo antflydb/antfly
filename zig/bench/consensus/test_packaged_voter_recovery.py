@@ -141,6 +141,23 @@ def test_rewrap_requires_every_pinned_envelope_before_first_change(
         hosted.rewrap_directories("antfly", stores, {}, {}, expected)
 
 
+@pytest.mark.parametrize("recipient", ["initial", "", None])
+def test_rewrap_preflights_all_successors(tmp_path, monkeypatch, recipient):
+    import hosted_catalog_recovery as hosted
+
+    stores = [(tmp_path / "first", "a", "PRIMARY"), (tmp_path / "last", "b", "DATA")]
+    expected = {path: {"wrapping_key_id": "initial"} for path, _, _ in stores}
+    fresh = {role: tmp_path / role for _, _, role in stores}
+    fresh["PRIMARY"].write_text(json.dumps({"active": "replacement"}))
+    fresh["DATA"].write_text(json.dumps({"active": recipient}))
+    monkeypatch.setattr(hosted, "verify_directories", lambda *args: expected)
+    monkeypatch.setattr(
+        hosted.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected rewrap")
+    )
+    with pytest.raises(ValueError, match="successor"):
+        hosted.rewrap_directories("antfly", stores, {}, fresh, expected)
+
+
 def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():
     from rotation_evidence import check_directory_manifest
 

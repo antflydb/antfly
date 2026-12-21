@@ -140,11 +140,7 @@ def rotation_inventory(log, node, targets, generation):
         dependency = EnvelopeDependency.directory_receipt(row, owner=owner, path=path)
         if (
             dependency.key_reference != f"{node}-{role}-{generation}"
-            or not isinstance(row.get("store_id"), str)
-            or not re.fullmatch("[0-9a-f]{32}", row["store_id"])
             or row["store_id"] in seen
-            or not isinstance(row.get("sha256"), str)
-            or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
         ):
             raise ValueError("invalid directory rotation receipt")
         seen.add(row["store_id"])
@@ -156,12 +152,17 @@ def rotation_evidence(before_log, after_log, node, targets):
     original = rotation_inventory(before_log, node, targets, 1)
     replacement = rotation_inventory(after_log, node, targets, 2)
     result = []
-    for (_, path, _), old, new in zip(targets, original, replacement, strict=True):
-        if old["sha256"] == new["sha256"] or any(
-            old[k] != new[k]
-            for k in ("store_id", "index_format", "required_wal_cipher")
-        ):
-            raise ValueError("directory rotation did not preserve enrollment")
+    for (role, path, owner), old, new in zip(
+        targets, original, replacement, strict=True
+    ):
+        EnvelopeDependency.directory_rotation(
+            old,
+            new,
+            owner=owner,
+            path=path,
+            predecessor=f"{node}-{role}-1",
+            successor=f"{node}-{role}-2",
+        )
         result.append(
             dict(
                 voter=node,

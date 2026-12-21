@@ -133,7 +133,9 @@ def _raft_directory_inventory(replica, node, groups, identity):
     )
 
 
-def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
+def _verify_directory_key(
+    binary, root, owner, keyring, expected_id="journal", *, require_unavailable=False
+):
     verified = subprocess.run(
         [
             binary,
@@ -148,6 +150,12 @@ def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
     )
     if expected_id is None:
         assert verified.returncode > 0, verified.stderr.decode(errors="replace")
+        if require_unavailable:
+            assert verified.returncode == 1 and not verified.stdout, verified.stderr
+            message = verified.stderr.rstrip().splitlines()[-1]
+            assert message.startswith(b"antfly storage: ") and message.endswith(
+                b" (error.Unavailable)"
+            ), message
         return None
     assert verified.returncode == 0, verified.stderr.decode(errors="replace")
     report = json.loads(verified.stdout)
@@ -3968,7 +3976,7 @@ def _assert_table_protection(
     full_text=False,
     selected_nodes=None,
     inventory=None,
-    raft_primary_id="test",
+    raft_key_ids=None,
 ):
     if cluster.backend == "quepaxa":
         return _assert_quepaxa_table_protection(
@@ -3993,14 +4001,14 @@ def _assert_table_protection(
     observed = {}
 
     def verify_store(path, owner, keyring):
-        expected_id = raft_primary_id if keyring == ring else "test"
+        expected_id = "test" if raft_key_ids is None else raft_key_ids[Path(keyring)]
         report = _verify_directory_key(
             cluster.cli_binary, path, owner, keyring, expected_id
         )
         assert owner not in observed
         observed[owner] = report["store_id"]
         if inventory is not None:
-            inventory.append((path, owner, keyring))
+            inventory.append((path, owner, keyring, report))
 
     nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
     assert nodes and set(nodes) <= set(cluster.data_node_ids)
@@ -4079,7 +4087,7 @@ def _assert_quepaxa_table_protection(
         assert owner not in stores, path
         stores[owner] = verified["store_id"]
         if inventory is not None:
-            inventory.append((path, owner, ring))
+            inventory.append((path, owner, ring, verified))
 
     nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
     assert nodes and set(nodes) <= set(cluster.data_node_ids)
@@ -4149,6 +4157,8 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch):
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("raft-graph") as work:
+        for role in ("PRIMARY", "DATA", "WAL"):
+            monkeypatch.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
         monkeypatch.setenv("TMPDIR", str(work))
         cluster = ThreeByThreeBackupCluster(
             binary,
@@ -4164,43 +4174,109 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch):
             cluster.stop()
 
 
-def _rotate_stopped_index_primaries(cluster, inventory, observed):
-    """Move one replicated group to a successor-only primary ring before cold verification."""
+def _rotate_stopped_index_stores(cluster, inventory, observed):
+    """Rotate the stopped fixture's complete directory inventory before reopening indexes."""
     from test_encrypted_volume_recovery import keyring
 
-    setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
-    ring = Path(cluster.process_env[setting])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.key_dependency import EnvelopeDependency
+
+    binary = cluster.cli_binary
+    backend = cluster.backend
+    counts = {"primary": 3, "data": 2, "wal": 1}
+    catalog = backend == "quepaxa"
+    if catalog:
+        # The catalog and data quorum share a WAL keyring. Include both in
+        # the same cut so restarting the catalog never needs the old key.
+        counts["metadata"] = 1
+        counts["wal"] += 1
+    settings = {
+        role: f"ANTFLY_{backend.upper()}_{role.upper()}_KEYRING" for role in counts
+    }
+    original = {role: cluster.root / f"{role}-keyring.json" for role in counts}
+    for role, setting in settings.items():
+        if Path(cluster.process_env[setting]) != original[role]:
+            pytest.fail(f"index rotation requires a fixture-owned {role} keyring")
     assert all(process.poll() is not None for process in cluster.data_procs)
-    if ring != cluster.root / "primary-keyring.json":
-        pytest.fail("index rotation requires a fixture-owned primary keyring")
-    primary_id = "index-successor"
-    successor = keyring(cluster.root / "index-successor.json", primary_id)
-    targets = [(path, owner) for path, owner, key in inventory if Path(key) == ring]
-    # Each voter has a session store, a primary and a change journal.
-    assert len(targets) == 3 * len(cluster.data_node_ids)
-    for path, owner in targets:
+    targets = list(inventory)
+    identities = dict(observed)
+    if catalog:
+        for process in cluster.metadata_procs:
+            process.kill()
+        for process in cluster.metadata_procs:
+            process.wait(timeout=10)
+        scope = cluster.catalog_incarnation.encode().hex()
+        kind = int.from_bytes(b"AFMCATL1", "big")
+        group = (1 << 63) | 1
+        for node in range(1, 4):
+            root = cluster.root / f"metadata-{node}-replicas"
+            for role, path in (
+                ("wal", "wal"),
+                ("metadata", "metadata/metadata-apply-store"),
+            ):
+                owner = f"quepaxa-{role}/{scope}/{kind}/{group}/1/{node}"
+                receipt = _verify_directory_key(
+                    binary, root / path, owner, original[role], "test"
+                )
+                identities[owner] = receipt["store_id"]
+                targets.append((root / path, owner, original[role], receipt))
+
+    assert len(targets) == len(identities) == len(set(identities.values()))
+    assert {path / "directory.key" for path, _, _, _ in targets} == set(
+        cluster.root.rglob("directory.key")
+    )
+    assert len(targets) == sum(counts.values()) * 3
+    for role, count in counts.items():
+        assert sum(Path(key) == original[role] for _, _, key, _ in targets) == count * 3
+    ids = {role: f"index-successor-{role}" for role in counts}
+    successors = {
+        role: keyring(cluster.root / f"{ids[role]}.json", ids[role]) for role in counts
+    }
+    roles = {ring: role for role, ring in original.items()}
+    snapshots = set()
+    for path, owner, key, before in targets:
+        role = roles[Path(key)]
+        successor = successors[role]
+        if backend == "raft" and role == "wal":
+            for snapshot in (path.parent.parent / "snapshots").rglob("*.snap"):
+                _raft_snapshot_command(binary, snapshot, owner, key, successor)
+                _raft_snapshot_command(binary, snapshot, owner, key, reject=True)
+                _raft_snapshot_command(binary, snapshot, owner, successor)
+                snapshots.add(snapshot)
         subprocess.run(
             [
-                cluster.cli_binary,
+                binary,
                 "storage",
                 "rewrap-directory-primary",
                 path,
                 owner,
-                ring,
+                key,
                 successor,
             ],
             check=True,
             timeout=15,
             capture_output=True,
         )
-        _verify_directory_key(cluster.cli_binary, path, owner, ring, None)
-        receipt = _verify_directory_key(
-            cluster.cli_binary, path, owner, successor, primary_id
+        _verify_directory_key(binary, path, owner, key, None, require_unavailable=True)
+        receipt = _verify_directory_key(binary, path, owner, successor, ids[role])
+        EnvelopeDependency.directory_rotation(
+            before,
+            receipt,
+            owner=owner,
+            path=path,
+            predecessor="test",
+            successor=ids[role],
         )
-        assert receipt["store_id"] == observed[owner]
-    (cluster.root / "primary-keyring.json").unlink()
-    cluster.process_env[setting] = str(successor)
-    return successor, primary_id
+        assert receipt["store_id"] == identities[owner]
+    if backend == "raft":
+        assert snapshots == set(cluster.root.glob("data-*-replicas/**/*.snap"))
+    for role, setting in settings.items():
+        original[role].unlink()
+        cluster.process_env[setting] = str(successors[role])
+    if catalog:
+        cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+    return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
 def _exercise_graph_cold_restart(cluster):
@@ -4280,7 +4356,7 @@ def _exercise_graph_cold_restart(cluster):
         observed = _assert_table_protection(
             cluster, [group], markers, inventory=inventory
         )
-        ring, _ = _rotate_stopped_index_primaries(cluster, inventory, observed)
+        ring, _ = _rotate_stopped_index_stores(cluster, inventory, observed)
         for node in cluster.data_node_ids:
             root = cluster.root / f"data-{node}-replicas"
             identity = (root / "root_identity.checkpoint").read_bytes()
@@ -4323,11 +4399,12 @@ def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend, admission):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"{backend}-vectors") as work:
         monkeypatch.setenv("TMPDIR", str(work))
-        # The backfill drill removes its disposable primary key after rewrap.
+        # Only rotate keys generated for this disposable cluster.
         if admission == "backfill":
-            monkeypatch.delenv(
-                f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING", raising=False
-            )
+            for role in ("PRIMARY", "DATA", "WAL", "METADATA"):
+                monkeypatch.delenv(
+                    f"ANTFLY_{backend.upper()}_{role}_KEYRING", raising=False
+                )
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend=backend,
@@ -4525,7 +4602,7 @@ def _exercise_encrypted_vectors(cluster, session, admission):
 
     setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
     ring = Path(cluster.process_env[setting])
-    primary_id = "test"
+    key_ids = None
     stores = None
     for order in (keys, keys[::-1]):
         if stores is not None:
@@ -4567,12 +4644,10 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             process.wait(timeout=10)
         inventory = []
         observed = _assert_table_protection(
-            cluster, [group], markers, inventory=inventory, raft_primary_id=primary_id
+            cluster, [group], markers, inventory=inventory, raft_key_ids=key_ids
         )
         if preexisting and stores is None:
-            ring, primary_id = _rotate_stopped_index_primaries(
-                cluster, inventory, observed
-            )
+            ring, key_ids = _rotate_stopped_index_stores(cluster, inventory, observed)
         if stores is not None:
             assert observed == stores
         stores = observed
@@ -10396,8 +10471,10 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
     replica = home / f"data-{node}-replicas"
     copies = []
     profiles = {}
-    for path, owner, keyring in directories:
+    for path, owner, keyring, receipt in directories:
         envelope = path / "directory.key"
+        assert receipt["store_id"] == stores[owner]
+        assert receipt["sha256"] == hashlib.sha256(envelope.read_bytes()).hexdigest()
         ref = str(envelope.relative_to(replica))
         profiles[ref] = {"keyring": str(keyring)}
         copies.append(
@@ -10406,7 +10483,7 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
                 "format": "directory_key",
                 "path": str(envelope),
                 "owner": owner,
-                "sha256": hashlib.sha256(envelope.read_bytes()).hexdigest(),
+                "sha256": receipt["sha256"],
                 "recovery_profile": ref,
             }
         )
