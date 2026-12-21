@@ -833,24 +833,44 @@ def test_tenant_group_cutover(tenant_cluster):
         replication=True,
     )
     grant(replicate=True)
+    plan = {
+        "tenant_id": "t0",
+        "grants_table_id": c.table_ids["tenant_grants"],
+        "generation": 1,
+        "worker": "basic:tenant-worker",
+        "mode": "dedicated",
+        "targets": [
+            {
+                "root": source["table_id"],
+                "target": target["table_id"],
+                "source": name,
+                "destination": replica,
+            }
+            for source, target, name, replica in pairs
+        ],
+    }
+    leader = 1 if c.backend == "quepaxa" else c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    subprocess.run(
+        [
+            "go",
+            "test",
+            ".",
+            "-run",
+            "^TestTenantPlacementNative$",
+            "-count=1",
+            "-args",
+            "tenant-placement",
+            endpoints[leader - 1],
+            json.dumps(plan),
+        ],
+        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
+        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
+        check=True,
+        timeout=180,
+    )
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        _seed_cluster_docs_when_writable(
-            c,
-            admin,
-            "tenant_grants",
-            {
-                f"c1/{m['root']}/t/{_encode(b't0')}/placement": {
-                    "root": m["root"],
-                    "target": m["target"],
-                    "worker": "basic:tenant-worker",
-                    "mode": "dedicated",
-                    "generation": 1,
-                    "members": members,
-                }
-                for m in members
-            },
-        )
         for m in members:
             path = f"c1/{m['root']}/t/{_encode(b't0')}/placement"
             stored = admin.get(

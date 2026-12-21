@@ -18,14 +18,39 @@ package sdk
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
 	"strings"
 	"testing"
 )
+
+// The native cutover fixture consumes these requests after the SDK returns.
+func TestTenantPlacementNative(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 3 || args[0] != "tenant-placement" {
+		t.Skip("requires the native placement fixture")
+	}
+	admin := tenantFixtureClient(t, args[1], "admin", os.Getenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"))
+	var plan TenantPlacementPlan
+	if err := json.Unmarshal([]byte(args[2]), &plan); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := admin.ApplyTenantPlacement(t.Context(), plan); err != nil {
+			t.Fatalf("publish attempt %d: %v", i+1, err)
+		}
+	}
+	plan.Mode = "shared"
+	if err := admin.ApplyTenantPlacement(t.Context(), plan); !errors.Is(err, ErrPlacementConflict) {
+		t.Fatalf("expected a same-generation conflict, got %v", err)
+	}
+}
 
 func TestTenantPlacementPublication(t *testing.T) {
 	plan := TenantPlacementPlan{TenantID: "a/b", GrantsTableID: 7, Generation: 1, Mode: "dedicated", Worker: "basic:copy",
