@@ -33,6 +33,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -495,20 +496,20 @@ func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
 type lostTenantRestoreAck struct {
 	http.RoundTripper
 	calls int
-	lost  bool
+	lost  int
 }
 
 func (l *lostTenantRestoreAck) RoundTrip(r *http.Request) (*http.Response, error) {
 	l.calls++
 	resp, err := l.RoundTripper.RoundTrip(r)
-	if l.calls != 2 || err != nil || resp.StatusCode != http.StatusOK {
+	if (l.calls != 2 && l.calls != 3) || err != nil || resp.StatusCode != http.StatusOK {
 		return resp, err
 	}
 	defer resp.Body.Close()
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 		return nil, err
 	}
-	l.lost = true
+	l.lost++
 	return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(`{"error":"tenant operation unavailable"}`))}, nil
 }
 
@@ -552,8 +553,8 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte, 
 		t.Fatal(err)
 	}
 	reader := &interruptedTenantSnapshot{SectionReader: io.NewSectionReader(next, 0, size), end: first + 4 + int64(binary.BigEndian.Uint32(length[:]))}
-	// Lose the first page acknowledgement only after the live cluster
-	// accepted it. The SDK must observe that checkpoint in the same pass
+	// Lose the first page acknowledgement and the first checkpoint
+	// response after the live cluster accepted them. The SDK must observe that checkpoint in the same pass
 	// before reaching the injected EOF at the second page.
 	transport, ok := c.client.Client.(*http.Client)
 	if !ok {
@@ -568,7 +569,7 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte, 
 	c.client.Client = &httpClient
 	n, err := restore(reader)
 	c.client.Client = transport
-	if !errors.Is(err, io.EOF) || n != 128 || !lost.lost || lost.calls != 3 {
+	if !errors.Is(err, io.EOF) || n != 128 || lost.lost != 2 || lost.calls != 4 {
 		t.Fatal("interrupted page", n, err, lost.lost, lost.calls)
 	}
 	for range 2 {
@@ -749,6 +750,14 @@ func TestTenantRestoreLostPageResponse(t *testing.T) {
 			t.Fatal("inconsistent log head", n, err)
 		}
 	})
+	for _, lostReads := range []int{1, 4} {
+		t.Run(fmt.Sprintf("lost checkpoint replies %d", lostReads), func(t *testing.T) {
+			checkTenantLostReply(t, &snapshot, key, lostReads)
+		})
+	}
+}
+
+func checkTenantLostReply(t *testing.T, snapshot *bytes.Buffer, key []byte, lostReads int) {
 	var progress tenantRestoreProgress
 	var requests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -763,13 +772,13 @@ func TestTenantRestoreLostPageResponse(t *testing.T) {
 		if requests == 1 {
 			progress = tenantRestoreProgress{Total: 2, Scope: "destination", Archive: req.Archive}
 		}
-		if req.Archive != progress.Archive || (req.After == nil) != (requests == 1 || requests == 3 || requests == 4) || requests > 5 {
+		if req.Archive != progress.Archive || (req.After == nil) != (requests == 1 || (requests >= 3 && requests <= 3+lostReads)) || requests > 4+lostReads {
 			t.Error("expected probe before resume", requests)
 			w.WriteHeader(409)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if requests == 3 {
+		if requests >= 3 && requests < 3+lostReads {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"error":"tenant operation unavailable"}`)
 			return
@@ -814,13 +823,16 @@ func TestTenantRestoreLostPageResponse(t *testing.T) {
 	}
 	reject()
 	restore := func() (int, error) { return attempt(pin) }
-	if n, err := restore(); n != 0 || !errors.Is(err, ErrTenantOperationUnavailable) {
-		t.Fatal("unconfirmed page", n, err)
+	if lostReads == 4 {
+		if n, err := restore(); n != 0 || !errors.Is(err, ErrTenantOperationUnavailable) || requests != 6 {
+			t.Fatal("unconfirmed page", n, err, requests)
+		}
+		reject()
+	}
+	if n, err := restore(); n != 2 || err != nil || requests != 4+lostReads {
+		t.Fatal("resume after transient checkpoint failure", n, err, requests)
 	}
 	reject()
-	if n, err := restore(); n != 2 || err != nil {
-		t.Fatal("resume", n, err)
-	}
 }
 
 func TestTenantRestoreReconcilePage(t *testing.T) {
@@ -871,7 +883,7 @@ func TestTenantRestoreReconcilePage(t *testing.T) {
 						t.Error("missing page")
 					}
 				} else {
-					if calls != 2 || tc.probeStatus == 0 || q.After != nil || q.Inserts != nil || q.Scope != "" {
+					if calls > 5 || tc.probeStatus == 0 || q.After != nil || q.Inserts != nil || q.Scope != "" {
 						t.Error("unexpected request or replay")
 						w.WriteHeader(400)
 						return
@@ -898,7 +910,14 @@ func TestTenantRestoreReconcilePage(t *testing.T) {
 			}
 			defer c.Close()
 			p, err := c.tenantRestoreStep(t.Context(), "dest", req, previous)
-			if (tc.probeStatus == 0 && calls != 1) || (tc.probeStatus != 0 && calls != 2) {
+			wantCalls := 2
+			if tc.probeStatus == 0 {
+				wantCalls = 1
+			}
+			if tc.want == ErrTenantOperationUnavailable {
+				wantCalls = 5
+			}
+			if calls != wantCalls {
 				t.Fatal("request count", calls)
 			}
 			if tc.probeStatus != 200 {
@@ -914,6 +933,47 @@ func TestTenantRestoreReconcilePage(t *testing.T) {
 			if !errors.Is(err, tc.want) || p != want {
 				t.Fatal(p, err)
 			}
+		})
+	}
+}
+
+func TestTenantRestoreProbeBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		calls   int
+		elapsed time.Duration
+		want    error
+	}{
+		{"bounded", time.Minute, 4, 1300 * time.Millisecond, ErrTenantOperationUnavailable},
+		{"deadline", 200 * time.Millisecond, 2, 200 * time.Millisecond, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := NewAntflyClient("http://test", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				calls := 0
+				c.client.Client = &http.Client{Transport: admissionRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					defer r.Body.Close()
+					var sql SQLRequest
+					var q tenantRestoreRequest
+					if json.NewDecoder(r.Body).Decode(&sql) != nil || len(sql.Parameters) != 2 || json.Unmarshal(sql.Parameters[0], &q) != nil || q.After != nil || q.Inserts != nil || q.Scope != "" || q.Archive != "snapshot" {
+						t.Fatal("expected read-only checkpoint")
+					}
+					return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(`{"error":"tenant operation unavailable"}`))}, nil
+				})}
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+				defer cancel()
+				p, err := c.tenantRestoreStep(ctx, "dest", tenantRestoreRequest{Archive: "snapshot", TenantID: "t0", TenantColumn: "owner", Total: 1}, tenantRestoreProgress{})
+				if !errors.Is(err, tc.want) || p != (tenantRestoreProgress{}) || calls != tc.calls || time.Since(start) != tc.elapsed {
+					t.Fatal(p, err, calls, time.Since(start))
+				}
+			})
 		})
 	}
 }

@@ -11322,16 +11322,28 @@ The test logs elapsed times for export through file sync and both restore
 calls. Those calls include file verification and destination writes.
 Cluster setup, voter restarts and final comparison are separate.
 
-The Go SDK now checks an uncertain page once against the durable
-checkpoint on an explicit tenant unavailable response. An exact match
-allows the verified pass to continue without replaying the write or
-reading the whole snapshot again. The incremental fixture substitutes
-that response after the cluster acknowledges the first page, then checks
-for 128 confirmed rows at the injected file interruption. It expects only
-three requests through that point (initial probe, write, read-only probe).
-The encrypted APFS incremental case passed with this injected response
-and the stripped ReleaseFast CLI `10603cf939da`, including resume to 138
-rows and an idempotent repeat.
+The [Go SDK](../go/pkg/sdk/tenant_backup.go) sends each page once per
+restore pass. An explicit tenant unavailable response triggers read-only
+checkpoint reconciliation. The initial checkpoint and reconciliation
+each permit up to four reads. The first read is immediate. Subsequent
+reads wait 100, 300 and 900 ms when the tenant endpoint reports
+unavailability or the previous checkpoint remains unchanged after a
+write. The context deadline applies throughout. The 1.3 s total backoff
+excludes RPC time. Reads carry no inserts, offset or write scope.
+Only an exact acknowledgement of the page permits the pass to continue.
+The SDK returns the last confirmed count and an unavailable error if the
+reads run out. Conflicts, authorization errors and inconsistent replies
+stop immediately.
+
+The incremental APFS fixture with stripped ReleaseFast CLI
+`825e11933b23` and probe `3b3faa02cc4d` passed in 63.13 s. It substituted
+the tenant unavailable response after the cluster acknowledged both the
+first page and the first checkpoint read. Four requests reached the
+injected file interruption at 128 confirmed rows (initial read, one
+write, two reads). Resume and repeat each confirmed 138 rows.
+The 8,193-row timings below predate this bounded read retry. They do not
+measure a speedup from it. A checkpoint that remains unchanged cannot
+establish whether a coordinator will commit or abort.
 
 Only an explicit tenant operation unavailable response allows another
 restore attempt. The probe checks durable progress first and stops after

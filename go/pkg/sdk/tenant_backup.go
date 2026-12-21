@@ -25,6 +25,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 
 	jsonv2 "github.com/go-json-experiment/json"
 	"github.com/go-json-experiment/json/jsontext"
@@ -322,28 +323,56 @@ func (p tenantRestoreProgress) validFor(req tenantRestoreRequest, previous tenan
 	return p.Last == last
 }
 
-// A tenant 503 may follow a durable commit. Observe the checkpoint once
-// without sending any inserts. Only the exact acknowledgement of this page
-// permits continuing in the current pass. Never replay an uncertain write.
+// A tenant 503 may follow a durable commit. Send a page only once. A
+// read-only checkpoint can lag the decision or itself be unavailable.
 func (c *AntflyClient) tenantRestoreStep(ctx context.Context, table string, req tenantRestoreRequest, previous tenantRestoreProgress) (tenantRestoreProgress, error) {
-	var next tenantRestoreProgress
 	const command = "RESTORE TENANT DOCUMENTS"
-	err := c.tenantWork(ctx, table, command, "restore", req, &next)
-	if req.After != nil && errors.Is(err, ErrTenantOperationUnavailable) {
-		probe := tenantRestoreRequest{TenantID: req.TenantID, TenantColumn: req.TenantColumn, Archive: req.Archive, Total: req.Total}
-		if readErr := c.tenantWork(ctx, table, command, "restore", probe, &next); readErr != nil {
-			return previous, readErr
+	if req.After != nil {
+		var next tenantRestoreProgress
+		err := c.tenantWork(ctx, table, command, "restore", req, &next)
+		if err == nil {
+			if !next.validFor(req, previous) {
+				return previous, errTenantDelivery
+			}
+			return next, nil
 		}
-		if next == previous {
+		if !errors.Is(err, ErrTenantOperationUnavailable) {
 			return previous, err
 		}
-	} else if err != nil {
-		return previous, err
 	}
-	if !next.validFor(req, previous) {
-		return previous, errTenantDelivery
+
+	// Construct this separately so no probe can contain inserts, an
+	// offset, or a write scope. Check each reply against the original
+	// request, never against the latest observed response.
+	probe := tenantRestoreRequest{TenantID: req.TenantID, TenantColumn: req.TenantColumn, Archive: req.Archive, Total: req.Total}
+	for _, delay := range [...]time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond, 900 * time.Millisecond} {
+		if delay != 0 {
+			select {
+			case <-ctx.Done():
+				return previous, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return previous, err
+		}
+		var next tenantRestoreProgress
+		err := c.tenantWork(ctx, table, command, "restore", probe, &next)
+		if errors.Is(err, ErrTenantOperationUnavailable) {
+			continue
+		}
+		if err != nil {
+			return previous, err
+		}
+		if req.After != nil && next == previous {
+			continue
+		}
+		if !next.validFor(req, previous) {
+			return previous, errTenantDelivery
+		}
+		return next, nil
 	}
-	return next, nil
+	return previous, ErrTenantOperationUnavailable
 }
 
 // RestoreTenantDocuments loads an archive into a pristine managed tenant
