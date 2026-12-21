@@ -281,3 +281,45 @@ The effort reducer uses the first arm at 0.50 as its reference. Check both
 coverage and search quality because a change in tree geometry can change
 approximate rankings. Repeat across seeds and insertion orders before
 drawing a conclusion about defaults.
+
+### Paired refinement and ordered-result checks
+
+Use a separate checkout of the reference revision or copy its three vector
+source files. From `zig/`, the following compares the original runtime-width
+loop with the specialized loop. Each module uses the same tile implementation.
+
+```sh
+export ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache"
+mkdir -p .zig-cache/phase-base
+for f in rabitq_ex vector go_rand; do
+  git show "11dc9fd61a:zig/lib/vector/src/$f.zig" >".zig-cache/phase-base/$f.zig" || exit 1
+done
+zig build-exe -O ReleaseFast -lc --dep before --dep after \
+  -Mroot=bench/vectors/rabitq_refine_pair.zig \
+  -O ReleaseFast --dep antfly_tile -Mbefore=.zig-cache/phase-base/rabitq_ex.zig \
+  -O ReleaseFast --dep antfly_tile -Mafter=lib/vector/src/rabitq_ex.zig \
+  -O ReleaseFast -Mantfly_tile=lib/tile/src/mod.zig -femit-bin=.zig-cache/refine_pair
+.zig-cache/refine_pair
+```
+
+Each pass prepares the query for 358 leaves and scores 109 rows per leaf.
+The synthetic code stream repeats 251 distinct rows at separate addresses.
+Two warm-ups precede 32 measured pairs. The first scorer alternates.
+Every distance and bound must match bit for bit. These timings exclude
+routing, candidate selection, exact reranking and document lookup.
+
+For an embedded check, set `ANTFLY_DENSE_FIXTURE_RANKINGS` to a fresh
+output filename alongside `ANTFLY_DENSE_FIXTURE_SWEEP`. This replaces the
+effort sweep with three passes at 0.50 after warm-up. Each pass must return
+the same ordered IDs. Compare the complete output files with `cmp` across
+binaries on copies of the same two trees. The file contains native-endian
+uint64 IDs in query, tree, rank order. Keep it local to the fixture.
+
+Use the same basename with `.log` for stderr and `.bin` for IDs. Alternate
+the starting binary across pairs. The reducer verifies the files and all
+three passes, takes the median per query across trials and resamples query
+IDs for the paired p95 interval. Check per-run variation separately.
+
+```sh
+python3 tools/dense_fixed_report.py --before old1.log old2.log --after new1.log new2.log
+```

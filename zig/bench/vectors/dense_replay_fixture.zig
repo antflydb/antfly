@@ -68,7 +68,7 @@ fn queryEffort(db: *db_mod.DB, q: []const f32, max_id: usize, effort: f32) !Top 
     return ids;
 }
 
-fn effortSweep(io: std.Io, queries: []const f32, truth: []const Top, rows: usize, dims: usize, paths: [2][]const u8, fine: bool) !void {
+fn effortSweep(io: std.Io, queries: []const f32, truth: []const Top, rows: usize, dims: usize, paths: [2][]const u8, fine: bool, rankings_path: ?[]const u8) !void {
     const efforts: []const u8 = if (fine) &.{ 45, 46, 47, 48, 49, 50 } else &.{ 20, 25, 30, 35, 40, 45, 50 };
     var dbs: [paths.len]db_mod.DB = undefined;
     var opened: usize = 0;
@@ -87,6 +87,32 @@ fn effortSweep(io: std.Io, queries: []const f32, truth: []const Top, rows: usize
     // rotate the first effort so no setting always sees the cold query.
     for (truth, 0..) |_, i| {
         for (&dbs) |*db| _ = try query(db, queries[i * dims ..][0..dims], rows);
+    }
+    if (rankings_path) |path| {
+        // Keep all ordered IDs, not just recall totals. Compare files only for
+        // the same pair of immutable trees and the same query input.
+        const rankings = try a.alloc([2]Top, truth.len);
+        defer a.free(rankings);
+        for (0..3) |round| {
+            for (truth, 0..) |oracle, i| {
+                for (0..2) |side| {
+                    const arm = (side + i + round) % 2;
+                    const start = clock();
+                    const top = try query(&dbs[arm], queries[i * dims ..][0..dims], rows);
+                    const elapsed = clock() - start;
+                    if (round == 0) {
+                        rankings[i][arm] = top;
+                    } else if (!std.mem.eql(u64, &rankings[i][arm], &top)) return error.UnstableRanking;
+                    var hits: usize = 0;
+                    for (top) |id| hits += @intFromBool(std.mem.indexOfScalar(u64, &oracle, id) != null);
+                    std.debug.print("fixed arm={} query={} round={} hits={} ns={}\n", .{ arm, i, round, hits, elapsed });
+                }
+            }
+        }
+        const out = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+        defer out.close(io);
+        try out.writePositionalAll(io, std.mem.sliceAsBytes(rankings), 0);
+        return;
     }
     for (truth, 0..) |oracle, i| {
         for (0..efforts.len) |offset| {
@@ -174,7 +200,7 @@ pub fn run(init: anytype, path: []const u8, dims: usize, batch_size: usize) !voi
     const output = init.environ_map.get("ANTFLY_DENSE_FIXTURE_OUTPUT") orelse return error.MissingOutput;
     if (init.environ_map.get("ANTFLY_DENSE_FIXTURE_SWEEP")) |attached| {
         if (std.mem.eql(u8, output, attached)) return error.InvalidShape;
-        return effortSweep(io, queries, truth, rows, dims, .{ output, attached }, init.environ_map.get("ANTFLY_DENSE_FIXTURE_FINE") != null);
+        return effortSweep(io, queries, truth, rows, dims, .{ output, attached }, init.environ_map.get("ANTFLY_DENSE_FIXTURE_FINE") != null, init.environ_map.get("ANTFLY_DENSE_FIXTURE_RANKINGS"));
     }
     if (init.environ_map.get("ANTFLY_SEGMENT_ROWS")) |target| {
         return @import("segmented_bench.zig").run(io, file, output, rows, dims, batch_size, try std.fmt.parseInt(usize, target, 10), init.environ_map.get("ANTFLY_SEGMENT_LIVE") == null, queries, truth);
