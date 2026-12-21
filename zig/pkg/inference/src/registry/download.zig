@@ -5964,3 +5964,62 @@ test "native detector pull installs a pinned detection-only reader" {
         try std.testing.expectEqual(item.threshold, @as(f32, @floatCast(stages.get("detection").?.object.get("threshold").?.float)));
     }
 }
+
+// Optional local replay through the real pull metadata, session manager, PNG
+// decoder, dynamic ONNX execution and typed detection response. Neither model
+// bytes nor private images are bundled with the test.
+test "native detector pinned image replay" {
+    const platform = @import("antfly_platform");
+    const manifest = platform.env.getenv("ANTFLY_TEST_DETECTION_IMAGES") orelse return error.SkipZigTest;
+    const weights_path = platform.env.getenv("ANTFLY_PROFILE_DB_MODEL") orelse return error.MissingModel;
+    const a = platform.allocator.processAllocator(std.heap.smp_allocator);
+    var workers = std.Io.Threaded.init(a, .{});
+    defer workers.deinit();
+    const io = workers.io();
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, manifest, a, .limited(256 * 1024));
+    defer a.free(data);
+    const paths = try std.json.parseFromSlice([]const []const u8, a, data, .{});
+    defer paths.deinit();
+    if (paths.value.len == 0 or paths.value.len > 256) return error.InvalidImageCount;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testTmpPath(a, tmp, "");
+    defer a.free(root);
+    {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, weights_path, a, .limited(64 * 1024 * 1024));
+        defer a.free(bytes);
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+        const hex = std.fmt.bytesToHex(hash, .lower);
+        const item = for (detector_exports) |candidate| {
+            if (std.mem.eql(u8, candidate.digest, &hex)) break candidate;
+        } else return error.UnknownDetector;
+        try tmp.dir.writeFile(io, .{ .sub_path = "inference.onnx", .data = bytes });
+        _ = try writeSyntheticMetadata(a, io, root, .{ .detector = item });
+    }
+    var sessions = @import("../backends/backends.zig").SessionManager.initWithIo(a, io);
+    sessions.preferred_backends = &.{.native};
+    var manager = @import("../server/model_manager.zig").ModelManager.init(a, sessions);
+    defer manager.deinit();
+    var reader = try @import("../readers/multistage_reader.zig").LoadedMultiStageReader.loadFromDir(a, root, &manager.session_manager, &manager);
+    defer reader.deinit();
+    for (paths.value, 0..) |path, index| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(32 * 1024 * 1024));
+        defer a.free(bytes);
+        const start = std.Io.Clock.awake.now(io);
+        var result = try reader.read(bytes, .{ .task = .detect });
+        defer result.deinit();
+        const ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+        try std.testing.expectEqual(0, result.text.len);
+        for (result.regions) |region| {
+            try std.testing.expectEqual(.image_pixels_top_left, region.coordinate_space);
+            const score = region.confidence orelse return error.MissingConfidence;
+            try std.testing.expect(score >= 0 and score <= 1);
+            const b = region.bbox;
+            try std.testing.expect(b[0] >= 0 and b[1] >= 0 and b[2] > b[0] and b[3] > b[1]);
+        }
+        const row = try std.json.Stringify.valueAlloc(a, .{ .index = index, .ns = ns, .regions = result.regions }, .{});
+        defer a.free(row);
+        std.debug.print("detector-image {s}\n", .{row});
+    }
+}

@@ -24870,6 +24870,15 @@ fn contactImproved(old: document_extraction_mod.Unit, candidate: document_extrac
 
 // Resume only an explicitly requested repair of a proven, unchanged single
 // alternate read. Multi-band plans need their earlier bands to corroborate text.
+fn canReviewDetected(config: document_extraction_mod.Config, saved: document_extraction_mod.Unit, native: document_extraction_mod.Unit, digest: ?[64]u8) bool {
+    if (!config.pinned_ocr_reader or saved.page_bbox == null or saved.page_number == null or
+        !std.mem.eql(u8, saved.source_sha256 orelse return false, &(digest orelse return false)) or
+        saved.page_number != native.page_number or saved.page_rotation != native.page_rotation or
+        !std.meta.eql(saved.page_bbox, native.page_bbox)) return false;
+    if (std.mem.indexOf(u8, saved.grounded_page_json orelse return false, "\"candidates\":[{") != null) return false;
+    return recoveryRoute(config, saved) == .detected;
+}
+
 fn canResumeRecovery(config: document_extraction_mod.Config, saved: document_extraction_mod.Unit, native: document_extraction_mod.Unit, digest: ?[64]u8) bool {
     const receipt = saved.ocr_recovery orelse return false;
     const warning = saved.extraction_warning orelse return false;
@@ -28018,7 +28027,8 @@ fn splitGroundedPage(a: Allocator, unit: *document_extraction_mod.Unit, parsed: 
     if (ocr_routing.cropBox(unit.ocr_trigger_reasons)) |crop| {
         for (generated.regions) |*region| region.bbox = ocr_routing.translate(crop, region.bbox) orelse return error.InvalidVisualDescription;
     }
-    page.missing = try grounded_page.missingRegions(scratch, page, parsed.regions);
+    // Decide coverage only after the literal projection is committed.
+    page.missing = &.{};
     try grounded_page.save(a, unit, page);
 }
 
@@ -28827,7 +28837,8 @@ fn applyRuntimeGeneratedUnitTextInPlace(
     defer produced_alloc.free(produced);
     var parsed = try parseRuntimeGeneratedUnitTextOutputAlloc(alloc, produced, output_mode);
     defer parsed.deinit(alloc);
-    return applyParsedRuntimeGeneratedUnitText(alloc, unit, &parsed, method, status, kind, output_mode, quality_config, ocr_prompt, .compare_quality);
+    try applyParsedRuntimeGeneratedUnitText(alloc, unit, &parsed, method, status, kind, output_mode, quality_config, ocr_prompt, .compare_quality);
+    if (kind == .ocr and unit.grounded_page_json != null) try grounded_page.reconcile(alloc, unit);
 }
 
 const pdf_evidence = @import("pdf_evidence.zig");
@@ -29662,135 +29673,8 @@ fn runtimeGeneratedUnitCacheEntryBytes(entry: RuntimeGeneratedUnitCacheEntry) us
     return addUsizeSaturating(entry.unit_id.len, runtimeDocumentExtractionUnitOwnedBytes(entry.unit));
 }
 
-fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) usize {
-    var total = unit.unit_id.len;
-    if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
-    total = addUsizeSaturating(total, unit.unit_type.len);
-    total = addUsizeSaturating(total, unit.text.len);
-    total = addUsizeSaturating(total, unit.method.len);
-    if (unit.source_path) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.extraction_status) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.source_sha256) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.extraction_warning) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.ocr_trigger_reasons) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.ocr_embedded_quality) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.ocr_output_quality) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.ocr_failure_stage) |value| total = addUsizeSaturating(total, value.len);
-    if (unit.page_label) |value| total = addUsizeSaturating(total, value.len);
-    total = addUsizeSaturating(total, unit.transcript_spans.len * @sizeOf(document_extraction_mod.TranscriptSpan));
-    total = addUsizeSaturating(total, unit.text_regions.len * @sizeOf(document_extraction_mod.TextRegion));
-    total = addUsizeSaturating(total, unit.text_blocks.len * @sizeOf(document_extraction_mod.TextBlock));
-    return total;
-}
-
-fn cloneOptionalBytes(alloc: Allocator, value: ?[]const u8) !?[]u8 {
-    return if (value) |bytes| try alloc.dupe(u8, bytes) else null;
-}
-
-fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.Unit) !document_extraction_mod.Unit {
-    var unit_id: ?[]u8 = try alloc.dupe(u8, unit.unit_id);
-    errdefer if (unit_id) |value| alloc.free(value);
-    var unit_type: ?[]u8 = try alloc.dupe(u8, unit.unit_type);
-    errdefer if (unit_type) |value| alloc.free(value);
-    var text: ?[]u8 = try alloc.dupe(u8, unit.text);
-    errdefer if (text) |value| alloc.free(value);
-    var method: ?[]u8 = try alloc.dupe(u8, unit.method);
-    errdefer if (method) |value| alloc.free(value);
-    var source_path = try cloneOptionalBytes(alloc, unit.source_path);
-    errdefer if (source_path) |value| alloc.free(value);
-    var extraction_status = try cloneOptionalBytes(alloc, unit.extraction_status);
-    errdefer if (extraction_status) |value| alloc.free(value);
-    var source_sha256 = try cloneOptionalBytes(alloc, unit.source_sha256);
-    errdefer if (source_sha256) |value| alloc.free(value);
-    var extraction_warning = try cloneOptionalBytes(alloc, unit.extraction_warning);
-    errdefer if (extraction_warning) |value| alloc.free(value);
-    const grounded_page_json = try cloneOptionalBytes(alloc, unit.grounded_page_json);
-    errdefer if (grounded_page_json) |value| alloc.free(value);
-    const reader_model = try cloneOptionalBytes(alloc, unit.reader_model);
-    errdefer if (reader_model) |v| alloc.free(v);
-    const reader_revision = try cloneOptionalBytes(alloc, unit.reader_revision);
-    errdefer if (reader_revision) |v| alloc.free(v);
-    var ocr_trigger_reasons = try cloneOptionalBytes(alloc, unit.ocr_trigger_reasons);
-    errdefer if (ocr_trigger_reasons) |value| alloc.free(value);
-    var ocr_embedded_quality = try cloneOptionalBytes(alloc, unit.ocr_embedded_quality);
-    errdefer if (ocr_embedded_quality) |value| alloc.free(value);
-    var ocr_output_quality = try cloneOptionalBytes(alloc, unit.ocr_output_quality);
-    errdefer if (ocr_output_quality) |value| alloc.free(value);
-    var ocr_failure_stage = try cloneOptionalBytes(alloc, unit.ocr_failure_stage);
-    errdefer if (ocr_failure_stage) |value| alloc.free(value);
-    var page_label = try cloneOptionalBytes(alloc, unit.page_label);
-    errdefer if (page_label) |value| alloc.free(value);
-    var text_regions: []document_extraction_mod.TextRegion = if (unit.text_regions.len > 0) try alloc.dupe(document_extraction_mod.TextRegion, unit.text_regions) else &.{};
-    errdefer if (text_regions.len > 0) alloc.free(text_regions);
-    var text_blocks: []document_extraction_mod.TextBlock = if (unit.text_blocks.len > 0) try alloc.dupe(document_extraction_mod.TextBlock, unit.text_blocks) else &.{};
-    errdefer if (text_blocks.len > 0) alloc.free(text_blocks);
-    var transcript_spans: []document_extraction_mod.TranscriptSpan = if (unit.transcript_spans.len > 0) try alloc.dupe(document_extraction_mod.TranscriptSpan, unit.transcript_spans) else &.{};
-    errdefer if (transcript_spans.len > 0) alloc.free(transcript_spans);
-
-    const tables_json = try cloneOptionalBytes(alloc, unit.tables_json);
-    errdefer if (tables_json) |v| alloc.free(v);
-    const cloned = document_extraction_mod.Unit{
-        .tables_json = tables_json,
-        .unit_id = unit_id.?,
-        .unit_type = unit_type.?,
-        .text = text.?,
-        .method = method.?,
-        .source_path = source_path,
-        .extraction_status = extraction_status,
-        .source_sha256 = source_sha256,
-        .byte_length = unit.byte_length,
-        .native_text_quality = unit.native_text_quality,
-        .native_text_diagnostics = unit.native_text_diagnostics,
-        .ocr_used = unit.ocr_used,
-        .ocr_attempted = unit.ocr_attempted,
-        .ocr_render_dpi = unit.ocr_render_dpi,
-        .ocr_render_policy = unit.ocr_render_policy,
-        .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
-        .ocr_rendered_width = unit.ocr_rendered_width,
-        .ocr_rendered_height = unit.ocr_rendered_height,
-        .ocr_rendered_bytes = unit.ocr_rendered_bytes,
-        .ocr_failure_stage = ocr_failure_stage,
-        .ocr_failure_retryable = unit.ocr_failure_retryable,
-        .reader_model = reader_model,
-        .reader_revision = reader_revision,
-        .ocr_trigger_reasons = ocr_trigger_reasons,
-        .ocr_embedded_quality = ocr_embedded_quality,
-        .ocr_output_quality = ocr_output_quality,
-        .grounded_page_json = grounded_page_json,
-        .ocr_recovery = unit.ocr_recovery,
-        .ocr_confidence = unit.ocr_confidence,
-        .ocr_bbox = unit.ocr_bbox,
-        .transcript_used = unit.transcript_used,
-        .transcript_confidence = unit.transcript_confidence,
-        .extraction_warning = extraction_warning,
-        .page_number = unit.page_number,
-        .page_label = page_label,
-        .page_bbox = unit.page_bbox,
-        .page_rotation = unit.page_rotation,
-        .text_regions = text_regions,
-        .text_blocks = text_blocks,
-        .transcript_spans = transcript_spans,
-        .char_start = unit.char_start,
-        .char_end = unit.char_end,
-    };
-    unit_id = null;
-    unit_type = null;
-    text = null;
-    method = null;
-    source_path = null;
-    extraction_status = null;
-    source_sha256 = null;
-    extraction_warning = null;
-    ocr_trigger_reasons = null;
-    ocr_embedded_quality = null;
-    ocr_output_quality = null;
-    ocr_failure_stage = null;
-    page_label = null;
-    text_regions = &.{};
-    text_blocks = &.{};
-    transcript_spans = &.{};
-    return cloned;
-}
+const runtimeDocumentExtractionUnitOwnedBytes = document_extraction_mod.Unit.ownedBytes;
+const cloneDocumentExtractionUnit = document_extraction_mod.Unit.clone;
 
 fn replaceDocumentExtractionUnitWithClone(alloc: Allocator, dst: *document_extraction_mod.Unit, src: document_extraction_mod.Unit) !void {
     var cloned = try cloneDocumentExtractionUnit(alloc, src);
@@ -30017,6 +29901,18 @@ const RuntimeDocumentExtractionCollectContext = struct {
         try self.flushPendingGeneratedText();
         const a = self.alloc;
         if (old.tables_json != null) return self.acceptUnit(old, null);
+        // A new full-page read cannot supersede localized evidence. A
+        // review-only retry may add candidates to the saved transcript
+        // once, using the original geometry and verified source bytes.
+        if (document_extraction_mod.hasUncoveredDetection(old.*)) {
+            if (!canReviewDetected(self.config, old.*, native, self.fresh_pdf_sha256)) return self.acceptUnit(old, null);
+            var retained = try cloneDocumentExtractionUnit(a, old.*);
+            defer retained.deinit(a);
+            const producer = self.runtime.config.asset_producer orelse return error.MissingAssetProducer;
+            try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(.recovery_only, self.runtime, a, self.runtime.alloc, producer, self.config, self.batch_policy, self.source_url, self.source_bytes, self.source_fingerprint, self.info.route_type, self.info.content_type, (&retained)[0..1], .ocr, &self.pdf_coordinator, self.prepared_pdf_session);
+            if (retained.ocr_recovery == null) return self.acceptUnit(old, null);
+            return self.finalizeUnit(&retained, true);
+        }
         if (try projectSavedPhoto(a, native, old.*, self.config.ocr_quality)) |projected| {
             var retained = projected;
             defer a.free(retained.text);
@@ -59398,6 +59294,56 @@ test "content aware OCR contact sheets retain distinct boxes and enforce aggrega
     }
 }
 
+test "content aware OCR replays paired detector and grounded reader evidence" {
+    const a = std.testing.allocator;
+    const path = platform.env.getenv("ANTFLY_TEST_PAIRED_GROUNDING") orelse return error.SkipZigTest;
+    const input = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(16 * 1024 * 1024));
+    defer a.free(input);
+    const Row = struct {
+        detector: []const u8,
+        width: u32,
+        height: u32,
+        detection_response: []const u8,
+        reader_response: []const u8,
+        known_omission: bool,
+    };
+    var parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.len > 0);
+    for (parsed.value, 0..) |item, index| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const page = try grounded_page.decode(arena.allocator(), item.detection_response, item.detector, item.width, item.height);
+        var unit = try cloneDocumentExtractionUnit(a, .{
+            .unit_id = @constCast("page:1"),
+            .unit_type = @constCast("page"),
+            .method = @constCast("pdf_ocr_pending"),
+            .text = &.{},
+            .page_number = 1,
+            .page_bbox = .{ 0, 0, @floatFromInt(item.width), @floatFromInt(item.height) },
+            .ocr_rendered_width = item.width,
+            .ocr_rendered_height = item.height,
+            .ocr_effective_render_dpi = 72,
+            .ocr_attempted = true,
+        });
+        defer unit.deinit(a);
+        try grounded_page.save(a, &unit, page);
+        try applyRuntimeGeneratedUnitText(a, a, &unit, try a.dupe(u8, item.reader_response), "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = "fixture/reader" }, "grounding");
+        const plan = try grounded_page.plan(a, unit, item.width, item.height, 4);
+        const partial = document_extraction_mod.pageTasks(unit).?.ocr == .partial;
+        const config = document_extraction_mod.Config{ .pinned_ocr_reader = true, .ocr_recovery_model = "fixture/recovery", .max_ocr_recovery_regions = 4 };
+        const route = recoveryRoute(config, unit);
+        const count = if (plan) |p| p.count else 0;
+        std.debug.print("paired image {d} partial={} crops={d}\n", .{ index, partial, count });
+        try std.testing.expect(count <= 4);
+        if (item.known_omission) {
+            try std.testing.expect(partial);
+            try std.testing.expect(route == .detected);
+            try std.testing.expect(plan != null);
+        }
+    }
+}
+
 test "content aware OCR contact sheet replay from local grounding fixtures" {
     const a = std.testing.allocator;
     const visual = @import("visual_descriptions.zig");
@@ -59562,6 +59508,7 @@ test "content aware OCR locates omitted lettering in a generated figure without 
         .ocr_output_quality = @constCast("{\"generated_figure\":true}"),
     };
     try std.testing.expect(recoveryRoute(config, unit) == null);
+    try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr == .partial);
     try grounded_page.save(a, &unit, .{ .width = 500, .height = 400, .detector = "example/det", .missing = &.{.{ 50, 80, 100, 105 }} });
     defer a.free(unit.grounded_page_json.?);
     const route = recoveryRoute(config, unit) orelse return error.TestUnexpectedResult;
@@ -59573,6 +59520,46 @@ test "content aware OCR locates omitted lettering in a generated figure without 
     try std.testing.expect(std.mem.indexOf(u8, unit.grounded_page_json.?, "OPEN") != null);
     unit.ocr_output_quality = @constCast("{\"native_stamp_conflict\":true}");
     try std.testing.expect(recoveryRoute(config, unit) == null);
+}
+
+test "content aware OCR quoted lettering without detection stays partial through review" {
+    const a = std.testing.allocator;
+    const config = document_extraction_mod.Config{ .pinned_ocr_reader = true, .ocr_recovery_model = "example/alternate", .max_ocr_recovery_regions = 1 };
+    var source: [64]u8 = @splat('a');
+    var unit = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:1"),
+        .unit_type = @constCast("page"),
+        .method = @constCast("pdf_text"),
+        .text = &.{},
+        .page_number = 1,
+        .page_bbox = .{ 0, 0, 500, 1000 },
+        .ocr_rendered_width = 500,
+        .ocr_rendered_height = 1000,
+        .ocr_attempted = true,
+        .extraction_status = @constCast("completed_no_text"),
+        .source_sha256 = &source,
+    };
+    defer if (unit.grounded_page_json) |raw| a.free(raw);
+    var parsed = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, "![image](0,100,900,900) A poster with the words “Does it matter?” and \"Try it. feel it.\"") };
+    defer parsed.deinit(a);
+    try splitGroundedPage(a, &unit, &parsed, unit, "example/reader");
+    try grounded_page.reconcile(a, &unit);
+    try std.testing.expectEqualStrings("", parsed.text);
+    try std.testing.expect(document_extraction_mod.pageTasks(unit).?.captioning == .completed);
+    try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr == .partial);
+    try std.testing.expect(document_extraction_mod.pageQuality(unit).status == .needs_review);
+    const digest: [64]u8 = @splat('a');
+    try std.testing.expect(canReviewDetected(config, unit, unit, digest));
+    try std.testing.expect(!canReviewDetected(config, unit, unit, @as([64]u8, @splat('b'))));
+    var changed = unit;
+    changed.page_number = 2;
+    try std.testing.expect(!canReviewDetected(config, unit, changed, digest));
+    const plan = (try grounded_page.plan(a, unit, 500, 1000, 1)).?;
+    try std.testing.expectEqual(@as(u32, 84), plan.boxes[0].top);
+    try grounded_page.addReview(a, a, &unit, plan.boxes[0].rasterBbox(), "Try it.", "example/alternate");
+    try std.testing.expect(!canReviewDetected(config, unit, unit, digest));
+    try std.testing.expectEqualStrings("", unit.text);
+    try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr == .partial);
 }
 
 test "content aware OCR invokes a separate detector and retains generated evidence" {
@@ -59625,6 +59612,7 @@ test "content aware OCR invokes a separate detector and retains generated eviden
     var parsed = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, "![image](0,0,900,900) Wooden table\n![footer](100,900,900,980) A0001") };
     defer parsed.deinit(a);
     try splitGroundedPage(a, &unit, &parsed, unit, config.ocr_quality.grounded_reader);
+    try grounded_page.reconcile(a, &unit);
     try std.testing.expectEqualStrings("A0001", parsed.text);
     try std.testing.expect(std.mem.indexOf(u8, unit.grounded_page_json.?, "Wooden table") != null);
     try std.testing.expect(document_extraction_mod.hasUncoveredDetection(unit));

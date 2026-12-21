@@ -1310,30 +1310,78 @@ pub const Unit = struct {
     char_start: ?u32 = null,
     char_end: ?u32 = null,
 
+    // One owner contract for the provider, client, staging and retry cache.
+    // All direct slices are owned. Nested owners require an explicit case.
+    pub fn clone(alloc: Allocator, unit: Unit) !Unit {
+        var out = Unit{ .unit_id = &.{}, .unit_type = &.{}, .method = &.{}, .text = &.{} };
+        errdefer out.deinit(alloc);
+        inline for (@typeInfo(Unit).@"struct".field_names, @typeInfo(Unit).@"struct".field_types) |name, T| {
+            const value = @field(unit, name);
+            @field(out, name) = switch (@typeInfo(T)) {
+                .pointer => |ptr| try alloc.dupe(ptr.child, value),
+                .optional => |op| if (value) |v| switch (@typeInfo(op.child)) {
+                    .pointer => |ptr| try alloc.dupe(ptr.child, v),
+                    else => v,
+                } else null,
+                else => value,
+            };
+        }
+        return out;
+    }
+
+    pub fn ownedBytes(unit: Unit) usize {
+        var total: usize = 0;
+        inline for (@typeInfo(Unit).@"struct".field_names, @typeInfo(Unit).@"struct".field_types) |name, T| {
+            const value = @field(unit, name);
+            switch (@typeInfo(T)) {
+                .pointer => |ptr| total +|= value.len *| @sizeOf(ptr.child),
+                .optional => |op| if (value) |v| switch (@typeInfo(op.child)) {
+                    .pointer => |ptr| {
+                        total +|= v.len *| @sizeOf(ptr.child);
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+        }
+        return total;
+    }
+
     pub fn deinit(self: *Unit, alloc: Allocator) void {
-        if (self.tables_json) |bytes| alloc.free(bytes);
-        alloc.free(self.unit_id);
-        alloc.free(self.unit_type);
-        alloc.free(self.text);
-        alloc.free(self.method);
-        if (self.source_path) |value| alloc.free(value);
-        if (self.extraction_status) |value| alloc.free(value);
-        if (self.source_sha256) |value| alloc.free(value);
-        if (self.extraction_warning) |value| alloc.free(value);
-        if (self.reader_model) |v| alloc.free(v);
-        if (self.reader_revision) |v| alloc.free(v);
-        if (self.grounded_page_json) |value| alloc.free(value);
-        if (self.ocr_trigger_reasons) |value| alloc.free(value);
-        if (self.ocr_embedded_quality) |value| alloc.free(value);
-        if (self.ocr_output_quality) |value| alloc.free(value);
-        if (self.ocr_failure_stage) |value| alloc.free(value);
-        if (self.page_label) |value| alloc.free(value);
-        if (self.text_regions.len > 0) alloc.free(self.text_regions);
-        if (self.text_blocks.len > 0) alloc.free(self.text_blocks);
-        if (self.transcript_spans.len > 0) alloc.free(self.transcript_spans);
+        inline for (@typeInfo(Unit).@"struct".field_names, @typeInfo(Unit).@"struct".field_types) |name, T| {
+            const value = @field(self, name);
+            switch (@typeInfo(T)) {
+                .pointer => alloc.free(value),
+                .optional => |op| if (value) |v| switch (@typeInfo(op.child)) {
+                    .pointer => alloc.free(v),
+                    else => {},
+                },
+                else => {},
+            }
+        }
         self.* = undefined;
     }
 };
+
+test "content aware OCR copies and charges owned evidence across the compute boundary" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            var bytes = "evidence".*;
+            var regions = [_]TextRegion{.{ .span = .{ 0, 3 }, .bbox = .{ 1, 2, 3, 4 } }};
+            var unit = Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .text = @constCast("one"), .method = @constCast("ocr"), .reader_model = @constCast("reader"), .grounded_page_json = &bytes, .text_regions = &regions };
+            var cloned = try Unit.clone(a, unit);
+            defer cloned.deinit(a);
+            try std.testing.expectEqualDeep(unit, cloned);
+            bytes[0] = 'E';
+            regions[0].span[1] = 2;
+            unit.grounded_page_json = null;
+            try std.testing.expectEqualStrings("evidence", cloned.grounded_page_json.?);
+            try std.testing.expectEqual(@as(u32, 3), cloned.text_regions[0].span[1]);
+            try std.testing.expectEqual(unit.ownedBytes() + bytes.len, cloned.ownedBytes());
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
 
 /// Align known Reader regions to OCR UTF-8 text and invert the exact native PDF
 /// raster transform. Unknown Reader conventions and compatibility-renderer
@@ -1601,7 +1649,7 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     const native: PageTasks.Status = if (unit.native_text_diagnostics) |d| (if (d.extraction_complete and !d.actual_text_incomplete) .completed else .partial) else .unknown;
     const literal = std.mem.eql(u8, unit.method, "pdf_text") and hasMeaningfulOcrContent(unit.text);
     const captions: ?PageTasks.Status = if (unit.grounded_page_json) |raw| if (std.mem.indexOf(u8, raw, "\"generated\":[{") != null) .completed else null else null;
-    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (hasUncoveredDetection(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
+    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
 }
 
 test "PDF evidence tasks preserve independent literal and generated coverage" {
@@ -1616,6 +1664,13 @@ test "PDF evidence tasks preserve independent literal and generated coverage" {
     unit.method = @constCast("visual_skipped");
     unit.extraction_status = null;
     try std.testing.expect(pageTasks(unit).?.captioning == .not_applicable);
+}
+
+fn incompleteTranscript(u: Unit) bool {
+    if (hasUncoveredDetection(u) or hasReviewCrop(u) or hasMissingContactLabels(u)) return true;
+    if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return true;
+    const quality = u.ocr_output_quality orelse return false;
+    return std.mem.indexOf(u8, quality, "\"generated_figure\":true") != null or std.mem.indexOf(u8, quality, "\"native_stamp_conflict\":true") != null;
 }
 
 pub fn hasUncoveredDetection(u: Unit) bool {

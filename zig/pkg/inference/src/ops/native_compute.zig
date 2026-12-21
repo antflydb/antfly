@@ -1667,19 +1667,26 @@ inline fn gateAffineValue(comptime T: type, input: T, attrs: ?@import("ml").grap
 }
 
 fn hardActivationOp(ctx: *anyopaque, input: CT, attrs: @import("ml").graph.node.HardActivationAttrs) anyerror!CT {
-    const swish = attrs.swish;
-    const alpha = attrs.alpha;
-    const beta = attrs.beta;
-    @setFloatMode(.strict);
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const view = try denseTensorView(self, input);
     defer if (view.owned) |owned| self.allocator.free(owned);
     const output = try self.allocator.alloc(f32, view.data.len);
+    hardActivationInto(output, view.data, attrs);
+    const result = try self.makeOwnedBuf(output);
+    errdefer freeTensor(self, result);
+    return if (tensorStoredShape(input)) |shape| self.withLogicalShape(result, shape) else result;
+}
+
+fn hardActivationInto(output: []f32, data: []const f32, attrs: @import("ml").graph.node.HardActivationAttrs) void {
+    const swish = attrs.swish;
+    const alpha = attrs.alpha;
+    const beta = attrs.beta;
+    @setFloatMode(.strict);
     var i: usize = 0;
     const zero: F32xN = @splat(0);
     const high: F32xN = @splat(if (swish) @as(f32, 6) else 1);
     while (i + VEC_LEN <= output.len) : (i += VEC_LEN) {
-        const x = gateAffineValue(F32xN, view.data[i..][0..VEC_LEN].*, attrs.before);
+        const x = gateAffineValue(F32xN, data[i..][0..VEC_LEN].*, attrs.before);
         const shifted = if (swish) x + @as(F32xN, @splat(3)) else x * @as(F32xN, @splat(alpha)) + @as(F32xN, @splat(beta));
         // Preserve unordered comparisons and signed zero at the clip boundary.
         const clipped = @select(f32, shifted < zero, zero, @select(f32, high < shifted, high, shifted));
@@ -1691,13 +1698,13 @@ fn hardActivationOp(ctx: *anyopaque, input: CT, attrs: @import("ml").graph.node.
         output[i..][0..VEC_LEN].* = gateAffineValue(F32xN, result_vec, attrs.after);
     }
     if (swish) {
-        for (output[i..], view.data[i..]) |*v, x| {
+        for (output[i..], data[i..]) |*v, x| {
             const shifted = x + 3;
             const clipped = if (shifted < 0) @as(f32, 0) else if (6 < shifted) @as(f32, 6) else shifted;
             v.* = x * (clipped / 6);
         }
     } else {
-        for (output[i..], view.data[i..]) |*v, input_value| {
+        for (output[i..], data[i..]) |*v, input_value| {
             const x = gateAffineValue(f32, input_value, attrs.before);
             const shifted = x * alpha + beta;
             const gate: f32 = if (shifted < 0) 0 else if (1 < shifted) 1 else shifted;
@@ -1708,9 +1715,6 @@ fn hardActivationOp(ctx: *anyopaque, input: CT, attrs: @import("ml").graph.node.
             }, attrs.after);
         }
     }
-    const result = try self.makeOwnedBuf(output);
-    errdefer freeTensor(self, result);
-    return if (tensorStoredShape(input)) |shape| self.withLogicalShape(result, shape) else result;
 }
 
 fn residualBlock(out: []f32, x: []const f32, other: []const f32, multiplier: f32, scale_first: bool, comptime broadcast: bool) void {
@@ -5545,6 +5549,8 @@ pub const vtable_impl = ComputeBackend.VTable{
     .windowedSelfAttention = &windowedSelfAttentionOp,
     .channelSelfAttention = &channelSelfAttentionOp,
     .tokenGridConv2d = &tokenGridConv2dOp,
+    .convPost = &convPostOp,
+    .channelResidual = &channelResidualOp,
     .hardActivation = &hardActivationOp,
     .scalarResidual = &scalarResidualOp,
     .multiply = &multiplyOp,
@@ -38336,7 +38342,116 @@ fn dispatchRowRanges(comptime Job: type, io: ?std.Io, job: Job, rows: usize, ele
     } else linalg.pool.dispatchJobs(jobs[0..workers]);
 }
 
+const ConvPostAttrs = @import("ml").graph.node.ConvPostAttrs;
+const ChannelResidualAttrs = @import("ml").graph.node.ChannelResidualAttrs;
+
+// The gate and residual share x, but x may itself have other users. Never
+// donate or mutate it. One output write, no expanded gate or product tensor.
+const ChannelResidualRows = struct {
+    input: []const f32,
+    gate: []const f32,
+    output: []f32,
+    area: usize,
+    attrs: ChannelResidualAttrs,
+
+    fn runRows(self: @This(), start: usize, end: usize) void {
+        @setFloatMode(.strict);
+        for (start..end) |plane| {
+            const gate = self.gate[plane % self.gate.len];
+            const first = plane * self.area;
+            for (self.output[first..][0..self.area], self.input[first..][0..self.area]) |*dst, x| {
+                const product = if (self.attrs.gate_first) gate * x else x * gate;
+                dst.* = if (self.attrs.product_first) product + x else x + product;
+            }
+        }
+    }
+};
+
+fn channelResidualOp(ctx: *anyopaque, input: CT, gate: CT, dims: [4]i64, attrs: ChannelResidualAttrs) anyerror!CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    for (dims) |dim| if (dim <= 0) return error.InvalidInputShape;
+    if (!(try tensorShapeMatchesOp(ctx, input, &dims) orelse true)) return error.InvalidInputShape;
+    const planes = try std.math.mul(usize, @intCast(dims[0]), @intCast(dims[1]));
+    const area = try std.math.mul(usize, @intCast(dims[2]), @intCast(dims[3]));
+    const count = try std.math.mul(usize, planes, area);
+    const x = try getDataChecked(input);
+    const g = try getDataChecked(gate);
+    if (x.len != count or (g.len != dims[1] and g.len != planes)) return error.InvalidInputShape;
+    const result = try self.makeOwnedBuf(try self.allocator.alloc(f32, count));
+    errdefer freeTensor(self, result);
+    try dispatchRowRanges(ChannelResidualRows, self.io, .{ .input = x, .gate = g, .output = getData(result), .area = area, .attrs = attrs }, planes, count);
+    return self.withLogicalShape(result, &dims);
+}
+
+const ConvPost = struct {
+    params: []const f32 = &.{},
+    offset: @FieldType(ConvPostAttrs, "offset") = .none,
+    activation: @FieldType(ConvPostAttrs, "activation") = .none,
+
+    fn apply(self: @This(), row: []f32, c: usize) void {
+        @setFloatMode(.strict);
+        switch (self.offset) {
+            .none => {},
+            .add_first => for (row) |*v| {
+                v.* = self.params[c] + v.*;
+            },
+            .add_last => for (row) |*v| {
+                v.* += self.params[c];
+            },
+            .normalization => {
+                const stride = self.params.len / 4;
+                const mean = self.params[c];
+                const inv = self.params[stride + c];
+                const scale = self.params[2 * stride + c];
+                const bias = self.params[3 * stride + c];
+                for (row) |*v| v.* = ((v.* - mean) * inv) * scale + bias;
+            },
+        }
+        self.activate(row);
+    }
+
+    fn activate(self: @This(), data: []f32) void {
+        switch (self.activation) {
+            .none => {},
+            .relu => activations_mod.relu(data),
+            .gelu_exact => activations_mod.geluExact(data),
+            .hard => |attrs| hardActivationInto(data, data, attrs),
+        }
+    }
+
+    fn dispatch(self: @This(), io: ?std.Io, data: []f32, channels: usize, area: usize) !void {
+        if (self.offset == .none and self.activation == .none) return;
+        if (self.offset == .none and self.activation == .gelu_exact)
+            return (ExactGeluChunks{ .input = data, .output = data }).dispatch(io);
+        try dispatchRowRanges(ConvPostRows, io, .{ .post = self, .output = data, .area = area, .channels = channels }, data.len / area, data.len *| @as(usize, if (self.activation == .gelu_exact) 8 else 1));
+    }
+};
+
+const ConvPostRows = struct {
+    post: ConvPost,
+    output: []f32,
+    area: usize,
+    channels: usize,
+    fn runRows(self: @This(), start: usize, end: usize) void {
+        for (start..end) |i| self.post.apply(self.output[i * self.area ..][0..self.area], i % self.channels);
+    }
+};
+
+fn convPostOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, channel: ?CT, attrs: ConvPostAttrs) anyerror!CT {
+    const c = attrs.conv;
+    if (!(try tensorShapeMatchesOp(ctx, input, &.{ c.batch, c.in_channels, c.height, c.width }) orelse true)) return error.InvalidInputShape;
+    const params = if (channel) |ct| try getDataChecked(ct) else &.{};
+    const count: usize = switch (attrs.offset) {
+        .none => 0,
+        .normalization => try std.math.mul(usize, c.out_channels, 4),
+        else => c.out_channels,
+    };
+    if (params.len != count or (c.groups != 1 and !(c.groups == c.in_channels and c.groups == c.out_channels))) return error.InvalidInputShape;
+    return conv2dWithPost(ctx, input, weight, bias, c.batch, c.in_channels, c.out_channels, c.height, c.width, c.kernel_h, c.kernel_w, c.stride_h, c.stride_w, c.padding_h, c.padding_w, c.groups, c.padding_h, c.padding_w, .{ .params = params, .offset = attrs.offset, .activation = attrs.activation });
+}
+
 const DepthwiseConv = struct {
+    post: ConvPost = .{},
     input: []const f32,
     weight: []const f32,
     bias: []const f32,
@@ -38355,39 +38470,49 @@ const DepthwiseConv = struct {
     plane_start: usize = 0,
     plane_end: usize = 0,
 
-    // Keep a strip in registers across all taps. Only horizontal edges
-    // need a clipped load, and a masked update skips the out-of-image
-    // taps (including when the weight is not finite).
-    fn strip(self: *const DepthwiseConv, source: []const f32, kernel: []const f32, bias: f32, target: []f32, y: usize, x: usize, comptime interior: bool) void {
+    // At either edge the displaced lanes fit in a single four-lane
+    // load. Shuffle within the boundary vector and exclude clipped taps
+    // from the sum, including nonfinite taps and negative zero.
+    fn block(self: *const DepthwiseConv, source: []const f32, kernel: []const f32, bias: f32, target: []f32, y: usize, x: usize, comptime k: usize, comptime lanes: usize, comptime edge: enum { left, inner, right }) void {
         @setFloatMode(.strict);
-        const V = @Vector(16, f32);
+        const V = @Vector(lanes, f32);
+        const pad = k / 2;
         var sum: V = @splat(bias);
-        const first_y = self.padding_h -| y;
-        const end_y = @min(self.kernel_h, self.height + self.padding_h - y);
-        for (first_y..end_y) |ky| {
-            const row = source[(y + ky - self.padding_h) * self.width ..][0..self.width];
-            for (0..self.kernel_w) |kx| {
-                const w: V = @splat(kernel[ky * self.kernel_w + kx]);
-                const sx = x + kx;
-                if (!interior and (sx < self.padding_w or sx + 16 > self.width + self.padding_w)) {
-                    const left = self.padding_w -| sx;
-                    const right = @min(16, self.width + self.padding_w - sx);
-                    var temp: [16]f32 = @splat(0);
-                    @memcpy(temp[left..right], row[sx + left - self.padding_w ..][0 .. right - left]);
-                    const pos = comptime blk: {
-                        var lanes: [16]u32 = undefined;
-                        for (&lanes, 0..) |*v, j| v.* = @intCast(j);
-                        break :blk @as(@Vector(16, u32), lanes);
+        const first = pad -| y;
+        const end_y = @min(k, self.height + pad - y);
+        for (first..end_y) |ky| {
+            const row = source[(y + ky - pad) * self.width ..][0..self.width];
+            inline for (0..k) |kx| {
+                const weight: V = @splat(kernel[ky * k + kx]);
+                if (comptime (edge == .left and kx < pad) or (edge == .right and kx > pad)) {
+                    const mask = comptime blk: {
+                        var indices: [lanes]i32 = undefined;
+                        var valid: [lanes]bool = undefined;
+                        for (0..lanes) |j| {
+                            valid[j] = j + kx >= pad and j + kx < lanes + pad;
+                            indices[j] = if (valid[j]) @intCast(j + kx - pad) else 0;
+                        }
+                        break :blk .{ .indices = @as(@Vector(lanes, i32), indices), .valid = @as(@Vector(lanes, bool), valid) };
                     };
-                    const valid = (pos -% @as(@Vector(16, u32), @splat(@intCast(left)))) < @as(@Vector(16, u32), @splat(@intCast(right - left)));
-                    sum = @select(f32, valid, sum + @as(V, temp) * w, sum);
+                    const vals: V = row[x..][0..lanes].*;
+                    sum = @select(f32, mask.valid, sum + @shuffle(f32, vals, undefined, mask.indices) * weight, sum);
                 } else {
-                    const input: V = row[sx - self.padding_w ..][0..16].*;
-                    sum += input * w;
+                    const vals: V = row[x + kx - pad ..][0..lanes].*;
+                    sum += vals * weight;
                 }
             }
         }
-        target[y * self.out_w + x ..][0..16].* = sum;
+        target[y * self.width + x ..][0..lanes].* = sum;
+    }
+
+    fn alignedRows(self: *const DepthwiseConv, source: []const f32, kernel: []const f32, bias: f32, target: []f32, comptime k: usize) void {
+        for (0..self.height) |y| {
+            self.block(source, kernel, bias, target, y, 0, k, 4, .left);
+            var x: usize = 4;
+            while (x + 16 <= self.width - 4) : (x += 16) self.block(source, kernel, bias, target, y, x, k, 16, .inner);
+            while (x < self.width - 4) : (x += 4) self.block(source, kernel, bias, target, y, x, k, 4, .inner);
+            self.block(source, kernel, bias, target, y, x, k, 4, .right);
+        }
     }
 
     fn dispatch(self: DepthwiseConv, io: ?std.Io, planes: usize) !void {
@@ -38414,20 +38539,17 @@ const DepthwiseConv = struct {
             const kernel = self.weight[c * taps ..][0..taps];
             const source = self.input[plane * self.height * self.width ..][0 .. self.height * self.width];
             const target = self.output[plane * self.out_h * self.out_w ..][0 .. self.out_h * self.out_w];
-            if (self.stride_h == 1 and self.stride_w == 1 and self.kernel_h == self.kernel_w and
-                self.kernel_w >= 3 and self.kernel_w <= 7 and self.padding_w == self.kernel_w / 2 and self.padding_h == self.kernel_h / 2 and
-                self.out_w == self.width and self.out_h == self.height and self.width >= 64)
+            defer self.post.apply(target, c);
+            if (self.stride_h == 1 and self.stride_w == 1 and self.kernel_h == self.kernel_w and self.padding_h == self.kernel_h / 2 and self.padding_w == self.padding_h and
+                self.out_h == self.height and self.out_w == self.width and self.width >= 8 and self.width % 4 == 0)
             {
-                for (0..self.height) |y| {
-                    self.strip(source, kernel, self.bias[c], target, y, 0, false);
-                    var x: usize = 16;
-                    while (x + 16 + self.kernel_w - 1 - self.padding_w <= self.width) : (x += 16) {
-                        self.strip(source, kernel, self.bias[c], target, y, x, true);
-                    }
-                    if (x + 16 < self.width) self.strip(source, kernel, self.bias[c], target, y, x, false);
-                    self.strip(source, kernel, self.bias[c], target, y, self.width - 16, false);
+                switch (self.kernel_w) {
+                    inline 3, 5, 7 => |k| {
+                        self.alignedRows(source, kernel, self.bias[c], target, k);
+                        continue;
+                    },
+                    else => {},
                 }
-                continue;
             }
             // Clip once per tap, outside the scanline loop. Preserve row-major
             // accumulation order, including the bias and all border pixels.
@@ -38546,7 +38668,33 @@ const Im2ColPlanes = struct {
 /// Split large spatial products into independent output bands. Each
 /// worker owns its lowering buffer and a disjoint range of every output
 /// channel. The per-call scratch budget is shared across all workers.
+// Divide pointwise SGEMM along the image, keeping the complete K reduction
+// and the output epilogue on the same worker. Each band is vector aligned.
+const PointwiseBands = struct {
+    input: []const f32,
+    weights: []const f32,
+    bias: []const f32,
+    output: []f32,
+    area: usize,
+    channels: usize,
+    post: ConvPost,
+
+    fn runRows(self: @This(), start: usize, end: usize) void {
+        const previous = native.ThreadBlas.enter();
+        defer if (previous) |old| native.ThreadBlas.leave(old);
+        const offset = start * 64;
+        const width = @min(end * 64, self.area) - offset;
+        const dest = self.output[offset..];
+        for (self.bias, 0..) |v, c| @memset(dest[c * self.area ..][0..width], v);
+        native.sgemmStridedPanel(null, self.bias.len, width, self.channels, self.weights, self.input[offset..], self.area, dest, self.area) catch unreachable;
+        if (self.post.offset != .none or self.post.activation != .none) {
+            for (0..self.bias.len) |c| self.post.apply(dest[c * self.area ..][0..width], c);
+        }
+    }
+};
+
 const SpatialBands = struct {
+    post: ConvPost = .{},
     planes: Im2ColPlanes,
     weights: []const f32,
     bias: []const f32,
@@ -38577,10 +38725,68 @@ const SpatialBands = struct {
                 const out = self.dest[y * w ..];
                 for (self.bias, 0..) |value, channel| @memset(out[channel * rows ..][0..n], value);
                 native.sgemmPanel(null, self.bias.len, n, self.k, self.weights, planes.output[0 .. n * self.k], out, rows) catch unreachable;
+                if (self.post.offset != .none or self.post.activation != .none) {
+                    for (0..self.bias.len) |c| self.post.apply(out[c * rows ..][0..n], c);
+                }
             }
         }
     }
 };
+
+test "native detector pointwise bands preserve uneven widths and post-reduction bias" {
+    if (!native.ThreadBlas.supported) return error.SkipZigTest;
+    const n = 259;
+    var x: [2 * n]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 37)) - 19;
+    var result: [2 * n]f32 = undefined;
+    const bands = PointwiseBands{ .input = &x, .weights = &.{ 2, -1, -3, 1 }, .bias = &.{ 1, 4 }, .output = &result, .area = n, .channels = 2, .post = .{ .offset = .add_last, .params = &.{ 0.25, 0.5 }, .activation = .relu } };
+    try dispatchRowRanges(PointwiseBands, std.testing.io, bands, 5, 1 << 18);
+    for (0..n) |j| {
+        try std.testing.expectEqual(@max(0, 1.25 + 2 * x[j] - x[n + j]), result[j]);
+        try std.testing.expectEqual(@max(0, 4.5 - 3 * x[j] + x[n + j]), result[n + j]);
+    }
+}
+
+test "native detector post operations preserve strict order, activation tails and borrowed gates" {
+    @setFloatMode(.strict);
+    const a = std.testing.allocator;
+    var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    var x: [38]f32 = undefined;
+    for (&x, 0..) |*v, j| v.* = @as(f32, @floatFromInt(j)) / 13 - 1;
+    const original = x;
+    var weights = [_]f32{ 1, 0, 0, 1 };
+    var bias = [_]f32{ 0, 0 };
+    var params = [_]f32{ 0.3, -0.2, 0.72, 0.81, -0.1, 2, 0.42, 0.3 };
+    var gate = [_]f32{ 0.57, -0.35 };
+    const input = try compute.makeBuf(&x, false);
+    defer freeTensor(&compute, input);
+    const w = try compute.makeBuf(&weights, false);
+    defer freeTensor(&compute, w);
+    const b = try compute.makeBuf(&bias, false);
+    defer freeTensor(&compute, b);
+    const p = try compute.makeBuf(&params, false);
+    defer freeTensor(&compute, p);
+    const g = try compute.makeBuf(&gate, false);
+    defer freeTensor(&compute, g);
+    const attrs = ConvPostAttrs{ .conv = .{ .batch = 1, .in_channels = 2, .out_channels = 2, .width = 19, .height = 1, .kernel_h = 1, .kernel_w = 1, .stride_h = 1, .stride_w = 1, .padding_h = 0, .padding_w = 0, .groups = 1 }, .offset = .normalization, .activation = .gelu_exact };
+    try std.testing.expectError(error.InvalidInputShape, convPostOp(&compute, input, w, b, g, attrs));
+    const out = try convPostOp(&compute, input, w, b, p, attrs);
+    defer freeTensor(&compute, out);
+    var expected = x;
+    for (&expected, 0..) |*v, j| {
+        const c = j / 19;
+        v.* = ((v.* - params[c]) * params[c + 2]) * params[c + 4] + params[c + 6];
+    }
+    activations_mod.geluExact(&expected);
+    try std.testing.expectEqualSlices(f32, &expected, getData(out));
+    const residual = try channelResidualOp(&compute, input, g, .{ 1, 2, 1, 19 }, .{ .gate_first = true, .product_first = true });
+    defer freeTensor(&compute, residual);
+    for (getData(residual), original, 0..) |y, v, j| try std.testing.expectEqual(gate[j / 19] * v + v, y);
+    try std.testing.expectEqualSlices(f32, &original, &x);
+    try std.testing.expectEqualSlices(f32, &.{ 0.57, -0.35 }, &gate);
+}
 
 test "native detector spatial bands partition uneven worker ranges and preserve BLAS settings" {
     if (comptime !native.ThreadBlas.supported) return error.SkipZigTest;
@@ -38609,7 +38815,7 @@ test "native detector depthwise strips preserve clipped taps and irregular width
     for (&input, 0..) |*v, j| v.* = @as(f32, @floatFromInt(j % 23)) - 10;
     for (&kernel, 0..) |*v, j| v.* = @as(f32, @floatFromInt(j % 7)) / 3 - 1;
     var out: [3 * 83]f32 = undefined;
-    for ([_]usize{ 64, 65, 78, 79, 80, 81, 83 }) |w| for ([_]usize{ 3, 5, 7 }) |k| {
+    for ([_]usize{ 8, 12, 24, 48, 64, 65, 78, 79, 80, 81, 83 }) |w| for ([_]usize{ 3, 5, 7 }) |k| {
         const job = DepthwiseConv{ .input = &input, .weight = &kernel, .bias = &.{0.25}, .output = &out, .height = 3, .out_h = 3, .width = w, .out_w = w, .channels = 1, .kernel_h = k, .kernel_w = k, .stride_h = 1, .stride_w = 1, .padding_h = k / 2, .padding_w = k / 2 };
         try job.dispatch(null, 1);
         for (0..3) |y| for (0..w) |x| {
@@ -38662,6 +38868,10 @@ test "native detector exact GELU chunk schedule preserves SIMD tail and scalar o
 }
 
 fn conv2dPaddedOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize, bottom: usize, right: usize) anyerror!CT {
+    return conv2dWithPost(ctx, input, weight, bias, batch, in_channels, out_channels, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w, groups, bottom, right, .{});
+}
+
+fn conv2dWithPost(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize, bottom: usize, right: usize, transform: ConvPost) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     defer maybeDiscardMappedWeightAfterUse(self, weight);
     if (batch == 0 or in_channels == 0 or out_channels == 0 or height == 0 or width == 0 or kernel_h == 0 or kernel_w == 0 or stride_h == 0 or stride_w == 0 or groups == 0 or in_channels % groups != 0 or out_channels % groups != 0) return error.InvalidInputShape;
@@ -38707,15 +38917,29 @@ fn conv2dPaddedOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize
     var transferred = false;
     errdefer if (!transferred) self.allocator.free(output);
 
+    // Splitting an activation at an unaligned channel boundary changes
+    // the standalone kernel's vector/scalar tail. Keep one global tail.
+    const split = output_area % VEC_LEN == 0;
+    var post = transform;
+    if (!split) post.activation = .none;
+
     if (groups == 1 and kernel_h == 1 and kernel_w == 1 and stride_h == 1 and stride_w == 1 and padding_h == 0 and padding_w == 0 and bottom == 0 and right == 0) {
         // Pointwise convolution is already a matrix product in channel-major
         // storage. No im2col buffer or output transpose is needed.
+        const parallel = native.ThreadBlas.supported and self.io != null and linalg.pool.cachedCpuCount() > 1 and output_area >= 2048 and
+            output_area *| in_channels *| out_channels >= 4 * 1024 * 1024;
         for (0..batch) |b| {
             const batch_out = output[b * out_channels * output_area ..][0 .. out_channels * output_area];
-            for (0..out_channels) |oc| @memset(batch_out[oc * output_area ..][0..output_area], bias_data[oc]);
             const batch_input = input_data[b * in_channels * output_area ..][0 .. in_channels * output_area];
+            if (parallel) {
+                try dispatchRowRanges(PointwiseBands, self.io, .{ .input = batch_input, .weights = weight_data, .bias = bias_data, .output = batch_out, .area = output_area, .channels = in_channels, .post = post }, (output_area + 63) / 64, output_area *| out_channels *| in_channels);
+                continue;
+            }
+            for (0..out_channels) |oc| @memset(batch_out[oc * output_area ..][0..output_area], bias_data[oc]);
             try self.dispatchSgemm(out_channels, output_area, in_channels, 1.0, weight_data, batch_input, 1.0, batch_out);
         }
+        if (!parallel) try post.dispatch(self.io, output, out_channels, output_area);
+        if (!split) transform.activate(output);
         const result = try self.makeBuf(output, true);
         transferred = true;
         errdefer freeTensor(self, result);
@@ -38779,7 +39003,7 @@ fn conv2dPaddedOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize
             };
             if (parallel) {
                 const bands = (out_h + band_h - 1) / band_h;
-                try dispatchRowRanges(SpatialBands, self.io, .{ .planes = lowering, .weights = weight_data, .bias = bias_data, .dest = batch_out, .k = k_dim, .band = band_h, .bands = bands, .workers = workers }, workers, cols_elems);
+                try dispatchRowRanges(SpatialBands, self.io, .{ .post = if (out_w % VEC_LEN == 0) post else .{}, .planes = lowering, .weights = weight_data, .bias = bias_data, .dest = batch_out, .k = k_dim, .band = band_h, .bands = bands, .workers = workers }, workers, cols_elems);
                 continue;
             }
             var y: usize = 0;
@@ -38805,6 +39029,8 @@ fn conv2dPaddedOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize
                 };
             }
         }
+        if (!parallel or out_w % VEC_LEN != 0) try post.dispatch(self.io, output, out_channels, output_area);
+        if (!split) transform.activate(output);
         const result = try self.makeBuf(output, true);
         transferred = true;
         errdefer freeTensor(self, result);
@@ -38813,6 +39039,7 @@ fn conv2dPaddedOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize
 
     if (groups == in_channels and groups == out_channels) {
         const job: DepthwiseConv = .{
+            .post = post,
             .input = input_data,
             .weight = weight_data,
             .bias = bias_data,
@@ -38830,6 +39057,7 @@ fn conv2dPaddedOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize
             .padding_w = padding_w,
         };
         try job.dispatch(self.io, batch * out_channels);
+        if (!split) transform.activate(output);
         const result = try self.makeBuf(output, true);
         transferred = true;
         errdefer freeTensor(self, result);
@@ -38922,6 +39150,52 @@ fn conv2dPaddedOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize
     errdefer freeTensor(self, result);
     return self.withLogicalShape(result, &.{ @intCast(batch), @intCast(out_channels), @intCast(out_h), @intCast(out_w) });
 }
+const MaxPool2x2Rows = struct {
+    input: []const f32,
+    output: []f32,
+    width: usize,
+    height: usize,
+
+    fn runRows(self: @This(), start: usize, end: usize) void {
+        const w = self.width;
+        const h = self.height;
+        for (start..end) |y| {
+            const top = self.input[y * w ..][0..w];
+            const lower = if (y % h == h - 1) top else self.input[(y + 1) * w ..][0..w];
+            const dst = self.output[y * w ..][0..w];
+            var x: usize = 0;
+            while (x + VEC_LEN < w) : (x += VEC_LEN) {
+                const tl: F32xN = top[x..][0..VEC_LEN].*;
+                const tr: F32xN = top[x + 1 ..][0..VEC_LEN].*;
+                const bl: F32xN = lower[x..][0..VEC_LEN].*;
+                const br: F32xN = lower[x + 1 ..][0..VEC_LEN].*;
+                dst[x..][0..VEC_LEN].* = @max(@max(tl, tr), @max(bl, br));
+            }
+            while (x < w - 1) : (x += 1) dst[x] = @max(@max(top[x], top[x + 1]), @max(lower[x], lower[x + 1]));
+            dst[w - 1] = @max(top[w - 1], lower[w - 1]);
+        }
+    }
+};
+
+test "native detector max pool keeps edge columns and planes independent" {
+    const w = VEC_LEN + 3;
+    var input: [4 * w]f32 = undefined;
+    for (&input, 0..) |*v, j| v.* = -@as(f32, @floatFromInt(1 + j % 13));
+    var output: [4 * w]f32 = undefined;
+    const rows = MaxPool2x2Rows{ .input = &input, .output = &output, .width = w, .height = 2 };
+    rows.runRows(0, 1);
+    rows.runRows(1, 4);
+    for (output, 0..) |v, j| {
+        const y = j / w;
+        const x = j % w;
+        var want = input[j];
+        for (y..@min(y + 2, (y / 2 + 1) * 2)) |r| for (x..@min(x + 2, w)) |c| {
+            want = @max(want, input[r * w + c]);
+        };
+        try std.testing.expectEqual(want, v);
+    }
+}
+
 fn averagePoolOp(ctx: *anyopaque, input: CT, attrs: *const @import("ml").graph.node.AveragePoolAttrs) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const buf = toBuf(input);
@@ -38972,15 +39246,10 @@ fn averagePoolOp(ctx: *anyopaque, input: CT, attrs: *const @import("ml").graph.n
         attrs.strides[0] == 1 and attrs.strides[1] == 1 and attrs.dilations[0] == 1 and attrs.dilations[1] == 1 and
         pad_before[0] == 0 and pad_before[1] == 0 and output_spatial[0] == input_spatial[0] and output_spatial[1] == input_spatial[1])
     {
-        const h = input_spatial[0];
-        const w = input_spatial[1];
-        for (0..planes * h) |y| {
-            const top = view.data[y * w ..][0..w];
-            const lower = if (y % h == h - 1) top else view.data[(y + 1) * w ..][0..w];
-            const dst = output[y * w ..][0..w];
-            for (0..w - 1) |x| dst[x] = @max(@max(top[x], top[x + 1]), @max(lower[x], lower[x + 1]));
-            dst[w - 1] = @max(top[w - 1], lower[w - 1]);
-        }
+        dispatchRowRanges(MaxPool2x2Rows, self.io, .{ .input = view.data, .output = output, .width = input_spatial[1], .height = input_spatial[0] }, planes * input_spatial[0], output.len) catch |err| {
+            self.allocator.free(output);
+            return err;
+        };
         const pooled = try self.makeOwnedBuf(output);
         errdefer freeTensor(self, pooled);
         return self.withLogicalShape(pooled, logical_shape[0..shape.len]);

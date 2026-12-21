@@ -1127,6 +1127,7 @@ pub fn createSessionWithOptions(
     var deduped = try CsePass.eliminate(allocator, &fused.graph);
     defer deduped.deinit();
     try validateImportedGraph(&deduped.graph, "cse");
+    if (requested_backend == .native) _ = try @import("../graph/native_image_fusion.zig").run(allocator, &deduped.graph);
     try validateRuntimeShapeBackend(&deduped.graph, requested_backend);
 
     const folded_to_fused = try composeNodeIdMaps(allocator, folded.id_map, fused.id_map);

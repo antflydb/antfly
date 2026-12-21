@@ -679,6 +679,19 @@ pub const HardActivationAttrs = struct {
     pub const Affine = struct { scale: f32, offset: f32, scale_first: bool, offset_first: bool };
 };
 
+/// Native inference epilogue. The fourth operand, if present, is either
+/// a channel vector or four packed vectors in the original arithmetic order.
+pub const ConvPostAttrs = struct {
+    conv: Conv2dAttrs,
+    offset: enum { none, add_first, add_last, normalization } = .none,
+    activation: union(enum) { none, relu, gelu_exact, hard: HardActivationAttrs } = .none,
+};
+
+pub const ChannelResidualAttrs = struct {
+    gate_first: bool,
+    product_first: bool,
+};
+
 pub const Conv2dAttrs = struct {
     batch: u32,
     in_channels: u32,
@@ -914,6 +927,8 @@ pub const OpCode = union(enum) {
     fused_softmax_backward: SoftmaxAttrs,
 
     fused_hard_activation: HardActivationAttrs,
+    fused_conv2d_post: ConvPostAttrs,
+    fused_channel_residual: ChannelResidualAttrs,
 
     pub fn isFused(self: OpCode) bool {
         return switch (self) {

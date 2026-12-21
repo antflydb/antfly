@@ -2219,6 +2219,8 @@ pub const ComputeBackend = struct {
 
         /// Y = (A + B) * scalar[0]. Backends may fuse residual add and a
         /// device-resident scalar multiply used by per-layer output scales.
+        convPost: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, channel: ?CT, attrs: @import("ml").graph.node.ConvPostAttrs) anyerror!CT = null,
+        channelResidual: ?*const fn (ctx: *anyopaque, input: CT, gate: CT, dims: [4]i64, attrs: @import("ml").graph.node.ChannelResidualAttrs) anyerror!CT = null,
         hardActivation: ?*const fn (ctx: *anyopaque, input: CT, attrs: @import("ml").graph.node.HardActivationAttrs) anyerror!CT = null,
         scalarResidual: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT, scale_first: bool) anyerror!?CT = null,
         addMultiplyScalarTensor: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT) anyerror!?CT = null,

@@ -323,10 +323,14 @@ pub const ThreadBlas = struct {
 /// Accumulate a normal product into an output panel. The caller has
 /// selected BLAS and populated the bias. Padding contains other live panels.
 pub fn sgemmPanel(io: ?Io, m: usize, n: usize, k: usize, a: []const f32, b: []const f32, output: []f32, stride: usize) Cancelable!void {
-    std.debug.assert(useBlas() and stride >= n and m > 0 and n > 0 and k > 0);
-    std.debug.assert(a.len >= m * k and b.len >= k * n and output.len >= (m - 1) * stride + n);
+    return sgemmStridedPanel(io, m, n, k, a, b, n, output, stride);
+}
+
+pub fn sgemmStridedPanel(io: ?Io, m: usize, n: usize, k: usize, a: []const f32, b: []const f32, input_stride: usize, output: []f32, stride: usize) Cancelable!void {
+    std.debug.assert(useBlas() and stride >= n and input_stride >= n and m > 0 and n > 0 and k > 0);
+    std.debug.assert(a.len >= m * k and b.len >= (k - 1) * input_stride + n and output.len >= (m - 1) * stride + n);
     if (io) |active| try active.checkCancel();
-    c.sgemm(c.CblasRowMajor, c.CblasNoTrans, c.CblasNoTrans, @intCast(m), @intCast(n), @intCast(k), 1, a.ptr, @intCast(k), b.ptr, @intCast(n), 1, output.ptr, @intCast(stride));
+    c.sgemm(c.CblasRowMajor, c.CblasNoTrans, c.CblasNoTrans, @intCast(m), @intCast(n), @intCast(k), 1, a.ptr, @intCast(k), b.ptr, @intCast(input_stride), 1, output.ptr, @intCast(stride));
     if (io) |active| try active.checkCancel();
 }
 
