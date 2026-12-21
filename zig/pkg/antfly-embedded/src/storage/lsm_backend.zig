@@ -3208,6 +3208,9 @@ pub const Backend = struct {
         score +|= level_overflow_bytes / (64 * 1024);
         if (has_tombstones and compaction_mod.hasTombstoneGcDebt(self)) score +|= 1;
         score +|= self.walRetentionPressureScoreLocked();
+        // A blocked append forecasts a rotation. Current retention can
+        // still be exactly at the cap, giving it a pressure score of zero.
+        if (self.wal_pressure_blocked and self.wal_checkpoint_pending and self.walCheckpointRetryDueLocked()) score +|= 1;
         if (self.manifest_dirty or self.obsolete_manifest_dirty or self.hasReclaimableObsoletePathsLocked()) score +|= 1;
         return score;
     }
@@ -5333,7 +5336,10 @@ pub const Backend = struct {
         defer {
             self.immutable_flush_job_in_flight = false;
             // Yield the lane to other owners. Never spin on a denied budget.
-            if (progressed) self.scheduleImmutableFlushJob();
+            if (progressed) {
+                self.scheduleImmutableFlushJob();
+                if (self.wal_pressure_blocked and self.wal_checkpoint_pending) self.scheduleMaintenanceJobIfNeededLocked();
+            }
         }
         if (self.options.backend.read_only or self.closing.load(.acquire)) return;
         progressed = try self.flushMaintenanceWindow(self.immutablePressureFlushDue(), true);
@@ -5630,6 +5636,9 @@ pub const Backend = struct {
         @import("db/write_stall_trace.zig").sourcePhase("lsm_window_retired");
         self.finishImmutableFlushBuildLocked();
         build_in_flight = false;
+        // A detached turn can encounter another builder while mu is
+        // released. The successful builder owns the wake in that case.
+        if (self.immutable_flush_debt != 0 and !self.immutable_flush_job_in_flight) self.scheduleImmutableFlushJob();
         if (self.bulkIngestActive()) {
             self.markManifestDirty();
             if (self.writePressureDuringBulkIngestEnabled()) {
@@ -10921,46 +10930,56 @@ fn implementationTests() type {
         }
 
         test "lsm backend aggregate ordered WAL overflow delegates before publication" {
-            var storage = storage_io.MemoryStorage.init(std.testing.allocator);
-            defer storage.deinit();
-            var backend = try Backend.open(std.testing.allocator, "/lsm-ordered-wal", .{
-                .storage = storage.storage(),
-                .flush_threshold = 1024,
-                .wal_segment_bytes = 32,
-                .wal_hard_limit_segments = 1,
-            });
-            defer backend.close();
-            const Worker = struct {
-                fn wake(ptr: *anyopaque) void {
-                    const calls: *usize = @ptrCast(@alignCast(ptr));
-                    calls.* += 1;
+            for ([_]bool{ false, true }) |detached| {
+                var lane = WindowFlushLane{};
+                const executor = BackgroundExecutor.initLane(lane.lane(), 784);
+                var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+                defer storage.deinit();
+                var backend = try Backend.open(std.testing.allocator, "/lsm-ordered-wal", .{
+                    .storage = storage.storage(),
+                    .background_executor = if (detached) &executor else null,
+                    .flush_threshold = 1024,
+                    .wal_segment_bytes = 32,
+                    .wal_hard_limit_segments = 1,
+                });
+                defer backend.close();
+                const Worker = struct {
+                    fn wake(ptr: *anyopaque) void {
+                        const calls: *usize = @ptrCast(@alignCast(ptr));
+                        calls.* += 1;
+                    }
+                };
+                var wakes: usize = 0;
+                if (!detached) backend.options.maintenance_waker = .{ .ptr = &wakes, .wake_fn = Worker.wake };
+                defer backend.options.maintenance_waker = null;
+                var bound = try backend.runtimeStore(std.testing.allocator, .{ .name = "docs" });
+                defer bound.deinit();
+                const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+                var first = try bound.beginBatchWithOptions(options);
+                try first.put("key", "first");
+                try first.commit();
+                const attempts = backend.write_publication_attempts;
+                wakes = 0;
+                {
+                    var next = try bound.beginBatchWithOptions(options);
+                    defer next.abort();
+                    try next.put("key", "second");
+                    try std.testing.expectError(error.WriterLocked, next.commit());
                 }
-            };
-            var wakes: usize = 0;
-            backend.options.maintenance_waker = .{ .ptr = &wakes, .wake_fn = Worker.wake };
-            defer backend.options.maintenance_waker = null;
-            var bound = try backend.runtimeStore(std.testing.allocator, .{ .name = "docs" });
-            defer bound.deinit();
-            const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
-            var first = try bound.beginBatchWithOptions(options);
-            try first.put("key", "first");
-            try first.commit();
-            const attempts = backend.write_publication_attempts;
-            wakes = 0;
-            {
-                var next = try bound.beginBatchWithOptions(options);
-                defer next.abort();
-                try next.put("key", "second");
-                try std.testing.expectError(error.WriterLocked, next.commit());
+                try std.testing.expect((if (detached) lane.submitted_job != null else wakes > 0) and backend.wal_pressure_blocked);
+                try std.testing.expectEqual(attempts, backend.write_publication_attempts);
+                try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+                if (detached) {
+                    const job = lane.submitted_job.?;
+                    lane.submitted_job = null;
+                    try job.run(job.ptr);
+                    job.deinit(job.ptr);
+                } else try std.testing.expect(try backend.runMaintenanceStep());
+                var retry = try bound.beginBatchWithOptions(options);
+                try retry.put("key", "second");
+                try retry.commit();
+                try std.testing.expectEqual(attempts + 1, backend.write_publication_attempts);
             }
-            try std.testing.expect(wakes > 0 and backend.wal_pressure_blocked);
-            try std.testing.expectEqual(attempts, backend.write_publication_attempts);
-            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
-            try std.testing.expect(try backend.runMaintenanceStep());
-            var retry = try bound.beginBatchWithOptions(options);
-            try retry.put("key", "second");
-            try retry.commit();
-            try std.testing.expectEqual(attempts + 1, backend.write_publication_attempts);
         }
 
         test "lsm backend aggregate publication charge rolls back on WAL failure" {
