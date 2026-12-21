@@ -1869,8 +1869,13 @@ pub const MetadataHttpClient = struct {
             .{ .name = authority.header_name, .value = grant orelse "" },
         };
         var delivery: http_common.RequestDeliveryTracker = .{};
+        // A compare or backup write can return a tiny acknowledgment, but
+        // the executor must also be able to read the complete refusal proof.
+        const dispatch_rejection = "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}";
+        const success_limit = catalogResponseLimit(input);
+        const wire_limit = if (success_limit) |limit| @max(limit, dispatch_rejection.len) else null;
         possible_submission = true;
-        var response = internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, forwarding.remaining_ms), .delivery_tracker = &delivery, .cancellation = cancellation, .max_response_bytes = catalogResponseLimit(input) }, self.internal_service) catch |err| {
+        var response = internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, forwarding.remaining_ms), .delivery_tracker = &delivery, .cancellation = cancellation, .max_response_bytes = wire_limit }, self.internal_service) catch |err| {
             if (delivery.load() == .not_sent or (delivery.load() == .unknown and err == error.ConnectionRefused)) {
                 possible_submission = false;
                 return error.RaftMutationRequestNotSent;
@@ -1881,7 +1886,7 @@ pub const MetadataHttpClient = struct {
         const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
             // httpx sends this response when it rejects a request before
             // dispatching the handler. Preserve that proof across forwarding.
-            if (response.status == 503 and std.mem.eql(u8, response.body, "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}")) {
+            if (response.status == 503 and std.mem.eql(u8, response.body, dispatch_rejection)) {
                 possible_submission = false;
                 return error.RaftMutationRequestNotSent;
             }
@@ -1889,7 +1894,10 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         };
         if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) return error.MetadataMutationOutcomeUnknown;
-        if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
+        if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) {
+            if (success_limit) |limit| if (response.body.len > limit) return error.MetadataMutationOutcomeUnknown;
+            return self.alloc.dupe(u8, response.body);
+        }
         if (input == .resolver_authority_mutate and response.status == 409 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_applied)) {
             inline for (.{ error.CatalogGenerationChanged, error.ResolverCurationConflict }) |conflict| {
                 if (std.mem.eql(u8, response.body, @errorName(conflict))) {
@@ -6645,14 +6653,25 @@ test "SQL command fence remains bound to the authenticated internal HTTP body" {
     try std.testing.expectEqual(@as(usize, 1), executor.calls);
 }
 
-test "system catalog mutation distinguishes pre-dispatch rejection from an ambiguous response" {
+test "SQL pgwire native metadata system catalog mutation distinguishes pre-dispatch rejection from an ambiguous response" {
     const a = std.testing.allocator;
     const Executor = struct {
         status: u16 = 503,
         body: []const u8 = "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}",
 
-        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.body.len > request.responseLimit(4096)) return error.ResponseTooLarge;
+            if (self.status == 200) {
+                const headers = try alloc.alloc(http_common.Header, 1);
+                errdefer alloc.free(headers);
+                const name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header);
+                errdefer alloc.free(name);
+                const value = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_committed);
+                errdefer alloc.free(value);
+                headers[0] = .{ .name = name, .value = value };
+                return .{ .status = self.status, .body = try alloc.dupe(u8, self.body), .headers = headers };
+            }
             return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
         }
     };
@@ -6670,8 +6689,22 @@ test "system catalog mutation distinguishes pre-dispatch rejection from an ambig
     var submitted = false;
     try std.testing.expectError(error.RaftMutationRequestNotSent, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
     try std.testing.expect(!submitted);
+    const compare: @import("../system_catalog/server_call.zig").Call = .{ .transaction_session_compare = .{
+        .identity = .{ .group = 1, .incarnation = @splat('1') },
+        .frame = "c2Vzc2lvbg",
+    } };
+    try std.testing.expectError(error.RaftMutationRequestNotSent, client.forwardSystemCatalogObserved("http://owner", compare, forwarding, true, &submitted));
+    try std.testing.expect(!submitted);
     executor.status = 500;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", compare, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+    submitted = false;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+    // The larger transport allowance must not enlarge a successful reply.
+    executor = .{ .status = 200, .body = &@as([65]u8, @splat(120)) };
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", compare, forwarding, true, &submitted));
     try std.testing.expect(submitted);
     executor = .{ .body = "service unavailable" };
     submitted = false;
