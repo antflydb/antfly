@@ -1755,6 +1755,6 @@ test "invalid manifest survives the storage owner boundary" {
 
 test "unsupported SQL shape remains distinct from invalid manifest" {
     const failure = failureFromError(error.UnsupportedSqlShape, .storage_owner, abi.abi_version, 0);
-    try std.testing.expectEqual(@as(u32, 1158), @backingInt(failure.status));
+    try std.testing.expectEqual(@as(u32, 1162), @backingInt(failure.status));
     try std.testing.expectError(error.UnsupportedSqlShape, statusToError(failure.status));
 }

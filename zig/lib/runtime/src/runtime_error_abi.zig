@@ -43,13 +43,13 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
     const graph_required = statusFromError(error.IdentifiedGraphRequired);
     try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
-    try std.testing.expectEqual(@as(c_int, 1246), graph_required.detail);
+    try std.testing.expectEqual(@as(c_int, 1249), graph_required.detail);
     try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
 }
 
 test "windowed batch rejections preserve terminal retry semantics across callbacks" {
     const failures = [_]anyerror{ error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope };
-    for (failures, 1242..) |failure, detail| {
+    for (failures, 1245..) |failure, detail| {
         const wire = statusFromError(failure);
         try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
         try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
@@ -1408,6 +1408,7 @@ pub const Detail = enum(c_int) {
     split_replication_sequence_gap = 1276,
     row_policy_topology_unsupported = 1277,
     address_unavailable = 1278,
+    unsupported_raft_batch_protocol_version = 1279,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2354,6 +2355,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.MethodNotAllowed => status(.unsupported, .method_not_allowed),
         error.Unsupported => status(.unsupported, .unsupported),
         error.UnsupportedOperation => status(.unsupported, .unsupported_operation),
+        error.UnsupportedRaftBatchProtocolVersion => status(.unsupported, .unsupported_raft_batch_protocol_version),
         error.UnsupportedTensorType => status(.unsupported, .unsupported_tensor_type),
         error.UnsupportedTransformOperation => status(.invalid_argument, .unsupported_transform_operation),
         error.InvalidGraphEdges => status(.invalid_argument, .invalid_graph_edges),
@@ -3621,6 +3623,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .method_not_allowed => "MethodNotAllowed",
         .unsupported => "Unsupported",
         .unsupported_operation => "UnsupportedOperation",
+        .unsupported_raft_batch_protocol_version => "UnsupportedRaftBatchProtocolVersion",
         .unsupported_tensor_type => "UnsupportedTensorType",
         .unsupported_query_request => "UnsupportedQueryRequest",
         .unsupported_node_filter_query => "UnsupportedNodeFilterQuery",
@@ -4445,6 +4448,12 @@ test "temporary SQL statement capture failure preserves retryable boundary ident
     try std.testing.expect(errorHasStableDetail(error.SqlStatementReadUnavailable));
 }
 
+test "Raft decoder refusal crosses the callback boundary before proposal" {
+    const refusal = statusFromError(error.UnsupportedRaftBatchProtocolVersion);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), refusal.code);
+    try std.testing.expectEqual(error.UnsupportedRaftBatchProtocolVersion, errorFromStatus(refusal));
+}
+
 test "provisioning races retain metadata identity and canonical protocol availability" {
     const metadata = statusFromError(error.MetadataSnapshotHeadMismatch);
     try std.testing.expectEqual(@backingInt(Code.retryable), metadata.code);
@@ -5084,7 +5093,7 @@ test "schema mutation callback preserves the foreign key publication preflight r
     const err = error.ForeignKeyGenerationPublicationRequired;
     const wire = statusFromError(err);
     try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
-    try std.testing.expectEqual(@as(c_int, 1240), wire.detail);
+    try std.testing.expectEqual(@as(c_int, 1243), wire.detail);
     try std.testing.expectEqual(err, errorFromStatus(wire));
     try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
 }
@@ -5092,7 +5101,7 @@ test "schema mutation callback preserves the foreign key publication preflight r
 test "SQL shape rejection retains a definite unsupported error across runtime callbacks" {
     const encoded = statusFromError(error.UnsupportedSqlShape);
     try std.testing.expectEqual(@backingInt(Code.unsupported), encoded.code);
-    try std.testing.expectEqual(@as(c_int, 1241), encoded.detail);
+    try std.testing.expectEqual(@as(c_int, 1244), encoded.detail);
     try std.testing.expectEqual(error.UnsupportedSqlShape, errorFromStatus(encoded));
 }
 
