@@ -635,7 +635,16 @@ Implementation and qualification are tracked separately.
   traces were 1,374 ms and 201 ms. One 393 ms Raft turn recorded 393 ms
   in scanning and zero in apply and persistence. Forced scan tail latency
   remains open. These local Raft runs do not qualify QuePaxa at this scale.
-- [ ] Repeat with slow physical I/O and exhausted maintenance credits.
+- [x] Run 1022 passed 658 LSM tests with 24 skips, no leaks and the
+  FD link check. Repeated 32 rounds of withdrawing the detached flush
+  budget after WAL admission. Each round kept one generation readable,
+  rejected four further attempts before WAL, recorded one denial without
+  busy retry and drained on a new maintenance turn after capacity returned.
+  Independent flush and maintenance slots did not overflow. This tests
+  explicit rescheduling. Separate owner probe tests cover automatic wakeup.
+  Discard 1019 through 1021 as qualification evidence. The initial fixture
+  conflated cleanup and flush jobs and did not prove actual budget denial.
+- [ ] Combine slow physical I/O and exhausted maintenance credits.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
   remain relevant. Keep both public and internal deadline gates.

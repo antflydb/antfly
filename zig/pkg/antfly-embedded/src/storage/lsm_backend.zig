@@ -11502,6 +11502,9 @@ fn implementationTests() type {
 
         const WindowFlushLane = struct {
             refusals: usize = 0,
+            separate_maintenance: bool = false,
+            maintenance: ?background_runtime_mod.Job = null,
+            overflow: bool = false,
             submitted_job: ?background_runtime_mod.Job = null,
 
             fn lane(self: *@This()) background_runtime_mod.DurableJobLane {
@@ -11517,8 +11520,15 @@ fn implementationTests() type {
                     self.refusals -= 1;
                     return error.ConcurrencyUnavailable;
                 }
-                try std.testing.expect(self.submitted_job == null);
-                self.submitted_job = job;
+                const slot = if (self.separate_maintenance and job.class == .maintenance)
+                    &self.maintenance
+                else
+                    &self.submitted_job;
+                if (slot.* != null) {
+                    self.overflow = true;
+                    return error.TestUnexpectedResult;
+                }
+                slot.* = job;
             }
 
             fn drainOwner(_: *anyopaque, _: u64) void {}
@@ -11653,6 +11663,88 @@ fn implementationTests() type {
             lane.submitted_job = null;
             try last.run(last.ptr);
             last.deinit(last.ptr);
+        }
+
+        test "lsm ordered pressure cycles bound durable debt across repeated worker budget denial" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+            var lane = WindowFlushLane{ .separate_maintenance = true };
+            const executor = BackgroundExecutor.initLane(lane.lane(), 785);
+            var backend = try Backend.open(alloc, "/ordered-pressure-cycles", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .background_io_budget_bytes = 4096,
+                .background_io_allow_oversized_single_job = false,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                // A complete window reaches budget admission even when
+                // pressure-triggered partial flushes are suppressed.
+                .immutable_flush_window_bytes = 1,
+                .max_deferred_immutable_memtables = 1,
+                .compact_threshold_runs = 128,
+                .l0_soft_limit_runs = 128,
+                .l0_hard_limit_runs = 256,
+            });
+            defer backend.close();
+            const ns = backend_types.Namespace{ .name = "docs" };
+            const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true };
+            for (0..32) |round| {
+                const value = [_]u8{@intCast(round)};
+                {
+                    var write = try backend.beginBatchWithOptions(options);
+                    errdefer write.abort();
+                    try write.put(ns, "key", &value);
+                    try write.commit();
+                }
+                const before = backend.write_stats.wal_append_records;
+                const attempts = backend.write_publication_attempts;
+                try std.testing.expectEqual(round + 1, before);
+                for (0..4) |_| {
+                    var blocked = try backend.beginBatchWithOptions(options);
+                    defer blocked.abort();
+                    try blocked.put(ns, "key", "unpublished");
+                    try std.testing.expectError(error.WriterLocked, blocked.commit());
+                }
+                try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+                try std.testing.expectEqual(attempts, backend.write_publication_attempts);
+                // Revoke the worker's budget after admission. It should
+                // retain the head, with no synchronous flush or busy retry.
+                backend.options.background_io_budget_bytes = 1;
+                const denied = lane.submitted_job orelse return error.MissingFlushJob;
+                lane.submitted_job = null;
+                defer denied.deinit(denied.ptr);
+                try std.testing.expect(denied.class == .commit_durable);
+                const refusals = backend.background_io_denied_jobs;
+                try denied.run(denied.ptr);
+                try std.testing.expectEqual(refusals + 1, backend.background_io_denied_jobs);
+                try std.testing.expect(lane.submitted_job == null);
+                try std.testing.expectEqual(1, backend.activeImmutableMemtableCount());
+                try std.testing.expectEqual(round, backend.write_stats.immutable_flushes);
+                try std.testing.expectEqualSlices(u8, &value, try backend.getMergedWithMutable(&backend.mutable, ns, "key"));
+                // A maintenance turn can resume without a foreground write.
+                backend.options.background_io_budget_bytes = 4096;
+                backend.scheduleImmutableFlushJob();
+                const resumed = lane.submitted_job orelse return error.MissingFlushJob;
+                lane.submitted_job = null;
+                defer resumed.deinit(resumed.ptr);
+                try std.testing.expect(resumed.class == .commit_durable);
+                try resumed.run(resumed.ptr);
+                // Reclamation can post a separate maintenance turn. Drain
+                // that lane before the next write.
+                for (0..16) |_| {
+                    const cleanup = lane.maintenance orelse break;
+                    lane.maintenance = null;
+                    defer cleanup.deinit(cleanup.ptr);
+                    try std.testing.expect(cleanup.class == .maintenance);
+                    try cleanup.run(cleanup.ptr);
+                }
+                try std.testing.expect(lane.submitted_job == null);
+                try std.testing.expect(lane.maintenance == null and !lane.overflow);
+                try std.testing.expectEqual(0, backend.activeImmutableMemtableCount());
+                try std.testing.expectEqual(round + 1, backend.write_stats.immutable_flushes);
+                try std.testing.expectEqualSlices(u8, &value, try backend.getMergedWithMutable(&backend.mutable, ns, "key"));
+            }
         }
 
         test "lsm backend aggregate ordered WAL overflow delegates before publication" {
