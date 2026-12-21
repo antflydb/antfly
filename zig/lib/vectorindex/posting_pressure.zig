@@ -224,6 +224,7 @@ pub fn main(init: std.process.Init) !void {
         reader.mapped_checksum_reads = true;
         const retain = mode != .mapped and mode != .refill;
         reader.refill_evicted = mode == .refill;
+        if (reader.refill_evicted) try reader.enableOrderedReads();
         if (retain) reader.enableHotLeaves(budget);
         for (0..3) |_| {
             const warm = try query(&reader, &vector);
