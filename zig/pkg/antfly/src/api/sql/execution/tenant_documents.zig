@@ -101,6 +101,7 @@ pub const Access = struct {
     proof: S,
     grant: grants.Cut,
     filter: ?S,
+    owner_pin: ?@import("tenant_routing.zig").Pin = null,
 
     pub fn rule(self: Access) profile.placement_types.Rule {
         return self.server.tenantProfile().?.placement.forTenant(self.tenant);
@@ -166,15 +167,22 @@ pub fn bindAccess(a: A, adapter: *sql.Adapter, req: Route, before: grants.Cut, t
         if (!req.sqlWrite() or req.attempt != null) return error.Forbidden;
     } else if (table.storage_mode != .document or !entry.document_api or !entry.tenant_keys or entry.audience_scoped or entry.shared_reference) return error.Forbidden;
     try adapter.verify(a, table);
+    const pin = if (adapter.tenant_policies) |cuts| cuts.owners.get(entry.replica_source orelse table.id) else null;
     if (caller.gateway_policy) |*gateway| {
-        gateway.write_admitted = config.gateway_sql_writes and before.version != 0 and before.gateway_sql_writes and
-            gateway.write_table == table.id and req.sqlWrite() and req.attempt == null and
-            (entry.sql_set_writes or entry.native_sql_writes) and
-            try http.tablePermissionCurrentlyAllowed(caller.*, name, .write);
-        if (req.sqlWrite() and !gateway.write_admitted) return error.Forbidden;
+        const logical = if (entry.partition != null) entry.replica_source.? else table.id;
+        const source = try config.lookup(logical);
+        gateway.admitted_table = null;
+        if (req.sqlWrite()) {
+            if (!config.gateway_sql_writes or before.version == 0 or !before.gateway_sql_writes or gateway.write_table != logical or req.attempt != null or
+                !(entry.sql_set_writes or entry.native_sql_writes) or !(source.sql_set_writes or source.native_sql_writes) or
+                (entry.partition != null and (pin == null or pin.?.active != table.id)) or
+                !try http.tablePermissionCurrentlyAllowed(caller.*, name, .write)) return error.Forbidden;
+            gateway.admitted_table = table.id;
+        }
     }
     const proof = try server.rowPolicyReadProof(a, caller, active, table.id, table.physical_name, "default", table.schema_version) orelse return error.Forbidden;
-    return Access{ .a = a, .server = server, .context = active, .caller = caller.*, .tenant = tenant, .bounds = bounds, .table = table, .entry = entry, .proof = proof, .grant = before, .filter = try http.resolveEffectiveRowFilterJson(a, caller.*, table.physical_name) };
+    if (pin != null and (req.sqlWrite() or req.op == .batch) and !try http.tablePermissionCurrentlyAllowed(caller.*, name, .write)) return error.Forbidden;
+    return Access{ .a = a, .server = server, .context = active, .caller = caller.*, .tenant = tenant, .bounds = bounds, .table = table, .entry = entry, .proof = proof, .grant = before, .filter = try http.resolveEffectiveRowFilterJson(a, caller.*, table.physical_name), .owner_pin = pin };
 }
 
 pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, context: Context, req: Route, query: S, body: S) !Response {
@@ -370,7 +378,7 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
     // Gateway writes always use the set writer, including point statements.
     // That writer checks the grant in the transaction and signs only SQL DML.
     if (x.caller.gateway_policy) |gateway| {
-        if (!gateway.write_admitted or !req.sqlWrite() or x.filter != null) return error.Forbidden;
+        if (gateway.admitted_table != x.table.id or !req.sqlWrite() or x.filter != null) return error.Forbidden;
         var route_sql = req;
         route_sql.program = req.program orelse req.point_program orelse return error.Forbidden;
         return @import("tenant_set.zig").execute(x, cuts, adapter, route_sql);
@@ -434,6 +442,16 @@ pub const Control = struct {
     pub fn pin(self: *Control, a: A, stream: Stream) !void {
         try self.guards.append(a, .{ .key = stream.head, .expected_version = stream.version, .expected_content_digest = stream.digest, .unique_absence = stream.version == 0 });
     }
+    // A joined source can switch without changing the old stream head.
+    // Include its route in the transaction alongside the source heads.
+    pub fn pinOwners(self: *Control, a: A, cuts: *sql.Adapter.TenantPolicies, control: S, already_pinned: ?u64) !void {
+        var it = cuts.owners.valueIterator();
+        while (it.next()) |owner| {
+            if (already_pinned == owner.active) continue;
+            if (!std.mem.eql(u8, owner.control, control)) return error.Forbidden;
+            try self.guards.append(a, .{ .key = owner.key, .expected_version = owner.version, .expected_content_digest = owner.digest, .unique_absence = owner.version == 0 });
+        }
+    }
     pub fn observe(self: *Control, a: A, key: S, doc: ?local.api_table_read_source.LookupResponse) !void {
         if (doc) |row| if (row.version == 0 or row.expected_content_digest == null) return error.Forbidden;
         try self.guards.append(a, .{ .key = key, .expected_version = if (doc) |row| row.version else 0, .expected_content_digest = if (doc) |row| row.expected_content_digest else null, .unique_absence = doc == null });
@@ -456,6 +474,7 @@ pub const Control = struct {
 pub fn commitBatch(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation) !Response {
     var tx = try Control.init(x);
     try @import("tenant_replica.zig").admit(x, stream, &tx);
+    try tx.pinOwners(x.a, cuts, stream.name, x.table.id);
     for (req.source_streams) |src| try tx.pin(x.a, src);
     if (req.attempt) |attempt| try attempt.done(x, &tx, data.inserts.object.count() + data.deletes.len);
     return commitCoordinated(x, cuts, adapter, req, data, guards, stream, prepared, &tx);

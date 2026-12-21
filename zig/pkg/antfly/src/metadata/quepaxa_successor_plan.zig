@@ -60,26 +60,37 @@ pub const StoreObservation = struct {
 };
 
 pub const RepairQuery = struct {
-    pub const Pool = struct { tenant_id: []const u8, node_ids: []const u64 };
+    pub const Dedicated = struct { table_id: u64, pool_index: usize };
+    pub const Pool = struct { tenant_id: []const u8, node_ids: []const u64, partition_only: bool = false };
     after: ?[]const u8 = null,
     failures: []const StoreObservation = &.{},
     // Local planning input. Never included in a committed plan or
     // interpreted at replica apply. Only reserved pools need to cross
     // the storage ABI. Keep credentials and request limits out of it.
     pools: []const Pool = &.{},
+    dedicated: []const Dedicated = &.{},
     keyed_tables: []const u64 = &.{},
 
     pub fn attach(self: *RepairQuery, a: std.mem.Allocator, profile: @import("antfly_local_sources").common_config.TenantProfile) !void {
         var pools: std.ArrayList(Pool) = .empty;
         var tables: std.ArrayList(u64) = .empty;
         for (profile.placement.overrides) |rule| {
-            if (rule.node_ids.len != 0) try pools.append(a, .{ .tenant_id = rule.tenant_id, .node_ids = rule.node_ids });
+            if (rule.node_ids.len != 0) try pools.append(a, .{ .tenant_id = rule.tenant_id, .node_ids = rule.node_ids, .partition_only = rule.consensus_groups == .partition });
         }
         if (pools.items.len == 0) return;
+        var dedicated: std.ArrayList(Dedicated) = .empty;
         try tables.appendSlice(a, profile.placement.staging_table_ids);
         for (profile.tables) |table| if (table.tenant_keys) {
+            if (table.partition) |p| {
+                for (pools.items, 0..) |pool, i| if (std.mem.eql(u8, pool.tenant_id, p.tenant_id)) {
+                    try dedicated.append(a, .{ .table_id = table.table_id, .pool_index = i });
+                    break;
+                };
+                continue;
+            }
             try tables.append(a, table.table_id);
         };
+        self.dedicated = dedicated.items;
         self.pools = pools.items;
         self.keyed_tables = tables.items;
     }

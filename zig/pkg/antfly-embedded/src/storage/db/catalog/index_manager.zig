@@ -2622,6 +2622,7 @@ pub const IndexManager = struct {
         metric: vector_mod.DistanceMetric,
         external: bool,
         managed_direct_field: bool = false,
+        retain_primary_field: bool = false,
         /// LEANN with `vector_storage: transient` or `auto`: covered
         /// embeddings are stored as elided stubs, and exact vectors are
         /// re-embedded from the document through
@@ -18033,6 +18034,13 @@ pub const IndexManager = struct {
         }
     }
 
+    fn retainsPrimaryField(self: *const IndexManager, field: []const u8) bool {
+        for (self.dense_indexes.items) |entry| {
+            if (entry.retain_primary_field and std.mem.eql(u8, entry.field_name, field)) return true;
+        }
+        return false;
+    }
+
     pub fn vectorStoreFieldNamesAlloc(self: *const IndexManager, alloc: Allocator) ![][]u8 {
         var fields = std.ArrayListUnmanaged([]u8).empty;
         errdefer {
@@ -18042,6 +18050,7 @@ pub const IndexManager = struct {
 
         for (self.dense_indexes.items) |entry| {
             if (entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0) continue;
+            if (self.retainsPrimaryField(entry.field_name)) continue;
             if (containsOwnedString(fields.items, entry.field_name)) continue;
             try appendOwnedString(alloc, &fields, entry.field_name);
         }
@@ -18051,6 +18060,7 @@ pub const IndexManager = struct {
                 generator.deinit(alloc);
                 continue;
             }
+            if (self.retainsPrimaryField(entry.field_name)) continue;
             if (containsOwnedString(fields.items, entry.field_name)) continue;
             try appendOwnedString(alloc, &fields, entry.field_name);
         }
@@ -26251,6 +26261,7 @@ pub const IndexManager = struct {
                     .metric = dense_cfg.metric,
                     .external = dense_cfg.external,
                     .managed_direct_field = !dense_cfg.external and dense_generator == null and referenced_embedding == null and dense_cfg.embedding_names.len == 0,
+                    .retain_primary_field = dense_cfg.retain_primary_field,
                     .has_pdf_page_members = self.denseHasPdfPageMembers(dense_cfg, dense_generator),
                     .leann_transient = leann_transient,
                     .leann_text_only = leann_storage == .auto,
@@ -39130,6 +39141,7 @@ test "index catalog preserves malformed vector config for quarantine" {
 
 const DenseConfig = struct {
     field_name: []u8,
+    retain_primary_field: bool = false,
     dims: u32,
     metric: vector_mod.DistanceMetric,
     split_algo: vector_mod.ClustAlgorithm = .kmeans,
@@ -40117,6 +40129,12 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const dims = root.object.get("dims") orelse return error.InvalidIndexConfig;
     const metric = root.object.get("metric");
     const leann = try parseLeannDenseOptions(root.object);
+    const retain_primary = if (root.object.get("retain_primary_field")) |v| blk: {
+        if (v != .bool) return error.InvalidIndexConfig;
+        if (v.bool and (root.object.contains("generator") or root.object.contains("external") or
+            root.object.contains("embedding_name") or root.object.contains("sources") or leann != null)) return error.InvalidIndexConfig;
+        break :blk v.bool;
+    } else false;
 
     const embedding_names = try parseArtifactSourcesAlloc(alloc, root.object);
     errdefer {
@@ -40126,6 +40144,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     if (embedding_names.len > 0 and root.object.get("embedding_name") != null) return error.InvalidIndexConfig;
 
     return .{
+        .retain_primary_field = retain_primary,
         .field_name = try alloc.dupe(u8, field.string),
         .dims = std.math.cast(u32, dims.integer) orelse return error.InvalidIndexConfig,
         .metric = if (metric) |value| try parseMetric(value.string) else .l2_squared,

@@ -15,7 +15,9 @@ change the cost of serving a tenant without changing its credentials.
 | How to find candidates | Table configuration and query planner | Exact authorized read | Covered tenant postings, native text or scoped HBC |
 | How to store posting lists | Writer in the stream transaction | Adaptive inline or bucketed records | Prefer compact or dedicated lists |
 | How to distribute primary data | Metadata range planner | Ordinary size policy | Protect the tenant's two range boundaries |
-| Which data nodes to use | Placement planner and membership protocol | Shared eligible nodes | Reserve a pool for a dedicated range |
+| Which data nodes to use | Placement planner and membership protocol | Shared eligible nodes | Reserve a pool for a dedicated range or whole physical tables |
+| Which table serves a tenant | Replicated owner record | Logical root | Activate an enrolled table, then return to the root |
+| When to switch owners | Authorized replica worker | Explicit mode | Sustained write activity within a configured budget |
 | How much work to admit | Serving node and optional replicated quota | Existing engine limits | Per-tenant limits independent of placement |
 
 The [tenant isolation design](tenant-isolation.md) defines authorization.
@@ -114,15 +116,13 @@ tables, prepare the new bounds first and use the existing
 [replication and write handoff](tenant-isolation.md#tenant-replication-and-write-handoff)
 after policy installation. Keep the destination off application routes
 until the copy and suffix replay are complete. Use `SyncTenantReplica`
-and `CutoverTenantReplica` to fence source writes. An acknowledged
-handoff is permanent. Moving back requires a new destination and a new
-handoff. For other tables, fence writers and validate copied primary data,
+and `CutoverTenantReplica` to fence source writes. In the original one-way
+protocol an acknowledged handoff is permanent. Moving back requires a new
+destination and a new handoff. For other tables, fence writers and validate copied primary data,
 dependent postings, stream checkpoints and grants before switching routes.
-Keep the protected source through verification. The placement
-planner does not copy tables or change grants. In-place changes would
-require a replicated handoff that prepares bundles on every future owner,
-records installation receipts against the new descriptors, atomically
-publishes routing and policy, and fences stale readers before retirement.
+Keep the protected source through verification. For reversible moves
+with a stable application name, use the online owner protocol below.
+The range planner leaves the descriptors covered by each policy intact.
 Never disable a serving policy for a layout change.
 
 The metadata reconciler compiles explicit rules once per planning pass.
@@ -153,8 +153,10 @@ local deployment preferences.
 
 ## Capacity and operations
 
-An exclusive node pool applies only to fully enclosed, classified data
-ranges. The planner excludes reserved nodes from new shared placements.
+An exclusive node pool for a dedicated range applies only to fully enclosed,
+classified data ranges. The partition mode covers every range of an
+enrolled physical table. The planner excludes reserved nodes from new
+shared placements.
 An undersized pool cannot reduce the desired replication factor. Add
 eligible nodes with suitable roles and failure domains before reserving a
 pool. Repair existing failures before moving healthy voters. QuePaxa
@@ -172,10 +174,10 @@ replicated concurrent and minute-rate limits. A maintenance gate can
 reserve foreground headroom when configured below the request cap. SQL
 execution takes the minimum of transport and profile limits. Posting
 quotas measure logical key and term bytes. Lowering a quota allows
-non-growing writes. These are cooperative bounds. A pool does not isolate
-the process heap, host CPU, shared caches, network, backups, encryption
-keys or metadata service. Use separate deployments when those boundaries
-are required.
+non-growing writes. These are cooperative bounds. For separate CPU and
+memory budgets follow [process isolation](#process-isolation). Network,
+backup, encryption key and metadata boundaries require additional
+deployment controls.
 
 1. Upgrade every participant. Enable adaptive coverage and backfill through
    the managed writer. Verify coverage and compare recall at representative
@@ -198,7 +200,8 @@ are required.
    capacity, request coalescing where appropriate and verify convergence.
    A placement request leaves tenant IDs, row policies, grant versions
    and application endpoints untouched. Switching physical tables is a
-   separate authorization and routing change.
+   separate authorization and routing change unless a protected pair
+   has been enrolled.
 
 ## Verification
 
@@ -207,8 +210,7 @@ It checks both dedicated boundaries, three voters per group, convergence
 after a rolling demotion, denial of tenant reads on the staging table and
 the unchanged serving table. It publishes a new owner policy and reads
 all three original images through their own tenant scopes. The QuePaxa
-planning and membership tests
-exercise their own voter and transition rules.
+planning and membership tests exercise their own voter and transition rules.
 
 ```sh
 export ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly"
@@ -216,16 +218,123 @@ cd zig/e2e/antfly
 uv run pytest -q test_tenant_failover.py::test_tenant_dedicated_range_round_trip
 ```
 
-## Further boundaries
+## Online owner changes
 
-Dedicated posting directories do not instantiate separate native text or
-HBC engines. Their physical indexes remain table-local. Keep a bounded
-number of native partitions if introducing that layout later. Require
-online copy, catch-up, generation comparison, reader pinning and retirement
-before switching readers. Keep node-local admission separate from
-replicated quotas. Weighted CPU or I/O scheduling and cache accounting
-need attribution across storage workers, including background compactions
-that serve multiple tenants. A request counter cannot establish those
-guarantees. Capacity-based automatic group promotion would additionally
-need a durable decision, expense policy, hysteresis and a bounded migration
-rate shared across controllers.
+Use the [partition configuration](../reference/auth.md#moving-a-tenant-between-protected-tables)
+for individually provisioned document tenants. Shared groups remain the
+default. An operator provisions an empty table with its own Raft or
+QuePaxa groups and native engines. Its schema matches the logical root.
+The individual physical tables can have different text and HBC indexes.
+The application sees one relation through both moves. Only the enrolled
+worker may name the destination directly. Never expose administration
+or raw storage access to application accounts.
+
+1. Enable the root marker on every ingress before the first move. Keep
+   that marker, tenant mapping, table IDs and publication pins in every
+   rolling configuration. Each request under the root reads one private
+   handoff record per logical table and tenant with a read index.
+   Absence selects the root. A missing active target, unexpected binding
+   or invalid record stops the request. An application cannot supply a
+   physical route or a mode.
+2. Keep both policy installations live. Require a restrictive tenant
+   boundary plus unconditional PUBLIC permission for all operations on
+   both sides. Reject additional predicates and mismatched schemas.
+   Local credentials need access on both sides. Gateway assertions
+   identify the root and receive only a request-scoped physical alias.
+   Validate the publication cuts and the observed owner version before
+   returning results. Revalidate prepared bindings. An old owner cannot
+   serve an already switched request.
+3. The worker pins an intent generation even for an already satisfied
+   request. A newer intent invalidates competing steps. Keep the
+   generation increasing across rollbacks. Merge both ordered keyspaces,
+   replay from the original source head and advance the position with the
+   destination writes, postings, grant condition and job progress. If a
+   replay entry expires, restart the full merge. A quiet source can
+   converge without stopping foreground traffic. For sustained load,
+   provision enough replay capacity to close the gap.
+4. Compare both stream heads, the intent and owner versions and the worker
+   grant when publishing the next epoch. A concurrent writer either
+   changes the observed head or conflicts on the owner record. Include
+   joined source routes in the commit predicates. Comparing versions
+   catches a move away and back to the same ID. Retain the inactive table
+   for reverse transfers and operators' verification. After demotion,
+   verify the shared owner and drain workers before retiring the copy.
+   Preserve the route record and root marker. Never use a configuration
+   rollback to reinterpret stored data.
+5. Replication writes build each destination's configured indexes. An
+   unavailable full-text generation rejects the query. An optional
+   vector shortlist can use the documented fallback. A strict dense
+   index over an authored array retains the values in the primary row
+   for exact scoring, SQL updates and reverse transfers. Account for
+   that extra copy when sizing the primary store. Follow physical
+   streams by table ID and epoch. Restart external consumers from a new
+   authorized snapshot on owner changes. Sequence numbers, archived
+   images and backup receipts belong to their physical table.
+
+### Bounded automation
+
+One continuous replica job runs under the pinned worker's authority.
+The deployment bounds the number of eligible pairs with
+`automatic_slots`. There is no allocation triggered by a new tenant
+claim. Count committed batches at the active owner, normalized by
+elapsed time. Require consecutive hot or cold windows, separate
+thresholds and a cooldown after each switch. Reset after a skipped
+window, profile generation change or ownership change. Reject a
+backwards sequence. A durable observation and one cluster-wide
+migration start record in the grants table serialize decisions across
+workers. Losing the response or restarting resumes the same decision.
+Stopping the job leaves the last committed owner in service.
+
+### QuePaxa policy publication
+
+Use a data endpoint for public SQL and a catalog voter for linearizable
+publication status. Catalog mutations run the same policy validation
+and owner checks as Raft. Revalidate on a fresh catalog prefix only
+after proven non-application. A mounted voter reads the immutable
+installation bundle itself and proposes a single isolated control
+command to its group. Reject installation through ordinary forwarded
+writes. Ordered apply persists the receipt before the coordinator can
+advance to the next phase. A missing receipt leaves the policy pending.
+
+Upgrade every participant before enabling this path. The metadata
+catalog profile must enable `repair_placements` for the successor worker
+to move existing voters between pools. Every successor requires a fresh
+eligible root. A node's original admission file can outlive a change
+of membership. Verify current public voters at the new epoch.
+
+### Process isolation
+
+Choose `consensus_groups: partition` to reserve a pool for entire
+physical tables belonging to the tenant. Ordinary ranges, including
+the tenant's original prefix, stay outside the pool. Before promotion
+check complete range coverage, desired voter counts of at least three,
+peer agreement, replay status and absence of other work on the reserved
+nodes. Raft requires a known leader in the verified roster. QuePaxa
+requires three healthy serving voters with a matching voter fingerprint.
+Antfly checks a linearizable administrative snapshot at cutover.
+
+For monitoring, use `sdk.CheckTenantPartitions` for Raft or
+`sdk.CheckQuePaxaTenantPartitions` for a known QuePaxa deployment.
+Pass a fresh public cluster snapshot and the entire pool inventory.
+The public API reports leaderless ranges as `unknown` and omits the
+private backend and fingerprint. Never infer QuePaxa from leader loss.
+One successful observation cannot promise future node health.
+
+For `partition.isolate`, the deployment controller must use separate
+data processes, equal positive CPU and memory requests and limits,
+whole CPUs, hard host separation between data pods and enough shared
+capacity at minimum scale. This puts the data workers and their caches
+in distinct, bounded memory and CPU domains. The flag alone cannot
+configure a host. Metadata, ingress, network, backup bandwidth, hardware
+caches and other host workloads remain deployment concerns. The shared
+owner before promotion and after demotion uses the shared budget.
+
+Run the online transfer and automatic placement tests alongside the
+range test above. The pool test uses three metadata processes and six
+data processes on the same host to exercise voter placement.
+
+```sh
+ANTFLY_E2E_QUEPAXA=1 uv run pytest -q test_tenant_failover.py::test_tenant_partition_round_trip \
+  test_tenant_failover.py::test_tenant_partition_automatic \
+  test_tenant_failover.py::test_tenant_partition_pool
+```

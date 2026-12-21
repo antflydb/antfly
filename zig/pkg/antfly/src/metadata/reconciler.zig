@@ -1087,7 +1087,12 @@ pub const Reconciler = struct {
             if (active_table >= table_budget) continue;
             table_budget -= active_table;
 
-            const partitioned = if (self.config.tenant_isolation) |p| p.tenantKeys(table.table_id) else false;
+            const partitioned = if (self.config.tenant_isolation) |p| blk: {
+                const entry = p.lookup(table.table_id) catch null;
+                // A physical partition owns its whole key space. Additional
+                // tenant edges only belong on multi-tenant ranges.
+                break :blk (entry == null or entry.?.partition == null) and p.tenantKeys(table.table_id);
+            } else false;
             const table_ranges = planning_index.rangesForTable(table.table_id);
             var planned_shards = std.math.cast(u32, table_ranges.len) orelse {
                 if (require_conclusive_scan) planning_conclusive = false;

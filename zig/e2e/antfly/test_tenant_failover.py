@@ -71,6 +71,11 @@ class TenantCluster(ThreeByThreeBackupCluster):
         return [*super()._data_command(index), "--auth", "true"]
 
 
+class PoolCluster(TenantCluster):
+    data_node_count = 6
+    repair_placements = True
+
+
 class PartitionCluster(TenantCluster):
     def __init__(self, binary, stack, *, metadata):
         self.stack = stack
@@ -139,6 +144,12 @@ def _tenant_cluster(request, monkeypatch):
     if mode in ("pgwire", "pgwire-rw"):
         cluster = PgwireBackupCluster(binary, {})
         cluster.writable = mode == "pgwire-rw"
+    elif mode == "quepaxa":
+        cluster = TenantCluster(binary, backend="quepaxa")
+    elif mode in ("pool", "quepaxa-pool"):
+        cluster = PoolCluster(
+            binary, backend="quepaxa" if mode == "quepaxa-pool" else "raft"
+        )
     elif mode in ("metadata-partition", "data-partition"):
         stack = ExitStack()
         request.addfinalizer(stack.close)
@@ -301,13 +312,20 @@ def test_tenant_quota_process_loss(tenant_cluster):
 
 
 def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant_docs"):
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    base = c.metadata_admin_urls[leader - 1]
+    if c.backend == "quepaxa":
+        # Each catalog voter can serve a linearizable status read. The
+        # public SQL endpoint belongs to a data process on this backend.
+        base = c.metadata_admin_urls[0]
+        sql_base = c.data_api_urls[0]
+    else:
+        leader = c.metadata_stable_leader_id(timeout_s=30)
+        assert leader
+        base = c.metadata_admin_urls[leader - 1]
+        sql_base = base + ANTFLY_PUBLIC_API_ROOT
 
     def ddl(statement, *params):
         response = admin.post(
-            base + ANTFLY_PUBLIC_API_ROOT + "/sql",
+            sql_base + "/sql",
             json={"statement": statement, "parameters": list(params)},
             timeout=30,
         )
@@ -366,6 +384,7 @@ def _install_document_cluster(
     *,
     documents=False,
     indexed_writes=False,
+    partition_indexes=False,
     delegated=False,
     delivery=False,
     recovery=False,
@@ -392,6 +411,9 @@ def _install_document_cluster(
             }
         },
     }
+    if partition_indexes:
+        fields = schema["document_schemas"]["row"]["schema"]["properties"]
+        fields["embedding"] = {"type": "array", "items": {"type": "number"}}
     if storage_mode == "relational":
         schema["document_schemas"]["row"]["schema"].update(
             required=[column, "label", "embedding"], additionalProperties=False
@@ -417,6 +439,28 @@ def _install_document_cluster(
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_copy", {"num_shards": 1, "schema": schema}
             )
+            if partition_indexes:
+                indexes = {
+                    "words": {"type": "full_text"},
+                    "dense": {
+                        "type": "embeddings",
+                        "field": "embedding",
+                        "coverage_policy": "strict",
+                        "distance_metric": "cosine",
+                        "dimension": 2,
+                    },
+                }
+                for name, spec in indexes.items():
+                    response = admin.post(
+                        c.data_api_urls[0] + "/tables/tenant_copy/indexes/" + name,
+                        json={"name": name, **spec},
+                        timeout=30,
+                    )
+                    assert response.ok, (
+                        name,
+                        response.status_code,
+                        response.text[:240],
+                    )
         page = 250 // rows_per_tenant
         for offset in range(0, n, page):
             grants = {}
@@ -429,7 +473,9 @@ def _install_document_cluster(
                     docs[_native_key(tenant, key)] = {
                         column: tenant,
                         "label": row_label(tenant, number),
-                        "embedding": "[1,0]",
+                        "embedding": ([1, 0] if number == 0 else [0, 1])
+                        if partition_indexes
+                        else "[1,0]",
                     }
                 grants[f"v1/{encoded}/" + _encode(b"trusted:tenant-e2e:reader")] = {
                     "enabled": True,
@@ -553,7 +599,13 @@ def _install_document_cluster(
 
 
 def _activate_tenant_tables(
-    c, tables, transaction_limits=None, *, max_concurrent_requests=8, placement=None
+    c,
+    tables,
+    transaction_limits=None,
+    *,
+    max_concurrent_requests=8,
+    placement=None,
+    gateway_writes=False,
 ):
     config = json.loads(c.config_path.read_text())
     if isinstance(c, PgwireBackupCluster):
@@ -562,8 +614,11 @@ def _activate_tenant_tables(
         config["enable_auth"] = True
     config["tenant_isolation"] = {
         "tables": tables,
-        "gateway_sql_writes": isinstance(c, PgwireBackupCluster)
-        and any(t.get("sql_set_writes") for t in tables),
+        "gateway_sql_writes": gateway_writes
+        or (
+            isinstance(c, PgwireBackupCluster)
+            and any(t.get("sql_set_writes") for t in tables)
+        ),
         "grants_table_id": c.table_ids["tenant_grants"],
         "max_concurrent_requests": max_concurrent_requests,
         "pgwire_reads": isinstance(c, PgwireBackupCluster),
@@ -592,12 +647,365 @@ def _activate_tenant_tables(
             pgwire = json.loads(path.read_text())["pgwire"]
             path.write_text(json.dumps({**config, "pgwire": pgwire}))
     for metadata in (False, True):
-        for index in range(3):
+        for index in range(len(c.metadata_procs if metadata else c.data_procs)):
             _stop(c, metadata, index)
             c.restart_crashed_node(metadata=metadata, index=index)
-            assert c.metadata_stable_leader_id(timeout_s=30)
+            if c.backend == "raft":
+                assert c.metadata_stable_leader_id(timeout_s=30)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    if c.backend == "quepaxa":
+        return c.data_api_urls
     return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
+
+
+def test_tenant_partition_round_trip(tenant_cluster):
+    """Change writers twice without changing the application's table name."""
+    c = tenant_cluster
+    endpoints = _install_document_cluster(
+        c,
+        3,
+        documents=True,
+        indexed_writes=True,
+        partition_indexes=True,
+        rows_per_tenant=129,
+    )
+    profile = json.loads(c.config_path.read_text())["tenant_isolation"]
+    root, child = profile["tables"]
+    root.update(partitioned=True)
+    child.update(
+        replica_principal="basic:tenant-worker",
+        adaptive_search=True,
+        native_text_index="words",
+        native_vector_index="dense",
+        partition={"tenant_id": "t0", "name": "tenant_copy", "mode": "dedicated"},
+    )
+    _activate_tenant_tables(c, profile["tables"], gateway_writes=True)
+    grant, sql, command = _tenant_worker(
+        c, endpoints[0], ["tenant_docs", "tenant_copy"]
+    )
+    grant()
+
+    def advance(action):
+        return command(
+            action + " TENANT REPLICA",
+            {"source": "tenant_docs", "limit": 64},
+            table="tenant_copy",
+        )["status"]
+
+    def move():
+        for _ in range(12):
+            if advance("CUTOVER") == "cutover":
+                return
+        raise AssertionError("partition did not catch up")
+
+    def write(label):
+        assert (
+            sql(
+                "UPDATE tenant_docs SET label=$1 WHERE _id=$2",
+                [label, _native_key("t0", "a")],
+            )["rows_affected"]
+            == 1
+        )
+
+    def check(label, copy):
+        for table, expected in (("tenant_docs", label), ("tenant_copy", copy)):
+            assert sql(
+                f"SELECT label FROM {table} WHERE _id=$1", [_native_key("t0", "a")]
+            )["rows"] == [[expected]]
+        for table in ("tenant_docs", "tenant_copy"):
+            r = requests.post(
+                endpoints[1] + f"/tables/{table}/query",
+                headers=_headers("t1", table),
+                json={"fields": ["label"]},
+                timeout=20,
+            )
+            if table == "tenant_copy":
+                assert r.status_code == 403
+            else:
+                assert r.ok, r.text[:200]
+                hits = r.json()["responses"][0]["hits"]["hits"]
+                assert hits
+                assert all(
+                    hit["_source"]["label"].split("/")[0] == "t1" for hit in hits
+                )
+
+    assert advance("SYNC") == "copying"
+    write("replayed")
+    move()
+    check("replayed", "replayed")
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        key = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                key: {
+                    "enabled": True,
+                    "revision": 1,
+                    "audience_id": "red",
+                    "gateway_sql_writes": True,
+                }
+            },
+        )
+    for table, expected in ((child, 403), (root, 200)):
+        headers = signed_headers(
+            "t0",
+            "tenant_docs",
+            "tenant-e2e",
+            os.environ["ANTFLY_TRUSTED_PRINCIPAL_SECRET"].encode(),
+            write=True,
+            write_table_id=table["table_id"],
+        )
+        response = requests.post(
+            endpoints[0] + "/sql",
+            headers=headers,
+            json={
+                "statement": "UPDATE tenant_docs SET label='gateway' WHERE _id=$1 RETURNING label",
+                "parameters": [_native_key("t0", "a")],
+            },
+            timeout=20,
+        )
+        assert response.status_code == expected, response.text[:240]
+    check("gateway", "gateway")
+    write("exclusive")
+    check("exclusive", "exclusive")
+
+    unavailable = []
+
+    def search(query):
+        response = requests.post(
+            endpoints[0] + "/tables/tenant_docs/query",
+            headers=_headers("t0", "tenant_docs"),
+            json={
+                "fields": ["label", "embedding"],
+                "index_stats": True,
+                "limit": 1,
+                **query,
+            },
+            timeout=20,
+        )
+        if response.status_code in (409, 503):
+            unavailable.append((response.status_code, response.text[:140]))
+            return None
+        assert response.ok, (
+            response.text[:300],
+            [
+                line[-180:]
+                for line in c.debug_logs().splitlines()
+                if "retained read rejected" in line
+            ][-2:],
+        )
+        body = response.json()
+        hits = body["responses"][0]["hits"]["hits"]
+        assert [r["_source"]["label"] for r in hits] == ["exclusive"]
+        assert body["index_stats"]["vectors"] == 129, body["index_stats"]
+        assert hits[0]["_source"]["embedding"] == [1, 0], hits
+        return body["index_stats"]["plan"]
+
+    assert (
+        wait_until(lambda: search({"full_text": "label:exclusive"}), timeout_s=15)
+        == "full_text"
+    ), (
+        unavailable[-2:],
+        [
+            line[-240:]
+            for line in c.debug_logs().splitlines()
+            if "retained read rejected" in line
+        ][-2:],
+    )
+    assert wait_until(
+        lambda: search({"vector": [1, 0], "indexed": True}) == "hbc", timeout_s=30
+    ), unavailable[-2:]
+    child["partition"].update(mode="shared", generation=2)
+    _activate_tenant_tables(c, profile["tables"])
+    check("exclusive", "exclusive")
+    assert advance("SYNC") == "copying"
+    write("back")
+    move()
+    check("back", "back")
+    write("shared")
+    check("shared", "back")
+    # Exact search on the shared table now depends on the primary array
+    # returned by the reverse copy, independent of the dedicated HBC index.
+    shared = requests.post(
+        endpoints[1] + "/tables/tenant_docs/query",
+        headers=_headers("t0", "tenant_docs"),
+        json={"vector": [1, 0], "fields": ["label", "embedding"], "limit": 1},
+        timeout=20,
+    )
+    assert shared.ok, shared.text[:200]
+    result = shared.json()["responses"][0]["hits"]["hits"][0]["_source"]
+    assert result["label"] == "shared" and result["embedding"] == [1, 0]
+    c.assert_processes_alive()
+
+
+def _quepaxa_case(mode):
+    return pytest.param(
+        mode,
+        marks=pytest.mark.skipif(
+            os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
+            reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
+def test_tenant_partition_automatic(tenant_cluster):
+    """A bounded worker promotes a busy owner and returns an idle one."""
+    c = tenant_cluster
+    base = _install_document_cluster(c, 2, documents=True, indexed_writes=True)[0]
+    tables = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    root, child = tables
+    root.update(partitioned=True)
+    child.update(
+        replica_principal="basic:tenant-worker",
+        partition={
+            "tenant_id": "t0",
+            "name": "tenant_copy",
+            "mode": "automatic",
+            "window_ms": 2500,
+            "windows": 2,
+            "cooldown_ms": 8000,
+            "promote_writes": 1,
+            "demote_writes": 0,
+        },
+    )
+    _activate_tenant_tables(
+        c,
+        tables,
+        placement={"automatic_slots": 1, "migration_interval_ms": 1000},
+    )
+    grant, sql, command = _tenant_worker(c, base, ["tenant_docs", "tenant_copy"])
+    grant()
+    command(
+        "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, 403, table="tenant_copy"
+    )
+    job = {"id": "move"}
+    command(
+        "SUBMIT TENANT JOB",
+        {**job, "task": "replicate", "source": "tenant_docs"},
+        table="tenant_copy",
+    )
+    prefix = f"c1/{root['table_id']}/t/{_encode(b't0')}/"
+
+    def control(name):
+        row = requests.get(
+            c.data_api_urls[0]
+            + "/tables/tenant_grants/documents/"
+            + (prefix + name).replace("/", "%2F"),
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=10,
+        )
+        if row.status_code == 404:
+            return {}
+        assert row.ok, row.text[:200]
+        return row.json()
+
+    def write(label):
+        sql(
+            "UPDATE tenant_docs SET label=$1 WHERE _id=$2",
+            [label, _native_key("t0", "a")],
+        )
+
+    # Stop producing new work once the durable decision has committed.
+    # The job must progress even without a client polling its status.
+    assert wait_until(lambda: control("observation"), timeout_s=45)
+    for batch in range(40):
+        if control("observation").get("moving"):
+            break
+        write(f"active{batch}")
+        time.sleep(0.8)
+    else:
+        raise AssertionError("automatic worker did not observe sustained writes")
+
+    def owner(table, epoch):
+        current = control("handoff")
+        return (
+            current.get("target") == table["table_id"] and current.get("epoch") == epoch
+        )
+
+    assert wait_until(lambda: owner(child, 1), timeout_s=60)
+    write("promoted")
+    assert sql("SELECT label FROM tenant_copy")["rows"] == [["promoted"]]
+    assert wait_until(lambda: owner(root, 2), timeout_s=60)
+    write("demoted")
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [["demoted"]]
+    assert sql("SELECT label FROM tenant_copy")["rows"] == [["promoted"]]
+    command("CANCEL TENANT JOB", job, table="tenant_copy")
+    c.assert_processes_alive()
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", ["pool", _quepaxa_case("quepaxa-pool")], indirect=True
+)
+def test_tenant_partition_pool(tenant_cluster):
+    """Reconcile six data processes into two disjoint groups before moving."""
+    c = tenant_cluster
+    base = _install_document_cluster(c, 2, documents=True, indexed_writes=True)[0]
+    config = json.loads(c.config_path.read_text())
+    config.update(
+        disable_shard_alloc=False, min_shard_size_bytes=1, shard_cooldown_millis=1000
+    )
+    c.config_path.write_text(json.dumps(config))
+    tables = config["tenant_isolation"]["tables"]
+    root, child = tables
+    root.update(partitioned=True)
+    child.update(
+        replica_principal="basic:tenant-worker",
+        partition={
+            "tenant_id": "t0",
+            "name": "tenant_copy",
+            "mode": "dedicated",
+            "isolate": True,
+        },
+    )
+    pool = [7, 8, 9]
+    rule = {"tenant_id": "t0", "consensus_groups": "partition", "node_ids": pool}
+    _activate_tenant_tables(c, tables, placement={"overrides": [rule]})
+
+    def converged():
+        return c.fully_replicated_topology(
+            "tenant_copy", shard_count=1, node_ids=pool
+        ) and all(
+            c.fully_replicated_topology(name, shard_count=1)
+            for name in ("tenant_grants", "tenant_docs")
+        )
+
+    assert wait_until(converged, timeout_s=180, interval_s=0.5), [
+        (intent["record"]["group_id"], intent["peer_node_ids"])
+        for snapshot in c.last_metadata_snapshots[:1]
+        if snapshot
+        for intent in snapshot["placement_intents"]
+    ]
+    grant, sql, command = _tenant_worker(c, base, ["tenant_docs", "tenant_copy"])
+    grant()
+    assert sql("SELECT label FROM tenant_copy")["rows"] == []
+    sql(
+        "UPDATE tenant_docs SET label=$1 WHERE _id=$2",
+        ["before", _native_key("t0", "a")],
+    )
+    for _ in range(6):
+        if (
+            command(
+                "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, table="tenant_copy"
+            )["status"]
+            == "cutover"
+        ):
+            break
+    else:
+        raise AssertionError("dedicated pool did not accept the tenant")
+    assert sql("SELECT label FROM tenant_copy")["rows"] == [["before"]]
+    sql(
+        "UPDATE tenant_docs SET label=$1 WHERE _id=$2",
+        ["isolated", _native_key("t0", "a")],
+    )
+    assert sql("SELECT label FROM tenant_copy")["rows"] == [["isolated"]]
+    assert converged()
+    c.assert_processes_alive()
 
 
 def test_tenant_dedicated_range_round_trip(tenant_cluster):
@@ -1117,7 +1525,9 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         # Data and metadata listeners have independent local account stores.
-        ingresses = [c.metadata_admin_urls[0]]
+        ingresses = [
+            c.data_urls[0] if c.backend == "quepaxa" else c.metadata_admin_urls[0]
+        ]
         if isinstance(c, PgwireBackupCluster) or getattr(c, "tools", False):
             ingresses.append(c.data_urls[0])
         for ingress in ingresses:

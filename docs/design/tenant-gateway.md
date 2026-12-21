@@ -71,6 +71,14 @@ revision and a lifetime of one second to five minutes. It signs a user
 assertion for the antfly:tenant audience. The returned value goes in
 X-Antfly-Trusted-Principal. A single optional SQL mutation target needs its
 readable name and trusted physical ID, profile approval and grant permission.
+For a [partitioned table](tenant-placement.md#online-owner-changes), issue
+only the logical name and its original table ID. Keep the destination
+name out of tenant memberships. Antfly checks the active owner record,
+the destination name and ID, both policy publications and the schema
+before projecting this grant. Write proofs name only the current physical
+table. A token naming the copy's ID cannot write through the logical name.
+Keep partition bindings in membership fingerprints. Treat changes to
+mode, generation, thresholds and resource isolation as placement rollouts.
 The server applies each relation's policy and checks the grant before
 releasing results. See [gateway SQL writes](../reference/auth.md#gateway-sql-writes)
 for the supported statements. Reject any extra restrictions the gateway

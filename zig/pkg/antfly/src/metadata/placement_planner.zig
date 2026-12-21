@@ -192,7 +192,11 @@ pub const PlacementPlanner = struct {
 
             var candidate_node_ids = all_nodes;
             if (placements.reserved.count() != 0) {
-                const pool = if (self.tenant_profile.?.tenantKeys(range.table_id)) placements.pool(range.start_key, range.end_key orelse "") else &.{};
+                const profile = self.tenant_profile.?;
+                const entry = profile.lookup(range.table_id) catch null;
+                const pool = if (entry != null and entry.?.partition != null)
+                    profile.placement.forTenant(entry.?.partition.?.tenant_id).node_ids
+                else if (profile.tenantKeys(range.table_id)) placements.pool(range.start_key, range.end_key orelse "") else &.{};
                 subset.clearRetainingCapacity();
                 for (all_nodes) |node| {
                     if (placements.allows(pool, node)) try subset.append(self.alloc, node);
@@ -1780,4 +1784,22 @@ test "placement planner reserves tenant pools and never silently reduces replica
         try std.testing.expectEqual(701, item.record.group_id);
         try std.testing.expect(containsNode(item.peer_node_ids, 1) and containsNode(item.peer_node_ids, 2) and containsNode(item.peer_node_ids, 3));
     }
+
+    // A separately published physical partition owns the entire keyspace,
+    // including both unbounded edges and the native engine's auxiliary data.
+    try manager.upsertTable(.{ .table_id = 9, .name = "dedicated", .desired_replica_count = 2 });
+    try manager.upsertRange(.{ .group_id = 901, .table_id = 9, .start_key = "" });
+    planner.tenant_profile.?.tables = &.{.{
+        .table_id = 9,
+        .partition = .{ .tenant_id = "a", .name = "dedicated", .mode = .dedicated },
+    }};
+    const isolated = try planner.planAllIntents(&manager, &.{ 1, 2, 3, 4, 5 });
+    defer planner.freeIntents(a, isolated);
+    var replicas: usize = 0;
+    for (isolated) |item| {
+        const own = item.record.group_id == 901;
+        if (own) replicas += 1;
+        try std.testing.expectEqual(own, item.record.local_node_id == 3 or item.record.local_node_id == 4);
+    }
+    try std.testing.expectEqual(2, replicas);
 }

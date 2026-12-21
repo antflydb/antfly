@@ -55467,7 +55467,9 @@ pub const RaftApplyStore = struct {
         } else genesis.value;
         if (current.members.len != 3) return null;
 
-        const pool = if (std.mem.indexOfScalar(u64, query.keyed_tables, range.table_id) != null)
+        const pool = for (query.dedicated) |target| {
+            if (target.table_id == range.table_id) break query.pools[target.pool_index].node_ids;
+        } else if (std.mem.indexOfScalar(u64, query.keyed_tables, range.table_id) != null)
             placement.pool(range.start_key, range.end_key orelse "")
         else
             &.{};
@@ -55602,13 +55604,14 @@ pub const RaftApplyStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const rows = try self.store.scanPrefixPage(a, prefix, query.after, 64);
-        if (query.pools.len > 4096 or query.keyed_tables.len > 4096) return error.InvalidSuccessorPlan;
+        if (query.pools.len > 4096 or query.keyed_tables.len +| query.dedicated.len > 4096) return error.InvalidSuccessorPlan;
+        for (query.dedicated) |target| if (target.table_id == 0 or target.pool_index >= query.pools.len) return error.InvalidSuccessorPlan;
         const rules = try a.alloc(TenantPlacement.Rule, query.pools.len);
         for (rules, query.pools) |*rule, pool| {
-            rule.* = .{ .tenant_id = pool.tenant_id, .node_ids = pool.node_ids, .consensus_groups = .dedicated };
+            rule.* = .{ .tenant_id = pool.tenant_id, .node_ids = pool.node_ids, .consensus_groups = if (pool.partition_only) .partition else .dedicated };
         }
         const policy = TenantPlacement.Policy{ .overrides = rules };
-        try policy.validate(query.keyed_tables.len != 0);
+        try policy.validate(query.keyed_tables.len != 0 or query.dedicated.len != 0);
         var placement = try TenantPlacement.Plan.init(a, policy);
         defer placement.deinit(a);
         var txn = try self.store.beginReadTxn();

@@ -883,6 +883,9 @@ before key encoding. Omitted tenants retain the normal defaults.
   Enable allocation, and enable online merges for QuePaxa demotion.
   An active or pending row policy pins the owner set. If a requested
   boundary is missing, the planner defers the change on that table.
+  Choose `partition` with at least three exclusive data nodes for a
+  whole physical table enrolled below. This reserves nodes without
+  creating tenant-prefix boundaries.
 * `staging_table_ids` is an optional list beside `overrides`. Use it
   to prepare unserved tenant-keyed destinations before installing policy.
   Each physical ID must be unique and distinct from the grants table and
@@ -914,6 +917,92 @@ The optional `revision` is a 64-character lowercase hexadecimal string
 for rollout acknowledgement. See the
 [placement design](../design/tenant-placement.md) for transition checks
 and the limits of physical isolation.
+
+### Moving a tenant between protected tables
+
+Use two durable, tenant-keyed document tables in `default.public`.
+Create and publish the destination first. Match the source schema and
+tenant column and install the same restrictive boundary with unconditional
+PUBLIC access for all commands. Both tables need their own serving pins,
+`document_api`, `document_writes`, `tenant_keys` and `durable_changes`.
+Leave `sql_transactions` and `restore_rows` off. Enable the same SQL write
+options on both for applications using SQL. Enable `server_jobs` on the
+destination for automatic moves.
+
+Set `partitioned: true` on the original serving entry. Add these fields
+to the destination entry, replacing the example source ID and names.
+
+```json
+{
+  "replica_source": 42,
+  "replica_principal": "basic:tenant-worker",
+  "partition": {
+    "tenant_id": "store-7",
+    "name": "documents_store_7",
+    "generation": 1,
+    "mode": "automatic",
+    "promote_writes": 1000,
+    "demote_writes": 50,
+    "window_ms": 60000,
+    "windows": 3,
+    "cooldown_ms": 900000
+  }
+}
+```
+
+Grant this local worker read and write access to both tables and an
+active grant for that tenant. Deploy to every participant before starting
+the worker. For `automatic`, set `placement.automatic_slots` to at least
+the number of enrolled automatic pairs. It defaults to zero.
+`placement.migration_interval_ms` defaults to 60000 and must be at least
+1000. As the worker, execute `SUBMIT TENANT JOB $1 ON $2` with
+`{"id":"move7","task":"replicate","source":"documents"}` and
+`"documents_store_7"`. One continuous job handles both directions. Cancel
+it by ID on the same destination. Manual `CUTOVER TENANT REPLICA` cannot
+override an automatic decision.
+
+For explicit placement set `mode` to `dedicated` or `shared`. Increment
+`generation` on every change to the partition rule. Keep the same job,
+or advance manually with `SYNC TENANT REPLICA` and repeat
+`CUTOVER TENANT REPLICA` until the response says `cutover`. Use the
+original source and destination arguments in either direction. The
+application continues using `documents`. The SQL gateway signs its
+original ID. Local users require permissions on both relations when
+routed. Only the named worker may address the copy directly.
+
+For separate native engines, create the desired indexes on the destination
+before publication. Configure its own `search_index`, `adaptive_search`,
+`native_text_index` and `native_vector_index` as needed. Use a full
+document text index and a direct array of cosine vectors. For example,
+create these named indexes on the empty table.
+
+```json
+{
+  "words": {"type": "full_text"},
+  "dense": {
+    "type": "embeddings",
+    "field": "embedding",
+    "dimension": 2,
+    "distance_metric": "cosine",
+    "coverage_policy": "strict"
+  }
+}
+```
+
+Supply the dense values in the document's `embedding` array. Strict
+coverage with a field and declared dimension selects direct storage when
+no generator, external vector source, template or chunker is specified.
+This stores the array in the primary document as well as the HBC index.
+Budget for both copies. SQL updates, reverse transfers and exact scoring
+use the primary array even while the index is rebuilding.
+For a text query, use a field-qualified expression such as
+`{"full_text":"label:exclusive"}`. A projected field-only text index
+cannot establish complete primary document coverage.
+
+For dedicated data processes set `isolate: true` inside `partition` and supply a
+`consensus_groups: partition` override with at least three exclusive
+`node_ids`. See [placement and capacity](../design/tenant-placement.md#online-owner-changes)
+for rollout, resource requirements and rollback.
 
 ### Exporting a tenant snapshot
 
@@ -1424,6 +1513,10 @@ The tenant column and names starting with `_` are reserved. A trap or
 invalid patch fails the job without applying any patches.
 
 ### Replicating one tenant
+
+These instructions describe a one-way replica. For reversible placement
+under a stable application table name, follow
+[Moving a tenant between protected tables](#moving-a-tenant-between-protected-tables).
 
 Use two compatible managed document tables with `durable_changes`,
 identical tenant columns and key encoding. Set `replica_source` on the

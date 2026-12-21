@@ -2263,7 +2263,7 @@ pub const AuthenticatedIdentity = struct {
         expires: i64,
         write_table: ?u64 = null,
         // Set only on the request's credential after checking the live grant.
-        write_admitted: bool = false,
+        admitted_table: ?u64 = null,
     } = null,
     tenant_session: []u8 = &.{},
 
@@ -10143,7 +10143,7 @@ pub const ApiHttpServer = struct {
                 .ordinary => false,
             };
             const write = permission == .write and mutation_phase and
-                gateway.write_admitted and gateway.write_table == scope.table_id and identity.tenant_session.len != 0 and
+                gateway.admitted_table == scope.table_id and identity.tenant_session.len != 0 and
                 (if (self.tenantProfile()) |profile| profile.gateway_sql_writes else false) and
                 try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read);
             if ((!read and !write) or

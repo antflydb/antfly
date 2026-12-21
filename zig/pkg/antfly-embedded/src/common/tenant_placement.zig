@@ -19,7 +19,99 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 pub const Indexes = enum { adaptive, shared, dedicated };
-pub const Groups = enum { shared, dedicated, coalesce };
+pub const Groups = enum { shared, dedicated, coalesce, partition };
+
+/// A provisioned, protected physical table with its own native engines.
+/// Only deployment configuration can enroll a target. No request allocates
+/// a group or selects a destination name.
+pub const Partition = struct {
+    tenant_id: S,
+    name: S,
+    mode: enum { shared, dedicated, automatic },
+    generation: u64 = 1,
+    /// Reserved data processes. Enforced by the deployment controller.
+    isolate: bool = false,
+    promote_writes: u32 = 1000,
+    demote_writes: u32 = 50,
+    window_ms: u32 = 60000,
+    windows: u8 = 3,
+    cooldown_ms: u32 = 900000,
+
+    pub fn validate(self: Partition) !void {
+        if (self.tenant_id.len == 0 or self.tenant_id.len > 256 or std.mem.indexOfScalar(u8, self.tenant_id, 0) != null or
+            !std.unicode.utf8ValidateSlice(self.tenant_id) or self.name.len == 0 or self.name.len > 63 or
+            self.generation == 0 or self.promote_writes <= self.demote_writes or self.window_ms < 1000 or self.windows < 2 or
+            self.cooldown_ms < self.window_ms) return error.InvalidConfig;
+        for (self.name, 0..) |c, i| if (c != '_' and !std.ascii.isLower(c) and !(i > 0 and std.ascii.isDigit(c))) return error.InvalidConfig;
+    }
+};
+
+pub const Owner = struct {
+    target: u64,
+    partition: u64,
+    epoch: u64,
+    moved_ms: u64,
+
+    pub fn dedicated(self: Owner, root: u64, candidate: u64) !bool {
+        if (self.partition != candidate or root == candidate or (self.target != candidate and self.target != root) or
+            (self.epoch == 0 and (self.target != root or self.moved_ms != 0))) return error.Forbidden;
+        return self.target == candidate;
+    }
+};
+
+/// A single durable record per configured pair, advanced with a CAS.
+/// Count committed change batches on the current owner. A stale, skipped
+/// or backwards sample cannot contribute to a consecutive streak.
+pub const Observation = struct {
+    epoch: u64,
+    generation: u64,
+    at_ms: u64,
+    sequence: u64,
+    streak: u8 = 0,
+    moving: bool = false,
+
+    pub fn sample(self: Observation, p: Partition, owner: Owner, sequence: u64, now: u64) !Observation {
+        const reset: Observation = .{ .epoch = owner.epoch, .generation = p.generation, .at_ms = now, .sequence = sequence };
+        if (self.epoch != owner.epoch or self.generation != p.generation) return reset;
+        if (sequence < self.sequence) return error.VersionConflict;
+        if (self.moving or now -| self.at_ms < p.window_ms) return self;
+        if (now - self.at_ms >= @as(u64, p.window_ms) * 2 or (owner.epoch != 0 and now -| owner.moved_ms < p.cooldown_ms)) return reset;
+        const work = @as(u128, sequence - self.sequence) * p.window_ms;
+        const duration: u128 = now - self.at_ms;
+        const trigger = if (owner.target == owner.partition) work <= duration * p.demote_writes else work >= duration * p.promote_writes;
+        var next = reset;
+        if (trigger) {
+            next.streak = self.streak +| 1;
+            next.moving = next.streak >= p.windows;
+        }
+        return next;
+    }
+};
+
+test "move decisions need consecutive measured windows and expire across owners and profiles" {
+    var p = Partition{ .tenant_id = "a", .name = "copy", .mode = .automatic, .promote_writes = 10, .demote_writes = 1, .windows = 2, .window_ms = 1000, .cooldown_ms = 3000 };
+    var owner = Owner{ .target = 7, .partition = 9, .epoch = 0, .moved_ms = 0 };
+    var s = Observation{ .epoch = 0, .generation = 1, .at_ms = 0, .sequence = 0 };
+    s = try s.sample(p, owner, 11, 1000);
+    try std.testing.expectEqual(1, s.streak);
+    try std.testing.expectError(error.VersionConflict, s.sample(p, owner, 10, 2000));
+    try std.testing.expectEqual(s, try s.sample(p, owner, 99, 900));
+    s = try s.sample(p, owner, 400, 3000);
+    try std.testing.expectEqual(0, s.streak);
+    s = try s.sample(p, owner, 411, 4100);
+    s = try s.sample(p, owner, 421, 5100);
+    try std.testing.expect(s.moving);
+    owner = .{ .target = 9, .partition = 9, .epoch = 1, .moved_ms = 5100 };
+    s = try s.sample(p, owner, 1, 5100);
+    s = try s.sample(p, owner, 1, 6500);
+    try std.testing.expectEqual(0, s.streak);
+    s = try s.sample(p, owner, 1, 8100);
+    s = try s.sample(p, owner, 1, 9100);
+    try std.testing.expect(s.moving);
+    p.generation += 1;
+    try std.testing.expect(!(try s.sample(p, owner, 1, 9500)).moving);
+    try std.testing.expectError(error.Forbidden, owner.dedicated(7, 8));
+}
 
 pub const Limits = struct {
     concurrency: ?u16 = null,
@@ -71,6 +163,10 @@ pub const Rule = struct {
 };
 
 pub const Policy = struct {
+    // The inventory bounds cost. All automatic workers in a cluster
+    // share a durable start-rate limit, independent of ingress count.
+    automatic_slots: u16 = 0,
+    migration_interval_ms: u32 = 60000,
     /// Unserved destinations only. Classification for layout cannot
     /// substitute for admitting the table through the policy registry.
     staging_table_ids: []const u64 = &.{},
@@ -96,7 +192,10 @@ pub const Policy = struct {
                 (try tenants.getOrPut(a, id)).found_existing) return error.InvalidConfig;
             try rule.limits.validate();
             if (rule.consensus_groups != .shared and !tenant_keys) return error.InvalidConfig;
-            if (rule.node_ids.len > 256 or (rule.node_ids.len != 0 and rule.consensus_groups != .dedicated)) return error.InvalidConfig;
+            // A whole-table handoff requires at least three healthy voters,
+            // independently of the optional host isolation contract.
+            if (rule.consensus_groups == .partition and rule.node_ids.len < 3) return error.InvalidConfig;
+            if (rule.node_ids.len > 256 or (rule.node_ids.len != 0 and rule.consensus_groups != .dedicated and rule.consensus_groups != .partition)) return error.InvalidConfig;
             for (rule.node_ids) |node| {
                 if (node == 0 or (try nodes.getOrPut(a, node)).found_existing) return error.InvalidConfig;
             }
@@ -120,7 +219,7 @@ pub const Policy = struct {
         std.mem.sort(Rule, rules, {}, Rule.before);
         const staging = try a.dupe(u64, self.staging_table_ids);
         errdefer a.free(staging);
-        return .{ .overrides = rules, .staging_table_ids = staging, .shared_slots = self.shared_slots, .revision = if (self.revision) |r| try a.dupe(u8, r) else null };
+        return .{ .automatic_slots = self.automatic_slots, .migration_interval_ms = self.migration_interval_ms, .overrides = rules, .staging_table_ids = staging, .shared_slots = self.shared_slots, .revision = if (self.revision) |r| try a.dupe(u8, r) else null };
     }
     pub fn deinit(self: Policy, a: A) void {
         a.free(self.staging_table_ids);
@@ -174,6 +273,7 @@ pub const Plan = struct {
         for (policy.overrides) |rule| {
             if (rule.consensus_groups == .shared) continue;
             for (rule.node_ids) |id| try result.reserved.put(a, id, {});
+            if (rule.consensus_groups == .partition) continue;
             const codec = std.base64.url_safe_no_pad.Encoder;
             const n = codec.calcSize(rule.tenant_id.len);
             const start = try a.alloc(u8, n + 3);

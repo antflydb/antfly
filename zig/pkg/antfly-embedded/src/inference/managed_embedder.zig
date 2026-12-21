@@ -3547,7 +3547,13 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
         break :blk try stringifyManagedEmbedderConfigAlloc(alloc, embedder_cfg, embedder, semantic_producer_json, options.inference_api_url, options.inference_api_key);
     } else null;
     defer if (embedder_json) |raw| alloc.free(raw);
-    if (!external and embedder_json == null and chunker_json == null and !artifact_backed) return error.InvalidCreateTableRequest;
+    // A strict, explicitly dimensioned array of primary values needs no
+    // producer. Keep external submissions and generated artifacts on their
+    // original paths. Never synthesize an embedding name for direct fields.
+    const direct = !external and embedder_json == null and chunker_json == null and !artifact_backed;
+    if (direct and (field_name == null or field_name.?.len == 0 or template_value != null or
+        cfg.coverage_policy != .strict or leann_algorithm or root.get("generator") != null or cfg.publication_policy != null))
+        return error.InvalidCreateTableRequest;
 
     const dims = if (embedder_value) |embedder|
         try resolveEmbeddingDimensionsForManagedConfig(alloc, index_name, cfg, embedder, options)
@@ -3564,6 +3570,14 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
     try out.appendSlice(alloc, dims_json);
     try out.appendSlice(alloc, ",\"metric\":");
     try appendJsonString(alloc, &out, metric);
+    if (direct) {
+        // SQL preimages, change replay and exact tenant reranking read
+        // the authored array independently of the HBC generation.
+        try out.appendSlice(alloc, ",\"retain_primary_field\":true");
+        try appendCoveragePolicyIfPresent(alloc, &out, cfg.coverage_policy);
+        try out.append(alloc, '}');
+        return try out.toOwnedSlice(alloc);
+    }
     // Dropping stored vectors relies on re-embedding candidates from the
     // document's own field or template (re-chunked the way the producer
     // chunks it), so it needs the index's embedder: no external vectors or
@@ -9907,6 +9921,21 @@ test "managed embedder rejects invalid execution batch policy" {
     defer parsed.deinit();
 
     try std.testing.expectError(error.InvalidCreateTableRequest, translateEmbeddingsIndexConfigJsonWithOptions(std.testing.allocator, "semantic_idx", parsed.value, .{ .antfly_provider = local.provider() }));
+}
+
+test "managed embedder translates explicit strict direct vectors without a producer" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"type":"embeddings","field":"embedding","dimension":2,"distance_metric":"cosine","coverage_policy":"strict"}
+    , .{});
+    defer parsed.deinit();
+    const raw = try translateEmbeddingsIndexConfigJson(a, "dense", parsed.value);
+    defer a.free(raw);
+    try std.testing.expectEqualStrings(
+        \\{"field":"embedding","dims":2,"metric":"cosine","retain_primary_field":true,"coverage_policy":"strict"}
+    , raw);
+    _ = parsed.value.object.orderedRemove("coverage_policy");
+    try std.testing.expectError(error.InvalidCreateTableRequest, translateEmbeddingsIndexConfigJson(a, "dense", parsed.value));
 }
 
 test "managed embedder preserves coverage policy in storage config" {

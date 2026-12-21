@@ -203,6 +203,7 @@ pub const State = struct {
         const grants = @import("tenant_grant.zig");
         const control = try grants.controlTable(a, x.server, x.context, x.server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
         var tx = try docs.Control.init(x);
+        try tx.pinOwners(a, self.cuts, control, null);
         for (self.sources.values()) |source| try tx.pin(a, source);
         const Request = local.api_distributed_txn_contract.TableCommitRequest;
         var target: Request = .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
@@ -301,6 +302,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     if (req.attempt) |attempt| {
         if (state.committed == null) {
             var tx = try docs.Control.init(x);
+            try tx.pinOwners(x.a, cuts, state.stream.?.name, null);
             try tx.pin(x.a, state.stream.?);
             for (state.sources.values()) |src| try tx.pin(x.a, src);
             try attempt.done(state.access, &tx, 0);

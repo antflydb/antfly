@@ -171,6 +171,10 @@ pub const Profile = struct {
         restore_rows: bool = false,
         native_jobs: bool = false,
         replica_source: ?u64 = null,
+        /// Opt the logical source into durable routing. A missing physical
+        /// partition may never cause a sealed source to serve stale data.
+        partitioned: bool = false,
+        partition: ?placement_types.Partition = null,
         /// A local credential selected by the operator for this source/destination pair.
         replica_principal: ?[]const u8 = null,
         durable_changes: bool = false,
@@ -207,6 +211,12 @@ pub const Profile = struct {
             if (t.tenant_keys) break true;
         } else false);
         for (self.placement.overrides) |r| {
+            if (r.consensus_groups == .partition) {
+                for (self.tables) |t| {
+                    const part = t.partition orelse continue;
+                    if (std.mem.eql(u8, part.tenant_id, r.tenant_id)) break;
+                } else return error.InvalidConfig;
+            }
             if (r.limits.reserved_slots != 0 and (self.placement.shared_slots == null or
                 r.limits.reserved_slots > (r.limits.concurrency orelse self.max_concurrent_requests))) return error.InvalidConfig;
         }
@@ -226,6 +236,8 @@ pub const Profile = struct {
                 if (r.limits.cluster_concurrency != null or r.limits.requests_per_minute != null) return error.InvalidConfig;
             }
         }
+        if (self.placement.automatic_slots > 4096 or self.placement.migration_interval_ms < 1000) return error.InvalidConfig;
+        var automatic: usize = 0;
         for (self.tables, 0..) |entry, i| {
             if (entry.table_id == 0 or entry.table_id == self.grants_table_id) return error.InvalidConfig;
             if (entry.tenant_column.len == 0 or entry.tenant_column.len > 63) return error.InvalidConfig;
@@ -247,8 +259,29 @@ pub const Profile = struct {
                 if (entry.replica_source == null or principal.len > 256 or std.mem.indexOfScalar(u8, principal, 0) != null) return error.InvalidConfig;
                 if (!((std.mem.startsWith(u8, principal, "basic:") and principal.len > 6) or (std.mem.startsWith(u8, principal, "api-key:") and principal.len > 8))) return error.InvalidConfig;
             }
+            if (entry.partitioned and (!entry.durable_changes or entry.replica_source != null or entry.sql_transactions or entry.restore_rows)) return error.InvalidConfig;
+            if (entry.partition) |partition| {
+                try partition.validate();
+                if (partition.isolate) {
+                    // Validation also runs on raw (unsorted) user input.
+                    for (self.placement.overrides) |r| {
+                        if (r.consensus_groups == .partition and r.node_ids.len >= 3 and std.mem.eql(u8, r.tenant_id, partition.tenant_id)) break;
+                    } else return error.InvalidConfig;
+                }
+                if (entry.replica_source == null or entry.replica_principal == null or entry.sql_transactions) return error.InvalidConfig;
+                if (partition.mode == .automatic) {
+                    if (!entry.server_jobs) return error.InvalidConfig;
+                    automatic += 1;
+                    if (automatic > self.placement.automatic_slots) return error.InvalidConfig;
+                }
+                for (self.tables[0..i]) |other| if (other.partition) |prior| {
+                    if (std.mem.eql(u8, prior.name, partition.name) or
+                        (entry.replica_source == other.replica_source and std.mem.eql(u8, prior.tenant_id, partition.tenant_id))) return error.InvalidConfig;
+                };
+            }
             if (entry.replica_source) |source| {
                 const origin = self.lookup(source) catch return error.InvalidConfig;
+                if (origin.partitioned != (entry.partition != null)) return error.InvalidConfig;
                 if (source == entry.table_id or !entry.durable_changes or !origin.durable_changes or origin.replica_source != null or
                     !std.mem.eql(u8, entry.tenant_column, origin.tenant_column)) return error.InvalidConfig;
             }
@@ -273,6 +306,15 @@ pub const Profile = struct {
         var copied: usize = 0;
         errdefer freeStrings(owned[0..copied], a);
         for (owned) |*item| {
+            if (item.partition) |*partition| {
+                partition.name = try a.dupe(u8, partition.name);
+                errdefer a.free(partition.name);
+                partition.tenant_id = try a.dupe(u8, partition.tenant_id);
+            }
+            errdefer if (item.partition) |partition| {
+                a.free(partition.name);
+                a.free(partition.tenant_id);
+            };
             item.tenant_column = try a.dupe(u8, item.tenant_column);
             errdefer a.free(item.tenant_column);
             if (item.replica_principal) |principal| item.replica_principal = try a.dupe(u8, principal);
@@ -288,6 +330,10 @@ pub const Profile = struct {
 
     fn freeStrings(tables: []const Table, a: Allocator) void {
         for (tables) |item| {
+            if (item.partition) |partition| {
+                a.free(partition.name);
+                a.free(partition.tenant_id);
+            }
             a.free(item.tenant_column);
             if (item.replica_principal) |principal| a.free(principal);
             if (item.native_text_index) |index| a.free(index);
@@ -324,6 +370,13 @@ pub const Profile = struct {
     pub fn lookup(self: Profile, id: u64) !Table {
         for (self.tables) |entry| if (entry.table_id == id) return entry;
         return error.Forbidden;
+    }
+
+    pub fn partitionFor(self: Profile, root: u64, tenant: []const u8) ?Table {
+        for (self.tables) |entry| if (entry.replica_source == root) {
+            if (entry.partition) |p| if (std.mem.eql(u8, p.tenant_id, tenant)) return entry;
+        };
+        return null;
     }
 };
 
@@ -638,11 +691,45 @@ test "tenant transaction admission preserves defaults and bounds custom fanout" 
     }
 }
 
+test "physical partitions require a unique source, a worker and bounded capacity" {
+    var root = Profile.Table{ .table_id = 1, .policy_generation = 1, .catalog_epoch = 1, .tenant_keys = true, .document_api = true, .document_writes = true, .durable_changes = true, .partitioned = true };
+    var child = root;
+    child.table_id = 2;
+    child.partitioned = false;
+    child.replica_source = 1;
+    child.partition = .{ .tenant_id = "a", .name = "private_docs", .mode = .automatic };
+    child.server_jobs = true;
+    var tables = [_]Profile.Table{ root, child, child };
+    var profile = Profile{ .grants_table_id = 5, .tables = tables[0..2] };
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    tables[1].replica_principal = "basic:copier";
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.placement.automatic_slots = 1;
+    try profile.validate();
+    profile.placement.overrides = &.{.{ .tenant_id = "a", .consensus_groups = .partition, .node_ids = &.{ 3, 4 } }};
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.placement.overrides = &.{};
+    tables[1].partition.?.isolate = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.placement.overrides = &.{.{ .tenant_id = "a", .consensus_groups = .partition, .node_ids = &.{ 3, 4, 5 } }};
+    try profile.validate();
+    tables[2] = tables[1];
+    tables[2].table_id = 3;
+    tables[2].partition.?.name = "second";
+    profile.tables = &tables;
+    profile.placement.automatic_slots = 2;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.tables = tables[0..2];
+    root.partitioned = false;
+    tables[0] = root;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+}
+
 test "tenant placement copies every owned field and preserves existing execution ceilings" {
     const Runner = struct {
         fn run(a: Allocator) !void {
             var profile = Profile{
-                .tables = &.{.{ .table_id = 1, .native_vector_index = "dense", .native_text_index = "words", .replica_principal = "reader" }},
+                .tables = &.{.{ .table_id = 1, .native_vector_index = "dense", .native_text_index = "words", .replica_principal = "reader", .partition = .{ .tenant_id = "a", .name = "copy", .mode = .dedicated } }},
                 .placement = .{ .staging_table_ids = &.{55}, .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .overrides = &.{
                     .{ .tenant_id = "z", .limits = .{ .concurrency = 2 } },
                     .{ .tenant_id = "a", .consensus_groups = .dedicated, .node_ids = &.{ 1, 2, 3 } },

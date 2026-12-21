@@ -668,9 +668,10 @@ pub const Adapter = struct {
     /// arena belongs to the HTTP operation, never to the plan cache.
     pub const TenantPolicies = struct {
         const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
-        const Cut = struct { generation: u64, epoch: u64, schema: u32, whole_tenant: bool = false };
+        const Cut = struct { generation: u64, epoch: u64, schema: u32, whole_tenant: bool = false, portable: bool = false };
         allocator: std.mem.Allocator,
         cuts: std.AutoHashMapUnmanaged(u64, Cut) = .empty,
+        owners: std.AutoHashMapUnmanaged(u64, @import("tenant_routing.zig").Pin) = .empty,
 
         pub fn record(self: *TenantPolicies, id: u64, observed: Cut) !void {
             const entry = try self.cuts.getOrPut(self.allocator, id);
@@ -679,6 +680,8 @@ pub const Adapter = struct {
         }
 
         pub fn validate(self: *TenantPolicies, root: *Adapter) !void {
+            var pins = self.owners.valueIterator();
+            while (pins.next()) |pin| try pin.validate(self.allocator, root);
             var internal = root.context;
             internal.row_policy_install_authority = true;
             var it = self.cuts.iterator();
@@ -697,6 +700,9 @@ pub const Adapter = struct {
     };
     /// Set exclusively by the fixed retrieval projection in the HTTP worker.
     tenant_retrieval: bool = false,
+    binding_partition: ?u64 = null,
+    partition_resource: ?[]const u8 = null,
+    copying_root: ?u64 = null,
     tenant_index_table: ?u64 = null,
     tenant_policies: ?*TenantPolicies = null,
     tenant_commit: ?*@import("tenant_block.zig").Commit = null,
@@ -1835,6 +1841,21 @@ pub const Adapter = struct {
         return table;
     }
 
+    // A signed gateway grant identifies one logical relation. Project it
+    // only while resolving the operator-pinned name, then check its ID
+    // before installing any physical alias. Local users need both grants.
+    fn resourceForBinding(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, id: ?u64) ![]const u8 {
+        if (self.partition_resource) |logical| {
+            const expected = self.binding_partition orelse return error.Forbidden;
+            const entry = try self.server.tenantProfile().?.lookup(expected);
+            const part = entry.partition orelse return error.Forbidden;
+            if ((id != null and id != expected) or !std.mem.eql(u8, target.database, "default") or
+                !std.mem.eql(u8, target.namespace, "public") or !std.mem.eql(u8, target.table, part.name)) return error.Forbidden;
+            return logical;
+        }
+        return try target.resourceNameAlloc(alloc);
+    }
+
     /// Bind unique targets in one metadata epoch. Admission checks every logical
     /// target before projecting its physical permission alias.
     pub fn resolveMany(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, action: catalog.Action) ![]catalog.Table {
@@ -1842,7 +1863,7 @@ pub const Adapter = struct {
         const sql_principal = try access.principal(self);
         for (targets) |target| {
             try target.validate();
-            const logical = try target.resourceNameAlloc(alloc);
+            const logical = try self.resourceForBinding(alloc, target, null);
             const permission: @import("../../../usermgr/mod.zig").PermissionType = switch (action) {
                 .read => .read,
                 .write, .read_write => .write,
@@ -1875,7 +1896,7 @@ pub const Adapter = struct {
                 self.missing_target_epoch = snapshot.source_epoch;
                 return error.TableNotFound;
             };
-            const logical = try target.resourceNameAlloc(alloc);
+            const logical = try self.resourceForBinding(alloc, target, table.table_id);
             const native_rights = @import("authorization_runtime.zig").admittedNativeRights(self.identity.*, logical);
             const privileges = @import("antfly_local_sources").system_catalog_privileges.Access;
             const granted = table.sql_access;
@@ -2108,24 +2129,29 @@ pub const Adapter = struct {
         var boundary = false;
         var allows_all = false;
         var filtered = false;
+        var portable = true;
         for (snapshot.records) |record| {
             if (record.table_id != table.id) return error.Forbidden;
             if (record.isTenantBoundaryOn(ordinal, table.storage_mode == .document, classification.tenant_column)) {
                 boundary = true;
                 continue;
             }
+            const fence = @import("../catalog/tenant_fence.zig");
+            if (!record.permissive or record.roles.len != 1 or !std.mem.eql(u8, record.roles[0], "PUBLIC") or
+                !record.commands.select or !record.commands.insert or !record.commands.update or !record.commands.delete or
+                !fence.unconditional(record.using) or !fence.unconditional(record.with_check)) portable = false;
             if (!record.commands.select) continue;
             if (!record.permissive) filtered = true else if (record.roles.len == 1 and std.mem.eql(u8, record.roles[0], "PUBLIC") and @import("../catalog/tenant_fence.zig").unconditional(record.using)) allows_all = true;
         }
         if (!boundary) return error.Forbidden;
         if (self.tenant_policies) |cuts| {
-            try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version, .whole_tenant = allows_all and !filtered });
+            try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version, .whole_tenant = allows_all and !filtered, .portable = allows_all and portable });
         } else if (classification.follow_policy) return error.Forbidden;
     }
 
     fn bindResolvedTableImpl(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, table: system_catalog.ResolvedTable, revision: u64, action: catalog.Action, capture_prepared: bool) !catalog.Table {
         try table.requireRequestAccess(self.context.native_service, self.context.sql_relation_owner);
-        const logical = try target.resourceNameAlloc(alloc);
+        const logical = try self.resourceForBinding(alloc, target, table.table_id);
         const definition = table.query_definition orelse return error.InvalidSqlBackendResponse;
         if (table.table_id == 0 or definition.table_id != table.table_id) return error.InvalidSqlBackendResponse;
         var binding = try self.server.sql_schema_cache.resolve(self.server.sqlPlanCacheIo(), alloc, definition.schema_json, table.table_id, table.name);
@@ -2182,8 +2208,12 @@ pub const Adapter = struct {
             try self.bindPartitionFamily(alloc, &binding, family, revision);
         }
         self.target = target;
-        if (capture_prepared) try self.recordPreparedBinding(alloc, binding);
         if (self.identity.*) |*identity| try http_server.projectCatalogIdentity(self.server.alloc, identity, logical, table.name);
+        if (self.server.tenantTraffic(self.identity.*)) {
+            const entry = try self.server.tenantProfile().?.lookup(binding.id);
+            if (try @import("tenant_routing.zig").destination(self, alloc, binding, entry)) |dest| return dest;
+        }
+        if (capture_prepared) try self.recordPreparedBinding(alloc, binding);
         if (binding.partition_family == null and !self.copy_input and action != .admin) try @import("../catalog/maintenance.zig").prepareStatistics(self, binding);
         if (self.copy_input) {
             const proof = if (binding.sql_access != null) try self.normalizationProof(alloc, binding) else try self.server.rowPolicyMutationReadProof(alloc, if (self.identity.*) |*identity| identity else null, self.context, binding.id, binding.physical_name, target.database, binding.schema_version, .normalize);
@@ -2202,6 +2232,9 @@ pub const Adapter = struct {
             if (self.tenant_index_table) |id| if (table.id != id) return error.Forbidden;
             const entry = try self.server.tenantProfile().?.lookup(table.id);
             if (entry.audience_scoped != self.tenant_retrieval) return error.Forbidden;
+            if (entry.partitioned or entry.partition != null) {
+                try @import("tenant_routing.zig").verify(self, alloc, entry);
+            }
             if (self.tenant_policies) |cuts| {
                 if (!entry.shared_reference and !cuts.cuts.contains(table.id))
                     try self.requireTenantBoundary(alloc, (table.scope orelse return error.Forbidden).database, table);

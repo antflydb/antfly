@@ -716,6 +716,27 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
                 .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
+                .policy_definition_read => |query| {
+                    if (!request.setting_admin) return error.Forbidden;
+                    try session.ensureLinearizableReadWithContext(request);
+                    return self.store.policyDefinitionRead(a, session.metadata_group_id, query);
+                },
+                .policy_snapshot => |query| return operations.policySnapshotJson(&session, a, request, query),
+                .policy_install_snapshot => |query| return operations.policyInstallSnapshotJson(&session, a, request, query),
+                .policy_publication_work => |after| return operations.policyPublicationWorkJson(&session, a, request, after),
+                .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => {
+                    if (!request.setting_admin or (input != .policy_definition_mutate and !request.row_policy_install_authority)) return error.Forbidden;
+                    try session.ensureSubmissionDecoder(request, topology_protocol.sql_row_policy_intent_version);
+                    // A conflicting prefix is retried only before application.
+                    // The shared operations also check the schema, revision,
+                    // immutable owner set and receipt of the committed command.
+                    return switch (input) {
+                        .policy_definition_mutate => |command| retryUnapplied(&session, request, operations.mutatePolicyDefinition, .{ a, request, command }),
+                        .policy_publication_begin => |begin| retryUnapplied(&session, request, operations.beginPolicyPublication, .{ a, request, begin }),
+                        .policy_publication_mutate => |command| retryUnapplied(&session, request, operations.mutatePolicyPublication, .{ a, request, command }),
+                        else => unreachable,
+                    };
+                },
                 .backup_cohort_read,
                 .backup_cohort_first,
                 .restore_coordinator_read,

@@ -44,6 +44,68 @@ func TestCheckTenantPlacement(t *testing.T) {
 	if err := check(fixture()); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("whole table coverage", func(t *testing.T) {
+		d := fixture()
+		pool := []uint64{1, 2, 3}
+		d.Ranges[1].StartKey, d.Ranges[0].EndKey = "", ""
+		if err := CheckTenantPartitions(d, map[uint64]uint32{7: 2}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckTenantPartitions(d, map[uint64]uint32{7: 2}, pool); err == nil {
+			t.Fatal("accepted two voters in an exclusive pool")
+		}
+		d = fixture()
+		for i := range d.Ranges {
+			d.Ranges[i].VoterCount = 3
+			d.Groups[i].VoterCount = 3
+			d.Groups[i].HealthyVoterReports = 3
+			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: d.Ranges[i].GroupId, NodeId: 3, DataId: 30})
+		}
+		for i := range d.Replicas {
+			d.Replicas[i].PeerNodeIds = pool
+		}
+		inspect := func() error {
+			return CheckTenantPartitions(d, map[uint64]uint32{7: 3}, pool)
+		}
+		if inspect() == nil {
+			t.Fatal("accepted a tenant prefix as an entire table")
+		}
+		d.Ranges[1].StartKey, d.Ranges[0].EndKey = "", ""
+		if err := inspect(); err != nil {
+			t.Fatal(err)
+		}
+		checkQuePaxa := func() error {
+			return CheckQuePaxaTenantPartitions(d, map[uint64]uint32{7: 3}, pool)
+		}
+		if checkQuePaxa() == nil {
+			t.Fatal("accepted a Raft leader as a QuePaxa roster")
+		}
+		for i := range d.Ranges {
+			d.Ranges[i].State = "unknown"
+			d.Ranges[i].LeaderDataId = 0
+			d.Groups[i].LeaderKnown = false
+			d.Groups[i].LeaderDataId = 0
+		}
+		if inspect() == nil {
+			t.Fatal("accepted a leaderless Raft roster")
+		}
+		if err := checkQuePaxa(); err != nil {
+			t.Fatal(err)
+		}
+		d.Groups[0].HealthyVoterReports--
+		if checkQuePaxa() == nil {
+			t.Fatal("accepted a missing QuePaxa voter")
+		}
+		d.Groups[0].HealthyVoterReports++
+		d.Ranges[1].EndKey = ""
+		if checkQuePaxa() == nil {
+			t.Fatal("accepted overlapping open ranges")
+		}
+		d.Ranges = nil
+		if checkQuePaxa() == nil {
+			t.Fatal("accepted an empty inventory")
+		}
+	})
 	for name, edit := range map[string]func(*oapi.ClusterDataStatus){
 		"gap":             func(d *oapi.ClusterDataStatus) { d.Ranges[0].StartKey += "z" },
 		"overlap":         func(d *oapi.ClusterDataStatus) { d.Ranges[1].EndKey += "z" },

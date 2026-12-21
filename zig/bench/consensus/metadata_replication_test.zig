@@ -964,6 +964,11 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .keyed_tables = &.{plan.table_id},
     }), .{});
     try std.testing.expectEqual(try plan.digest(), try (migrate.plan orelse return error.MissingSuccessorPlan).digest());
+    const dedicated = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{
+        .pools = &.{.{ .tenant_id = "a", .partition_only = true, .node_ids = &.{ roots[0].node_id, roots[1].node_id, roots[3].node_id } }},
+        .dedicated = &.{.{ .table_id = plan.table_id, .pool_index = 0 }},
+    }), .{});
+    try std.testing.expectEqual(try plan.digest(), try (dedicated.plan orelse return error.MissingSuccessorPlan).digest());
     try std.testing.expectEqual(try plan.digest(), try (suspected.plan orelse return error.MissingSuccessorPlan).digest());
     var replaced_reporter = observation;
     replaced_reporter.status_generation -= 1;

@@ -33,6 +33,39 @@ func CheckTenantPlacement(data oapi.ClusterDataStatus, tenant string, tables map
 	if !tenantKeyValid(tenant) || len(tables) == 0 {
 		return errors.New("missing tenant placement scope")
 	}
+	prefix := "t/" + base64.RawURLEncoding.EncodeToString([]byte(tenant))
+	return checkTenantCoverage(data, tables, pool, prefix+"/", prefix+"0", false)
+}
+
+// CheckTenantPartitions verifies the complete keyspace of every physical
+// partition sharing a pool. Include all tables using that exclusive pool.
+// Without a pool, only the table coverage and group health are checked.
+func CheckTenantPartitions(data oapi.ClusterDataStatus, tables map[uint64]uint32, pool []uint64) error {
+	return checkPartitions(data, tables, pool, false)
+}
+
+// CheckQuePaxaTenantPartitions verifies an operator-confirmed QuePaxa roster.
+// The public topology does not identify the backend. Never infer it from
+// an absent leader. Antfly checks the private voter fingerprint at cutover.
+func CheckQuePaxaTenantPartitions(data oapi.ClusterDataStatus, tables map[uint64]uint32, pool []uint64) error {
+	return checkPartitions(data, tables, pool, true)
+}
+
+func checkPartitions(data oapi.ClusterDataStatus, tables map[uint64]uint32, pool []uint64, quepaxa bool) error {
+	if len(tables) == 0 {
+		return errors.New("missing tenant partitions")
+	}
+	if len(pool) != 0 {
+		for id, voters := range tables {
+			if voters < 3 || uint64(voters) > uint64(len(pool)) || len(pool) > 256 {
+				return fmt.Errorf("table %d needs at least three voters within its exclusive pool", id)
+			}
+		}
+	}
+	return checkTenantCoverage(data, tables, pool, "", "", quepaxa)
+}
+
+func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, pool []uint64, start, end string, quepaxa bool) error {
 	reserved := map[uint64]bool{}
 	for _, id := range pool {
 		if id == 0 || reserved[id] {
@@ -40,8 +73,6 @@ func CheckTenantPlacement(data oapi.ClusterDataStatus, tenant string, tables map
 		}
 		reserved[id] = true
 	}
-	prefix := "t/" + base64.RawURLEncoding.EncodeToString([]byte(tenant))
-	start, end := prefix+"/", prefix+"0"
 	ranges := make(map[uint64][]oapi.ClusterDataRangeStatus)
 	groups := make(map[uint64]oapi.ClusterDataRangeStatus)
 	seen := map[uint64]bool{}
@@ -56,10 +87,16 @@ func CheckTenantPlacement(data oapi.ClusterDataStatus, tenant string, tables map
 		if r.EndKey != "" && r.StartKey >= r.EndKey {
 			return fmt.Errorf("invalid range in table %d", r.TableId)
 		}
-		if r.StartKey >= end || r.EndKey != "" && r.EndKey <= start {
+		if end != "" && r.StartKey >= end || r.EndKey != "" && r.EndKey <= start {
 			continue
 		}
-		if r.GroupId == 0 || r.State != "healthy" || r.VoterCount != tables[r.TableId] || r.LeaderDataId == 0 {
+		ready := r.State == "healthy" && r.LeaderDataId != 0
+		if quepaxa {
+			// The current range projection labels all leaderless groups
+			// unknown. Require the full three-voter reports and peers below.
+			ready = (r.State == "unknown" || r.State == "healthy") && r.VoterCount == 3 && r.LeaderDataId == 0
+		}
+		if r.GroupId == 0 || !ready || r.VoterCount != tables[r.TableId] {
 			return fmt.Errorf("group %d has no unique healthy placement", r.GroupId)
 		}
 		ranges[r.TableId] = append(ranges[r.TableId], r)
@@ -72,13 +109,13 @@ func CheckTenantPlacement(data oapi.ClusterDataStatus, tenant string, tables map
 		parts := ranges[table]
 		slices.SortFunc(parts, func(a, b oapi.ClusterDataRangeStatus) int { return strings.Compare(a.StartKey, b.StartKey) })
 		cursor := start
-		for _, r := range parts {
-			if r.StartKey != cursor || r.EndKey == "" || r.EndKey > end {
+		for i, r := range parts {
+			if r.StartKey != cursor || (r.EndKey == "" && (end != "" || i != len(parts)-1)) || (end != "" && r.EndKey > end) {
 				return fmt.Errorf("table %d has a shared or discontinuous range", table)
 			}
 			cursor = r.EndKey
 		}
-		if cursor != end {
+		if len(parts) == 0 || cursor != end {
 			return fmt.Errorf("table %d lacks complete tenant coverage", table)
 		}
 	}
@@ -88,7 +125,8 @@ func CheckTenantPlacement(data oapi.ClusterDataStatus, tenant string, tables map
 		if !ok {
 			continue
 		}
-		if healthy[g.GroupId] || !g.LeaderKnown || g.LeaderDataId != r.LeaderDataId || !g.VoterCountKnown || g.VoterCount != r.VoterCount || g.HealthyVoterReports != r.VoterCount || g.JointConsensus || g.TransitionPending || g.ReplayRequired && !g.ReplayCaughtUp {
+		if healthy[g.GroupId] || g.LeaderKnown != !quepaxa || g.LeaderDataId != r.LeaderDataId || !g.VoterCountKnown || g.VoterCount != r.VoterCount || g.HealthyVoterReports != r.VoterCount || g.JointConsensus || g.TransitionPending || g.ReplayRequired && !g.ReplayCaughtUp ||
+			end == "" && (g.ReplayRequired || g.CutoverReady || g.ReadsReadyAfterCutover) {
 			return fmt.Errorf("group %d has unsettled voter evidence", g.GroupId)
 		}
 		healthy[g.GroupId] = true
@@ -120,7 +158,7 @@ func CheckTenantPlacement(data oapi.ClusterDataStatus, tenant string, tables map
 		}
 	}
 	for id, r := range groups {
-		if !healthy[id] || !leaders[id] || len(rosters[id]) != int(r.VoterCount) {
+		if !healthy[id] || (!quepaxa && !leaders[id]) || len(rosters[id]) != int(r.VoterCount) {
 			return fmt.Errorf("group %d is missing voter evidence", id)
 		}
 	}

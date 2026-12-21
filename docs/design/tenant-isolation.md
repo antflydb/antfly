@@ -827,11 +827,20 @@ could mean either deletion or restricted access.
    commit either precedes the handoff and forces replay, or fails its
    condition. A repeat of a completed cutover reads the durable result.
 
-This protocol transfers one tenant's write access between physical tables.
+This one-way protocol transfers one tenant's write access between physical tables.
 It does not change names or route clients. Require uniform, upgraded
 dispatchers, prevent administrative writes, schema changes and restores
 during replication, and redirect application traffic after confirmation.
 Source reads remain subject to the original policies.
+
+For an opt-in reversible migration, configure a `partitioned` source and
+enroll a single protected destination for the tenant before the first
+transfer. The [online owner protocol](tenant-placement.md#online-owner-changes)
+reuses the merge scan, suffix and grant checks. It adds an epoch, reader
+validation, conditional writes against the observed owner version and a
+deployment generation for the worker. Never reinterpret a legacy permanent
+handoff as a reversible one. Keep both policies installed while either
+table contains data.
 
 ### Migration and recovery
 

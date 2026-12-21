@@ -16761,7 +16761,13 @@ pub const DataServer = struct {
         const Receipt = antfly.public_api.row_policy_install.Response;
         try context.ensureActive();
         try antfly.public_api.row_policy_install.validate(request, group_id);
+        const quepaxa: ?*@import("quepaxa_table.zig").TableHost = if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| mounted,
+            .unavailable => return error.GroupLeaderUnavailable,
+            .raft => null,
+        } else null;
         const leader = blk: {
+            if (quepaxa != null) break :blk null;
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse break :blk null;
@@ -16769,7 +16775,9 @@ pub const DataServer = struct {
             const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
             break :blk @as(?u64, status.hard.current_term);
         };
-        if (leader != null) {
+        if (quepaxa) |mounted| {
+            try mounted.readSafetyBarrier().waitReadSafeControlled(group_id, "row-policy-install", .{ .timeout_ms = 30_000, .cancellation = context.cancellation });
+        } else if (leader != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "row-policy-install", 30_000, context.cancellation);
         } else {
             if (self.api_server_cfg.deployment_mode != .standalone or
@@ -16789,9 +16797,9 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
-        // The request is a scope only. This owner leader obtains the exact
+        // The request is a scope only. This owner obtains the exact
         // immutable metadata decision itself. The canonical bytes then travel
-        // in the data Raft entry: follower apply must never depend on metadata
+        // in the replicated entry. Follower apply must never depend on metadata
         // IO, its current availability, or a different metadata read cut.
         const snapshot = fetchRowPolicyInstallSnapshot(self, scratch, request) catch |err| {
             std.log.warn("row policy owner snapshot failed table_id={} err={s}", .{ request.table_id, @errorName(err) });
@@ -16847,7 +16855,20 @@ pub const DataServer = struct {
         // After this proposal starts, a disconnect is an unknown outcome. Do
         // not cancel the visibility wait or issue a different generation;
         // retries read the durable receipt before proposing again.
-        if (leader) |term| {
+        if (quepaxa) |mounted| {
+            const catalog = self.write_source.catalog;
+            var budget = catalog.budget(null);
+            budget.deadline_ns = @min(
+                budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64),
+                budget.nowNs() +| 5 * std.time.ns_per_s,
+            );
+            budget.cancellation = context.cancellation;
+            var fence = try captureQuePaxaWriteFence(scratch, catalog, group_id, table_name, budget);
+            fence.admission_deadline_ns = budget.deadline_ns;
+            fence.admission_deadline_io = budget.io;
+            fence.admission_cancellation = context.cancellation;
+            try mounted.installPolicy(scratch, fence, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, context.cancellation);
+        } else if (leader) |term| {
             try self.proposeRaftBatchGroup(alloc, group_id, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, .{
                 .discovery = .cached,
                 .required_local_term = term,

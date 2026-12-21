@@ -8250,7 +8250,13 @@ pub const HostedProvisionedTableReadSource = struct {
         const owner = try alloc.create(Owner);
         errdefer alloc.destroy(owner);
         owner.* = .{ .alloc = alloc, .statement = try openRelationalStatement(self, alloc, &.{.{ .table = table, .from = from, .to = to, .opts = opts }}, consistency) };
-        return .{ .ptr = owner, .vtable = &.{ .next = Owner.next, .close = Owner.close, .normalize = Owner.normalize } };
+        const view = owner.statement.views[0];
+        return .{
+            .text_filter_digest = view.text_filter_digest,
+            .required_indexes_digest = view.required_indexes_digest,
+            .ptr = owner,
+            .vtable = &.{ .next = Owner.next, .close = Owner.close, .normalize = Owner.normalize },
+        };
     }
 
     fn openRelationalRead(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?@import("antfly_local_sources").api_table_read_source.RelationalReadView {
