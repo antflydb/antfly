@@ -69,6 +69,39 @@ func TestTenantFrameLengthPrefix(t *testing.T) {
 	}
 }
 
+func TestTenantFrameEncodingMatchesArchive(t *testing.T) {
+	aead, err := tenantBackupCipher(bytes.Repeat([]byte{12}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes tenantFrameWrites
+	w := tenantSegmentWriter{w: &writes, aead: aead, header: []byte("snapshot")}
+	for i, width := range []int{512, 16, 8192, 8191, maxStreamFrame + 1, 128} {
+		page := TenantExportPage{Rows: map[string]json.RawMessage{
+			"z": json.RawMessage(`{ "body": "<&> " }`),
+			"a": json.RawMessage(`"` + strings.Repeat("p", width) + `"`),
+		}}
+		want, err := json.Marshal(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.frame(page, uint64(i)); err != nil {
+			t.Fatal(err)
+		}
+		wire := writes[i]
+		if int(binary.BigEndian.Uint32(wire)) != len(wire)-4 || cap(w.frames) > maxStreamFrame {
+			t.Fatalf("incorrect frame bounds at %d", i)
+		}
+		got, err := aead.Open(nil, nil, wire[4:], binary.BigEndian.AppendUint64(w.header, uint64(i)))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("wire encoding changed at %d: %v", i, err)
+		}
+	}
+	if err := w.frame(json.RawMessage(`{"bad":`), 6); err == nil || len(writes) != 6 {
+		t.Fatal("published invalid JSON")
+	}
+}
+
 func TestTenantSnapshotSegments(t *testing.T) {
 	ctx := t.Context()
 	key := bytes.Repeat([]byte{7}, 32)

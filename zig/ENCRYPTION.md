@@ -11381,6 +11381,16 @@ on macOS arm64. It used the same 32 MiB soft target without allocation
 profiling. The segment contains one insertion and one deletion. Use the
 16,384-row benchmark above to exercise multiple scratch merge levels.
 
+The SDK now encodes outgoing JSON directly into reusable frame storage
+and seals it in place when there is room for the authentication overhead.
+The wire test decrypts the frames and compares their bytes with the
+original JSON encoding across growth, reuse and oversized records.
+Three subsequent runs of the same unprofiled benchmark measured
+420.8–422.8 MB allocated per operation, down from 581.8 MB immediately
+before the writer change. Throughput ranged from 147.15 to 169.71 MB/s
+and peak resident memory ranged from 27.7 to 34.3 MiB. The allocation
+reduction does not establish a throughput gain or a hard memory bound.
+
 ### Managed directory primaries
 
 An embedded directory database can enroll a fresh primary under a wrapping

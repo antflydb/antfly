@@ -16,6 +16,7 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -111,16 +112,28 @@ func tenantFrameSize(payload, overhead int) (int, error) {
 }
 
 func (s *tenantSegmentWriter) frame(value any, ordinal uint64) error {
-	raw, err := json.Marshal(value)
+	// Encode into the previous frame's storage. Leave the length prefix
+	// ahead of the JSON so Seal can replace the payload in place.
+	out := bytes.NewBuffer(s.frames[:0])
+	out.WriteString("\x00\x00\x00\x00")
+	err := json.NewEncoder(out).Encode(value)
+	if out.Cap() != cap(s.frames) {
+		// A growing encoder can leave a partial value in the old buffer.
+		clear(s.frames)
+	}
 	if err != nil {
+		clear(out.Bytes())
 		return err
 	}
+	// Encode appends a newline. Keep the exact Marshal wire representation.
+	raw := out.Bytes()[4 : out.Len()-1]
+	defer clear(raw)
 	size, err := tenantFrameSize(len(raw), s.aead.Overhead())
 	if err != nil {
 		return err
 	}
-	// tenantFrameSize limits the payload to 32 MiB, leaving room for
-	// the prefix even on 32-bit hosts. Write consumes the frame synchronously.
+	// If encoding outgrew the previous frame, reserve provides disjoint
+	// storage. Otherwise the input and output start at exactly offset four.
 	prefix := s.frames.reserve(4 + size)[:4]
 	binary.BigEndian.PutUint32(prefix, uint32(size))
 	return s.write(s.aead.Seal(prefix, nil, raw, binary.BigEndian.AppendUint64(s.header, ordinal)))
