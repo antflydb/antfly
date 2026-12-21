@@ -32,6 +32,7 @@ test {
     _ = @import("data/runtime_status_group_index_test.zig");
     _ = @import("quepaxa/follower.zig");
     _ = @import("quepaxa/handoff_client.zig");
+    _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
     _ = @import("data/quepaxa_shards.zig");
     _ = raft_batch;

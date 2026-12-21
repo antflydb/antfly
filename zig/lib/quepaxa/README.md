@@ -1498,6 +1498,27 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+On December 21, 2026, the stripped Debug server on macOS arm64
+(`ffc3b6353486e8f3bd7fbf2821d772e23699d2cb1137559d9cba041740febb6e`)
+passed the following focused checks after the routing change in `4ef98c87a6`.
+The fixtures include the relocation and CDC corrections through `2ff07092ab`.
+
+| Suite | Result |
+|---|---|
+| Shared recovery and ownership | 22 passed. Raft skipped the QuePaxa-specific donor-owned DAG case. The run covered enrichment returning to the same node, cold document recovery, active graphs, privacy, changefeed pressure and FK relocation. All three five-voter QuePaxa DAG authority placements passed. |
+| Catalog and data receipts | 12 passed, including cold voter repair, windowed retry through a nonvoter, identified DAG retries across splits and merges, and SQL validation and sequence recovery. |
+| [PostgreSQL CDC](../../e2e/antfly/test_online_merge_recovery.py) | All eight engine and interruption combinations and three proxy regressions passed. An uncertain seal can be confirmed by an authoritative read of the same upload from the same owner. |
+| [Mounted table](../../pkg/antfly/build/tests.zig) | All 25 linked tests passed, including expired result compaction, retained rejection recovery and dual ownership checks on rewrite donors. |
+| WAL and process recovery | 14 WAL tests and six storage owner tests passed. The process tests passed with three voters and all ten cold five-voter majorities. Device failure tests model the loss of unsynced writes. Physical power interruption remains unverified. |
+
+The [stripped ReleaseFast comparison](../../bench/consensus/README.md#routing-snapshot-follow-up-on-macos-arm64-december-21)
+records two interrupted runs and one complete run. The measured executable
+also passed both rolling restart cases and nine [backup and recovery cases](../../e2e/antfly/test_backup_restore.py)
+covering coordinator failure, damaged selections, a five-voter overwrite,
+and native and portable relational restore after coordinator and owner loss.
+The shared-host measurements leave contention and unknown write outcomes
+open for release qualification. Raft remains the default.
+
 On December 19, 2026, the [extended public matrix](../../e2e/antfly/README.md#matched-public-route-observations)
 passed all 156 tests in one run on macOS arm64. The runner used 78 scenarios
 with both Raft and QuePaxa for data and metadata. Of 249 public database
