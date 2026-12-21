@@ -27,6 +27,17 @@ run_hbc_segment_trial lloyd 32768 64
 
 The generator draws clustered training vectors with varying norms and independent queries from the same distribution. It computes the top 100 by exhaustive cosine similarity with float64 accumulation. Inputs are row-major native-endian float32 training and query matrices and one-based uint64 IDs for each query’s top 100. The held-out queries are generated first so that changing the training set size preserves them.
 
+## Consolidation check
+
+Append an extra search width to run an explicit consolidation after the segmented sweep. For example, this command scores each of four trees with width 16 and the consolidated tree with width 64.
+
+```sh
+"$bin" "$fixture/train.f32" "$fixture/queries.f32" "$fixture/truth.u64" \
+  768 global 8192 "$fixture/merge" 16 64
+```
+
+The merge reads persisted metadata from the reopened segments in 256-ID windows and checks it against the append-only sequence ranges. It streams the corresponding external vectors in ID order through a single Lloyd build. It then publishes and reopens the successor, probes the original readers before closing them, and compares the successor with an independent fresh single-tree build. Both must return identical ordered IDs for every query, including after another reopen. The timer includes membership lookup, construction, native publication, reopen and tree validation. This measures a synchronous rebuild. The benchmark retains the output directories for inspection and does not model the database scheduler or file reclamation.
+
 ## What each trial measures
 
 | Mode | Unit size | Construction and search |
