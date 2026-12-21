@@ -1880,6 +1880,7 @@ pub const MetadataHttpClient = struct {
                 possible_submission = false;
                 return error.RaftMutationRequestNotSent;
             }
+            if (input == .transaction_session_compare) std.log.debug("transaction session compare delivery uncertain budget_ms={} err={s}", .{ forwarding.remaining_ms, @errorName(err) });
             return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
@@ -1890,10 +1891,14 @@ pub const MetadataHttpClient = struct {
                 possible_submission = false;
                 return error.RaftMutationRequestNotSent;
             }
+            if (input == .transaction_session_compare) std.log.debug("transaction session compare missing outcome status={} bytes={}", .{ response.status, response.body.len });
             if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
             return error.MetadataMutationOutcomeUnknown;
         };
-        if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) return error.MetadataMutationOutcomeUnknown;
+        if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) {
+            if (input == .transaction_session_compare) std.log.debug("transaction session compare owner reported unknown status={} bytes={}", .{ response.status, response.body.len });
+            return error.MetadataMutationOutcomeUnknown;
+        }
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) {
             if (success_limit) |limit| if (response.body.len > limit) return error.MetadataMutationOutcomeUnknown;
             return self.alloc.dupe(u8, response.body);

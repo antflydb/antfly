@@ -43728,10 +43728,17 @@ const RemoteMetadataSource = struct {
         // A close rechecks the boot and the retained TEMP job between physical
         // steps. Try the other voters promptly before giving a slow replica
         // the full RPC budget. Later passes still tolerate a slow quorum.
-        const probe = input == .sql_relation_boot_read and
-            (input.sql_relation_boot_read.temporary_retirement != null or
-                input.sql_relation_boot_read.binding_table != null or
-                input.sql_relation_boot_read.temporary_namespaces != null);
+        const probe = switch (input) {
+            .sql_relation_boot_read => |query| query.temporary_retirement != null or query.binding_table != null or query.temporary_namespaces != null,
+            .table_retirement_owner_work, .table_retirement_effects, .table_retirement_receipt => true,
+            .sql_lock_read => |query| query.abandoned_private != null,
+            else => false,
+        };
+        const start_ns = self.awakeNs();
+        var attempts: usize = 0;
+        defer if (probe and self.awakeNs() -| start_ns >= std.time.ns_per_s) {
+            std.log.debug("slow retirement read selector={s} attempts={} elapsed_ms={}", .{ @tagName(input), attempts, (self.awakeNs() -| start_ns) / std.time.ns_per_ms });
+        };
         var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(500, wire_limit_ms) else wire_limit_ms;
         while (true) {
             const first = self.metadataApiIndexForAttempt(0);
@@ -43747,6 +43754,7 @@ const RemoteMetadataSource = struct {
                     attempt_limit_ms,
                     @max(1, remaining_ns / std.time.ns_per_ms),
                 ));
+                attempts += 1;
                 const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
                     // The coordinator can retry this optional selector as a
                     // plain read. Preserve its remaining budget for that read.
@@ -52277,7 +52285,7 @@ fn consumerTests() type {
             const alloc = std.testing.allocator;
             const Http = antfly.common.http;
             const VoprIo = @import("vopr").vopr_io.VoprIo;
-            const Mode = enum { recover, boot_probe, truncated_response, short_deadline, exhausted, late_response, canceled_response };
+            const Mode = enum { recover, boot_probe, child_probe, truncated_response, short_deadline, exhausted, late_response, canceled_response };
             const Fake = struct {
                 clock: *VoprIo,
                 mode: Mode,
@@ -52290,24 +52298,25 @@ fn consumerTests() type {
                     // The wire's per-attempt ceiling must not be raised to
                     // implement an operation's longer retry allowance.
                     const expected_ms: u32 = switch (self.mode) {
-                        .boot_probe => 500,
+                        .boot_probe, .child_probe => 500,
                         .short_deadline => 3_000,
                         .exhausted => if (self.calls == 3) 2_000 else 5_000,
                         else => 5_000,
                     };
                     try std.testing.expectEqual(expected_ms, request.timeout_ms.?);
-                    if (self.calls == 1 or (self.mode == .boot_probe and self.calls == 2) or self.mode == .exhausted) {
+                    if (self.calls == 1 or ((self.mode == .boot_probe or self.mode == .child_probe) and self.calls == 2) or self.mode == .exhausted) {
                         try self.clock.advance(@as(u64, expected_ms) * std.time.ns_per_ms);
                         return if (self.mode == .truncated_response) error.InvalidResponse else error.Timeout;
                     }
-                    try std.testing.expectEqual(@as(usize, if (self.mode == .boot_probe) 3 else 2), self.calls);
+                    try std.testing.expectEqual(@as(usize, if (self.mode == .boot_probe or self.mode == .child_probe) 3 else 2), self.calls);
                     try self.clock.advance(switch (self.mode) {
-                        .boot_probe => 100 * std.time.ns_per_ms,
+                        .boot_probe, .child_probe => 100 * std.time.ns_per_ms,
                         .late_response => 8 * std.time.ns_per_s,
                         else => 1_400 * std.time.ns_per_ms,
                     });
                     if (self.mode == .canceled_response) self.cancellation.cancel();
-                    const headers = try a.alloc(Http.Header, 2);
+                    const headers = try a.alloc(Http.Header, 3);
+                    headers[2] = .{ .name = try a.dupe(u8, "content-type"), .value = try a.dupe(u8, "application/json") };
                     headers[0] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-group"), .value = try a.dupe(u8, "9") };
                     headers[1] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-incarnation"), .value = try a.dupe(u8, "11111111111111111111111111111111") };
                     return .{ .status = 200, .headers = headers, .body = try a.dupe(u8, "null") };
@@ -52324,7 +52333,7 @@ fn consumerTests() type {
                 source.setting_authority_secret = "scope-recovery-test-secret";
                 source.setting_authority_issuer = "scope-recovery-test";
                 const budget: u64 = switch (mode) {
-                    .boot_probe => 2 * std.time.ns_per_s,
+                    .boot_probe, .child_probe => 2 * std.time.ns_per_s,
                     .short_deadline => 3 * std.time.ns_per_s,
                     else => remote_metadata_snapshot_timeout_ns,
                 };
@@ -52335,10 +52344,12 @@ fn consumerTests() type {
                 };
                 const result = source.readSystemCatalog(alloc, context, if (mode == .boot_probe)
                     .{ .sql_relation_boot_read = .{ .node = 1, .binding_table = 43 } }
+                else if (mode == .child_probe)
+                    .{ .table_retirement_owner_work = .{ .group = 9, .table = 43, .id = @splat(1) } }
                 else
                     .{ .write_validation = "docs" });
                 switch (mode) {
-                    .recover, .boot_probe, .truncated_response => {
+                    .recover, .boot_probe, .child_probe, .truncated_response => {
                         const body = try result;
                         defer alloc.free(body);
                         try std.testing.expectEqualStrings("null", body);
@@ -52346,7 +52357,7 @@ fn consumerTests() type {
                     .short_deadline, .exhausted, .late_response => try std.testing.expectError(error.DeadlineExceeded, result),
                     .canceled_response => try std.testing.expectError(error.Canceled, result),
                 }
-                try std.testing.expectEqual(@as(usize, if (mode == .short_deadline) 1 else if (mode == .boot_probe or mode == .exhausted) 3 else 2), fake.calls);
+                try std.testing.expectEqual(@as(usize, if (mode == .short_deadline) 1 else if (mode == .boot_probe or mode == .child_probe or mode == .exhausted) 3 else 2), fake.calls);
             }
         }
 

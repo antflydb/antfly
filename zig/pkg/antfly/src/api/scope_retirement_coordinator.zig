@@ -168,15 +168,20 @@ fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_opera
                 _ = try driver.call(driver.source, a, context, .{ .table_retirement_submit = command });
                 return null;
             }
-            const bytes = try driver.call(driver.source, a, context, .{ .table_retirement_owner_work = lookup });
-            const current = try std.json.parseFromSliceLeaky(roots.Work, a, bytes, .{});
-            if (!std.meta.eql(current.head.scope.parent, @as(?scopes.Child, child))) return error.InvalidScopeRetirement;
-            if (current.head.phase != .physical_ready) {
-                // A retiring TEMP source can drive its own admitted child
-                // after the ordinary maintenance lane has been joined.
-                if (physical) |owner| {
-                    try owner.step(owner.ptr, a, child, current, context);
+            // The receipt already contains the validated child head. Only a
+            // physical driver executing a planned step needs the owner row.
+            const captured = admitted.head orelse return error.InvalidScopeRetirement;
+            try requireChild(head, child, captured);
+            if (captured.phase != .physical_ready) {
+                const owner = physical orelse return null;
+                var current = roots.Work{ .head = captured, .owner = null };
+                if (captured.phase == .retiring) {
+                    const bytes = try driver.call(driver.source, a, context, .{ .table_retirement_owner_work = lookup });
+                    current = try std.json.parseFromSliceLeaky(roots.Work, a, bytes, .{});
+                    try requireChild(head, child, current.head);
+                    if (current.head.revision < captured.revision) return error.ScopeRetirementChanged;
                 }
+                try owner.step(owner.ptr, a, child, current, context);
                 return null;
             }
             if (!leads_metadata) return null;
@@ -195,6 +200,12 @@ fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_opera
     // child after drain or publish after the last ACK in this same pass.
     if (!leads_metadata or head.temporary_owner == null or (operation != .drain and operation != .child_ready)) return null;
     return temporarySuccessor(work, response, nonce);
+}
+
+fn requireChild(parent: scopes.Head, child: scopes.Child, current: roots.Head) !void {
+    try current.validate();
+    if (!std.meta.eql(current.scope.parent, @as(?scopes.Child, child)) or
+        !std.mem.eql(u8, &current.incarnation, &std.fmt.bytesToHex(parent.metadata_incarnation, .lower))) return error.InvalidScopeRetirement;
 }
 
 fn temporarySuccessor(work: scopes.Work, response: wire.Observation, nonce: [16]u8) !?scopes.Work {
@@ -270,6 +281,34 @@ test "SQL relation lifetime standalone cleanup keeps metadata leadership and exa
     response.outcome.?.result = .{ .accepted = ready };
     const admission = (try temporarySuccessor(.{ .head = parent, .child = child }, response, nonce)).?;
     try std.testing.expectEqualDeep(child, admission.child.?);
+    const ReceiptProbe = struct {
+        captured: roots.Head,
+        reads: usize = 0,
+        fn call(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, input: Call) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input != .table_retirement_receipt) return error.TestUnexpectedRetirementEffect;
+            self.reads += 1;
+            return std.json.Stringify.valueAlloc(alloc, @import("../metadata/retirement/table/receipt.zig").Observation{
+                .request = input.table_retirement_receipt,
+                .accepted = true,
+                .head = self.captured,
+            }, .{});
+        }
+    };
+    var probe: ReceiptProbe = .{ .captured = .{
+        .lookup = .{ .group = child.lookup.group, .table = child.table, .id = child.id },
+        .incarnation = std.fmt.bytesToHex(parent.metadata_incarnation, .lower),
+        .effects = .{ .digest = @splat(6), .root_table = child.table, .survivors = 0, .counters = 0, .views = 0 },
+        .scope = .{ .database = 1, .namespace = 2, .creator = .bootstrap, .parent = child },
+        .participant_count = 1,
+        .range_count = 1,
+        .participants_digest = @splat(7),
+    } };
+    const driver: CatalogDriver = .{ .source = &probe, .call = ReceiptProbe.call, .alloc = a, .io = std.testing.io, .group = child.lookup.group };
+    _ = try stepWithCatalog(driver, 0, .{}, true, admission, null);
+    try std.testing.expectEqual(1, probe.reads);
+    probe.captured.incarnation = @splat('a');
+    try std.testing.expectError(error.InvalidScopeRetirement, stepWithCatalog(driver, 0, .{}, true, admission, null));
     ready.progress = try ready.progress.tablePublished(0);
     response.current = ready;
     response.outcome.?.result = .{ .accepted = ready };

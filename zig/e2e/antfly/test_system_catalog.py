@@ -4339,6 +4339,43 @@ def _temporary_owner_recovery(cluster, *, lose_catalog_owner):
             )
             return result
 
+        def retirement_state():
+            def read(query):
+                return next(_lifecycle_catalog_reads(origins, session, query), None)
+
+            state = {}
+            try:
+                work = read({"scope_retirement_work": 0})
+                if not work:
+                    return "no active scope observed"
+                head = work["head"]
+                state["scope"] = head["progress"]["phase"]
+                state["revision"] = head["progress"]["revision"]
+                state["namespace"] = head["lookup"]["reference"]["root"]
+                child = work.get("child")
+                if child:
+                    lookup = {
+                        "group": child["lookup"]["group"],
+                        "table": child["table"],
+                        "id": child["id"],
+                    }
+                    state["table"] = child["table"]
+                    task = read({"table_retirement_owner_work": lookup})
+                    if task:
+                        state["phase"] = task["head"]["phase"]
+                        physical = task["head"].get("physical") or {}
+                        state["physical"] = physical.get("phase")
+                        state["counts"] = physical.get("counts")
+            except (
+                requests.RequestException,
+                AssertionError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                state["observation_error"] = type(exc).__name__
+            return state
+
         def close(connection):
             # Closing the successor also drives durable namespace retirement.
             # Native.foregroundContext allows 30s for retirement. Allow the
@@ -4349,10 +4386,15 @@ def _temporary_owner_recovery(cluster, *, lose_catalog_owner):
                 )
             except requests.Timeout as exc:
                 raise AssertionError(
-                    ("TEMP close exceeded the transport deadline", cluster.debug_logs())
+                    (
+                        "TEMP close exceeded the transport deadline",
+                        retirement_state(),
+                        cluster.debug_logs(),
+                    )
                 ) from exc
             assert response.status_code in (200, 204), (
                 response.text,
+                retirement_state(),
                 cluster.debug_logs(),
             )
 
