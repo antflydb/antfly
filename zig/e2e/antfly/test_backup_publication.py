@@ -46,6 +46,17 @@ def lost_publication_reply(monkeypatch, request):
         def forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if (
+                target == "decision_unavailable"
+                and self.command == "PUT"
+                and self.path.endswith("/.antfly-cluster-reservation")
+                and body.startswith(b"!publish-v1:")
+                and not recovered.is_set()
+            ):
+                assert self.headers.get("If-Match")
+                lost.set()
+                self.send_error(503)
+                return
+            if (
                 target == "unavailable"
                 and self.command == "PUT"
                 and self.path.endswith("/interrupted-cluster-metadata.json")
@@ -107,7 +118,9 @@ def lost_publication_reply(monkeypatch, request):
 
 @pytest.mark.objectstore_integration
 @pytest.mark.parametrize(
-    "lost_publication_reply", ["decision", "aggregate", "unavailable"], indirect=True
+    "lost_publication_reply",
+    ["decision", "aggregate", "unavailable", "decision_unavailable"],
+    indirect=True,
 )
 def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_api):
     location, lost, decision, observed, target, recovered = lost_publication_reply
@@ -123,28 +136,58 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
         timeout=120,
     )
     assert lost.is_set(), (result.text, backup_api.debug_logs())
-    assert decision[0][0]
-    if target == "unavailable":
+    authorized = target != "decision_unavailable"
+    if authorized:
+        assert decision[0][0]
+    else:
+        assert decision == []
+    if target in ("unavailable", "decision_unavailable"):
         assert result.status_code >= 500, (result.text, backup_api.debug_logs())
         assert observed == []
         recovered.set()
     else:
         assert result.status_code == 200, (result.text, backup_api.debug_logs())
         assert result.json()["status"] == "completed"
-    # A successor sees a different source. It must finish the original
-    # decision byte-for-byte before it can admit its own publication.
+    # A successor must finish an authorized decision byte-for-byte. If
+    # authorization failed, only the successor's own backup may appear.
     backup_api.batch_write(
         table, inserts={"row": {"title": "later"}}, sync_level="full_text"
     )
-    assert (
-        backup_api.cluster_backup(backup_id="next", **repository)["status"]
-        == "completed"
-    )
-    assert observed == [("*", decision[0][1])]
+    if not authorized:
+        # A 503 cannot prove an in-flight conditional PUT will never arrive.
+        # Respect the five-minute lease and two-minute clock skew allowance.
+        # The successor must reclaim it without publishing the old bytes.
+        deadline = time.monotonic() + 480
+        blocked = False
+        while True:
+            successor = backup_api.s.post(
+                f"{backup_api.url}/backup",
+                json=dict(repository, backup_id="next"),
+                timeout=120,
+            )
+            if successor.status_code != 409:
+                break
+            assert "repository is busy" in successor.text, successor.text
+            assert time.monotonic() < deadline, backup_api.debug_logs()
+            blocked = True
+            time.sleep(10)
+        assert blocked
+        assert successor.status_code == 200, (successor.text, backup_api.debug_logs())
+        assert successor.json()["status"] == "completed"
+    else:
+        assert (
+            backup_api.cluster_backup(backup_id="next", **repository)["status"]
+            == "completed"
+        )
+    assert observed == ([("*", decision[0][1])] if authorized else [])
     backup_api.delete_table(table)
     _wait_until_table_absent(backup_api, table, timeout_s=10, interval_s=0.5)
     restored = backup_api.cluster_restore(
-        backup_id="interrupted", restore_mode="fail_if_exists", **repository
+        backup_id="interrupted" if authorized else "next",
+        restore_mode="fail_if_exists",
+        **repository,
     )
     assert restored["status"] == "completed"
-    assert backup_api.lookup_key(table, "row")["title"] == "original"
+    assert backup_api.lookup_key(table, "row")["title"] == (
+        "original" if authorized else "later"
+    )
