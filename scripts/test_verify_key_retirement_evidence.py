@@ -9661,6 +9661,67 @@ def test_standby_provider_key_blocks_retirement(
     ]
 
 
+@pytest.mark.parametrize("role", ["checkpoint", "archive"])
+def test_standby_rotation_resume_rechecks_recovery_pair(
+    mounted_standby,
+    snapshot_plan,
+    backup_plan,
+    voter_plan,
+    standby_files,
+    tmp_path,
+    role,
+):
+    from pathlib import Path
+
+    binary, pair = mounted_standby
+    plan, reports, _, publish, _ = snapshot_plan
+    plan["scopes"] = [s for s in plan["scopes"] if s["id"] not in {"s3", "gcs"}]
+    local_rolling_summary(backup_plan[3], 2)
+    audit = reports[pair[role]]
+    audit["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    audit["status"] = evidence.DEPENDENCY
+    publish()
+    _, _, document, reconcile = make_rolling_plan(voter_plan)
+    voters = document["voters"]
+    document["voters"] = voters[:1]
+    final, document["final"] = document["final"], {}
+    first = reconcile(antfly=binary, rotation_progress=True)
+    assert first["status"] == evidence.PROGRESS, first
+    assert first["retained_dependency"] is True
+    (dependency,) = first["retirement_blockers"]["keys"]["old"]
+    assert dependency["scope_id"] == pair[role]
+    previous = tmp_path / "rotation.json"
+    previous.write_text(json.dumps(first))
+    document["voters"] = voters[:2]
+    options = dict(antfly=binary, rotation_progress=True, resume_from=previous)
+    resumed = reconcile(**options)
+    assert resumed["clusters"]["cluster-1"]["voter"] == "3"
+
+    # A matching resume checkpoint does not vouch for today's mounted files.
+    target = Path(standby_files[0]["copies"][0][role])
+    original = target.read_bytes()
+    target.write_bytes(bytes(len(original)))
+    rejected = reconcile(**options)
+    assert rejected["status"] == evidence.UNVERIFIED, rejected
+    assert "clusters" not in rejected
+    assert [failure["check"] for failure in rejected["failures"]] == [
+        "standby_recovery"
+    ]
+
+    # After recovery the rollout can finish, but its completed checkpoint
+    # must still report the retained dependency at the final decision.
+    target.write_bytes(original)
+    previous.write_text(json.dumps(resumed))
+    document.update(voters=voters, final=final)
+    complete = reconcile(**options)
+    assert complete["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
+    previous.write_text(json.dumps(complete))
+    result = reconcile(antfly=binary, resume_from=previous, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    (copy,) = result["dependency_manifest"]["standby_copies"]
+    assert copy["restored_from"][role]["local_scope_id"] == pair[role]
+
+
 def test_standby_version_nine_reconciles_encrypted_artifacts(
     mounted_standby, artifact_plan, snapshot_plan, packaged_artifact, tmp_path
 ):

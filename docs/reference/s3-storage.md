@@ -1728,6 +1728,12 @@ The plan and the recovery operator still establish which snapshot was
 mounted. The verifier does not contact the cloud provider or establish
 separate failure domains.
 
+During a rolling rotation, supply the pinned CLI and both mounts at
+each progress check. If either file changes, the verifier withholds
+the next restart decision. Recheck after recovering the pinned file.
+A completed restart checkpoint can still yield `retirement_dependency`
+when a retained restore uses the old key.
+
 #### Earlier plan versions
 
 Version 2 plans omit the `inventory` path. They retain the fleet key check
