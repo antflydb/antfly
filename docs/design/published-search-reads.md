@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1052 at `758cf950ee` returned 1,586 exact reads across 600 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Runs 1043–1045 and 1052 passed both internal and public deadline gates. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | All 624 decisions retired in 1052. Up to ten commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Runs 1066–1067 at `a77949f701` returned 5,376 exact reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Runs 1066–1067 passed both internal and public deadline gates. Both ten-second isolation checks passed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | All 1,248 decisions retired across 1066–1067. Up to nine commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -817,8 +817,42 @@ Implementation and qualification are tracked separately.
   A reduced target evicted one store on a control read. A deliberately
   parked last-reader close fenced a readmitted path while a sibling
   committed and observed its next watermark. Ten repeats of all four
-  isolation and allocation-failure cases passed without leaks. This
-  revision still needs combined consensus and sustained qualification.
+  isolation and allocation-failure cases passed without leaks. Combined
+  qualification follows below.
+- [x] Run 1065 at `a77949f701` passed 137 build steps with
+  `zig build antfly-statement-apply-test statement-admission-test quepaxa-mounted-table-test antfly -Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1`
+  from `zig/`. All 8 ordered apply, 16 mounted and 30 admission tests
+  passed. Both local managed isolation runs passed with this binary.
+  Run `test_hourly_statement.py::test_ordered_storage_managed_isolation`
+  with the migration fixture below and `ANTFLY_TEST_ORDERED_APPLY=1`.
+  Set just one of `ANTFLY_TEST_PARK_ORDERED_COMMIT=1` and
+  `ANTFLY_TEST_PARK_ORDERED_PROJECTION=1` per run. A disjoint table
+  completed writes, read-index checks and hourly aggregations during
+  each ten-second pause.
+- [x] Run 1066 used the same ordered apply setting without pauses on
+  the local Raft #2164 case. Across 600 replacements on 120,000 rows
+  and 16 shards, all 2,890 reads matched with no public failures or
+  internal waits. All 624 decisions retired. Up to nine commits
+  overlapped a scan. Peak combined RSS was 977,456 KiB and combined
+  disk was 449,536 KiB. Throughput was 4.15 reads/s.
+- [ ] Tail latency remains open. Materialized p99 was 1,919 ms
+  (2,766 reads), forced p99 10,549 ms (124 reads), batch p99 2,868 ms.
+  Traced native and projection maxima were 977 and 254 ms. Near batch
+  400 the one-minute host load was 36 on 14 logical CPUs with other
+  builds running. These samples cannot attribute the variance.
+- [x] Run 1067 repeated 1066 without changing the binary or deadlines.
+  All 2,486 reads matched and all 624 decisions retired. Zero internal
+  waits and zero failed requests. Up to seven overlapping commits,
+  throughput 3.84 reads/s, peak combined RSS 939,536 KiB and combined
+  disk 459,576 KiB. Materialized p99 was 3,192 ms (2,350 reads), forced
+  p99 11,192 ms (136 reads), batch p99 5,019 ms. Traced native and
+  projection maxima were 2,568 and 1,675 ms.
+- [ ] Treat late batch latency as an unresolved performance regression.
+  Batches taking at least 2 s per consecutive 100 replacements were
+  0/0/0/0/0/0 in 1052, 0/0/2/14/10/10 in 1066, and 0/2/4/5/9/19
+  in 1067. Keep automatic activation off. Compare the previous binary
+  under matched load and correlate per-group queue time, flush and
+  compaction debt with slow transaction phases before assigning cause.
 - [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
