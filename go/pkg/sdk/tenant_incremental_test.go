@@ -295,6 +295,60 @@ func TestTenantEncryptedDeltaFlushFailure(t *testing.T) {
 	}
 }
 
+func TestTenantEncryptedDeltaRecords(t *testing.T) {
+	d := tenantDeltas{dir: t.TempDir()}
+	defer d.close()
+	run, err := d.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []tenantDelta{
+		{}, {Key: strings.Repeat("x", maxTenantDocumentKeyBytes+1)},
+		{Key: "empty", Doc: json.RawMessage{}},
+	} {
+		if err := run.put(invalid); err != errTenantBackup {
+			t.Fatal("invalid record accepted", err)
+		}
+	}
+	for _, invalid := range [][]byte{nil, {1}, {0, 0}, {0, 2, 'x'}} {
+		if err := run.decodeRow(invalid); err != errTenantBackup {
+			t.Fatal("malformed key accepted", err)
+		}
+	}
+	rows := []tenantDelta{
+		{Key: "a", Doc: json.RawMessage(`{ "label": "<&>" }`)},
+		{Key: "b", Doc: json.RawMessage(`{"label":"second"}`)},
+		{Key: "c"},
+		{Key: strings.Repeat("d", maxTenantDocumentKeyBytes), Doc: json.RawMessage(`{"wide":"` + strings.Repeat("z", maxStreamFrame) + `"}`)},
+	}
+	for _, row := range rows {
+		if err := run.put(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run.seal(); err != nil {
+		t.Fatal(err)
+	}
+	var retained []tenantDelta
+	for range rows {
+		if err := run.next(); err != nil {
+			t.Fatal(err)
+		}
+		retained = append(retained, run.row)
+		if !bytes.Equal(run.frames, make([]byte, len(run.frames))) {
+			t.Fatal("plaintext retained after decode")
+		}
+	}
+	if err := run.next(); err != nil || run.row.Key != "" || cap(run.frames) > maxStreamFrame {
+		t.Fatal("invalid end of run", err)
+	}
+	for i, row := range retained {
+		if row.Key != rows[i].Key || (row.Doc == nil) != (rows[i].Doc == nil) || !bytes.Equal(row.Doc, rows[i].Doc) {
+			t.Fatalf("row %d changed after buffer reuse", i)
+		}
+	}
+}
+
 func TestTenantEncryptedDeltaRuns(t *testing.T) {
 	d := tenantDeltas{dir: t.TempDir()}
 	defer d.close()

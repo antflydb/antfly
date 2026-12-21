@@ -226,6 +226,17 @@ func (buf *tenantFrameBuffer) reserve(size int) []byte {
 }
 
 func (buf *tenantFrameBuffer) read(r io.Reader, aead cipher.AEAD, header []byte, position uint64, limit uint32, value any) error {
+	return buf.withPlaintext(r, aead, header, position, limit, func(b []byte) error {
+		if err := jsonv2.Unmarshal(b, value, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return errTenantBackup
+		}
+		return nil
+	})
+}
+
+// consume must copy any retained bytes. The decrypted frame is cleared even
+// on a failed decode, including when the record exceeds the reuse limit.
+func (buf *tenantFrameBuffer) withPlaintext(r io.Reader, aead cipher.AEAD, header []byte, position uint64, limit uint32, consume func([]byte) error) error {
 	var size uint32
 	if err := binary.Read(r, binary.BigEndian, &size); err != nil {
 		return err
@@ -239,14 +250,10 @@ func (buf *tenantFrameBuffer) read(r io.Reader, aead cipher.AEAD, header []byte,
 		return err
 	}
 
-	// Unmarshal copies retained row images before the next read.
 	b, err := aead.Open(frame[:0], nil, frame, binary.BigEndian.AppendUint64(header, position))
 	if err != nil {
 		return errTenantBackup
 	}
 
-	if err := jsonv2.Unmarshal(b, value, jsonv2.RejectUnknownMembers(true)); err != nil {
-		return errTenantBackup
-	}
-	return nil
+	return consume(b)
 }

@@ -22,8 +22,10 @@ package sdk
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"maps"
@@ -67,7 +69,25 @@ func (r *tenantRun) put(row tenantDelta) error {
 	if r.writer.w == nil || r.count >= (1<<32)-1 {
 		return errTenantBackup
 	}
-	if err := r.writer.frame(row, r.count); err != nil {
+	// Private scratch only. The segment reader already validated the JSON.
+	// Store the key length, key and original document in a single encrypted
+	// frame. An absent document denotes a tombstone. No JSON round trip is
+	// needed at any merge level.
+	if len(row.Key) == 0 || len(row.Key) > maxTenantDocumentKeyBytes || len(row.Doc) > maxLogFrame || (row.Doc != nil && len(row.Doc) == 0) {
+		return errTenantBackup
+	}
+	size, err := tenantFrameSize(2+len(row.Key)+len(row.Doc), r.writer.aead.Overhead())
+	if err != nil {
+		return err
+	}
+	frame := r.writer.frames.reserve(4 + size)
+	binary.BigEndian.PutUint32(frame, uint32(size))
+	payload := binary.BigEndian.AppendUint16(frame[4:4], uint16(len(row.Key)))
+	payload = append(payload, row.Key...)
+	payload = append(payload, row.Doc...)
+	// Seal in place. Only ciphertext reaches the buffered file writer.
+	aad := binary.BigEndian.AppendUint64(r.writer.header, r.count)
+	if err := r.writer.write(r.writer.aead.Seal(frame[:4], nil, payload, aad)); err != nil {
 		return err
 	}
 	r.count++
@@ -90,10 +110,25 @@ func (r *tenantRun) next() error {
 		}
 		r.reader = bufio.NewReaderSize(r.file, tenantRunBuffer)
 	}
-	if err := r.frames.read(r.reader, r.writer.aead, r.writer.header, r.offset, maxLogFrame, &r.row); err != nil {
+	if err := r.frames.withPlaintext(r.reader, r.writer.aead, r.writer.header, r.offset, maxLogFrame, r.decodeRow); err != nil {
 		return err
 	}
 	r.offset++
+	return nil
+}
+
+func (r *tenantRun) decodeRow(payload []byte) error {
+	if len(payload) < 2 {
+		return errTenantBackup
+	}
+	n := int(binary.BigEndian.Uint16(payload))
+	if n == 0 || n > maxTenantDocumentKeyBytes || n > len(payload)-2 {
+		return errTenantBackup
+	}
+	r.row.Key = string(payload[2 : 2+n])
+	if len(payload) > 2+n {
+		r.row.Doc = bytes.Clone(payload[2+n:])
+	}
 	return nil
 }
 
@@ -108,6 +143,7 @@ type tenantDeltas struct {
 func (d *tenantDeltas) create() (*tenantRun, error) {
 	var key [32]byte
 	rand.Read(key[:])
+	defer clear(key[:])
 	cipher, err := tenantBackupCipher(key[:])
 	if err != nil {
 		return nil, err
@@ -116,7 +152,10 @@ func (d *tenantDeltas) create() (*tenantRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	run := &tenantRun{file: f, writer: tenantSegmentWriter{w: bufio.NewWriterSize(f, tenantRunBuffer), aead: cipher, header: []byte("antfly/tenant/scratch/1")}}
+	const domain = "antfly/tenant/scratch/1"
+	// Reserve the ordinal suffix once. Each run has a single reader or writer.
+	header := append(make([]byte, 0, len(domain)+8), domain...)
+	run := &tenantRun{file: f, writer: tenantSegmentWriter{w: bufio.NewWriterSize(f, tenantRunBuffer), aead: cipher, header: header}}
 	if d.open == nil {
 		d.open = make(map[*tenantRun]struct{})
 	}

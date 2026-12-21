@@ -11299,6 +11299,18 @@ buffer. On an Apple M4 Max, the median of three three-iteration samples
 of `BenchmarkTenantEncryptedDeltaMerge` for 16,384 rows fell from 200.4
 to 52.3 ms. Allocated bytes per operation fell from 34.0 to 30.5 MB.
 
+After validating the source segment, the SDK now stores each scratch
+record as an encrypted length-prefixed key followed by the original
+document bytes. A missing document denotes a deletion. Each run uses
+its own ephemeral AES-256-GCM key and authenticates record order.
+Intermediate merges avoid parsing and encoding the document again.
+The exported snapshot and segment formats are unchanged. On the same
+machine, three five-iteration samples of the 16,384-row benchmark
+immediately before and after this change gave median times of 81.2 and
+28.9 ms and cumulative allocations of 19.0 and 5.6 MB per merge.
+These are local Go SDK measurements. They exclude cluster writes and
+do not measure peak resident memory.
+
 Snapshot validation reads field names and the owner from each document
 without materializing another field map. It rejects duplicate names and
 reserved top-level fields. Both the reader and the incremental writer
