@@ -8783,6 +8783,21 @@ pub const CudaCompute = struct {
             return;
         }
         if (loaded.quantized) return error.UnsupportedTensorType;
+        // `qwen4_nvfp4_weights.zig`'s NVFP4 routed-expert weight and
+        // block-scale tensors carry packed E2M1/E4M3 bytes under `.u8`
+        // (not GGUF `quantized_storage`, since this loader targets the
+        // generic non-interleaved projection kernel rather than a GGUF
+        // quant type). The generic `dtype != .f32` fallback below widens
+        // each byte through `convertToF32`'s `.u8` branch
+        // (`out[i] = @floatFromInt(value)`), which is correct for a
+        // genuine small-integer tensor but corrupts a packed-byte blob:
+        // every byte becomes its own four-byte float, so the resident
+        // buffer is four times too large and no longer addressable by
+        // the kernel's byte-stride convention. Upload these bytes
+        // unchanged, as the `quantized_storage` branch above does.
+        if (loaded.tensor.dtype == .u8) {
+            return self.insertU8RawWeightFromTensorBorrowedKey(owned_key, &loaded.tensor);
+        }
         // The audio subsampler uses the F32 convolution kernel. Widen its
         // two small filters once at upload rather than passing resident
         // BF16 filters to a kernel that cannot consume them.
@@ -9631,6 +9646,30 @@ pub const CudaCompute = struct {
         });
         self.stats.resident_weight_bytes += data.len * @sizeOf(f32);
         self.stats.resident_weight_bytes += bf16_mirror.len;
+    }
+
+    /// Upload a plain `.u8` host tensor's bytes unchanged: for packed-byte
+    /// blobs (NVFP4 E2M1 nibbles, E4M3 block-scale codes) that are not
+    /// GGUF `quantized_storage` but must not be widened element-by-element
+    /// through `convertToF32`. See the call site's comment in
+    /// `insertWeightFromLoadedBorrowedKey`.
+    fn insertU8RawWeightFromTensorBorrowedKey(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
+        if (tensor.dtype != .u8) return error.UnsupportedTensorType;
+        const shape = try self.allocator.dupe(i64, tensor.shape);
+        errdefer self.allocator.free(shape);
+        var device = try allocRetainedDeviceBuffer(self, tensor.data.len);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
+        try copyFromHostTracked(self, device, tensor.data);
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        try self.resident_weights.put(self.allocator, owned_key, .{
+            .buffer = device,
+            .dtype = .u8,
+            .shape = shape,
+            .elem_count = tensor.elementCount(),
+            .quant_type = null,
+            .owned_by_tensor = false,
+        });
+        self.stats.resident_weight_bytes += tensor.data.len;
     }
 
     // Family methods still called through method syntax.
