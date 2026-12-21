@@ -63367,8 +63367,7 @@ pub const DB = struct {
             const Scan = struct {
                 pin: *RankedStatement,
                 filter: doc_set.ResolvedDocFilter,
-                positive: ?*const Matcher,
-                negative: ?*const Matcher,
+                predicates: Matcher.RowFilters,
                 membership: bool,
                 total: u32 = 0,
                 limit: usize,
@@ -63416,7 +63415,7 @@ pub const DB = struct {
                     for (mapped, 0..) |entry, i| {
                         const ordinal = entry orelse return error.IdentityReadGenerationChanged;
                         if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) continue;
-                        if (collector.membership and collector.positive == null and collector.negative == null and !view.request.include_stored) {
+                        if (collector.membership and collector.predicates.positive == null and collector.predicates.negative == null and !view.request.include_stored) {
                             try collector.accept(collector.keys[i], ordinal, null);
                             continue;
                         }
@@ -63431,8 +63430,7 @@ pub const DB = struct {
                         const temp = collector.scratch.allocator();
                         defer _ = collector.scratch.reset(.retain_capacity);
                         const doc = value orelse return error.CatalogGenerationChanged;
-                        if (collector.positive) |plan| if (!try plan.matchesStored(temp, id, doc)) continue;
-                        if (collector.negative) |plan| if (try plan.matchesStored(temp, id, doc)) continue;
+                        if (!try collector.predicates.matchesStored(temp, id, doc)) continue;
                         try collector.accept(id, ordinal, doc);
                     }
                     collector.used = 0;
@@ -63460,8 +63458,7 @@ pub const DB = struct {
                 .pin = statement,
                 .limit = req.limit,
                 .filter = scope,
-                .positive = if (include) |*plan| plan else null,
-                .negative = if (exclude) |*plan| plan else null,
+                .predicates = try Matcher.RowFilters.init(arena, if (include) |*plan| plan else null, if (exclude) |*plan| plan else null),
                 .membership = membership,
                 .alloc = a,
                 .scratch = .init(a),

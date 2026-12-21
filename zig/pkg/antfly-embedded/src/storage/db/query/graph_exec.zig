@@ -2584,21 +2584,62 @@ pub const PreparedPatternFilter = struct {
         self.* = undefined;
     }
 
+    /// Borrow both plans for the scan lifetime. Compile their combined paths
+    /// once, preserving each plan's numeric semantics on non-projectable rows.
+    pub const RowFilters = struct {
+        positive: ?*const PreparedPatternFilter,
+        negative: ?*const PreparedPatternFilter,
+        combined: ?CompiledPatternFilter = null,
+        selector: ?*const @import("json_projection_plan.zig").Selector = null,
+
+        pub fn init(arena: Allocator, positive: ?*const PreparedPatternFilter, negative: ?*const PreparedPatternFilter) !RowFilters {
+            var plans = RowFilters{ .positive = positive, .negative = negative };
+            const include = positive orelse return plans;
+            const exclude = negative orelse return plans;
+            if (include.selector == null or exclude.selector == null) return plans;
+            const pair = try arena.dupe(CompiledPatternFilter, &.{ include.compiled, exclude.compiled });
+            const combined = CompiledPatternFilter{ .bool_query = .{ .must = pair[0..1], .must_not = pair[1..] } };
+            plans.selector = try combined.selector(arena) orelse return plans;
+            plans.combined = combined;
+            return plans;
+        }
+
+        pub fn matchesStored(self: *const RowFilters, scratch: Allocator, key: []const u8, stored: []const u8) !bool {
+            if (self.combined) |combined| {
+                if (try matchesProjected(combined, self.selector, scratch, key, stored)) |matched| return matched;
+            }
+            if (self.positive) |plan| if (!try plan.matchesStored(scratch, key, stored)) return false;
+            if (self.negative) |plan| if (try plan.matchesStored(scratch, key, stored)) return false;
+            return true;
+        }
+    };
+
+    fn matchesProjected(
+        compiled: CompiledPatternFilter,
+        projection: ?*const @import("json_projection_plan.zig").Selector,
+        scratch_alloc: Allocator,
+        key: []const u8,
+        stored: []const u8,
+    ) !?bool {
+        const raw = std.mem.trim(u8, stored, " \r\n\t");
+        if (projection) |selector| if (raw.len != 0 and (raw[0] == '{' or raw[0] == '[')) {
+            var arena = std.heap.ArenaAllocator.init(scratch_alloc);
+            defer arena.deinit();
+            var view = JsonView.init(arena.allocator(), stored);
+            view.parse_numbers = true;
+            try view.prepareProjectionWithOptions(selector, .all, .any_container, .{ .defer_fanout = true });
+            return try compiled.matchesWith(arena.allocator(), key, &view);
+        };
+        return null;
+    }
+
     pub fn matchesStored(
         self: *const PreparedPatternFilter,
         scratch_alloc: Allocator,
         key: []const u8,
         stored: []const u8,
     ) !bool {
-        const raw = std.mem.trim(u8, stored, " \r\n\t");
-        if (self.selector) |selector| if (raw.len != 0 and (raw[0] == '{' or raw[0] == '[')) {
-            var arena = std.heap.ArenaAllocator.init(scratch_alloc);
-            defer arena.deinit();
-            var view = JsonView.init(arena.allocator(), stored);
-            view.parse_numbers = true;
-            try view.prepareProjectionWithOptions(selector, .all, .any_container, .{ .defer_fanout = true });
-            return self.compiled.matchesWith(arena.allocator(), key, &view);
-        };
+        if (try matchesProjected(self.compiled, self.selector, scratch_alloc, key, stored)) |matched| return matched;
         const exact = self.compiled.hasStandardRange();
         var parsed = try std.json.parseFromSlice(std.json.Value, scratch_alloc, stored, .{ .parse_numbers = !exact });
         defer parsed.deinit();
@@ -8137,6 +8178,34 @@ test "prepared pattern filters borrow validated document spans with unchanged se
         try std.testing.expectEqual(expected, try filter.matchesStored(quota.allocator(), "a", raw));
         try std.testing.expectEqual(@as(usize, 0), quota.live);
         try std.testing.expect(quota.peak < 128 << 10);
+    }
+}
+
+test "paired row filters share one projection for exact ranges and exclusions" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var include = try PreparedPatternFilter.init(a,
+        \\{"range":{"amount":{"gt":9007199254740992}}}
+    );
+    defer include.deinit();
+    var exclude = try PreparedPatternFilter.init(a,
+        \\{"disjuncts":[{"range":{"amount":{"gt":9007199254740993}}},{"term":{"/meta/status":"blocked"}}]}
+    );
+    defer exclude.deinit();
+    const Filters = PreparedPatternFilter.RowFilters;
+    const paired = try Filters.init(arena.allocator(), &include, &exclude);
+    try std.testing.expect(paired.selector != null);
+    const separate = Filters{ .positive = &include, .negative = &exclude };
+    for ([_]struct { row: []const u8, want: bool }{
+        .{ .row = "{\"amount\":9007199254740992}", .want = false },
+        .{ .row = "{\"amount\":9007199254740993}", .want = true },
+        .{ .row = "{\"amount\":9007199254740994}", .want = false },
+        .{ .row = "{\"amount\":9007199254740993,\"meta\":{\"status\":\"blocked\"}}", .want = false },
+        .{ .row = "42", .want = false },
+    }) |case| {
+        try std.testing.expectEqual(case.want, try separate.matchesStored(a, "id", case.row));
+        try std.testing.expectEqual(case.want, try paired.matchesStored(a, "id", case.row));
     }
 }
 
