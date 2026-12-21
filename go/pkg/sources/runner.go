@@ -78,6 +78,8 @@ type Source struct {
 	Identity             Identity        `json:"identity,omitzero"`
 }
 type Runner struct {
+	// OnAttachmentDiagnostic receives committed warnings, including cached pages.
+	OnAttachmentDiagnostic func(sourceID string, diagnostic AttachmentDiagnostic)
 	// MicrosoftGraphKey opts into durable incremental topology with a private 32-byte key.
 	MicrosoftGraphKey func(context.Context, Source) ([]byte, error)
 	RetryQuarantined  bool
@@ -881,7 +883,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		}
 		total = 0
 	}
-	for _, item := range itemsToPublish {
+	for i, item := range itemsToPublish {
 		if err := ctx.Err(); err != nil {
 			return 0, "", err
 		}
@@ -908,10 +910,17 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 			}
 		} else {
 			phase = "read_content"
-			data, err := connector.Read(ctx, request, item)
+			readCtx := ctx
+			driveText := item.SourceKind == ProviderGoogleDrive || (item.SourceKind == ProviderGoogleWorkspace && configString(item.Metadata, "resource") == "drive")
+			if driveText && isDrivePDF(item) {
+				item.OmittedPDFPages = nil
+				readCtx = item.captureOmittedPDFPages(ctx)
+			}
+			data, err := connector.Read(readCtx, request, item)
 			if err != nil {
 				return 0, "", err
 			}
+			itemsToPublish[i].OmittedPDFPages = item.OmittedPDFPages
 			total += int64(len(data))
 			if total > 10<<30 {
 				return 0, "", fmt.Errorf("source run exceeds 10 GiB")
@@ -1048,6 +1057,14 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	if err := writeJSON(statePath, state, 256<<20); err != nil {
 		return 0, "", err
 	}
+	if r.OnAttachmentDiagnostic != nil {
+		for _, item := range state.Published.Objects {
+			for _, page := range item.OmittedPDFPages {
+				r.OnAttachmentDiagnostic(s.ID, AttachmentDiagnostic{Name: item.Filename, Page: page, Code: "pdf_page_ocr_empty"})
+			}
+		}
+	}
+
 	if r.MediaInventory != nil && s.Publication != "text" {
 		if err := r.MediaInventory(ctx, s, nil, state.Published); err != nil {
 			return 0, "", err
@@ -1160,10 +1177,17 @@ func publicationConnector(connector Connector, source Source) (Connector, error)
 		}
 	}
 	if source.Publication == "text" {
+		if drive, ok := connector.(*GoogleConnector); ok && drive.ProviderName == ProviderGoogleDrive {
+			text := *drive
+			text.extractPDF = true
+			return &text, nil
+		}
 		return connector, nil
 	}
 	if c, ok := connector.(*GoogleConnector); ok && c.ProviderName == ProviderGoogleDrive {
-		return &driveMediaConnector{GoogleConnector: c, sourceKind: c.ProviderName}, nil
+		original := *c
+		original.extractPDF = false
+		return &driveMediaConnector{GoogleConnector: &original, sourceKind: c.ProviderName}, nil
 	}
 	if c, ok := connector.(*CollaborationConnector); ok {
 		config, err := decodeSourceConfig[CollaborationConfig](source.Config)
@@ -1184,6 +1208,11 @@ func publicationConnector(connector Connector, source Source) (Connector, error)
 		return &driveMediaConnector{GoogleConnector: c.drive(), sourceKind: ProviderGoogleWorkspace}, nil
 	}
 	return connector, nil
+}
+
+func isDrivePDF(item Item) bool {
+	return configString(item.Metadata, "export_mime_type") == "" &&
+		(strings.EqualFold(strings.TrimSpace(strings.SplitN(MediaMIME(item), ";", 2)[0]), "application/pdf") || strings.EqualFold(filepath.Ext(item.Filename), ".pdf"))
 }
 
 type driveMediaConnector struct {

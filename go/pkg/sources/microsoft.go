@@ -33,6 +33,8 @@ var errMicrosoftScanLimit = fmt.Errorf("%w: Microsoft drive exceeds scan limit",
 var errMicrosoftSelectionLimit = fmt.Errorf("%w: Microsoft selection exceeds document limit", ErrInventoryIncomplete)
 var errMicrosoftMedia = fmt.Errorf("%w: Microsoft sources support text publication only", ErrInvalidInput)
 
+const defaultMicrosoftTextVersion = "microsoft-text-v2"
+
 func microsoftID(value string) bool {
 	if value == "" || value == "." || value == ".." || len(value) > 512 {
 		return false
@@ -170,7 +172,7 @@ func (c *CollaborationConnector) microsoftSourceItem(r Request, config Collabora
 	// republish path/title/link without changing provider identity.
 	version := c.ExtractorVersion
 	if version == "" {
-		version = "microsoft-text-v1"
+		version = defaultMicrosoftTextVersion
 	}
 	modified, _ := microsoftModifiedTime(file.LastModifiedDateTime)
 	modifiedText := ""
