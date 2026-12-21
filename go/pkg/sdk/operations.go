@@ -799,6 +799,9 @@ func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 		if !truncated && json.Unmarshal(body, &diagnostic) == nil && len(diagnostic.Code) == 5 && diagnostic.Message != "" {
 			return nil, &SQLExecutionError{StatusCode: resp.StatusCode, Diagnostic: diagnostic}
 		}
+		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"migration fence unavailable"}`)) {
+			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, errMigrationFenceUnavailable)
+		}
 		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"tenant operation unavailable"}`)) {
 			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, ErrTenantOperationUnavailable)
 		}

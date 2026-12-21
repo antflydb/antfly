@@ -59,7 +59,10 @@ func TestTenantNativeIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(WithTenantBitmapCompression(context.Background()), 7*time.Minute)
+	// This single probe includes migration, external ACL checks and three
+	// 10,000-entry publications against a stripped Debug server. Retain
+	// the individual request deadlines and the enclosing test deadline.
+	ctx, cancel := context.WithTimeout(WithTenantBitmapCompression(t.Context()), 15*time.Minute)
 	defer cancel()
 	job := TenantIndexJob{Scope: TenantIndexScope{"alpha", "red", "handbook", 9, table, 16}}
 	rng := rand.New(rand.NewPCG(37, 19))
