@@ -446,7 +446,7 @@ fn runQuePaxaRoutedRestart() !void {
     const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
     defer a.free(path);
     const binding = mounted.Binding{ .table = "docs", .table_id = 7, .metadata_group = 9, .metadata_incarnation = "11111111111111111111111111111111".* };
-    const cfg = Log.Config{ .group = 77, .epoch = 1, .node = 1, .members = .{1}, .application = try binding.applicationId() };
+    const cfg = Log.Config{ .group = 77, .epoch = 1, .ordered_membership = true, .incarnation = binding.metadata_incarnation, .node = 1, .members = .{1}, .application = try binding.applicationId() };
     var return_binding = binding;
     return_binding.table = "returning";
     return_binding.table_id = 10;
@@ -1160,6 +1160,24 @@ fn runQuePaxaRoutedRestart() !void {
         var record = (try bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "abc", .{ .include_primary_digest = true }, .read_index)) orelse return error.MissingDocument;
         defer record.deinit(a);
         try std.testing.expectEqualStrings("{\"count\":9}", record.json);
+        // A valid quorum checkpoint cannot manufacture a native timeline
+        // for this legacy placement, including after reopening its WAL.
+        {
+            var descriptor = try bound.owner.loadDescriptorWithDeadline(a, cfg.group, binding.table, null);
+            defer descriptor.deinit(a);
+            var left = routing.fenceForRoute(routing.resolveRouteForKey("abc").?);
+            left.statement_timeline = activated.statement_timeline;
+            const before = try peer.captureFrozenPrefix(&sink);
+            try std.testing.expectError(error.MissingTimelineBaseline, table_host.observeStatement(.{
+                .owner = bound.owner,
+                .table = binding.table,
+                .descriptor = descriptor,
+                .fence = left,
+                .participant = null,
+                .deadline_ns = std.math.maxInt(u64),
+            }));
+            try std.testing.expectEqualDeep(before, try peer.captureFrozenPrefix(&sink));
+        }
         try std.testing.expect(record.version != 0);
         if (pass == 0) version = record.version else try std.testing.expectEqual(version.?, record.version);
         if (pass == 0) {

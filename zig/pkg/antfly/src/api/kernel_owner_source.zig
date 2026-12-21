@@ -10406,6 +10406,20 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer self.mutex.unlock();
             if (lease.entry.frozen_population_scope != null or !residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
         }
+        return observeLeasedStatement(&lease, group, table, lineage, id, controls);
+    }
+
+    /// A quorum snapshot callback holds the peer mutex. It must never
+    /// join an owner open, refresh descriptors or perform peer I/O.
+    pub fn observeResidentStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
+        const controls = ReadControls{ .execution_deadline_ns = deadline };
+        try controls.check();
+        var lease = try self.borrowObservation(group, table, descriptor) orelse return error.StorageReadTemporarilyUnavailable;
+        defer lease.deinit();
+        return observeLeasedStatement(&lease, group, table, lineage, id, controls);
+    }
+
+    fn observeLeasedStatement(lease: *Lease, group: u64, table: []const u8, lineage: [16]u8, id: ?[16]u8, controls: ReadControls) !StatementObservation {
         const timeline = try lease.owner().timelineOwner(table, group);
         const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
         const participant = if (id) |key| try timeline.participant(lineage, key) else null;

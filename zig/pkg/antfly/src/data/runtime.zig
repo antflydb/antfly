@@ -21058,6 +21058,32 @@ pub const DataServer = struct {
         const budget = catalog.budget(null);
         const until = budget.nowNs() +| (deadline_ns -| platform_time.monotonicNs());
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
+        if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
+            .unavailable => return error.ReadUnavailable,
+            .mounted => |mounted| {
+                const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline_ns -| platform_time.monotonicNs());
+                var desc = try owner.loadDescriptorWithDeadline(alloc, group_id, table_name, owner_deadline);
+                defer desc.deinit(alloc);
+                const cut = try mounted.observeStatement(.{
+                    .owner = owner,
+                    .table = table_name,
+                    .descriptor = desc,
+                    .fence = fence,
+                    .participant = txn_id,
+                    .deadline_ns = deadline_ns,
+                });
+                try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
+                switch (shards.route(group_id)) {
+                    .mounted => |current| if (current != mounted) return error.ReadUnavailable,
+                    else => return error.ReadUnavailable,
+                }
+                const barrier = mounted.readSafetyBarrier();
+                try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, deadline_ns, .none);
+                if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+                return cut.observed.participant orelse error.ReadUnavailable;
+            },
+            .raft => {},
+        };
         const before = try captureFrozenReadProof(self, group_id);
         const apply = try self.readTransactionBarrier(group_id, deadline_ns);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;

@@ -288,7 +288,32 @@ pub const TableHost = struct {
         drained: std.Io.Condition = .init,
     };
     const WorkMode = enum { current, recover };
+    pub const StatementRead = struct {
+        owner: *KernelOwner,
+        table: []const u8,
+        descriptor: KernelOwner.LoadedDescriptor,
+        fence: metadata.CatalogRouteFence,
+        participant: ?[16]u8,
+        deadline_ns: u64,
+    };
+
+    pub const StatementCut = struct {
+        proof: ReadSafetyBarrier.FrozenProof,
+        observed: KernelOwner.StatementObservation,
+    };
+
+    pub fn observeStatement(self: *TableHost, read: StatementRead) !StatementCut {
+        const group = read.fence.route.group_id;
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const observe = entry.work.observe_statement orelse return error.ReadUnavailable;
+        var cut = try observe(entry.work.ptr, &read);
+        cut.proof.quepaxa.?.mount_generation = entry.generation;
+        return cut;
+    }
+
     const Work = struct {
+        observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
@@ -744,7 +769,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -893,6 +918,56 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             try context.ensureActive();
             return .{ .cut = capture.cut, .receipt = try split_cutover.Receipt.sign(scope, request.role, capture.cut, member, root) };
+        }
+
+        /// The checkpoint cursor, prefix and native receipt must describe
+        /// one applied state. The configuration is a replay identity only.
+        fn observeMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead) !TableHost.StatementCut {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const fence = read.fence;
+            if (fence.statement_timeline == null) return error.MissingTimelineBaseline;
+            if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null or
+                self.binding.fk_reservation != null or self.apply.kernel_owner_source != read.owner or
+                fence.route.execution != .raft or fence.route.group_id != self.peer.log.config.group or
+                fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
+                !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
+                !std.mem.eql(u8, self.binding.table, read.table)) return error.InvalidTimelineOwner;
+            const target: @import("statement_entry.zig").Target = .{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            try target.validate();
+            const remaining = read.deadline_ns -| @import("antfly_platform").time.monotonicNs();
+            if (remaining == 0) return error.DeadlineExceeded;
+            var quorum = self.workWait(.none);
+            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.nowNs() +| remaining);
+            const Capture = struct {
+                mount: *Self,
+                request: *const TableHost.StatementRead,
+                cut: TableHost.StatementCut = undefined,
+
+                pub fn open(c: *@This(), index: u64) !void {
+                    const m = c.mount;
+                    const req = c.request;
+                    const prefix = try m.peer.appliedPrefixLocked(index);
+                    const config = prefix.config;
+                    if (!m.publicServing() or config.application != try m.binding.applicationId()) return error.WrongTableApplication;
+                    const incarnation = config.incarnation orelse return error.ReadUnavailable;
+                    if (!config.ordered_membership or !std.meta.eql(incarnation, m.binding.metadata_incarnation)) return error.InvalidTimelineOwner;
+                    const observed = try req.owner.observeResidentStatement(config.group, req.table, req.descriptor, req.fence.statement_timeline.?.lineage, req.participant, req.deadline_ns);
+                    const position = observed.progress.progress.position;
+                    const ns = req.fence.route.identity_namespace;
+                    if (index == 0 or position.index != index or position.term != config.epoch or
+                        !observed.progress.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelinePosition;
+                    c.cut = .{ .proof = .{ .applied_index = index, .quepaxa = .{
+                        .incarnation = incarnation,
+                        .configuration = config.epoch,
+                        .prefix = prefix.cut.hash,
+                    } }, .observed = observed };
+                }
+            };
+            var capture: Capture = .{ .mount = self, .request = read };
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &capture });
+            return capture.cut;
         }
 
         fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, retained: bool) !MergeReadCut {
