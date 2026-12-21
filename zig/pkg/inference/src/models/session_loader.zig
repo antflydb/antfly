@@ -51,7 +51,6 @@ pub const ModelLoadPreflight = struct {
     check: *const fn (*anyopaque, []const u8, *const manifest_mod.ModelManifest, backends.BackendType, ?@import("../graph/backend_contracts.zig").A4bInferenceRequest) anyerror!ModelLoadAdmission,
 };
 pub const Host = struct {
-    verification_cache: ?*@import("../registry/published_artifacts.zig").VerificationCache = null,
     preflight: ?ModelLoadPreflight = null,
     context: *anyopaque,
     admission_enabled: bool,
@@ -247,7 +246,6 @@ fn loadPreferredWithArtifactsImpl(
         borrowed,
     );
     defer proof.deinit();
-    if (proof.owned != null) proof.artifacts().verification_cache = host.verification_cache;
     const construction_root = try proof.artifacts().constructionPath(model_dir);
     defer proof.artifacts().allocator.free(construction_root);
     // Bind explicit selections once, before any backend policy or admission.
@@ -549,7 +547,6 @@ fn loadComponentImpl(
     const io = if (control) |active| active.io orelse source_session_manager.io orelse std.Options.debug_io else source_session_manager.io orelse std.Options.debug_io;
     var construction_proof = try ComponentConstruction.init(allocator, io, selected, control, borrowed);
     defer construction_proof.deinit();
-    if (construction_proof.owned != null) construction_proof.artifacts().verification_cache = host.verification_cache;
     var bound = try BoundModelSource.init(&construction_proof, model_path, ModelSource.kindForPath(model_path), null, null);
     defer bound.deinit();
     var device_order_scratch: backends.BackendOrderBuffer = undefined;

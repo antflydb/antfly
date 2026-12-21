@@ -1718,7 +1718,6 @@ pub const Runtime = struct {
         const io = self.publicationIo(control);
         var proof = try ComponentConstruction.init(self.allocator, io, .{ .path = self.model_dir, .publication = self.managed_publication }, control, null);
         defer proof.deinit();
-        proof.artifacts().verification_cache = self.host.session_loading.verification_cache;
         const physical = try proof.artifacts().constructionPath(path);
         defer self.allocator.free(physical);
         try proof.artifacts().verifyPath(physical);
@@ -2124,7 +2123,6 @@ pub fn preparePrimary(allocator: std.mem.Allocator, model_dir: []const u8, sourc
     var tokenizer_artifacts = try PublishedArtifacts.init(allocator, io, model_dir, .{ .publication = managed_publication });
     var artifacts_owned = true;
     defer if (artifacts_owned) tokenizer_artifacts.deinit();
-    tokenizer_artifacts.verification_cache = preparation.host.session_loading.verification_cache;
     const resolution_file_revision = try resolutionModelRevisionWithControl(allocator, sm.io orelse std.Options.debug_io, man, control orelse .{});
     const resolution_revision = try modelIdentityWithArtifacts(allocator, io, model_dir, man, &tokenizer_artifacts, control orelse .{});
     const embedding_signature: ?[32]u8 = if (man.embedding_style == .embedding_gemma2)
@@ -2390,7 +2388,6 @@ pub const PlanningPreparation = struct {
     /// The returned planning assets retain no pointer to this owner.
     borrowed_artifacts: ?*PublishedArtifacts = null,
     expected_publication: ?[32]u8 = null,
-    verification_cache: ?*@import("../registry/published_artifacts.zig").VerificationCache = null,
     backend_snapshot: backends.SessionManager,
     identity_io: ?std.Io,
     tokenizer_options: @import("tokenizer_loader.zig").Options = .{},
@@ -2415,7 +2412,6 @@ pub fn loadPlanningAssets(allocator: std.mem.Allocator, model_dir: []const u8, i
     var man = try manifest_mod.loadFromDir(allocator, model_dir);
     errdefer man.deinit();
     if (!std.meta.eql(artifacts.publication, man.managed_publication)) return error.ModelArtifactsChanging;
-    if (owned_artifacts != null) artifacts.verification_cache = preparation.verification_cache;
     var proof = session_loader.ComponentConstruction.borrowingUnderLease(io, artifacts);
     defer proof.deinit();
     var bound = try session_loader.BoundModelSource.init(&proof, model_dir, @import("model_source.zig").ModelSource.kindForPath(model_dir), &man, null);
@@ -2596,8 +2592,11 @@ pub fn modelIdentityWithArtifacts(a: std.mem.Allocator, io: std.Io, model_dir: [
             if (published) |source| {
                 try source.verifyFileWithControl(artifact.path, control);
                 if (artifact.sha256) |digest| {
-                    // verifyFile authenticated this digest against the actual
-                    // file and retained its complete construction stamp.
+                    // This is a cache key, not a security check: verifyFile
+                    // only confirms size and kind now, so trust the
+                    // receipt's own digest (proven once at pull time)
+                    // instead of rehashing the whole file just to derive an
+                    // identity for it.
                     _ = std.fmt.hexToBytes(&decoded, digest) catch return error.InvalidManagedDownload;
                 } else decoded = try ArtifactDigestCache.digestWithControl(io, artifact, control);
             } else decoded = try ArtifactDigestCache.digestWithControl(io, artifact, control);
