@@ -4734,6 +4734,13 @@ const DataRaftBatchProtocolPreflight = struct {
     activatable_version: u16 = 0,
     /// Unknown capability is retryable, not confirmed decoder incompatibility.
     failure: enum { none, unavailable, unsupported } = .none,
+
+    fn admissionFailure(self: @This(), minimum: u16, probed: u16) error{ UnsupportedRaftBatchProtocolVersion, Unavailable } {
+        // Missing routes, a failed barrier and rejection of an optional
+        // upgrade say nothing about support for the mandatory decoder.
+        if (self.failure == .unsupported and probed == minimum) return error.UnsupportedRaftBatchProtocolVersion;
+        return error.Unavailable;
+    }
 };
 
 const DataRaftProtocolPeer = struct {
@@ -24490,9 +24497,9 @@ pub const DataServer = struct {
                             }
                         }
                         if (active_protocol_version < minimum_protocol_version) {
-                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
-                            if (@import("antfly_local_sources").api_internal_batch.requiresDocumentVersionsEnvelope(req)) return error.UnsupportedRaftBatchProtocolVersion;
-                            if (@import("../api/internal_batch_forwarding.zig").graphTransactionProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
+                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
+                            if (@import("antfly_local_sources").api_internal_batch.requiresDocumentVersionsEnvelope(req)) return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
+                            if (@import("../api/internal_batch_forwarding.zig").graphTransactionProtocol(req) != null) return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
                             if (req.relational_index_owner_control != null) return error.UnsupportedNativeIndexOwner;
                             // Cleanup remains queued until every applying peer
                             // supports its corrected decoder. Nothing was appended.
@@ -24500,7 +24507,7 @@ pub const DataServer = struct {
                             // Bulk ACKs have a compatible single-command path.
                             // This is a feature rejection before ACK admission,
                             // never a classification of an accepted write.
-                            if (@import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
+                            if (@import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(req) != null) return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
                             if (req.transaction) |transaction| if (transaction == .acknowledge_many) return error.UnsupportedOperation;
                             if (minimum_protocol_version >= data_raft_batch.merge_copy_attempt_protocol_version)
                                 return error.RaftBatchMergeProtocolUnavailable;
@@ -36055,9 +36062,10 @@ pub const DataServer = struct {
         const groups = try collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id);
         defer self.alloc.free(groups);
         const all_local = groups.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id);
+        const ready = catalogRefreshGroups(groups, snapshot.placement_intents, registration.node_id);
         var warmed: u64 = 0;
         for (snapshot.ranges) |range| {
-            if (!all_local and !containsSortedU64(groups, range.group_id)) continue;
+            if (!all_local and !containsSortedU64(ready, range.group_id)) continue;
             const table = findTableById(snapshot.tables, range.table_id) orelse continue;
             if (self.warmProvisionedGroup(range.group_id, table.name, .serving)) warmed += 1;
         }
@@ -36299,7 +36307,8 @@ pub const DataServer = struct {
             };
         };
 
-        const routes = self.collectStartupCatchUpRoutes(snapshot, local_group_ids, deferred_groups, &dirty_tables, full_scan, started_at_ms) catch |err| {
+        const ready = catalogRefreshGroups(local_group_ids, snapshot.placement_intents, registration.node_id);
+        const routes = self.collectStartupCatchUpRoutes(snapshot, ready, deferred_groups, &dirty_tables, full_scan, started_at_ms) catch |err| {
             std.log.warn("startup routing failed err={s}", .{@errorName(err)});
             stats.debt_remaining = true;
             stats.unparked_debt_remaining = true;
@@ -37189,7 +37198,7 @@ pub const DataServer = struct {
         var local_groups = std.AutoHashMapUnmanaged(u64, void).empty;
         defer local_groups.deinit(self.alloc);
         try local_groups.ensureTotalCapacity(self.alloc, @intCast(local_group_ids.len));
-        for (local_group_ids) |group_id| local_groups.putAssumeCapacity(group_id, {});
+        for (catalogRefreshGroups(local_group_ids, snapshot.placement_intents, registration.node_id)) |group_id| local_groups.putAssumeCapacity(group_id, {});
 
         var tables = std.AutoHashMapUnmanaged(u64, usize).empty;
         defer tables.deinit(self.alloc);
@@ -38595,14 +38604,15 @@ pub const DataServer = struct {
             snapshot.restore_progresses,
         );
 
+        const refresh_groups = catalogRefreshGroups(local_group_ids, snapshot.placement_intents, registration.node_id);
         var indexes_pending: usize = 0;
         const fingerprint = blk: {
             const next_fingerprint = blk_fingerprint: {
-                try self.reportLocalSchemaProgress(head.metadata_group_id, registration.node_id, local_group_ids, snapshot.tables, snapshot.ranges);
+                try self.reportLocalSchemaProgress(head.metadata_group_id, registration.node_id, refresh_groups, snapshot.tables, snapshot.ranges);
 
                 break :blk_fingerprint antfly.metadata.table_provisioner.provisioningFingerprint(
                     head.metadata_group_id,
-                    local_group_ids,
+                    refresh_groups,
                     provisioning_tables,
                     provisioning_ranges,
                 );
@@ -38614,7 +38624,7 @@ pub const DataServer = struct {
             }
 
             const backend_runtime = try self.ensureBackendRuntime();
-            group_loop: for (local_group_ids) |group_id| {
+            group_loop: for (refresh_groups) |group_id| {
                 if (group_id == head.metadata_group_id) continue;
                 const range = findRangeByGroupId(provisioning_ranges, group_id) orelse continue;
                 const table = findTableById(provisioning_tables, range.table_id) orelse continue;
@@ -45452,6 +45462,27 @@ fn progressMillis(progress: f64) u16 {
 }
 
 const RuntimeStatusGroupIndex = @import("runtime_status_group_index.zig");
+
+// A newly relocated Raft voter replays the original descriptors before
+// it can serve. Opening the current public catalog first can install an FK
+// schema ahead of its private provision entry. Keep reporting membership
+// and replay progress for these groups, but leave their roots to apply.
+fn catalogRefreshGroups(
+    groups: []u64,
+    intents: []const antfly.raft.reconciler.PlacementIntent,
+    node_id: u64,
+) []const u64 {
+    var ready = groups;
+    for (intents) |intent| {
+        if (intent.record.local_node_id != node_id or intent.record.bootstrap_mode != .persisted or
+            intent.relocation_source_node_id == 0 or intent.relocation_source_node_id == node_id or
+            (intent.serving_state != .bootstrapping and intent.serving_state != .replaying)) continue;
+        const index = std.mem.indexOfScalar(u64, ready, intent.record.group_id) orelse continue;
+        std.mem.copyForwards(u64, ready[index..], ready[index + 1 ..]);
+        ready = ready[0 .. ready.len - 1];
+    }
+    return ready;
+}
 
 fn collectLocalGroupIds(
     alloc: std.mem.Allocator,
@@ -62743,6 +62774,8 @@ fn consumerTests() type {
                 const mixed = server.dataRaftBatchProtocolPreflight(a, plan, required, std.math.maxInt(u64), null);
                 try std.testing.expectEqual(@as(u16, 0), mixed.activatable_version);
                 try std.testing.expectEqual(.unsupported, mixed.failure);
+                try std.testing.expectEqual(error.UnsupportedRaftBatchProtocolVersion, mixed.admissionFailure(required, required));
+                try std.testing.expectEqual(error.Unavailable, mixed.admissionFailure(required - 1, required));
                 try std.testing.expectEqual(@as(u64, 123), mixed.conf_state_fingerprint);
                 try std.testing.expectEqualSlices(usize, &.{ 1, 1, 0 }, &fake.probes);
                 fake.versions[1] = required;
@@ -62754,6 +62787,7 @@ fn consumerTests() type {
                 const unknown = server.dataRaftBatchProtocolPreflight(a, plan, required, std.math.maxInt(u64), null);
                 try std.testing.expectEqual(@as(u16, 0), unknown.activatable_version);
                 try std.testing.expectEqual(.unavailable, unknown.failure);
+                try std.testing.expectEqual(error.Unavailable, unknown.admissionFailure(required, required));
                 plan.routes_complete = false;
                 const missing = server.dataRaftBatchProtocolPreflight(a, plan, required, std.math.maxInt(u64), null);
                 try std.testing.expectEqual(.unavailable, missing.failure);

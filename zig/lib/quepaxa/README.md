@@ -1873,6 +1873,17 @@ HTTP 500 on a post-cutover traversal during the matrix and passed three isolated
 reruns. The fixture skips the Raft donor-owned case.
 [Distributed merge scenarios](../../e2e/antfly/test_online_merge_recovery.py)
 
+The [foreign-key relocation scenario](../../e2e/antfly/test_relational_integrity_recovery.py)
+passed twice on both engines with stripped Debug servers. It exercises a
+cascade while the entire group can negotiate decoder support, drains a
+voter, restarts the remaining original voters with only one online and
+reads through the replacement. A new insert keeps its identity sequence,
+an orphan fails, and a second cascade removes the surviving rows. Raft
+defers public catalog setup on the replaying target so the private child
+bootstrap runs first. If deletes reduce the document count below the
+relocation watermark, a healthy existing voter must confirm the same count
+at the same applied index and voter configuration before cutover.
+
 The DAG authority handoff storage protocol seals a quiescent donor domain
 against its catalog incarnation, transition, owner epoch, and accepted
 revision. The ordered donor command requires a published snapshot, an

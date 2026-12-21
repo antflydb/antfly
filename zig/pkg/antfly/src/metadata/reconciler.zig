@@ -1734,10 +1734,33 @@ fn relocationTargetDataReady(evidence: *const StoreEvidenceIndex, intent: raft_r
     if (status.relocation_generation != intent.relocation_generation) return false;
     if (status.transition_pending) return false;
     if (status.replay_required and !status.replay_caught_up) return false;
-    if (status.doc_count < intent.relocation_doc_count_watermark) return false;
     if (intent.relocation_target_sequence != 0 and status.raft_applied_index < intent.relocation_target_sequence)
         return false;
-    return true;
+    if (status.doc_count >= intent.relocation_doc_count_watermark) return true;
+
+    // Deletes can lower the visible count after the source watermark was
+    // sampled. Require an independent placement at the exact same applied
+    // prefix. Neither a newer timestamp nor log progress alone proves that
+    // the target installed the document generation.
+    if (intent.record.bootstrap_mode != .persisted or intent.relocation_source_node_id == 0 or
+        intent.relocation_target_sequence == 0 or !status.voter_set_known or status.joint_consensus or
+        evidence.isQuePaxaPlacement(intent.record.group_id)) return false;
+    var confirmed = false;
+    for (intent.peer_node_ids) |node_id| {
+        if (node_id == intent.record.local_node_id) continue;
+        const peer = evidence.placementForMember(intent.record.group_id, node_id) orelse continue;
+        if (peer.serving_state != .serving and peer.serving_state != .draining) continue;
+        const peer_store = evidence.storeForIntent(peer) orelse continue;
+        if (peer_store.store_id == store.store_id or !healthyStore(peer_store.*)) continue;
+        const report = evidence.statusForIntent(peer) orelse continue;
+        if (report.relocation_generation != peer.relocation_generation or !report.local_voter or
+            report.transition_pending or (report.replay_required and !report.replay_caught_up) or
+            report.raft_applied_index != status.raft_applied_index or report.joint_consensus or
+            !report.voter_set_known or !std.mem.eql(u8, &report.voter_set_fingerprint, &status.voter_set_fingerprint)) continue;
+        if (report.doc_count != status.doc_count or report.empty != status.empty) return false;
+        confirmed = true;
+    }
+    return confirmed;
 }
 
 fn relocationTargetCutoverReady(evidence: *const StoreEvidenceIndex, intent: raft_reconciler.PlacementIntent) bool {
@@ -6286,6 +6309,54 @@ test "metadata reconciler requires matching relocation generation and raft apply
     evidence = try StoreEvidenceIndex.init(std.testing.allocator, state);
     defer evidence.deinit();
     try std.testing.expect(relocationTargetCutoverReady(&evidence, intent));
+}
+
+test "metadata reconciler relocation after deletes requires matching live voter evidence at the same cut" {
+    const members = [_]u64{ 101, 102, 104 };
+    const target: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 2243, .replica_id = 3, .local_node_id = 104, .bootstrap_mode = .persisted },
+        .store_id = 104,
+        .peer_node_ids = &members,
+        .serving_state = .replaying,
+        .relocation_generation = 17,
+        .relocation_source_node_id = 103,
+        .relocation_doc_count_watermark = 2,
+        .relocation_target_sequence = 91,
+    };
+    const peer: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 2243, .replica_id = 1, .local_node_id = 101 },
+        .store_id = 101,
+        .peer_node_ids = &members,
+    };
+    var reports: [2]table_manager.GroupStatusReport = @splat(.{
+        .group_id = 2243,
+        .raft_applied_index = 94,
+        .doc_count = 1,
+        .empty = false,
+        .local_voter = true,
+        .voter_count = 3,
+        .voter_set_known = true,
+        .voter_set_fingerprint = table_manager.voterSetFingerprint(&members, null),
+    });
+    reports[0].relocation_generation = 17;
+    var stores = [_]table_manager.StoreRecord{
+        .{ .store_id = 104, .node_id = 104, .role = "data", .health_class = "healthy", .live = true, .group_statuses = reports[0..1] },
+        .{ .store_id = 101, .node_id = 101, .role = "data", .health_class = "healthy", .live = true, .group_statuses = reports[1..2] },
+    };
+    var evidence = try StoreEvidenceIndex.init(std.testing.allocator, .{ .placement_intents = &.{ target, peer }, .stores = &stores });
+    defer evidence.deinit();
+    try std.testing.expect(relocationTargetCutoverReady(&evidence, target));
+    reports[1].raft_applied_index -= 1;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
+    reports[1].raft_applied_index += 1;
+    reports[1].doc_count = 2;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
+    reports[1].doc_count = 1;
+    reports[1].relocation_generation = 17;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
+    reports[1].relocation_generation = 0;
+    stores[1].live = false;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
 }
 
 test "metadata reconciler promotes a hydrated relocation learner before serving" {

@@ -24,7 +24,7 @@ import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import requests
@@ -798,7 +798,9 @@ def test_automatically_split_initial_fk_child_keeps_references(
                 cluster, session, table, {"num_shards": 1, "schema": schema}
             )
             assert wait_until(
-                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                lambda table=table: cluster.fully_replicated_topology(
+                    table, shard_count=1
+                ),
                 timeout_s=90,
             ), cluster.debug_logs()
         backups._batch_cluster_docs_when_writable(
@@ -980,7 +982,9 @@ def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
                 cluster, session, table, {"num_shards": 1, "schema": schema}
             )
             topology = wait_until(
-                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                lambda table=table: cluster.fully_replicated_topology(
+                    table, shard_count=1
+                ),
                 timeout_s=90,
             )
             assert topology, cluster.debug_logs()
@@ -988,7 +992,7 @@ def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
         assert groups[parent] != groups[child]
 
         start = time.monotonic()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         later = now + timedelta(days=1)
         backups._seed_cluster_docs_when_writable(
             cluster,
@@ -1107,7 +1111,7 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
                 timeout_s=90,
             )
             assert wait_until(
-                lambda: cluster.fully_replicated_topology(name), timeout_s=90
+                lambda name=name: cluster.fully_replicated_topology(name), timeout_s=90
             ), cluster.debug_logs()
 
         backups._seed_cluster_docs_when_writable(
@@ -1492,6 +1496,19 @@ def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_clust
         original = query(base, insert)
         assert original.ok and original.json()["rows"] == [["1", "7"]], original.text
 
+        # Exercise the same cascade while every decoder is available. Raft
+        # requires all applying peers to advertise support before its first
+        # protocol barrier. The cold majority must retain that activation.
+        for statement in (
+            f"INSERT INTO {parent} VALUES (8)",
+            f"INSERT INTO {child} (id, parent_id) VALUES (100, 8)",
+            f"DELETE FROM {parent} WHERE id = 8",
+        ):
+            response = query(base, statement)
+            assert response.ok, (statement, response.text, cluster.debug_logs())
+        visible = query(base, f"SELECT id, parent_id FROM {child} ORDER BY id")
+        assert visible.ok and visible.json()["rows"] == [["1", "7"]], visible.text
+
         def voters(peer=0):
             snapshot = cluster.metadata_snapshot(peer, request_timeout_s=5)
             return {
@@ -1526,15 +1543,7 @@ def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_clust
             survivors = original_nodes - {draining} | {replacement}
 
             def drained():
-                if (
-                    cluster.backend == "raft"
-                    and new_process.poll() is not None
-                    and "startup failed; see the preceding diagnostic for details (error.InitialChildPublicationChanged)"
-                    in backups._read_log_tail(new_log)
-                ):
-                    pytest.xfail(
-                        "Raft replays the private FK bootstrap on the new public root"
-                    )
+                assert new_process.poll() is None, backups._read_log_tail(new_log)
                 for peer, admin in enumerate(cluster.metadata_admin_urls):
                     try:
                         response = requests.get(
@@ -1549,7 +1558,25 @@ def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_clust
                 return False
 
             def diagnostics():
-                return cluster.debug_logs() + "\n" + backups._read_log_tail(new_log)
+                snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+                placements = [
+                    intent
+                    for intent in snapshot["placement_intents"]
+                    if int(intent["record"]["local_node_id"]) == replacement
+                ]
+                relocating = {int(p["record"]["group_id"]) for p in placements}
+                reports = [
+                    (store["node_id"], report)
+                    for store in snapshot["stores"]
+                    for report in store.get("group_statuses", [])
+                    if int(report["group_id"]) in relocating
+                ]
+                return (
+                    f"replacement placements: {placements}\nreports: {reports}\n"
+                    + cluster.debug_logs()
+                    + "\n"
+                    + backups._read_log_tail(new_log)
+                )
 
             assert wait_until(drained, timeout_s=90), diagnostics()
             cluster.restart_cold_majority(metadata=False, voters=(1,))
@@ -1745,7 +1772,7 @@ def test_publish_not_valid_fk_with_existing_rows(
                 cluster, session, name, {"num_shards": 3, "schema": schema}
             )
             assert wait_until(
-                lambda: cluster.fully_replicated_topology(name), timeout_s=90
+                lambda name=name: cluster.fully_replicated_topology(name), timeout_s=90
             ), cluster.debug_logs()
 
         historical_orphan = {"id": 99}
