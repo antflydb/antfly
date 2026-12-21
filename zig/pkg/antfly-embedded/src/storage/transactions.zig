@@ -6299,21 +6299,58 @@ pub const TxnManager = struct {
 
     const WriterAdmission = enum { normal, ordered, ordered_metadata };
 
+    // Classify the final physical mutation, never the user key or the
+    // transaction verb. Unknown families and arbitrary callbacks still
+    // acquire both writer domains. Replay appends use the replay namespace.
+    fn primaryResolutionKey(key: []const u8) bool {
+        return internal_keys.isInternalUserKey(key) or internal_keys.isInternalMetadataKey(key) or
+            std.mem.startsWith(u8, key, "\x00\x00__txn_") or
+            std.mem.eql(u8, key, ttl.document_version_watermark_key);
+    }
+
+    fn primaryResolution(change: ReservationChange, writes: []const docstore.KVPair, deletes: []const []const u8) bool {
+        const resolution = change.dag_source_resolution orelse return false;
+        if (change.timeline == null or change.dag_batch != null or change.publication != null or
+            change.capture != null or change.terminal != null or change.source_ack != null or change.source_resolution != null or
+            resolution.required or resolution.acceptances.len != 0 or resolution.upload_completion != null) return false;
+        for (writes) |kv| if (!primaryResolutionKey(kv.key)) return false;
+        for (deletes) |key| if (!primaryResolutionKey(key)) return false;
+        return true;
+    }
+
     fn applyBatchStagedWithCapture(self: *TxnManager, comptime recording: bool, writer_admission: WriterAdmission, writes: []const docstore.KVPair, deletes: []const []const u8, replay: ?ReplayAppend, reservation: ?ReservationChange, participant: ?@import("commit_participant.zig").Participant, capture: Capture, scope_cut: ?source_scope.Cut, source_retirement: ?SourceRetirement, legacy_terminal: ?LegacyTerminalResolution) !backend_erased.Ticket {
         // Transaction extras are not a directory initialization/repair API.
         for (writes) |kv| if (std.mem.startsWith(u8, kv.key, topology_debt.family_prefix)) return error.InvalidCommitMetadata;
         for (deletes) |key| if (std.mem.startsWith(u8, key, topology_debt.family_prefix)) return error.InvalidCommitMetadata;
+        const independent_resolution = writer_admission == .ordered and !recording and participant == null and
+            scope_cut == null and source_retirement == null and legacy_terminal == null and
+            reservation != null and primaryResolution(reservation.?, writes, deletes);
         var raw_batch = switch (writer_admission) {
             .normal => try self.store.beginBatch(),
             .ordered, .ordered_metadata => self.store.beginBatchWithOptions(.{
                 .try_write_gate = true,
-                .write_domain = if (writer_admission == .ordered_metadata or (reservation != null and reservation.?.primary_only)) .primary else .general,
+                .write_domain = if (writer_admission == .ordered_metadata or independent_resolution or (reservation != null and reservation.?.primary_only)) .primary else .general,
                 .reserve_publication_at_open = writer_admission == .ordered_metadata,
             }) catch |err| switch (err) {
                 error.WriterLocked => return error.RaftApplyWriterUnavailable,
                 else => return err,
             },
         };
+        // Recovery may find an older prepared source even without a
+        // required flag. Restart under both domains before staging effects.
+        if (independent_resolution) {
+            const evidence = DagPreparedSource.readPacket(&raw_batch, reservation.?.dag_source_resolution.?.id) catch |err| {
+                raw_batch.abort();
+                return err;
+            };
+            if (evidence != null) {
+                raw_batch.abort();
+                raw_batch = self.store.beginBatchWithOptions(.{ .try_write_gate = true }) catch |err| switch (err) {
+                    error.WriterLocked => return error.RaftApplyWriterUnavailable,
+                    else => return err,
+                };
+            }
+        }
         errdefer raw_batch.abort();
         var arena = if (recording) std.heap.ArenaAllocator.init(self.alloc) else {};
         defer if (recording) arena.deinit();
@@ -10400,9 +10437,30 @@ test "docstore statement timeline reserves and resolves with real transaction in
             const observed = try range_visibility.component(&read, owner, marker, &.{});
             try std.testing.expectEqual(@as(?T, T.tick(3)), observed.unresolved_min);
         }
-        _ = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
-            .timeline_decision = .{ .entry = entry(4), .commit = T.tick(5) },
-        });
+        {
+            var background = try store.beginWriteBatchWithOptions(.{ .write_domain = .projection });
+            defer background.abort();
+            const projection = "\x00\x00__algebraic__:3:idx";
+            try background.put(projection, "in progress");
+            const resolution = ResolutionExtraBatch{
+                .timeline_decision = .{ .entry = entry(4), .commit = T.tick(5) },
+            };
+            for ([_][]const u8{ projection, "15:\x00\x00__algebraic__|3:idx", "13:dictionary:v1|3:idx", "22:dictionary_registry:v1|3:idx", "extension" }) |conflict| {
+                var mixed = resolution;
+                mixed.deletes = &.{conflict};
+                try std.testing.expectError(error.RaftApplyWriterUnavailable, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, mixed));
+                mixed.deletes = &.{};
+                mixed.writes = &.{.{ .key = conflict, .value = "mixed" }};
+                try std.testing.expectError(error.RaftApplyWriterUnavailable, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, mixed));
+            }
+            try std.testing.expect(try mgr.hasIntents(id));
+            var ordinary = resolution;
+            ordinary.replay = .{ .sequence = 7, .payload = "opaque" };
+            const second_key = try internal_keys.documentKeyAlloc(a, "another");
+            defer a.free(second_key);
+            ordinary.writes = &.{.{ .key = second_key, .value = "also installed" }};
+            _ = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, ordinary);
+        }
         try std.testing.expect(!try mgr.hasIntents(id));
     }
     var store = try DocStore.open(a, path, .{});
@@ -10410,6 +10468,9 @@ test "docstore statement timeline reserves and resolves with real transaction in
     const row = try getVisibleDoc(&store, a, key);
     defer a.free(row);
     try std.testing.expectEqualStrings("installed", row);
+    const second_row = try getVisibleDoc(&store, a, "another");
+    defer a.free(second_row);
+    try std.testing.expectEqualStrings("also installed", second_row);
     var mgr = try TxnManager.init(a, &store);
     defer mgr.deinit();
     try std.testing.expectError(error.TimelineDecisionRequired, mgr.resolveIntents(id, .committed, 200));

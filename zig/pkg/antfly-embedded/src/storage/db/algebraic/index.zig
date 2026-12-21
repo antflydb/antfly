@@ -3148,6 +3148,7 @@ pub const Index = struct {
             counter_key: []u8,
             bytes: u64,
             dirty: bool = false,
+            projection_read: ?*docstore_mod.DocStore.Txn = null,
             prior_value_lengths: std.StringHashMapUnmanaged(CachedValueLength) = .empty,
 
             fn init(index: *Index, inner: Inner) !@This() {
@@ -3222,6 +3223,12 @@ pub const Index = struct {
             }
 
             pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+                if (self.projection_read) |read| {
+                    // A write batch reads through to the latest value. Pin
+                    // one native view for all document ordinal lookups.
+                    if (key.len > 0 and key[0] == internal_keys.identity_namespace) return read.get(key);
+                    if (!self.counts(key)) return error.InvalidAlgebraicStorage;
+                }
                 const value = self.inner.get(key) catch |err| switch (err) {
                     error.NotFound => {
                         if (self.counts(key)) try self.rememberValueLength(key, null);
@@ -3234,6 +3241,15 @@ pub const Index = struct {
             }
 
             pub fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
+                if (self.projection_read != null) for (keys) |key| {
+                    if (!self.counts(key)) {
+                        for (keys, values) |k, *v| v.* = self.get(k) catch |err| switch (err) {
+                            error.NotFound => null,
+                            else => return err,
+                        };
+                        return;
+                    }
+                };
                 try self.inner.getManySorted(keys, values);
                 for (keys, values) |key, value| {
                     if (!self.counts(key)) continue;
@@ -3242,6 +3258,7 @@ pub const Index = struct {
             }
 
             pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+                if (self.projection_read != null and !self.counts(key)) return error.InvalidAlgebraicStorage;
                 const old_value_len = if (self.counts(key)) try self.valueLength(key) else null;
                 const old_bytes = if (old_value_len) |len| @as(u64, @intCast(key.len)) +| len else 0;
                 try self.inner.put(key, value);
@@ -3253,6 +3270,7 @@ pub const Index = struct {
             }
 
             pub fn appendPut(self: *@This(), key: []const u8, value: []const u8) !void {
+                if (self.projection_read != null and !self.counts(key)) return error.InvalidAlgebraicStorage;
                 try self.inner.appendPut(key, value);
                 if (!self.counts(key)) return;
                 self.bytes +|= entryBytes(key, value);
@@ -3261,6 +3279,7 @@ pub const Index = struct {
             }
 
             pub fn delete(self: *@This(), key: []const u8) !void {
+                if (self.projection_read != null and !self.counts(key)) return error.InvalidAlgebraicStorage;
                 const old_value_len = if (self.counts(key)) try self.valueLength(key) else null;
                 const old_bytes = if (old_value_len) |len| @as(u64, @intCast(key.len)) +| len else 0;
                 try self.inner.delete(key);
@@ -3545,11 +3564,17 @@ pub const Index = struct {
         try accounting.finish();
     }
 
-    // These batches contain only the generation's facts, counters and
-    // maintenance state. The write and accounting locks span publication.
-    fn projectionOptions(options: backend_types.BatchOptions) backend_types.BatchOptions {
+    // An absent postimage makes applyBatchMutationsWithTxn fetch the
+    // primary row. Such a batch must exclude concurrent primary writers.
+    fn projectionOptions(options: backend_types.BatchOptions, batch: derived_types.DerivedBatch) backend_types.BatchOptions {
         var scoped = options;
         scoped.write_domain = .projection;
+        for (batch.documents) |doc| {
+            if (doc.action == .upsert and doc.cleaned_value == null) {
+                scoped.write_domain = .general;
+                break;
+            }
+        }
         return scoped;
     }
 
@@ -3570,9 +3595,13 @@ pub const Index = struct {
         if (options.batch_options.mode == .bulk_ingest) {
             var storage_accounting = self.storageAccountingScope();
             defer storage_accounting.deinit();
-            var write_batch = try store.beginWriteBatchWithOptions(projectionOptions(options.batch_options));
+            const scoped = projectionOptions(options.batch_options, batch);
+            var identity: ?docstore_mod.DocStore.Txn = if (scoped.write_domain == .projection) try store.beginReadTxn() else null;
+            defer if (identity) |*read| read.abort();
+            var write_batch = try store.beginWriteBatchWithOptions(scoped);
             errdefer write_batch.abort();
             var accounting = try storage_accounting.txn(write_batch.asTxn());
+            accounting.projection_read = if (identity) |*read| read else null;
             defer accounting.deinit();
             try self.applyBatchMutationsWithTxn(&accounting, batch, options);
             try accounting.finish();
@@ -3789,9 +3818,13 @@ pub const Index = struct {
     ) !void {
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var write_batch = try store.beginWriteBatchWithOptions(projectionOptions(options.batch_options));
+        const scoped = projectionOptions(options.batch_options, batch);
+        var identity: ?docstore_mod.DocStore.Txn = if (scoped.write_domain == .projection) try store.beginReadTxn() else null;
+        defer if (identity) |*read| read.abort();
+        var write_batch = try store.beginWriteBatchWithOptions(scoped);
         errdefer write_batch.abort();
         var accounting = try storage_accounting.txn(write_batch.asTxn());
+        accounting.projection_read = if (identity) |*read| read else null;
         defer accounting.deinit();
         const txn = &accounting;
         var accumulator = AppendOnlyAccumulator{};
@@ -25665,12 +25698,17 @@ test "algebraic bulk ingest existing doc falls back through docfact compensation
         \\  ]
         \\}
     ;
+    const missing = [_]derived_types.DerivedDocument{
+        .{ .key = "o1", .action = .upsert, .cleaned_value = null },
+    };
+    try std.testing.expect(Index.projectionOptions(.{}, .{ .documents = &missing }).write_domain == .general);
     var idx = try Index.open(alloc, "alg_bulk_docfact_guard", cfg);
     defer idx.close();
 
     const first = [_]derived_types.DerivedDocument{
         .{ .key = "o1", .action = .upsert, .cleaned_value = "{\"customer\":\"alice\",\"amount\":10}" },
     };
+    try std.testing.expect(Index.projectionOptions(.{}, .{ .documents = &first }).write_domain == .projection);
     try idx.applyBatchWithOptions(&store, .{ .documents = first[0..] }, .{ .batch_options = .{ .mode = .bulk_ingest } });
 
     const first_customer_token = try idx.constraintTokenAlloc(alloc, "customer", "alice");
