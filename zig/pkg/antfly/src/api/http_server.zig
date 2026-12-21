@@ -1854,6 +1854,15 @@ pub const ApiHttpServerConfig = struct {
 
     pub const SettingAuthority = struct { secret: []const u8, issuer: []const u8 };
 
+    pub fn destinationAuthorizer(self: *const ApiHttpServerConfig) stored_destination_authorization.Authorizer {
+        var result: stored_destination_authorization.Authorizer = .{ .manager = self.user_manager, .auth_enabled = self.auth_enabled };
+        const secret = self.trusted_principal_secret orelse return result;
+        const issuer = self.trusted_principal_issuer orelse return result;
+        const store = self.secret_store orelse return result;
+        if (secret.len >= 32 and issuer.len > 0) result.external = .{ .store = store, .issuer = issuer, .secret = secret };
+        return result;
+    }
+
     pub fn effectiveSettingAuthority(self: *const ApiHttpServerConfig) ?SettingAuthority {
         if (self.setting_authority_secret != null or self.setting_authority_issuer != null) {
             const secret = self.setting_authority_secret orelse return null;
@@ -2051,6 +2060,16 @@ pub const TableVisibility = enum {
 };
 
 pub const AuthenticatedIdentity = struct {
+    const Destination = struct {
+        provider: stored_destination_authorization.External,
+        principal: []u8,
+        tables: [][]u8,
+
+        fn deinit(self: Destination, alloc: std.mem.Allocator) void {
+            alloc.free(self.principal);
+            freeOwnedStrings(alloc, self.tables);
+        }
+    };
     const CatalogAlias = struct { logical: []u8, physical: []u8 };
     /// Present only for a locally authenticated database user.
     user_instance_id: ?[16]u8 = null,
@@ -2065,6 +2084,9 @@ pub const AuthenticatedIdentity = struct {
     /// Multiple API keys owned by one user must not become interchangeable
     /// transaction-session capabilities.
     credential_principal: []u8 = &.{},
+    // Kept separate from the session credential and unrelated job authority.
+    destination: ?Destination = null,
+
     /// True only for an audience-bound node/service credential. A generic
     /// trusted upstream user is deliberately not an internal service.
     is_internal_service: bool = false,
@@ -2093,6 +2115,7 @@ pub const AuthenticatedIdentity = struct {
         alloc.free(self.catalog_aliases);
         alloc.free(self.username);
         if (self.credential_principal.len > 0) alloc.free(self.credential_principal);
+        if (self.destination) |d| d.deinit(alloc);
         for (self.permissions) |*permission| permission.deinit(alloc);
         if (self.permissions.len > 0) alloc.free(self.permissions);
         for (self.row_filter) |*entry| entry.deinit(alloc);
@@ -6026,7 +6049,7 @@ pub const ApiHttpServer = struct {
             const bound_logical = (try server.logicalTableNamesInArena(a, .{}, &.{table}))[0];
             if (!std.mem.eql(u8, logical, bound_logical)) return error.StoredDestinationAuthorizationInvalid;
             const payload = try std.json.Stringify.valueAlloc(a, .{ .domain = "antfly.memory.execution.v1", .table = logical, .owner = context.principal }, .{});
-            const authority: stored_destination_authorization.Authorizer = .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled };
+            const authority: stored_destination_authorization.Authorizer = server.cfg.destinationAuthorizer();
             try authority.authorize(a, executor, &.{}, payload, signature);
             if (std.mem.eql(u8, executor, stored_destination_authorization.auth_disabled_principal)) {
                 context.admin = !server.cfg.auth_enabled;
@@ -9117,8 +9140,24 @@ pub const ApiHttpServer = struct {
         else
             try self.alloc.dupe(u8, "{}");
 
+        const destination: @FieldType(AuthenticatedIdentity, "destination") = destination: {
+            if (is_internal_service or kid != null or payload.get("aud") != null) break :destination null;
+            const scope = payload.get("destination_tables") orelse break :destination null;
+            var tables = std.json.parseFromValue([]const []const u8, self.alloc, scope, .{}) catch return error.Unauthorized;
+            defer tables.deinit();
+            if (tables.value.len == 0) break :destination null;
+            const provider = self.cfg.destinationAuthorizer().external orelse break :destination null;
+            if (!std.mem.eql(u8, secret, provider.secret) or !std.mem.eql(u8, expected_issuer orelse "", provider.issuer))
+                break :destination null;
+            const tenant = jsonStringField(payload.get("tenant")) orelse return error.Unauthorized;
+            const principal = try provider.principalAlloc(self.alloc, tenant, subject);
+            errdefer self.alloc.free(principal);
+            break :destination .{ .provider = provider, .principal = principal, .tables = try cloneOwnedStrings(self.alloc, tables.value) };
+        };
+        errdefer if (destination) |d| d.deinit(self.alloc);
         return .{
             .username = try self.alloc.dupe(u8, subject),
+            .destination = destination,
             .credential_principal = try std.fmt.allocPrint(
                 self.alloc,
                 "trusted:{s}:{s}",
@@ -13499,10 +13538,7 @@ pub const ApiHttpServer = struct {
             if (principal.len > 0) fingerprint else "",
             principal,
         );
-        const authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
+        const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const sealed_replication_sources = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             alloc,
             replication_sources_json,
@@ -13707,10 +13743,7 @@ pub const ApiHttpServer = struct {
             destination_authorization_fingerprint,
             destination_authorization_principal,
         );
-        const destination_authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
+        const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             self.alloc,
             manifest.replication_sources_json,
@@ -17284,10 +17317,7 @@ pub const ApiHttpServer = struct {
                 error.RestoreDestinationReauthorizationRequired => return error.RestoreDestinationReauthorizationRequired,
                 else => return error.InvalidBackupRequest,
             };
-            const destination_authorizer: stored_destination_authorization.Authorizer = .{
-                .manager = self.cfg.user_manager,
-                .auth_enabled = self.cfg.auth_enabled,
-            };
+            const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
             const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
                 self.alloc,
                 manifest.replication_sources_json,
@@ -18450,7 +18480,7 @@ pub const ApiHttpServer = struct {
             normalized_index_json,
             table_name,
             destination_principal,
-            .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled },
+            self.cfg.destinationAuthorizer(),
         ) catch return error.InvalidIndexRequest;
         defer alloc.free(authorized_index_json);
 
@@ -20575,7 +20605,7 @@ pub const ApiHttpServer = struct {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             });
-            const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
+            const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
             for (job.value.plan.targets) |target| {
                 (stored_destination_authorization.authorizeReplicationSourcesJson(self.alloc, target.table.replication_sources_json, target.table.name, authorizer) catch |zig017_err| {
                     zig017_return_error = zig017_err;
@@ -21819,7 +21849,7 @@ pub const ApiHttpServer = struct {
         };
         plan.source_location = req.location;
         plan.source_connection = req.connection orelse return error.InvalidRequest;
-        const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
+        const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         for (@constCast(plan.targets)) |*target| {
             const fingerprint = try stored_destination_authorization.destinationConfigFingerprintAlloc(a, target.table.replication_sources_json, target.table.indexes_json);
             const effective = try restoreDestinationPrincipal(a, target.table.replication_sources_json, target.table.indexes_json, if (principal.len != 0) fingerprint else "", principal);
@@ -22475,7 +22505,7 @@ pub const ApiHttpServer = struct {
                     table_manifest.replication_sources_json,
                     table_name,
                     effective_destination_principal,
-                    .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled },
+                    self.cfg.destinationAuthorizer(),
                 ) catch return error.InvalidRequest;
                 op_alloc.free(table_manifest.replication_sources_json);
                 table_manifest.replication_sources_json = sealed_replication_sources_json;
@@ -22484,14 +22514,11 @@ pub const ApiHttpServer = struct {
                     table_manifest.indexes_json,
                     table_name,
                     effective_destination_principal,
-                    .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled },
+                    self.cfg.destinationAuthorizer(),
                 ) catch return error.InvalidRequest;
                 op_alloc.free(table_manifest.indexes_json);
                 table_manifest.indexes_json = sealed_indexes_json;
-                const destination_authorizer: stored_destination_authorization.Authorizer = .{
-                    .manager = self.cfg.user_manager,
-                    .auth_enabled = self.cfg.auth_enabled,
-                };
+                const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
                 stored_destination_authorization.authorizeReplicationSourcesJson(
                     op_alloc,
                     table_manifest.replication_sources_json,
@@ -23294,7 +23321,7 @@ pub const ApiHttpServer = struct {
                 }
             }
             if (authority.signature.len == 0) return;
-            const verifier: stored_destination_authorization.Authorizer = .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled };
+            const verifier: stored_destination_authorization.Authorizer = server.cfg.destinationAuthorizer();
             try verifier.authorize(authority.alloc, authority.executor, &.{}, authority.payload, authority.signature);
             if (std.mem.eql(u8, authority.executor, stored_destination_authorization.auth_disabled_principal)) return;
             const manager = server.cfg.user_manager orelse return error.StoredDestinationAuthorizationRevoked;
@@ -23513,7 +23540,7 @@ pub const ApiHttpServer = struct {
                     true,
                 ) catch |err| {
                     if (err == error.StoredDestinationCredentialUnsupported)
-                        return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                        return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                     return try contextual_operations.textAlloc(self.alloc, 400, "invalid graph resolver destination configuration");
                 };
                 if (!allowed) return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
@@ -23523,7 +23550,7 @@ pub const ApiHttpServer = struct {
                     request.index_name,
                     request.body,
                     self.tableApi(.{
-                        .destination_authorization_principal = storedDestinationPrincipal(authenticated_identity),
+                        .destination_authorization_principal = destinationGrantPrincipal(authenticated_identity),
                     }),
                 );
                 defer response.deinit(self.alloc);
@@ -23691,7 +23718,7 @@ pub const ApiHttpServer = struct {
             request.replication_sources_json orelse "[]",
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
             return try contextual_operations.textAlloc(self.alloc, 400, "invalid replication destination configuration");
         }) and
             (graphResolverDestinationsAllowedForIdentity(
@@ -23701,16 +23728,13 @@ pub const ApiHttpServer = struct {
                 false,
             ) catch |err| {
                 if (err == error.StoredDestinationCredentialUnsupported)
-                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                 return try contextual_operations.textAlloc(self.alloc, 400, "invalid graph resolver destination configuration");
             });
         if (!destinations_allowed) return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
 
-        const destination_principal = storedDestinationPrincipal(authenticated_identity);
-        const destination_authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
+        const destination_principal = destinationGrantPrincipal(authenticated_identity);
+        const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             self.alloc,
             request.replication_sources_json orelse "[]",
@@ -25657,7 +25681,7 @@ pub const ApiHttpServer = struct {
             current.replication_sources_json,
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
             return try contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration");
         }) and
             (graphResolverDestinationsAllowedForIdentity(
@@ -25667,17 +25691,14 @@ pub const ApiHttpServer = struct {
                 false,
             ) catch |err| {
                 if (err == error.StoredDestinationCredentialUnsupported)
-                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                 return try contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration");
             });
         if (!destinations_allowed)
             return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
 
-        const principal = storedDestinationPrincipal(authenticated_identity);
-        const destination_authorizer: stored_destination_authorization.Authorizer = .{
-            .manager = self.cfg.user_manager,
-            .auth_enabled = self.cfg.auth_enabled,
-        };
+        const principal = destinationGrantPrincipal(authenticated_identity);
+        const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
         const sealed_replication_sources = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             self.alloc,
             current.replication_sources_json,
@@ -25837,7 +25858,7 @@ pub const ApiHttpServer = struct {
             manifest.replication_sources_json,
         ) catch |err| {
             if (err == error.StoredDestinationCredentialUnsupported)
-                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
             return try contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration");
         }) and
             (graphResolverDestinationsAllowedForIdentity(
@@ -25847,7 +25868,7 @@ pub const ApiHttpServer = struct {
                 false,
             ) catch |err| {
                 if (err == error.StoredDestinationCredentialUnsupported)
-                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic or API-key authentication");
+                    return try contextualJsonErrorResponse(self.alloc, 422, "durable destinations require Basic, API-key or delegated write authorization");
                 return try contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration");
             });
         if (!destinations_allowed) return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
@@ -25897,7 +25918,7 @@ pub const ApiHttpServer = struct {
 
     fn clusterRestoreAdmissionManifestErrorResponse(alloc: std.mem.Allocator, err: anyerror) !contextual_operations.OwnedResponse {
         return switch (err) {
-            error.StoredDestinationCredentialUnsupported => contextualJsonErrorResponse(alloc, 422, "durable destinations require Basic or API-key authentication"),
+            error.StoredDestinationCredentialUnsupported => contextualJsonErrorResponse(alloc, 422, "durable destinations require Basic, API-key or delegated write authorization"),
             error.StoredDestinationAuthorizationRevoked => contextualJsonErrorResponse(alloc, 403, "destination authorization is missing or revoked"),
             error.RestoreDestinationReauthorizationRequired => contextualJsonErrorResponse(alloc, 409, "restore destination authorization must be refreshed"),
             error.BackupManifestTooLarge => contextualJsonErrorResponse(alloc, 413, "table backup manifest is too large"),
@@ -30851,11 +30872,28 @@ pub fn resourcePermissionCurrentlyAllowed(
     );
 }
 
-fn storedDestinationAllowedForIdentity(
+pub fn destinationGrantPrincipal(authenticated_identity: ?AuthenticatedIdentity) []const u8 {
+    if (authenticated_identity) |identity| {
+        if (identity.destination) |d| return d.principal;
+    }
+    return storedDestinationPrincipal(authenticated_identity);
+}
+
+pub fn storedDestinationAllowedForIdentity(
+    alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     table_name: []const u8,
 ) !bool {
     const identity = authenticated_identity orelse return true;
+    if (identity.destination) |d| {
+        for (d.tables) |table| {
+            if (std.mem.eql(u8, table, "*") or std.mem.eql(u8, table, table_name)) break;
+        } else return false;
+        for (identity.row_filter) |entry| {
+            if (std.mem.eql(u8, entry.table, "*") or std.mem.eql(u8, entry.table, table_name)) return false;
+        }
+        return d.provider.allowed(alloc, d.principal, &.{table_name});
+    }
     if (!std.mem.startsWith(u8, identity.credential_principal, "basic:") and
         !std.mem.startsWith(u8, identity.credential_principal, "api-key:"))
         return error.StoredDestinationCredentialUnsupported;
@@ -30879,7 +30917,7 @@ fn replicationDestinationsAllowedForIdentity(
             if (route != .object) return error.InvalidCreateTableRequest;
             const target = route.object.get("target_table") orelse return error.InvalidCreateTableRequest;
             if (target != .string or target.string.len == 0) return error.InvalidCreateTableRequest;
-            if (!(try storedDestinationAllowedForIdentity(authenticated_identity, target.string))) return false;
+            if (!(try storedDestinationAllowedForIdentity(alloc, authenticated_identity, target.string))) return false;
         }
     }
     return true;
@@ -30893,12 +30931,13 @@ fn graphResolverDestinationsAllowedForIdentity(
 ) !bool {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
-    if (single_index) return try graphResolverValueDestinationsAllowed(authenticated_identity, parsed.value);
+    if (single_index) return try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, parsed.value);
     if (parsed.value != .object) return error.InvalidCreateTableRequest;
-    return try graphResolverValueDestinationsAllowed(authenticated_identity, parsed.value);
+    return try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, parsed.value);
 }
 
 fn graphResolverValueDestinationsAllowed(
+    alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     value: std.json.Value,
 ) !bool {
@@ -30911,17 +30950,17 @@ fn graphResolverValueDestinationsAllowed(
                     if (resolver != .object) return error.InvalidCreateTableRequest;
                     const table = resolver.object.get("table") orelse continue;
                     if (table != .string or table.string.len == 0) return error.InvalidCreateTableRequest;
-                    if (!(try storedDestinationAllowedForIdentity(authenticated_identity, table.string))) return false;
+                    if (!(try storedDestinationAllowedForIdentity(alloc, authenticated_identity, table.string))) return false;
                 }
             }
             var it = object.iterator();
             while (it.next()) |entry| {
                 if (std.mem.eql(u8, entry.key_ptr.*, "resolvers") or index_metadata.isOpaqueEntry(entry.key_ptr.*)) continue;
-                if (!(try graphResolverValueDestinationsAllowed(authenticated_identity, entry.value_ptr.*))) return false;
+                if (!(try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, entry.value_ptr.*))) return false;
             }
         },
         .array => |array| for (array.items) |item| {
-            if (!(try graphResolverValueDestinationsAllowed(authenticated_identity, item))) return false;
+            if (!(try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, item))) return false;
         },
         else => {},
     }
@@ -60575,6 +60614,11 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
     var owned = try cloneAuthenticatedIdentity(alloc, value.username, value.credential_principal, value.permissions, value.row_filter, value.metadata_json, value.roles);
     errdefer owned.deinit(alloc);
     owned.is_internal_service = value.is_internal_service;
+    if (value.destination) |d| {
+        const principal = try alloc.dupe(u8, d.principal);
+        errdefer alloc.free(principal);
+        owned.destination = .{ .provider = d.provider, .principal = principal, .tables = try cloneOwnedStrings(alloc, d.tables) };
+    }
     owned.mcp_creation_discovery = value.mcp_creation_discovery;
     owned.live_user_manager = value.live_user_manager;
     owned.bound_policy_roles = value.bound_policy_roles;
@@ -62581,9 +62625,9 @@ test "resolver curation HTTP destination checks ignore opaque control metadata" 
     const payload = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"_curation_proposals":{"resolvers":"invalid evidence"},"_resolver_curation":{"resolvers":[{"table":"protected"}]},"_resolver_namespaces":{"resolvers":false}}
     , .{});
-    try std.testing.expect(try graphResolverValueDestinationsAllowed(null, payload));
+    try std.testing.expect(try graphResolverValueDestinationsAllowed(std.testing.allocator, null, payload));
     const actual = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"graph\":{\"resolvers\":false}}", .{});
-    try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverValueDestinationsAllowed(null, actual));
+    try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverValueDestinationsAllowed(std.testing.allocator, null, actual));
 }
 
 test "native memory worker separates model and finalization budgets while fencing leadership" {
@@ -65114,4 +65158,86 @@ test "api http query binding generation races return retryable unavailable" {
         try std.testing.expect(parsed.value.object.get("retryable").?.bool);
         try std.testing.expectEqualStrings("storage_read_temporarily_unavailable", parsed.value.object.get("code").?.string);
     }
+}
+
+test "durable external destinations intersect signed permissions with current policy" {
+    const a = std.testing.allocator;
+    const secret = "01234567890123456789012345678901";
+    const FakeSource = struct {
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/secrets.json", .{tmp.sub_path});
+    defer a.free(path);
+    var store = try common_secrets.FileStore.init(a, path);
+    defer store.deinit();
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .trusted_principal_issuer = "cloudaf", .trusted_principal_secret = secret, .secret_store = &store }, .{ .ptr = undefined, .vtable = &.{ .status = FakeSource.status } }, null, null);
+    defer server.deinit();
+    const now: i64 = @intCast(@divFloor(nowNs(), std.time.ns_per_s));
+    const payload = try std.fmt.allocPrint(a,
+        \\{{"iss":"cloudaf","tenant":"instance","sub":"cloud_api_key:key","tables":["docs"],"operations":["admin"],"destination_tables":["entities","other"],"iat":{d},"exp":{d}}}
+    , .{ now, now + 60 });
+    defer a.free(payload);
+    const token = try encodeTrustedPrincipalToken(a, secret, payload);
+    defer a.free(token);
+    var identity = try server.authenticateTrustedPrincipal(token, secret);
+    defer identity.deinit(a);
+    const grants = stored_destination_authorization;
+    const principal = destinationGrantPrincipal(identity);
+    try std.testing.expectEqualStrings("external:cloudaf:instance:cloud_api_key:key", principal);
+    const authorizer = server.cfg.destinationAuthorizer();
+    // Colony's TestDestinationPolicyWire produces this exact signed policy.
+    const fixture =
+        \\cae26411e3ad039cccd141ed980f9c2ab89bbee18b16682107b92d124ec4707b.{"issuer":"cloudaf","tenant":"instance","issued":1200,"expires":1800,"excluded":["antfly_sources"],"grants":[{"subject":"key","expires":1700,"tables":["*"]}]}
+    ;
+    const external = authorizer.external.?;
+    const key = "external:cloudaf:instance:key";
+    try std.testing.expect(try external.verifyAt(a, fixture, key, &.{"entities"}, 1200));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"antfly_sources"}, 1200));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"entities"}, 1199));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"entities"}, 1700));
+    try std.testing.expect(!try external.verifyAt(a, fixture, key, &.{"entities"}, 1800));
+    try std.testing.expect(!try external.verifyAt(a, fixture, "external:cloudaf:instance:other", &.{"entities"}, 1200));
+    try std.testing.expect(!try external.verifyAt(a, fixture ++ " ", key, &.{"entities"}, 1200));
+    var clone = (try cloneCatalogIdentity(a, identity)).?;
+    defer clone.deinit(a);
+    try std.testing.expectEqualStrings(principal, destinationGrantPrincipal(clone));
+    const indexes =
+        \\{"knowledge":{"type":"graph","resolvers":[{"name":"entity","table":"entities"}]}}
+    ;
+    const sources =
+        \\[{"type":"postgres","routes":[{"target_table":"entities"}]}]
+    ;
+    try std.testing.expect(!try graphResolverDestinationsAllowedForIdentity(a, identity, indexes, false));
+    const body = try std.fmt.allocPrint(a,
+        \\{{"issuer":"cloudaf","tenant":"instance","issued":{d},"expires":{d},"excluded":["reserved"],"grants":[{{"subject":"cloud_api_key:key","expires":{d},"tables":["entities","extra"]}}]}}
+    , .{ now, now + 300, now + 200 });
+    defer a.free(body);
+    var h = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+    h.update("antfly.destination-policy.v1\x00");
+    h.update(body);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    const raw = try std.fmt.allocPrint(a, "{s}.{s}", .{ std.fmt.bytesToHex(digest, .lower), body });
+    defer a.free(raw);
+    var entry = try store.put(a, grants.External.policy_key, raw);
+    defer entry.deinit(a);
+    try std.testing.expect(try graphResolverDestinationsAllowedForIdentity(a, identity, indexes, false));
+    try std.testing.expect(try replicationDestinationsAllowedForIdentity(a, identity, sources));
+    try std.testing.expect(!try storedDestinationAllowedForIdentity(a, identity, "other"));
+    try std.testing.expect(!try storedDestinationAllowedForIdentity(a, identity, "extra"));
+    const sealed = try grants.sealIndexesJsonForPrincipalAlloc(a, indexes, "docs", principal, authorizer);
+    defer a.free(sealed);
+    const cdc = try grants.sealReplicationSourcesJsonForPrincipalAlloc(a, sources, "docs", principal, authorizer);
+    defer a.free(cdc);
+    try grants.authorizeIndexesJson(a, sealed, "docs", authorizer);
+    try grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer);
+    try std.testing.expectError(error.StoredDestinationAuthorizationInvalid, grants.authorizeIndexesJson(a, sealed, "copy", authorizer));
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.sealIndexesJsonForPrincipalAlloc(a, indexes, "docs", "external:cloudaf:other:cloud_api_key:key", authorizer));
+    try std.testing.expect(try store.delete(grants.External.policy_key));
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeIndexesJson(a, sealed, "docs", authorizer));
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer));
 }

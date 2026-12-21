@@ -47,7 +47,7 @@ pub fn configure(a: A, server: *api.ApiHttpServer, physical: []const u8, bound_i
     }
     const raw = try std.json.Stringify.valueAlloc(a, parsed.value.replication_sources, .{});
     defer a.free(raw);
-    const sealed = try authorization.sealReplicationSourcesJsonForPrincipalAlloc(a, raw, physical, api.storedDestinationPrincipal(identity), .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled });
+    const sealed = try authorization.sealReplicationSourcesJsonForPrincipalAlloc(a, raw, physical, api.storedDestinationPrincipal(identity), server.cfg.destinationAuthorizer());
     defer a.free(sealed);
     var replacement = table.*;
     replacement.replication_sources_json = sealed;

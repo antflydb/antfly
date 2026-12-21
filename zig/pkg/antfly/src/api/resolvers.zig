@@ -535,7 +535,7 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             try server.authorizeIntegrityMutations(request, &.{.{ .table_name = intent.table, .deletes = &.{"resolver_namespace_authorization"} }});
             const plan = try curation.planNamespaceMetadata(a, table.indexes_json, resolver_name, intent);
             const grants = local.api_stored_destination_authorization;
-            const sealed = try grants.sealIndexesJsonForPrincipalAlloc(a, plan.indexes_json, table.name, request.destination_authorization_principal, .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled });
+            const sealed = try grants.sealIndexesJsonForPrincipalAlloc(a, plan.indexes_json, table.name, request.destination_authorization_principal, server.cfg.destinationAuthorizer());
             var replacement = table.*;
             replacement.indexes_json = sealed;
             const next = try findConfig(try configs(a, sealed), resolver_name);
