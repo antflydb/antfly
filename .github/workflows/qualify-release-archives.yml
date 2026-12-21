@@ -149,6 +149,7 @@ jobs:
 
       - name: Build source-declared runtime archives
         env:
+          ANTFLY_RELEASE_SYMBOLS_DIR: ${{ github.workspace }}/dist/release-symbols
           RELEASE_TAG: v0.0.0-qualification
           RUNTIME_PRODUCTS: ${{ needs.plan.outputs.products }}
           APPLE_PROVIDER_BUNDLE: ${{ needs.plan.outputs.apple_provider_bundle }}
