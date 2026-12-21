@@ -611,6 +611,30 @@ Implementation and qualification are tracked separately.
   and delta to one transaction, including legacy acknowledgment decoding.
   The parked writer test reads the previous membership watermark during
   both initial and subsequent writes. Handoffs and replacements stay fenced.
+- [x] Run 1014 at `c6d9fa1a99` passed the strict traced workload on
+  120,000 rows and 16 shards. Four readers completed 2,383 exact reads
+  across 600 replacements, with no public failures or internal waits.
+  All 624 decisions retired. Materialized p99 was 1,639 ms (2,264 reads),
+  forced scan p99 6,709 ms (119 reads, maximum 9,924 ms), batch p99
+  1,900 ms. Up to eight commits finished during a scan. Combined RSS
+  peaked at 1,807,792 KiB and ended at 469,328 KiB. Peak disk use was
+  493,484 KiB. The longest intact slow native and projection traces were
+  1,290 ms and 210 ms. Discard the impossible release maximum caused by
+  interleaved stderr. End-to-end times use the HTTP client clock.
+- [x] Runs 1015 through 1017 passed both ten-second isolation checks,
+  both participant-loss checks and the outstanding split. All 15 local
+  harness checks passed after bounding phase timing by the measured
+  test duration. This filter affects diagnostic output only.
+- [x] Run 1018 repeated 1014 with the same binary, original deadlines
+  and corrected phase diagnostics. All 2,663 reads were exact with no
+  public failures or internal waits. All 624 decisions retired. Up to
+  seven commits overlapped one scan. Materialized p99 was 1,893 ms
+  (2,530 reads), forced scan p99 8,476 ms (133 reads) and batch p99
+  3,045 ms. Peak combined RSS was 1,663,648 KiB, ending at 600,704 KiB.
+  Peak disk use was 423,976 KiB. Maximum intact slow native and projection
+  traces were 1,374 ms and 201 ms. One 393 ms Raft turn recorded 393 ms
+  in scanning and zero in apply and persistence. Forced scan tail latency
+  remains open. These local Raft runs do not qualify QuePaxa at this scale.
 - [ ] Repeat with slow physical I/O and exhausted maintenance credits.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures

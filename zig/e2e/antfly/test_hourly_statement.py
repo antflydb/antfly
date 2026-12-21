@@ -550,7 +550,7 @@ def test_hourly_admission_timeout_accounting():
     }
 
 
-def statement_phase_bins(lines):
+def statement_phase_bins(lines, *, trace_duration_ms):
     # Pair events by statement and ordinal. A scan uses its own start
     # clock per shard. Ignore truncated captures and abandoned attempts.
     pattern = re.compile(
@@ -572,6 +572,12 @@ def statement_phase_bins(lines):
             continue
         ident, phase, shard, elapsed = match.groups()
         elapsed = int(elapsed)
+        # A spliced timestamp can be entirely numeric. No phase of this
+        # statement can predate the start of the test that issued it.
+        if elapsed > trace_duration_ms:
+            for end in starts.values():
+                pending.pop((ident, end, shard), None)
+            continue
         if phase in starts:
             pending[ident, starts[phase], shard] = phase, elapsed
             continue
@@ -605,11 +611,16 @@ def test_hourly_interleaved_phase_timings():
             event(5, "scanned", 7) + "info: interrupted",
             event(6, "scan", 0),
             event(6, "scanned", 12) + "\n",
-        ]
+            event(7, "release", 1),
+            event(7, "released", 807009873890593),
+            event(8, "scan", 0),
+            event(8, "scanned", 10000),
+        ],
+        trace_duration_ms=10000,
     )
     assert bins["acquire"] == {7: 1, 18: 1}
     assert bins["release"] == {1: 1}
-    assert bins["scan"] == {12: 1}
+    assert bins["scan"] == {12: 1, 10000: 1}
 
 
 def test_hourly_latency_bins():
@@ -729,6 +740,7 @@ def hourly_config(shards, mode):
     ],
 )
 def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, rounds):
+    trace_start = time.monotonic_ns()
     api = stateful_api
     if mode == "distributed":
         # Keep the default CI control and let a quiet host run a longer
@@ -1344,7 +1356,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 for stage, (count, maximum) in slow_storage_turns(stream).items():
                     print(f"hourly slow_stage={stage} traced={count} max_ms={maximum}")
                 stream.seek(0)
-                for phase, samples in statement_phase_bins(stream).items():
+                duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
+                phases = statement_phase_bins(stream, trace_duration_ms=duration)
+                for phase, samples in phases.items():
                     if samples:
                         print(
                             f"hourly phase={phase} samples={sum(samples.values())} "
