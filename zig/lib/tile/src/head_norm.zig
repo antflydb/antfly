@@ -50,6 +50,7 @@
 //! | CUDA `antfly_head_scaled_norm_pair_warp4_bf16` | ceil(items / 4), 2 | 128 |
 
 const std = @import("std");
+const source_template = @import("source_template.zig");
 
 pub const Lang = enum { metal, cuda };
 
@@ -174,59 +175,85 @@ pub fn fragments(comptime lang: Lang) []const u8 {
 }
 
 /// Metal adapter-numerics reduction trees (`published_grouped`,
-/// `published_strided`). Fixed by the published reference, so neither
-/// contracts nor reassociates.
-pub const metal_published_orders =
-    \\inline float antfly_ordered_head_factor(float4 x, uint dim, uint rows, float clip, float eps, uint lane) {
+/// `published_strided`) over 32 lanes of four values each. Fixed by the
+/// published reference, so neither contracts nor reassociates. One text
+/// serves two instances: with `squares` each term is squared and the result
+/// is the inverse-norm factor; without, the result is the plain sum, which a
+/// reverse-mode pass reduces in the forward's order.
+const metal_published_trees =
+    \\inline float antfly_ordered_head_{{result}}(float4 x, uint dim, uint rows, {{mode}}, uint lane) {
     \\    #pragma clang fp contract(off)
     \\    #pragma clang fp reassociate(off)
     \\    float sum = 0.0f;
-    \\    if (clip == 0.0f && dim == 128u && rows >= 512u) {
+    \\    if ({{batched_mean}} && dim == 128u && rows >= 512u) {
     \\        // Eight lanes reduce four contiguous values at a time in the batched mean.
     \\        for (uint group = 0; group < 4; ++group)
     \\            for (uint i = 0; i < 4; ++i) {
     \\                const float v = simd_shuffle(x[group], (lane % 8u) * 4u + i);
-    \\                sum += v * v;
+    \\                sum += v{{#squares}} * v{{/squares}};
     \\            }
     \\        for (uint stride = 4; stride; stride >>= 1u)
     \\            sum += simd_shuffle_down(sum, stride);
     \\    } else {
-    \\        for (uint i = 0; i < 4; ++i) sum += x[i] * x[i];
+    \\        for (uint i = 0; i < 4; ++i) sum += x[i]{{#squares}} * x[i]{{/squares}};
     \\        for (uint stride = 1; stride < 32u; stride *= 2u)
     \\            sum += simd_shuffle_down(sum, stride);
     \\    }
-    \\    sum = simd_broadcast(sum, 0);
+    \\{{#squares}}    sum = simd_broadcast(sum, 0);
     \\    if (clip > 0) return min(1.0f, precise::divide(1.0f, precise::sqrt(sum) + eps) * clip);
     \\    return precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(dim)) + eps));
-    \\}
+    \\{{/squares}}{{^squares}}    return simd_broadcast(sum, 0);
+    \\{{/squares}}}
     \\
-    \\// Static depthwise convolution returns channels-first storage. The following
+    \\{{#squares}}// Static depthwise convolution returns channels-first storage. The following
     \\// head normalization reduces a strided dimension even after the logical transpose.
-    \\inline float antfly_strided_head_factor(float4 x, float clip, float eps, uint lane) {
+    \\{{/squares}}inline float antfly_strided_head_{{result}}(float4 x, {{mode}}, uint lane) {
     \\    #pragma clang fp contract(off)
     \\    #pragma clang fp reassociate(off)
-    \\    if (clip > 0.0f) {
-    \\        float4 sums = x * x;
+    \\    if ({{pairwise_norm}}) {
+    \\        float4 sums = x{{#squares}} * x{{/squares}};
     \\        for (uint stride = 1; stride < 32u; stride *= 2u)
     \\            sums += simd_shuffle_down(sums, stride);
     \\        sums = simd_broadcast(sums, 0);
-    \\        const float norm = precise::sqrt((sums.x + sums.y) + (sums.z + sums.w));
+    \\{{#squares}}        const float norm = precise::sqrt((sums.x + sums.y) + (sums.z + sums.w));
     \\        return min(1.0f, precise::divide(1.0f, norm + eps) * clip);
-    \\    }
+    \\{{/squares}}{{^squares}}        return (sums.x + sums.y) + (sums.z + sums.w);
+    \\{{/squares}}    }
     \\    // The strided mean assigns eight adjacent squares to each logical
     \\    // worker, then combines the sixteen partial sums in adjacent pairs.
     \\    float sum = 0.0f;
     \\    for (uint i = 0; i < 8; ++i) {
     \\        const float4 sample = simd_shuffle(x, (lane % 4u) * 8u + i);
     \\        const float v = sample[(lane % 16u) / 4u];
-    \\        sum += v * v;
+    \\        sum += v{{#squares}} * v{{/squares}};
     \\    }
     \\    for (uint stride = 1; stride < 16u; stride *= 2u)
     \\        sum += simd_shuffle_down(sum, stride);
-    \\    return precise::divide(1.f, precise::sqrt(simd_broadcast(sum, 0) / 128.f + eps));
-    \\}
+    \\{{#squares}}    return precise::divide(1.f, precise::sqrt(simd_broadcast(sum, 0) / 128.f + eps));
+    \\{{/squares}}{{^squares}}    return simd_broadcast(sum, 0);
+    \\{{/squares}}}
     \\
 ;
+
+/// `antfly_ordered_head_factor` and `antfly_strided_head_factor`: the
+/// forward factor, a mean unless `clip` selects the clipped L2 norm.
+pub const metal_published_orders = source_template.render(metal_published_trees, .{
+    .result = "factor",
+    .mode = "float clip, float eps",
+    .batched_mean = "clip == 0.0f",
+    .pairwise_norm = "clip > 0.0f",
+    .squares = true,
+});
+
+/// `antfly_ordered_head_sum` and `antfly_strided_head_sum`: the same trees
+/// over the terms as given, with `mean_layout` in place of the clip test.
+pub const metal_published_sums = source_template.render(metal_published_trees, .{
+    .result = "sum",
+    .mode = "bool mean_layout",
+    .batched_mean = "mean_layout",
+    .pairwise_norm = "!mean_layout",
+    .squares = false,
+});
 
 /// The Metal head norm family (`normalization.head_bf16`).
 pub const metal_source = "// native-program:entry antfly_head_norm_bf16_simd32\n" ++
@@ -546,4 +573,18 @@ test "head norm reference clips and scales by position" {
     var scaled: [256]f32 = undefined;
     reference(&input, null, &scaled, 1, 128, 7, 4, 0.5, 0, 1e-6);
     try std.testing.expect(@abs(scaled[0]) > @abs(out[0]));
+}
+
+test "published head sums reduce in the factor trees' order" {
+    // Squaring is the only difference inside either tree.
+    try std.testing.expect(std.mem.indexOf(u8, metal_published_orders, "sum += v * v;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal_published_sums, "sum += v;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal_published_sums, " * v") == null);
+    inline for (.{ metal_published_orders, metal_published_sums }) |text| {
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "#pragma clang fp reassociate(off)"));
+        try std.testing.expect(std.mem.indexOf(u8, text, "for (uint stride = 4; stride; stride >>= 1u)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "for (uint stride = 1; stride < 16u; stride *= 2u)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "{{") == null);
+    }
+    try std.testing.expect(std.mem.endsWith(u8, metal_published_sums, "    return simd_broadcast(sum, 0);\n}\n"));
 }

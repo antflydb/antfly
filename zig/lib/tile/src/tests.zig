@@ -352,6 +352,7 @@ test {
     _ = @import("gated_delta_recurrence.zig");
     _ = @import("grouped_q4_0_projection.zig");
     _ = @import("dense_bf16_projection.zig");
+    _ = @import("sequence_training.zig");
     _ = @import("rms_q8_1.zig");
 }
 
