@@ -266,7 +266,7 @@ pub const regions = r.regions(&.{
     r.encodedMetalSourceFamily("expert.projection.direct", @embedFile("native/metal/expert_projection.m")),
     r.metalSourceFamily("residual.sum_bf16", @import("antfly_tile").residual.metal_sum_source),
     r.metalSourceFamily("residual.mix_bf16", @import("antfly_tile").residual.metal_mix_source),
-    r.metalSourceFamily("normalization.row_rms_bf16", @embedFile("native/metal/row_rms_bf16.metal")),
+    r.metalSourceFamily("normalization.row_rms_bf16", @import("antfly_tile").row_rms_bf16.metal_source),
     r.metalSourceFamily("residual.gated_bf16", @import("antfly_tile").residual.metal_gated_source),
     r.metalSourceFamily("normalization.head_bf16", @import("antfly_tile").head_norm.metal_source),
     r.metalSourceFamily("vision.patch_transformer_bf16", @embedFile("native/metal/patch_transformer_bf16.metal")),
