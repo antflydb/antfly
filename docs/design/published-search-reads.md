@@ -853,6 +853,15 @@ Implementation and qualification are tracked separately.
   in 1067. Keep automatic activation off. Compare the previous binary
   under matched load and correlate per-group queue time, flush and
   compaction debt with slow transaction phases before assigning cause.
+- [ ] Comparison 1068 used the prior run 1051 binary and the same
+  workload, ordered apply gate and deadlines. Seven query 504s occurred
+  around batches 87, 100 and 112. The next write failed with 503 and
+  an uncertain BEGIN outcome. The read-index timeout sample reported
+  available capacity, idle progress, zero tasks and persistence ready.
+  A separate group completed a close in 4,961 ms. A metadata head
+  mismatch during seed lacked an operation name. None of these samples
+  proves causality. This failed baseline cannot establish a latency ratio
+  or qualify the candidate for automatic activation.
 - [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
