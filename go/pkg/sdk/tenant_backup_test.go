@@ -590,6 +590,27 @@ func mergeTenantStream(t *testing.T, dir string, key, segmentKey, destinationKey
 		t.Fatal(err)
 	}
 	defer segment.Close()
+	resolve := func(_ context.Context, ref, version string) ([32]byte, error) {
+		if ref == "fixture" && version == "1" && len(key) == 32 {
+			return [32]byte(key), nil
+		}
+		if ref == "fixture" && version == "2" && len(segmentKey) == 32 {
+			return [32]byte(segmentKey), nil
+		}
+		return [32]byte{}, errTenantBackup
+	}
+	bp := TenantBackupPin{SHA256: pins.BaseSHA256, KeyReference: "fixture", KeyVersion: "1"}
+	sp := TenantBackupPin{SHA256: pins.SegmentSHA256, KeyReference: "fixture", KeyVersion: "2"}
+	report, err := VerifyTenantBackupInventory(ctx, "t0", "tenant_docs", base, bp, segment, &sp, resolve)
+	if err != nil || report.BaseRows != 9 || report.End.After != 2 {
+		t.Fatal("inventory failed", err)
+	}
+	if err := json.NewEncoder(createTenantStreamFile(t, dir, "inventory.json")).Encode(report); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := segment.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
 	next := createTenantStreamFile(t, dir, "merged")
 	applied, err := ApplyTenantSnapshotSegmentPinned(ctx, next, base, segment, "t0", "tenant_docs", key, segmentKey, destinationKey, dir, pins)
 	if err != nil || applied.After != 2 {

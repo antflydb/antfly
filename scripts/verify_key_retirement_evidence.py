@@ -58,7 +58,7 @@ from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
 from pathlib import Path
 
-from recovery import gcs_native
+from recovery import gcs_native, tenant_backups
 from recovery.standby import validate_pin as validate_standby_pin, verify_standby
 from recovery.archives import (
     archive_bindings,
@@ -139,6 +139,7 @@ from verify_gcs_retirement import (
     inventory_copies as gcs_inventory,
 )
 from verify_retained_backup_keys import (
+    RetainedDependencies,
     ARCHIVE_CIPHERS,
     ARTIFACT_ROOTS,
     LAKE_CACHE_EVIDENCE,
@@ -370,6 +371,11 @@ def read_plan(raw, base):
             ):
                 raise ValueError("standalone backup recovery requires pinned audits")
             expected = expected | {"report_sha256"}
+        if "tenant_backups" in entry:
+            if plan["version"] < 3 or entry.get("audit") != LOCAL:
+                raise ValueError("tenant backups require a pinned local fleet scope")
+            expected = expected | {"tenant_backups"}
+            tenant_backups.validate_pins(entry["tenant_backups"], base)
         if "key_dependency_version" in entry:
             if (
                 plan["version"] < 3
@@ -1842,6 +1848,27 @@ def match_inventory(entry, report, raw, directory_paths=None, *, snapshot_paths=
         raise ValueError("retained resource evidence differs from inventory")
 
 
+def match_tenant_backups(entry, report, sources, fleet):
+    # Each standalone snapshot or snapshot plus increment is one recovery
+    # unit. Keep both key uses and pin the receipt to the exact SDK report.
+    refs = {copy["ref"] for copy in report["copies"]}
+    for pin in entry["tenant_backups"]:
+        if pin["ref"] in refs:
+            raise ValueError("tenant backup collides with local inventory")
+        components, identity = tenant_backups.verify(pin, sources)
+        for component in components:
+            binding = identity if component.role == "segment" else identity[:-1]
+            fleet.envelope_bindings.append(
+                (("tenant", component.member), (component, binding))
+            )
+        fleet.components(
+            RetainedDependencies(tuple(components), True),
+            digest=pin["sha256"],
+            ref=pin["ref"],
+            format=tenant_backups.TENANT_SNAPSHOT,
+        )
+
+
 def match_destruction_records(entry, report, sources, result):
     """Replay the trusted receipt chain. The local auditor checks physical absence."""
     destroyed = [
@@ -2511,6 +2538,15 @@ def match_backup_recovery(
         if entry["audit"] not in (LOCAL, S3) or "archive_recoveries" in entry:
             continue
         completed = timestamp(report["completed_at"])
+        for pin in entry.get("tenant_backups", ()):
+            if rolling and version != 2:
+                raise ValueError("rolling tenant recovery requires version 2 receipts")
+            required[scope_id, (("ref", pin["ref"]),)] = (
+                entry["inventory_sha256"],
+                pin["sha256"],
+                completed,
+                None,
+            )
         for copy in report["copies"]:
             if entry["audit"] == LOCAL:
                 if local_recovery_check(copy) != "backup_recovery":
@@ -2783,6 +2819,9 @@ def reconcile(
                 result["inventory_sha256"] = entry["inventory_sha256"]
                 if entry["audit"] == LOCAL:
                     match_destruction_records(entry, report, sources, result)
+                    if "tenant_backups" in entry:
+                        match_tenant_backups(entry, report, sources, fleet)
+                        result["tenant_backup_count"] = len(entry["tenant_backups"])
             result["status"] = status
             if "archive_recoveries" in entry:
                 result["audit_status"] = report["status"]

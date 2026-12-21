@@ -2787,7 +2787,7 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
             _check_large_tenant_restore(cluster, archive, request.node.user_properties)
         else:
             _check_tenant_streamed_snapshot(cluster, archive)
-            expected.update(("merged", "rotated"))
+            expected.update(("merged", "rotated", "inventory.json"))
         assert len(roots) == 2
         assert {p.name for p in archive.iterdir()} == expected
         assert_no_cleartext(archive, markers)
@@ -3152,6 +3152,27 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
             DestinationKey=merged_key,
             pins=pins,
         )
+        # Pass the actual SDK report across the fleet verifier boundary.
+        with pytest.MonkeyPatch.context() as env:
+            env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+            from recovery import tenant_backups
+
+            pin = dict(
+                ref="fixture",
+                inventory="inventory.json",
+                sha256=digest("inventory.json"),
+                base="base",
+                segment="segment",
+            )
+            tenant_backups.validate_pins([pin], tmp_path)
+            members, identity = tenant_backups.verify(pin, [])
+            assert [
+                (m.role, m.key_reference, m.key_version, m.member) for m in members
+            ] == [
+                ("base", "fixture", "1", pins["BaseSHA256"]),
+                ("segment", "fixture", "2", pins["SegmentSHA256"]),
+            ]
+            assert identity[:2] == ("t0", "tenant_docs") and identity[-1] == 2
         run(
             "tenant-stream-rekey",
             key=merged_key,

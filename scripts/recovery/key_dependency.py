@@ -27,6 +27,7 @@ RAFT_SNAPSHOT_OWNER = re.compile(
 )
 ARCHIVE_CIPHERS = ("aes256-gcm",)
 NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
+TENANT_SNAPSHOT = "tenant_snapshot"
 BACKUP_FORMATS = frozenset(
     {"afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "native_repository"}
 )
@@ -583,6 +584,8 @@ class KeyDependency:
             return self.envelope.recovery
         # Legacy inventories and root data keys can lack a descriptor. Keep
         # the envelope null and derive only the work required by the format.
+        if self.scope == TENANT_SNAPSHOT:
+            return "restore_and_read"
         if self.scope not in RETAINED_FORMATS:
             # Provider-only inventory cannot identify an engine recovery path.
             return None
@@ -603,7 +606,11 @@ class KeyDependency:
     @property
     def recovery_checks(self):
         """Per-copy checks required for backup recovery in fleet plans v5+."""
-        return BACKUP_RECOVERY_CHECKS if self.scope in BACKUP_FORMATS else frozenset()
+        return (
+            BACKUP_RECOVERY_CHECKS
+            if self.scope == TENANT_SNAPSHOT or self.scope in BACKUP_FORMATS
+            else frozenset()
+        )
 
 
 def cohort_descriptors(copy, *, required=False):

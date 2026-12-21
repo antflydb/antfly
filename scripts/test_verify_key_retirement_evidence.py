@@ -10722,3 +10722,176 @@ def test_complete_signed_native_generation_on_gcs(
     assert all("signed_member" not in row for row in other)
     assert all(row["authenticated_scopes"] == ["local"] for row in other)
     assert sum("signed_member" in row for row in resources) == 4
+
+
+def add_tenant_backup(plan, root, *, segment=True, ref="tenant", change=None):
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    pin = dict(ref=ref, inventory=ref + ".json")
+    cursor = dict(scope="private-grant", after=7)
+    report = dict(
+        version=1,
+        tenant_id="private-id",
+        source_table="docs",
+        cipher="aes256-gcm",
+        base_rows=12,
+        base_cursor=cursor,
+        end=cursor.copy(),
+    )
+    for role in ("base", "segment") if segment else ("base",):
+        pin[role] = ref + "." + role
+        data = role.encode()
+        (root / pin[role]).write_bytes(data)
+        report[role] = dict(
+            sha256=hashlib.sha256(data).hexdigest(),
+            key_reference="current" if role == "base" else "previous",
+            key_version="3" if role == "base" else "2",
+        )
+    if segment:
+        report["end"]["after"] = 9
+    if change:
+        change(report)
+    raw = json.dumps(report).encode()
+    pin["sha256"] = hashlib.sha256(raw).hexdigest()
+    (root / pin["inventory"]).write_bytes(raw)
+    scope.setdefault("tenant_backups", []).append(pin)
+    return pin
+
+
+def test_tenant_chain_blocks_fleet_key_and_indexes_each_version(inventories, tmp_path):
+    plan, _, write, now = inventories
+    pin = add_tenant_backup(plan, tmp_path)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+    assert key["dependencies"] == [
+        dict(scope_id="local", ref="tenant", format="tenant_snapshot")
+    ]
+    manifest = result["dependency_manifest"]
+    local = next(s for s in manifest["scopes"] if s["id"] == "local")
+    resource = next(
+        r for r in local["resources"] if r["resource"].get("ref") == "tenant"
+    )
+    assert resource["sha256"] == pin["sha256"]
+    assert [
+        (c["role"], c["key_version"], c["matched_retiring_keys"])
+        for c in resource["components"]
+    ] == [("base", "3", []), ("segment", "2", ["previous"])]
+    assert all(c["recovery"] == "restore_and_read" for c in resource["components"])
+    assert "private-" not in json.dumps(result)
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    result = evidence.reconcile(write(), lambda: now)
+    assert any(
+        d.get("ref") == "tenant"
+        for d in result["fleet"]["archive_ciphers"][0]["dependencies"]
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "base",
+        "segment",
+        "inventory",
+        "missing",
+        "digest",
+        "ref",
+        "cursor",
+        "cipher",
+        "version",
+        "conflict",
+    ],
+)
+def test_tenant_inventory_fails_closed(inventories, tmp_path, fault):
+    plan, _, write, now = inventories
+
+    def change(row):
+        if fault == "cursor":
+            row["end"]["after"] = 1
+        if fault == "cipher":
+            row["cipher"] = "unknown"
+        if fault == "version":
+            row["version"] = True
+
+    pin = add_tenant_backup(plan, tmp_path, change=change)
+    if fault in ("base", "segment", "inventory"):
+        (tmp_path / pin[fault]).write_bytes(b"changed")
+    elif fault == "missing":
+        del pin["segment"]
+    elif fault == "digest":
+        pin["sha256"] = "00" * 32
+    elif fault == "ref":
+        pin["ref"] = inventories[1]["local"]["copies"][0]["ref"]
+    elif fault == "conflict":
+        add_tenant_backup(
+            plan,
+            tmp_path,
+            ref="duplicate",
+            change=lambda report: report["base"].update(key_version="9"),
+        )
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("segment", [True, False])
+def test_tenant_recovery_requires_exact_chain_receipt(backup_plan, tmp_path, segment):
+    plan, _, _, report, _, publish, now = backup_plan
+    pin = add_tenant_backup(plan, tmp_path, segment=segment)
+
+    def check():
+        return evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+
+    assert check()["status"] == evidence.UNVERIFIED
+    receipt = dict(report["copies"][0], source={"ref": "tenant"})
+    report["copies"].append(receipt)
+    assert check()["status"] == evidence.UNVERIFIED
+    receipt["sha256"] = pin["sha256"]
+    result = check()
+    assert result["status"] != evidence.UNVERIFIED
+    local = next(
+        s for s in result["dependency_manifest"]["scopes"] if s["id"] == "local"
+    )
+    resource = next(
+        r for r in local["resources"] if r["resource"].get("ref") == "tenant"
+    )
+    assert resource["backup_recovery"]["method"] == "backup_recovery"
+
+
+@pytest.mark.parametrize(
+    "version,status",
+    [
+        ("42", evidence.DEPENDENCY),
+        ("43", evidence.CLEAR),
+        ("latest", evidence.UNVERIFIED),
+    ],
+)
+def test_tenant_versioned_cloud_key(inventories, tmp_path, version, status):
+    plan, reports, write, now = inventories
+    family = reports["gcs"]["retiring_keys"][0]
+    target = family + "/cryptoKeyVersions/42"
+    plan["fleet_retiring_keys"].remove(family)
+    plan["fleet_retiring_keys"].append(target)
+    next(s for s in plan["scopes"] if s["id"] == "gcs")["retiring_keys"] = [target]
+    reports["gcs"]["retiring_keys"] = [target]
+    add_tenant_backup(
+        plan,
+        tmp_path,
+        segment=False,
+        change=lambda r: r["base"].update(key_reference=family, key_version=version),
+    )
+    result = evidence.reconcile(write(), lambda: now)
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == target)
+    assert key["status"] == status
+
+
+def test_tenant_recheck_generation(inventories, tmp_path, monkeypatch):
+    plan, _, write, now = inventories
+    pin = add_tenant_backup(plan, tmp_path)
+    original = evidence.match_tenant_backups
+
+    def changed(*args):
+        original(*args)
+        (tmp_path / pin["base"]).write_bytes(b"new bytes")
+
+    monkeypatch.setattr(evidence, "match_tenant_backups", changed)
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED

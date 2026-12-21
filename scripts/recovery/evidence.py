@@ -20,7 +20,7 @@ import json
 import re
 from datetime import UTC, datetime
 
-from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS
+from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS, TENANT_SNAPSHOT
 
 
 class VerificationError(Exception):
@@ -226,7 +226,7 @@ class RecoveryReceiptIndex:
             kind = "voter_recovery"
         elif fmt in ROOT_MEMBERS:
             kind = "artifact_recovery"
-        elif fmt in BACKUP_FORMATS or "object_key" in source:
+        elif fmt == TENANT_SNAPSHOT or fmt in BACKUP_FORMATS or "object_key" in source:
             kind = "backup_recovery"
         else:
             return

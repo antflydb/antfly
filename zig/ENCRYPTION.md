@@ -11310,11 +11310,49 @@ report as tenant metadata. The inventory establishes which inputs opened
 under the supplied resolver. A retirement decision still requires a
 complete inventory of retained copies and independent recovery evidence.
 
+To include retained tenant streams in the
+[fleet retirement verifier](../scripts/verify_key_retirement_evidence.py),
+add a `tenant_backups` array to a local scope in a version 3 or newer
+plan. Give each retained restore chain a unique local reference. Resolve
+paths relative to the plan. For a standalone snapshot, omit `segment`
+from both the pin and the SDK report.
+
+```json
+{
+  "tenant_backups": [
+    {
+      "ref": "archive-042",
+      "inventory": "evidence/042.json",
+      "sha256": "<lowercase SHA-256 of the exact SDK report bytes>",
+      "base": "retained/042.snapshot",
+      "segment": "retained/042.increment"
+    }
+  ]
+}
+```
+
+The operator must independently approve the SDK report digest and list
+every retained chain, including offline copies. The verifier streams the
+ciphertexts, checks the report and file generations, and records each
+member digest and key version in the dependency manifest. It relies on
+the pinned SDK observation for authentication and key identity. It
+cannot discover omitted streams or verify the resolver independently.
+Use a Cloud KMS key family resource name with a separate numeric version.
+Opaque references match retirement targets as a whole across versions.
+
+When the plan requires `backup_recovery`, supply a receipt per chain.
+Use the local scope's `inventory_sha256`, the chain's `{"ref":"archive-042"}`
+as `source` and the pinned SDK report digest as `sha256`. Restore the
+complete chain, cold reopen and check the data before recording success.
+The manifest omits tenant IDs, table names and log scopes. Keep references
+opaque and avoid embedding tenant identifiers in key names.
+
 The SDK tests cover a 10,000-row base, a 15,001-row merge, empty snapshots,
 encrypted scratch cleanup, interrupted rekey and source changes between
 passes. The incremental encrypted APFS drill used stripped ReleaseFast CLI
-`825e11933b23` and Go probe `ea0ebdc8d7d7` with separate keys for the
-base, segment, merged snapshot and replacement. The restore process had
+`825e11933b23` and Go probe `e3fb06c4824c` with separate keys for the
+base, segment, merged snapshot and replacement. The Python verifier
+read the actual SDK inventory and checked both encrypted input files. The restore process had
 only the replacement snapshot key. It reconciled a lost acknowledgement,
 resumed after interruption at 128 rows and completed twice at 138 rows.
 The SDK rejects a different inventory digest before any destination

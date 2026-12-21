@@ -18,7 +18,7 @@
 import re
 from collections import defaultdict
 
-from recovery.key_dependency import KeyDependency
+from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT
 from recovery.snapshots import EBS, GCP_DISK, VAULTS
 
 GCS = "gcs-retirement"
@@ -99,7 +99,10 @@ class RetirementTargets:
 
     def match(self, component):
         """Classify one use identically for an individual audit and a fleet plan."""
-        if component.scope in (GCS, GCP_DISK, "gcs"):
+        if component.scope in (GCS, GCP_DISK, "gcs") or (
+            component.scope == TENANT_SNAPSHOT
+            and KMS_KEY.fullmatch(component.key_reference)
+        ):
             return self._cloud_matches(component)
         if component.scope in (EBS, VAULTS, S3):
             return self.keys.intersection((component.key_reference,)), set()
