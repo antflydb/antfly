@@ -1389,6 +1389,7 @@ pub const PlanCompute = struct {
             // stream capture refuses host copies). Rerun the forward with
             // this segment unframed; a genuine failure recurs there.
             if (framed and self.declineFrame(ordinal)) {
+                std.debug.print("DEBUG-DIVERGE frame-decline-node op={?s} err={s}\n", .{ if (failed_op) |o| @tagName(o) else null, @errorName(err) });
                 self.declined_op = failed_op;
                 self.declined_error = err;
                 return error.PlanDiverged;
@@ -1400,6 +1401,7 @@ pub const PlanCompute = struct {
             self.submitFrame(outputs) catch |err| {
                 // Nothing of the segment ran; rerun the forward without it.
                 if (self.declineFrame(ordinal)) {
+                    std.debug.print("DEBUG-DIVERGE frame-decline-submit err={s}\n", .{@errorName(err)});
                     self.declined_op = null;
                     self.declined_error = err;
                     return error.PlanDiverged;
