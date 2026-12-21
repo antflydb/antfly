@@ -9258,7 +9258,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 /// `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` (comma separated) adds architectures
 /// for trials with their regions visible, `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES`
 /// as plan-safe (regions hidden); `ANTFLY_INFERENCE_PLAN=0` turns plans off.
-const plan_safe_architectures = [_][]const u8{"bert"};
+const plan_safe_architectures = [_][]const u8{};
 
 fn planSafe(self: *const ArchSession) bool {
     const name = @tagName(self.arch_config);
