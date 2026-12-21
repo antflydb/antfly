@@ -195,6 +195,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-storage-repair-activation-test", "Run bounded index activation, coverage, and candidate-resume regressions")
         .dependOn(&addFilteredTestRunArtifact(b, repair_activation_tests).step);
     const db_enrichment_filters: []const []const u8 = selectTestFilters(b, &.{
+        "content aware OCR",
+        "PDF evidence",
+        "OCR timeout isolation",
         "ordered materialized chunk embeddings recover from shared transport pressure",
         "ordered materialized chunk embeddings keep the receipt barrier under transport pressure",
         "ordered standalone sparse chunks keep the receipt barrier under transport pressure",

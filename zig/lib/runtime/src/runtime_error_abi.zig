@@ -1121,6 +1121,9 @@ pub const Detail = enum(c_int) {
     // The four intervening detail IDs are already assigned on main.
     model_chunk_empty_video_window = 993,
     model_chunk_malformed_video_packet,
+    read_request_timeout = 1240,
+    read_execution_timeout = 1241,
+    read_model_load_timeout = 1242,
 };
 
 pub const Status = extern struct {
@@ -1195,6 +1198,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidDocumentExtractionConfig => status(.invalid_argument, .invalid_document_extraction_config),
         error.DocumentExtractionModelRequired => status(.invalid_argument, .document_extraction_model_required),
         error.ReadTransientFailure => status(.retryable, .read_transient_failure),
+        error.ReadRequestTimeout => status(.retryable, .read_request_timeout),
+        error.ReadExecutionTimeout => status(.retryable, .read_execution_timeout),
+        error.ReadModelLoadTimeout => status(.retryable, .read_model_load_timeout),
         error.ReadRequestFailed => status(.invalid_argument, .read_request_failed),
         error.InvalidGcsUrl => status(.invalid_argument, .invalid_gcs_url),
         error.GcsConnectionNotFoundOrOutOfScope => status(.forbidden, .gcs_connection_not_found_or_out_of_scope),
@@ -2368,6 +2374,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_alias_graph_conflict => "IndexAliasGraphConflict",
         .hierarchy_cursor_stale => "HierarchyCursorStale",
         .read_transient_failure => "ReadTransientFailure",
+        .read_request_timeout => "ReadRequestTimeout",
+        .read_execution_timeout => "ReadExecutionTimeout",
+        .read_model_load_timeout => "ReadModelLoadTimeout",
         .read_request_failed => "ReadRequestFailed",
         .invalid_gcs_url => "InvalidGcsUrl",
         .gcs_connection_not_found_or_out_of_scope => "GcsConnectionNotFoundOrOutOfScope",
@@ -3774,7 +3783,7 @@ test "reader failures preserve retry semantics and GCS failures preserve scope s
     try std.testing.expectEqual(@backingInt(Code.retryable), statusFromError(error.ReadTransientFailure).code);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), statusFromError(error.ReadRequestFailed).code);
     try std.testing.expectEqual(@backingInt(Code.forbidden), statusFromError(error.GcsConnectionNotFoundOrOutOfScope).code);
-    inline for (.{ error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
         try std.testing.expectEqual(expected, errorFromStatus(statusFromError(expected)));
     }
 }
@@ -3883,4 +3892,10 @@ test "index dependency conflicts preserve identity across owner callbacks" {
 test "index alias owner failures retain their runtime identities" {
     inline for (.{ error.StorageKernelOwnerStaleDescriptor, error.ObjectTableDefinitionConflict }) |failure|
         try std.testing.expectEqual(failure, errorFromStatus(statusFromError(failure)));
+}
+
+test "reader deadlines retain their stable runtime identity" {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err| {
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
 }

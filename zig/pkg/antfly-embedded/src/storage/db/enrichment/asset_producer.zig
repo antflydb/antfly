@@ -250,6 +250,7 @@ pub fn parseProducerConfig(alloc: Allocator, raw: []const u8) !ProducerConfig {
 }
 
 pub const Request = struct {
+    reader_task: enum { read, detect } = .read,
     producer_type: ProducerType,
     config_json: []const u8,
     source_text: []const u8,

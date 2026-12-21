@@ -262,6 +262,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_embedder;
     _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_region_recovery;
+    _ = @import("antfly_local_sources").storage_db_enrichment_ocr_routing;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_runtime;

@@ -43,6 +43,20 @@ fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
         error.ReadRequestFailed;
 }
 
+// A transport deadline carries no evidence of model execution. Owners
+// still check the inherited cancellation/deadline when the call unwinds.
+fn readTransportError(err: anyerror) anyerror {
+    return switch (err) {
+        error.Timeout, error.ConnectionTimedOut, error.DeadlineExceeded => error.ReadRequestTimeout,
+        else => err,
+    };
+}
+test "remote read transport preserves cancellation and classifies unknown deadlines" {
+    try std.testing.expectEqual(error.Canceled, readTransportError(error.Canceled));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readTransportError(error.Timeout));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(std.testing.allocator, null, 408, false, ""));
+}
+
 fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, capability_stale: bool, body: []const u8) anyerror {
     return readClassifiedHttpError(alloc, status, capability_stale, body, document_failure.capacityReason(alloc, status, body, retry_after_ms));
 }
@@ -56,6 +70,7 @@ fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool
             }
         }
     }
+    if (document_failure.readTimeout(alloc, status, body)) |err| return err;
     if (status == 413) return error.ReaderRequestTooLarge;
     if (status == 401 or status == 403) return error.InferenceEndpointAccessDenied;
     return readHttpStatusError(status, capability_stale);
@@ -79,7 +94,7 @@ fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.I
 fn reportReaderResponseError(response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64, cause: anyerror, capacity: ?document_failure.CapacityReason, body_delay: ?u64) anyerror {
     var delay = body_delay;
     recordAdmissionRetryAfter(response, io, &delay);
-    if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited) {
+    if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited or cause == error.ReadModelLoadTimeout) {
         if (retry_after_ms) |out| if (delay) |ms| {
             out.* = @max(out.* orelse 0, ms);
         };
@@ -124,6 +139,11 @@ test "reader preserves native OCR truncation across HTTP without accepting arbit
 }
 
 test "reader classifies retryable HTTP statuses" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(error.ReadExecutionTimeout, readAntflyHttpError(a, null, 504, false,
+        \\{"error":"INFERENCE_TIMEOUT","phase":"executing","retryable":true}
+    ));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(a, null, 504, false, "gateway"));
     try std.testing.expect(readHttpStatusError(429, false) == error.InferenceUpstreamRateLimited);
     try std.testing.expect(readHttpStatusError(503, false) == error.ReadTransientFailure);
     try std.testing.expect(readHttpStatusError(400, false) == error.ReadRequestFailed);
@@ -170,7 +190,9 @@ pub const DocumentSource = struct {
     include_notes: bool = false,
     include_hidden: bool = false,
 };
+pub const Task = enum { read, detect };
 pub const Request = struct {
+    task: Task = .read,
     /// Combining independent work requires a discovered per-item contract.
     require_batch_contract: bool = false,
     /// Base64 or data URI audio (including audio tracks in video containers).
@@ -212,6 +234,7 @@ pub fn itemCompletionRequested(framed: bool, value: ?[]const u8) bool {
 }
 
 pub const EncodedRequest = struct {
+    task: Task = .read,
     /// Combining independent work requires a discovered per-item contract.
     require_batch_contract: bool = false,
     /// Composition may inspect incomplete output; ordinary callers keep strict behavior.
@@ -287,6 +310,64 @@ test "encoded reader validation is execution-mode independent" {
 
 pub const Completion = enum { complete, length, unresolved };
 
+/// Image-space evidence. Structured documents retain their complete report in document_json.
+pub const Region = struct {
+    polygon: ?[]const [2]f64 = null,
+    text: []const u8,
+    bbox: ?[4]f64 = null,
+    coordinate_space: ?[]const u8 = null,
+    confidence: ?f64 = null,
+    label: ?[]const u8 = null,
+    id: ?i64 = null,
+
+    pub fn deinit(self: Region, a: Allocator) void {
+        if (self.polygon) |points| a.free(points);
+        a.free(self.text);
+        if (self.coordinate_space) |v| a.free(v);
+        if (self.label) |v| a.free(v);
+    }
+    pub fn clone(self: Region, a: Allocator) !Region {
+        var copy = self;
+        if (self.polygon) |points| {
+            if (points.len < 3 or points.len > 64) return error.InvalidReadResultCount;
+            for (points) |pt| if (!std.math.isFinite(pt[0]) or !std.math.isFinite(pt[1])) return error.InvalidReadResultCount;
+            copy.polygon = try a.dupe([2]f64, points);
+        }
+        errdefer if (copy.polygon) |points| a.free(points);
+        copy.text = try a.dupe(u8, self.text);
+        errdefer a.free(copy.text);
+        if (self.coordinate_space) |v| copy.coordinate_space = try a.dupe(u8, v);
+        errdefer if (copy.coordinate_space) |v| a.free(v);
+        if (self.label) |v| copy.label = try a.dupe(u8, v);
+        return copy;
+    }
+};
+
+pub fn freeRegions(a: Allocator, regions: []const Region) void {
+    for (regions) |r| r.deinit(a);
+    a.free(regions);
+}
+
+pub fn cloneRegions(a: Allocator, regions: []const Region) ![]const Region {
+    const copy = try a.alloc(Region, regions.len);
+    var n: usize = 0;
+    errdefer {
+        for (copy[0..n]) |r| r.deinit(a);
+        a.free(copy);
+    }
+    for (regions) |r| {
+        copy[n] = try r.clone(a);
+        n += 1;
+    }
+    return copy;
+}
+
+pub fn regionsBytes(regions: []const Region) usize {
+    var total = regions.len *| @sizeOf(Region);
+    for (regions) |r| total +|= (if (r.polygon) |poly| poly.len *| @sizeOf([2]f64) else 0) +| r.text.len +| (if (r.coordinate_space) |v| v.len else 0) +| (if (r.label) |v| v.len else 0);
+    return total;
+}
+
 pub const Result = struct {
     completion: Completion = .complete,
     prompt_tokens: ?usize = null,
@@ -294,7 +375,7 @@ pub const Result = struct {
     document_json: ?[]const u8 = null,
     text: []const u8,
     fields_json: ?[]const u8 = null,
-    regions_json: ?[]const u8 = null,
+    regions: []const Region = &.{},
     item_id: []const u8 = "",
     source_fingerprint: ?[]const u8 = null,
     page_number: ?u32 = null,
@@ -304,7 +385,7 @@ pub fn deinitResult(alloc: Allocator, result: *Result) void {
     alloc.free(@constCast(result.text));
     if (result.document_json) |value| alloc.free(@constCast(value));
     if (result.fields_json) |value| alloc.free(@constCast(value));
-    if (result.regions_json) |value| alloc.free(@constCast(value));
+    freeRegions(alloc, result.regions);
     if (result.item_id.len > 0) alloc.free(@constCast(result.item_id));
     if (result.source_fingerprint) |value| alloc.free(@constCast(value));
     result.* = undefined;
@@ -348,7 +429,7 @@ pub const BatchResult = struct {
             retained_bytes +|= item.text.len +| item.item_id.len +|
                 (if (item.document_json) |value| value.len else 0) +|
                 (if (item.fields_json) |value| value.len else 0) +|
-                (if (item.regions_json) |value| value.len else 0) +|
+                regionsBytes(item.regions) +|
                 (if (item.source_fingerprint) |value| value.len else 0);
         }
         return retained_bytes;
@@ -389,6 +470,7 @@ pub const Reader = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
+        accepts_detection: bool = false,
         accepts_audio: bool = false,
         accepts_documents: bool = false,
         read: *const fn (ptr: *anyopaque, alloc: Allocator, req: Request) anyerror![]Result,
@@ -396,17 +478,23 @@ pub const Reader = struct {
         deinit: *const fn (ptr: *anyopaque) void,
     };
 
-    pub fn read(self: Reader, alloc: Allocator, req: Request) ![]Result {
+    fn validateInput(self: Reader, req: Request) !void {
+        if (req.task == .detect) {
+            if (!self.vtable.accepts_detection) return error.UnsupportedReaderProvider;
+            if (req.audio != null or req.documents.len != 0 or req.images.len == 0) return error.InvalidDocumentSource;
+        }
         if (req.audio != null and !self.vtable.accepts_audio) return error.UnsupportedAudioInput;
         if (req.audio != null and (req.images.len > 0 or req.documents.len > 0)) return error.InvalidDocumentSource;
         if (req.documents.len > 0 and !self.vtable.accepts_documents) return error.UnsupportedDocumentFormat;
+    }
+
+    pub fn read(self: Reader, alloc: Allocator, req: Request) ![]Result {
+        try self.validateInput(req);
         return try self.vtable.read(self.ptr, alloc, req);
     }
 
     pub fn readReported(self: Reader, alloc: Allocator, req: Request) !BatchResult {
-        if (req.audio != null and !self.vtable.accepts_audio) return error.UnsupportedAudioInput;
-        if (req.audio != null and (req.images.len > 0 or req.documents.len > 0)) return error.InvalidDocumentSource;
-        if (req.documents.len > 0 and !self.vtable.accepts_documents) return error.UnsupportedDocumentFormat;
+        try self.validateInput(req);
         if (self.vtable.read_reported) |reported| return try reported(self.ptr, alloc, req);
         const items = try self.read(alloc, req);
         return .{ .items = items, .execution = .{ .requested_items = items.len, .serial_items = items.len } };
@@ -639,6 +727,7 @@ pub fn readEncodedWithConfigReported(
     request: EncodedRequest,
     options: RemoteOptions,
 ) !BatchResult {
+    if (request.task == .detect and cfg.provider != .antfly) return error.UnsupportedReaderProvider;
     if (cfg.provider == .apple) return apple.readEncoded(alloc, cfg, request, options);
     if (cfg.provider != .antfly) return error.UnsupportedReaderProvider;
     const reader = try AntflyReaderState.init(alloc, http, cfg, options);
@@ -719,6 +808,7 @@ pub fn measureReaderWire(alloc: Allocator, cfg: Config, request: anytype) !Reade
     const query: inference_api.ReadRequest = .{
         .model = cfg.model orelse "",
         .images = images,
+        .task = if (request.task == .detect) "detect" else null,
         .prompt = request.prompt orelse cfg.prompt,
         .max_tokens = request.max_tokens orelse cfg.max_tokens,
     };
@@ -850,7 +940,7 @@ const AntflyReaderState = struct {
         if (cfg.bearer_token orelse cfg.api_key) |token| {
             try state.setBearer(token);
         }
-        return .{ .ptr = state, .vtable = &.{ .accepts_audio = true, .accepts_documents = true, .read = read, .read_reported = readReported, .deinit = deinit } };
+        return .{ .ptr = state, .vtable = &.{ .accepts_detection = true, .accepts_audio = true, .accepts_documents = true, .read = read, .read_reported = readReported, .deinit = deinit } };
     }
 
     pub fn deinit(ptr: *anyopaque) void {
@@ -910,7 +1000,7 @@ const AntflyReaderState = struct {
             }
             const wire_timer = pipeline_metrics.start(.reader_http);
             defer wire_timer.finish();
-            var response = try self.http.post(url, .{ .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .cancellation = self.cancellation, .max_response_size = req.max_response_bytes });
+            var response = self.http.post(url, .{ .max_retries = 0, .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .response_reserve_ms = 2000, .cancellation = self.cancellation, .max_response_size = req.max_response_bytes }) catch |err| return readTransportError(err);
             defer response.deinit();
             if (!response.ok()) return readAntflyResponseError(alloc, response, self.http.io, self.retry_after_ms);
             const response_body = response.body orelse return error.InvalidReadResultCount;
@@ -928,6 +1018,7 @@ const AntflyReaderState = struct {
         const body = try encodeReadRequestSized(alloc, inference_api.ReadRequest{
             .model = self.model,
             .images = images,
+            .task = if (req.task == .detect) "detect" else null,
             .prompt = req.prompt orelse self.prompt,
             .max_tokens = req.max_tokens orelse self.max_tokens,
         }, self.json_size_hint);
@@ -957,19 +1048,21 @@ const AntflyReaderState = struct {
         const headers = header_buf[0..header_count];
         const wire_timer = pipeline_metrics.start(.reader_http);
         defer wire_timer.finish();
-        var resp = try self.http.post(url, .{
+        var resp = self.http.post(url, .{
+            .max_retries = 0,
             .json = body,
             .headers = headers,
             .timeout_ms = self.timeout_ms,
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = 2000,
             .max_response_size = req.max_response_bytes,
             .cancellation = self.cancellation,
-        });
+        }) catch |err| return readTransportError(err);
         defer resp.deinit();
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
-        var batch = try decodeReadBatch(alloc, response_body, req.images.len);
+        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task);
         batch.response_body_bytes = response_body.len;
         return batch;
     }
@@ -1002,6 +1095,7 @@ const AntflyReaderState = struct {
         const metadata = try httpx.json.Json.stringify(alloc, inference_api.ReadRequest{
             .model = self.model,
             .images = images,
+            .task = if (req.task == .detect) "detect" else null,
             .prompt = req.prompt orelse self.prompt,
             .max_tokens = req.max_tokens orelse self.max_tokens,
         });
@@ -1041,19 +1135,21 @@ const AntflyReaderState = struct {
         header_count += 1;
         const wire_timer = pipeline_metrics.start(.reader_http);
         defer wire_timer.finish();
-        var resp = try self.http.post(url, .{
+        var resp = self.http.post(url, .{
+            .max_retries = 0,
             .borrowed_body_segments = body.segments,
             .headers = header_buf[0..header_count],
             .timeout_ms = self.timeout_ms,
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = 2000,
             .max_response_size = req.max_response_bytes,
             .cancellation = self.cancellation,
-        });
+        }) catch |err| return readTransportError(err);
         defer resp.deinit();
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
-        var batch = try decodeReadBatch(alloc, response_body, req.images.len);
+        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task);
         errdefer batch.deinit(alloc);
         batch.response_body_bytes = response_body.len;
         for (batch.items, req.images) |*item, original| {
@@ -1878,6 +1974,39 @@ pub fn documentBatchResult(a: Allocator, json: []const u8) !BatchResult {
     return decodeReadBatch(a, json, null);
 }
 
+fn decodeImageBatch(a: Allocator, json: []const u8, count: usize, task: Task) !BatchResult {
+    if (task == .detect) return decodeCheckedBatch(a, json, count, checkDetection);
+    return decodeReadBatch(a, json, count);
+}
+
+// Before decoding into Result, distinguish explicit empty evidence from a
+// peer that omitted detection entirely. Keep incomplete items for the caller.
+fn checkDetection(_: Allocator, row: std.json.Value, text: []const u8) !void {
+    const regions = row.object.get("regions") orelse return error.InvalidReadResultCount;
+    if (text.len != 0 or regions != .array or regions.array.items.len > 1024) return error.InvalidReadResultCount;
+}
+
+test "remote detection requires explicit evidence only for successful detector items" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"object":"list","model":"reader","data":[{"object":"read","index":0,"text":""
+    ;
+    const suffix =
+        \\}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
+    ;
+    inline for (.{ "", ",\"regions\":null", ",\"regions\":{}" }) |field| {
+        try std.testing.expectError(error.InvalidReadResultCount, decodeImageBatch(a, prefix ++ field ++ suffix, 1, .detect));
+    }
+    var empty = try decodeImageBatch(a, prefix ++ ",\"regions\":[]" ++ suffix, 1, .detect);
+    defer empty.deinit(a);
+    try std.testing.expectEqual(0, empty.items[0].regions.len);
+    var incomplete = try decodeImageBatch(a, prefix ++ ",\"status\":\"unresolved\"" ++ suffix, 1, .detect);
+    defer incomplete.deinit(a);
+    try std.testing.expectError(error.DocumentUnresolved, requireComplete(incomplete.items));
+    var legacy = try decodeImageBatch(a, prefix ++ suffix, 1, .read);
+    defer legacy.deinit(a);
+}
+
 /// Lossless, shared URI/attachment/document decoder. Image requests enforce
 /// their exact indexed cardinality; document requests retain page order.
 fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !BatchResult {
@@ -1972,7 +2101,10 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, c
         };
         if (row.object.get("regions")) |value| if (value != .null) {
             if (value != .array) return error.InvalidReadResultCount;
-            item.regions_json = try std.json.Stringify.valueAlloc(a, value, .{});
+            var temp = std.heap.ArenaAllocator.init(a);
+            defer temp.deinit();
+            const regions = std.json.parseFromValueLeaky([]const Region, temp.allocator(), value, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidReadResultCount;
+            item.regions = try cloneRegions(a, regions);
         };
     }
     var usage: ?inference_api.GenerateUsage = null;
@@ -2401,4 +2533,36 @@ test "truncated OCR repetition hint checks only a sustained periodic suffix" {
     try std.testing.expect(!repetitiveTail(repeated[0..511]));
     repeated[519] = 'x';
     try std.testing.expect(!repetitiveTail(&repeated));
+}
+
+test "reader task detection transports typed regions and preserves response ownership" {
+    const a = std.testing.allocator;
+    const request = inference_api.ReadRequest{ .model = "det", .task = "detect", .images = &.{.{ .url = "attachment:0" }} };
+    const body = try encodeReadRequestAlloc(a, request);
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"task\":\"detect\"") != null);
+    const raw =
+        \\{"data":[{"text":"","regions":[{"text":"","confidence":0.97,"bbox":[1,2,31,40],"polygon":[[1,2],[31,2],[31,40]],"coordinate_space":"image_pixels_top_left","label":"text"}]}]}
+    ;
+    var batch = try documentBatchResult(a, raw);
+    defer batch.deinit(a);
+    const regions = try cloneRegions(a, batch.items[0].regions);
+    defer freeRegions(a, regions);
+    try std.testing.expectEqual([4]f64{ 1, 2, 31, 40 }, regions[0].bbox.?);
+    try std.testing.expectEqual(@as(f64, 0.97), regions[0].confidence.?);
+    try std.testing.expectEqualStrings("image_pixels_top_left", regions[0].coordinate_space.?);
+    try std.testing.expect(regions[0].polygon.?.ptr != batch.items[0].regions[0].polygon.?.ptr);
+    try std.testing.expectEqual([2]f64{ 31, 40 }, regions[0].polygon.?[2]);
+    try std.testing.expect(regions[0].label.?.ptr != batch.items[0].regions[0].label.?.ptr);
+}
+
+test "detection cannot fall through to transcription or a document provider" {
+    const a = std.testing.allocator;
+    var http = httpx.Client.init(a, std.testing.io);
+    defer http.deinit();
+    const reader = try initReader(a, &http, .{ .provider = .antfly, .model = "detector", .api_url = "http://localhost" });
+    defer reader.deinit();
+    try std.testing.expectError(error.InvalidDocumentSource, reader.readReported(a, .{ .task = .detect, .audio = "audio" }));
+    try std.testing.expectError(error.InvalidDocumentSource, reader.read(a, .{ .task = .detect }));
+    try std.testing.expectError(error.UnsupportedReaderProvider, readEncodedWithConfigReported(a, &http, .{ .provider = .apple }, .{ .task = .detect, .images = &.{} }, .{}));
 }

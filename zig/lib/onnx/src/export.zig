@@ -2346,7 +2346,7 @@ fn averagePoolOp(alloc: Allocator, a: *const ml.graph.node.AveragePoolAttrs) !Op
             pads[a.num_spatial + axis] = a.padding[axis][1];
         }
     }
-    const attrs = try alloc.alloc(AttributeProto, 5);
+    const attrs = try alloc.alloc(AttributeProto, if (a.maximum) 4 else 5);
     attrs[0] = .{ .name = "kernel_shape", .ints = kernel, .attr_type = .ints };
     attrs[1] = .{ .name = "strides", .ints = strides, .attr_type = .ints };
     attrs[2] = .{ .name = "dilations", .ints = dilations, .attr_type = .ints };
@@ -2359,6 +2359,7 @@ fn averagePoolOp(alloc: Allocator, a: *const ml.graph.node.AveragePoolAttrs) !Op
             .same_lower => "SAME_LOWER",
             .explicit => unreachable,
         }, .attr_type = .string };
+    if (a.maximum) return .{ .op_type = "MaxPool", .attrs = attrs };
     attrs[4] = .{ .name = "count_include_pad", .i = @intFromBool(a.count_include_pad), .attr_type = .int };
     return .{ .op_type = "AveragePool", .attrs = attrs };
 }

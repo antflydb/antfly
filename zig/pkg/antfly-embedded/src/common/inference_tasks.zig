@@ -562,9 +562,12 @@ fn normalizeReadingRequest(a: std.mem.Allocator, model: []const u8, request: Jso
 fn readingRequest(a: std.mem.Allocator, cfg: readers.Config, request: Json) !Json {
     if (cfg.provider != .antfly) return error.UnsupportedInferenceFeature;
     var forwarded = try normalizeReadingRequest(a, cfg.model orelse return error.ModelRequired, request);
+    const task = forwarded.object.get("task") orelse Json.null;
+    const detecting = task == .string and std.mem.eql(u8, task.string, "detect");
+    if (detecting and (!forwarded.object.contains("images") or forwarded.object.contains("detector") or forwarded.object.contains("prompt") or forwarded.object.contains("max_tokens"))) return error.InvalidInferenceRequest;
     inline for (.{ "prompt", "max_tokens" }) |name| {
         const value = forwarded.object.get(name);
-        if (value == null or value.? == .null) if (@field(cfg, name)) |fallback| {
+        if (!detecting and (value == null or value.? == .null)) if (@field(cfg, name)) |fallback| {
             try forwarded.object.put(a, name, try std.json.parseFromSliceLeaky(Json, a, try std.json.Stringify.valueAlloc(a, fallback, .{}), .{}));
         };
     }
@@ -1226,4 +1229,16 @@ test "provider registry gateway borrowed read validation preserves generated con
         const request = try std.json.parseFromSliceLeaky(Json, work, raw, .{});
         try std.testing.expectError(error.InvalidInferenceRequest, readingRequest(work, .{ .provider = .antfly, .model = "whisper" }, request));
     }
+}
+
+test "reader task detection through a named reader omits transcription defaults" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = try std.json.parseFromSliceLeaky(Json, a,
+        \\{"task":"detect","images":[{"url":"attachment:0"}]}
+    , .{});
+    const plan = try readingRequest(a, .{ .provider = .antfly, .model = "pipeline", .max_tokens = 123, .prompt = "read text" }, request);
+    try std.testing.expectEqualStrings("detect", plan.object.get("task").?.string);
+    try std.testing.expect(!plan.object.contains("prompt") and !plan.object.contains("max_tokens"));
 }

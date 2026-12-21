@@ -37,6 +37,16 @@ EMBED_REQUEST = Path("models/inference_embed_request.py")
 NDJSON_RESPONSE = "response_200 = cast(str, response.content)"
 
 
+# Keep original positional OCR arguments stable when the schema grows.
+KEYWORD_ONLY_FIELDS = {
+    "inference_read_result": ("detector", "detections"),
+    "inference_text_region": ("polygon",),
+    "inference_read_object": ("detector", "detections"),
+    "inference_read_request": ("task", "detector"),
+    "document_extraction_ocr_config": ("caption_format", "caption_revision", "content_aware", "detector"),
+}
+
+
 def _fix_embedding_input_union(source: str) -> str:
     """Replace ambiguous generated list-union dispatch with discriminated parsing."""
     to_dict_start = source.index("    def to_dict(self) -> dict[str, Any]:")
@@ -206,6 +216,19 @@ def fix_generated_client(root: Path) -> None:
 
     path = root / EMBED_REQUEST
     updates[path] = _fix_embedding_input_union(path.read_text(encoding="utf-8"))
+
+    for model, fields in KEYWORD_ONLY_FIELDS.items():
+        path = root / f"models/{model}.py"
+        source = path.read_text(encoding="utf-8")
+        for name in fields:
+            source, count = re.subn(
+                rf"(?m)^(    {name}: [^\n]+) = UNSET$",
+                r"\1 = _attrs_field(default=UNSET, kw_only=True)",
+                source,
+            )
+            if count != 1:
+                raise RuntimeError(f"unexpected generated field in {model}: {name}")
+        updates[path] = source
 
     for path, source in updates.items():
         path.write_text(source, encoding="utf-8")

@@ -40,7 +40,7 @@ pub fn isUnitFailureCode(name: []const u8) bool {
 // Only reproduce known request-owned retry errors from durable input.
 // Unknown codes retain the ordinary bounded request retry policy.
 pub fn retryErrorForName(name: []const u8) anyerror {
-    inline for (.{ error.RenderWorkerMemoryLimitExceeded, error.RenderBatchAdmissionExceeded, error.PdfRenderTimeout, error.RemoteCapabilityDiscoveryTransient, error.RemoteCapabilitySelectorAbsent, error.InferenceTransportUnavailable, error.InferenceUpstreamRateLimited, error.ReadTransientFailure }) |err|
+    inline for (.{ error.RenderWorkerMemoryLimitExceeded, error.RenderBatchAdmissionExceeded, error.PdfRenderTimeout, error.RemoteCapabilityDiscoveryTransient, error.RemoteCapabilitySelectorAbsent, error.InferenceTransportUnavailable, error.InferenceUpstreamRateLimited, error.ReadTransientFailure, error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err|
         if (std.mem.eql(u8, name, @errorName(err))) return err;
     return error.ReadTransientFailure;
 }
@@ -50,6 +50,10 @@ pub fn retryErrorForName(name: []const u8) anyerror {
 const ManifestHeader = struct {
     const Merge = struct { status: ?[]const u8 = null };
     source_fingerprint: []const u8 = "",
+    unit_count: u64 = 0,
+    _parent_doc_key: []const u8 = "",
+    _artifact_name: []const u8 = "",
+    source_url: []const u8 = "",
     reprocess_sequence: u64 = 0,
     generation: u64 = 0,
     route_type: ?[]const u8 = null,
@@ -161,6 +165,8 @@ pub fn inspect(alloc: std.mem.Allocator, manifest: []const u8) !Coverage {
 
 /// Coverage and generation come from the same immutable manifest snapshot.
 pub const Snapshot = struct {
+    digest_pages: u64 = 0,
+
     // Distinguish all-failed PDFs (safe to regenerate) from partial results.
     // An older manifest without counts must not authorize discarding text.
     retained_ocr: ?u64 = 0,
@@ -173,6 +179,9 @@ pub const Snapshot = struct {
     generation: u64 = 0,
     state: PublicationState = .pending,
 
+    pub fn canRepairDigests(self: Snapshot) bool {
+        return self.complete() and self.generation > 0 and self.pdf_sha256 != null and self.digest_pages > 0 and self.retained_ocr != null and self.retained_ocr.? <= self.digest_pages;
+    }
     pub fn matchesPdf(self: Snapshot, digest: *const [64]u8) bool {
         const stored = self.pdf_sha256 orelse return true;
         return std.mem.eql(u8, &stored, digest);
@@ -204,7 +213,7 @@ pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
         for (hex) |byte| if (!std.ascii.isHex(byte)) return error.InvalidDocumentExtractionManifest;
         break :blk hex[0..64].*;
     } else null;
-    return .{ .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .quality_known = h.quality_counts != null and h.quality_counts.?.version == 1, .quality = h.quality_counts orelse .{}, .review_pages = if (converged_pdf and h.quality_counts != null) h.quality_counts.?.retryable_pages else 0, .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0, .pdf_sha256 = digest };
+    return .{ .digest_pages = if (std.mem.eql(u8, h.route_type orelse "", "pdf") and h.ocr_attempted_count != null) h.unit_count else 0, .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .quality_known = h.quality_counts != null and h.quality_counts.?.version == 1, .quality = h.quality_counts orelse .{}, .review_pages = if (converged_pdf and h.quality_counts != null) h.quality_counts.?.retryable_pages else 0, .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0, .pdf_sha256 = digest };
 }
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
@@ -337,6 +346,18 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
 
 /// A failed merge or an inspection timeout with no attempted pages is
 /// never a stable source of prior OCR output.
+// Rebinding is only safe when the published manifest already attests to
+// these exact bytes. A stable locator or metadata fingerprint is insufficient.
+pub fn canRepairPageDigests(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, url: []const u8, fingerprint: []const u8, digest: *const [64]u8) !bool {
+    var parsed = try parseHeader(a, manifest);
+    defer parsed.deinit();
+    const h = parsed.value;
+    return h.state() == .complete and h.generation > 0 and h.unit_count > 0 and h.ocr_attempted_count != null and
+        std.mem.eql(u8, h.route_type orelse "", "pdf") and std.mem.eql(u8, h.pdf_sha256 orelse return false, digest) and
+        std.mem.eql(u8, h._parent_doc_key, doc) and std.mem.eql(u8, h._artifact_name, artifact) and std.mem.eql(u8, h.source_url, url) and
+        fingerprint.len != 0 and std.mem.eql(u8, h.source_fingerprint, fingerprint);
+}
+
 pub fn canResumePdf(a: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8) !bool {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();
@@ -401,4 +422,20 @@ test "OCR resume rejects inconsistent review histograms before computing reuse" 
     try std.testing.expectError(error.InvalidDocumentExtractionManifest, snapshot(std.testing.allocator,
         \\{"quality_counts":{"version":1,"needs_review":1,"retryable_pages":1,"by_reason":[1,1,0,0,0,0,0,0]}}
     ));
+}
+
+test "content aware OCR digest repair requires sealed matching page evidence" {
+    const a = std.testing.allocator;
+    const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const base =
+        \\{"_parent_doc_key":"d","_artifact_name":"p","source_url":"u","source_fingerprint":"f","generation":4,"route_type":"pdf","unit_count":2,"ocr_attempted_count":2,"merge_status":"converged"
+    ;
+    const manifest = base ++ ",\"pdf_sha256\":\"" ++ digest ++ "\"}";
+    try std.testing.expect((try snapshot(a, manifest)).canRepairDigests());
+    try std.testing.expect(try canRepairPageDigests(a, manifest, "d", "p", "u", "f", digest));
+    try std.testing.expect(!try canRepairPageDigests(a, manifest, "d", "p", "u", "g", digest));
+    try std.testing.expect(!try canRepairPageDigests(a, manifest, "d", "p", "u", "f", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    try std.testing.expect(!try canRepairPageDigests(a, manifest, "d", "wrong", "u", "f", digest));
+    try std.testing.expect(!(try snapshot(a, base ++ "}")).canRepairDigests());
+    try std.testing.expect(!(try snapshot(a, base ++ ",\"ocr_failed_count\":1}")).canRepairDigests());
 }

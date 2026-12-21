@@ -322,28 +322,18 @@ pub fn main(init: std.process.Init) !void {
                     "First line: native document reading.\nSecond line: invoice total 123.45.",
                 );
                 errdefer result_alloc.free(text);
-                const regions_json = try std.fmt.allocPrint(
-                    result_alloc,
-                    "[{{\"text\":\"First line: native document reading.\",\"bbox\":[{d},{d},{d},{d}],\"coordinate_space\":\"image_pixels_top_left\"}},{{\"text\":\"Second line: invoice total 123.45.\",\"bbox\":[{d},{d},{d},{d}],\"coordinate_space\":\"image_pixels_top_left\"}}]",
-                    .{
-                        width / 20,
-                        height / 10,
-                        width - width / 20,
-                        height / 5 * 2,
-                        width / 20,
-                        height - height / 5 * 2,
-                        width - width / 20,
-                        height - height / 10,
-                    },
-                );
-                errdefer result_alloc.free(regions_json);
+                const regions = try readers.cloneRegions(result_alloc, &.{
+                    .{ .text = "First line: native document reading.", .bbox = .{ @floatFromInt(width / 20), @floatFromInt(height / 10), @floatFromInt(width - width / 20), @floatFromInt(height / 5 * 2) }, .coordinate_space = "image_pixels_top_left" },
+                    .{ .text = "Second line: invoice total 123.45.", .bbox = .{ @floatFromInt(width / 20), @floatFromInt(height - height / 5 * 2), @floatFromInt(width - width / 20), @floatFromInt(height - height / 10) }, .coordinate_space = "image_pixels_top_left" },
+                });
+                errdefer readers.freeRegions(result_alloc, regions);
                 const item_id = if (image.item_id.len > 0) try result_alloc.dupe(u8, image.item_id) else "";
                 errdefer if (item_id.len > 0) result_alloc.free(@constCast(item_id));
                 const source_fingerprint = if (image.source_fingerprint) |value| try result_alloc.dupe(u8, value) else null;
                 errdefer if (source_fingerprint) |value| result_alloc.free(value);
                 result.* = .{
                     .text = text,
-                    .regions_json = regions_json,
+                    .regions = regions,
                     .item_id = item_id,
                     .source_fingerprint = source_fingerprint,
                     .page_number = image.page_number,

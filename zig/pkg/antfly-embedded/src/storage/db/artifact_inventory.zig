@@ -61,7 +61,8 @@ pub const ocr_recovery_protocol: u16 = 23;
 pub const visual_description_protocol: u16 = 24;
 /// Earlier readers reject the additional page and region selection fields.
 pub const caption_selection_protocol: u16 = 25;
-pub const max_effect_protocol: u16 = caption_selection_protocol;
+pub const content_aware_ocr_protocol: u16 = 26;
+pub const max_effect_protocol: u16 = content_aware_ocr_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -72,7 +73,7 @@ pub const Binding = struct {
     effect_protocol: u16 = 14,
 
     pub fn valid(self: Binding) bool {
-        return self.epoch != 0 and ((self.effect_protocol >= 14 and self.effect_protocol <= scalar_window_retirement_protocol) or self.effect_protocol == ocr_recovery_protocol or self.effect_protocol == visual_description_protocol);
+        return self.epoch != 0 and ((self.effect_protocol >= 14 and self.effect_protocol <= scalar_window_retirement_protocol) or (self.effect_protocol >= ocr_recovery_protocol and self.effect_protocol <= max_effect_protocol));
     }
 
     /// Protocol 16 extends protocol 15's receipt-backed stream witnesses.
@@ -106,6 +107,7 @@ pub const Catalogs = struct {
         if (config != .object) return 0;
         const ocr = config.object.get("ocr") orelse return 0;
         if (ocr != .object) return 0;
+        if (ocr.object.contains("content_aware") or ocr.object.contains("detector")) return content_aware_ocr_protocol;
         const mode = ocr.object.get("mode") orelse return 0;
         if (mode != .string or !std.mem.eql(u8, mode.string, "visual_descriptions")) return 0;
         if (ocr.object.contains("caption_selection") or ocr.object.contains("caption_regions") or ocr.object.contains("caption_pages")) return caption_selection_protocol;
@@ -129,7 +131,7 @@ pub const Catalogs = struct {
         var visual_floor: u16 = 0;
         for (producers) |cfg| if (cfg.kind == .asset) {
             visual_floor = @max(visual_floor, try visualProtocol(alloc, cfg.producer_json));
-            if (visual_floor == caption_selection_protocol) return visual_floor;
+            if (visual_floor == max_effect_protocol) return visual_floor;
         };
         if (visual_floor != 0) return visual_floor;
         var required: u16 = if (producers.len != 0) 15 else 14;
@@ -630,4 +632,10 @@ test "resolver curation semantic cache fences content generations and rollback w
     try std.testing.expectEqualDeep(first, try cache.get(std.testing.allocator, old));
     old.resolvers = "[{\"name\":\"different\",\"config_generation\":1}]";
     try std.testing.expectError(error.OutOfMemory, cache.get(bounded.allocator(), old));
+}
+
+test "content aware OCR requires a compatible catalog reader even for explicit false" {
+    try std.testing.expectEqual(content_aware_ocr_protocol, try Catalogs.visualProtocol(std.testing.allocator,
+        \\{"type":"document_extraction","config":{"ocr":{"content_aware":false}}}
+    ));
 }

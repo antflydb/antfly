@@ -302,15 +302,19 @@ const BackendContext = union(enum) {
     fn importDenseStaticF32(
         self: *BackendContext,
         allocator: std.mem.Allocator,
+        name: []const u8,
         dtype: DType,
         shape: []const i64,
         values: []f32,
     ) !ops_mod.CT {
         return switch (self.*) {
-            .native => |*ctx| if (comptime build_options.enable_native)
-                ctx.compute.importDenseTensor("", dtype, shape, values)
-            else
-                unreachable,
+            .native => |*ctx| if (comptime build_options.enable_native) blk: {
+                const owner = ctx.compute.allocator;
+                if (owner.vtable == allocator.vtable and owner.ptr == allocator.ptr)
+                    break :blk ctx.compute.importDenseTensor(name, dtype, shape, values);
+                defer allocator.free(values);
+                break :blk ctx.compute.importDenseTensor(name, dtype, shape, try owner.dupe(f32, values));
+            } else unreachable,
             .metal_hosted => |*ctx| {
                 defer allocator.free(values);
                 const shape_i32 = try tensorShapeI32(allocator, shape);
@@ -335,17 +339,22 @@ const BackendContext = union(enum) {
 };
 
 pub const SharedBackendContext = struct {
+    workspace: ?*@import("dense_workspace.zig").DenseWorkspace = null,
     allocator: std.mem.Allocator,
     ctx: BackendContext,
     ref_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
 
     pub fn init(allocator: std.mem.Allocator, requested: BackendType, io: ?std.Io) !*SharedBackendContext {
+        const workspace = @import("dense_workspace.zig").DenseWorkspace.forBackend(allocator, requested == .native);
+        errdefer if (workspace) |pool| pool.release();
+        const effective = if (workspace) |pool| pool.allocator() else allocator;
         const shared = try allocator.create(SharedBackendContext);
         errdefer allocator.destroy(shared);
         shared.* = .{
             .allocator = allocator,
-            .ctx = try BackendContext.init(allocator, requested, io),
+            .ctx = try BackendContext.init(effective, requested, io),
         };
+        shared.workspace = workspace;
         return shared;
     }
 
@@ -356,7 +365,8 @@ pub const SharedBackendContext = struct {
 
     pub fn release(self: *SharedBackendContext) void {
         if (self.ref_count.fetchSub(1, .acq_rel) != 1) return;
-        self.ctx.deinit(self.allocator);
+        self.ctx.deinit(if (self.workspace) |pool| pool.allocator() else self.allocator);
+        if (self.workspace) |pool| pool.release();
         self.allocator.destroy(self);
     }
 
@@ -379,11 +389,12 @@ pub const SharedBackendContext = struct {
     fn importDenseStaticF32(
         self: *SharedBackendContext,
         allocator: std.mem.Allocator,
+        name: []const u8,
         dtype: DType,
         shape: []const i64,
         values: []f32,
     ) !ops_mod.CT {
-        return self.ctx.importDenseStaticF32(allocator, dtype, shape, values);
+        return self.ctx.importDenseStaticF32(allocator, name, dtype, shape, values);
     }
 };
 
@@ -422,6 +433,27 @@ test "backend context native uses native compute backend" {
 
     try std.testing.expectEqual(BackendType.native, ctx.backendType());
     try std.testing.expectEqual(ops_mod.BackendKind.native, ctx.computeBackend().kind());
+}
+
+test "native detector initializers respect backend ownership on failure and teardown" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const shared = try SharedBackendContext.init(allocator, .native, null);
+            defer shared.release();
+            const data = try allocator.alloc(f32, 24);
+            const weight = try shared.importDenseStaticF32(allocator, "w", .f32, &.{ 2, 3, 2, 2 }, data);
+            defer shared.computeBackend().free(weight);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    const shared = try SharedBackendContext.init(std.heap.smp_allocator, .native, null);
+    defer shared.release();
+    const pool = shared.workspace orelse return error.TestUnexpectedResult;
+    const before = pool.refs.load(.monotonic);
+    const data = try std.testing.allocator.alloc(f32, 24);
+    const weight = try shared.importDenseStaticF32(std.testing.allocator, "w", .f32, &.{ 2, 3, 2, 2 }, data);
+    shared.computeBackend().free(weight);
+    try std.testing.expectEqual(before, pool.refs.load(.monotonic));
 }
 
 test "shared backend context retains exact compute backend identity" {
@@ -1081,7 +1113,7 @@ pub fn createSessionWithOptions(
             try concrete_inputs.put(allocator, input.name, Shape.init(std.meta.stringToEnum(ml.graph.DType, @tagName(input.dtype)) orelse return error.UnsupportedTensorType, input.shape));
         }
     }
-    var converted = try model.convertToGraphWithInputShapes(allocator, dim_overrides, if (options.input_shapes != null) &concrete_inputs else null);
+    var converted = try model.convertWithFusion(allocator, dim_overrides, if (options.input_shapes != null) &concrete_inputs else null, requested_backend == .native);
     errdefer converted.deinit(allocator);
 
     var folded = try ConstFoldPass.fold(allocator, &converted.graph);
@@ -1095,6 +1127,7 @@ pub fn createSessionWithOptions(
     var deduped = try CsePass.eliminate(allocator, &fused.graph);
     defer deduped.deinit();
     try validateImportedGraph(&deduped.graph, "cse");
+    if (requested_backend == .native) _ = try @import("../graph/native_image_fusion.zig").run(allocator, &deduped.graph);
     try validateRuntimeShapeBackend(&deduped.graph, requested_backend);
 
     const folded_to_fused = try composeNodeIdMaps(allocator, folded.id_map, fused.id_map);
@@ -1249,7 +1282,8 @@ pub fn createSessionWithOptions(
         allocator,
         &model,
         self.shared_backend_ctx,
-        static_params.names,
+        // Named dense weights and all their views must be ineligible for in-place donation.
+        self.static_names,
         static_params.node_ids,
         options.static_source,
     ) catch |err| {
@@ -1543,6 +1577,8 @@ fn runResidentImpl(
         outputs.backend = &self.cb;
         return outputs;
     }
+    if (self.shared_backend_ctx.workspace) |pool| pool.begin();
+    defer if (self.shared_backend_ctx.workspace) |pool| pool.end();
     const input_len = if (host_inputs) |inputs| inputs.len else if (resident_inputs) |inputs| inputs.len else 0;
     if (input_len != self.input_info.len) return error.InputArityMismatch;
 
@@ -1878,9 +1914,17 @@ fn buildStaticRuntimeInputs(
         const init_dtype = dtypeFromShape(init.shape);
         const init_shape = try shapeSliceFromOwnedShape(allocator, init.shape);
         defer allocator.free(init_shape);
-        const values = try model.loadInitializerData(allocator, name);
+        // Native buffers own their allocations. Load directly into their
+        // allocator when the session and the backend share the same budget.
+        const owner = if (backend_ctx.workspace) |pool| blk: {
+            if (pool.backing.vtable == allocator.vtable and pool.backing.ptr == allocator.ptr)
+                break :blk pool.allocator();
+            break :blk allocator;
+        } else allocator;
+        const values = try model.loadInitializerData(owner, name);
         const imported = backend_ctx.importDenseStaticF32(
-            allocator,
+            owner,
+            name,
             init_dtype,
             init_shape,
             values,
@@ -3787,4 +3831,51 @@ test "retained ONNX shape snapshot propagates reader failures" {
     unused_model.external_reader = model.external_reader;
     const unused = try snapshotShapeTemplate(a, &unused_model);
     defer a.free(unused);
+}
+
+// Optional NCHW conformance and warm latency fixture. Reference files
+// contain little-endian dense f32 values, with one probability per pixel.
+test "native detector ONNX conformance" {
+    const a = @import("antfly_platform").allocator.processAllocator(std.heap.smp_allocator);
+    const env = @import("antfly_platform").env;
+    const path = env.getenv("ANTFLY_PROFILE_DB_MODEL") orelse return error.SkipZigTest;
+    // Exercise the Io-aware serving path. The sync fallback has no
+    // parallel executor on platforms without the Linux kernel pool.
+    var workers = std.Io.Threaded.init(a, .{});
+    defer workers.deinit();
+    var session = try createSessionWithOptions(a, path, .native, .{ .io = workers.io() });
+    defer session.close();
+    const buf = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, env.getenv("ANTFLY_PROFILE_DB_INPUT") orelse return error.MissingInput, a, .limited(4 * 1024 * 1024));
+    defer a.free(buf);
+    const expected = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, env.getenv("ANTFLY_PROFILE_DB_REF") orelse return error.MissingReference, a, .limited(4 * 1024 * 1024));
+    defer a.free(expected);
+    try std.testing.expectEqual(3 * 512 * 384 * 4, buf.len);
+    try std.testing.expectEqual(512 * 384 * 4, expected.len);
+    var input = try Tensor.initFloat32(a, "x", &.{ 1, 3, 512, 384 }, @alignCast(std.mem.bytesAsSlice(f32, buf)));
+    defer input.deinit();
+    const threshold: f32 = if (env.getenv("ANTFLY_PROFILE_DB_THRESHOLD")) |t| try std.fmt.parseFloat(f32, t) else 0.3;
+    if (!std.math.isFinite(threshold) or threshold <= 0 or threshold >= 1) return error.InvalidThreshold;
+    for (0..16) |idx| {
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        const outputs = try session.run(&.{input}, a);
+        defer {
+            for (outputs) |*out| out.deinit();
+            a.free(outputs);
+        }
+        const ns = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+        var diff: f32 = 0;
+        var flips: usize = 0;
+        try std.testing.expectEqual(1, outputs.len);
+        try std.testing.expectEqual(512 * 384, outputs[0].asFloat32().len);
+        for (outputs[0].asFloat32(), std.mem.bytesAsSlice(f32, expected)) |actual, want| {
+            try std.testing.expect(std.math.isFinite(actual) and std.math.isFinite(want));
+            diff = @max(diff, @abs(actual - want));
+            flips += @intFromBool((actual > threshold) != (want > threshold));
+        }
+        if (!std.mem.eql(u8, buf, std.mem.sliceAsBytes(input.asFloat32()))) return error.ModifiedInput;
+        if (!(diff < 0.0001)) std.debug.print("max diff {d}, flips {d}\n", .{ diff, flips });
+        try std.testing.expect(diff < 0.0001);
+        try std.testing.expectEqual(0, flips);
+        std.debug.print("DB run {d} ns {d} diff {d} flips {d}\n", .{ idx, ns, diff, flips });
+    }
 }

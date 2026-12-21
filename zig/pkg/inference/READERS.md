@@ -294,6 +294,7 @@ Verified in this pass:
 
 - `/api/version` exposes built backend capabilities
 - the installed `monkt/paddleocr-onnx` reader now has a model-backed e2e assertion on the generated bitmap fixture
+- `antfly inference pull hf:PaddlePaddle/PP-OCRv5_mobile_det_onnx --models-dir models/readers` installs the pinned native detection-only graph. Use `"task": "detect"` to obtain text boxes and confidence without transcription. The same pull workflow supports `hf:PaddlePaddle/PP-OCRv6_tiny_det_onnx` and `hf:PaddlePaddle/PP-OCRv6_small_det_onnx`.
 - `antfly inference pull hf:monkt/paddleocr-onnx --models-dir models/readers` now works against the raw upstream Hugging Face repo by selecting the nested detection/English recognition assets and synthesizing a local `termite_metadata.json`
 - the freshly pulled local `monkt/paddleocr-onnx` bundle now passes the multistage `/api/read` e2e, so PaddleOCR is no longer blocked on manual repackaging
 - PaddleOCR runs on the native ONNX implementation; the default build needs no external runtime for the `monkt/paddleocr-onnx` multistage `/api/read` e2e

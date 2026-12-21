@@ -75,10 +75,16 @@ def _assert_read_result_shape(result: dict):
                 assert isinstance(region["label"], str)
 
 
+def _detector_only(name: str) -> bool:
+    return (
+        name.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].endswith("_det_onnx")
+    )
+
+
 def _find_reader_model(api, needle: str) -> str | None:
     readers = api.models().get("readers", {})
     for name in readers:
-        if needle in name.lower():
+        if needle in name.lower() and not _detector_only(name):
             return name
     return None
 
@@ -348,6 +354,31 @@ def test_read_recovers_after_forced_run_admission_denials():
         )
     finally:
         server.stop()
+
+
+@pytest.mark.multimodal
+def test_read_detector_returns_complete_regions_without_transcription(api):
+    model = next(
+        (name for name in api.models().get("readers", {}) if _detector_only(name)), None
+    )
+    if not model:
+        pytest.skip("Install a PP-OCR detection model to test detection only")
+    image = make_text_png_uri(
+        ["INVOICE 42", "TOTAL 123"], scale=8, padding=18, line_gap=12
+    )
+    body = {"model": model, "images": [{"url": image}]}
+    for task in ({"task": "detect"}, {}):
+        reply = api.post("/read", json={**body, **task})
+        reply.raise_for_status()
+        (item,) = reply.json()["data"]
+        _assert_read_result_shape(item)
+        assert item["status"] == "complete"
+        assert item["text"] == ""
+        assert item["regions"]
+        for region in item["regions"]:
+            assert region["text"] == ""
+            assert region["coordinate_space"] == "image_pixels_top_left"
+            assert 0 <= region["confidence"] <= 1
 
 
 @pytest.mark.multimodal
