@@ -2681,11 +2681,20 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
 
     def connect(self):
         psycopg = pytest.importorskip("psycopg")
-        leader = self.metadata_stable_leader_id(timeout_s=30)
-        assert leader is not None, self.debug_logs()
+        if self.backend == "quepaxa":
+            index = wait_until(
+                self.quepaxa_metadata_work_owner_once,
+                timeout_s=30,
+                ready_when=lambda node: node is not None,
+            )
+            assert index is not None, self.debug_logs()
+        else:
+            leader = self.metadata_stable_leader_id(timeout_s=30)
+            assert leader is not None, self.debug_logs()
+            index = leader - 1
         return psycopg.connect(
             host=self.host,
-            port=self.pgwire_ports[leader - 1],
+            port=self.pgwire_ports[index],
             dbname="default",
             user="admin",
             password=AUTH_BOOTSTRAP_PASSWORD,
@@ -6533,6 +6542,99 @@ def _encrypted_frozen_cluster(binary, monkeypatch, work, *, data_voters=3):
         data_health=True,
     )
     return cluster, rings
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
+    from encrypted_volumes import encrypted_image
+    from test_encrypted_volume_recovery import keyring
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("quepaxa-sessions") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        rings = {}
+        for role in ("METADATA", "PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
+            rings[role] = ring = keyring(work / f"{role}.json", role)
+            monkeypatch.setenv(f"ANTFLY_QUEPAXA_{role}_KEYRING", str(ring))
+        monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+        cluster = MetadataPgwireRecoveryCluster(
+            binary, backend="quepaxa", root_parent=work
+        )
+        try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            marker = secrets.token_hex(32)
+            aborted = secrets.token_hex(32)
+            with cluster.connect() as db:
+                psycopg = pytest.importorskip("psycopg")
+
+                def create():
+                    try:
+                        db.execute(
+                            "CREATE TABLE session_seed (id BIGINT PRIMARY KEY, note TEXT)"
+                        )
+                    except psycopg.errors.TooManyConnections as exc:
+                        if (
+                            "No schema change was admitted." not in str(exc)
+                            or json.loads(exc.diag.message_detail or "{}").get(
+                                "retryable"
+                            )
+                            is not True
+                        ):
+                            raise
+                        return False
+                    return True
+
+                assert wait_until(create, timeout_s=30, interval_s=0.5), (
+                    cluster.debug_logs()
+                )
+                db.execute("BEGIN")
+                db.execute(f"INSERT INTO session_seed VALUES (1, '{aborted}')")
+                db.execute("ROLLBACK")
+                assert db.execute("SELECT note FROM session_seed").fetchall() == []
+                db.execute("BEGIN")
+                db.execute(f"INSERT INTO session_seed VALUES (2, '{marker}')")
+                db.execute("COMMIT")
+            owner = cluster.quepaxa_metadata_work_owner_once()
+            assert owner is not None, cluster.debug_logs()
+
+            def inspect():
+                scope = cluster.catalog_incarnation.encode().hex()
+                kind = int.from_bytes(b"AFMCATL1", "big")
+                for node in range(1, 4):
+                    replica = cluster.root / f"metadata-{node}-replicas"
+                    identity = f"{scope}/{kind}/{(1 << 63) | 1}/1/{node}"
+                    for role, path in (
+                        ("WAL", "wal"),
+                        ("METADATA", "metadata/metadata-apply-store"),
+                    ):
+                        _verify_directory_key(
+                            binary,
+                            replica / path,
+                            f"quepaxa-{role.lower()}/{identity}",
+                            rings[role],
+                            role,
+                        )
+                    _assert_markers_absent(replica, [marker.encode(), aborted.encode()])
+
+            cluster.restart_cold_majority(
+                metadata=True,
+                voters=tuple(index for index in range(3) if index != owner),
+                inspect_stopped=inspect,
+            )
+            with cluster.connect() as db:
+                assert cluster.quepaxa_metadata_work_owner_once() != owner
+                db.execute("BEGIN")
+                assert db.execute("SELECT note FROM session_seed").fetchall() == [
+                    (marker,)
+                ]
+                db.execute("COMMIT")
+        finally:
+            cluster.stop()
+    record_volume_evidence(request)
 
 
 @e2e_resource("antfly_process")

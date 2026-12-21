@@ -382,6 +382,14 @@ fn AdapterFor(comptime Group: type) type {
                 _ = try self.ensureDecoderActivation(if (required == topology_protocol.sql_external_completion_version) Catalog.graph_topology_version else required);
             }
 
+            pub fn requirePopulationDecoder(self: *@This(), request: operation.RequestContext, required: u16) !void {
+                try self.validateTableTopologyProtocolReadinessWithContext(request, required);
+                const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
+                const active = (try self.group.store.topologyActivation(cut.group)) orelse return error.TableTopologyProtocolUpgradeRequired;
+                if (Catalog.catalogDecoderVersion(active.version) == null or !active.satisfies(self.group.topologyActivation(required)))
+                    return error.TableTopologyProtocolUpgradeRequired;
+            }
+
             fn ensureSubmissionDecoder(self: *@This(), request: operation.RequestContext, required: u16) !void {
                 self.ensureCatalogDecoderActivation(request, required) catch |err| switch (err) {
                     // Only protocol activation may have been proposed yet.
@@ -966,6 +974,7 @@ fn AdapterFor(comptime Group: type) type {
                     return err;
                 },
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
+                .query_population_prepare => |prepare| return operations.prepareQueryPopulation(&session, a, request, prepare, .require_active),
                 .sql_population_lineage => |scope| return operations.sqlPopulationLineage(&session, a, request, scope),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
                 .sql_publication_capture_work => |work| return operations.sqlPublicationCaptureWork(&session, a, request, work),

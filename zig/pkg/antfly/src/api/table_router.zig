@@ -146,6 +146,12 @@ pub const CatalogBackedGroupRouter = struct {
     }
 
     pub fn router(self: *CatalogBackedGroupRouter) HostedGroupRouter {
+        return self.withNodeResolver(catalogBackedRouterNodeBaseUri);
+    }
+
+    /// A metadata issuer uses orchestration addresses for session RPCs.
+    /// Group-specific data requests must keep the placement-aware resolver.
+    pub fn withNodeResolver(self: *CatalogBackedGroupRouter, comptime resolve: @TypeOf(&catalogBackedRouterNodeBaseUri)) HostedGroupRouter {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -154,7 +160,7 @@ pub const CatalogBackedGroupRouter = struct {
                 .group_leader_node_id = catalogBackedRouterGroupLeaderNodeId,
                 .group_node_ids = catalogBackedRouterGroupNodeIds,
                 .node_status = catalogBackedRouterNodeStatus,
-                .node_base_uri = catalogBackedRouterNodeBaseUri,
+                .node_base_uri = resolve,
                 .node_base_uri_for_group = catalogBackedRouterNodeBaseUriForGroup,
             },
         };

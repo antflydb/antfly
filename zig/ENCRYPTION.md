@@ -11270,7 +11270,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 22-case recovery check from the repository root with the E2E
+Run the 23-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -11302,6 +11302,21 @@ root through the storage owner within its DB open budget. Promotion still
 requires the document watermark. The test checks the new roster across
 metadata replicas, verifies the encrypted archive and restarts a quorum
 including the incoming voter.
+
+QuePaxa metadata sessions use the [replicated session adapter](pkg/antfly/src/metadata/quepaxa_sessions.zig).
+The current work assignment fences writes at an exact catalog prefix.
+The configuration epoch and committed index identify the result of a
+conditional write. If a later result has replaced that slot, the caller
+must resolve the unknown outcome. Activation must cover the current
+membership and the transaction session decoder, including compact frames.
+
+The linked voter test checks lost ownership, conflicting writes and
+encrypted restart. The cluster case `test_encrypted_quepaxa_metadata_sessions`
+rolls back one insert and commits another through pgwire. It checks all
+three stopped metadata WALs and projections for plaintext markers,
+authenticates the directory keys and reads from a cold quorum excluding
+the original issuer. This checks a new session after failover. It does
+not establish resumption of an in-flight connection.
 
 The [QuePaxa enrollment test](pkg/antfly/src/storage/kernel_owner_handoff_reopen_test.zig)
 starts with a native checkpoint containing paired current and historical

@@ -444,6 +444,73 @@ pub fn callSqlLockAuthority(svc: anytype, alloc: std.mem.Allocator, context: ope
     };
 }
 
+/// Preparation reads the projected catalog only. QuePaxa can serve it
+/// against an already activated roster without admitting new mutations.
+pub fn prepareQueryPopulation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/relation_create.zig").Request, comptime decoder: enum { activate, require_active }) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    const private = request.sql_generation != null;
+    const version = if (private) protocol.sql_catalog_atomic_admission_version else if (request.expected_view != null) protocol.sql_materialized_refresh_version else if (request.materialized_view) protocol.sql_materialized_view_version else protocol.sql_population_version;
+    if (decoder == .activate) {
+        try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, version);
+        if (!private) _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, version);
+    }
+    try svc.ensureLinearizableReadWithContext(context);
+    if (decoder == .require_active) try svc.requirePopulationDecoder(context, version);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.prepareRelationCreateJsonWithContext(alloc, svc.metadata_group_id, request, if (private) .sql_generation else .query_population, context);
+    errdefer alloc.free(bytes);
+    try context.ensureActive();
+    return bytes;
+}
+
+test "system catalog creation sources population preparation checks authority and existing decoder before projection" {
+    const creation = @import("../metadata/relation_create.zig");
+    const Spy = struct {
+        metadata_group_id: u64 = 41,
+        reads: usize = 0,
+        projections: usize = 0,
+        active: u16 = 0,
+
+        pub fn ensureLinearizableReadWithContext(self: *@This(), _: operation.RequestContext) !void {
+            self.reads += 1;
+        }
+        pub fn requirePopulationDecoder(self: *@This(), _: operation.RequestContext, version: u16) !void {
+            try std.testing.expect(self.reads != 0);
+            if (self.active != version) return error.TableTopologyProtocolUpgradeRequired;
+        }
+        pub fn projectedStore(self: *@This()) ?*@This() {
+            return self;
+        }
+        pub fn prepareRelationCreateJsonWithContext(self: *@This(), a: std.mem.Allocator, group: u64, request: creation.Request, purpose: creation.Purpose, _: operation.RequestContext) ![]u8 {
+            try std.testing.expectEqual(self.metadata_group_id, group);
+            try std.testing.expectEqual(request.sql_generation != null, purpose == .sql_generation);
+            self.projections += 1;
+            return a.dupe(u8, "{}");
+        }
+    };
+    const a = std.testing.allocator;
+    var svc: Spy = .{};
+    var request: creation.Request = .{ .namespace_id = 2, .logical_name = "projection", .physical_name = "table:11111111111111111111111111111111", .candidate = .{ .table_id = 0, .name = "", .schema_json = "{}" } };
+    const admin: operation.RequestContext = .{ .setting_admin = true };
+    try std.testing.expectError(error.Forbidden, prepareQueryPopulation(&svc, a, .{}, request, .require_active));
+    try std.testing.expectEqual(@as(usize, 0), svc.reads);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, prepareQueryPopulation(&svc, a, admin, request, .require_active));
+    try std.testing.expectEqual(@as(usize, 0), svc.projections);
+    svc.active = protocol.sql_population_version;
+    a.free(try prepareQueryPopulation(&svc, a, admin, request, .require_active));
+    request.materialized_view = true;
+    svc.active = protocol.sql_materialized_view_version;
+    a.free(try prepareQueryPopulation(&svc, a, admin, request, .require_active));
+    request.materialized_view = false;
+    request.sql_generation = std.mem.zeroes(creation.GenerationScope);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, prepareQueryPopulation(&svc, a, admin, request, .require_active));
+    svc.active = protocol.sql_catalog_atomic_admission_version;
+    a.free(try prepareQueryPopulation(&svc, a, admin, request, .require_active));
+    try std.testing.expectEqual(@as(usize, 5), svc.reads);
+    try std.testing.expectEqual(@as(usize, 3), svc.projections);
+}
+
 pub fn sqlPopulationLineage(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("server_call.zig").SqlPopulationLineageRequest) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();
@@ -3405,26 +3472,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const port = svc.query_population_jobs orelse return error.AsyncRestoreUnavailable;
             break :blk port.execute(port.ptr, alloc, context, request);
         },
-        .query_population_prepare => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            if (request.sql_generation != null) {
-                try @import("../metadata/service.zig").ensureCatalogAtomicAdmissionDecoderWithContext(svc, context);
-                try svc.ensureLinearizableReadWithContext(context);
-                const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-                break :blk store.prepareRelationCreateJsonWithContext(alloc, svc.metadata_group_id, request, .sql_generation, context);
-            }
-            const version = if (request.expected_view != null) protocol.sql_materialized_refresh_version else if (request.materialized_view) protocol.sql_materialized_view_version else protocol.sql_population_version;
-            if (request.expected_view != null)
-                try @import("../metadata/service.zig").ensureMaterializedRefreshCapabilityWithContext(svc, context)
-            else if (request.materialized_view)
-                try @import("../metadata/service.zig").ensureMaterializedViewCapabilityWithContext(svc, context)
-            else
-                try @import("../metadata/service.zig").ensureQueryPopulationCapabilityWithContext(svc, context);
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.prepareRelationCreateJsonWithContext(alloc, svc.metadata_group_id, request, .query_population, context);
-        },
+        .query_population_prepare => |request| prepareQueryPopulation(svc, alloc, context, request, .activate),
         .fk_initial_create_prepare => |request| prepareFkInitialCreate(svc, alloc, context, request),
         .constraint_name_prepare => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;

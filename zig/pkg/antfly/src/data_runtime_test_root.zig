@@ -266,6 +266,127 @@ test "QuePaxa scoped metadata voter publishes through the linked WAL and project
     }
 }
 
+test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted restart" {
+    const qp = @import("quepaxa");
+    const storage = @import("storage/wal_runtime.zig");
+    const metadata = @import("metadata/storage/mod.zig");
+    const catalog = @import("metadata/quepaxa_catalog.zig");
+    const protocol = @import("metadata/topology_protocol.zig");
+    const record = @import("metadata/transaction_session_record.zig");
+    const keys = @import("quepaxa/replica_wal.zig");
+    const transport = @import("raft/transport/mod.zig");
+    const Log = qp.ReplicaLog(1, storage.WAL);
+    const Voter = catalog.Voter(transport.QuePaxaPeer(Log));
+    const Local = struct {
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: transport.HttpRequest) !transport.HttpResponse {
+            return error.UnexpectedRemotePeer;
+        }
+    };
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "0123456789abcdef0123456789abcdef".*;
+    const cfg = Log.Config{ .node = 11, .group = 41, .members = .{11}, .epoch = 1, .ordered_membership = true, .application = catalog.application_id, .incarnation = id };
+    const wal_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/voter/wal", .{tmp.sub_path}, 0);
+    defer a.free(wal_path);
+    const projection = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/voter/metadata", .{tmp.sub_path});
+    defer a.free(projection);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const ring = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(ring);
+    const key = record.session_prefix ++ "catalog";
+    const row = record.bound_session_header ++ "\"receipt\":\"committed\"}";
+    var generation: u64 = 0;
+    for (0..2) |pass| {
+        var genesis = try Voter.openDirectory(io, tmp.dir, "voter", cfg, if (pass == 0) .provision else .recover);
+        defer genesis.deinit();
+        var wal_owner: [192]u8 = undefined;
+        var projection_owner: [192]u8 = undefined;
+        var wal = try storage.WAL.open(wal_path.ptr, storage.WalOptions{ .backend = .lsm, .directory_keyring = .{
+            .owner = try keys.directoryOwner(&wal_owner, "quepaxa-wal", cfg),
+            .keyring_path = ring,
+            .create_if_missing = genesis.pending,
+        } });
+        defer wal.close();
+        var log = try genesis.openLog(a, &wal);
+        defer log.deinit();
+        var store = try metadata.ApplyStore.init(a, .{ .root_dir = projection, .directory_keyring = .{
+            .owner = try keys.directoryOwner(&projection_owner, "quepaxa-metadata", cfg),
+            .keyring_path = ring,
+            .create_if_missing = genesis.pending,
+        } });
+        defer store.deinit();
+        var voter: Voter = undefined;
+        try voter.init(a, &genesis, &log, &store, .{ .ptr = &wal, .vtable = &.{ .execute = Local.unexpected } }, .{ .key = @splat(37), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000, .decoder_version = protocol.consensus_proof_version });
+        var router = transport.QuePaxaRouter(qp.wire){ .io = io, .alloc = a };
+        defer router.deinit();
+        const registration = try voter.mount(&genesis, &router);
+        defer registration.unmount() catch unreachable;
+        const group = &voter.catalog;
+        try group.activate();
+        const sessions = @import("metadata/transaction_session_store.zig");
+        const session_host = @import("metadata/quepaxa_sessions.zig").host(group);
+        var adapter: sessions.Store = .{ .host = session_host, .group = cfg.group };
+        var logical = adapter.runtime(a);
+        defer logical.deinit();
+        if (pass == 0) {
+            const owner = try group.claimWork(0);
+            const before = try group.readWorkCut(owner);
+            {
+                var txn = try logical.beginWrite();
+                defer txn.abort();
+                try txn.put(key, row);
+                try std.testing.expectError(error.SessionWriteUnavailableBeforeProposal, txn.commit());
+            }
+            try std.testing.expectEqual(before.index, try group.readBarrier());
+            const activation = try std.json.Stringify.valueAlloc(a, group.topologyActivation(protocol.transaction_sessions_version), .{});
+            defer a.free(activation);
+            const activated = try group.proposeAfter(before, 100, .{ .activate_topology_protocol = activation });
+            _ = try group.waitForApplied(activated);
+            const unfenced = try record.encode(a, .{ .changes = &.{.{ .key = key, .expected = null, .value = row }} });
+            defer a.free(unfenced);
+            try std.testing.expectError(error.NotLeader, group.propose(101, .{ .apply_transaction_sessions = unfenced }));
+            // Changing the work generation does not change the consensus epoch.
+            // A writer holding the old generation must not submit a session.
+            {
+                var txn = try logical.beginWrite();
+                defer txn.abort();
+                try txn.put(key, row);
+                generation = (try group.claimWork(owner.generation)).generation;
+                try std.testing.expect(generation != owner.generation);
+                try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
+            }
+            // Independent adapter gates simulate two snapshots of one owner.
+            // Only the projection's ordered compare can reject the stale write.
+            var parallel: sessions.Store = .{ .host = session_host, .group = cfg.group };
+            var other = parallel.runtime(a);
+            defer other.deinit();
+            var stale = try other.beginWrite();
+            defer stale.abort();
+            try std.testing.expectEqual(@as(u64, 0), try stale.countPrefix(record.session_prefix));
+            try stale.put("stale", "must not publish");
+            {
+                var txn = try logical.beginWrite();
+                errdefer txn.abort();
+                try txn.put(key, row);
+                try txn.commit();
+            }
+            try std.testing.expectError(error.SessionLeaseLost, stale.commit());
+        }
+        try std.testing.expectEqual(generation, (try group.acquireWork()).generation);
+        var read = try logical.beginRead();
+        defer read.abort();
+        try std.testing.expectEqualStrings(row, try read.get(key));
+        try std.testing.expectError(error.NotFound, read.get("stale"));
+        try std.testing.expectEqual(@as(u64, 1), try read.countPrefix(record.session_prefix));
+        const cp = (try store.latestCheckpoint(cfg.group)).?;
+        try std.testing.expectEqual(try log.prefixHash(cp.commit_index), cp.quepaxa_prefix.?);
+    }
+}
+
 test "QuePaxa orders scoped restore controls through a linked owner" {
     const app = @import("data/runtime_root.zig");
     const mounted = @import("data/quepaxa_table.zig");

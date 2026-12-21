@@ -4421,10 +4421,11 @@ pub const ProvisionedTableReadSource = struct {
             for (participants.items, owner_routes, owner_schema_versions) |participant, owner_route, schema_version| {
                 const input = scans[participant.scan_index];
                 const prepared = &retained.prepared[participant.scan_index];
-                const local_source = self.groupLocalSourceWithFence(prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation));
+                // Remote coordinators may have no local storage owner.
+                const route_fence = prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation);
                 const fence = (switch (owner_route) {
-                    .local => local_source.tryStatementReadFenceGroupLocal(alloc, prepared.group_ids[participant.group_index], input.table, input.opts, if (prepared.routes[participant.group_index].execution == .native_local) .read_index else .stale),
-                    .remote => |remote| @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), schema_version, input.opts.execution_deadline_ns),
+                    .local => self.groupLocalSourceWithFence(route_fence).tryStatementReadFenceGroupLocal(alloc, prepared.group_ids[participant.group_index], input.table, input.opts, if (prepared.routes[participant.group_index].execution == .native_local) .read_index else .stale),
+                    .remote => |remote| @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, route_fence, schema_version, input.opts.execution_deadline_ns),
                 } catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     // A frozen read-index capture can lose a tryLock or lag

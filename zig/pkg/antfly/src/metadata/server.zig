@@ -101,24 +101,10 @@ fn resumeMetadataRaftQuarantineForAdmin(
     try svc.resumeRaftQuarantineForAdmin(group_id, options);
 }
 
-const MetadataSessions = struct {
-    adapter: @import("transaction_session_store.zig").Store,
-    store: @import("antfly_local_sources").storage_backend_erased.Store,
-    durable: @import("../api/transactions.zig").DurableSessionStore,
-
-    fn create(alloc: std.mem.Allocator, svc: *service.MetadataHttpService) !*@This() {
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.adapter = .{ .host = .{ .ptr = svc, .read = read, .controlled_read = readControlled, .term = term, .propose = propose }, .group = svc.metadata_group_id };
-        self.store = self.adapter.runtime(alloc);
-        self.durable = @import("../api/transactions.zig").DurableSessionStore.initRuntime(alloc, &self.store);
-        const Adapter = @import("transaction_session_store.zig").Store;
-        self.durable.routing_access = .{ .ptr = &self.adapter, .vtable = &.{ .read = Adapter.readControlled, .write = Adapter.writeControlled } };
-        return self;
-    }
-    fn destroy(self: *@This(), alloc: std.mem.Allocator) void {
-        self.store.deinit();
-        alloc.destroy(self);
+const MetadataSessions = @import("catalog_sessions.zig").Owned;
+const RaftSessions = struct {
+    fn host(svc: *service.MetadataHttpService) @import("transaction_session_store.zig").Host {
+        return .{ .ptr = svc, .read = read, .controlled_read = readControlled, .term = term, .propose = propose };
     }
     fn read(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_backend_erased.ReadTxn {
         return readControlled(ptr, alloc, .{});
@@ -445,11 +431,9 @@ pub const MetadataServer = struct {
             // completion store namespaces producer outboxes by issuer; shared
             // session mutations are serialized by the metadata transaction store.
             if (api_server_cfg.session_store == null and api_server_cfg.session_store_path == null and replica_root_dir.len != 0) {
-                owned_sessions = try MetadataSessions.create(alloc, svc);
-                api_server_cfg.session_store = &owned_sessions.?.durable;
-                api_server_cfg.session_store_scope = .cluster_shared;
+                owned_sessions = try MetadataSessions.create(alloc, svc.metadata_group_id, RaftSessions.host(svc));
+                owned_sessions.?.attach(&api_server_cfg);
                 api_server_cfg.sql_catalog_session_authority = true;
-                if (api_server_cfg.session_owner_lease_ttl_ns == null) api_server_cfg.session_owner_lease_ttl_ns = 15 * std.time.ns_per_s;
             }
             api_server_cfg.restore_owner_progress_generation = &svc.restore_owner_progress_generation;
             api_server_cfg.privacy_scan_coordinator = true;

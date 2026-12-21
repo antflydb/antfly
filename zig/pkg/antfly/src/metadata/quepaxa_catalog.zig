@@ -738,6 +738,24 @@ pub fn Group(comptime Peer: type) type {
             return self.proposeAfter(cut, request_id, command);
         }
 
+        /// Sessions serialize through the work owner. Bind the proposal to
+        /// the exact prefix proving that assignment, including on a retry.
+        pub fn publishSession(self: *Self, expected_generation: u64, request_id: u128, bytes: []const u8, submitted: *bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
+            try context.ensureActive();
+            const observed = try self.readOwnership();
+            const token = try self.requireWork(observed);
+            if (expected_generation == 0 or token.generation != expected_generation) return error.NotLeader;
+            const command: storage.TransitionCommand = .{ .apply_transaction_sessions = bytes };
+            // The compact comparison and splice frames have lower individual
+            // decoder versions. They still mutate the same session keyspace.
+            const required = @max(topology_protocol.transaction_sessions_version, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(self.peer.alloc, command));
+            const active = (try self.store.topologyActivation(token.group)) orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (catalogDecoderVersion(active.version) == null or restoreTopologyDecoderVersion(required) == null or
+                !active.satisfies(self.topologyActivation(required))) return error.TableTopologyProtocolUpgradeRequired;
+            try context.ensureActive();
+            return self.proposeObserved(observed.index, request_id, command, submitted, context);
+        }
+
         fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             switch (command) {
                 .compare_and_set_job_state => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
@@ -828,6 +846,11 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            if (command == .apply_transaction_sessions) return error.NotLeader;
+            return self.proposeObserved(prefix, request_id, command, null, .{});
+        }
+
+        fn proposeObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
             if (request_id == activation_request or command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
@@ -931,8 +954,18 @@ pub fn Group(comptime Peer: type) type {
             if (command == .apply_table_topology and encoded.len > topology_protocol.max_transition_command_bytes) return error.MetadataTopologyCommandTooLarge;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
+            if (submitted) |sent| {
+                try context.ensureActive();
+                sent.* = true;
+            }
             const index = if (prefix) |cut|
-                try self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds)
+                self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds) catch |err| {
+                    // PrefixChanged proves a different command won this slot.
+                    if (err == error.PrefixChanged) if (submitted) |sent| {
+                        sent.* = false;
+                    };
+                    return err;
+                }
             else
                 try self.peer.submit(request_id, encoded, random, self.max_rounds);
             try self.peer.mutex.lock(self.peer.io);

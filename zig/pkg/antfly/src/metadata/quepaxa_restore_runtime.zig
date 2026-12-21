@@ -32,12 +32,17 @@ pub fn Runtime(comptime Group: type) type {
     return struct {
         const Self = @This();
         const Jobs = restore_jobs.Store(Group);
+        const Sessions = @import("catalog_sessions.zig").Owned;
+        const Peer = @import("runtime.zig").MetadataClusterPeer;
 
         alloc: std.mem.Allocator,
         group: *Group,
         executor: Executor,
         backend_runtime: backend.BackendRuntimeHandle,
         router: router_mod.CatalogBackedGroupRouter,
+        issuers: router_mod.CatalogBackedGroupRouter,
+        peers: []const Peer,
+        sessions: ?*Sessions = null,
         reads: ReadSource,
         writes: WriteSource,
         api: kernel.ApiHttpServer,
@@ -47,7 +52,7 @@ pub fn Runtime(comptime Group: type) type {
         prepared_generation: u64 = 0,
         attached: bool = false,
 
-        pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig) !*Self {
+        pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig, peers: []const Peer) !*Self {
             const self = try alloc.create(Self);
             errdefer alloc.destroy(self);
             const catalog = catalog_http.catalogSource(group);
@@ -59,6 +64,8 @@ pub fn Runtime(comptime Group: type) type {
                 .backend_runtime = try backend.BackendRuntimeHandle.init(alloc, .{}),
                 // This process reaches every storage owner through its data endpoint.
                 .router = router_mod.CatalogBackedGroupRouter.init(catalog, 0),
+                .issuers = router_mod.CatalogBackedGroupRouter.init(catalog, group.peer.log.config.node),
+                .peers = peers,
                 .reads = undefined,
                 .writes = undefined,
                 .api = undefined,
@@ -87,7 +94,14 @@ pub fn Runtime(comptime Group: type) type {
             cfg.deployment_mode = .distributed;
             cfg.session_maintenance_local_only = true;
             cfg.session_store_path_only = true;
-            cfg.session_router = router;
+            // Persist sessions in the same encrypted projection as catalog
+            // decisions. Private DDL remains separately capability-gated.
+            if (cfg.session_store == null and cfg.session_store_path == null) {
+                self.sessions = try Sessions.create(alloc, group.peer.log.config.group, @import("quepaxa_sessions.zig").host(group));
+                self.sessions.?.attach(&cfg);
+            }
+            errdefer if (self.sessions) |sessions| sessions.destroy(alloc);
+            cfg.session_router = self.issuers.withNodeResolver(issuerUri);
             cfg.session_executor = executor;
             cfg.backend_runtime = runtime;
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
@@ -104,11 +118,24 @@ pub fn Runtime(comptime Group: type) type {
             return self;
         }
 
+        fn issuerUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+            const issuers: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+            const self: *Self = @alignCast(@fieldParentPtr("issuers", issuers));
+            if (std.mem.indexOfScalar(u64, &self.group.peer.log.config.members, node) == null) return null;
+            for (self.peers) |peer| {
+                if (peer.node_id != node) continue;
+                const uri = peer.orchestration_url orelse return null;
+                return if (uri.len == 0) null else try a.dupe(u8, uri);
+            }
+            return null;
+        }
+
         pub fn close(self: *Self) void {
             self.ready_generation.store(0, .release);
             self.active_generation.store(0, .release);
             kernel.deinitHandler(&self.handler);
             self.api.deinit();
+            if (self.sessions) |sessions| sessions.destroy(self.alloc);
             self.executor.deinit();
             self.backend_runtime.deinit();
             self.alloc.destroy(self);
