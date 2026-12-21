@@ -1497,11 +1497,16 @@ the pipeline lane uses) and debug timing remain.
   RMS norm (`norm.RowRmsSchedule`) for the length of the prefill call; it
   had run the scalar row kernel, 461 us a call against 41. Frame GPU time
   on the 3,000-token prompt fell from 1,414 to 848 ms with the same ids on
-  long and short prompts and decode speed unchanged. Of what remains,
-  prefill attention is 366 ms and the Q4_K matrix kernel 315 ms. The Q4_K
-  kernel already has llama.cpp's shape (half tiles, F32 accumulators);
-  the attention kernel loads K/V from device memory in each of its four
-  SIMD groups where llama.cpp stages a chunk once in threadgroup memory.
+  long and short prompts and decode speed unchanged. Of what remains, in
+  an alternating same-session run on a quiet M4 Max, prefill attention is
+  250 ms (56 calls), the Q4_K matrix kernel 114 ms and the Q6_K one 45 ms.
+  An earlier session put attention at 366 ms; the kernel source and its
+  dispatch count were the same, so that figure is not a property of the
+  code. The Q4_K kernel already has llama.cpp's shape (half tiles, F32
+  accumulators). The attention kernel loads K/V from device memory in each
+  of its four SIMD groups where llama.cpp stages a chunk once in
+  threadgroup memory; staging it that way here measured 368 to 376 ms,
+  about 48% slower, and was not taken.
 - The grouped route layout writes an indirect dispatch grid, so the
   product kernel launches the tiles the layout built and not the worst
   case: 179 of 320 on a 512-row Qwen4 chunk. Qwen4 prefill gained 1 to 5%
