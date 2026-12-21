@@ -307,6 +307,7 @@ pub const TableHost = struct {
         hash: [32]u8,
         primary_root: u128,
         predecessor: u64,
+        batch_protocol: u16,
         mount_generation: u64 = 0,
     };
 
@@ -316,6 +317,19 @@ pub const TableHost = struct {
         defer self.release(entry);
         const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
         var cut = try observe(entry.work.ptr, &read);
+        cut.mount_generation = entry.generation;
+        return cut;
+    }
+
+    /// Advance only the decoder floor. This does not drain writes or install
+    /// a timeline. A caller recovering a lost reply must observe a fresh cut.
+    pub fn ensureBaselineProtocol(self: *TableHost, read: StatementRead, expected: BaselineCut) !BaselineCut {
+        if (read.fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        if (entry.generation != expected.mount_generation) return error.PrefixChanged;
+        const ensure = entry.work.ensure_baseline_protocol orelse return error.ReadUnavailable;
+        var cut = try ensure(entry.work.ptr, self.alloc, &read, expected);
         cut.mount_generation = entry.generation;
         return cut;
     }
@@ -336,6 +350,7 @@ pub const TableHost = struct {
     }
 
     const Work = struct {
+        ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut) anyerror!BaselineCut = null,
         observe_baseline: ?*const fn (*anyopaque, *const StatementRead) anyerror!BaselineCut = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
@@ -794,7 +809,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -967,6 +982,37 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn observeMountedBaseline(ptr: *anyopaque, read: *const TableHost.StatementRead) !TableHost.BaselineCut {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.captureBaseline(read, null);
+        }
+
+        fn ensureMountedBaselineProtocol(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut) !TableHost.BaselineCut {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            var prefix: Peer.AppliedPrefix = undefined;
+            var current = try self.captureBaseline(read, &prefix);
+            current.mount_generation = expected.mount_generation;
+            if (!std.meta.eql(current, expected)) return error.PrefixChanged;
+            const floor = protocol.statement_v1_batch_floor;
+            if (current.batch_protocol >= floor) return current;
+
+            const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(alloc, read.table, floor);
+            defer alloc.free(barrier);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            const quorum = try self.statementWait(read);
+            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
+                self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries,
+            });
+            const after = try self.captureBaseline(read, null);
+            if (after.index != applied.cut.index or !std.meta.eql(after.hash, applied.cut.hash) or
+                !current.work.equals(after.work) or current.primary_root != after.primary_root or
+                current.predecessor != after.predecessor or !std.meta.eql(current.placement, after.placement) or
+                !std.meta.eql(current.enrollment, after.enrollment)) return error.PrefixChanged;
+            if (after.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
+            return after;
+        }
+
+        fn captureBaseline(self: *Self, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix) !TableHost.BaselineCut {
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
             const quorum = try self.statementWait(read);
@@ -986,6 +1032,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // with exact quorum observations instead of holding peer locks.
             const verifier = read.owner.statementVerifier(config.group, read.table, read.descriptor, read.deadline_ns);
             const primary = try verifier.baseline();
+            // A concurrent barrier must invalidate the earlier observation,
+            // including the no-op path when recovering a lost response.
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const active = try projection.raftBatchProtocolVersionForRequest(config.group);
+            if (active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
             const ns = read.fence.route.identity_namespace;
             if (!primary.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
                 primary.binding.root == 0 or primary.predecessor > index) return error.InvalidTimelinePosition;
@@ -993,6 +1044,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             _ = try quorum.run(.admission, observeWork, .{ self, &confirmation, entropy.interface() });
             if (!self.publicServing() or !work.equals(try self.requireLocalWork(confirmation)) or
                 !std.meta.eql(initial.prefix, confirmation.prefix)) return error.PrefixChanged;
+            if (captured) |out| out.* = confirmation.prefix;
             return .{
                 .placement = member,
                 .work = work,
@@ -1001,6 +1053,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .hash = initial.prefix.cut.hash,
                 .primary_root = primary.binding.root,
                 .predecessor = primary.predecessor,
+                .batch_protocol = active,
             };
         }
 

@@ -401,11 +401,19 @@ test "QuePaxa routed rows survive a linked owner restart" {
     var executor = std.Io.Threaded.init(std.testing.allocator, .{ .stack_size = 32 * 1024 * 1024 });
     defer executor.deinit();
     const io = executor.io();
-    var fixture = try io.concurrent(runQuePaxaRoutedRestart, .{});
+    var fixture = try io.concurrent(runQuePaxaRoutedRestart, .{false});
     try fixture.await(io);
 }
 
-fn runQuePaxaRoutedRestart() !void {
+test "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" {
+    var executor = std.Io.Threaded.init(std.testing.allocator, .{ .stack_size = 32 * 1024 * 1024 });
+    defer executor.deinit();
+    const io = executor.io();
+    var fixture = try io.concurrent(runQuePaxaRoutedRestart, .{true});
+    try fixture.await(io);
+}
+
+fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
     const app = @import("data/runtime_root.zig");
     const mounted = @import("data/quepaxa_table.zig");
     const host = @import("raft/managed_host.zig");
@@ -1378,6 +1386,26 @@ fn runQuePaxaRoutedRestart() !void {
                 try std.testing.expectEqual(@as(u64, 4), cut.index);
                 try std.testing.expect(cut.predecessor < cut.index);
                 try std.testing.expectEqual(cut.index, try second_replica.appliedIndex());
+                if (protocol_only) {
+                    var stale = cut;
+                    stale.mount_generation +%= 1;
+                    try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, stale));
+                    stale = cut;
+                    stale.hash[0] ^= 1;
+                    try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, stale));
+                    try std.testing.expectEqual(cut.index, try second_replica.appliedIndex());
+                    stale = cut;
+                    stale.batch_protocol = timeline_protocol.statement_v1_batch_floor;
+                    try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, stale));
+                    const advanced = try table_host.ensureBaselineProtocol(request, cut);
+                    try std.testing.expectEqual(timeline_protocol.statement_v1_batch_floor, advanced.batch_protocol);
+                    try std.testing.expectEqual(cut.index + 1, advanced.index);
+                    try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, cut));
+                    const recovered = try table_host.observeBaseline(request);
+                    try std.testing.expectEqualDeep(advanced, try table_host.ensureBaselineProtocol(request, recovered));
+                    try std.testing.expectEqual(advanced.index, try second_replica.appliedIndex());
+                    return;
+                }
                 request.fence = wrong_metadata;
                 try std.testing.expectError(error.InvalidTimelineOwner, table_host.observeBaseline(request));
                 request.fence = activated;
