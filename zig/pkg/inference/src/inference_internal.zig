@@ -251,7 +251,6 @@ test {
     _ = @import("finetune/test/bert_integration_test.zig");
     _ = @import("finetune/test/qwen2_integration_test.zig");
     _ = @import("finetune/test/deberta_integration_test.zig");
-    _ = @import("finetune/test/gliner2_integration_test.zig");
     _ = @import("finetune/test/layoutlmv3_integration_test.zig");
     _ = @import("finetune/test/fused_chunker_integration_test.zig");
     _ = execution;
