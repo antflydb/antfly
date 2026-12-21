@@ -567,7 +567,11 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
     } };
     var version: ?u64 = null;
     var successor_cut: ?qp.membership.Anchor = null;
-    for (0..2) |pass| {
+    // Only the test keeps this stale handle. The recovering owner must
+    // derive the floor, membership and applied prefix from its own state.
+    var before_restart: ?mounted.TableHost.BaselineCut = null;
+    const passes: usize = if (protocol_only) 3 else 2;
+    for (0..passes) |pass| {
         var wal = try Wal.open(path.ptr, .{ .backend = .lsm });
         defer wal.close();
         var log = if (pass == 0) try Log.create(a, &wal, cfg) else try Log.recover(a, &wal, cfg);
@@ -1052,6 +1056,11 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 try std.testing.expectError(error.FileNotFound, dir.dir.access(std.testing.io, "lost-successor-83", .{}));
             }
         }
+        if (protocol_only and pass != 0) {
+            const protocol = @import("common/data_raft_protocol.zig");
+            options.peer.statement_profile = protocol.statement_v1_profile;
+            options.peer.statement_install_format = protocol.statement_install_format;
+        }
         const second_replica = try Replica.open(&table_host, &peer_routes, options);
         defer second_replica.deinit();
         try std.testing.expectError(error.ReplicaAlreadyOpen, Replica.open(&table_host, &peer_routes, options));
@@ -1163,6 +1172,82 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
         try std.testing.expectEqual(options.authority.assignment.intent.record.metadata_version, placement.version);
         try std.testing.expectError(error.InvalidTimelineOwner, checkpoint.placementFor(cfg.group, cfg.epoch, right_fence));
         try std.testing.expectError(error.InvalidTimelineOwner, checkpoint.placementFor(second_cfg.group, second_cfg.epoch + 1, right_fence));
+        if (protocol_only and pass != 0) {
+            var descriptor = try bound.owner.loadDescriptorWithDeadline(a, second_cfg.group, binding.table, null);
+            defer descriptor.deinit(a);
+            const request = mounted.TableHost.StatementRead{
+                .owner = bound.owner,
+                .table = binding.table,
+                .descriptor = descriptor,
+                .fence = right_fence,
+                .participant = null,
+                .deadline_ns = std.math.maxInt(u64),
+            };
+            if (pass == 2) {
+                const prior = before_restart.?;
+                try std.testing.expectError(error.InvalidTableTransitionFence, table_host.observeBaseline(request));
+                try std.testing.expectError(error.InvalidTableTransitionFence, table_host.observeDrainedBaseline(request, @splat(43)));
+                const cold = try table_host.observeDrainedBaseline(request, @splat(41));
+                try std.testing.expectEqualDeep(prior.authority, cold.authority);
+                try std.testing.expectEqualDeep(prior.hash, cold.hash);
+                try std.testing.expectEqual(prior.index, cold.index);
+                try std.testing.expectEqual(prior.primary_root, cold.primary_root);
+                try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, cold));
+                try std.testing.expectError(error.TopologyChanged, second_replica.mount.claimWork(6, .none));
+                try std.testing.expectEqual(cold.index, second_replica.log.committed);
+                return;
+            }
+            const recovered = try table_host.observeBaseline(request);
+            const old = before_restart.?;
+            try std.testing.expectEqual(@as(u64, 5), recovered.index);
+            try std.testing.expectEqualDeep(old.hash, recovered.hash);
+            try std.testing.expectEqualDeep(old.authority, recovered.authority);
+            try std.testing.expectEqual(old.primary_root, recovered.primary_root);
+            try std.testing.expectEqual(old.batch_protocol, recovered.batch_protocol);
+            try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, old));
+            try std.testing.expectEqualDeep(recovered, try table_host.ensureBaselineProtocol(request, recovered));
+            try std.testing.expectEqual(recovered.index, try second_replica.appliedIndex());
+
+            // Transfer work after recovery. The new holder must not
+            // reinstall the barrier or accept its predecessor's handle.
+            const holder = try second_replica.mount.claimWork(recovered.authority.work.generation, .none);
+            try std.testing.expectEqual(recovered.index + 1, holder.generation);
+            try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, recovered));
+            const replaced = try table_host.observeBaseline(request);
+            try std.testing.expectEqualDeep(holder, replaced.authority.work);
+            try std.testing.expectEqualDeep(replaced, try table_host.ensureBaselineProtocol(request, replaced));
+            try std.testing.expectEqual(holder.generation, try second_replica.appliedIndex());
+
+            // Model a committed migration while the old route is still
+            // visible. Both the work claim and a stale writer must stop
+            // before consensus can choose another legacy entry.
+            const drain = @import("data/statement_route.zig").Drain{
+                .group = second_cfg.group,
+                .table_id = binding.table_id,
+                .logical = @splat(41),
+                .preparation = @splat(42),
+            };
+            const bytes = try std.json.Stringify.valueAlloc(a, drain, .{});
+            defer a.free(bytes);
+            const entropy: std.Random.IoSource = .{ .io = std.testing.io };
+            const drained = try second_replica.peer.submitAtPrefix(.{
+                .config = second_replica.log.config,
+                .cut = .{ .index = replaced.index, .hash = replaced.hash },
+            }, 754, bytes, entropy.interface(), 128, &second_replica.checkpoint, 128);
+            try std.testing.expectEqual(replaced.index + 1, drained.cut.index);
+            const held = try projection.observeMergeMembership(a, second_cfg.group);
+            try std.testing.expectEqualDeep(drain.logical, held.statement_drain.?);
+            try std.testing.expectError(error.TopologyChanged, second_replica.mount.claimWork(holder.generation, .none));
+            try std.testing.expectError(error.TopologyChanged, table_host.batcher().batchGroupRoutedWithCancellation(a, right_fence, "docs", .{
+                .writes = &.{.{ .key = "zulu", .value = "{\"count\":25}" }},
+                .sync_level = .write,
+                .source_producer = .ordinary,
+            }, .none));
+            try std.testing.expectEqual(drained.cut.index, second_replica.log.committed);
+            try std.testing.expectEqual(drained.cut.index, try second_replica.appliedIndex());
+            before_restart = try table_host.observeDrainedBaseline(request, drain.logical);
+            continue;
+        }
         var wrong_metadata = right_fence;
         wrong_metadata.metadata_incarnation = @as([32]u8, @splat(94));
         try std.testing.expectError(error.InvalidTimelineOwner, checkpoint.placementFor(second_cfg.group, second_cfg.epoch, wrong_metadata));
@@ -1381,7 +1466,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 second_replica.peer.config.decoder_version = mounted.decoder_version;
                 const cut = try table_host.observeBaseline(request);
                 try std.testing.expectEqualDeep(placement, cut.placement);
-                try std.testing.expectEqualDeep(token, cut.work);
+                try std.testing.expectEqualDeep(token, cut.authority.work);
                 try std.testing.expectEqualDeep(try second_cfg.enrollmentIdentity(), cut.enrollment);
                 try std.testing.expectEqual(@as(u64, 4), cut.index);
                 try std.testing.expect(cut.predecessor < cut.index);
@@ -1404,7 +1489,8 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     const recovered = try table_host.observeBaseline(request);
                     try std.testing.expectEqualDeep(advanced, try table_host.ensureBaselineProtocol(request, recovered));
                     try std.testing.expectEqual(advanced.index, try second_replica.appliedIndex());
-                    return;
+                    before_restart = advanced;
+                    continue;
                 }
                 request.fence = wrong_metadata;
                 try std.testing.expectError(error.InvalidTimelineOwner, table_host.observeBaseline(request));

@@ -301,7 +301,9 @@ pub const TableHost = struct {
     /// A proposal must recheck this cut against its mounted prefix.
     pub const BaselineCut = struct {
         placement: ReadSafetyBarrier.Placement,
-        work: WorkToken,
+        // After a durable drain there is no live legacy writer. Recovery
+        // verifies the logical migration instead of borrowing a dead claim.
+        authority: union(enum) { work: WorkToken, drain: [32]u8 },
         enrollment: [32]u8,
         index: u64,
         hash: [32]u8,
@@ -312,11 +314,22 @@ pub const TableHost = struct {
     };
 
     pub fn observeBaseline(self: *TableHost, read: StatementRead) !BaselineCut {
+        return self.observeBaselineAt(read, null);
+    }
+
+    /// A read-only recovery observation. Only a separately verified
+    /// metadata preparation may authorize the subsequent installation.
+    pub fn observeDrainedBaseline(self: *TableHost, read: StatementRead, logical: [32]u8) !BaselineCut {
+        if (std.mem.allEqual(u8, &logical, 0)) return error.InvalidTimelineOwner;
+        return self.observeBaselineAt(read, logical);
+    }
+
+    fn observeBaselineAt(self: *TableHost, read: StatementRead, drain: ?[32]u8) !BaselineCut {
         if (read.fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
-        var cut = try observe(entry.work.ptr, &read);
+        var cut = try observe(entry.work.ptr, &read, drain);
         cut.mount_generation = entry.generation;
         return cut;
     }
@@ -327,7 +340,7 @@ pub const TableHost = struct {
         if (read.fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
         defer self.release(entry);
-        if (entry.generation != expected.mount_generation) return error.PrefixChanged;
+        if (expected.authority != .work or entry.generation != expected.mount_generation) return error.PrefixChanged;
         const ensure = entry.work.ensure_baseline_protocol orelse return error.ReadUnavailable;
         var cut = try ensure(entry.work.ptr, self.alloc, &read, expected);
         cut.mount_generation = entry.generation;
@@ -351,7 +364,7 @@ pub const TableHost = struct {
 
     const Work = struct {
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut) anyerror!BaselineCut = null,
-        observe_baseline: ?*const fn (*anyopaque, *const StatementRead) anyerror!BaselineCut = null,
+        observe_baseline: ?*const fn (*anyopaque, *const StatementRead, ?[32]u8) anyerror!BaselineCut = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
@@ -461,7 +474,18 @@ pub const TableHost = struct {
         const entry = try self.alloc.create(Entry);
         errdefer self.alloc.destroy(entry);
         const slot = try self.groups.getOrPut(self.alloc, cfg.group);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .application = application, .table_id = binding.table_id };
+        if (!slot.found_existing) {
+            // A new host can reopen the same log at the same applied hash.
+            // Seed the local generation once, then increment on every remount.
+            // This is only a handle fence. Quorum and placement still govern
+            // every observation and proposal.
+            const entropy: std.Random.IoSource = .{ .io = self.io };
+            slot.value_ptr.* = .{
+                .application = application,
+                .table_id = binding.table_id,
+                .generation = entropy.interface().int(u63),
+            };
+        }
         if (slot.value_ptr.application != application or slot.value_ptr.table_id != binding.table_id) return error.WrongTableApplication;
         if (slot.value_ptr.entry != null) return error.TableAlreadyMounted;
         const generation = try std.math.add(u64, slot.value_ptr.generation, 1);
@@ -979,17 +1003,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return quorum;
         }
 
-        fn observeMountedBaseline(ptr: *anyopaque, read: *const TableHost.StatementRead) !TableHost.BaselineCut {
+        fn observeMountedBaseline(ptr: *anyopaque, read: *const TableHost.StatementRead, drain: ?[32]u8) !TableHost.BaselineCut {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.captureBaseline(read, null);
+            return self.captureBaseline(read, null, drain);
         }
 
         fn ensureMountedBaselineProtocol(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut) !TableHost.BaselineCut {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             var prefix: Peer.AppliedPrefix = undefined;
-            var current = try self.captureBaseline(read, &prefix);
+            var current = try self.captureBaseline(read, &prefix, null);
             current.mount_generation = expected.mount_generation;
             if (!std.meta.eql(current, expected)) return error.PrefixChanged;
             const floor = protocol.statement_v1_batch_floor;
@@ -1003,51 +1027,75 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
                 self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries,
             });
-            const after = try self.captureBaseline(read, null);
+            const after = try self.captureBaseline(read, null, null);
             if (after.index != applied.cut.index or !std.meta.eql(after.hash, applied.cut.hash) or
-                !current.work.equals(after.work) or current.primary_root != after.primary_root or
+                !std.meta.eql(current.authority, after.authority) or current.primary_root != after.primary_root or
                 current.predecessor != after.predecessor or !std.meta.eql(current.placement, after.placement) or
                 !std.meta.eql(current.enrollment, after.enrollment)) return error.PrefixChanged;
             if (after.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
             return after;
         }
 
-        fn captureBaseline(self: *Self, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix) !TableHost.BaselineCut {
+        fn captureBaseline(self: *Self, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix, drain: ?[32]u8) !TableHost.BaselineCut {
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
             const quorum = try self.statementWait(read);
             try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.statement_v1_batch_floor, protocol.statement_v1_profile, protocol.statement_install_format });
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            var initial: WorkObservation = .{ .mount = self };
+            var initial: WorkObservation = .{ .mount = self, .prefix_only = drain != null };
             const index = try quorum.run(.admission, observeWork, .{ self, &initial, entropy.interface() });
-            const work = try self.requireLocalWork(initial);
+            const work = if (drain == null) try self.requireLocalWork(initial) else null;
             const config = initial.prefix.config;
             const member = try checkpoint.placementFor(config.group, config.epoch, read.fence);
             if (config.application != try self.binding.applicationId() or !config.ordered_membership or
                 !std.meta.eql(config.incarnation orelse return error.InvalidTimelineOwner, self.binding.metadata_incarnation) or
-                member.node != work.node or !std.meta.eql(work.incarnation, self.binding.metadata_incarnation))
+                member.node != config.node)
                 return error.InvalidTimelineOwner;
 
-            // Scanning for legacy transaction debt may be slow. Bracket it
-            // with exact quorum observations instead of holding peer locks.
-            const verifier = read.owner.statementVerifier(config.group, read.table, read.descriptor, read.deadline_ns);
-            const primary = try verifier.baseline();
+            if (work) |token| {
+                if (member.node != token.node or !std.meta.eql(token.incarnation, self.binding.metadata_incarnation))
+                    return error.InvalidTimelineOwner;
+            }
+
             // A concurrent barrier must invalidate the earlier observation,
             // including the no-op path when recovering a lost response.
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = try projection.raftBatchProtocolVersionForRequest(config.group);
             if (active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+            const held = try projection.observeMergeMembership(self.peer.alloc, config.group);
+            if (held.applied_index != index or held.installed() or held.receiver != null or held.source_scope != null)
+                return error.InvalidTimelinePosition;
+            if (!std.meta.eql(held.statement_drain, drain)) return error.InvalidTableTransitionFence;
+            if (drain != null and active < protocol.statement_v1_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
+            // Cold recovery may briefly own the apply latch. Only retry
+            // contention within the original observation budget. Each
+            // attempt releases its native lease before yielding. The final
+            // quorum observation still has to match the original prefix.
+            const verifier = read.owner.statementVerifier(config.group, read.table, read.descriptor, read.deadline_ns);
+            var delay: u64 = std.time.ns_per_ms;
+            const primary = while (true) {
+                break verifier.baseline() catch |err| switch (err) {
+                    error.StorageBusy => {
+                        const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
+                        if (remaining <= delay) return error.StorageBusy;
+                        try self.peer.io.sleep(.fromNanoseconds(delay), .awake);
+                        delay = @min(delay * 2, 16 * std.time.ns_per_ms);
+                        continue;
+                    },
+                    else => return err,
+                };
+            };
             const ns = read.fence.route.identity_namespace;
             if (!primary.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
                 primary.binding.root == 0 or primary.predecessor > index) return error.InvalidTimelinePosition;
-            var confirmation: WorkObservation = .{ .mount = self };
+            var confirmation: WorkObservation = .{ .mount = self, .prefix_only = drain != null };
             _ = try quorum.run(.admission, observeWork, .{ self, &confirmation, entropy.interface() });
-            if (!self.publicServing() or !work.equals(try self.requireLocalWork(confirmation)) or
-                !std.meta.eql(initial.prefix, confirmation.prefix)) return error.PrefixChanged;
+            if (!self.publicServing() or !std.meta.eql(initial.prefix, confirmation.prefix)) return error.PrefixChanged;
+            if (work) |token| if (!token.equals(try self.requireLocalWork(confirmation))) return error.PrefixChanged;
             if (captured) |out| out.* = confirmation.prefix;
             return .{
                 .placement = member,
-                .work = work,
+                .authority = if (work) |token| .{ .work = token } else .{ .drain = drain.? },
                 .enrollment = try config.enrollmentIdentity(),
                 .index = index,
                 .hash = initial.prefix.cut.hash,
@@ -1209,7 +1257,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const record = try merge_write.catalogRecord(&snapshot, merge.placement, group, transition);
                 if (!@import("../metadata/online_merge.zig").retainedDonor(&snapshot, record) or !state.eql(record.online.?) or
                     !std.mem.eql(u8, record.table_contract.table_name, table_name)) return error.OnlineMergeRevisionChanged;
-                const active = try projection.raftBatchProtocolVersionForRequest(group);
+                const active = try projection.legacyBatchProtocolVersionForRequest(group);
                 if (active < required or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
                 var owner = try source.loadOnlineMergeMaintenanceDescriptor(a, group, table_name, state.scope);
                 defer owner.deinit(a);
@@ -1417,6 +1465,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         const WorkObservation = struct {
             mount: *Self,
+            prefix_only: bool = false,
             assignment: ?shard_work.Assignment = null,
             decision: u256 = 0,
             prefix: Peer.AppliedPrefix = undefined,
@@ -1428,6 +1477,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 capture.prefix = try self.peer.appliedPrefixLocked(index);
                 capture.assignment = null;
                 capture.decision = 0;
+                if (capture.prefix_only) return;
                 const assignment = (try projection.workAssignment(group)) orelse return;
                 if (assignment.generation > index) return error.InvalidShardWorkClaim;
                 const entry = (try self.peer.log.next(self.peer.alloc, assignment.generation - 1)) orelse return error.InvalidShardWorkClaim;
@@ -1476,6 +1526,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
 
+            const legacy_store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            _ = try legacy_store.legacyBatchProtocolVersionForRequest(self.peer.log.config.group);
             var predecessor = change.predecessor;
             if (predecessor == 0) {
                 const activation = try binding.activation(a);
@@ -1545,7 +1597,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer descriptor.deinit(a);
 
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            const active = try projection.raftBatchProtocolVersionForRequest(group);
+            const active = try projection.legacyBatchProtocolVersionForRequest(group);
             const required = @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, batch));
             if (required > protocol.batch_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
             const time: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
@@ -1647,6 +1699,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
 
+            const legacy_store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            _ = try legacy_store.legacyBatchProtocolVersionForRequest(self.peer.log.config.group);
             var predecessor = change.predecessor;
             if (predecessor == 0) {
                 const activation = try self.binding.activation(a);
@@ -1760,6 +1814,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (assignment.token(config, observation.decision)) |token| return token;
             }
             if (expected_generation != previous) return error.ShardWorkChanged;
+            // Already decided claims can be observed after a drain. A new
+            // legacy claim must not take the next position from installation.
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            _ = try projection.legacyBatchProtocolVersionForRequest(config.group);
             const claim = shard_work.Claim{ .previous = previous, .node = config.node };
             const command = claim.encode();
             const request_id = random.int(u128) | 1;
@@ -2080,7 +2138,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         const activation = try self.peer.log.receipt(0, @TypeOf(self.peer.log.*).digest(0, barrier));
                         if (activation != 1) return error.WrongTableApplication;
                     }
-                    const active = try projection.raftBatchProtocolVersionForRequest(group);
+                    const active = try projection.legacyBatchProtocolVersionForRequest(group);
                     if (active < row_protocol or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
                     const required = if (work.merge != null) @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req)) else writeProtocol(req);
                     // Consult the local projection of the prefix that will

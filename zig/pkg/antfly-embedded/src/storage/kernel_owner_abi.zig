@@ -2624,6 +2624,15 @@ pub extern fn antfly_data_apply_store_raft_batch_protocol_version(
     out_version: *u16,
 ) callconv(.c) Status;
 
+/// Read the batch floor and legacy admission in one storage transaction.
+/// A zero admission byte forbids an ordinary proposal at this prefix.
+pub extern fn antfly_data_apply_store_legacy_batch_admission(
+    store: ?*anyopaque,
+    request: *const DataApplyGroupRequest,
+    out_version: *u16,
+    out_admitted: *u8,
+) callconv(.c) Status;
+
 pub extern fn antfly_data_apply_store_projection(
     store: ?*anyopaque,
     request: *const DataApplyProjectionRequest,

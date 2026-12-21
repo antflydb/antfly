@@ -4347,6 +4347,25 @@ pub fn dataApplyStoreRaftBatchProtocolVersion(
     return .ok;
 }
 
+pub fn dataApplyStoreLegacyBatchAdmission(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.DataApplyGroupRequest,
+    out_version: *u16,
+    out_admitted: *u8,
+) callconv(.c) kernel_owner_abi.Status {
+    out_version.* = 0;
+    out_admitted.* = 0;
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.group_id == 0 or request._reserved0 != 0) return .invalid_argument;
+    const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
+    out_version.* = handle.store.legacyBatchProtocolVersionForRequest(request.group_id) catch |err| switch (err) {
+        error.TopologyChanged => return .ok,
+        else => return storageOwnerStatusFromError(err),
+    };
+    out_admitted.* = 1;
+    return .ok;
+}
+
 pub fn dataApplyStoreProjection(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.DataApplyProjectionRequest,

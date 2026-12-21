@@ -259,6 +259,19 @@ pub const RaftApplyStore = struct {
         return parsed;
     }
 
+    pub fn legacyBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
+        var version: u16 = 0;
+        var admitted: u8 = 0;
+        try statusToError(abi.antfly_data_apply_store_legacy_batch_admission(
+            self.handle,
+            &.{ .group_id = group_id },
+            &version,
+            &admitted,
+        ));
+        if (admitted != 1) return error.TopologyChanged;
+        return version;
+    }
+
     pub fn raftBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
         var version: u16 = 0;
         try statusToError(abi.antfly_data_apply_store_raft_batch_protocol_version(

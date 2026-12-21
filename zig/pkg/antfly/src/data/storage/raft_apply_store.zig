@@ -1059,6 +1059,23 @@ pub const RaftApplyStore = struct {
         return try shard_state_store.currentRaftBatchProtocolVersion(&group_store.store, self.alloc, group_id);
     }
 
+    /// Called after obtaining a quorum predecessor and before submitting
+    /// at exactly that predecessor. The drain survives installation, so
+    /// even a writer with a stale catalog cannot append an ordinary row
+    /// between the drain and install or after the timeline takes over.
+    pub fn legacyBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requirePublishedStoreLocked(shard, group_id);
+        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return 0;
+        var txn = try group_store.store.beginReadTxn();
+        defer txn.abort();
+        if (try shard_state_store.statementDrainTxn(&txn, group_id) != null) return error.TopologyChanged;
+        return shard_state_store.snapshotProtocolVersion(&txn, self.alloc, group_id);
+    }
+
     /// Control-lane point read of an exact durable normal entry. Missing retained
     /// bytes/identity are not evidence of noncommit and never authorize replay.
     /// No legacy identity fallback is permitted for this recovery capability.
