@@ -376,7 +376,7 @@ pub fn run(init: std.process.Init, source_model: anytype, a: std.mem.Allocator, 
             defer if (decoder_open) decoder.deinit();
             if (constructor_trace) |*trace| {
                 if (comptime @hasDecl(Cuda, "foreignTensorCopyTarget")) {
-                    const ready = if (decoder.native) |*value| value else return error.NativeDecoderRequired;
+                    const ready = decoder.nativeDecoder() orelse return error.NativeDecoderRequired;
                     // Exact canonical implementation certification precedes
                     // the diagnostic-only context cast and direct SDK fence.
                     if (Cuda.foreignTensorCopyTarget(&ready.cb.backend) == null) return error.CanonicalCudaDestinationRequired;
@@ -397,7 +397,7 @@ pub fn run(init: std.process.Init, source_model: anytype, a: std.mem.Allocator, 
                 inference.execution.transfer_audit.end();
                 audit_open = false;
             }
-            const native = if (decoder.native) |*value| value else return error.NativeDecoderRequired;
+            const native = decoder.nativeDecoder() orelse return error.NativeDecoderRequired;
             if (options.source_metadata_proof and !std.meta.eql(transient(source_usage), transient(source_domain.controller().snapshot()))) return error.MetadataPromotionChangedSourceQuota;
             if (options.source_proof != .off) {
                 if (comptime @hasDecl(Cuda, "foreignTensorCopyTarget")) {
