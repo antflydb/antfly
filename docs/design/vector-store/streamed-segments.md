@@ -54,3 +54,48 @@ Build time includes native publication, reopen, sequence validation, tree-link c
 The benchmark times a first query sweep, then closes all trees, reopens them and requires identical ordered IDs for every query within each mode. Compare recall across modes against the same exact oracle. The single large Lloyd tree is a reference for a consolidated layout. Its construction time excludes retiring an older generation.
 
 This test isolates HBC. It omits HTTP, primary storage, full text, concurrent writers, WAL replay, actual background compaction and the resource cost of retaining old views. It assumes append-only, disjoint IDs. Production use would require a pinned manifest, range coverage, an independently searchable tail, current version and tombstone filtering before candidate selection, tenant and TTL enforcement, crash recovery and safe retirement of superseded generations.
+
+## Cold construction under capped I/O
+
+Use a private disposable copy of the input in a Linux cgroup v2 guest. Supply the major and minor numbers of the device containing the fixture and index, as shown in `/sys/fs/cgroup/io.stat`. Configure the read IOPS limit externally and check the matching device in `io.max`. This example assumes device `253:16`.
+
+```sh
+export ANTFLY_BENCH_COLD_INPUT_DEVICE=253:16
+"$bin" "$fixture/train.f32" "$fixture/queries.f32" "$fixture/truth.u64" \
+  768 coalesced 4096 "$fixture/coalesced-cold" 64
+"$bin" "$fixture/train.f32" "$fixture/queries.f32" "$fixture/truth.u64" \
+  768 global 8192 "$fixture/streamed-cold" 64 64
+```
+
+Run each case in an otherwise idle cgroup with a fresh output path. Repeat at 300 and 6,000 read IOPS in both orders. Before each timed build, consolidation and fresh reference, the benchmark syncs the training file, requests eviction of that file alone and requires zero resident pages. Each stage must account for at least the training file size in guest device reads. Stage counters include all cgroup activity and can miss delayed writeback. These reads may hit a host cache. The procedure leaves previously constructed trees in cache. It tests sensitivity to a read operations limit. Competing writes, eviction by other workloads and cold serving require separate tests.
+
+`first_segment` reports the first range reopened and verified. Compare the number of rows it covers as well as time. It does not run a query at that instant. `build_reopen_ns` measures time to all ranges. Add the incremental `merged` time to measure construction through consolidation, excluding the interleaved validation sweeps. The `fresh` stage is an independent reference. Compare the ranking digests for the same method, input and width across limits. Keep private fixtures, logs and digests on the benchmark host.
+
+### Competing builds
+
+For a separate contention test, run two builds simultaneously in **one** capped cgroup. Use independent source files and indexes. Omit consolidation here so that both workers do the same work during the timed phase. Start with the fixture and environment from the preceding example and a fresh scratch directory for each run.
+
+```sh
+set -eu
+scratch=.zig-cache/contended
+mkdir "$scratch"
+cat "$fixture/train.f32" > "$scratch/second.f32"
+sync
+run_contender() {
+  "$bin" "$1" "$fixture/queries.f32" "$fixture/truth.u64" \
+    768 global 8192 "$scratch/$2" 64 > "$scratch/$2.log" 2>&1
+}
+cat /sys/fs/cgroup/io.stat /sys/fs/cgroup/io.pressure
+run_contender "$fixture/train.f32" a &
+left=$!
+run_contender "$scratch/second.f32" b &
+right=$!
+status=0
+wait "$left" || status=1
+wait "$right" || status=1
+sync
+cat /sys/fs/cgroup/io.stat /sys/fs/cgroup/io.pressure
+test "$status" = 0
+```
+
+Repeat with `coalesced 4096`. For 131,072 rows use `global 32768` for four trees. Check both logs against the corresponding solo ranking digest. Report the slower build and device totals for the pair. The individual workers’ cgroup intervals overlap and must never be added. Require aggregate read bytes to cover both files. This case introduces competition for CPU, memory and writes as well as reads.

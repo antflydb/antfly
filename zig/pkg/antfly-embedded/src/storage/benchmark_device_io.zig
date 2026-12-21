@@ -113,7 +113,7 @@ pub const Device = struct {
         return try sampleFile(std.testing.io, std.mem.span(path), std.mem.span(dev));
     }
 
-    fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
+    pub fn sampleFile(io: std.Io, path: []const u8, dev: []const u8) !@This() {
         const counters = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer counters.close(io);
         var buffer: [4096]u8 = undefined;
