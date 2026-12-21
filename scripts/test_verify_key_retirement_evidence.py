@@ -10726,6 +10726,8 @@ def test_complete_signed_native_generation_on_gcs(
 
 def add_tenant_backup(plan, root, *, segment=True, ref="tenant", change=None):
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope.setdefault("tenant_backup_roots", ["retained"])
+    (root / "retained").mkdir(exist_ok=True)
     pin = dict(ref=ref, inventory=ref + ".json")
     cursor = dict(scope="private-grant", after=7)
     report = dict(
@@ -10738,7 +10740,7 @@ def add_tenant_backup(plan, root, *, segment=True, ref="tenant", change=None):
         end=cursor.copy(),
     )
     for role in ("base", "segment") if segment else ("base",):
-        pin[role] = ref + "." + role
+        pin[role] = "retained/" + ref + "." + role
         data = role.encode()
         (root / pin[role]).write_bytes(data)
         report[role] = dict(
@@ -10895,3 +10897,121 @@ def test_tenant_recheck_generation(inventories, tmp_path, monkeypatch):
 
     monkeypatch.setattr(evidence, "match_tenant_backups", changed)
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unlisted",
+        "nested",
+        "unlisted_chain",
+        "link",
+        "symlink",
+        "outside",
+        "missing_root",
+        "duplicate",
+        "fifo",
+        "late",
+    ],
+)
+def test_tenant_roots_must_cover_retained_files(
+    inventories, tmp_path, monkeypatch, fault
+):
+    plan, _, write, now = inventories
+    pin = add_tenant_backup(plan, tmp_path, segment=False)
+    root = tmp_path / "retained"
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    base = tmp_path / pin["base"]
+    if fault == "unlisted":
+        (root / ".pending").write_bytes(base.read_bytes())
+    elif fault == "nested":
+        (root / "other").mkdir()
+        (root / "other" / "unknown").write_bytes(b"unlisted")
+    elif fault == "unlisted_chain":
+        scope["tenant_backups"].clear()
+    elif fault == "link":
+        os.link(base, tmp_path / "outside")
+    elif fault == "symlink":
+        base.rename(tmp_path / "outside")
+        base.symlink_to(tmp_path / "outside")
+    elif fault == "outside":
+        pin["base"] = "outside"
+        base.rename(tmp_path / "outside")
+    elif fault == "missing_root":
+        root.rename(tmp_path / "missing")
+    elif fault == "duplicate":
+        scope["tenant_backups"].append(dict(pin, ref="second"))
+    elif fault == "fifo":
+        os.mkfifo(root / "pending")
+    elif fault == "late":
+        match = evidence.match_tenant_backups
+
+        def change(*args):
+            match(*args)
+            (root / "late").write_bytes(b"retained")
+
+        monkeypatch.setattr(evidence, "match_tenant_backups", change)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize(
+    "roots",
+    [None, [], ["retained", "retained"], ["retained", "retained/subdir"], ["../other"]],
+)
+def test_tenant_roots_require_disjoint_plan_pins(inventories, tmp_path, roots):
+    plan, _, write, now = inventories
+    add_tenant_backup(plan, tmp_path)
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    if roots is None:
+        del scope["tenant_backup_roots"]
+    else:
+        scope["tenant_backup_roots"] = roots
+    with pytest.raises(ValueError, match="tenant backup root"):
+        evidence.reconcile(write(), lambda: now)
+
+
+def test_tenant_roots_empty_after_retirement(inventories, tmp_path):
+    plan, _, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    (tmp_path / "retained").mkdir()
+    scope.update(tenant_backup_roots=["retained"], tenant_backups=[])
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.CLEAR
+    local = next(s for s in result["scopes"] if s["id"] == "local")
+    assert local["tenant_backup_files"] == local["tenant_backup_count"] == 0
+    assert local["tenant_backup_root_count"] == 1
+
+
+def test_tenant_roots_shared_base_hashed_once(inventories, tmp_path, monkeypatch):
+    plan, _, write, now = inventories
+    first = add_tenant_backup(plan, tmp_path, segment=False)
+    second = add_tenant_backup(plan, tmp_path, ref="second")
+    # Keep reports with the ciphertext on a separate retained mount.
+    other = tmp_path / "other"
+    nested = other / "subdir"
+    nested.mkdir(parents=True)
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope["tenant_backup_roots"].append("other")
+    for field in ("segment", "inventory"):
+        path = tmp_path / second[field]
+        path.rename(nested / path.name)
+        second[field] = "other/subdir/" + path.name
+    (tmp_path / second["base"]).unlink()
+    second["base"] = first["base"]
+    reads = []
+    verify = evidence.tenant_backups.read_verified
+
+    def record(path, *args, **kwargs):
+        reads.append(path)
+        return verify(path, *args, **kwargs)
+
+    monkeypatch.setattr(evidence.tenant_backups, "read_verified", record)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY
+    local = next(s for s in result["scopes"] if s["id"] == "local")
+    assert local["tenant_backup_files"] == 3
+    assert local["tenant_backup_count"] == local["tenant_backup_root_count"] == 2
+    assert reads.count(tmp_path / first["base"]) == 1

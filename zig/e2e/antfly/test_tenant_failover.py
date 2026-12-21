@@ -2790,7 +2790,9 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
             request.node.user_properties.extend(
                 ("tenant_cold_" + field, value) for field, value in cold.items()
             )
-            expected.update(("merged", "rotated", "inventory.json"))
+            expected.update(
+                ("merged", "rotated", "inventory.json", "merged.json", "rotated.json")
+            )
         assert len(roots) == 2
         assert {p.name for p in archive.iterdir()} == expected
         assert_no_cleartext(archive, markers)
@@ -3091,6 +3093,40 @@ def _check_large_tenant_restore(cluster, archive, properties):
         target.assert_processes_alive()
 
 
+def _check_retained_tenant_backups(root, reports):
+    with pytest.MonkeyPatch.context() as env:
+        env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        import verify_key_retirement_evidence as fleet
+        from recovery import tenant_backups
+
+        pins = [
+            dict(
+                ref="chain", base="base", segment="segment", inventory="inventory.json"
+            ),
+            dict(ref="merged", base="merged", inventory="merged.json"),
+            dict(ref="rotated", base="rotated", inventory="rotated.json"),
+        ]
+        for pin in pins:
+            pin["sha256"] = reports[pin["inventory"]]
+        tenant_backups.validate_pins(pins, root)
+        roots = tenant_backups.validate_roots(["."], root, set())
+        entry = dict(tenant_backups=pins, tenant_backup_roots=roots)
+        scan = fleet.FleetEvidence({"fixture"}, manifest=True)
+        sources = []
+        assert fleet.match_tenant_backups(entry, {"copies": []}, sources, scan) == 7
+        assert fleet.current_generations(sources)
+        assert [role["ref"] for key, role in scan.matches if key == "fixture"] == [
+            "chain",
+            "merged",
+            "rotated",
+        ]
+        return [
+            (c["role"], c["key_reference"], c["key_version"], c["member"])
+            for row in scan.resources
+            for c in row["components"]
+        ]
+
+
 def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None):
     def fresh_key():
         return base64.b64encode(secrets.token_bytes(32)).decode()
@@ -3155,40 +3191,24 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None)
             DestinationKey=merged_key,
             pins=pins,
         )
-        # Pass the actual SDK report across the fleet verifier boundary.
-        with pytest.MonkeyPatch.context() as env:
-            env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
-            from recovery import tenant_backups
-
-            pin = dict(
-                ref="fixture",
-                inventory="inventory.json",
-                sha256=digest("inventory.json"),
-                base="base",
-                segment="segment",
-            )
-            tenant_backups.validate_pins([pin], tmp_path)
-            members, identity = tenant_backups.verify(pin, [])
-            assert [
-                (m.role, m.key_reference, m.key_version, m.member) for m in members
-            ] == [
-                ("base", "fixture", "1", pins["BaseSHA256"]),
-                ("segment", "fixture", "2", pins["SegmentSHA256"]),
-            ]
-            assert identity[:2] == ("t0", "tenant_docs") and identity[-1] == 2
+        reports = {"inventory.json": digest("inventory.json")}
+        merged_digest = digest("merged")
         run(
             "tenant-stream-rekey",
             key=merged_key,
             DestinationKey=replacement,
-            SourceSHA256=digest("merged"),
+            SourceSHA256=merged_digest,
         )
+        reports["merged.json"] = digest("merged.json")
+        rotated_digest = digest("rotated")
         run(
             "tenant-stream-restore",
             base,
             password=password,
             key=replacement,
-            SourceSHA256=digest("rotated"),
+            SourceSHA256=rotated_digest,
         )
+        reports["rotated.json"] = digest("rotated.json")
         labels = [f"added-{i:03d}" for i in range(129)]
         labels.extend(row_label("t0", i) for i in range(9))
 
@@ -3223,6 +3243,15 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None)
         target.restart_crashed_nodes(metadata=False, indices=range(3))
         assert wait_until(target.all_data_nodes_registered, timeout_s=60)
         assert wait_until(ready, timeout_s=90) == topology
+        # Verify all retained generations after the destination remount,
+        # using report digests saved outside the volume before the crash.
+        members = _check_retained_tenant_backups(tmp_path, reports)
+        assert members == [
+            ("base", "fixture", "1", pins["BaseSHA256"]),
+            ("segment", "fixture", "2", pins["SegmentSHA256"]),
+            ("base", "fixture", "3", merged_digest),
+            ("base", "fixture", "4", rotated_digest),
+        ]
         return dict(
             inventory_members=len(members),
             restarted_processes=len(processes),

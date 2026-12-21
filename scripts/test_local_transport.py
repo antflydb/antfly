@@ -413,7 +413,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     assert report["scope"] == "local-loopback/" + focus
     if focus == local.TENANT_FOCUS:
         assert report["tenant_cold_recovery"] == dict(
-            inventory_members=2,
+            inventory_members=4,
             restarted_processes=6,
             remounts=1,
             readback_rows=138,

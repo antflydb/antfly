@@ -502,6 +502,7 @@ func TestTenantRotatingStream(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
+		recordTenantBackupPin(t, dir, "merged", "3", f, auth.Key, auth.SourceSHA256)
 		dst := createTenantStreamFile(t, dir, "rotated")
 		cursor, err := RekeyTenantSnapshot(t.Context(), dst, f, "t0", "tenant_docs", auth.Key, auth.DestinationKey, auth.SourceSHA256)
 		if err != nil || cursor.After != 2 {
@@ -621,6 +622,27 @@ func mergeTenantStream(t *testing.T, dir string, key, segmentKey, destinationKey
 	}
 }
 
+func recordTenantBackupPin(t *testing.T, dir, name, version string, f *os.File, key []byte, digest string) {
+	t.Helper()
+	pin := TenantBackupPin{SHA256: digest, KeyReference: "fixture", KeyVersion: version}
+	resolve := func(_ context.Context, ref, v string) ([32]byte, error) {
+		if ref != "fixture" || v != version || len(key) != 32 {
+			return [32]byte{}, errTenantBackup
+		}
+		return [32]byte(key), nil
+	}
+	report, err := VerifyTenantBackupInventory(t.Context(), "t0", "tenant_docs", f, pin, nil, nil, resolve)
+	if err != nil || report.BaseRows != 138 || report.End.After != 2 {
+		t.Fatal("standalone inventory failed", err)
+	}
+	if err := json.NewEncoder(createTenantStreamFile(t, dir, name+".json")).Encode(report); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte, pin string) {
 	ctx := t.Context()
 	next, err := os.Open(filepath.Join(dir, "rotated"))
@@ -628,6 +650,7 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte, 
 		t.Fatal(err)
 	}
 	defer next.Close()
+	recordTenantBackupPin(t, dir, "rotated", "4", next, key, pin)
 	restore := func(r io.ReadSeeker) (int, error) {
 		return c.RestoreTenantSnapshotPinned(ctx, r, "t0", "tenant_docs", "tenant_restore", key, pin)
 	}

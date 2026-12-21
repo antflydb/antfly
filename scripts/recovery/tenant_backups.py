@@ -20,6 +20,7 @@ import json
 import os
 import re
 import stat
+from pathlib import Path
 
 from recovery.evidence import file_generation, unique_fields
 from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT
@@ -39,7 +40,7 @@ def identifier(value):
 
 
 def validate_pins(pins, base):
-    if not isinstance(pins, list) or not pins:
+    if not isinstance(pins, list):
         raise ValueError("expected tenant backup pins")
     refs = set()
     for pin in pins:
@@ -59,6 +60,67 @@ def validate_pins(pins, base):
                 if not identifier(pin[field]):
                     raise ValueError("invalid tenant backup path")
                 pin[field] = (base / pin[field]).absolute()
+
+
+def validate_roots(names, base, approved):
+    """A fleet plan must specify disjoint directories independently of its pins."""
+    if not isinstance(names, list) or not names:
+        raise ValueError("expected tenant backup roots")
+    roots = []
+    for name in names:
+        if not identifier(name) or ".." in Path(name).parts:
+            raise ValueError("invalid tenant backup root")
+        root = (base / name).absolute()
+        resolved = root.resolve()
+        if resolved.parent == resolved or any(
+            other.is_relative_to(resolved) or resolved.is_relative_to(other)
+            for other in approved
+        ):
+            raise ValueError("overlapping or unsafe tenant backup roots")
+        approved.add(resolved)
+        roots.append(root)
+    return roots
+
+
+def coverage(roots, pins, sources, scan):
+    """Account for every file under the approved roots, regardless of suffix."""
+    expected = {}
+    chains = set()
+    for pin in pins:
+        chain = (pin["base"], pin.get("segment"))
+        if chain in chains:
+            raise ValueError("duplicate tenant restore chain")
+        chains.add(chain)
+        for role in ("base", "segment", "inventory"):
+            if role not in pin:
+                continue
+            path = pin[role]
+            if ".." in path.parts:
+                raise ValueError("invalid tenant backup path")
+            # Reports can also live in a separate evidence directory.
+            if role == "inventory" and not any(
+                path.is_relative_to(root) for root in roots
+            ):
+                continue
+            if expected.setdefault(os.fsencode(path), role) != role:
+                raise ValueError("conflicting tenant backup file roles")
+    count = len(expected)
+
+    def account(path, info):
+        if path not in expected:
+            raise ValueError("unlisted file in tenant backup root")
+        if info.st_nlink != 1:
+            raise ValueError("shared file in tenant backup root")
+        del expected[path]
+
+    for root in roots:
+        # Hash directory metadata here and stream the actual bytes only in
+        # verify(). RootGeneration.matches repeats the walk at publication.
+        generation = scan(root, 2**63 - 1, visit_file=account)
+        sources.append((root, generation))
+    if expected:
+        raise ValueError("tenant backup missing from approved roots")
+    return count
 
 
 def read_verified(path, expected, sources, *, inventory=False):
@@ -101,7 +163,14 @@ def cursor(value):
     return value["scope"], value["after"]
 
 
-def verify(pin, sources):
+def verify_chains(pins, sources):
+    verified_files = {}
+    for pin in pins:
+        components, identity = _verify(pin, sources, verified_files)
+        yield pin, components, identity
+
+
+def _verify(pin, sources, verified_files):
     raw = read_verified(pin["inventory"], pin["sha256"], sources, inventory=True)
     report = json.loads(raw.decode(), object_pairs_hook=unique_fields)
     roles = ["base", "segment"] if "segment" in pin else ["base"]
@@ -158,7 +227,14 @@ def verify(pin, sources):
         kms = KMS_KEY.fullmatch(ref)
         if kms and (kms["version"] or not NUMBER.fullmatch(version)):
             raise ValueError("expected Cloud KMS family and separate numeric version")
-        read_verified(pin[role], digest, sources)
+        # Multiple restore chains can share a large base. Hash that path
+        # once per reconciliation. Its generation stays in the final recheck.
+        path = pin[role]
+        if path not in verified_files:
+            read_verified(path, digest, sources)
+            verified_files[path] = digest
+        elif verified_files[path] != digest:
+            raise ValueError("inconsistent retained tenant backup digest")
         components.append(
             KeyDependency(
                 TENANT_SNAPSHOT,

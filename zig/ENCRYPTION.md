@@ -11312,13 +11312,15 @@ complete inventory of retained copies and independent recovery evidence.
 
 To include retained tenant streams in the
 [fleet retirement verifier](../scripts/verify_key_retirement_evidence.py),
-add a `tenant_backups` array to a local scope in a version 3 or newer
-plan. Give each retained restore chain a unique local reference. Resolve
-paths relative to the plan. For a standalone snapshot, omit `segment`
-from both the pin and the SDK report.
+set both `tenant_backup_roots` and `tenant_backups` on the local scope
+of a version 3 or newer plan. Name each dedicated retention directory
+and give each restore chain a unique local reference. Paths can be
+absolute or relative to the plan. For a standalone snapshot, omit
+`segment` from both the pin and the SDK report.
 
 ```json
 {
+  "tenant_backup_roots": ["retained"],
   "tenant_backups": [
     {
       "ref": "archive-042",
@@ -11331,12 +11333,23 @@ from both the pin and the SDK report.
 }
 ```
 
-The operator must independently approve the SDK report digest and list
-every retained chain, including offline copies. The verifier streams the
-ciphertexts, checks the report and file generations, and records each
-member digest and key version in the dependency manifest. It relies on
-the pinned SDK observation for authentication and key identity. It
-cannot discover omitted streams or verify the resolver independently.
+Mount every retained volume and independently approve its roots and SDK
+report digests. Include each offline copy under its own reference. The
+verifier walks each directory recursively, including hidden files, and
+requires exact coverage by the approved base, segment and report paths.
+Reports may also live outside these directories. Unlisted files, missing
+members, overlapping roots, links and special files block retirement.
+After removing the last backup, keep its directory in the plan with
+`"tenant_backups": []` to verify that it is empty.
+
+The verifier streams each distinct ciphertext path once, even when
+multiple increments share a base. It records each digest and key version
+in the dependency manifest and rechecks directory and file generations
+before publishing a decision. Scope results include `tenant_backup_count`
+for chains, `tenant_backup_root_count` for directories and
+`tenant_backup_files` for files inside them. Discovery covers the named
+directories only. The operator still verifies mount identity, inventories
+external copies and approves the SDK resolver used to authenticate them.
 Use a Cloud KMS key family resource name with a separate numeric version.
 Opaque references match retirement targets as a whole across versions.
 
@@ -11350,10 +11363,11 @@ opaque and avoid embedding tenant identifiers in key names.
 The SDK tests cover a 10,000-row base, a 15,001-row merge, empty snapshots,
 encrypted scratch cleanup, interrupted rekey and source changes between
 passes. The incremental encrypted APFS drill used stripped ReleaseFast CLI
-`825e11933b23` and Go probe `e3fb06c4824c` with separate keys for the
-base, segment, merged snapshot and replacement. The Python verifier
-read the actual SDK inventory and checked both encrypted input files.
-The restore process had only the replacement snapshot key. It reconciled a lost acknowledgement,
+`825e11933b23` and Go probe `b88019f33e15` with separate keys for the
+base, segment, merged snapshot and replacement. After the destination
+remount the fleet verifier accounted for all four ciphertexts and three
+SDK reports using the digests retained before the crash. The restore
+process had only the replacement snapshot key. It reconciled a lost acknowledgement,
 resumed after interruption at 128 rows and completed twice at 138 rows.
 After all three metadata and three data processes exited together, the
 fixture unmounted and reopened the encrypted destination. The same table
@@ -11559,7 +11573,7 @@ tenant cases. The runner records hashes of the CLI and probe, rejects
 missing or skipped cases, and requires evidence of an encrypted filesystem
 on every case. It exercises transactions, backup and restore, snapshot and
 log delivery, gateway grants, incremental recovery and the large restore.
-The incremental case requires a `tenant_cold_recovery` record with two
+The incremental case requires a `tenant_cold_recovery` record with four
 inventory members, six restarted processes, one destination remount,
 138 rows read back and source status 403. The source volume remount
 before the merge is separate from this destination count.

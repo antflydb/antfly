@@ -622,7 +622,9 @@ class RootGeneration:
             return False
 
 
-def root_generation(root, byte_limit, file_limit=MAX_ROOT_FILES, *, independent=False):
+def root_generation(
+    root, byte_limit, file_limit=MAX_ROOT_FILES, *, independent=False, visit_file=None
+):
     """Local change detector only. The native reader authenticates the bytes."""
     path = os.fsencode(root)
     info = os.lstat(path)
@@ -668,6 +670,8 @@ def root_generation(root, byte_limit, file_limit=MAX_ROOT_FILES, *, independent=
                 size += info.st_size
                 if files > file_limit or size > byte_limit:
                     raise ValueError("artifact root exceeds scan limits")
+                if visit_file is not None:
+                    visit_file(entry.path, info)
                 leaf = hashlib.sha256(b"file\0" + entry.name + b"\0")
                 leaf.update(repr(file_generation(info)).encode("ascii"))
                 children.append(leaf.digest())

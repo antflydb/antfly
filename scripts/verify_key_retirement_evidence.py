@@ -171,6 +171,7 @@ from verify_retained_backup_keys import (
     physical_wrapper_locations as physical_wrapper_locations,
     raft_snapshot_members,
     reconcile_index_control_members,
+    root_generation,
     recovery_generation,
     s3_dependencies,
     unique_fields,
@@ -291,6 +292,7 @@ def read_plan(raw, base):
     if start >= end:
         raise ValueError("invalid retirement evidence window")
     ids, paths, scopes = set(), set(), set()
+    tenant_roots = set()
     required = {
         "id",
         "audit",
@@ -371,11 +373,14 @@ def read_plan(raw, base):
             ):
                 raise ValueError("standalone backup recovery requires pinned audits")
             expected = expected | {"report_sha256"}
-        if "tenant_backups" in entry:
+        if "tenant_backups" in entry or "tenant_backup_roots" in entry:
             if plan["version"] < 3 or entry.get("audit") != LOCAL:
                 raise ValueError("tenant backups require a pinned local fleet scope")
-            expected = expected | {"tenant_backups"}
-            tenant_backups.validate_pins(entry["tenant_backups"], base)
+            expected = expected | {"tenant_backups", "tenant_backup_roots"}
+            entry["tenant_backup_roots"] = tenant_backups.validate_roots(
+                entry.get("tenant_backup_roots"), base, tenant_roots
+            )
+            tenant_backups.validate_pins(entry.get("tenant_backups"), base)
         if "key_dependency_version" in entry:
             if (
                 plan["version"] < 3
@@ -1852,10 +1857,13 @@ def match_tenant_backups(entry, report, sources, fleet):
     # Each standalone snapshot or snapshot plus increment is one recovery
     # unit. Keep both key uses and pin the receipt to the exact SDK report.
     refs = {copy["ref"] for copy in report["copies"]}
-    for pin in entry["tenant_backups"]:
+    pins = entry["tenant_backups"]
+    count = tenant_backups.coverage(
+        entry["tenant_backup_roots"], pins, sources, root_generation
+    )
+    for pin, components, identity in tenant_backups.verify_chains(pins, sources):
         if pin["ref"] in refs:
             raise ValueError("tenant backup collides with local inventory")
-        components, identity = tenant_backups.verify(pin, sources)
         for component in components:
             binding = identity if component.role == "segment" else identity[:-1]
             fleet.envelope_bindings.append(
@@ -1867,6 +1875,7 @@ def match_tenant_backups(entry, report, sources, fleet):
             ref=pin["ref"],
             format=tenant_backups.TENANT_SNAPSHOT,
         )
+    return count
 
 
 def match_destruction_records(entry, report, sources, result):
@@ -2820,7 +2829,11 @@ def reconcile(
                 if entry["audit"] == LOCAL:
                     match_destruction_records(entry, report, sources, result)
                     if "tenant_backups" in entry:
-                        match_tenant_backups(entry, report, sources, fleet)
+                        roots = entry["tenant_backup_roots"]
+                        result["tenant_backup_files"] = match_tenant_backups(
+                            entry, report, sources, fleet
+                        )
+                        result["tenant_backup_root_count"] = len(roots)
                         result["tenant_backup_count"] = len(entry["tenant_backups"])
             result["status"] = status
             if "archive_recoveries" in entry:
@@ -2856,6 +2869,8 @@ def reconcile(
             reports[identity][0]
         ):
             reason = "cloud audit, inventory or recovery report changed"
+        elif "tenant_backup_roots" in reports[identity][0]:
+            reason = "local evidence or tenant backup root changed"
         elif len(sources) > 2:
             reason = (
                 "evidence report, inventory, destruction registry or receipt changed"

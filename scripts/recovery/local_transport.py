@@ -280,7 +280,7 @@ TENANT_INCREMENTAL_CASE = (
     "test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot[incremental]"
 )
 TENANT_COLD = {
-    "inventory_members": 2,
+    "inventory_members": 4,
     "restarted_processes": 6,
     "remounts": 1,
     "readback_rows": 138,
