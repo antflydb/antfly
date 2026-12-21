@@ -4478,6 +4478,25 @@ pub fn putOwnedBatch(
     writes: []const docstore.OwnedKVPair,
     deletes: []const []const u8,
 ) !void {
+    return submitOwnedBatch(store, alloc, writes, deletes, .ordinary);
+}
+
+pub fn putOrderedBatch(
+    store: *docstore.DocStore,
+    alloc: std.mem.Allocator,
+    writes: []const docstore.OwnedKVPair,
+    deletes: []const []const u8,
+) !void {
+    return submitOwnedBatch(store, alloc, writes, deletes, .ordered);
+}
+
+fn submitOwnedBatch(
+    store: *docstore.DocStore,
+    alloc: std.mem.Allocator,
+    writes: []const docstore.OwnedKVPair,
+    deletes: []const []const u8,
+    mode: enum { ordinary, ordered },
+) !void {
     const borrowed = try alloc.alloc(docstore.KVPair, writes.len);
     defer alloc.free(borrowed);
     for (writes, 0..) |write, i| {
@@ -4486,7 +4505,10 @@ pub fn putOwnedBatch(
             .value = write.value,
         };
     }
-    try store.putBatch(borrowed, deletes);
+    switch (mode) {
+        .ordinary => try store.putBatch(borrowed, deletes),
+        .ordered => try store.tryPutOrderedBatch(borrowed, deletes),
+    }
 }
 
 pub fn freeOwnedWrites(

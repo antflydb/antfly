@@ -157,7 +157,7 @@ pub const DataStateMachine = struct {
 /// retry after capacity returns. Other storage errors remain fatal with their
 /// original identity.
 fn normalizeDurableProjectionApplyError(err: anyerror) anyerror {
-    return if (err == error.ResourceBudgetExceeded or err == error.ApplyStoreOwnerCachePinned)
+    return if (err == error.ResourceBudgetExceeded)
         error.RaftApplyWriterUnavailable
     else
         err;
@@ -203,7 +203,7 @@ test "data state machine defers durable projection resource exhaustion" {
         }}, &.{}),
     );
     try std.testing.expectEqual(@as(usize, 1), builder.apply_calls);
-    try std.testing.expect(normalizeDurableProjectionApplyError(error.ApplyStoreOwnerCachePinned) == error.RaftApplyWriterUnavailable);
+    try std.testing.expect(normalizeDurableProjectionApplyError(error.RaftApplyWriterUnavailable) == error.RaftApplyWriterUnavailable);
     try std.testing.expect(
         normalizeDurableProjectionApplyError(error.OutOfMemory) == error.OutOfMemory,
     );

@@ -3373,7 +3373,13 @@ pub const DocStore = struct {
     /// Ordered metadata is redelivered by Raft. Do not run the foreground
     /// WriterLocked sleep loop under the shared Raft driver.
     pub fn tryPutOrderedMarkers(self: *DocStore, markers: []const KVPair) !void {
-        self.putBatchWithReplayOnceWithOptions(markers, &.{}, null, .{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true }) catch |err| switch (err) {
+        return self.tryPutOrderedBatch(markers, &.{});
+    }
+
+    /// Consensus owns redelivery. Acquire admission before WAL and use the
+    /// same publication reservation for inserts, updates and deletions.
+    pub fn tryPutOrderedBatch(self: *DocStore, writes: []const KVPair, deletes: []const []const u8) !void {
+        self.putBatchWithReplayOnceWithOptions(writes, deletes, null, .{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true }) catch |err| switch (err) {
             error.WriterLocked => return error.RaftApplyWriterUnavailable,
             else => return err,
         };

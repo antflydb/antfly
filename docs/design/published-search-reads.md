@@ -372,6 +372,23 @@ a self-resubmission loop. Primary and derived owners alternate priority.
 Within the catalog, alternate highest pressure with a rotating first
 choice. Skip unavailable owners without retaining catalog pointers.
 
+The raw projection and the native mutation both use ordered storage
+admission. Only the consensus owner redelivers a refused entry. Reserve
+the projection group for the full committed batch, including prefixes
+required by split controls. Protect cache slots and summary publication
+under the stripe mutex. Release it during the durable write and re-fetch
+the summary afterward because a sibling can resize the map. Retirement
+waits for the group reservation. A cold lookup with every slot pinned
+must report the existing retryable writer status across the storage ABI.
+The checkpoint advances only after the required outputs are durable.
+
+The shared Raft driver dispatches ordinary projection, receipt lookup
+and independent native execution to ordered workers. QuePaxa performs
+delivery under its per-peer checkpoint. Neither path should start a
+second write loop inside the document store. The cache still serializes
+cold opens and eviction within a stripe. Measure those paths separately
+from steady-state admission before claiming isolation under cache churn.
+
 Implementation and qualification are tracked separately.
 
 - [x] Prove aggregate capacity cannot be spent twice by overlapping
@@ -550,6 +567,13 @@ Implementation and qualification are tracked separately.
   foreground performed zero flushes and the worker drained the pending
   generation after one poll with no further writes. Keep pre-WAL admission
   and local caps independent of this post-admission handoff.
+- [x] Runs 998 and 999 exercised ordered projection and receipt replay.
+  Holding a publication reservation on entry two left the durable prefix
+  at one. Redelivery and reopen preserved all 40 entries. A one-slot
+  owner cache with a pinned sibling returned the retryable ABI status
+  without publishing a summary or leaking the incoming reservation.
+  Run 999 passed all 151 steps including 136 storage, 14 mounted QuePaxa,
+  eight ordered apply, 30 admission and four local tests.
 - [ ] Repeat with slow physical I/O and exhausted maintenance credits.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures

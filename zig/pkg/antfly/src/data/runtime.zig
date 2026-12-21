@@ -23873,7 +23873,7 @@ pub const DataServer = struct {
                             },
                             error.SplitSourceProjectionNotReady,
                             error.ApplyStoreShuttingDown,
-                            error.ApplyStoreOwnerCachePinned,
+                            error.RaftApplyWriterUnavailable,
                             error.ResourceBudgetExceeded,
                             => return error.LeaderUnavailable,
                             // Corruption, unsupported protocol floors, and storage

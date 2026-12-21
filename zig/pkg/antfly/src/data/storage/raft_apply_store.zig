@@ -633,7 +633,10 @@ pub const RaftApplyStore = struct {
         try shard.stores.ensureUnusedCapacity(self.alloc, 1);
         while (true) {
             while (shard.stores.count() >= self.max_cached_group_stores_per_shard) {
-                if (!self.evictOldestGroupStoreLocked(shard, null)) return error.ApplyStoreOwnerCachePinned;
+                // The opaque kernel boundary only preserves declared
+                // errors. Signal retry here for both consensus drivers,
+                // including lookups before the durable batch is submitted.
+                if (!self.evictOldestGroupStoreLocked(shard, null)) return error.RaftApplyWriterUnavailable;
             }
             const store = GroupStore.open(
                 self.alloc,
@@ -2839,7 +2842,7 @@ pub const RaftApplyStore = struct {
                 platform.time.sleepNs(10 * std.time.ns_per_s);
                 std.log.warn("ordered projection resumed group={d} index={d}", .{ group_id, commit_index });
             }
-            try shard_state_store.putOwnedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
+            try shard_state_store.putOrderedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
         }
 
         const summary = AppliedDataBatch{
@@ -7782,6 +7785,18 @@ test "data raft apply store bounds and retires resource-managed group owners" {
         &.{.{ .key = "a", .value = "one" }},
     ));
     try std.testing.expect(manager.sliceStats(.lsm_in_memory_state).used_bytes >= group_store_owner_accounting_bytes);
+    {
+        const stripe = store.batchShard(1);
+        try stripe.generation_preparations.putNoClobber(store.alloc, 1, {});
+        defer store.finishGenerationPreparationLocked(stripe, 1);
+        const sibling = 1 + batch_shard_count;
+        const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:b=") }});
+        defer std.testing.allocator.free(entries);
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, store.writeBatch(sibling, 1, entries));
+        try std.testing.expect(!stripe.batches.contains(sibling));
+        try std.testing.expect(!stripe.generation_preparations.contains(sibling));
+        try std.testing.expect(stripe.stores.contains(1));
+    }
     try std.testing.expect(try store.seedGroupSnapshotIfAbsent(
         std.testing.allocator,
         1 + batch_shard_count,
@@ -8058,6 +8073,19 @@ test "privacy data raft apply batches WAL-durable commands without one SST per e
         for (1..41) |index| {
             const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = payload }});
             defer alloc.free(encoded);
+            if (index == 2) {
+                // Another publication owns the store. Redelivery must
+                // observe the old prefix, then commit this exact entry once.
+                const group = store.batchShard(91).stores.get(91).?;
+                var publication = try group.store.beginWriteBatchWithOptions(.{
+                    .try_write_gate = true,
+                    .write_domain = .primary,
+                    .reserve_publication_at_open = true,
+                });
+                defer publication.abort();
+                try std.testing.expectError(error.RaftApplyWriterUnavailable, store.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = index, .entries_bytes = encoded }));
+                try std.testing.expectEqual(@as(u64, 1), (try store.latestBatch(91)).?.commit_index);
+            }
             try store.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = index, .entries_bytes = encoded });
         }
         {
