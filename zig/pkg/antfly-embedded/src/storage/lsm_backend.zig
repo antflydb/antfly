@@ -4976,9 +4976,15 @@ pub const Backend = struct {
             // WAL admission already succeeded. Aggregate pressure arising
             // afterwards belongs to maintenance. Preserve synchronous local
             // caps and pre-WAL budget checks on every subsequent writer.
-            if (!local_pressure and resource_decision.pressure == .hard and self.immutablePressureFlushDue()) {
-                self.scheduleImmutableFlushJob();
-                if (self.options.maintenance_waker != null or self.immutable_flush_job_in_flight) return;
+            if (!local_pressure and resource_decision.pressure == .hard) {
+                // A detached build already owns the prefix. A refused
+                // submission with an armed probe also has a live owner.
+                // Neither needs a second builder or a foreground wait.
+                if (self.immutable_flush_build_in_flight or self.immutable_flush_job_in_flight or self.retry_flush_submit) return;
+                if (self.immutablePressureFlushDue()) {
+                    self.scheduleImmutableFlushJob();
+                    if (self.options.maintenance_waker != null or self.immutable_flush_job_in_flight or self.retry_flush_submit) return;
+                }
             }
 
             // Soft aggregate pressure may be owned by another backend. Offer
@@ -12228,10 +12234,33 @@ fn implementationTests() type {
             try std.testing.expect(calls > 0);
             try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
             try std.testing.expectEqual(@as(?u64, 0), backend.nextMaintenanceWakeDelayNsLocked());
-            for (0..8) |_| {
-                if (backend.activeImmutableMemtableCount() == 0) break;
-                _ = try backend.runMaintenanceStep();
+
+            // The same debt on a detached owner must remain asynchronous
+            // even when the durable lane refuses its initial submission.
+            var handle = try background_runtime_mod.BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .manual });
+            defer handle.deinit();
+            const runtime = handle.ptr();
+            const owner = try runtime.allocOwnerId();
+            defer runtime.durable_jobs.closeOwner(owner);
+            var lane = WindowFlushLane{ .refusals = 1 };
+            const original = backend.background_executor;
+            defer backend.background_executor = original;
+            backend.options.maintenance_waker = null;
+            backend.background_executor = BackgroundExecutor.initLane(lane.lane(), owner);
+            backend.background_executor.probe_runtime = runtime;
+            {
+                const locked = runtime_mod.lockBackend(Backend, &backend);
+                defer runtime_mod.unlockBackend(Backend, &backend, locked);
+                try backend.enforceDeferredImmutableBackpressure(true);
             }
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            try std.testing.expect(backend.retry_flush_submit and lane.submitted_job == null);
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            const job = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer job.deinit(job.ptr);
+            try job.run(job.ptr);
+            try std.testing.expect(!backend.retry_flush_submit);
             try std.testing.expectEqual(0, backend.activeImmutableMemtableCount());
             try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
             try std.testing.expectEqualStrings("a", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:a"));

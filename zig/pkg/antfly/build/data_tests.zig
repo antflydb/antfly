@@ -440,6 +440,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft apply store seeds pre-raft snapshots once at reserved index zero",
         "data raft apply store refuses stale snapshot projection regression",
         "data raft snapshot staging blocks only the target group",
+        "data raft durable projection does not monopolize a colliding group stripe",
+        "data state machine defers durable projection resource exhaustion",
         "file replica catalog rejects an existing truncated empty file",
         "file replica catalog rejects checksum mismatch and missing footer",
         "raft batch round trips internal split checkpoint",

@@ -1257,8 +1257,12 @@ pub const RaftTableApplyStateMachine = struct {
     const StatementJob = struct {
         alloc: std.mem.Allocator,
         owner: *antfly.public_api.ProvisionedKernelOwnerSource,
-        record: std.json.Parsed(@import("statement_route.zig").Record),
-        decoded: @import("statement_entry.zig").Owned,
+        projection: *DataRaftApplyStore,
+        bytes: []u8,
+        prepared: ?struct {
+            record: std.json.Parsed(@import("statement_route.zig").Record),
+            decoded: @import("statement_entry.zig").Owned,
+        } = null,
         group: u64,
         term: u64,
         index: u64,
@@ -1267,7 +1271,19 @@ pub const RaftTableApplyStateMachine = struct {
         var parked: std.atomic.Value(bool) = .init(false);
 
         pub fn run(job: *@This()) !void {
-            if (DataServer.trace_statement_rounds and job.decoded.committed_participant and
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            // Reading the receipt and route takes the same striped store
+            // lock as durable projection. Never borrow that lock from the
+            // consensus driver, even when collecting a completed projection.
+            {
+                var record = try job.projection.statementRouteForEntry(job.alloc, job.group, job.term, job.index, job.bytes);
+                errdefer record.deinit();
+                const decoded = try @import("statement_entry.zig").decode(job.alloc, record.value.target(), job.bytes);
+                job.prepared = .{ .record = record, .decoded = decoded };
+            }
+            const prepared = &job.prepared.?;
+            if (!prepared.decoded.independentStorageApply()) return;
+            if (DataServer.trace_statement_rounds and prepared.decoded.committed_participant and
                 @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_COMMIT") and
                 !parked.swap(true, .acq_rel))
             {
@@ -1280,17 +1296,20 @@ pub const RaftTableApplyStateMachine = struct {
             defer {
                 const elapsed = platform_time.monotonicNs() -| start;
                 if (DataServer.trace_statement_rounds and elapsed >= 100 * std.time.ns_per_ms)
-                    std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d} result={s} end_ns={d}", .{ job.group, job.index, if (job.decoded.committed_participant) "commit" else job.decoded.operation_tag, elapsed / std.time.ns_per_ms, result, start +| elapsed });
+                    std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d} result={s} end_ns={d}", .{ job.group, job.index, if (prepared.decoded.committed_participant) "commit" else prepared.decoded.operation_tag, elapsed / std.time.ns_per_ms, result, start +| elapsed });
             }
-            job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, job.record.value.target(), .{ .term = job.term, .index = job.index }, &job.decoded, terminalFailure) catch |err| {
+            job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, prepared.record.value.target(), .{ .term = job.term, .index = job.index }, &prepared.decoded, terminalFailure) catch |err| {
                 result = @errorName(err);
                 return err;
             };
         }
 
         pub fn deinit(job: *@This()) void {
-            job.decoded.deinit(job.alloc);
-            job.record.deinit();
+            if (job.prepared) |*prepared| {
+                prepared.decoded.deinit(job.alloc);
+                prepared.record.deinit();
+            }
+            job.alloc.free(job.bytes);
         }
     };
     const StorageJob = union(enum) {
@@ -1314,17 +1333,6 @@ pub const RaftTableApplyStateMachine = struct {
                         if (elapsed >= 100 * std.time.ns_per_ms)
                             std.log.warn("ordered projection completion group={d} index={d} elapsed_ms={d}", .{ raw.group, raw.index, elapsed / std.time.ns_per_ms });
                     };
-                    // Test-only delay before entering the store.
-                    if (DataServer.trace_statement_rounds and
-                        @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_PROJECTION") and
-                        std.mem.indexOf(u8, raw.bytes, "\\\"decision\\\":{") != null and
-                        std.mem.indexOf(u8, raw.bytes, "\\\"commit\\\":[") != null and
-                        !StatementJob.parked.swap(true, .acq_rel))
-                    {
-                        std.log.warn("ordered projection parked group={d} index={d}", .{ raw.group, raw.index });
-                        platform_time.sleepNs(10 * std.time.ns_per_s);
-                        std.log.warn("ordered projection resumed group={d} index={d}", .{ raw.group, raw.index });
-                    }
                     try raw.store.applyBatch(raw.group, raw.index, raw.bytes);
                 },
             }
@@ -2395,12 +2403,38 @@ pub const RaftTableApplyStateMachine = struct {
                 } orelse unreachable;
                 defer job.deinit();
                 if (job != .native) return error.ApplyIdentityMismatch;
-                return self.finishStatementEntry(group_id, entry, job.native.record.value.table, &job.native.decoded);
+                const prepared = if (job.native.prepared) |*v| v else return error.ApplyIdentityMismatch;
+                if (!std.mem.eql(u8, job.native.bytes, entry.data)) return error.ApplyIdentityMismatch;
+                const target = prepared.record.value.target();
+                if (!prepared.decoded.independentStorageApply())
+                    return self.applyInlineStatement(owner, group_id, entry, target, &prepared.decoded);
+                return self.finishStatementEntry(group_id, entry, target.table, &prepared.decoded);
+            }
+            if (!self.storage_closing and !@import("statement_route.zig").changesRoute(entry.data)) {
+                if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
+                const bytes = try self.alloc.dupe(u8, entry.data);
+                const start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
+                defer if (DataServer.trace_statement_rounds) {
+                    current_apply.dispatch = platform_time.monotonicNs() -| start;
+                };
+                workers.submit(group_id, entry.term, entry.index, .{ .native = .{
+                    .alloc = self.alloc,
+                    .owner = owner,
+                    .projection = projection,
+                    .bytes = bytes,
+                    .group = group_id,
+                    .term = entry.term,
+                    .index = entry.index,
+                } }) catch |err| {
+                    self.alloc.free(bytes);
+                    if (err == error.ApplyWorkersBusy) return error.RaftApplyWriterUnavailable;
+                    return err;
+                };
+                return error.RaftApplyWriterUnavailable;
             }
         };
         var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
-        var owns_record = true;
-        defer if (owns_record) record.deinit();
+        defer record.deinit();
         const checkpoint_member = switch (driver) {
             .raft => null,
             .quepaxa => |binding| try (binding orelse return error.InvalidTimelineOwner).placementFor(group_id, entry.term, record.value.fence),
@@ -2418,39 +2452,20 @@ pub const RaftTableApplyStateMachine = struct {
             return owner.installStatementAtRaftEntry(self.alloc, &install, member);
         }
         const target = record.value.target();
-        const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         var decoded = try @import("statement_entry.zig").decode(self.alloc, target, entry.data);
-        defer if (owns_record) decoded.deinit(self.alloc);
-        if (can_dispatch and !self.storage_closing and decoded.independentStorageApply()) {
-            if (self.workers) |*workers| {
-                const start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
-                if (DataServer.trace_statement_rounds) current_apply.phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
-                defer if (DataServer.trace_statement_rounds) {
-                    current_apply.dispatch = platform_time.monotonicNs() -| start;
-                };
-                workers.submit(group_id, entry.term, entry.index, .{ .native = .{
-                    .alloc = self.alloc,
-                    .owner = owner,
-                    .record = record,
-                    .decoded = decoded,
-                    .group = group_id,
-                    .term = entry.term,
-                    .index = entry.index,
-                } }) catch |err| switch (err) {
-                    error.ApplyWorkersBusy => return error.RaftApplyWriterUnavailable,
-                    else => return err,
-                };
-                owns_record = false;
-                return error.RaftApplyWriterUnavailable;
-            }
-        }
-        owner.applyDecodedStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, &decoded, terminalFailure) catch |err| {
+        defer decoded.deinit(self.alloc);
+        return self.applyInlineStatement(owner, group_id, entry, target, &decoded);
+    }
+
+    fn applyInlineStatement(self: *RaftTableApplyStateMachine, owner: *antfly.public_api.ProvisionedKernelOwnerSource, group_id: u64, entry: raft_engine.core.Entry, target: @import("statement_entry.zig").Target, decoded: *@import("statement_entry.zig").Owned) !void {
+        const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
+        owner.applyDecodedStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, decoded, terminalFailure) catch |err| {
             if (err != error.IntentConflict) return err;
             self.recordApplyFailure(group_id, entry.index, entry.term, .intent_conflict);
             return;
         };
         if (DataServer.trace_statement_rounds) current_apply.owner = platform_time.monotonicNs() -| owner_start;
-        return self.finishStatementEntry(group_id, entry, target.table, &decoded);
+        return self.finishStatementEntry(group_id, entry, target.table, decoded);
     }
 
     fn finishStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, table: []const u8, decoded: *const @import("statement_entry.zig").Owned) !void {

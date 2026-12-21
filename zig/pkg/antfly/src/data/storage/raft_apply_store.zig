@@ -155,7 +155,17 @@ pub const RaftApplyStore = struct {
     placement_transition_mutex: std.atomic.Mutex = .unlocked,
     batch_shards: [batch_shard_count]BatchShard = @as([batch_shard_count]BatchShard, @splat(.{})),
 
+    test_park_projection: if (builtin.is_test) ?*ProjectionPark else void = if (builtin.is_test) null else {},
+
     const OwnedBatch = AppliedDataBatch;
+    const trace_projection = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+    var parked_projection = std.atomic.Value(bool).init(false);
+    const ProjectionPark = struct {
+        group: u64,
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+    };
+
     const BatchShard = struct {
         mutex: std.Io.Mutex = .init,
         state_changed: std.Io.Condition = .init,
@@ -165,6 +175,13 @@ pub const RaftApplyStore = struct {
         generation_preparations: std.AutoHashMapUnmanaged(u64, void) = .empty,
         active_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
         placement_filter_enabled: bool = false,
+
+        // Any in-flight generation may need one new summary on return.
+        // Every insertion (including a cold load) preserves those slots so
+        // publishing an already durable write never needs an allocation.
+        fn reserveSummary(shard: *BatchShard, alloc: std.mem.Allocator) !void {
+            try shard.batches.ensureUnusedCapacity(alloc, shard.generation_preparations.count() + 1);
+        }
     };
 
     const GroupStore = struct {
@@ -694,7 +711,7 @@ pub const RaftApplyStore = struct {
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
-        if (shard.batches.getPtr(group_id) == null) try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+        if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
         shard.generation_preparations.putAssumeCapacity(group_id, {});
     }
 
@@ -744,7 +761,7 @@ pub const RaftApplyStore = struct {
             if (retained != null) try shard_state_store.verifyRetainedRaftReceipts(&previous.store, snapshot);
         }
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
-        if (shard.batches.getPtr(group_id) == null) try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+        if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
         shard.generation_preparations.putAssumeCapacity(group_id, {});
         return true;
     }
@@ -1357,7 +1374,7 @@ pub const RaftApplyStore = struct {
         // same shard may consume the earlier reservation, so re-establish the
         // capacity contract while exclusively holding the map immediately
         // before the irreversible generation publication.
-        if (shard.batches.getPtr(group_id) == null) try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+        if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
         if (shard.stores.fetchRemove(group_id)) |removed| removed.value.close();
         var transition = try preparation.promote();
         defer transition.deinit();
@@ -1408,7 +1425,7 @@ pub const RaftApplyStore = struct {
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
         if ((try self.ensureLoaded(shard, group_id)) != null) return false;
-        try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+        try shard.reserveSummary(self.alloc);
         const group_store = try self.writableGroupStoreLocked(shard, group_id);
 
         var key_buf: [128]u8 = undefined;
@@ -1477,7 +1494,7 @@ pub const RaftApplyStore = struct {
             try self.waitForGenerationPreparationLocked(shard, group_id);
             if ((try self.ensureLoaded(shard, group_id)) != null) return false;
             try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
-            try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+            try shard.reserveSummary(self.alloc);
             const store = try self.writableGroupStoreLocked(shard, group_id);
             shard.generation_preparations.putAssumeCapacity(group_id, {});
             break :prepare store;
@@ -2620,10 +2637,15 @@ pub const RaftApplyStore = struct {
             return error.ConflictingDataApplyBatch;
         }
 
+        // Own the entire Ready, including all prefixes. Retirement during
+        // I/O must not close and reopen this group between durable writes.
+        try shard.generation_preparations.putNoClobber(self.alloc, group_id, {});
+        defer self.finishGenerationPreparationLocked(shard, group_id);
+
         // A freeze certifies the durable projection through its predecessor.
         // Followers can receive that predecessor in the same Ready, including
         // an acknowledgement or the last split delta. Persist each preceding
-        // prefix under this same group mutex. Its entry identities also make
+        // prefix under this same group reservation. Its entry identities also make
         // replay after a crash between the writes idempotent.
         var start: usize = 0;
         if (row_outcome == null and receipt == null) {
@@ -2679,7 +2701,7 @@ pub const RaftApplyStore = struct {
         } else {
             // Reserve before the durable write so cache publication cannot fail
             // after storage has advanced.
-            try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+            try shard.reserveSummary(self.alloc);
         }
         if (row_outcome != null) {
             const predecessor = if (existing_batch) |batch| batch.last_entry_index else 0;
@@ -2793,7 +2815,32 @@ pub const RaftApplyStore = struct {
             deletes.appendAssumeCapacity(try projectionRootIncarnationKeyAlloc(self.alloc, group_id));
         }
         try shard_state_store.appendOperationEffects(&group_store.store, self.alloc, group_id, metadata.operations, &writes, &deletes);
-        try shard_state_store.putOwnedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
+        // Pin the store, not its cache stripe, during durable I/O. Other
+        // groups can rehash both maps, so only retain the heap-owned store.
+        {
+            const io = self.runtimeIo();
+            shard.mutex.unlock(io);
+            defer shard.mutex.lockUncancelable(io);
+            if (builtin.is_test) if (self.test_park_projection) |park| {
+                if (park.group == group_id) {
+                    park.started.store(true, .release);
+                    while (!park.release.load(.acquire)) platform.time.yieldBriefly();
+                }
+            };
+            // Exercise the actual unlocked I/O boundary, with the group
+            // and all cache reservations held, in traced local tests.
+            if (trace_projection and
+                @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_PROJECTION") and
+                std.mem.indexOf(u8, entries_bytes, "\\\"decision\\\":{") != null and
+                std.mem.indexOf(u8, entries_bytes, "\\\"commit\\\":[") != null and
+                !parked_projection.swap(true, .acq_rel))
+            {
+                std.log.warn("ordered projection parked group={d} index={d}", .{ group_id, commit_index });
+                platform.time.sleepNs(10 * std.time.ns_per_s);
+                std.log.warn("ordered projection resumed group={d} index={d}", .{ group_id, commit_index });
+            }
+            try shard_state_store.putOwnedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
+        }
 
         const summary = AppliedDataBatch{
             .commit_index = commit_index,
@@ -2986,7 +3033,8 @@ pub const RaftApplyStore = struct {
         var summary = try summarizeEntries(self.alloc, encoded[8..]);
         summary.commit_index = commit_index;
         if (summary.last_entry_index == 0 and commit_index > 0) summary.last_entry_index = commit_index;
-        try shard.batches.put(self.alloc, group_id, summary);
+        try shard.reserveSummary(self.alloc);
+        shard.batches.putAssumeCapacity(group_id, summary);
         return shard.batches.getPtr(group_id);
     }
 
@@ -7557,6 +7605,56 @@ test "data raft apply store refuses stale snapshot projection regression" {
     defer shard_state_store.freeSplitState(std.testing.allocator, state);
     try std.testing.expectEqual(shard_mod.SplitPhase.prepare, state.phase);
     try std.testing.expectEqualStrings("doc:m", state.split_key);
+}
+
+test "data raft durable projection does not monopolize a colliding group stripe" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/projection-isolation", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try RaftApplyStore.init(std.heap.smp_allocator, .{ .root_dir = root });
+    defer store.deinit();
+    const first = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=") }});
+    defer a.free(first);
+    const second = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=") }});
+    defer a.free(second);
+    const sibling = 1 + batch_shard_count;
+    try store.writeBatch(sibling, 1, first);
+    for ([_][]const u8{ first, second }, 1..) |bytes_to_write, index| {
+        var park = RaftApplyStore.ProjectionPark{ .group = 1 };
+        store.test_park_projection = &park;
+        const Writer = struct {
+            fn run(owner: *RaftApplyStore, position: u64, bytes: []const u8) anyerror!void {
+                try owner.writeBatch(1, position, bytes);
+            }
+        };
+        var writer = try std.testing.io.concurrent(Writer.run, .{ &store, index, bytes_to_write });
+        var joined = false;
+        defer if (!joined) {
+            park.release.store(true, .release);
+            writer.await(std.testing.io) catch {};
+        };
+        var attempts: usize = 0;
+        while (!park.started.load(.acquire) and attempts < 100_000) : (attempts += 1) platform.time.yieldBriefly();
+        try std.testing.expect(park.started.load(.acquire));
+        // Fail promptly on a regression, before a blocking sibling operation.
+        const stripe = store.batchShard(sibling);
+        try std.testing.expect(stripe.mutex.tryLock());
+        stripe.mutex.unlock(store.runtimeIo());
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, store.writeBatch(1, index, bytes_to_write));
+        if (index == 1) {
+            // Force a cache rehash while the first summary is outstanding.
+            for (2..10) |n| try store.writeBatch(1 + n * batch_shard_count, 1, first);
+        }
+        try store.writeBatch(sibling, 2, second);
+        try std.testing.expectEqual(@as(u64, 2), (try store.latestBatch(sibling)).?.commit_index);
+        park.release.store(true, .release);
+        joined = true;
+        try writer.await(std.testing.io);
+        try std.testing.expectEqual(@as(u64, index), (try store.latestBatch(1)).?.commit_index);
+        try store.writeBatch(1, index, bytes_to_write);
+    }
 }
 
 test "data raft snapshot staging blocks only the target group" {

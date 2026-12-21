@@ -532,6 +532,24 @@ Implementation and qualification are tracked separately.
   scan. The 3,162 materialized reads had p99 1,738 ms and the 146 forced
   scans had p99 8,434 ms. Batch p99 was 3,750 ms. Peak combined RSS was
   1,092,688 KiB and disk use was 425,516 KiB.
+- [x] Run 987 reproduced cache stripe serialization inside durable
+  projection. Run 988 passed 135 storage tests after releasing the stripe
+  during the durable write for existing groups. Build 989 passed 137 steps.
+  The ordered worker now verifies the durable route and decodes entries
+  before collection. Route transitions remain serialized.
+- [x] Runs 990 and 991 on 989 separately parked projection and native
+  application for ten seconds. The sibling read and write finished before
+  release. Run 992 passed both participant losses and the outstanding split.
+- [x] Run 994 passed 135 storage tests and four local checks including
+  first insertion and cache rehash under a blocked write. Hold the group
+  reservation across all durable prefixes of a Ready. A full owner cache
+  must yield to ordered replay without acknowledging an unapplied entry.
+- [x] Run 996 reproduced a synchronous flush after a durable lane
+  refusal under aggregate hard pressure. Run 997 passed 657 LSM tests
+  with 24 skips. An armed retry or active builder owns the work. The
+  foreground performed zero flushes and the worker drained the pending
+  generation after one poll with no further writes. Keep pre-WAL admission
+  and local caps independent of this post-admission handoff.
 - [ ] Repeat with slow physical I/O and exhausted maintenance credits.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
