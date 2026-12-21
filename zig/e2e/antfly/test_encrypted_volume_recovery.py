@@ -349,6 +349,18 @@ def test_lite_portable_restore_widens_for_legacy_document_id(tmp_path, archive_f
         recovery_key = keyring(tmp_path / "archive.json", "archive")
         archive_flags = ("--keyring", recovery_key, "--cipher", "aes256-gcm")
     cli("backup", source, "--out", archive, *archive_flags)
+    if archive_format == "afb":
+        physical = cli(
+            "import",
+            target,
+            "--from",
+            source,
+            "--source-sha256",
+            hashlib.sha256(source.read_bytes()).hexdigest(),
+            check=False,
+        )
+        assert physical.returncode != 0 and b"InvalidArguments" in physical.stderr
+        assert not target.exists()
     source.unlink()
     batch.unlink()
 
@@ -367,12 +379,32 @@ def test_lite_portable_restore_widens_for_legacy_document_id(tmp_path, archive_f
         assert refused.returncode != 0 and not target.exists()
         assert not list(tmp_path.glob(".antfly-lite-restore-*"))
 
+    pin = hashlib.sha256(archive.read_bytes()).hexdigest()
+    for flags in (
+        ("--source-sha256", "0" * 64),
+        ("--source-sha256", pin[:-1]),
+        ("--source-sha256", "g" * 64),
+        ("--source-sha256", pin, "--source-sha256", pin),
+    ):
+        rejected = cli(
+            "restore",
+            archive,
+            "--out",
+            target,
+            *archive_flags,
+            *flags,
+            key=destination_key,
+            check=False,
+        )
+        assert rejected.returncode != 0 and not target.exists()
     restored = cli(
         "restore",
         archive,
         "--out",
         target,
         *archive_flags,
+        "--source-sha256",
+        pin,
         key=destination_key,
         check=False,
     )
@@ -392,6 +424,21 @@ def test_lite_portable_restore_widens_for_legacy_document_id(tmp_path, archive_f
         )
         assert refused.returncode != 0
         assert hashlib.sha256(target.read_bytes()).digest() == before
+    before = hashlib.sha256(target.read_bytes()).digest()
+    rejected = cli(
+        "import",
+        target,
+        "--from",
+        archive,
+        "--replace",
+        *archive_flags,
+        "--source-sha256",
+        "0" * 64,
+        key=destination_key,
+        check=False,
+    )
+    assert rejected.returncode != 0 and b"SourceFileChanged" in rejected.stderr
+    assert hashlib.sha256(target.read_bytes()).digest() == before
     archive.unlink()
     assert not list(tmp_path.glob(".antfly-lite-restore-*"))
     assert cli("status", target, check=False).returncode != 0
@@ -415,9 +462,119 @@ def test_lite_portable_restore_widens_for_legacy_document_id(tmp_path, archive_f
         cli("query", target, "--file", query, key=destination_key).stdout
     )
     assert ranked["responses"][0]["hits"]["hits"][0]["_id"] == document_id
+    changed = "updatedcanary" + secrets.token_hex(24)
+    _update_restored_lite_document(
+        binary, target, destination_key, document_id, changed
+    )
+    _check_restored_terms(
+        binary, target, destination_key, document_id, expected["body"], changed
+    )
     raw = target.read_bytes()
     assert document_id.encode() not in raw
     assert expected["body"].encode() not in raw
+
+    assert changed.encode() not in raw
+
+
+def _update_restored_lite_document(binary, target, ring, document_id, changed):
+    batch = target.parent / "update.json"
+    batch.write_text(
+        json.dumps(
+            {"inserts": {document_id: {"body": changed}}, "sync_level": "full_index"}
+        )
+    )
+    lite_cli(binary, target.parent, "batch", target, "--file", batch, key=ring)
+    batch.unlink()
+
+
+def _check_restored_terms(binary, target, ring, document_id, previous, changed):
+    # A rebuilt copy and the first live write must have distinct versions.
+    query = target.parent / "terms.json"
+    for term, ids in ((previous, []), (changed, [document_id])):
+        query.write_text(json.dumps({"full_text_search": {"query": term}}))
+        result = lite_cli(
+            binary, target.parent, "query", target, "--file", query, key=ring
+        )
+        hits = json.loads(result.stdout)["responses"][0]["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == ids
+    query.unlink()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BASELINE_BIN"), reason="requires a released Lite writer"
+)
+@pytest.mark.e2e_resource("antfly_process")
+def test_released_lite_export_to_pinned_encrypted_file(monkeypatch):
+    writer = resolve_binary_path(os.environ["ANTFLY_BASELINE_BIN"])
+    reader = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    assert not os.path.samefile(writer, reader)
+    with encrypted_disk("released-lite") as (volume, offline):
+        monkeypatch.setenv("TMPDIR", str(volume))
+        source = volume / "legacy.aflite"
+        retained = volume / "retained.afb"
+        previous = volume / "previous.afb"
+        batch = volume / "writes.json"
+        destination = volume / "destination"
+        destination.mkdir()
+        target = destination / "service.aflite"
+        ring = keyring(volume / "file.json", "destination")
+        marker = "releaseproof" + secrets.token_hex(24)
+        changed = "successor" + secrets.token_hex(24)
+
+        def old(*args):
+            return lite_cli(writer, volume, *args)
+
+        def new(*args, check=True):
+            return lite_cli(reader, volume, *args, key=ring, check=check)
+
+        old("init", source)
+        old("export", source, "--out", previous)
+        batch.write_text(json.dumps({"inserts": {"record": {"body": marker}}}))
+        old("batch", source, "--file", batch)
+        old("export", source, "--out", retained)
+        pin = hashlib.sha256(retained.read_bytes()).hexdigest()
+        batch.unlink()
+        source.unlink()
+        new("init", target)
+        before = hashlib.sha256(target.read_bytes()).digest()
+        with offline():
+            assert not volume.is_mount()
+        # An independently valid export from the same writer is still the
+        # wrong generation. Keep the initialized encrypted destination intact.
+        rejected = new(
+            "import", target, "--from", previous, "--source-sha256", pin, check=False
+        )
+        assert rejected.returncode != 0 and b"SourceFileChanged" in rejected.stderr
+        assert hashlib.sha256(target.read_bytes()).digest() == before
+        new("import", target, "--from", retained, "--source-sha256", pin)
+        assert hashlib.sha256(retained.read_bytes()).hexdigest() == pin
+        previous.unlink()
+        retained.unlink()
+        assert not list(destination.glob(".antfly-lite-restore-*"))
+        assert lite_cli(reader, volume, "status", target, check=False).returncode
+
+        def read_back(expected):
+            row = json.loads(
+                new("lookup", target, "--readonly", "--key", "record").stdout
+            )
+            assert row["_source"] == {"body": expected}
+            query = volume / "query.json"
+            query.write_text(json.dumps({"full_text_search": {"query": expected}}))
+            result = json.loads(new("query", target, "--file", query).stdout)
+            assert result["responses"][0]["hits"]["hits"][0]["_id"] == "record"
+            query.unlink()
+            new("check", target)
+
+        read_back(marker)
+        _update_restored_lite_document(reader, target, ring, "record", changed)
+        with offline():
+            assert not volume.is_mount()
+        read_back(changed)
+        _check_restored_terms(reader, target, ring, "record", marker, changed)
+        for path in destination.rglob("*"):
+            if path.is_file():
+                raw = path.read_bytes()
+                assert marker.encode() not in raw and changed.encode() not in raw
 
 
 @pytest.mark.e2e_resource("antfly_process")

@@ -651,14 +651,14 @@ pub fn restore(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterato
 fn restoreWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const source_path = args.next() orelse cli.fatal("backup path is required", .{});
     const options = try parseArchiveOptions(args, .restore);
-    try restoreFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher }, allocator, io, source_path, options.path, options.replace);
+    try restoreFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher, .source_sha256 = options.source_sha256 }, allocator, io, source_path, options.path, options.replace);
 }
 
 fn importBackup(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const options = try parseArchiveOptions(args, .import);
-    importFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher }, allocator, io, options.path, path, options.replace) catch |err| switch (err) {
+    importFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher, .source_sha256 = options.source_sha256 }, allocator, io, options.path, path, options.replace) catch |err| switch (err) {
         error.AfliteImportRequiresReplace => cli.fatal("importing a .aflite snapshot over an existing target requires --replace", .{}),
         error.LiteImportTargetNotEmpty => cli.fatal("target database is not empty; pass --replace to replace it: {s}", .{path}),
         else => return err,
@@ -666,6 +666,7 @@ fn importBackup(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, ar
 }
 
 const RestoreProtection = struct {
+    source_sha256: ?[32]u8 = null,
     file_key: ?FileKeyProvider = null,
     archive_keyring: ?[]const u8 = null,
     cipher: ?antfly.lite.native.FileCipherSuite = null,
@@ -765,7 +766,7 @@ fn publishRestoreFromSourceFileLocked(
     var target_key = try antfly.lite.native.replacementGenerationKey(allocator, io, out_path, protection.file_key);
     defer if (target_key) |*key| key.deinit(allocator);
     if (protection.archive_keyring == null and std.mem.endsWith(u8, source_path, ".aflite")) {
-        if (protection.cipher != null) return error.InvalidArguments;
+        if (protection.cipher != null or protection.source_sha256 != null) return error.InvalidArguments;
         const json = try restoreResultJsonAlloc(allocator, "snapshot", "aflite", out_path);
         defer allocator.free(json);
         const tmp_path = try restoreTempPathAlloc(allocator, out_path);
@@ -807,8 +808,15 @@ fn publishRestoreFromSourceFileLocked(
     const source_stat = try source_file.stat(io);
     if (protection.archive_keyring == null) {
         if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
-        try lite_restore_staging.validateLiteRestoreCompanion(allocator, io, source_path, source_file, source_stat);
-    }
+    } else if (source_stat.size > backup_files.default_input_limit) return error.BackupInputLimitExceeded;
+    try lite_restore_staging.validateLiteRestoreArchive(
+        allocator,
+        io,
+        if (binding == null) source_path else null,
+        source_file,
+        source_stat,
+        protection.source_sha256,
+    );
 
     var page_size = if (target_key) |key| key.page_size else antfly.lite.native.default_page_size;
     while (true) {
@@ -839,13 +847,13 @@ fn publishRestoreFromSourceFileLocked(
             const page_error = if (failure) |err| err == error.PageTooLarge else false;
             if (page_error or lite.backend.native_docstore.?.file.page_payload_overflow.load(.acquire)) {
                 page_size = antfly.lite.native.nextPageSize(page_size) orelse return failure orelse error.PageTooLarge;
-                try checkRestoreSourceUnchanged(io, source_file, source_stat, binding);
+                try checkRestoreSourceUnchanged(io, source_path, source_file, source_stat, binding);
                 continue;
             }
             if (failure) |err| return err;
         }
 
-        try checkRestoreSourceUnchanged(io, source_file, source_stat, binding);
+        try checkRestoreSourceUnchanged(io, source_path, source_file, source_stat, binding);
         try renameFilePath(io, staged.path, out_path);
         try confirmRestorePublicationDurability(io, out_path);
         writeJsonLine(io, json);
@@ -853,9 +861,13 @@ fn publishRestoreFromSourceFileLocked(
     }
 }
 
-fn checkRestoreSourceUnchanged(io: std.Io, file: std.Io.File, original: std.Io.File.Stat, binding: ?@import("../common/backup_generation.zig").Binding) !void {
+fn checkRestoreSourceUnchanged(io: std.Io, source_path: []const u8, file: std.Io.File, original: std.Io.File.Stat, binding: ?@import("../common/backup_generation.zig").Binding) !void {
     if (!@import("../common/backup_generation.zig").localArtifactStatsEqual(try file.stat(io), original)) return error.SourceFileChanged;
-    if (binding) |selection| try selection.check(io, original);
+    if (binding) |selection| {
+        try selection.check(io, original);
+    } else {
+        try @import("../common/backup_generation.zig").verifySourcePath(io, source_path, original);
+    }
 }
 
 fn confirmRestorePublicationDurability(io: std.Io, path: []const u8) !void {
@@ -1347,6 +1359,7 @@ fn parseReadFileFlag(args: *std.process.Args.Iterator) []const u8 {
 }
 
 const ArchiveOptions = struct {
+    source_sha256: ?[32]u8 = null,
     path: []const u8,
     keyring: ?[]const u8,
     replace: bool,
@@ -1360,7 +1373,17 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
     var legacy_staging_dir: ?[]const u8 = null;
     var replace = false;
     var cipher: ?antfly.lite.native.FileCipherSuite = null;
+    var source_sha256: ?[32]u8 = null;
     while (args.next()) |arg| {
+        if (operation != .backup and std.mem.eql(u8, arg, "--source-sha256")) {
+            if (source_sha256 != null) return error.DuplicateArgument;
+            const hex = try nextRequiredArg(args);
+            if (hex.len != 64) return error.InvalidArguments;
+            var digest: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&digest, hex) catch return error.InvalidArguments;
+            source_sha256 = digest;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--replace") and operation != .backup) {
             replace = true;
             continue;
@@ -1383,7 +1406,7 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
         if (field.* != null) return error.DuplicateArgument;
         field.* = args.next() orelse return error.MissingArgument;
     }
-    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .replace = replace, .cipher = cipher };
+    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .replace = replace, .cipher = cipher, .source_sha256 = source_sha256 };
 }
 
 fn parseNameFlag(args: *std.process.Args.Iterator, flag_name: []const u8) []const u8 {
@@ -1587,9 +1610,9 @@ fn printUsage(argv0: []const u8) void {
         \\  encrypt <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm]
         \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE
         \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm]
-        \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--cipher SUITE] [--replace]
+        \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--cipher SUITE] [--source-sha256 HEX] [--replace]
         \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
-        \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--cipher SUITE] [--replace]
+        \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--cipher SUITE] [--source-sha256 HEX] [--replace]
         \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--staging-dir DIR] [--no-wait] [--wait-timeout <seconds>]
         \\  check <db.aflite>
         \\  compact <db.aflite>
@@ -1612,6 +1635,27 @@ test "lite path validation requires aflite extension" {
 test "lite backup path validation requires afb extension" {
     try requireAfbPath("app.afb");
     try std.testing.expectError(error.InvalidArguments, requireAfbPath("app.aflite"));
+}
+
+test "lite restore detects a replaced archive directory even with unchanged open file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const name = "current/seed.afb";
+    try tmp.dir.createDir(io, "current", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "first" });
+    const path = try tmp.dir.realPathFileAlloc(io, name, std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const source = try tmp.dir.openFile(io, name, .{});
+    defer source.close(io);
+    const initial = try source.stat(io);
+    try checkRestoreSourceUnchanged(io, path, source, initial, null);
+
+    try std.Io.Dir.rename(tmp.dir, "current", tmp.dir, "old", io);
+    try tmp.dir.createDir(io, "current", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "other" });
+    try std.testing.expect(@import("../common/backup_generation.zig").localArtifactStatsEqual(try source.stat(io), initial));
+    try std.testing.expectError(error.SourceFileChanged, checkRestoreSourceUnchanged(io, path, source, initial, null));
 }
 
 test "lite restore source validation accepts afb and aflite" {

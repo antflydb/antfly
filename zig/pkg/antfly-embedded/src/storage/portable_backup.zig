@@ -4140,7 +4140,18 @@ fn validateAndImportPortableStagingAfterHeader(
     if (!saw_bundle_manifest) return error.InvalidBackupManifest;
     try opts.cancellation.check();
     try archive.finish(alloc);
+    try reserveRestoreReplayFloor(store, archive.document_row_count);
     return imported_identity;
+}
+
+/// Portable and embedded images omit the replay journal. Versioned text
+/// rebuilds use sequence 1 even at an empty cut. Reserve enough positions
+/// for every restored row so the first mutation sorts after every copy.
+/// A record count is a safe upper bound when staging an embedded image.
+pub fn reserveRestoreReplayFloor(store: *DocStore, rows: u64) !void {
+    if (rows == 0 or !store.sharedReplayLane()) return;
+    const cut = 1 + ((rows - 1) >> @import("persistent.zig").DocVersion.position_bits);
+    try store.ensureReplayNextSequenceAtLeast(cut + 1);
 }
 
 pub fn importPortableFile(alloc: Allocator, store: *DocStore, io: std.Io, file: std.Io.File, file_size: u64) !void {
@@ -4157,6 +4168,7 @@ fn importPortablePrimaryBlocks(alloc: Allocator, store: *DocStore, reader: anyty
         primary_opts.import_derived_indexes = false;
         return try validateAndImportPortableStagingAfterHeader(alloc, store, reader, primary_opts, header);
     }
+    var rows: u64 = 0;
     var imported_identity = false;
 
     while (reader.hasRemaining()) {
@@ -4164,7 +4176,9 @@ fn importPortablePrimaryBlocks(alloc: Allocator, store: *DocStore, reader: anyty
         defer alloc.free(block.payload);
 
         switch (block.block_type) {
-            .document_batch => try importDocumentBatch(alloc, store, block.payload),
+            .document_batch => {
+                rows = try std.math.add(u64, rows, try importDocumentBatch(alloc, store, block.payload));
+            },
             .doc_identity_batch => {
                 try importRawPortableBatch(alloc, store, block.payload, .doc_identity_batch);
                 imported_identity = true;
@@ -4176,6 +4190,7 @@ fn importPortablePrimaryBlocks(alloc: Allocator, store: *DocStore, reader: anyty
             else => {},
         }
     }
+    try reserveRestoreReplayFloor(store, rows);
     return imported_identity;
 }
 
@@ -6326,9 +6341,10 @@ fn validateImportedIdentityNamespace(store: *DocStore, opts: ImportOptions) !voi
     if (!stored.eql(expected)) return error.IdentityNamespaceMismatch;
 }
 
-fn importDocumentBatch(alloc: Allocator, store: *DocStore, payload: []const u8) !void {
+fn importDocumentBatch(alloc: Allocator, store: *DocStore, payload: []const u8) !u64 {
     const reader = try backup_codec.DocumentBatchReader.init(payload);
     try importDocumentRows(alloc, store, reader, reader.remaining, null, &.{});
+    return reader.remaining;
 }
 
 fn importDocumentRows(alloc: Allocator, store: *DocStore, start: backup_codec.DocumentBatchReader, count: usize, index_effects: ?relational_index_records.Staged.Effects, extra: []const KVPair) !void {
@@ -9238,7 +9254,7 @@ test "time series portable restore retains signed TTL source independently of ve
         if (std.mem.eql(u8, case.key, "legacy_positive")) try std.testing.expect(archive_source == null);
         const encoded = try backup_codec.encodeDocumentBatch(a, &.{.{ .key = case.key, .value_flags = 0, .value = "{}", .timestamp_ns = case.version, .ttl_source_ns = archive_source }});
         defer a.free(encoded);
-        try importDocumentBatch(a, &store, encoded);
+        _ = try importDocumentBatch(a, &store, encoded);
         try std.testing.expectEqual(@as(?u64, case.version), try ttl.readTimestamp(&store, a, case.key));
         try std.testing.expectEqual(@as(?i128, case.source), try ttl.readSourceTimestamp(&store, a, case.key));
         try std.testing.expect(try ttl.isDocExpired(&store, a, case.key, .{ .duration_ns = 1_000_000_000 }, 2_000_000_000));

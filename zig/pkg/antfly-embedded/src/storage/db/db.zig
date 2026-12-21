@@ -53100,15 +53100,7 @@ pub const DB = struct {
             try portable_backup.fenceHistoricalContextAudiences(alloc, store, .none, .{})
         else
             try portable_backup.fenceObservedContextAudiences(alloc, store, &producers, .none);
-        // Embedded images omit the replay journal. A versioned text rebuild
-        // uses sequence 1 even at an empty cut, so the first real mutation
-        // must start strictly above it. Reserve enough sequences for every
-        // position in a large rebuild, using staged records as an upper bound
-        // on rows per index without scanning the restored store again.
-        if (store.sharedReplayLane() and record_count != 0) {
-            const cut = 1 + ((record_count - 1) >> persistent_mod.DocVersion.position_bits);
-            try ensureReplayFloor(store, cut + 1);
-        }
+        try portable_backup.reserveRestoreReplayFloor(store, record_count);
     }
 
     fn stageEmbeddedImageBatch(store: *docstore_mod.DocStore, reader: anytype, entries: []const docstore_mod.KVPair) !void {

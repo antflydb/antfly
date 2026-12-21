@@ -1410,17 +1410,28 @@ fn readPortableCompanion(
     return manifest;
 }
 
-/// Detached archives may carry migration state in the companion. Validate it
-/// against the same open descriptor that will populate the unpublished Lite DB.
-pub fn validateLiteRestoreCompanion(alloc: Allocator, io: std.Io, path: []const u8, source: std.Io.File, stat: std.Io.File.Stat) !void {
-    var manifest = try readPortableCompanion(alloc, path, null) orelse return;
-    defer manifest.deinit(alloc);
+/// Check the operator pin and any AFB migration companion in one bounded
+/// pass over the same descriptor that populates the unpublished database.
+/// AFE authenticates its own metadata and has no external companion.
+pub fn validateLiteRestoreArchive(
+    alloc: Allocator,
+    io: std.Io,
+    companion_source: ?[]const u8,
+    source: std.Io.File,
+    stat: std.Io.File.Stat,
+    expected: ?[32]u8,
+) !void {
+    var companion = if (companion_source) |path| try readPortableCompanion(alloc, path, null) else null;
+    defer if (companion) |*manifest| manifest.deinit(alloc);
+    if (companion == null and expected == null) return;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     try backups_api.hashFileContents(io, source, stat, &hash);
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    try backups_api.verifyPortableCompanion(&manifest, stat.size, &std.fmt.bytesToHex(digest, .lower));
-    if (hasActiveMigration(&manifest)) return error.UnsupportedBackupMigrationState;
+    const digest = hash.finalResult();
+    if (expected) |pin| if (!std.mem.eql(u8, &pin, &digest)) return error.SourceFileChanged;
+    if (companion) |*manifest| {
+        try backups_api.verifyPortableCompanion(manifest, stat.size, &std.fmt.bytesToHex(digest, .lower));
+        if (hasActiveMigration(manifest)) return error.UnsupportedBackupMigrationState;
+    }
 }
 
 fn hasActiveMigration(manifest: *const backups_api.TableBackupManifest) bool {

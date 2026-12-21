@@ -4652,6 +4652,10 @@ key establishment and signature policies.
 
 ### Migrate an existing plaintext Lite file
 
+Use `lite encrypt` when the current CLI can open the plaintext file.
+For the v7 layout shipped with v0.3.10, follow the
+[portable export procedure](#migrate-a-released-lite-root-from-a-portable-export).
+
 Quiesce the writer for cutover and keep the source on protected storage.
 Create a sibling generation at an unused path with the destination keyring.
 
@@ -4696,6 +4700,51 @@ package `d97451129e97` opened and updated the converted file. Both
 packages recovered the update from a subsequent physical snapshot.
 Native tests covered maximum-length catalog keys and external values
 across the change in page size.
+
+### Migrate a released Lite root from a portable export
+
+For a single embedded root, stop writes and use the original binary on an
+offline copy. Keep the plaintext file and export on an encrypted volume.
+Record the SHA-256 digest of the completed export in trusted recovery
+inventory before transferring it.
+
+```sh
+/path/to/v0.3.10/antfly lite export /protected/old.aflite --out /protected/root.afb
+shasum -a 256 /protected/root.afb
+```
+
+Set `SOURCE_SHA256` from the trusted inventory. Use the current binary to
+restore directly into a private encrypted generation at a new destination.
+
+```sh
+antfly lite --file-keyring /run/secrets/lite-file.json restore /protected/root.afb \
+  --source-sha256 "$SOURCE_SHA256" --out /data/service.aflite
+antfly lite --file-keyring /run/secrets/lite-file.json check /data/service.aflite
+```
+
+For an initialized empty file, use `import /data/service.aflite --from
+/protected/root.afb --source-sha256 "$SOURCE_SHA256"` with the same file
+keyring. Check lookup and ranked queries after a cold open before cutover.
+Retain the originals according to the recovery policy. This procedure
+covers a root database only. Use the corresponding database backup and
+restore tooling for named tables or multiple owners.
+
+The optional pin covers the exact portable archive bytes, including the
+encrypted envelope for AFE. Supply the AFE archive keyring separately
+with `--keyring`. A digest identifies the selected generation. It provides
+no confidentiality and requires an independently trusted source. Antfly
+checks any AFB migration companion in the same bounded hashing pass and
+rechecks the open file and source path before page-size retries and
+publication. Physical `.aflite` imports reject the portable digest option.
+
+The stripped macOS arm64 Debug CLI `d9dc81afd829` rejected a different
+valid v0.3.10 export without changing the initialized encrypted file.
+It imported the selected export on encrypted APFS and verified the first
+indexed update after remount. Both AFB and AFE also passed the wide-key
+test below with digest checks. Portable restore reserves replay sequences
+for rebuilt text indexes before the first live write. Each test checked
+that the replaced term disappeared and the new term found the updated row
+with `sync_level` set to `full_index`.
 
 The stripped macOS arm64 CLI `09bfc57390b3` recovered the 4,030-byte
 document ID from both AFB and AFE into encrypted 8 KiB Lite files. Offline

@@ -961,8 +961,7 @@ pub const Table = opaque {
             defer file.close(io);
             const stat = try file.stat(io);
             if (stat.size > 16 * 1024 * 1024 * 1024) return error.StreamTooLong;
-            try verifySource(io, file, stat, expected_sha256);
-            try @import("restore_staging.zig").validateLiteRestoreCompanion(a, io, source_path, file, stat);
+            try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, source_path, file, stat, expected_sha256);
             return migrateSource(a, io, null, file, stat, destination, expected_sha256, config, schema, session);
         }
         var source = try db.Connection.open(a, source_path, .query_readonly);
