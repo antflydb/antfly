@@ -96,6 +96,8 @@ The database requests the typed image task `detect` through the [shared reader c
 
 A content-aware reader using `grounding` can produce literal text and generated evidence from one response. The literal projection goes through ordinary quality checks. The versioned `grounded_page_json` field on the unit retains generated blocks, geometry, model attribution, missing regions and recovery candidates. This evidence participates in the unit fingerprint. Consumers can index descriptions separately and must keep generated descriptions out of quotations. Missing coverage can trigger padded recovery crops. Candidate text requires review before replacing primary evidence. Keep existing independent caption producers for applications that require a separate description model.
 
+If a joint response has valid literal blocks and a clearly delimited image with an inverted or empty box, discard the entire invalid image block. Record `rejected_visual`, flag the page for review and mark captioning partial or failed according to the surviving descriptions. Evaluate literal coverage independently. Ambiguous boundaries, invalid literal boxes and malformed visual-only responses still fail.
+
 ### Graph profiling and reference tools
 
 Run the optional inference test with `ANTFLY_PROFILE_DB_MODEL` pointing to the detector graph, `ANTFLY_PROFILE_DB_INPUT` to a contiguous 1×3×512×384 float32 tensor and `ANTFLY_PROFILE_DB_REF` to the corresponding 512×384 float32 reference. Run from zig with `zig build inference-test -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dtest-filter="native detector"`. Check repeated outputs, maximum absolute error and threshold crossings. Use `ANTFLY_GRAPH_OP_PROFILE=1` separately for attribution. Compare warmed graph execution at identical input resolution, thread budgets and load. Report preprocessing and end-to-end time separately.
@@ -173,6 +175,14 @@ deadline. Each read uses at most 1024 output tokens and honors smaller
 limits. The primary and ordinary full-page recovery retain their own
 configured limits. A description or a detector miss alone cannot establish
 complete transcription.
+
+If a contact sheet with at least four numbered photo filenames truncates
+and the band planner finds no safe split, a configured detector can still
+identify labels for review. Require matching detector and render geometry.
+Prioritize uncovered boxes over ambiguous overlaps at confidence 0.8 or
+above. Keep the failure and native transcript, and store suggestions
+separately. Apply the detail limits after planning, including when a page
+retry narrows to a photograph.
 
 ### Restoring legacy PDF page digests
 

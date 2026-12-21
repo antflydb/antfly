@@ -34,6 +34,7 @@ pub const Page = struct {
     detections: []const Detection = &.{},
     reader: []const u8 = "",
     generated: []const document.OcrReaderRegion = &.{},
+    rejected_visual: bool = false,
     missing: []const PixelBox = &.{},
     // Indices into detections, kept for review rather than sent through
     // individual recognition calls without row or column context.
@@ -325,8 +326,12 @@ pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8
     defer decoded.deinit();
     const page = decoded.value;
     if (page.width != w or page.height != h or page.missing.len == 0) return null;
+    return planBoxes(page.missing, w, h, limit);
+}
+
+fn planBoxes(boxes: []const PixelBox, w: u32, h: u32, limit: u8) ?recovery.Plan {
     var result = recovery.Plan{};
-    for (page.missing) |missing| {
+    for (boxes) |missing| {
         if (result.count >= @min(limit, recovery.max_regions)) break;
         const b = @import("ocr_routing.zig").translate(.{ 0, 0, w, h }, missing) orelse return null;
         const pad: u32 = 16;
@@ -339,6 +344,42 @@ pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8
         }
     }
     return if (result.count > 0) result else null;
+}
+
+// A truncated contact sheet has no grounded reader output to reconcile.
+// Only when the whole-page band planner abstains, reuse high-confidence
+// detector boxes unexplained by the retained native spans. These crops
+// contribute review candidates only. Never clear the primary failure.
+pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, detector: []const u8, w: u32, h: u32, limit: u8) !?recovery.Plan {
+    const raw = unit.grounded_page_json orelse return null;
+    if (detector.len == 0 or unit.tables_json != null or (@hasField(document.Unit, "page_review") and unit.page_review != null) or unit.ocr_used or
+        !std.mem.eql(u8, unit.method, "pdf_text") or !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
+        !document.hasNumberedPhotoLabels(unit.text) or unit.text_regions.len == 0 or unit.text_regions.len > 1024 or
+        w != unit.ocr_rendered_width or h != unit.ocr_rendered_height) return null;
+    var decoded = try std.json.parseFromSlice(Page, work, raw, .{});
+    defer decoded.deinit();
+    var page = decoded.value;
+    if (page.version != 1 or page.width != w or page.height != h or !std.mem.eql(u8, page.detector, detector) or
+        page.detections.len > 1024 or page.candidates.len != 0 or page.generated.len != 0 or page.ambiguous_table.len != 0) return null;
+    const meaningful = retainedSpans(unit.*);
+    if (std.mem.indexOfScalar(SpanKind, &meaningful, .table) != null) return null;
+    var boxes: std.ArrayList(PixelBox) = .empty;
+    defer boxes.deinit(work);
+    var ambiguous: std.ArrayList(PixelBox) = .empty;
+    defer ambiguous.deinit(work);
+    for (page.detections) |det| {
+        if (!(det.confidence >= 0.8 and det.confidence <= 1) or pageBox(unit.*, det) == null) continue;
+        switch (coverage(unit.*, det, &meaningful)) {
+            .outside => try boxes.append(work, det.bbox),
+            .ambiguous => try ambiguous.append(work, det.bbox),
+            .matched, .table => {},
+        }
+    }
+    try boxes.appendSlice(work, ambiguous.items);
+    const crops = planBoxes(boxes.items, w, h, limit) orelse return null;
+    page.missing = boxes.items;
+    try save(a, unit, page);
+    return crops;
 }
 
 pub fn addReview(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8) !void {
@@ -433,4 +474,31 @@ test "content aware OCR requires retained cells and aligned rows before clearing
     try reconcile(a, &unit);
     try std.testing.expect(document.hasUncoveredDetection(unit));
     try std.testing.expect((try plan(a, unit, 100, 100, 4)) == null);
+}
+
+test "content aware OCR truncated sheet suggests unrepresented labels without replacing native text" {
+    const a = std.testing.allocator;
+    const label = "one01.jpg two02.jpg three03.jpg four04.jpg";
+    var spans = [_]document.TextRegion{.{ .bbox = .{ 10, 80, 40, 90 }, .span = .{ 0, 9 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .text = @constCast(label), .text_regions = &spans, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .method = @constCast("pdf_text"), .ocr_attempted = true, .extraction_status = @constCast("failed_ocr"), .extraction_warning = @constCast("ReadOutputTruncated") };
+    defer if (unit.grounded_page_json) |raw| a.free(raw);
+    const region = Detection{ .bbox = .{ 10, 10, 40, 20 }, .confidence = 0.91, .text = "", .coordinate_space = "image_pixels_top_left" };
+    var missing = region;
+    missing.bbox = .{ 20, 60, 50, 70 };
+    var weak = region;
+    weak.bbox = .{ 80, 60, 95, 70 };
+    weak.confidence = 0.2;
+    try save(a, &unit, .{ .width = 100, .height = 100, .detector = "det@rev", .detections = &.{ region, weak, missing } });
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@other", 100, 100, 4) == null);
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@rev", 101, 100, 4) == null);
+    unit.text = @constCast("ordinary native page");
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@rev", 100, 100, 4) == null);
+    unit.text = @constCast(label);
+    const crops = (try failedSheetPlan(a, a, &unit, "det@rev", 100, 100, 4)).?;
+    try std.testing.expectEqual(@as(usize, 1), crops.count);
+    try std.testing.expectEqual(@as(u32, 44), crops.boxes[0].top);
+    try addReview(a, a, &unit, crops.boxes[0].rasterBbox(), "label", "alternate");
+    try std.testing.expect(try failedSheetPlan(a, a, &unit, "det@rev", 100, 100, 4) == null);
+    try std.testing.expectEqualStrings(label, unit.text);
+    try std.testing.expect(document.pageQuality(unit).status == .unresolved);
 }

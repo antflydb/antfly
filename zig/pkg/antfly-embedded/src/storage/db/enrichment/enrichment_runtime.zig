@@ -25026,6 +25026,24 @@ const RegionRecoveryOutcome = union(enum) {
     failed: anyerror,
 };
 
+fn detailRecipeAlloc(a: Allocator, config: document_extraction_mod.Config, route: @FieldType(document_extraction_mod.Recovery, "route")) !?[]u8 {
+    if (!config.content_aware or (route != .detected and route != .photo)) return null;
+    return document_extraction_mod.recoveryInvocationConfigAlloc(a, config, true);
+}
+
+test "content aware OCR limits the final photo and detector route only" {
+    const a = std.testing.allocator;
+    var config = document_extraction_mod.Config{ .content_aware = true, .ocr_config_json = "{\"model\":\"primary\",\"max_tokens\":8192}", .ocr_recovery_model = "alternate" };
+    inline for (.{ .quality_retry, .contact_sheet, .regions }) |route| try std.testing.expect(try detailRecipeAlloc(a, config, route) == null);
+    inline for (.{ .detected, .photo }) |route| {
+        const limited = (try detailRecipeAlloc(a, config, route)).?;
+        defer a.free(limited);
+        try std.testing.expectEqualStrings("{\"model\":\"alternate\",\"max_tokens\":1024}", limited);
+    }
+    config.content_aware = false;
+    try std.testing.expect(try detailRecipeAlloc(a, config, .photo) == null);
+}
+
 /// The original render wave has released its leases before recovery starts.
 /// Hold one admitted page, run its bounded crops serially, and commit the
 /// replacement only after the complete set corroborates the retained text.
@@ -25046,8 +25064,7 @@ fn recoverTruncatedPdfPage(
     route: *@FieldType(document_extraction_mod.Recovery, "route"),
 ) !RegionRecoveryOutcome {
     const recovery = @import("ocr_region_recovery.zig");
-    const speculative = config.content_aware and (route.* == .detected or route.* == .photo);
-    const alternate = try document_extraction_mod.recoveryInvocationConfigAlloc(work, config, speculative);
+    const alternate = try document_extraction_mod.recoveryReaderConfigAlloc(work, config);
     defer if (alternate) |owned| work.free(owned);
     const recipe = alternate orelse document_extraction_mod.effectiveOcrConfigJson(config);
     var cancellation: AssetInvocationCancellation = undefined;
@@ -25122,7 +25139,7 @@ fn recoverTruncatedPdfPage(
     const owner = scoped.invocation_context;
     const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
-    const detected = if (route.* == .detected) (try grounded_page.plan(work, unit.*, page.width, page.height, limit)) orelse return .unsupported_geometry else null;
+    var detected: ?recovery.Plan = if (route.* == .detected) (try grounded_page.plan(work, unit.*, page.width, page.height, limit)) orelse return .unsupported_geometry else null;
     const detail = if (route.* == .quality_retry and config.ocr_mode == .auto)
         try recovery.photoDetail(page.bytes, page.width, page.height, stride, owner)
     else
@@ -25153,8 +25170,20 @@ fn recoverTruncatedPdfPage(
         var single_plan = recovery.Plan{ .count = 1, .require_text_per_band = true };
         single_plan.boxes[0] = p.box;
         break :single single_plan;
-    } else form orelse (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return .no_supported_layout;
+    } else form orelse (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse fallback: {
+        if (!config.content_aware or alternate == null or req.producer_type != .reader or
+            !std.mem.eql(u8, extraction_completion.unitFailureCode(unit.extraction_warning orelse ""), "ReadOutputTruncated")) return .no_supported_layout;
+        detected = try grounded_page.failedSheetPlan(alloc, work, unit, config.detector_model, page.width, page.height, limit) orelse return .no_supported_layout;
+        route.* = .detected;
+        break :fallback detected.?;
+    };
     if (detected == null and !full_page and !inspect_photo and !plan.hasReferenceForBands(unit.text)) return .insufficient_band_reference;
+    // Planning can narrow a full-page retry to a photograph or identify
+    // a missing label after the band planner abstains. Apply both limits
+    // to the final route before sizing the invocation or sending a crop.
+    const detail_recipe = try detailRecipeAlloc(work, config, route.*);
+    defer if (detail_recipe) |owned| work.free(owned);
+    if (detail_recipe) |limited| req.config_json = limited;
     req.source_parts_json = window.planned_parts_json[0];
     // Size the reader transport independently of the full planning raster.
     // The crop buffer is charged to work. Its provider borrows the idle
@@ -25171,7 +25200,7 @@ fn recoverTruncatedPdfPage(
     var quad: ?recovery.Quad = null;
     // All speculative crops on one page share one deadline. Keep the
     // owner separate to distinguish caller expiry from this local limit.
-    const detail_deadline = if (speculative) platform_time.monotonicNs() +| 120 * std.time.ns_per_s else null;
+    const detail_deadline = if (detail_recipe != null) platform_time.monotonicNs() +| 120 * std.time.ns_per_s else null;
     var crop_context = scoped.invocation_context;
     if (detail_deadline) |deadline| crop_context.deadline_ns = @min(crop_context.deadline_ns orelse deadline, deadline);
     const crop_producer = scoped.withInvocationContext(crop_context);
@@ -28065,11 +28094,11 @@ fn splitGroundedPage(a: Allocator, unit: *document_extraction_mod.Unit, parsed: 
     defer arena.deinit();
     const scratch = arena.allocator();
     var generated = RuntimeParsedGeneratedUnitText{ .text = try scratch.dupe(u8, parsed.text) };
-    try visual.filter(scratch, &generated, frame, false, &.{});
-    try visual.literal(a, parsed, frame);
+    const rejected_visual = try visual.split(a, scratch, parsed, &generated, frame);
     var page = if (unit.grounded_page_json) |raw| try std.json.parseFromSliceLeaky(grounded_page.Page, scratch, raw, .{}) else grounded_page.Page{ .width = unit.ocr_rendered_width.?, .height = unit.ocr_rendered_height.? };
     page.reader = model;
     page.generated = generated.regions;
+    page.rejected_visual = rejected_visual;
     if (ocr_routing.cropBox(unit.ocr_trigger_reasons)) |crop| {
         for (generated.regions) |*region| region.bbox = ocr_routing.translate(crop, region.bbox) orelse return error.InvalidVisualDescription;
     }
@@ -59520,6 +59549,43 @@ test "content aware OCR visual description region selection rebuilds UTF-8 offse
     try std.testing.expectEqual(@as(usize, 1), unit.text_regions.len);
     try std.testing.expectEqual(@as(u32, 0), unit.text_regions[0].span[0]);
     try std.testing.expectEqual(unit.text.len, unit.text_regions[0].span[1]);
+}
+
+test "content aware OCR isolates invalid image geometry without accepting missing text" {
+    const a = std.testing.allocator;
+    const visual = @import("visual_descriptions.zig");
+    var unit = document_extraction_mod.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .text = &.{}, .method = @constCast("ocr_text"), .page_number = 1, .ocr_rendered_width = 500, .ocr_rendered_height = 1000, .ocr_attempted = true, .extraction_status = @constCast("completed") };
+    defer if (unit.grounded_page_json) |raw| a.free(raw);
+    const label = "![title](0,0,500,100) Inventory";
+    const inverted = "![image](10,827,635,806) Unsupported description";
+    const response = label ++ "\n" ++ inverted ++ "\n![image](0,150,900,750) Wooden shelf\n![footer](0,900,900,980) Archive";
+    var parsed = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, response) };
+    defer parsed.deinit(a);
+    try std.testing.expectError(error.InvalidVisualDescription, visual.literal(a, &parsed, unit));
+    try std.testing.expectError(error.InvalidVisualDescription, visual.filter(a, &parsed, unit, false, &.{}));
+    try splitGroundedPage(a, &unit, &parsed, unit, "reader");
+    try std.testing.expectEqualStrings("Inventory\nArchive", parsed.text);
+    const raw = unit.grounded_page_json.?;
+    try std.testing.expect(std.mem.indexOf(u8, raw, "Unsupported description") == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "Wooden shelf") != null);
+    const tasks = document_extraction_mod.pageTasks(unit).?;
+    try std.testing.expect(tasks.captioning == .partial and tasks.ocr == .completed);
+    try std.testing.expect(document_extraction_mod.pageQuality(unit).status == .needs_review);
+    var single = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, label ++ "\n" ++ inverted) };
+    defer single.deinit(a);
+    try splitGroundedPage(a, &unit, &single, unit, "reader");
+    try std.testing.expect(document_extraction_mod.pageTasks(unit).?.captioning == .failed);
+    for ([_][]const u8{
+        inverted,
+        label ++ "\n![text](50,200,800,200) Lost",
+        label ++ "\n![image](0,0,500,1001) Off-page",
+        label ++ "\n![image](0,10,500,0) Bad ![text](0,0,20,30) Ambiguous",
+    }) |bad| {
+        var invalid = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, bad) };
+        defer invalid.deinit(a);
+        try std.testing.expectError(error.InvalidVisualDescription, splitGroundedPage(a, &unit, &invalid, unit, "reader"));
+        try std.testing.expectEqualStrings(bad, invalid.text);
+    }
 }
 
 test "content aware OCR splits a grounded page into independent literal and visual evidence" {

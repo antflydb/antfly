@@ -1588,6 +1588,10 @@ fn nextContactToken(input: *[]const u8) ?[]const u8 {
     return s[0..end];
 }
 
+pub fn hasNumberedPhotoLabels(text: []const u8) bool {
+    return contactCounts(text).labels >= 4;
+}
+
 fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
     var rest = text;
     var images: usize = 0;
@@ -1648,7 +1652,10 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     }
     const native: PageTasks.Status = if (unit.native_text_diagnostics) |d| (if (d.extraction_complete and !d.actual_text_incomplete) .completed else .partial) else .unknown;
     const literal = std.mem.eql(u8, unit.method, "pdf_text") and hasMeaningfulOcrContent(unit.text);
-    const captions: ?PageTasks.Status = if (unit.grounded_page_json) |raw| if (std.mem.indexOf(u8, raw, "\"generated\":[{") != null) .completed else null else null;
+    const described = std.mem.indexOf(u8, unit.grounded_page_json orelse "", "\"generated\":[{") != null;
+    const captions: ?PageTasks.Status = if (hasRejectedVisual(unit))
+        (if (described) .partial else .failed)
+    else if (described) .completed else null;
     return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
 }
 
@@ -1664,6 +1671,10 @@ test "PDF evidence tasks preserve independent literal and generated coverage" {
     unit.method = @constCast("visual_skipped");
     unit.extraction_status = null;
     try std.testing.expect(pageTasks(unit).?.captioning == .not_applicable);
+}
+
+fn hasRejectedVisual(u: Unit) bool {
+    return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"rejected_visual\":true") != null;
 }
 
 fn incompleteTranscript(u: Unit) bool {
@@ -1707,7 +1718,10 @@ pub fn pageQuality(u: Unit) PageQuality {
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     const literal = literalQuality(u, status);
-    if (!hasUncoveredDetection(u)) return literal;
+    if (!hasUncoveredDetection(u)) {
+        if (literal.status != .needs_review and hasRejectedVisual(u)) return .{ .status = .needs_review, .reasons = &.{"invalid_visual_geometry"} };
+        return literal;
+    }
     if (literal.reasons.len != 0) {
         if (std.mem.eql(u8, literal.reasons[0], "uncovered_text_regions")) return literal;
         inline for (.{ "footer_only", "identifier_unverified", "redaction_marker", "table_fragment", "low_confidence", "garbled_text", "no_text" }) |reason| {
