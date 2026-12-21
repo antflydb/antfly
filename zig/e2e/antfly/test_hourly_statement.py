@@ -1571,7 +1571,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1",
+    os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1"
+    and os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") != "1",
     reason="requires the traced local migration binary and ordered storage",
 )
 def test_ordered_storage_managed_isolation(stateful_api):
@@ -1581,6 +1582,12 @@ def test_ordered_storage_managed_isolation(stateful_api):
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     enroll_local_owner(api)
+    stage = (
+        b"projection"
+        if os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") == "1"
+        else b"commit"
+    )
+    resumed = b"ordered " + stage + b" resumed"
     parked, sibling = "hourly_parked", "hourly_sibling"
     query = {
         "count": True,
@@ -1650,7 +1657,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
         evidence = b""
         while not (
             hold := re.search(
-                rb"ordered commit parked group=(\d+) index=(\d+)\b", evidence
+                b"ordered " + stage + rb" parked group=(\d+) index=(\d+)\b", evidence
             )
         ):
             if pending.done():
@@ -1682,10 +1689,10 @@ def test_ordered_storage_managed_isolation(stateful_api):
             check_outcome(pending.result(), released=False)
         evidence += trace.read()
         assert time.monotonic() - started < 10
-        assert b"ordered commit resumed" not in evidence
+        assert resumed not in evidence
         response = pending.result(timeout=40)
         deadline = time.monotonic() + 30
-        while b"ordered commit resumed" not in evidence:
+        while resumed not in evidence:
             assert time.monotonic() < deadline
             evidence += trace.read()
             time.sleep(0.01)

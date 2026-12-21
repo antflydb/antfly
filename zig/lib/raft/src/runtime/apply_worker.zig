@@ -306,6 +306,16 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
             return error.ApplyWorkersBusy;
         }
 
+        /// Driver-only inspection of the completed stage. The returned
+        /// borrow expires at take or teardown. Never inspect a running job.
+        pub fn completedJob(self: *const Self, group: u64) ?*const Job {
+            for (self.slots) |item| {
+                const slot = item orelse continue;
+                if (slot.group == group and slot.done.load(.acquire)) return &slot.job;
+            }
+            return null;
+        }
+
         /// A completed job is still a retirement fence until collected.
         /// The same group id cannot be reused during that interval.
         pub fn take(self: *Self, group: u64, term: u64, index: u64) !?Job {

@@ -346,6 +346,10 @@ pub const StateMachine = struct {
             committed_entries: []const core.Entry,
             read_states: []const core.ReadState,
         ) anyerror!void,
+        /// An ordered delegate may stage the durable projection before
+        /// native application. False selects the ordinary builder. A deferred
+        /// task retains the same Ready until collection or retirement.
+        stage_projection: ?*const fn (*anyopaque, *anyopaque, core.types.GroupId, []const core.Entry) anyerror!bool = null,
         /// Optional entry-ordered apply when the delegate also owns a
         /// projection that needs the primary command's result.
         apply_ready_with_projection: ?*const fn (

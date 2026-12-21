@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Raft run 968 returned 2,608 exact reads across 600 rotations. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Run 968 passed. Run 974 had four public admission timeouts despite zero read-index timeouts. | Resolve fence delays and requalify before activation. |
-| Bounded readers with writer progress | All 624 decisions retired. Up to 11 commits finished during a scan in 968. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Raft run 984 returned 3,308 exact reads across 600 rotations. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Run 984 passed after moving raw projection off the driver. Runs 974 and 979 failed before the change. | Resolve fence delays and requalify before activation. |
+| Bounded readers with writer progress | All 624 decisions retired. Up to seven commits finished during a scan in 984. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -506,8 +506,36 @@ Implementation and qualification are tracked separately.
   incarnation or configuration. This does not certify leadership.
 - [ ] Prove QuePaxa baseline discovery, exact prefix admission and
   quorum-confirmed recovery before enabling automatic activation.
-- [ ] Exercise forced scans under sustained pressure and compare equivalent
-  runs without verbose tracing. Retain the internal deadline gate.
+- [x] Build 977 passed all 137 steps. Run 978 without verbose storage
+  tracing passed all 3,289 reads (3,163 accelerated and 126 forced)
+  over 600 batches. No internal waits, up to nine commits during a scan,
+  624 retired decisions, peak RSS 1,521,808 KiB. Materialized p99 was
+  1,656 ms, forced p99 9,545 ms and batch p99 2,582 ms.
+- [ ] Traced repeat 979 failed around batch 202 with one HTTP 503,
+  three 504s, a read-index timeout before submission and an uncertain
+  apply. Of 3,459 reads, 3,311 materialized and 144 exact scans succeeded.
+  All decisions retired. Apply drain held the driver for 3,481 ms while
+  durable writes took seconds. The earlier pass cannot clear this gate.
+- [x] Build 980 passed 137 steps including 30 admission, eight apply
+  and 14 mounted QuePaxa tests. On qualifying Raft WAL owners the
+  ordered pool now stages ordinary statement projections before native
+  application. A slot fences retirement through collection. Route
+  transitions, mixed batches, snapshots and source controls retain
+  their existing execution paths. QuePaxa uses its own peer checkpoint.
+- [x] Runs 981 and 982 independently parked raw projection and native
+  commit for ten seconds. An unrelated table completed a write and a
+  consistent read before release. All delayed rows were verified after
+  release. Run 983 passed all three participant loss and split tests.
+- [x] Traced run 984 on build 980 passed 3,308 reads over 600 rotations
+  on 16 shards and 120,000 rows. All 624 decisions retired, with zero
+  internal waits or public errors. Seven commits completed during one
+  scan. The 3,162 materialized reads had p99 1,738 ms and the 146 forced
+  scans had p99 8,434 ms. Batch p99 was 3,750 ms. Peak combined RSS was
+  1,092,688 KiB and disk use was 425,516 KiB.
+- [ ] Repeat with slow physical I/O and exhausted maintenance credits.
+  Run 984 sampled one 104 ms raw projection above the logging threshold.
+  It did not reproduce the multi-second I/O delay, so the earlier failures
+  remain relevant. Keep both public and internal deadline gates.
 - [x] Run 976 passed 657 LSM tests plus the native FD test, 24 skips
   and no reported leaks. Ordered rotation reserves the queue slots and
   one header before WAL append. Injected allocation failure leaves no

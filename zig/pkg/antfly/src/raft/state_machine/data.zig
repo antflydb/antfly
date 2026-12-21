@@ -95,7 +95,17 @@ pub const DataStateMachine = struct {
         // job proves that its raw projection already succeeded. In particular
         // do not re-encode or re-apply an entire multi-entry batch per job.
         const resuming = if (self.delegate) |delegate| delegate.applyProgress(group_id) == .ready else false;
-        if (!resuming and !apply_owned_projection and committed_entries.len > 0) {
+        // Collect a completed projection before entering the native stage.
+        // A ready native job is also evidence of prior projection success.
+        const staged = staged: {
+            if (snapshot != null or apply_owned_projection or committed_entries.len == 0) break :staged false;
+            const delegate = self.delegate orelse break :staged false;
+            const stage = delegate.vtable.stage_projection orelse break :staged false;
+            const builder = self.snapshot_builder orelse break :staged false;
+            break :staged stage(delegate.ptr, builder.ptr, group_id, committed_entries) catch |err|
+                return normalizeDurableProjectionApplyError(err);
+        };
+        if (!staged and !resuming and !apply_owned_projection and committed_entries.len > 0) {
             if (self.snapshot_builder) |snapshot_builder| {
                 const payload = try mod.encodeCommittedEntries(self.alloc, committed_entries);
                 defer self.alloc.free(payload);

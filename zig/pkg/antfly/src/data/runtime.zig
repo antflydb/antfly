@@ -1293,7 +1293,90 @@ pub const RaftTableApplyStateMachine = struct {
             job.record.deinit();
         }
     };
-    const Workers = raft_engine.runtime.apply_worker.OrderedStorage(StatementJob, 4);
+    const StorageJob = union(enum) {
+        native: StatementJob,
+        projection: struct {
+            alloc: std.mem.Allocator,
+            store: *DataRaftApplyStore,
+            group: u64,
+            index: u64,
+            bytes: []u8,
+        },
+
+        pub fn run(job: *@This()) !void {
+            switch (job.*) {
+                .native => |*native| try native.run(),
+                .projection => |raw| {
+                    if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+                    const start = platform_time.monotonicNs();
+                    defer if (DataServer.trace_statement_rounds) {
+                        const elapsed = platform_time.monotonicNs() -| start;
+                        if (elapsed >= 100 * std.time.ns_per_ms)
+                            std.log.warn("ordered projection completion group={d} index={d} elapsed_ms={d}", .{ raw.group, raw.index, elapsed / std.time.ns_per_ms });
+                    };
+                    // Test-only delay before entering the store.
+                    if (DataServer.trace_statement_rounds and
+                        @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_PROJECTION") and
+                        std.mem.indexOf(u8, raw.bytes, "\\\"decision\\\":{") != null and
+                        std.mem.indexOf(u8, raw.bytes, "\\\"commit\\\":[") != null and
+                        !StatementJob.parked.swap(true, .acq_rel))
+                    {
+                        std.log.warn("ordered projection parked group={d} index={d}", .{ raw.group, raw.index });
+                        platform_time.sleepNs(10 * std.time.ns_per_s);
+                        std.log.warn("ordered projection resumed group={d} index={d}", .{ raw.group, raw.index });
+                    }
+                    try raw.store.applyBatch(raw.group, raw.index, raw.bytes);
+                },
+            }
+        }
+
+        pub fn deinit(job: *@This()) void {
+            switch (job.*) {
+                .native => |*native| native.deinit(),
+                .projection => |raw| raw.alloc.free(raw.bytes),
+            }
+        }
+    };
+    const Workers = raft_engine.runtime.apply_worker.OrderedStorage(StorageJob, 4);
+
+    fn stageProjection(ptr: *anyopaque, builder: *anyopaque, group: u64, entries: []const raft_engine.core.Entry) !bool {
+        if (comptime !linked_storage) return false;
+        const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
+        const workers = if (self.workers) |*pool| pool else return false;
+        const store = self.topology_apply_store orelse return false;
+        if (builder != @as(*anyopaque, @ptrCast(store)) or entries.len == 0) return false;
+        const last = entries[entries.len - 1];
+        if (workers.completedJob(group)) |pending| {
+            if (pending.* == .native) return true;
+            var job = (try workers.take(group, last.term, last.index)) orelse unreachable;
+            defer job.deinit();
+            return true;
+        }
+        if (workers.progress(group) != .idle or self.storage_closing or
+            std.mem.indexOfScalar(u64, self.retiring_storage, group) != null) return error.RaftApplyWriterUnavailable;
+        // Keep route changes, snapshots, source controls and mixed batches
+        // on their existing entry-ordered paths. The raw store is borrowed
+        // for the same lifetime as the native job's owner.
+        for (entries) |entry| {
+            if (entry.entry_type != .normal or !@import("statement_entry.zig").looksLikeEntry(entry.data) or
+                @import("statement_entry.zig").sourceControl(entry.data) or @import("statement_entry.zig").sealAction(entry.data) != null or
+                @import("statement_route.zig").changesRoute(entry.data)) return false;
+        }
+        if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
+        const payload = try @import("../replication/application.zig").encodeCommittedEntries(self.alloc, entries);
+        workers.submit(group, last.term, last.index, .{ .projection = .{
+            .alloc = self.alloc,
+            .store = store,
+            .group = group,
+            .index = last.index,
+            .bytes = payload,
+        } }) catch |err| {
+            self.alloc.free(payload);
+            if (err == error.ApplyWorkersBusy) return error.RaftApplyWriterUnavailable;
+            return err;
+        };
+        return error.RaftApplyWriterUnavailable;
+    }
 
     fn terminalFailure(err: anyerror, batch: antfly.db.types.BatchRequest) bool {
         return ExpectedApplyFailure.forRequest(err, batch) != null;
@@ -2311,7 +2394,8 @@ pub const RaftTableApplyStateMachine = struct {
                     else => return err,
                 } orelse unreachable;
                 defer job.deinit();
-                return self.finishStatementEntry(group_id, entry, job.record.value.table, &job.decoded);
+                if (job != .native) return error.ApplyIdentityMismatch;
+                return self.finishStatementEntry(group_id, entry, job.native.record.value.table, &job.native.decoded);
             }
         };
         var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
@@ -2344,7 +2428,7 @@ pub const RaftTableApplyStateMachine = struct {
                 defer if (DataServer.trace_statement_rounds) {
                     current_apply.dispatch = platform_time.monotonicNs() -| start;
                 };
-                workers.submit(group_id, entry.term, entry.index, .{
+                workers.submit(group_id, entry.term, entry.index, .{ .native = .{
                     .alloc = self.alloc,
                     .owner = owner,
                     .record = record,
@@ -2352,7 +2436,7 @@ pub const RaftTableApplyStateMachine = struct {
                     .group = group_id,
                     .term = entry.term,
                     .index = entry.index,
-                }) catch |err| switch (err) {
+                } }) catch |err| switch (err) {
                     error.ApplyWorkersBusy => return error.RaftApplyWriterUnavailable,
                     else => return err,
                 };
@@ -3054,6 +3138,7 @@ pub const RaftTableApplyStateMachine = struct {
             .vtable = comptime &.{
                 .apply_ready = applyCallback(driver, false),
                 .apply_ready_with_projection = applyCallback(driver, true),
+                .stage_projection = if (driver == .raft) stageProjection else null,
                 .apply_progress = if (driver == .raft) applyProgress else null,
                 .is_apply_retryable = isApplyRetryable,
                 .retire_group = if (driver == .mounted) CheckpointBinding.retire else retireGroup,
@@ -14192,7 +14277,11 @@ pub const DataServer = struct {
         // Recovery jobs borrow the Raft host through their ownership proof.
         // Drain them before destroying Raft, not merely before destroying the
         // apply state that owns the write source.
-        if (self.data_raft_apply) |apply_sm| apply_sm.write_source.quiesce();
+        if (self.data_raft_apply) |apply_sm| {
+            apply_sm.write_source.quiesce();
+            // Jobs borrow the projection store owned by the stopped host.
+            apply_sm.drainStorage();
+        }
         if (self.data_raft) |raft| {
             raft.deinit();
             self.alloc.destroy(raft);
