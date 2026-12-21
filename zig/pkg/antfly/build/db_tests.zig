@@ -199,6 +199,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db paused dense repair resumes its durable candidate after restart",
             "db dense repair durably yields and resumes",
             "db full text repair yields resumes after reopen",
+            "db cooperative text repair",
             "index repair resumes promptly only for runnable material progress",
             "storage owner reports a resumable full text repair page",
             "storage owner reports targeted text replay",

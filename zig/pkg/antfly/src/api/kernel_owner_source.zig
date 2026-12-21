@@ -211,12 +211,22 @@ test "cold serving document lookups join recovery without enlisting maintenance"
 }
 
 test "query joins cold owner recovery while staged configuration admits an acknowledged batch" {
+    try runColdOwnerBatch(.staged);
+}
+
+test "query joins cold owner recovery before a public document batch past the transition timeout" {
+    try runColdOwnerBatch(.foreground);
+}
+
+const ColdBatchScenario = enum { staged, foreground };
+
+fn runColdOwnerBatch(comptime scenario: ColdBatchScenario) !void {
     // Cold dense opens use a 32 MiB Debug stack in the embedded runtime.
     // Mach-O linked test executables can inherit a smaller main-thread stack.
     if (@import("builtin").os.tag == .macos and @import("builtin").mode == .debug) {
         const Worker = struct {
             fn run(result: *anyerror!void) void {
-                result.* = exerciseStagedColdOwnerBatch();
+                result.* = exerciseStagedColdOwnerBatch(scenario);
             }
         };
         var result: anyerror!void = undefined;
@@ -224,10 +234,10 @@ test "query joins cold owner recovery while staged configuration admits an ackno
         worker.join();
         return result;
     }
-    try exerciseStagedColdOwnerBatch();
+    try exerciseStagedColdOwnerBatch(scenario);
 }
 
-fn exerciseStagedColdOwnerBatch() !void {
+fn exerciseStagedColdOwnerBatch(comptime scenario: ColdBatchScenario) !void {
     const Source = ProvisionedKernelOwnerSource;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -299,7 +309,12 @@ fn exerciseStagedColdOwnerBatch() !void {
         }
         fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
         fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
-            return error.UnexpectedCatalogCall;
+            if (scenario != .foreground) return error.UnexpectedCatalogCall;
+            var snapshot = try table_catalog.emptyCatalogSource().adminSnapshot();
+            snapshot.status.metadata_group_id = 11;
+            snapshot.tables = @constCast(&tables);
+            snapshot.ranges = @constCast(&ranges);
+            return snapshot;
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
         fn beginColdOpen(ptr: *anyopaque) bool {
@@ -382,6 +397,7 @@ fn exerciseStagedColdOwnerBatch() !void {
         defer owner.deinit();
         f.source = &owner;
         const src = owner.pairedWriteSource();
+        if (scenario == .foreground) return exerciseForegroundColdBatch(&owner, root, catalog);
         defer f.releaseReader();
         owner.test_apply_control_hooks = .{ .ptr = &f, .before_close = Fixture.beforeClose, .entered_inspection = &f.entered_inspection };
         for ([_]bool{ true, false, true }) |change| {
@@ -512,6 +528,86 @@ fn expectDenseCatchUp(owner: *ProvisionedKernelOwnerSource) !void {
         try std.testing.expect(field == .string);
         try std.testing.expectEqualStrings(title, field.string);
     }
+}
+
+fn exerciseForegroundColdBatch(owner: *ProvisionedKernelOwnerSource, root: []const u8, catalog: table_catalog.CatalogSource) !void {
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        opens: std.atomic.Value(usize) = .init(0),
+        result: anyerror!void = undefined,
+
+        fn cancelOnceSubscribed(ptr: *const anyopaque) bool {
+            const source: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(@constCast(ptr)));
+            return source.cold_open.hasPendingRechecks();
+        }
+
+        fn expireOnceSubscribed(ptr: *const anyopaque) !void {
+            if (cancelOnceSubscribed(ptr)) return error.DeadlineExceeded;
+        }
+
+        fn pause(ptr: *anyopaque, group: u64) void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(group == 2);
+            _ = gate.opens.fetchAdd(1, .monotonic);
+            gate.entered.set(std.testing.io);
+            gate.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(6) } }) catch {};
+        }
+
+        fn open(gate: *@This(), source: *ProvisionedKernelOwnerSource) void {
+            var lease = source.acquireWithControls(2, "docs", .forQuery(.{})) catch |err| {
+                gate.result = err;
+                return;
+            };
+            lease.deinit();
+            gate.result = {};
+        }
+    };
+    const a = std.testing.allocator;
+    var router = table_writes.ProvisionedTableWriteSource.init(root, catalog);
+    defer router.deinit();
+    router.local_write_source = owner.pairedWriteSource();
+    var gate: Gate = .{};
+    owner.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Gate.pause };
+    defer owner.test_apply_control_hooks = null;
+    {
+        const opener = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Gate.open, .{ &gate, owner });
+        defer {
+            gate.release.set(std.testing.io);
+            opener.join();
+        }
+        try gate.entered.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        // Cancel only once the writer has registered its wait. It must release
+        // its claim and leave the database untouched for the next request.
+        try std.testing.expectError(error.Canceled, router.source().commitBatchWithCancellation(a, &.{.{
+            .table_name = "docs",
+            .writes = &.{.{ .key = "cancelled", .value = "{\"title\":\"discard\"}" }},
+        }}, .write, .{ .ptr = owner, .is_cancelled_fn = Gate.cancelOnceSubscribed }));
+        try std.testing.expect(!owner.cold_open.hasPendingRechecks());
+        try std.testing.expectError(error.DeadlineExceeded, router.source().commitBatchWithCancellation(a, &.{.{
+            .table_name = "docs",
+            .writes = &.{.{ .key = "cancelled", .value = "{\"title\":\"expired\"}" }},
+        }}, .write, .{ .ptr = owner, .check_fn = Gate.expireOnceSubscribed }));
+        try std.testing.expect(!owner.cold_open.hasPendingRechecks());
+        const outcome = (try router.source().commitBatchWithCancellation(a, &.{.{
+            .table_name = "docs",
+            .writes = &.{.{ .key = "during-open", .value = "{\"title\":\"joined\",\"_embeddings\":{\"dense\":[1,0]}}" }},
+        }}, .write, .none)) orelse return error.MissingTable;
+        try std.testing.expect(outcome == .committed);
+    }
+    try gate.result;
+    try std.testing.expectEqual(1, gate.opens.load(.acquire));
+    try std.testing.expect(!owner.cold_open.hasPendingRechecks());
+    if (try ProvisionedKernelOwnerSource.lookupGroupLocal(owner, a, 2, "docs", "cancelled", .{ .include_all_fields = true }, .stale)) |hit| {
+        var unexpected = hit;
+        defer unexpected.deinit(a);
+        return error.UnexpectedDocument;
+    }
+    var lease = try owner.acquire(2, "docs");
+    defer lease.deinit();
+    var response = try lease.owner().lookupJson("docs", "{\"key\":\"during-open\",\"include_all_fields\":true}");
+    defer response.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, response.bytes(), "\"joined\"") != null);
 }
 
 test "query joins cold owner recovery and reads its acknowledged document before dense open returns" {
@@ -698,7 +794,8 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
             // forget demand after both read modes have served the real primary.
             Source.lock(&reader.mutex.state);
             defer reader.mutex.unlock();
-            const opening = reader.mutex.reservations.forGroup(2).?.lookup.?;
+            const slot = reader.mutex.reservations.forGroup(2) orelse return error.OpeningOwnerReleasedEarly;
+            const opening = slot.lookup orelse return error.MissingPrimaryReader;
             try std.testing.expect(opening.resident_requested);
             if (handoff == .discard) opening.resident_requested = false;
         }
@@ -806,6 +903,25 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
         var unexpected = hit;
         defer unexpected.deinit(a);
         return error.UnexpectedDocument;
+    }
+    // Keep the filter field out of the projection. An opening primary must
+    // apply credentials to the full row, even if a later request changes the filter.
+    {
+        var options: db_types.LookupOptions = .{
+            .fields = &.{"title"},
+            .include_all_fields = false,
+            .credential_filter_json = "{\"term\":{\"tenant\":\"east\"}}",
+            .execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+        };
+        var visible = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", options, .stale)) orelse return error.MissingAcknowledgedDocument;
+        defer visible.deinit(a);
+        try std.testing.expectEqualStrings("{\"title\":\"ack\"}", visible.json);
+        options.credential_filter_json = "{\"term\":{\"tenant\":\"west\"}}";
+        if (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", options, .stale)) |hit| {
+            var unauthorized = hit;
+            defer unauthorized.deinit(a);
+            return error.UnexpectedDocument;
+        }
     }
     // Exercise the status cache miss while recovery still owns the slot.
     // The observer must yield to the opening-group report before the watchdog.
@@ -1100,6 +1216,13 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
         },
     };
     try std.testing.expectError(error.SqlRelationOwnerUnavailable, source.validateNativeRoute(native_route));
+    // Expired route admission must stop a document batch before owner access.
+    var expired = native_route;
+    expired.admission_deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, Source.batchGroupLocalRouted(&source, std.testing.allocator, 1, "docs", .{
+        .writes = &.{.{ .key = "expired", .value = "{}" }},
+        .sync_level = .write,
+    }, expired));
     // The inspection still excludes the warm query during configuration.
     // It can publish completion and downgrade its pin before the other
     // shard's physical open returns. Release the inspection after querying.
@@ -2810,6 +2933,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .vtable = &.{
                 .batch = unsupportedTopLevelBatch,
                 .concurrent_document_batches = concurrentDocumentBatches,
+                .foreground_document_batch = foregroundDocumentBatch,
                 .batch_group_local = batchGroupLocal,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .replicated_batch_group_local = replicatedBatchGroupLocal,
@@ -7121,9 +7245,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     const ReadControls = struct {
         trace_query_id: ?u64 = null,
         startup_shared_open: bool = false,
-        // Auxiliary query reads can reuse warm owners while retaining their
-        // bounded transition timeout. Foreground searches and document lookups join cold recovery.
-        recovery: enum { serialize, reuse_warm, join } = .serialize,
+        // Foreground searches, lookups and standalone document commits join
+        // cold recovery. Only a point request may borrow an opening primary.
+        // Auxiliary reads retain the bounded transition timeout.
+        recovery: enum { serialize, reuse_warm, join, join_write } = .serialize,
         cold_recheck: ?*ColdOwnerOpen.Waiter = null,
         point_request: ?*OpeningPointRequest = null,
 
@@ -7200,12 +7325,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return budget;
         }
 
+        fn joinsRecovery(self: ReadControls) bool {
+            return self.recovery == .join or self.recovery == .join_write;
+        }
+
         fn check(self: ReadControls) !void {
             const context: request_operation.RequestContext = .{
                 .deadline_ns = self.execution_deadline_ns,
                 .deadline_io = self.execution_io,
                 .cancellation = self.cancellation orelse .none,
             };
+            // The write boundary distinguishes scoped deadline expiry from
+            // cancellation and transport timeouts, including while subscribed.
+            if (self.recovery == .join_write) return context.ensureActive();
             context.ensureActive() catch |err| return switch (err) {
                 error.Canceled => error.Cancelled,
                 error.DeadlineExceeded => error.Timeout,
@@ -11059,7 +11191,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.primaryRequest() != null };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
-        if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
+        if (controls.joinsRecovery()) retry_controls.cold_recheck = &waiter;
         while (true) {
             try controls.check();
             // A slot wait was registered while inspecting the registry. A
@@ -11072,7 +11204,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // Point requests may have missed primaryAvailable. Only
                 // subscribe after checking the opening lookup under the
                 // registry lock. Dense requests need the final wake anyway.
-                error.StorageKernelOwnerRegistryContended => !waiter.point_read and controls.recovery == .join and self.cold_open.subscribe(&waiter, group_id),
+                error.StorageKernelOwnerRegistryContended => !waiter.point_read and controls.joinsRecovery() and self.cold_open.subscribe(&waiter, group_id),
                 else => false,
             };
             if (controls.trace_query_id != null or controls.durable_catalog) switch (reason) {
@@ -11701,9 +11833,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A queued query gets one admission attempt before background work
         // takes the registry for another cold open. Warm leases and fences
         // above remain available to every caller during the handoff.
-        const ordinary_reader = shared_query and controls.recovery == .join and OpeningLookup.ordinary(raw_descriptor) and raw_descriptor.sql_persistence == null;
+        const ordinary_reader = shared_query and controls.joinsRecovery() and OpeningLookup.ordinary(raw_descriptor) and raw_descriptor.sql_persistence == null;
         if (self.mutex.reservations.blocker(group_id, path, ordinary_reader)) |peer| return self.coldSlotBusyLocked(controls, peer);
-        if (controls.recovery != .join and self.cold_open.hasPendingRechecks())
+        if (!controls.joinsRecovery() and self.cold_open.hasPendingRechecks())
             return error.StorageKernelOwnerTransitionRequired;
         if (controls.point_request != null and self.apply_control_stopping) return error.Canceled;
         // At most one task per group, bounded by the two cold-open slots.
@@ -13727,7 +13859,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn batchGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, req: db_types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         if (route.route.execution != .native_local) return batchGroupLocal(ptr, alloc, group, table, req);
-        self.applyTransactionGroupLocalRouted(alloc, group, table, req, .{ .cancellation = route.admission_cancellation }, route) catch |err| {
+        const context = try platformDeadlineContext(.{
+            .deadline_ns = route.admission_deadline_ns,
+            .deadline_io = route.admission_deadline_io,
+            .cancellation = route.admission_cancellation,
+        });
+        self.applyTransactionGroupLocalRouted(alloc, group, table, req, context, route) catch |err| {
             if (err == error.SqlRelationOwnerChanged) return self.nativeOwnerFailure(.routed_batch, group, route.table_id, 0, @errorReturnTrace());
             return err;
         };
@@ -13771,6 +13908,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         return alloc.dupe(u8, response.bytes());
     }
 
+    fn foregroundDocumentBatch(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_types.BatchRequest,
+        cancellation: db_types.CancellationToken,
+    ) !?void {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        // The paired router already holds document admission. Join a
+        // physical open before preflight, never an in-flight commit. The
+        // wake only retries the normal descriptor and publication checks.
+        return self.batchGroupLocalWithDescriptorAndControls(alloc, group_id, table_name, req, null, .{
+            .recovery = .join_write,
+            .cancellation = cancellation,
+        });
+    }
+
     fn batchGroupLocalWithDescriptor(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -13811,7 +13966,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (!std.meta.eql(selected, @as(?PublishedRestoreControl, expected))) return error.RestoreStagingScopeChanged;
             } else controls.native_published_restore = selected;
         }
-        var lease = if (descriptor) |owned| try self.acquireDescriptorWithMode(group_id, table_name, private_path.?, owned, false, .resident, controls) else try self.acquire(group_id, table_name);
+        var lease = if (descriptor) |owned|
+            try self.acquireDescriptorWithMode(group_id, table_name, private_path.?, owned, false, .resident, controls)
+        else
+            self.acquireWithControls(group_id, table_name, controls) catch |err| switch (err) {
+                error.Cancelled => return error.Canceled,
+                else => return err,
+            };
         defer lease.deinit();
         const logged = lease.entry.sql_persistence == null;
         if (logged) try self.preflightHotStandbyMirrorSyncCommit();
@@ -14544,13 +14705,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             else => {},
         };
         var controls: ReadControls = .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation };
-        if (route) |fence| controls.native_route = fence;
+        if (route) |fence| {
+            controls.native_route = fence;
+            // Keep route and decision validation on the existing native path.
+            // Only a foreground document commit can join physical recovery.
+            if (fence.route.execution == .native_local and admission == null and concurrentDocumentBatches(self) and
+                table_writes.ProvisionedTableWriteSource.isPlainDocumentBatch(req)) controls.recovery = .join_write;
+        }
         controls.native_decision_owner = nativeResolutionOwner(req);
         if (admission) |verified| {
             controls.native_initialized = verified.initialized;
             controls.native_boot_observed = true;
         }
-        return self.acquireWithControls(group_id, table_name, controls);
+        return self.acquireWithControls(group_id, table_name, controls) catch |err| {
+            if (controls.recovery == .join_write and err == error.Cancelled) return error.Canceled;
+            return err;
+        };
     }
 
     fn txnBeginGroupLocal(
