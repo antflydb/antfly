@@ -4946,7 +4946,10 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 committed_write = committed_write or mutated;
                 if (mutated) {
                     trace.sourcePhase("lsm_mutable_admission");
-                    try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    if (@hasDecl(BackendType, "admitOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.admitOrderedMutable(&self.mutable)
+                    else
+                        try enforceMutableWriteAdmission(self.backend, &self.mutable);
                     trace.sourcePhase("lsm_mutable_prepare");
                     try prepareMutableForWrite(self.backend);
                 }
@@ -9552,7 +9555,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 committed_write = committed_write or mutated;
                 if (mutated) {
                     trace.sourcePhase("lsm_mutable_admission");
-                    try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    if (@hasDecl(BackendType, "admitOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.admitOrderedMutable(&self.mutable)
+                    else
+                        try enforceMutableWriteAdmission(self.backend, &self.mutable);
                     trace.sourcePhase("lsm_mutable_prepare");
                     try prepareMutableForWrite(self.backend);
                 }

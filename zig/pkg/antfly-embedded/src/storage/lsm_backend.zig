@@ -1739,6 +1739,7 @@ pub const Backend = struct {
     immutable_flush_build_in_flight: bool = false,
     immutable_flush_completion: ImmutableFlushCompletion = .{},
     maintenance_job_in_flight: bool = false,
+    admission_wake_during_turn: bool = false,
     retry_flush_submit: bool = false,
     retry_maintenance_submit: bool = false,
     manifest_checkpoint_build_in_flight: bool = false,
@@ -2973,6 +2974,10 @@ pub const Backend = struct {
         // The pre-WAL path already identified concrete debt. Keep run
         // overlap scoring and plan selection on the worker.
         if (self.admissionWorkPending() and self.background_executor.canRunDetached()) {
+            if (self.maintenance_job_in_flight) {
+                self.admission_wake_during_turn = true;
+                return;
+            }
             if (!self.closing.load(.acquire) and !self.optional_merge_stopping.load(.acquire) and
                 !self.immutable_flush_job_in_flight and !self.immutable_flush_build_in_flight)
                 self.submitTurnLocked(.maintenance);
@@ -4716,6 +4721,20 @@ pub const Backend = struct {
             }
         }
         if (!self.workerOwnsOrderedFlush()) return;
+        const strict = self.options.background_io_budget_bytes != 0 and !self.options.background_io_allow_oversized_single_job;
+        if (strict) {
+            // One immutable is indivisible. Charge both input and output.
+            // Cutting early for overlapping keys is safe and avoids creating
+            // an unflushable generation after a successful WAL append.
+            const capacity = self.options.background_io_budget_bytes / 2;
+            const next = incoming.estimatedLogicalBytes() +| bulk.estimatedLogicalBytes();
+            if (next > capacity or self.mutable.estimatedLogicalBytes() > capacity) return error.ResourceBudgetExceeded;
+            if (self.mutable.estimatedLogicalBytes() > capacity - next) {
+                self.mutable_relief_requested = true;
+                self.notePotentialMaintenanceDebtLocked();
+                return error.WriterLocked;
+            }
+        }
         if (!self.shouldDeferCommitFlush()) {
             // A worker may have rotated the previous generation and
             // released mu for file I/O. Do not refill that same slot.
@@ -4760,6 +4779,23 @@ pub const Backend = struct {
         self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
         self.scheduleImmutableFlushJob();
         return error.WriterLocked;
+    }
+
+    pub fn admitOrderedMutable(self: *Backend, incoming: *const ActiveMemTable) !void {
+        if (!self.workerOwnsOrderedFlush()) return self.enforceMutableWriteAdmission(incoming);
+        // Hard pressure was checked at admission. The serialized candidate
+        // charge still enforces actual aggregate usage immediately before
+        // WAL. Soft pressure should request work, never build an SST here.
+        const manager = self.options.resource_manager orelse return;
+        const decision = manager.admissionDecision(.lsm_in_memory_state, estimateStateBytes(incoming));
+        if (decision.pressure != .soft or decision.action != .throttle_writes) return;
+        if (self.activeImmutableMemtableCount() != 0) {
+            self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
+            self.scheduleImmutableFlushJob();
+        } else if (self.mutable.entryCount() != 0) {
+            self.mutable_relief_requested = true;
+            self.notePotentialMaintenanceDebtLocked();
+        }
     }
 
     pub fn enforceMutableWriteAdmission(self: *Backend, incoming: *const ActiveMemTable) !void {
@@ -5508,7 +5544,13 @@ pub const Backend = struct {
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
         self.maintenance_job_in_flight = false;
-        if (maybe_reschedule and !self.closing.load(.acquire)) self.scheduleMaintenanceJobIfNeededLocked();
+        // A producer can arrive between the last idle poll and this
+        // handoff. Consume that edge once, without spinning on an old hint.
+        const missed = self.admission_wake_during_turn and self.admissionWorkPending();
+        self.admission_wake_during_turn = false;
+        if (missed) {
+            self.notePotentialMaintenanceDebtLocked();
+        } else if (maybe_reschedule and !self.closing.load(.acquire)) self.scheduleMaintenanceJobIfNeededLocked();
     }
 
     fn deinitMaintenanceJob(_: *anyopaque) void {}
@@ -10951,6 +10993,96 @@ fn implementationTests() type {
             try std.testing.expect(!backend.immutable_flush_job_in_flight);
             try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
             try std.testing.expectEqual(@as(usize, 1), backend.runs.count());
+        }
+
+        test "lsm ordered admission preserves idle handoff and rejects unflushable generations before WAL" {
+            const a = std.testing.allocator;
+            var lane = WindowFlushLane{};
+            const executor = BackgroundExecutor.initLane(lane.lane(), 793);
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/ordered-strict", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .flush_threshold = 1,
+                .background_io_allow_oversized_single_job = false,
+                .background_io_budget_bytes = 1,
+            });
+            defer backend.close();
+            const opts = backend_types.BatchOptions{ .try_write_gate = true };
+            const ns = backend_types.Namespace{ .name = "docs" };
+            {
+                var denied = try backend.beginBatchWithOptions(opts);
+                defer denied.abort();
+                try denied.put(ns, "key", "first");
+                try std.testing.expectError(error.ResourceBudgetExceeded, denied.commit());
+            }
+            try std.testing.expectEqual(0, backend.write_stats.wal_append_records);
+            try std.testing.expect(lane.submitted_job == null);
+            backend.options.background_io_budget_bytes = 1024;
+            // Park the old worker between its final empty step and clear.
+            backend.maintenance_job_in_flight = true;
+            var first = try backend.beginBatchWithOptions(opts);
+            try first.put(ns, "key", "first");
+            try first.commit();
+            try std.testing.expect(lane.submitted_job == null);
+            backend.clearMaintenanceJobInFlight(false);
+            const job = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer job.deinit(job.ptr);
+            try job.run(job.ptr);
+            try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
+            try std.testing.expect(!backend.admission_wake_during_turn);
+            try std.testing.expect(lane.submitted_job == null);
+        }
+
+        test "lsm ordered soft pressure and strict aggregate capacity use the worker" {
+            for ([_]bool{ true, false }) |soft| {
+                const a = std.testing.allocator;
+                var manager = resource_manager_mod.ResourceManager.init(.{});
+                var lane = WindowFlushLane{};
+                const executor = BackgroundExecutor.initLane(lane.lane(), 794);
+                var storage = storage_io.MemoryStorage.init(a);
+                defer storage.deinit();
+                var backend = try Backend.open(a, "/ordered-soft", .{
+                    .storage = storage.storage(),
+                    .background_executor = &executor,
+                    .resource_manager = &manager,
+                    .flush_threshold = 10000,
+                    .background_io_allow_oversized_single_job = false,
+                    .background_io_budget_bytes = if (soft) 0 else 1024,
+                });
+                defer backend.close();
+                const opts = backend_types.BatchOptions{ .try_write_gate = true };
+                const ns = backend_types.Namespace{ .name = "docs" };
+                const value = @as([320]u8, @splat(1));
+                var first = try backend.beginBatchWithOptions(opts);
+                try first.put(ns, "a", &value);
+                try first.commit();
+                if (soft) manager.slices[@backingInt(resource_manager_mod.Slice.lsm_in_memory_state)].budget.soft_limit_bytes = 1;
+                const before = backend.write_stats.wal_append_records;
+                var next = try backend.beginBatchWithOptions(opts);
+                defer next.abort();
+                try next.put(ns, "b", &value);
+                if (soft) {
+                    try next.commit();
+                } else {
+                    try std.testing.expectError(error.WriterLocked, next.commit());
+                    try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+                }
+                try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+                const job = lane.submitted_job.?;
+                lane.submitted_job = null;
+                defer job.deinit(job.ptr);
+                try job.run(job.ptr);
+                try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
+                if (!soft) {
+                    var retry = try backend.beginBatchWithOptions(opts);
+                    try retry.put(ns, "b", &value);
+                    try retry.commit();
+                }
+                try std.testing.expectEqual(before + 1, backend.write_stats.wal_append_records);
+            }
         }
 
         test "lsm ordered count threshold delegates rotation without a deferred window" {
