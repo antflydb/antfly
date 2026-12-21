@@ -111,6 +111,23 @@ test "QuePaxa HTTP session compare marks only the matching proposal and preserve
     try std.testing.expectEqualStrings("false", try call(source.ptr, tmp, request, compare));
     try std.testing.expect(!submitted);
 
+    // The next write wins its slot, but the owner cannot project it before
+    // replying. The ingress must retain ambiguity and avoid a second proposal.
+    const before = try first.readCut();
+    const next = try Driver.sessionRecord.encode(tmp, .{ .changes = &.{.{ .key = "session", .expected = "new", .value = "updated" }} });
+    var update = compare;
+    update.transaction_session_compare.frame = try Driver.sessionWire.encodeBytes(tmp, next);
+    const budget = first.max_entries;
+    first.max_entries = 0;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, call(source.ptr, tmp, request, update));
+    try std.testing.expect(submitted);
+    first.max_entries = budget;
+    var matched = false;
+    const recovered = try first.captureSessionCompare(tmp, .{ .changes = &.{.{ .key = "session", .expected = "updated", .value = null }} }, &matched);
+    try std.testing.expect(matched);
+    try std.testing.expectEqual(before.index + 1, recovered.index);
+
+    submitted = false;
     cluster.stop(1);
     cluster.stop(2);
     first.max_rounds = 2;
@@ -834,19 +851,35 @@ test "QuePaxa HTTP fences abandoned temporary namespace retirement after a catal
     const source = Driver.workerSource(&first, first_token, context);
     const HandoffBeforeSubmit = struct {
         inner: @TypeOf(source),
+        original: *Catalog,
         successor: *Catalog,
         previous_generation: u64,
         token: ?@TypeOf(first_token) = null,
 
         pub fn systemCatalog(self: *@This(), scratch: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: Driver.catalogCall) ![]u8 {
-            if (input == .scope_retirement_submit) self.token = try self.successor.claimWork(self.previous_generation);
+            if (input == .scope_retirement_submit) {
+                // Keep the original request, manifest and nonce alive through
+                // both handoffs. Neither stale submission may install a lease.
+                const moved = try self.successor.claimWork(self.previous_generation);
+                try std.testing.expectError(error.NotLeader, self.inner.systemCatalog(scratch, request, input));
+                try std.testing.expectEqual(moved.generation, (try self.successor.readCut()).index);
+                self.token = try self.original.claimWork(moved.generation);
+            }
             return self.inner.systemCatalog(scratch, request, input);
         }
     };
-    var paused: HandoffBeforeSubmit = .{ .inner = source, .successor = &second, .previous_generation = first_token.generation };
+    var paused: HandoffBeforeSubmit = .{ .inner = source, .original = &first, .successor = &second, .previous_generation = first_token.generation };
     var old_cursor: u64 = 0;
     try std.testing.expectError(error.NotLeader, Driver.abandonedNamespaceStep(tmp, &paused, group, &old_cursor, context));
-    const successor = paused.token orelse return error.MissingCatalogOwner;
+    const returned = paused.token orelse return error.MissingCatalogOwner;
+    try std.testing.expectEqual(first_token.node, returned.node);
+    try std.testing.expectEqual(returned.generation, (try first.readCut()).index);
+    {
+        var txn = try first_store.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(try Driver.scopeRetirement.member(&txn, group, .namespace, 901) == null);
+    }
+    const successor = try second.claimWork(returned.generation);
     const before = try second.readCut();
     try std.testing.expectEqual(successor.generation, before.index);
 
