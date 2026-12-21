@@ -14232,9 +14232,11 @@ test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and count
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void antfly_q6_k_high_row_mm_matrix_m64_n64"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
-    // Dense Q6 keeps F32 tiles of the `quant_matmul` description.
+    // Dense Q6 stages half tiles of the `quant_matmul` description (plan-2106:
+    // measured bit-identical token ids against a float tile on every model
+    // whose weights reach this kernel).
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_qmm_tile<antfly_qmm_q6_k, float, false>(input, weight_q6_k"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "typedef antfly_qmm_q6_k_tile<float> antfly_qmm_q6_k;"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "typedef antfly_qmm_q6_k_tile<half> antfly_qmm_q6_k;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q6_k_high_row_mm_matrix_dispatches += 1"));
 }
 

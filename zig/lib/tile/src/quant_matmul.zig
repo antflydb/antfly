@@ -19,8 +19,11 @@
 //! simdgroup owns a 32x32 quarter as 4x4 8x8 accumulators. The K loop walks
 //! 32 values at a time: the format stages a 32x64 weight tile (dequantized
 //! once per threadgroup) and the input stages a 64x32 row tile, both in
-//! threadgroup memory as `Tile` (half for Q4_0/Q4_K, float for Q6_K), then
-//! each simdgroup multiplies 4x4 fragments.
+//! threadgroup memory as `Tile` (half for every format: Apple GPU
+//! `simdgroup_matrix` throughput for half is well above float, and parity
+//! against a float Q6_K tile measured bit-identical token ids on every
+//! model whose weights reach this kernel — see plan-2106), then each
+//! simdgroup multiplies 4x4 fragments.
 //!
 //! The dense form reads input rows `first_r ..` and writes output rows in
 //! place (a full tile stores straight from the accumulators, a partial one
@@ -34,7 +37,7 @@
 //!
 //! Launch contract: threads 128; grid `(ceil(out_dim / 64), ceil(rows /
 //! 64))` dense, `(ceil(out_dim / 64), max_tiles)` grouped. Threadgroup
-//! memory is static (2048 floats for half tiles, 4096 for float tiles).
+//! memory is static (2048 floats, sized for half tiles).
 
 const std = @import("std");
 const template = @import("source_template.zig");
@@ -59,11 +62,11 @@ pub const Format = enum {
             .q4_k, .q6_k => 256,
         };
     }
-    fn stager(f: Format, grouped: bool) []const u8 {
+    fn stager(f: Format) []const u8 {
         return switch (f) {
             .q4_0 => "antfly_qmm_q4_0",
             .q4_k => "antfly_qmm_q4_k",
-            .q6_k => if (grouped) "antfly_qmm_q6_k_half" else "antfly_qmm_q6_k",
+            .q6_k => "antfly_qmm_q6_k",
         };
     }
 };
@@ -134,10 +137,10 @@ pub const helpers =
     \\        }
     \\    }
     \\};
-    \\// Dense Q6_K keeps F32 tiles (its qualified token histories); routed
-    \\// experts stage half tiles like the 4-bit formats.
-    \\typedef antfly_qmm_q6_k_tile<float> antfly_qmm_q6_k;
-    \\typedef antfly_qmm_q6_k_tile<half> antfly_qmm_q6_k_half;
+    \\// Q6_K stages half tiles, like the 4-bit formats (plan-2106: parity
+    \\// against a float tile measured bit-identical token ids on every
+    \\// model whose weights reach this kernel).
+    \\typedef antfly_qmm_q6_k_tile<half> antfly_qmm_q6_k;
     \\// One 64x64 tile. `row_of(r)` gives local row r's input row or ~0u past
     \\// the tile's rows; `out_row(r)` its output row.
     \\template<typename F, typename Input, bool Grouped>
@@ -195,7 +198,7 @@ pub const helpers =
 
 pub fn renderEntry(comptime desc: Matmul) []const u8 {
     const input = if (desc.input == .f16) "half" else "float";
-    const shared = if (desc.format == .q6_k and !desc.grouped) "4096" else "2048";
+    const shared = "2048";
     if (!desc.grouped) return fmt(
         \\kernel void {0s}(device const {1s} *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {{
         \\    threadgroup float shared_f[{2s}];
@@ -204,7 +207,7 @@ pub fn renderEntry(comptime desc: Matmul) []const u8 {
         \\    antfly_qmm_tile<{4s}, {1s}, false>(input, weight, output, uint(in_dim), uint(out_dim), first_o, first_r, uint(rows), nullptr, 0u, 0u, thread_pos.x, simdgroup_id, shared_f);
         \\}}
         \\
-    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager(desc.grouped) });
+    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager() });
     return fmt(
         \\kernel void {0s}(device const {1s} *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *routes [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant antfly_qmm_grouped_params &p [[buffer(5)]], device const uint *tile_count [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {{
         \\    threadgroup float shared_f[{2s}];
@@ -215,7 +218,7 @@ pub fn renderEntry(comptime desc: Matmul) []const u8 {
         \\    antfly_qmm_tile<{4s}, {1s}, true>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, 0u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);
         \\}}
         \\
-    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager(desc.grouped), desc.format.blockBytes() });
+    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager(), desc.format.blockBytes() });
 }
 
 pub fn renderFamily(comptime descs: []const Matmul) []const u8 {
@@ -821,7 +824,7 @@ test "quant matmul renders dense and grouped entries" {
     };
     const source = comptime renderFamily(&descs);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q4_k, float, false>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q6_k_half, float, true>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q6_k, float, true>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q4_0, half, false>") != null);
     try std.testing.expectEqual(@as(usize, 2 + 4), maxTiles(130, 4));
 }
