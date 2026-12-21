@@ -94,6 +94,22 @@ func TestTenantGatewayDiscovery(t *testing.T) {
 	if err != nil || got.GrantsTableID != math.MaxUint64 || got.GrantEpoch != 42 || got.PlacementRevision != strings.Repeat("a", 64) {
 		t.Fatal(got, err)
 	}
+	if got.WriterVersion != 0 {
+		t.Fatal(got)
+	}
+	h.Set(TenantWriterHeader, "1")
+	if modern, err := ParseTenantGatewayCapabilities(h); err != nil || modern.WriterVersion != 1 {
+		t.Fatal(modern, err)
+	}
+	h.Add(TenantWriterHeader, "1")
+	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
+		t.Fatal("accepted duplicate writer version")
+	}
+	h.Set(TenantWriterHeader, "2")
+	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
+		t.Fatal("accepted unknown writer version")
+	}
+	h.Del(TenantWriterHeader)
 	h.Add(TenantPlacementHeader, strings.Repeat("b", 64))
 	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
 		t.Fatal("accepted ambiguous placement revision")

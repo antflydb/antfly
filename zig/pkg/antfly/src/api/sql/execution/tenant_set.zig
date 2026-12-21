@@ -219,8 +219,10 @@ pub const State = struct {
                 parts[0].writes.len != writes.items.len or parts[0].deletes.len != data.deletes.len or
                 parts[0].row_policy_principal_proof.len == 0) return error.Forbidden;
             target = parts[0];
-        } else {
-            target.row_policy_principal_proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, .sql_write) orelse return error.Forbidden;
+        }
+        const cut = self.cuts.cuts.get(table.id) orelse return error.Forbidden;
+        if (table.storage_mode == .document or cut.writer_version == 1) {
+            target.row_policy_principal_proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, if (cut.writer_version == 1) .tenant_sql_v1 else .sql_write) orelse return error.Forbidden;
             target.row_policy_database = "default";
             target.row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s));
         }

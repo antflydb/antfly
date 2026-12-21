@@ -416,6 +416,7 @@ pub const CompiledScalar = struct {
 pub const TenantPlacement = struct {
     tenant: ast.Value,
     migration: ?[]const u8 = null,
+    lookup_key: bool = false,
     worker: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     expected: ?u64 = null,
@@ -435,14 +436,19 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
         .diagnostic => return error.InvalidSqlSyntax,
     };
     var diagnostic: Diagnostic = .{};
-    var p: Parser = .{ .alloc = a, .source = sql, .tokens = tokens, .limits = .{ .max_parameters = 1 }, .diagnostic = &diagnostic, .control = null };
+    var p: Parser = .{ .alloc = a, .source = sql, .tokens = tokens, .limits = .{ .max_parameters = 2 }, .diagnostic = &diagnostic, .control = null };
     if (!p.ddlWord(first) or !p.ddlWord("TENANT")) return null;
     if (!p.peek(.string) and !p.peek(.placeholder)) return null;
     var result: TenantPlacement = .{ .tenant = try p.value() };
+    if (result.tenant == .parameter and result.tenant.parameter != 1) return error.InvalidSqlParameter;
     if (alter and !p.keyword(.set)) return error.InvalidSqlSyntax;
     if (p.ddlWord("MIGRATION")) {
         if (!p.ddlWord("ON")) return error.InvalidSqlSyntax;
         result.migration = try p.identifier();
+        if (!alter and p.ddlWord("KEY")) {
+            if (result.tenant != .parameter or !p.peek(.placeholder) or (try p.value()).parameter != 2) return error.InvalidSqlSyntax;
+            result.lookup_key = true;
+        }
     } else if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
     if (alter) {
         try p.expect(.eq);
@@ -5878,6 +5884,7 @@ const Parser = struct {
                     return .{ .policy_ddl = .{
                         .action = .create,
                         .tenant_key = column,
+                        .for_migration = if (self.ddlWord("FOR")) if (self.ddlWord("MIGRATION")) true else return self.fail(error.InvalidSqlSyntax, "expected FOR MIGRATION") else false,
                         .name = "antfly_tenant_key",
                         .table = target,
                         .permissive = false,
@@ -6281,6 +6288,10 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     var key = try compile(std.testing.allocator, "ALTER TABLE public.accounts SET TENANT KEY (org)", .{});
     defer key.deinit();
     const policy = key.statement.policy_ddl;
+    try std.testing.expect(!policy.for_migration);
+    var barrier = try compile(std.testing.allocator, "ALTER TABLE accounts SET TENANT KEY (org) FOR MIGRATION", .{});
+    defer barrier.deinit();
+    try std.testing.expect(barrier.statement.policy_ddl.for_migration);
     try std.testing.expectEqualStrings("org", policy.tenant_key.?);
     try std.testing.expect(!policy.permissive and policy.command == .all and policy.using.? == policy.with_check.?);
     try std.testing.expectEqualStrings("org", policy.using.?.binary.left.column);
@@ -6300,6 +6311,9 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     try std.testing.expectEqual(std.math.maxInt(u64), move.expected.?);
     const migrate = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON \"docs\" = 'running' USING 'basic:worker' IF GENERATION 3;")).?;
     try std.testing.expectEqualStrings("docs", migrate.migration.?);
+    const lookup = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $2")).?;
+    try std.testing.expect(lookup.lookup_key);
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $1"));
     try std.testing.expectEqualStrings("basic:worker", migrate.worker.?);
     try std.testing.expectEqual(3, migrate.expected.?);
     const show = (try tenantPlacement(a, "SHOW TENANT $1 PLACEMENT")).?;

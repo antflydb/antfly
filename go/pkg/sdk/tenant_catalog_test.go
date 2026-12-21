@@ -97,6 +97,10 @@ func TestTenantPlacementStatements(t *testing.T) {
 	if err != nil || request.Statement != `ALTER TABLE "documents" SET TENANT KEY ("account")` {
 		t.Fatal(request, err)
 	}
+	barrier, err := TenantMigrationKeyRequest("documents", "account")
+	if err != nil || barrier.Statement != request.Statement+" FOR MIGRATION" {
+		t.Fatal(barrier, err)
+	}
 	for _, key := range []string{"_id", "a, b", "account); SELECT 1", ""} {
 		if _, err := TenantKeyRequest("docs", key); err == nil {
 			t.Fatal(key)

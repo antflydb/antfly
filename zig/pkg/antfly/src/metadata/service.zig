@@ -3898,6 +3898,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            if (command == .apply_sql_policies and parsed.value.version >= @import("antfly_local_sources").system_catalog_policies.writer_barrier_version)
+                required = @max(required, metadata_topology_protocol.tenant_writer_version);
             if (command == .apply_sql_policies and parsed.value.version >= @import("antfly_local_sources").system_catalog_policies.capacity_checked_version)
                 required = @max(required, metadata_topology_protocol.guarded_generation_admission_version);
             if (parsed.value.expected_incarnation != null or parsed.value.expected_schema_version != null)
@@ -3975,6 +3977,7 @@ fn tableDecoderVersion(a: std.mem.Allocator, table: anytype) !u16 {
 }
 
 test "relation mutation admission requires guarded plan decoders only for incarnation-bound plans" {
+    try std.testing.expectEqual(metadata_topology_protocol.tenant_writer_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_sql_policies = "{\"version\":3}" }));
     const guarded_create: metadata_storage.TransitionCommand = .{ .apply_system_catalog = "{\"mutation\":{\"kind\":\"namespace\",\"expected_parent_id\":7}}" };
     try std.testing.expectEqual(metadata_topology_protocol.bound_create_parent_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, guarded_create));
     const plan = "{\"expected_incarnation\":\"0123456789abcdef0123456789abcdef\"}";

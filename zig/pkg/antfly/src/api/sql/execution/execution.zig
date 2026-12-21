@@ -668,7 +668,7 @@ pub const Adapter = struct {
     /// arena belongs to the HTTP operation, never to the plan cache.
     pub const TenantPolicies = struct {
         const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
-        const Cut = struct { generation: u64, epoch: u64, schema: u32, whole_tenant: bool = false, portable: bool = false };
+        const Cut = struct { generation: u64, epoch: u64, schema: u32, whole_tenant: bool = false, portable: bool = false, writer_version: u8 = 0 };
         allocator: std.mem.Allocator,
         cuts: std.AutoHashMapUnmanaged(u64, Cut) = .empty,
         owners: std.AutoHashMapUnmanaged(u64, @import("tenant_routing.zig").Pin) = .empty,
@@ -2133,6 +2133,7 @@ pub const Adapter = struct {
         // Replication treats missing keys as tombstones. Require evidence
         // of complete visibility on both sides before permitting that use.
         var boundary = false;
+        var writer_version: u8 = 0;
         var allows_all = false;
         var filtered = false;
         var portable = true;
@@ -2140,6 +2141,7 @@ pub const Adapter = struct {
             if (record.table_id != table.id) return error.Forbidden;
             if (record.isTenantBoundaryOn(ordinal, table.storage_mode == .document, classification.tenant_column)) {
                 boundary = true;
+                writer_version = @max(writer_version, record.tenant_writer_version);
                 continue;
             }
             const fence = @import("../catalog/tenant_fence.zig");
@@ -2149,9 +2151,9 @@ pub const Adapter = struct {
             if (!record.commands.select) continue;
             if (!record.permissive) filtered = true else if (record.roles.len == 1 and std.mem.eql(u8, record.roles[0], "PUBLIC") and @import("../catalog/tenant_fence.zig").unconditional(record.using)) allows_all = true;
         }
-        if (!boundary) return error.Forbidden;
+        if (!boundary or (classification.online_rekey and writer_version != 1)) return error.Forbidden;
         if (self.tenant_policies) |cuts| {
-            try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version, .whole_tenant = allows_all and !filtered, .portable = allows_all and portable });
+            try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version, .writer_version = writer_version, .whole_tenant = allows_all and !filtered, .portable = allows_all and portable });
         } else if (classification.follow_policy) return error.Forbidden;
     }
 
@@ -4957,7 +4959,7 @@ fn scanPermissionsAllow(permissions: []const @import("../../../usermgr/mod.zig")
         .update, .delete => http_server.permissionsAllow(permissions, .table, table.physical_name, .write),
         .update_select, .delete_select => http_server.permissionsAllow(permissions, .table, table.physical_name, .write) and http_server.permissionsAllow(permissions, .table, table.physical_name, .read),
         // Private normalization and integrity observation never emit SQL rows.
-        .normalize, .normalize_select, .integrity, .sql_write => false,
+        .normalize, .normalize_select, .integrity, .sql_write, .tenant_sql_v1 => false,
     };
 }
 

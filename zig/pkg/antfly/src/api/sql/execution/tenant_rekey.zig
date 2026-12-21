@@ -41,7 +41,7 @@ pub fn ready(a: A, adapter: *Adapter, table: catalog.Table) !bool {
     const row = try @import("tenant_routing.zig").Pin.read(a, adapter, name, id) orelse return false;
     const task = try managed.parse(a, row);
     if (!task.migration or task.root != table.id or task.target != table.id) return error.Forbidden;
-    return task.phase == .ready and task.schema == table.schema_version;
+    return task.writer_version == 1 and task.phase == .ready and task.schema == table.schema_version;
 }
 
 fn insertion(x: docs.Access, row: catalog.Row, key: S) !catalog.Mutation {
@@ -77,7 +77,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const task = attempt.task orelse return error.Forbidden;
     const a = x.a;
     const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
-    if (!task.migration or !cut.portable or !cut.whole_tenant or !try http.tablePermissionCurrentlyAllowed(x.caller, task.source, .write)) return error.Forbidden;
+    if (!task.migration or task.writer_version != 1 or cut.writer_version != task.writer_version or !cut.portable or !cut.whole_tenant or !try http.tablePermissionCurrentlyAllowed(x.caller, task.source, .write)) return error.Forbidden;
     if (task.schema != 0 and (task.schema != cut.schema or task.policy != cut.generation or task.epoch != cut.epoch)) return error.CatalogGenerationChanged;
     task.schema = cut.schema;
     task.policy = cut.generation;
@@ -111,30 +111,45 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     // in the data transaction, independently of identity generation.
     const writer = state.backend();
     var mutations: std.ArrayList(catalog.Mutation) = .empty;
+    var tx = try docs.Control.init(x);
+    const inspecting = task.phase == .inspecting;
     var last = task.after;
     for (page.rows) |row| {
         if (!std.mem.lessThan(u8, last, row.id) or row.id.len > 4096 or row.stale_frozen_birth) return error.InvalidSqlBackendResponse;
         last = row.id;
+        if (inspecting) task.scanned = try std.math.add(u64, task.scanned, 1);
         if (x.key(row.id)) |_| continue else |_| {}
         if (task.phase == .validating) return error.VersionConflict;
         if (row.version == 0 or row.expected_content_digest == null) return error.InvalidSqlBackendResponse;
         const key = try writer.vtable.generate_row_id.?(writer.ptr, a);
+        const image = try insertion(x, row, key);
+        try x.key(key);
+        if (inspecting) {
+            if (task.mapped) _ = try managed.mappingKey(a, x.table.id, x.bounds.from, row.id);
+            task.legacy = try std.math.add(u64, task.legacy, 1);
+            continue;
+        }
+        if (!task.logical_pk and !task.mapped) return error.Forbidden;
+        if (task.mapped) {
+            const id = try managed.mappingKey(a, x.table.id, x.bounds.from, row.id);
+            try tx.observe(a, id, null);
+            try tx.put(a, id, managed.Mapping{ .old = row.id, .new = key });
+        }
         try mutations.append(a, .{ .key = row.id, .row = null, .expected_version = row.version, .expected_content_digest = row.expected_content_digest, .expected_mutation_revision = row.expected_mutation_revision, .row_policy_requirement = .delete_select });
-        try mutations.append(a, try insertion(x, row, key));
+        try mutations.append(a, image);
     }
     // A filtered page can be empty without being the end of the scan.
-    const done = page.after == null and task.phase == .validating;
+    const done = page.after == null and (task.phase == .validating or (inspecting and task.preflight));
     if (page.after) |after| {
         if (!std.mem.lessThan(u8, task.after, after) or std.mem.lessThan(u8, after, last) or after.len > 4096) return error.InvalidSqlBackendResponse;
         task.after = after;
     } else {
         task.after = "";
-        task.phase = .validating;
+        if (!done) task.phase = if (inspecting) .copying else .validating;
     }
     task.stage = .checkpoint;
     const profile = x.server.tenantProfile().?;
     const table = try grants.controlTable(a, x.server, x.context, profile.grants_table_id orelse return error.Forbidden);
-    var tx = try docs.Control.init(x);
     try attempt.advance(x, &tx, mutations.items.len / 2, done);
     task.stage = .prepare;
     var batch = docs.Batch{};

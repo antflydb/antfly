@@ -108,8 +108,7 @@ pub const Access = struct {
     }
 
     pub fn key(self: Access, id: S) !void {
-        if (!std.mem.startsWith(u8, id, self.bounds.from) or id.len <= self.bounds.from.len or id.len > 1024) return error.Forbidden;
-        for (id[self.bounds.from.len..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.Forbidden;
+        if (!scope.Range.accepts(self.bounds.from, id)) return error.Forbidden;
     }
 
     pub fn lookup(self: Access, id: S, query: S) !Response {

@@ -123,16 +123,48 @@ fn decimal(a: A, number: u64) !S {
     return std.fmt.allocPrint(a, "{d}", .{number});
 }
 
-fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, command: local.sql_compiler.TenantPlacement, prefix: S) !?S {
+fn logicalPrimaryKey(schema: anytype, owner: S) bool {
+    const defs = schema.unique_constraints orelse return false;
+    for (defs.value) |def| {
+        if (!(def.primary orelse false) or def.where != null or def.without_overlaps_column != null) continue;
+        var scoped = false;
+        if (def.keys) |keys| {
+            for (keys) |key| {
+                if (key.expression != null or key.collation != null) return false;
+                if (std.mem.eql(u8, key.column orelse return false, owner)) scoped = true;
+            }
+        } else if (def.columns) |columns| {
+            for (columns) |column| if (std.mem.eql(u8, column, owner)) return true;
+        }
+        return scoped;
+    }
+    return false;
+}
+
+fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, command: local.sql_compiler.TenantPlacement, prefix: S, old: ?S) !?S {
     const name = @import("tenant_policy.zig").identifier(.{ .string = command.migration.? }) catch return error.InvalidSqlParameters;
     const domain = local.system_catalog_domain;
     const binding = domain.Target{ .database = "default", .namespace = "public", .table = name };
-    const data = try catalog.server.source.systemCatalog(a, catalog.context, .{ .resolve_many = .{ .targets = &.{binding} } });
+    const data = try catalog.server.source.systemCatalog(a, catalog.context, .{ .resolve_many = .{ .targets = &.{binding}, .include_query_definitions = true } });
     const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, data, .{});
     if (snapshot.tables.len != 1) return error.Forbidden;
     const table = snapshot.tables[0] orelse return error.Forbidden;
     const entry = try catalog.server.tenantProfile().?.lookup(table.table_id);
-    if (!entry.online_rekey or table.native_service != null) return error.Forbidden;
+    if (table.native_service != null) return error.Forbidden;
+    if (old) |key| {
+        if (!entry.online_rekey and !entry.tenant_keys) return error.Forbidden;
+        const location = try managed.mappingKey(a, table.table_id, prefix, key);
+        const found = try catalog.read(a, location);
+        const new: ?S = if (found) |row| blk: {
+            if (row.json.len > 32768) return error.InvalidConfig;
+            const pair = try std.json.parseFromSliceLeaky(managed.Mapping, a, row.json, .{});
+            if (!std.mem.eql(u8, pair.old, key) or !scope.Range.accepts(prefix, pair.new)) return error.VersionConflict;
+            break :blk pair.new;
+        } else null;
+        try authorize(catalog.server, identity);
+        return try std.json.Stringify.valueAlloc(a, .{ .table_id = try decimal(a, table.table_id), .new_id = new }, .{});
+    }
+    if (!entry.online_rekey) return error.Forbidden;
     const id = try managed.ticketKey(a, true, table.table_id, prefix);
     const prior = try catalog.read(a, id);
     const previous = if (prior) |r| try managed.parse(a, r) else null;
@@ -148,22 +180,32 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
             .blocked_at = if (previous) |p| @tagName(p.stage) else "none",
             .blocked_reason = if (previous) |p| @tagName(p.reason) else "none",
             .rows_moved = try decimal(a, if (previous) |p| p.rows else 0),
+            .rows_scanned = try decimal(a, if (previous) |p| p.scanned else 0),
+            .legacy_rows = try decimal(a, if (previous) |p| p.legacy else 0),
+            .logical_primary_key = if (previous) |p| p.logical_pk else false,
+            .id_mapping = if (previous) |p| p.mapped else false,
+            .writer_version = if (previous) |p| p.writer_version else 0,
         }, .{});
     };
     const cancel = std.mem.eql(u8, goal, "canceled");
-    if (!cancel and !std.mem.eql(u8, goal, "running")) return error.InvalidSqlParameters;
+    const preflight = std.mem.eql(u8, goal, "preflight");
+    const mapped = std.mem.eql(u8, goal, "running_mapped");
+    if (!cancel and !preflight and !mapped and !std.mem.eql(u8, goal, "running")) return error.InvalidSqlParameters;
     if (cancel and command.worker != null) return error.InvalidSqlParameters;
     const worker = command.worker orelse if (previous) |p| p.worker else return error.InvalidSqlParameters;
     if (worker.len > 256 or std.mem.indexOfScalar(u8, worker, 0) != null or
         !((std.mem.startsWith(u8, worker, "basic:") and worker.len > 6) or (std.mem.startsWith(u8, worker, "api-key:") and worker.len > 8))) return error.InvalidSqlParameters;
     if (previous) |p| {
-        if (p.phase == .ready and cancel) return error.VersionConflict;
-        if (std.mem.eql(u8, worker, p.worker) and ((p.phase == .canceled) == cancel) and p.reason == .none) return null;
-        if (p.phase == .ready) return error.VersionConflict;
+        if (p.writer_version == 1) {
+            if (cancel and p.phase == .canceled) return null;
+            if (!cancel and p.phase != .canceled and p.preflight == preflight and p.mapped == mapped and std.mem.eql(u8, worker, p.worker) and p.reason == .none) return null;
+            if (p.phase == .ready or (!cancel and p.active() and p.reason == .none)) return error.VersionConflict;
+            if (!cancel and p.rows != 0 and (preflight or p.mapped != mapped)) return error.VersionConflict;
+        }
     }
     var task = previous orelse managed.Task{ .root = table.table_id, .target = table.table_id, .source = name, .worker = worker, .generation = 0, .migration = true };
     task.generation = std.math.add(u64, generation, 1) catch return error.VersionConflict;
-    task.phase = if (cancel) .canceled else .queued;
+    task.phase = if (cancel) .canceled else .inspecting;
     task.reason = .none;
     task.stage = .none;
     task.worker = worker;
@@ -173,9 +215,40 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
     // A resumed job can use a successor policy or schema. Rescan from
     // the beginning. Already moved rows keep their physical identity.
     task.after = "";
-    task.schema = 0;
-    task.policy = 0;
-    task.epoch = 0;
+    if (!cancel) {
+        var ctx = catalog.context;
+        ctx.setting_admin = true;
+        ctx.setting_read_principal = identity.username;
+        ctx.row_policy_install_authority = true;
+        const policies = local.system_catalog_policies;
+        const serving = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_snapshot = .{ .table_id = table.table_id, .principal = identity.username, .database = "default" } });
+        const snap = try std.json.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
+        const status = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_publication_status = table.table_id });
+        const stamp = try std.json.parseFromSliceLeaky(?policies.PublicationStamp, a, status, .{}) orelse return error.VersionConflict;
+        if (snap.table_id != table.table_id or stamp.phase != .active or stamp.generation != snap.policy_generation or stamp.catalog_epoch != snap.catalog_epoch) return error.VersionConflict;
+        try entry.requireServing(snap.policy_generation, snap.catalog_epoch);
+        const def = table.query_definition orelse return error.Forbidden;
+        const relation = try catalog.server.sql_schema_cache.resolve(catalog.server.sqlPlanCacheIo(), a, def.schema_json, table.table_id, table.name);
+        if (relation.schema_version != snap.schema_version) return error.VersionConflict;
+        const ordinal = for (relation.columns, 0..) |column, i| {
+            if (std.mem.eql(u8, column.name, entry.tenant_column)) break i;
+        } else return error.Forbidden;
+        for (snap.records) |record| {
+            if (record.tenant_writer_version == 1 and record.isTenantBoundaryOn(ordinal, relation.storage_mode == .document, entry.tenant_column)) break;
+        } else return error.VersionConflict;
+        var validator = try catalog.server.sql_schema_cache.pinValidator(catalog.server.sqlPlanCacheIo(), a, def.schema_json);
+        defer validator.deinit();
+        task.logical_pk = relation.storage_mode == .relational and logicalPrimaryKey(validator.validator().schema, entry.tenant_column);
+        if (!task.logical_pk and !mapped and !preflight) return error.VersionConflict;
+        task.writer_version = 1;
+        task.preflight = preflight;
+        task.mapped = mapped;
+        task.scanned = 0;
+        task.legacy = 0;
+        task.schema = snap.schema_version;
+        task.policy = snap.policy_generation;
+        task.epoch = snap.catalog_epoch;
+    }
     var tx = docs.Control{};
     try tx.observe(a, id, prior);
     try task.store(a, &tx, id, true);
@@ -217,7 +290,7 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
     const profile = server.tenantProfile() orelse return error.Forbidden;
     if (command.migration == null and !profile.placement.sql_management and (command.mode != null or !profile.placement.managed_workers)) return error.Forbidden;
     const tenant = switch (command.tenant) {
-        .parameter => if (params.len == 1 and params[0] == .string) params[0].string else return error.InvalidSqlParameters,
+        .parameter => if (params.len == @as(usize, if (command.lookup_key) 2 else 1) and params[0] == .string) params[0].string else return error.InvalidSqlParameters,
         .string => |id| if (params.len == 0) id else return error.InvalidSqlParameters,
         else => return error.InvalidSqlParameters,
     };
@@ -226,7 +299,7 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
     const table = try grants.controlTable(a, server, context, profile.grants_table_id orelse return error.Forbidden);
     const catalog = Catalog{ .server = server, .context = context, .name = table };
     var tx = docs.Control{};
-    if (command.migration != null) return migration(a, catalog, identity, command, prefix);
+    if (command.migration != null) return migration(a, catalog, identity, command, prefix, if (command.lookup_key) if (params[1] == .string) params[1].string else return error.InvalidSqlParameters else null);
     const mode = if (command.mode) |name| try Mode.parse(name) else null;
     var buffer: [8]Pair = undefined;
     var count: usize = 0;

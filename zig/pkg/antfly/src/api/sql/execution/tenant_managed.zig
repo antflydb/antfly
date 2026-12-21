@@ -28,7 +28,7 @@ const Server = http.ApiHttpServer;
 const Row = local.api_table_read_source.LookupResponse;
 const eq = std.mem.eql;
 
-pub const Phase = enum { queued, copying, validating, ready, canceled };
+pub const Phase = enum { queued, inspecting, checked, copying, validating, ready, canceled };
 pub const Reason = enum { none, authorization, capacity, conflict, unavailable, schema, incompatible };
 pub const Stage = enum { none, admission, binding, privilege, grant, policy, schema, scan, rewrite, checkpoint, prepare, publish, replica };
 pub const Task = struct {
@@ -39,6 +39,12 @@ pub const Task = struct {
     worker: S,
     source: S,
     migration: bool = false,
+    writer_version: u8 = 0,
+    preflight: bool = false,
+    mapped: bool = false,
+    logical_pk: bool = false,
+    scanned: u64 = 0,
+    legacy: u64 = 0,
     phase: Phase = .queued,
     reason: Reason = .none,
     rows: u64 = 0,
@@ -55,7 +61,7 @@ pub const Task = struct {
     }
 
     pub fn active(self: Task) bool {
-        return self.phase != .ready and self.phase != .canceled;
+        return self.phase != .checked and self.phase != .ready and self.phase != .canceled;
     }
 
     pub fn store(self: Task, a: A, tx: *docs.Control, id: S, enqueue: bool) !void {
@@ -75,7 +81,7 @@ pub const Task = struct {
         if (!try http.tablePermissionCurrentlyAllowed(x.caller, name, .replicate)) return error.Forbidden;
         self.stage = .grant;
         if (self.migration) {
-            if (!x.entry.online_rekey or self.root != self.target or !x.grant.rekey or !eq(u8, self.source, name)) return error.Forbidden;
+            if (self.writer_version != 1 or !x.entry.online_rekey or self.root != self.target or !x.grant.rekey or !eq(u8, self.source, name)) return error.Forbidden;
         } else if (!x.grant.replicate or x.entry.replica_source != self.root or
             !try http.tablePermissionCurrentlyAllowed(x.caller, self.source, .replicate)) return error.Forbidden;
         const inc = try std.fmt.allocPrint(x.a, "{x}", .{&(x.caller.user_instance_id orelse return error.Forbidden)});
@@ -87,6 +93,17 @@ pub const Task = struct {
         self.stage = if (self.migration) .policy else .replica;
     }
 };
+
+pub const Mapping = struct { old: S, new: S };
+
+/// The grant control table is private. Bound the index key even for long
+/// legacy IDs and compare the original bytes again at lookup.
+pub fn mappingKey(a: A, root: u64, prefix: S, old: S) !S {
+    if (old.len == 0 or old.len > 4096 or !std.unicode.utf8ValidateSlice(old)) return error.InvalidSqlParameters;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old, &digest, .{});
+    return std.fmt.allocPrint(a, "rm1/{d}/{s}{x}", .{ root, prefix, &digest });
+}
 
 pub fn ticketKey(a: A, migration: bool, root: u64, prefix: S) !S {
     return std.fmt.allocPrint(a, "{s}/{d}/{s}state", .{ if (migration) "r1" else "w1", root, prefix });

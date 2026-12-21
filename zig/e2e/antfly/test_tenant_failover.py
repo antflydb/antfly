@@ -312,7 +312,14 @@ def test_tenant_quota_process_loss(tenant_cluster):
 
 
 def _install_tenant_policy(
-    c, admin, table_id, column="tenant_id", table="tenant_docs", *, declarative=False
+    c,
+    admin,
+    table_id,
+    column="tenant_id",
+    table="tenant_docs",
+    *,
+    declarative=False,
+    migrate=False,
 ):
     if c.backend == "quepaxa":
         # Each catalog voter can serve a linearizable status read. The
@@ -391,6 +398,34 @@ def _install_tenant_policy(
             )
             assert 400 <= rejected.status_code < 500, rejected.text[:240]
         assert serving() == pin
+        if migrate:
+            statement = (
+                f'ALTER TABLE "{table}" SET TENANT KEY ("{column}") FOR MIGRATION'
+            )
+            ddl(statement)
+
+            def upgraded():
+                current = serving()
+                return (
+                    current
+                    if current
+                    and current["policy_generation"] > pin["policy_generation"]
+                    else None
+                )
+
+            pin = wait_until(upgraded, timeout_s=60)
+            assert pin
+            ddl(statement)
+            ddl(f"ALTER TABLE {table} SET TENANT KEY ({column})")
+            for invalid in [
+                f"DROP POLICY antfly_tenant_key ON {table}",
+                f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY",
+            ]:
+                result = admin.post(
+                    sql_base + "/sql", json={"statement": invalid}, timeout=15
+                )
+                assert result.status_code not in (200, 202), result.text[:200]
+            assert serving() == pin
     return pin
 
 
@@ -2636,7 +2671,12 @@ def test_tenant_document_rekey(tenant_cluster):
         data["z" * 800] = {"account": "t0", "label": "long"}
         _seed_cluster_docs_when_writable(c, admin, "tenant_docs", data)
         entry = _install_tenant_policy(
-            c, admin, c.table_ids["tenant_docs"], "account", declarative=True
+            c,
+            admin,
+            c.table_ids["tenant_docs"],
+            "account",
+            declarative=True,
+            migrate=True,
         )
     entry.update(
         tenant_column="account",
@@ -2654,8 +2694,22 @@ def test_tenant_document_rekey(tenant_cluster):
     def state():
         return _placement_sql(base, "SHOW TENANT $1 MIGRATION ON tenant_docs")
 
-    _placement_sql(base, start + "0")
-    assert wait_until(lambda: int(state()["rows_moved"]) > 0, timeout_s=35), repr(
+    _placement_sql(base, start + "0", expected=409)
+    _placement_sql(base, start.replace("'running'", "'preflight'") + "0")
+    assert wait_until(lambda: state()["phase"] == "checked", timeout_s=65), state()
+    check = state()
+    assert check["writer_version"] == 1 and not check["logical_primary_key"]
+    assert (
+        int(check["legacy_rows"]) == 6
+        and int(check["rows_scanned"]) == 7
+        and int(check["rows_moved"]) == 0
+    )
+    assert {r[0] for r in sql("SELECT _id FROM tenant_docs")["rows"]} == set(data) - {
+        "old-other"
+    }
+    start = start.replace("'running'", "'running_mapped'")
+    _placement_sql(base, start + "1")
+    assert wait_until(lambda: int(state()["rows_moved"]) > 0, timeout_s=65), repr(
         state()
     )
     grant()
@@ -2667,17 +2721,24 @@ def test_tenant_document_rekey(tenant_cluster):
     assert len(sql("SELECT label FROM tenant_docs")["rows"]) == 7
     _placement_sql(
         base,
-        "ALTER TENANT $1 SET MIGRATION ON tenant_docs = 'canceled' IF GENERATION 1",
+        "ALTER TENANT $1 SET MIGRATION ON tenant_docs = 'canceled' IF GENERATION 2",
     )
     assert int(state()["rows_moved"]) == moved
     grant(rekey=True)
-    _placement_sql(base, start + "2")
-    assert wait_until(lambda: state()["phase"] == "ready", timeout_s=100), repr(state())
+    _placement_sql(base, start + "3")
+    assert wait_until(lambda: state()["phase"] == "ready", timeout_s=145), repr(state())
     assert int(state()["rows_moved"]) == 6
     rows = sql("SELECT _id,label FROM tenant_docs ORDER BY label")["rows"]
     assert [r[1] for r in rows] == ["already-scoped", "long"] + [
         f"value-{i}" for i in range(5)
     ]
+    lookup = "SHOW TENANT $1 MIGRATION ON tenant_docs KEY $2"
+    sql(lookup, ["t0", "old-0"], 403)
+    for new_id, label in rows:
+        old_id = next(key for key, doc in data.items() if doc["label"] == label)
+        mapping = _placement_sql(base, lookup, ("t0", old_id))
+        assert mapping["new_id"] == (None if old_id == taken else new_id)
+        assert _placement_sql(base, lookup, ("t1", old_id))["new_id"] is None
     assert rows[0][0] == taken
     assert len({r[0] for r in rows}) == 7
     assert all(r[0].startswith("t/dDA/") and len(r[0]) <= 1024 for r in rows)
@@ -2728,7 +2789,7 @@ def test_tenant_online_rekey(tenant_cluster):
         ddl(seed + ",".join(f"('old{i:03}','t0','n{i}','original')" for i in range(67)))
         ddl(seed + "('foreign','t1','n0','other')")
         pin = _install_tenant_policy(
-            c, admin, table_id, table="documents", declarative=True
+            c, admin, table_id, table="documents", declarative=True, migrate=True
         )
     pin.update(native_sql_writes=True, tenant_keys=False, online_rekey=True)
     base = _activate_tenant_tables(c, [pin])[0]
@@ -2769,6 +2830,8 @@ def test_tenant_online_rekey(tenant_cluster):
     stmt = "INSERT INTO documents (tenant_id,id,content) VALUES ('t0','another','concurrent') RETURNING _id"
     assert sql(stmt)["rows"][0][0].startswith("t/dDA/")
     assert wait_until(lambda: state()["phase"] == "ready", timeout_s=90), state()
+    assert state()["writer_version"] == 1 and state()["logical_primary_key"]
+    assert int(state()["legacy_rows"]) == 67
     assert int(state()["rows_moved"]) == 67
     change("canceled", 3, 409)
     assert sql("SELECT content FROM documents WHERE id='n0'")["rows"] == [["changed"]]

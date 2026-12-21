@@ -173,8 +173,12 @@ pub const Record = struct {
     /// public SQL aliases. Persist the schema-bound ordinal -> literal JSON
     /// key mapping. Empty slots cannot be referenced by a policy.
     document_fields: ?[]const []const u8 = null,
+    /// Zero is the original policy encoding. Once published the owner
+    /// checks the signed writer protocol and every inserted physical key.
+    tenant_writer_version: u8 = 0,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (std.mem.eql(u8, field, "tenant_writer_version")) return self.tenant_writer_version == 0;
         return std.mem.eql(u8, field, "document_fields") and self.document_fields == null;
     }
 
@@ -253,6 +257,7 @@ pub const Record = struct {
         if (self.id == 0 or self.generation == 0 or self.table_id == 0 or std.mem.allEqual(u8, &self.schema_digest, 0) or
             self.name.len == 0 or self.name.len > 128 or !self.commands.any() or self.roles.len == 0 or self.roles.len > 256)
             return error.InvalidRowPolicyRecord;
+        if (self.tenant_writer_version != 0 and (self.tenant_writer_version != 1 or !std.mem.eql(u8, self.name, "antfly_tenant_key"))) return error.InvalidRowPolicyRecord;
         for (self.name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return error.InvalidRowPolicyRecord;
         for (self.roles, 0..) |role, i| {
             if (role.len == 0 or role.len > 128 or !std.unicode.utf8ValidateSlice(role)) return error.InvalidRowPolicyRecord;
@@ -276,6 +281,11 @@ pub const Record = struct {
                 if (!std.mem.eql(u8, field, documentField(column))) return error.RowPolicyCatalogChanged;
             }
         }
+        if (self.tenant_writer_version != 0) {
+            for (table.columns, 0..) |column, i| {
+                if (column.type == .string and self.isTenantBoundaryOn(i, table.storage_mode == .document, column.name)) break;
+            } else return error.InvalidRowPolicyRecord;
+        }
         if (self.using) |program| try program.validate(table.columns, settings);
         if (self.with_check) |program| try program.validate(table.columns, settings);
     }
@@ -288,6 +298,7 @@ pub const max_definitions = 1024;
 // at the limit. These rows must remain readable and removable after upgrade.
 pub const max_stored_definitions = max_definitions + 1;
 pub const capacity_checked_version: u16 = 2;
+pub const writer_barrier_version: u16 = 3;
 
 pub const Command = struct {
     /// Admission-only. Converted to a fenced publication before replication.

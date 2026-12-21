@@ -178,6 +178,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     if (table.schema_version != native.version) return error.CatalogGenerationChanged;
 
     const prior = findPolicy(state, physical.table_id, ddl.name);
+    if (prior) |record| if (record.tenant_writer_version != 0 and ddl.tenant_key == null) return error.RowPolicyUnsupported;
     if (bound) |objects| if (objects.policy) |expected| {
         if (expected.id != (if (prior) |p| p.id else 0) or expected.generation != (if (prior) |p| p.generation else 0)) return error.CatalogGenerationChanged;
     };
@@ -222,6 +223,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
                 .schema_version = table.schema_version,
                 .schema_digest = schema_digest,
                 .name = ddl.name,
+                .tenant_writer_version = if (ddl.for_migration) 1 else if (prior) |p| p.tenant_writer_version else 0,
                 .commands = commands,
                 .document_fields = if (native.storage_mode == .document) try policies.Record.bindDocumentFields(a, table.columns) else null,
                 .roles = if (ddl.roles_specified) try bindRoles(server, context, a, ddl, state.revision) else if (prior) |value| value.roles else &.{"PUBLIC"},
@@ -240,8 +242,11 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
                 if (prior) |existing| {
                     if (!existing.isTenantBoundaryOn(ordinal, document, column)) return error.CatalogAlreadyExists;
                     if (key_status) |stamp| switch (stamp.phase) {
-                        .active => return .{},
-                        .pending_install, .serving_install => return .{ .mutation_outcome = .committed_pending },
+                        .active => if (record.tenant_writer_version == existing.tenant_writer_version) return .{},
+                        .pending_install, .serving_install => {
+                            if (record.tenant_writer_version != existing.tenant_writer_version) return error.RowPolicyCatalogChanged;
+                            return .{ .mutation_outcome = .committed_pending };
+                        },
                         .disabled => {},
                         else => return error.RowPolicyCatalogChanged,
                     };

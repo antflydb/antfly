@@ -10142,7 +10142,7 @@ pub const ApiHttpServer = struct {
             // Each proof is scoped to one phase on the admitted target.
             const mutation_phase = switch (scope.purpose) {
                 .update, .update_select, .delete, .delete_select, .normalize, .normalize_select, .integrity => scope.access == .read,
-                .sql_write => scope.access == .write,
+                .sql_write, .tenant_sql_v1 => scope.access == .write,
                 .ordinary => false,
             };
             const write = permission == .write and mutation_phase and
@@ -10188,7 +10188,7 @@ pub const ApiHttpServer = struct {
             .write => .write,
             else => return error.RowPolicyAuthenticationRequired,
         };
-        if (scope.purpose != .ordinary and scope.purpose != .sql_write) {
+        if (scope.purpose != .ordinary and !scope.purpose.sqlMutation()) {
             if (permission != .write) return error.RowPolicyAuthenticationRequired;
             bound_scope.access = .read;
         }
@@ -10224,7 +10224,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn rowPolicyMutationReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: ?*const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose) !?[]u8 {
-        if (purpose == .ordinary or purpose == .sql_write) return error.RowPolicyAuthenticationRequired;
+        if (purpose == .ordinary or purpose.sqlMutation()) return error.RowPolicyAuthenticationRequired;
         return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null);
     }
 
@@ -10297,8 +10297,8 @@ pub const ApiHttpServer = struct {
             .purpose = purpose,
             // Local users derive access when the manager signs. Gateway
             // credentials have no local manager to perform that conversion.
-            .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose == .sql_write)) or
-                (authenticated.gateway_policy != null and purpose == .sql_write))) .write else .read,
+            .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose.sqlMutation())) or
+                (authenticated.gateway_policy != null and purpose.sqlMutation()))) .write else .read,
         };
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;

@@ -124,7 +124,7 @@ pub const Attempt = struct {
             task.rows = try std.math.add(u64, task.rows, n);
             task.reason = .none;
             task.stage = .none;
-            if (finish) task.phase = .ready else if (task.phase == .queued) task.phase = .copying;
+            if (finish) task.phase = if (task.preflight) .checked else .ready else if (task.phase == .queued) task.phase = .copying;
             try tx.observe(x.a, self.id, self.row);
             return task.store(x.a, tx, self.id, false);
         }

@@ -34,12 +34,15 @@ import (
 )
 
 const TenantGatewayHeader = "X-Antfly-Tenant-Gateway"
+const TenantWriterHeader = "X-Antfly-Tenant-Writer"
 const TenantPlacementHeader = "X-Antfly-Tenant-Placement"
 const TenantPrincipalHeader = "X-Antfly-Trusted-Principal"
 
 // TenantGatewayCapabilities describes the active profile on a single ingress.
 // A controller must check every serving ingress after a rollout.
 type TenantGatewayCapabilities struct {
+	// WriterVersion zero describes a legacy ingress without migration support.
+	WriterVersion uint8 `json:"-"`
 	// PlacementRevision acknowledges loaded intent. Moving replicas may still be in progress.
 	PlacementRevision  string `json:"-"`
 	Version            int    `json:"version"`
@@ -60,6 +63,12 @@ func ParseTenantGatewayCapabilities(h http.Header) (TenantGatewayCapabilities, e
 	var result TenantGatewayCapabilities
 	if len(values) != 1 || len(values[0]) > 1024 || jsonv2.Unmarshal([]byte(values[0]), &result) != nil || result.Version != 1 {
 		return TenantGatewayCapabilities{}, errors.New("unsupported tenant gateway contract")
+	}
+	if writers := h.Values(TenantWriterHeader); len(writers) != 0 {
+		if len(writers) != 1 || writers[0] != "1" {
+			return TenantGatewayCapabilities{}, errors.New("unsupported tenant writer protocol")
+		}
+		result.WriterVersion = 1
 	}
 	var fields map[string]json.RawMessage
 	if revisions := h.Values(TenantPlacementHeader); len(revisions) != 0 {

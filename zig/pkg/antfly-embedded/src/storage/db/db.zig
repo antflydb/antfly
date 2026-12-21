@@ -26021,7 +26021,7 @@ pub const DB = struct {
         if (principal.access != .write) return error.RowPolicyAuthenticationRequired;
         const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
         const schema = schema_view.tableSchema().*;
-        var requirements = try row_policy_bundle_mod.MutationRequirements.init(self.alloc, input_predicates, principal);
+        var requirements = try row_policy_bundle_mod.MutationRequirements.init(self.alloc, input_predicates, principal, bundle.parsed.value.records);
         defer requirements.deinit(self.alloc);
         const select_check = if (requirements.needsSelect()) try bundle.captureEvaluationAtSchemaView(self.alloc, schema_view, principal, .select) else null;
         defer if (select_check) |evaluation| evaluation.deinit();

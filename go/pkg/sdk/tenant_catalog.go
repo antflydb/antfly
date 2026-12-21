@@ -165,6 +165,17 @@ func TenantKeyRequest(table, column string) (SQLRequest, error) {
 	return SQLRequest{Statement: fmt.Sprintf(`ALTER TABLE "%s" SET TENANT KEY ("%s")`, table, column)}, nil
 }
 
+// TenantMigrationKeyRequest upgrades a table to the persistent scoped
+// writer protocol. Wait for publication before starting the first job.
+func TenantMigrationKeyRequest(table, column string) (SQLRequest, error) {
+	req, err := TenantKeyRequest(table, column)
+	if err != nil {
+		return SQLRequest{}, err
+	}
+	req.Statement += " FOR MIGRATION"
+	return req, nil
+}
+
 // TenantPlacementStatus separates requested placement from serving ownership.
 type TenantPlacementStatus struct {
 	Phase         string `json:"phase,omitempty"`
@@ -245,12 +256,17 @@ func (c *AntflyClient) SetTenantPlacement(ctx context.Context, tenant, mode stri
 // TenantRekeyStatus describes one authenticated tenant's physical key conversion.
 // A canceled conversion leaves mixed reads available. Only ready enables pruning.
 type TenantRekeyStatus struct {
-	TableID       uint64 `json:"table_id,string"`
-	Generation    uint64 `json:"generation,string"`
-	Phase         string `json:"phase"`
-	BlockedAt     string `json:"blocked_at,omitempty"`
-	BlockedReason string `json:"blocked_reason"`
-	RowsMoved     uint64 `json:"rows_moved,string"`
+	WriterVersion     uint8  `json:"writer_version"`
+	LogicalPrimaryKey bool   `json:"logical_primary_key"`
+	IDMapping         bool   `json:"id_mapping"`
+	RowsScanned       uint64 `json:"rows_scanned,string"`
+	LegacyRows        uint64 `json:"legacy_rows,string"`
+	TableID           uint64 `json:"table_id,string"`
+	Generation        uint64 `json:"generation,string"`
+	Phase             string `json:"phase"`
+	BlockedAt         string `json:"blocked_at,omitempty"`
+	BlockedReason     string `json:"blocked_reason"`
+	RowsMoved         uint64 `json:"rows_moved,string"`
 }
 
 func rekeyRequest(tenant, table string) (SQLRequest, error) {
@@ -279,11 +295,42 @@ func (c *AntflyClient) ShowTenantMigration(ctx context.Context, tenant, table st
 		return TenantRekeyStatus{}, errors.New("invalid tenant migration status")
 	}
 	switch s.Phase {
-	case "idle", "queued", "copying", "validating", "ready", "canceled":
+	case "idle", "queued", "inspecting", "checked", "copying", "validating", "ready", "canceled":
 		return s, nil
 	default:
 		return TenantRekeyStatus{}, errors.New("unknown tenant migration phase")
 	}
+}
+
+// TenantKeyMapping is operator-only. A nil NewID means no move was
+// recorded, including when the key was already scoped.
+type TenantKeyMapping struct {
+	TableID uint64  `json:"table_id,string"`
+	NewID   *string `json:"new_id"`
+}
+
+func (c *AntflyClient) LookupTenantMigrationKey(ctx context.Context, tenant, table, old string) (TenantKeyMapping, error) {
+	var m TenantKeyMapping
+	req, err := rekeyRequest(tenant, table)
+	if err != nil {
+		return m, err
+	}
+	if len(old) == 0 || len(old) > 4096 || !utf8.ValidString(old) {
+		return m, errors.New("invalid legacy key")
+	}
+	req.Statement += " KEY $2"
+	key, _ := json.Marshal(old)
+	req.Parameters = append(req.Parameters, key)
+	result, err := c.ExecuteSQL(ctx, req)
+	if err != nil {
+		return m, err
+	}
+	var raw string
+	part, _ := NewTenantPartition(tenant)
+	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || json.Unmarshal([]byte(raw), &m) != nil || m.TableID == 0 || (m.NewID != nil && !validArchiveKey(part, *m.NewID)) {
+		return TenantKeyMapping{}, errors.New("invalid tenant key mapping")
+	}
+	return m, nil
 }
 
 // SetTenantMigration starts or resumes a job using a separately authorized
@@ -294,7 +341,7 @@ func (c *AntflyClient) SetTenantMigration(ctx context.Context, tenant, table, st
 	if err != nil {
 		return err
 	}
-	if (state != "running" && state != "canceled") || state == "canceled" && worker != "" || (expected == 0 && worker == "") {
+	if (state != "preflight" && state != "running" && state != "running_mapped" && state != "canceled") || state == "canceled" && worker != "" || (expected == 0 && worker == "") {
 		return errors.New("invalid migration state")
 	}
 	req.Statement = fmt.Sprintf(`ALTER TENANT $1 SET MIGRATION ON "%s" = '%s'`, table, state)

@@ -671,6 +671,7 @@ pub const SchemaChange = union(enum) {
 pub const PolicyDdl = struct {
     /// SET TENANT KEY installs and publishes the restrictive policy together.
     tenant_key: ?[]const u8 = null,
+    for_migration: bool = false,
     action: enum { create, alter, drop, enable, disable },
     name: []const u8,
     table: Name,

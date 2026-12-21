@@ -22849,6 +22849,11 @@ pub const RaftApplyStore = struct {
             try restoreStagingLocksTableTxn(&txn, group_id, request.table_id) or
             try self.fkGenerationTableLockedTxn(&txn, group_id, request.table_id)) return error.RowPolicyCatalogChanged;
         const identity = try self.policyTableSchemaTxn(a, &txn, group_id, request.table_id);
+        if (!request.enable) {
+            for (try system_catalog_storage.loadPolicies(a, &txn, group_id)) |record| {
+                if (record.table_id == request.table_id and record.tenant_writer_version != 0) return error.RowPolicyUnsupported;
+            }
+        }
         if (request.enable and identity.is_partition) return error.RowPolicyUnsupported;
         if (request.enable and (identity.has_indexes or identity.has_schema_search)) return error.RowPolicyUnsupported;
         if (request.enable and identity.has_graph and !try self.relationalTopologyStoresAtLeastTxn(&txn, group_id, metadata_table_manager.graph_row_policy_protocol_version))
@@ -22986,6 +22991,10 @@ pub const RaftApplyStore = struct {
         var admitted = command;
         admitted.publication = null;
         admitted.enable_on_put = false;
+        if (command.change == .put and command.change.put.tenant_writer_version != 0) {
+            if (!command.enable_on_put) return error.InvalidRowPolicyRecord;
+            admitted.version = sql_policies.writer_barrier_version;
+        }
         if (command.enable_on_put and command.change != .put) return error.InvalidRowPolicyRecord;
         const table_id = switch (command.change) {
             .put => |record| record.table_id,

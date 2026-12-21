@@ -6645,6 +6645,7 @@ pub const AntflyApiHandler = struct {
                 .tenant_tools = profile.tenant_tools,
             }, .{});
             try ctx.setHeader("X-Antfly-Tenant-Gateway", capabilities);
+            try ctx.setHeader("X-Antfly-Tenant-Writer", "1");
             if (profile.placement.revision) |revision| try ctx.setHeader("X-Antfly-Tenant-Placement", revision);
             try ctx.setHeader("Cache-Control", "no-store");
         }
