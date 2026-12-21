@@ -526,6 +526,12 @@ pub const Authority = struct {
     /// Audit the transfer stream independently of the outer WAL key.
     /// The caller verifies the Raft receipt and the exact encrypted size.
     pub fn verifyTransferKeys(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+        return self.verifyBackendTransferKeys(.raft, a, io, group, index, term, reader, witness, max_bytes);
+    }
+
+    /// Native directory identities bind the consensus backend even though
+    /// the payload and witness share the same framing and key provider.
+    pub fn verifyBackendTransferKeys(self: Authority, backend: enum { raft, quepaxa }, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
@@ -571,7 +577,7 @@ pub const Authority = struct {
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(prefix[0..n]);
             var scope: PortableNativeScope = undefined;
-            const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, true);
+            const native = try self.transferNativeKeys(io, group, index, identity.frozen_base != null, &scope, backend == .raft);
             keys.primary = try input.checkpointDependency(a, &hash, std.mem.readInt(u64, header[64..72], .little), native.primary, &keys.ciphers.primary);
             if (native.frozen) |frozen| {
                 var count: [8]u8 = undefined;

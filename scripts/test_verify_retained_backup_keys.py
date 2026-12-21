@@ -3617,6 +3617,63 @@ def test_native_primary_archive_checks_inner_keys(
         ]
 
 
+def history_transfer():
+    cipher = "aes256-gcm"
+    store = dict(
+        envelope_cipher=cipher, manifest_cipher=cipher, runs=1, aes256_gcm_runs=1
+    )
+    scope = "ab" * 16
+    materialization = "cd" * 16
+    cut = f"{scope}/group-42/index-28"
+
+    def descriptor(role, domain, member):
+        return dict(
+            version=1,
+            revision=1,
+            cipher=cipher,
+            key_reference=role,
+            key_version=None,
+            member=member,
+            scope=domain,
+            role=f"raft_transfer_{role}",
+            recovery="cold_reopen_and_read",
+        )
+
+    return dict(
+        index=28,
+        transfer_scope=scope,
+        transfer_materialization=materialization,
+        payload_key_id="payload",
+        primary_key_id="primary",
+        frozen_key_id="frozen",
+        witness_key_id="witness",
+        transfer_ciphers=dict(
+            payload=dict(envelope_cipher=cipher, cipher=cipher),
+            primary=store,
+            frozen=store,
+            witness=cipher,
+        ),
+        transfer_dependencies=dict(
+            payload=descriptor("payload", "antfly/data-raft/apply-snapshot/v1", cut),
+            witness=descriptor(
+                "witness",
+                "antfly/data-raft/apply-snapshot-witness/v1",
+                f"{cut}/{materialization}",
+            ),
+            primary=descriptor(
+                "primary",
+                "antfly/directory-primary-key/v1",
+                f"quepaxa/native/{cut}/primary",
+            ),
+            frozen=descriptor(
+                "frozen",
+                "antfly/directory-primary-key/v1",
+                f"quepaxa/native/{cut}/frozen",
+            ),
+        ),
+    )
+
+
 @pytest.fixture
 def sealed_history(tmp_path):
     root = tmp_path / "archive"
@@ -3642,6 +3699,8 @@ def sealed_history(tmp_path):
         node=1,
         voters=3,
         compacted=True,
+        snapshot_index=28,
+        transfer_scope="ab" * 16,
         ready=dict(
             group=42,
             predecessor_epoch=7,
@@ -3675,6 +3734,11 @@ def sealed_history(tmp_path):
         "epoch",
         "voters",
         "compacted",
+        "missing_scope",
+        "zero_scope",
+        "future_index",
+        "boolean_index",
+        "uncompacted_transfer",
     ],
 )
 def test_invalid_history_pin_rejected(sealed_history, fault):
@@ -3695,6 +3759,16 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         copy["owner"] = copy["owner"].replace("/2/", f"/{application}/")
     elif fault == "path":
         copy["path"] = "directory.key"
+    elif fault == "missing_scope":
+        del pin["transfer_scope"]
+    elif fault == "zero_scope":
+        pin["transfer_scope"] = "00" * 16
+    elif fault == "future_index":
+        pin["snapshot_index"] = pin["ready"]["cut"]["index"] + 1
+    elif fault == "boolean_index":
+        pin["snapshot_index"] = True
+    elif fault == "uncompacted_transfer":
+        pin["compacted"] = False
     else:
         pin[fault] = dict(node=True, voters=4, extra=1, compacted=1)[fault]
     with pytest.raises(ValueError):
@@ -3709,6 +3783,13 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         "wrong_plan",
         "wrong_node",
         "wrong_envelope",
+        "missing_transfer",
+        "wrong_scope",
+        "wrong_checkpoint",
+        "wrong_member",
+        "wrong_backend",
+        "missing_primary",
+        "changed_transfer_ring",
         "failed",
         "symlink",
         "limit",
@@ -3726,6 +3807,9 @@ def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fa
         wrapping_key_id="new",
         sha256=copy["sha256"],
     )
+    transfer_ring = wal.parent.parent / "transfer.json"
+    transfer_ring.write_text("{}")
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING", str(transfer_ring))
     calls = []
     if fault == "symlink":
         (wal / "alias").symlink_to(wal / "run.tbl")
@@ -3744,6 +3828,21 @@ def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fa
         ]
         assert json.loads(request) == pin["ready"]
         replay = json.loads(json.dumps(dict(version=1, envelope=envelope, **pin)))
+        if fault != "missing_transfer":
+            replay["transfer"] = history_transfer()
+        if fault == "wrong_scope":
+            replay["transfer"]["transfer_scope"] = "ef" * 16
+        if fault == "wrong_checkpoint":
+            replay["transfer"]["index"] = 29
+        if fault == "wrong_member":
+            replay["transfer"]["transfer_dependencies"]["payload"]["member"] = "other"
+        if fault == "wrong_backend":
+            primary = replay["transfer"]["transfer_dependencies"]["primary"]
+            primary["member"] = primary["member"].replace("quepaxa/", "raft/")
+        if fault == "missing_primary":
+            replay["transfer"]["primary_key_id"] = None
+        if fault == "changed_transfer_ring":
+            transfer_ring.write_text("changed")
         if fault == "failed":
             raise subprocess.CalledProcessError(1, command)
         if fault == "changed":
@@ -3766,6 +3865,15 @@ def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fa
     assert calls == ["verify-directory-key", "verify-quepaxa-history"]
     assert result["status"] == "verified_other_key"
     assert result["quepaxa_history"] == pin
+    assert result["quepaxa_transfer"] == history_transfer()
+    for key in ("primary", "payload", "witness", "frozen"):
+        args.retiring_keys = {key}
+        blocked = retention.verify(copy, args, {})
+        assert blocked["status"] == "requires_key"
+        assert (
+            key
+            in fleet.local_dependencies(dict(blocked, format="directory_key"), False)[0]
+        )
     (wal / "run.tbl").write_bytes(b"later change")
     assert not retention.current_generations(sources["sealed"])
 

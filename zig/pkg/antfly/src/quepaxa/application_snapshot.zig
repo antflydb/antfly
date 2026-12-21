@@ -29,7 +29,7 @@ pub const Snapshot = struct {
     const magic = "AFQASNP1";
     const native_magic = "AFQASNP2";
     const protected_native_magic = "AFQASNP3";
-    const header_len = 88;
+    pub const header_len = 88;
     const tag_len = 32;
 
     const Format = enum {
@@ -258,6 +258,8 @@ pub const Snapshot = struct {
         cut: Cut,
         tag: [tag_len]u8,
         length: usize,
+        native_offset: usize,
+        protected_native: bool,
         results_offset: usize,
         results_len: usize,
     };
@@ -290,6 +292,8 @@ pub const Snapshot = struct {
             .cut = layout.cut,
             .tag = tag,
             .length = @intCast(length),
+            .native_offset = layout.native_at,
+            .protected_native = layout.format == .protected_native,
             .results_offset = layout.results_at,
             .results_len = layout.tag_at - layout.results_at,
         };

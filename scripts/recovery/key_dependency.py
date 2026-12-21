@@ -869,11 +869,51 @@ def transfer_descriptors(copy, *, required=False):
         if roles and (required or "key_dependency" in copy):
             raise ValueError("missing required transfer descriptors")
         return {}
-    raw = copy.get("transfer_dependencies")
-    materialization = copy.get("transfer_materialization")
     owner = validate_wal_owner(
         copy["owner"], group=cut_number(copy, "group") if "group" in copy else None
     )
+    if not owner:
+        raise ValueError("inconsistent Raft transfer descriptors")
+    EnvelopeDependency.read(copy, "raft_snapshot", required=True)
+    return _transfer_descriptors(copy, roles, owner[2], "raft")
+
+
+def quepaxa_transfer(copy):
+    """Require complete native transfer evidence for a compacted predecessor."""
+    history = copy.get("quepaxa_history")
+    if not history or not history["compacted"]:
+        if "quepaxa_transfer" in copy:
+            raise ValueError("unexpected QuePaxa transfer evidence")
+        return {}, {}
+    transfer = copy.get("quepaxa_transfer")
+    if (
+        not isinstance(transfer, dict)
+        or transfer.keys()
+        != {
+            *RAFT_TRANSFER_FIELDS,
+            "index",
+            "transfer_ciphers",
+            "transfer_dependencies",
+            "transfer_materialization",
+        }
+        or transfer["transfer_scope"] != history["transfer_scope"]
+        or cut_number(transfer, "index") != cut_number(history, "snapshot_index")
+        or transfer["index"] > cut_number(history["ready"]["cut"], "index")
+        or transfer["witness_key_id"] is None
+        or transfer["primary_key_id"] is None
+    ):
+        raise ValueError("invalid QuePaxa checkpoint transfer")
+    roles = raft_transfer_roles(transfer)
+    group = cut_number(history["ready"], "group")
+    return _transfer_descriptors(
+        transfer, roles, group, "quepaxa"
+    ), raft_transfer_ciphers(transfer, roles, True)
+
+
+def _transfer_descriptors(copy, roles, group, backend):
+    """Both consensus backends use the same authenticated apply snapshot format."""
+    raw = copy.get("transfer_dependencies")
+    materialization = copy.get("transfer_materialization")
     if (
         not roles
         or not isinstance(raw, dict)
@@ -882,12 +922,10 @@ def transfer_descriptors(copy, *, required=False):
         != {name for name, _ in roles}
         or not isinstance(materialization, str)
         or not re.fullmatch("[0-9a-f]{32}", materialization)
-        or not owner
     ):
         raise ValueError("inconsistent Raft transfer descriptors")
-    EnvelopeDependency.read(copy, "raft_snapshot", required=True)
     raft_transfer_ciphers(copy, roles, True)
-    cut = f"{copy['transfer_scope']}/group-{owner[2]}/index-{cut_number(copy, 'index')}"
+    cut = f"{copy['transfer_scope']}/group-{group}/index-{cut_number(copy, 'index')}"
     descriptors = {}
     for role, key in roles:
         cipher = copy["transfer_ciphers"][role]
@@ -903,7 +941,7 @@ def transfer_descriptors(copy, *, required=False):
         else:
             scope, member = (
                 "antfly/directory-primary-key/v1",
-                f"raft/native/{cut}/{role}",
+                f"{backend}/native/{cut}/{role}",
             )
         descriptors[role] = EnvelopeDependency.read(
             dict(key_dependency=raw[role], wrapping_key_id=key, envelope_cipher=cipher),

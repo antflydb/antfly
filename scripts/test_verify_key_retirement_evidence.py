@@ -4274,12 +4274,20 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
     pin(remote, second)
     # The same immutable archive can be rewrapped without changing its manifest.
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change in ("plan", "index", "hash", "voters", "application", "compaction"):
+        from test_verify_retained_backup_keys import history_transfer
+
+        second.update(compacted=True, snapshot_index=28, transfer_scope="ab" * 16)
+        copy["quepaxa_transfer"] = history_transfer()
     if change in ("plan", "index", "hash", "voters", "application"):
         # A different voter's manifest and compaction state are independent.
-        second.update(node=5, compacted=True, manifest_sha256="db" * 32)
+        second.update(node=5, manifest_sha256="db" * 32)
         copy["object_id"] = "ed" * 16
         pin(remote, second)
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        transfer = copy.pop("quepaxa_transfer")
+        assert evidence.reconcile(write(), lambda: now)["status"] == evidence.UNVERIFIED
+        copy["quepaxa_transfer"] = transfer
     if change == "plan":
         second["ready"]["plan_digest"][0] += 1
     elif change == "index":
@@ -4290,8 +4298,6 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
         second["voters"] = 3
     elif change == "node":
         second["node"] += 1
-    elif change == "compaction":
-        second["compacted"] = True
     pin(
         remote,
         second,

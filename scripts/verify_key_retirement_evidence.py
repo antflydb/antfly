@@ -1636,7 +1636,7 @@ def match_local_inventory(
             bindings.append(
                 (
                     ("quepaxa_manifest", history["manifest_sha256"]),
-                    (item["owner"], history),
+                    (item["owner"], history, row.get("quepaxa_transfer")),
                 )
             )
         if item["format"] in (

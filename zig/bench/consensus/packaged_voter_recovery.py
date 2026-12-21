@@ -13,6 +13,10 @@ import tempfile
 
 
 SCENARIOS = {
+    "repeated-compacted": (
+        "--repeated-compacted-voter-replacement",
+        "quepaxa-compacted-history",
+    ),
     "split": ("--split-after-voter-replacement", "quepaxa-successor-split"),
     "five-drain": ("--five-voter-replacement", "quepaxa-five-drain"),
     "five-outage": ("--five-voter-outage-replacement", "quepaxa-five-outage"),
@@ -133,6 +137,8 @@ def exercise(binary, mode, scenario):
         if mode == "relational":
             command.append("--relational-replacement")
         subprocess.run(command, env=env, check=True, stdout=sys.stderr)
+        if scenario == "repeated-compacted":
+            return json.loads((work / "compacted-history-evidence.json").read_bytes())
         return rotation_summary(
             *(
                 json.loads((work / phase / "dependency-manifest.json").read_bytes())
@@ -177,7 +183,11 @@ def main():
                 audit=SCENARIOS[args.scenario][1],
                 binary_sha256=args.binary_sha256,
                 modes=modes,
-                rotations=rotations,
+                **(
+                    {"history": rotations}
+                    if args.scenario == "repeated-compacted"
+                    else {"rotations": rotations}
+                ),
                 status="verified",
             )
         )

@@ -416,8 +416,10 @@ history before and after changing the WAL wrapping key. Supply the SHA-256
 of the exact `archive.v1.json` bytes from a trusted retention record and the
 independently saved catalog ready cut for the same transition. Computing
 a fresh digest from an untrusted restore would lose the binding to the
-original voter. For compacted history, provide the historical peer key in
-`ANTFLY_QUEPAXA_PEER_KEY` through the recovery environment.
+original voter. For compacted history, supply the historical peer key in
+`ANTFLY_QUEPAXA_PEER_KEY`, the transfer keyring path in
+`ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING` and the approved scope in
+`ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE`.
 
 ```sh
 antfly storage verify-quepaxa-history "$archive" /keys/wal.json "$manifest_sha256" < ready-cut.json
@@ -440,6 +442,13 @@ Record `node` (predecessor voter ID), `voters` (3 or 5), `compacted`
 original ready-cut JSON object including the successor plan digest).
 Keep `sha256` on the parent entry bound to the envelope. Rewrap changes
 that digest while preserving the manifest pin and catalog cut.
+
+For compacted archives only, include `transfer_scope` (32 lowercase hex
+digits) and `snapshot_index` in `quepaxa_history`. Pin the index from the
+retained manifest's snapshot. It may precede the final catalog cut. The
+audit reports the authenticated payload, primary, witness and any frozen
+store under `quepaxa_transfer`. Rewrapping the WAL leaves these dependencies
+in place. Keep the historical peer key separately for recovery.
 
 The local audit independently opens the envelope for the inventoried
 owner and runs the history verifier with the same WAL keyring. Both

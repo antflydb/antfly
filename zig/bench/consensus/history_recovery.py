@@ -105,7 +105,15 @@ def audit_compacted_history(
         Path(__file__).resolve().parents[3] / "scripts/verify_retained_backup_keys.py"
     )
     history = dict(
-        manifest_sha256=pin, ready=ready, node=voter, voters=3, compacted=True
+        manifest_sha256=pin,
+        ready=ready,
+        node=voter,
+        voters=3,
+        compacted=True,
+        snapshot_index=json.loads((path / "archive.v1.json").read_bytes())["snapshot"][
+            "index"
+        ],
+        transfer_scope=os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"],
     )
     entry = dict(
         ref="retired",
@@ -119,7 +127,7 @@ def audit_compacted_history(
         inventory = Path(scratch) / "inventory.json"
         inventory.write_text(json.dumps(dict(version=1, copies=[entry])))
 
-        def check(env, expected):
+        def check(env, expected, key=envelope["wrapping_key_id"]):
             run = subprocess.run(
                 [
                     sys.executable,
@@ -133,7 +141,7 @@ def audit_compacted_history(
                     "--directory-envelope-root",
                     path,
                     "--retiring-key",
-                    envelope["wrapping_key_id"],
+                    key,
                 ],
                 env={**os.environ, **credentials, **env},
                 capture_output=True,
@@ -146,10 +154,30 @@ def audit_compacted_history(
                 assert report["status"] == "retirement_dependency"
                 assert copy["quepaxa_history"] == history
                 assert copy["object_id"] == envelope["store_id"]
+                return copy["quepaxa_transfer"]
             else:
                 assert report["status"] == "unverified"
                 assert copy["status"] == "unverified"
                 assert "quepaxa_history" not in copy
 
-        check({}, 1)
+        transfer = check({}, 1)
+        transfer_ring = Path(os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"])
+        active = json.loads(transfer_ring.read_bytes())["active"]
+        assert active != envelope["wrapping_key_id"]
+        assert check({}, 1, active) == transfer
+        roles = [
+            role
+            for role in ("payload", "primary", "witness", "frozen")
+            if transfer[f"{role}_key_id"] is not None
+        ]
+        assert roles[:3] == ["payload", "primary", "witness"]
+        assert all(transfer[f"{role}_key_id"] == active for role in roles)
         check({"ANTFLY_QUEPAXA_PEER_KEY": "00" * 32}, 2)
+        check({"ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING": str(ring)}, 2)
+        return dict(
+            snapshot_index=history["snapshot_index"],
+            cut_index=ready["cut"]["index"],
+            transfer_roles=roles,
+            node=voter,
+            voters=history["voters"],
+        )

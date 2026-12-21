@@ -5349,9 +5349,9 @@ def assert_initial_placement(
                 flush=True,
             )
         else:
-            ready = control(donor, {"seal": {}})
-            assert ready == control(donor, {"seal": {}})
-            assert ready == control(witness, {"seal": {}})
+            ready = control(donor, {"seal": {}}, wait_for_decoder=True)
+            assert ready == control(donor, {"seal": {}}, wait_for_decoder=True)
+            assert ready == control(witness, {"seal": {}}, wait_for_decoder=True)
             print("Sealed the predecessor with the retiring voter offline", flush=True)
         if voter_replacement == "coordinator":
 
@@ -6282,9 +6282,22 @@ def assert_initial_placement(
             second_approval = catalog_call(
                 cluster, node, {"reserve_quepaxa_successor": second_plan}
             )
-            second_ready = control(
-                witness, {"seal": {}}, epoch=2, approval=second_approval
-            )
+            # The second seal requires a quorum of retained hybrid signers.
+            # When the first replacement retires, the original donor is one.
+            if retiring == replacement:
+                start_data(donor)
+            try:
+                second_ready = control(
+                    witness,
+                    {"seal": {}},
+                    epoch=2,
+                    approval=second_approval,
+                    wait_for_decoder=retiring == replacement,
+                )
+            finally:
+                if retiring == replacement:
+                    processes[donor].kill()
+                    processes[donor].wait(timeout=15)
             assert second_ready["cut"]["index"] > ready["cut"]["index"]
             second_stage = {
                 "stage": {"donor_node": witness, "cut": second_ready["cut"]}
@@ -6378,10 +6391,13 @@ def assert_initial_placement(
                         second_ready,
                         cluster.credentials,
                     )
-                    envelope = json.loads(verified.stdout)
+                    envelope = verified[archive_wal]
                     assert check_history(*archive_args, controls=True) == envelope
-                    audit_compacted_history(
+                    evidence = audit_compacted_history(
                         *archive_args, owner=owner, envelope=envelope, voter=retiring
+                    )
+                    (cluster.root / "compacted-history-evidence.json").write_text(
+                        json.dumps(evidence)
                     )
                 with package.open("r+b", buffering=0) as image:
                     midpoint = package.stat().st_size // 2

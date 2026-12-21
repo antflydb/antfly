@@ -59,6 +59,7 @@ from recovery.key_dependency import (
     raft_transfer_roles,
     raft_transfer_ciphers,
     transfer_descriptors,
+    quepaxa_transfer,
     BACKUP_FORMATS,
     BACKUP_RECOVERY_CHECKS as BACKUP_RECOVERY_CHECKS,
     NATIVE_PRIMARY_AFE_FORMAT,
@@ -187,7 +188,9 @@ def require_history_pin(copy):
     path = Path(copy["path"])
     if (
         not isinstance(pin, dict)
-        or pin.keys() != {"manifest_sha256", "ready", "node", "voters", "compacted"}
+        or pin.keys()
+        != {"manifest_sha256", "ready", "node", "voters", "compacted"}
+        | ({"transfer_scope", "snapshot_index"} if pin.get("compacted") else set())
         or not isinstance(pin["manifest_sha256"], str)
         or not re.fullmatch("[0-9a-f]{64}", pin["manifest_sha256"])
         or path.parts[-2:] != ("wal", "directory.key")
@@ -213,6 +216,12 @@ def require_history_pin(copy):
     ):
         if type(value) is not int or not 0 < value < 2**64:
             raise ValueError("invalid QuePaxa history identity")
+    if pin["compacted"] and (
+        not valid_transfer_scope(pin["transfer_scope"])
+        or type(pin["snapshot_index"]) is not int
+        or not 0 < pin["snapshot_index"] <= ready["cut"]["index"]
+    ):
+        raise ValueError("invalid QuePaxa transfer pin")
     for digest in (ready["plan_digest"], ready["cut"]["hash"]):
         if (
             not isinstance(digest, list)
@@ -1062,6 +1071,15 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         elif fmt == "directory_index_artifact":
             suites = suite(copy.get("index_cipher"), RUN_CIPHERS.values())
         elif fmt == "directory_key":
+            descriptors, transfer_suites = quepaxa_transfer(copy)
+            for name, descriptor in descriptors.items():
+                add(
+                    name,
+                    descriptor.key_reference,
+                    copy["quepaxa_history"]["transfer_scope"],
+                    transfer_suites[name],
+                    descriptor=descriptor,
+                )
             # A positive envelope match blocks retirement. The writer policy
             # cannot establish historical WAL, run or index cipher coverage.
             suites = set()
@@ -2867,6 +2885,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
             observed.append(recovery_generation(Path(transfer_keyring)))
         history = copy.get("quepaxa_history")
         if history is not None:
+            if history["compacted"]:
+                ring = Path(os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"])
+                observed.append(recovery_generation(ring))
             root = source_path.parent.parent.absolute()
             envelopes, required, generations, _ = directory_envelope_members(
                 root, track_payloads=True
@@ -2904,9 +2925,24 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 or replay.get("envelope") != report
             ):
                 return {"status": "unverified", "reason": "history_envelope_mismatch"}
-            match_history_pin(
-                copy, {"quepaxa_history": {field: replay[field] for field in history}}
-            )
+            actual = {
+                field: replay[field]
+                for field in ("manifest_sha256", "ready", "node", "voters", "compacted")
+            }
+            transfer = replay.get("transfer")
+            if history["compacted"]:
+                if not isinstance(transfer, dict):
+                    raise ValueError("missing compacted transfer")
+                actual.update(
+                    transfer_scope=transfer["transfer_scope"],
+                    snapshot_index=transfer["index"],
+                )
+                quepaxa_transfer(
+                    {"quepaxa_history": history, "quepaxa_transfer": transfer}
+                )
+            elif transfer is not None:
+                raise ValueError("unexpected transfer")
+            match_history_pin(copy, {"quepaxa_history": actual})
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if fmt == "raft_snapshot":
@@ -2997,6 +3033,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if suites is None:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     managed_report = {"quepaxa_history": history} if history is not None else {}
+    if history is not None and history["compacted"]:
+        managed_report["quepaxa_transfer"] = transfer
     if managed:
         try:
             dependencies, recovery_sources = managed_dependencies(

@@ -6113,6 +6113,17 @@ and after rewrap. Both three-voter compacted handoff cases reported a
 dependency with the historical peer key and an unverified archive with
 the wrong peer key, even though the envelope still opened.
 
+Compacted history retirement also requires the approved snapshot index
+and transfer scope. The offline verifier streams the embedded transfer
+through the same key inventory reader as Raft. A WAL rewrap alone cannot
+clear the transfer keys. Run `packaged_voter_recovery.py` with
+`--scenario repeated-compacted` to check both dependencies independently
+and exercise wrong peer and transfer keys. Stripped Debug CLI
+`32ba9f46423e` passed document and relational runs on encrypted APFS.
+Both three-voter groups retained a snapshot at index 4 through cut 7.
+The audit authenticated the payload, primary and witness. Neither
+fixture included a frozen store.
+
 Stripped Debug CLI `446138dab685` passed six packaged graph and vector
 search cases in directories and on encrypted APFS. Tests covered explicit
 and wildcard graph fields, public MATCH documents in both directions,
