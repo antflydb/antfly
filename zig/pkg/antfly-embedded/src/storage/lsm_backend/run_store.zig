@@ -36,24 +36,49 @@ pub fn project(backend: anytype, allocator: std.mem.Allocator) ![]Run {
 }
 /// Stable plan handles address writer records across unrelated rank changes.
 /// Positions remain only for slice-backed planner oracles.
-pub fn planAt(backend: anytype, plan: anytype, i: usize) *Run {
+///
+/// A handle is certified against the reader directory, while the record is
+/// owned by the writer store. The two roots are published separately, so a
+/// handle that the store no longer holds is reported as a stale plan instead
+/// of being dereferenced: the caller discards the plan and selects again.
+pub const PlanError = error{CompactionPlanningStale};
+
+pub fn planAt(backend: anytype, plan: anytype, i: usize) PlanError!*Run {
     if (comptime @TypeOf(backend.runs) == Store) {
         if (plan.input_handles) |handles| {
-            const offset = if (i < plan.source_len) plan.source_start + i else plan.target_start + i - plan.source_len;
-            return backend.runs.find(handles[offset].run).?;
+            const offset = planOffset(plan, i);
+            if (offset >= handles.len) return error.CompactionPlanningStale;
+            return backend.runs.find(handles[offset].run) orelse error.CompactionPlanningStale;
         }
+        const rank = planRank(plan, i) orelse return error.CompactionPlanningStale;
+        if (rank >= backend.runs.count()) return error.CompactionPlanningStale;
+        return backend.runs.at(rank);
     }
     return at(backend, if (i < plan.source_len) plan.sourceIndex(i) else plan.targetIndex(i - plan.source_len));
 }
 
-pub fn planGet(runs: anytype, plan: anytype, i: usize) Run {
+pub fn planGet(runs: anytype, plan: anytype, i: usize) PlanError!Run {
     if (comptime @TypeOf(runs) == *Store or @TypeOf(runs) == *const Store) {
         if (plan.input_handles) |handles| {
-            const offset = if (i < plan.source_len) plan.source_start + i else plan.target_start + i - plan.source_len;
-            return runs.find(handles[offset].run).?.*;
+            const offset = planOffset(plan, i);
+            if (offset >= handles.len) return error.CompactionPlanningStale;
+            return (runs.find(handles[offset].run) orelse return error.CompactionPlanningStale).*;
         }
+        const rank = planRank(plan, i) orelse return error.CompactionPlanningStale;
+        if (rank >= runs.count()) return error.CompactionPlanningStale;
+        return runs.at(rank).*;
     }
     return get(runs, if (i < plan.source_len) plan.sourceIndex(i) else plan.targetIndex(i - plan.source_len));
+}
+
+fn planOffset(plan: anytype, i: usize) usize {
+    return if (i < plan.source_len) plan.source_start + i else plan.target_start + i - plan.source_len;
+}
+
+fn planRank(plan: anytype, i: usize) ?usize {
+    const offset = planOffset(plan, i);
+    if (plan.run_indices) |indices| return if (offset < indices.len) indices[offset] else null;
+    return offset;
 }
 /// The independent flat planner is exercised only by differential tests.
 /// Production cannot silently fall back to materializing its entire run set.
