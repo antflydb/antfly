@@ -211,6 +211,10 @@ def test_distributed_retirement_retry_after_owner_loss(
     # If progress won the comparison, use the new cursor only for setup.
     def fail_page():
         snapshot = cluster.metadata_snapshot_response(worker, request_timeout_s=5)
+        # This poll has not submitted the page failure. A busy quorum may
+        # decline the snapshot while the actual worker advances its cursor.
+        if snapshot.status_code == 503:
+            return None
         snapshot.raise_for_status()
         (started,) = snapshot.json()["tables"]
         if not started.get("relational_retirement_json"):

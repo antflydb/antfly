@@ -739,11 +739,33 @@ fn rewriteSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authen
     return rewriteSchemaWithPolicies(server, identity, context, alloc, target, physical, table_id, version, schema, .{ .default_columns = default_columns }, guard);
 }
 
+// Only retry the read before creating a job identity. A later failure can
+// have a durable outcome and must retain its original recovery handle.
+fn rewriteAdmissionSnapshot(server: *server_mod.ApiHttpServer, context: operation.RequestContext) !@import("../../../metadata/api.zig").AdminSnapshot {
+    var bounded = context;
+    bounded.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), (try activationNow(context)) +| 5 * std.time.ns_per_s);
+    while (true) {
+        try bounded.ensureActive();
+        const read = if (server.source.vtable.linearizable_snapshot != null)
+            server.source.linearizableSnapshot(bounded)
+        else
+            server.source.adminSnapshot();
+        const snapshot = read catch |err| switch (err) {
+            error.MetadataSnapshotUnavailable => {
+                try activationPause(server, bounded);
+                continue;
+            },
+            else => return err,
+        };
+        return snapshot orelse error.UnsupportedSqlExecution;
+    }
+}
+
 fn rewriteSchemaWithPolicies(server: *server_mod.ApiHttpServer, identity: ?server_mod.AuthenticatedIdentity, context: operation.RequestContext, alloc: std.mem.Allocator, target: domain.Target, physical: []const u8, table_id: u64, version: u32, schema: []const u8, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, guard: ?domain.RelationMutationGuard) !catalog.DdlOutcome {
     // Rewrite jobs and their staging plan must be committed by the metadata
     // owner. A data node's local restore history cannot admit this operation.
     if (server.restore_job_store.replicated == null) return error.SqlSchemaRewriteRequiresMetadataOwner;
-    var snapshot = (try server.source.adminSnapshot()) orelse return error.UnsupportedSqlExecution;
+    var snapshot = try rewriteAdmissionSnapshot(server, context);
     defer server.source.freeAdminSnapshot(&snapshot);
     try context.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
     const table = tables.findTableByName(&snapshot, physical) orelse return error.TableNotFound;
@@ -845,7 +867,7 @@ fn rewriteCallFailure(receipt: catalog.DdlReceipt, err: anyerror, submitted: boo
     // Preserve unknown outcomes only once persistence may have started.
     if (!submitted) return switch (err) {
         error.StoredDestinationAuthorizationRevoked => error.Forbidden,
-        error.GroupLeaderUnavailable => error.RestoreValidationPending,
+        error.GroupLeaderUnavailable, error.MetadataSnapshotUnavailable => error.RestoreValidationPending,
         error.RelationalRewriteTypeChange => error.UnsupportedSqlShape,
         else => err,
     };
@@ -902,6 +924,8 @@ test "SQL rewrite response retains admitted and uncertain restore handles" {
     try std.testing.expectEqual(.admission_unknown, (try rewriteResponse(alloc, 503, "{malformed", receipt)).receipt.?.state);
     try std.testing.expectError(error.RestoreValidationPending, rewriteCallFailure(receipt, error.RestoreValidationPending, false));
     try std.testing.expectError(error.RestoreValidationPending, rewriteCallFailure(receipt, error.GroupLeaderUnavailable, false));
+    try std.testing.expectError(error.RestoreValidationPending, rewriteCallFailure(receipt, error.MetadataSnapshotUnavailable, false));
+    try std.testing.expectEqual(.admission_unknown, (try rewriteCallFailure(receipt, error.MetadataSnapshotUnavailable, true)).receipt.?.state);
     try std.testing.expectError(error.Forbidden, rewriteCallFailure(receipt, error.StoredDestinationAuthorizationRevoked, false));
     try std.testing.expectError(error.OutOfMemory, rewriteCallFailure(receipt, error.OutOfMemory, false));
     try std.testing.expectError(error.DeadlineExceeded, rewriteCallFailure(receipt, error.DeadlineExceeded, false));
@@ -1909,6 +1933,7 @@ fn awaitIndexActivation(server: *server_mod.ApiHttpServer, context: operation.Re
             error.LeaderUnavailable,
             error.UnknownGroup,
             error.ReadIndexTimeout,
+            error.MetadataSnapshotUnavailable,
             error.CatalogRoutingSnapshotTimeout,
             error.IndexNotFound,
             error.TableNotFound,
@@ -1983,6 +2008,7 @@ fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.Request
             error.LeaderUnavailable,
             error.UnknownGroup,
             error.ReadIndexTimeout,
+            error.MetadataSnapshotUnavailable,
             error.CatalogRoutingSnapshotTimeout,
             => {
                 try activationPause(server, bounded);
@@ -2112,10 +2138,18 @@ test "SQL catalog DDL readiness retries transient observations without replaying
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
     };
     const alloc = std.testing.allocator;
-    for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout }) |failure| {
+    for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout, error.MetadataSnapshotUnavailable }) |failure| {
         var fixture: Fixture = .{ .failure = failure };
         var server = server_mod.ApiHttpServer.init(alloc, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free } }, null, null);
         defer server.deinit();
+        if (failure == error.MetadataSnapshotUnavailable) {
+            var observed = try rewriteAdmissionSnapshot(&server, .{ .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io) });
+            defer server.source.freeAdminSnapshot(&observed);
+            try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+            fixture.calls = 0;
+            try std.testing.expectError(error.DeadlineExceeded, rewriteAdmissionSnapshot(&server, .{ .deadline_ns = 0 }));
+            try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+        }
         // No owner read is needed for a declaration without constraints.
         server.table_reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
         var receipt: catalog.DdlReceipt = .{ .database = "default", .namespace = "public", .table = "new_table", .table_id = "7", .schema_version = 0, .state = .pending };
