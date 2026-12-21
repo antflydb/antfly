@@ -1498,6 +1498,16 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+The [December 21 indexed restore build](../../bench/consensus/README.md#indexed-restore-follow-up-on-macos-arm64-december-21)
+passed 16 matched performance trials, both rolling restarts from
+`21bcb8676e` and nine [backup and recovery cases](../../e2e/antfly/test_backup_restore.py).
+This stripped ReleaseFast build at `490d1c0143` also recovered a five-voter
+QuePaxa shard after 272 MiB of indexed writes with one voter offline.
+The quorum served the expected count after 34.89 seconds and all 1,088
+documents matched on the repaired voter after a cold restart. The shared
+key workload still had lower throughput and higher write p99 than Raft
+in both rounds. Raft remains the default.
+
 The December 21 follow-up [public matrix](../../e2e/antfly/replication_matrix.py)
 at `375a370410` on macOS arm64 **failed** with 226 of 234 cases passing in
 8,137 seconds. It recorded 239 paired successes and eight paired rejections

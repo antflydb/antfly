@@ -731,6 +731,44 @@ offline voter. The totals exclude process logs and symlinks. They measure
 retained files at that cut. Use the sampled disk counters below for live
 traffic. Filesystem allocation and time spent in fsync need separate measurements.
 
+#### Indexed restore follow-up on macOS arm64, December 21
+
+All [16 matched trials](results/hosted-paired-failover-2026-12-21-restore-macos-arm64.jsonl)
+passed cold verification with the stripped ReleaseFast executable built at
+`490d1c0143`, SHA-256
+`9b4d9afd5587426fb2b658dfb23d5bc156a86ba53ac4c16dce0cf755cdddbe47`.
+Both engines also passed rolling restarts from `21bcb8676e`. These are
+development builds. The host was shared and the recovery suite ran
+separately. Each trial used the same arguments as its peer admission
+counterpart below. Values are round 1 / round 2, with Raft first in
+round 1 and QuePaxa first in round 2. Data failure throughput counts
+acknowledged writes. Other rates count mixed operations. Resource samples
+cover the voter processes.
+
+| Workload | Engine | Ops/s | Write p99 (ms) | Strong read p99 (ms) | CPU (s) | Peak RSS (MiB) | Disk writes (MiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Independent | Raft | 513.7 / 442.5 | 72.6 / 98.7 | 63.0 / 104.1 | 8.6 / 8.4 | 802.1 / 868.2 | 84.2 / 83.5 |
+| Independent | QuePaxa | 596.6 / 662.6 | 102.0 / 68.1 | 64.7 / 63.2 | 6.0 / 5.9 | 1424.7 / 1067.7 | 41.6 / 38.2 |
+| Shared key | Raft | 476.9 / 522.8 | 101.8 / 79.2 | 68.8 / 68.6 | 9.2 / 9.2 | 1359.2 / 930.8 | 90.4 / 89.1 |
+| Shared key | QuePaxa | 157.8 / 294.3 | 1342.4 / 168.1 | 79.7 / 81.3 | 16.6 / 13.8 | 1323.8 / 1317.2 | 166.9 / 142.6 |
+| Metadata failure | Raft | 142.7 / 156.9 | 3925.6 / 60.3 | 4145.2 / 3933.1 | 8.1 / 7.8 | 599.1 / 1458.0 | 80.6 / 81.5 |
+| Metadata failure | QuePaxa | 572.8 / 669.5 | 67.4 / 73.4 | 68.7 / 41.6 | 6.2 / 5.9 | 964.2 / 2239.4 | 41.4 / 39.7 |
+| Data failure | Raft | 62.2 / 59.9 | 187.2 / 245.7 | 4568.2 / 5039.5 | 14.7 / 14.3 | 714.5 / 1454.0 | 68.0 / 64.9 |
+| Data failure | QuePaxa | 171.4 / 359.1 | 1278.4 / 95.2 | 49.2 / 168.6 | 5.6 / 4.8 | 994.4 / 2106.2 | 32.6 / 29.1 |
+
+| Interruption (ms) | Raft | QuePaxa |
+|---|---:|---:|
+| Metadata loss to first new catalog commit | 4109.6 / 3866.8 | 19.8 / 31.5 |
+| Data loss to first new write acknowledgment | 4536.4 / 5006.1 | 33.6 / 14.1 |
+| Longest gap between write acknowledgments during data loss | 4536.5 / 5006.4 | 928.0 / 31.6 |
+
+QuePaxa led independent throughput by 16% and 50%. With 16 writers sharing
+one key, it trailed by 67% and 44% and used more CPU and disk writes.
+Both shared-key runs verified all 400 increments and 400 strong reads.
+The first QuePaxa data failure run also had a 928 ms acknowledgment gap
+despite the first new acknowledgment arriving after 34 ms. A faster first
+response alone does not establish stable tail latency.
+
 #### Peer admission follow-up on macOS arm64, December 21
 
 All [16 trials](results/hosted-paired-failover-2026-12-21-admission-macos-arm64.jsonl)
@@ -1849,6 +1887,15 @@ recovery deadlines and two subsequent runs timed out on eight-second
 strong reads. Two voters logged thousands of deferred apply attempts
 during the successful run. This test establishes recovery for that
 image size and leaves latency under pressure open.
+
+The [stripped ReleaseFast build](#indexed-restore-follow-up-on-macos-arm64-december-21)
+installed a 286,172,566-byte snapshot in the same 272 MiB workload on a
+14 GiB APFS scratch volume. The donor served the expected count after
+5.42 seconds and the quorum via the witness after 34.89 seconds. The
+fresh increment took 30 ms. The receiver served the final count after
+a 0.34-second cold restart and returned all 1,088 documents locally.
+Seeding retried two transport failures and one 503. The Debug and
+ReleaseFast runs used different volumes and checkpoint sizes.
 
 On macOS or Linux, use an empty root and `--snapshot-repair-pressure` with
 1–32 MiB of fields to test an index build denied by the disk reserve.
