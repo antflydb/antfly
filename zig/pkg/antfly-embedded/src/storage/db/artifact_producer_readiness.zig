@@ -588,6 +588,24 @@ pub fn localPrimaryRevision(alloc: std.mem.Allocator, txn: anytype, document: []
 pub fn localReceiptRevisionKeyAlloc(alloc: std.mem.Allocator, marker: []const u8) ![]u8 {
     return std.mem.concat(alloc, u8, &.{ "\x00\x00__source_completion_revision__:", marker });
 }
+/// A receipt belongs to one producer path, consumer generation, and live
+/// primary revision. Newer primary writes publish their own journal wake.
+pub fn localReceiptCurrent(alloc: std.mem.Allocator, txn: anytype, marker: []const u8, document: []const u8) !bool {
+    const key = try localReceiptRevisionKeyAlloc(alloc, marker);
+    defer alloc.free(key);
+    const revision = txn.get(key) catch |err| if (err == error.NotFound) return false else return err;
+    if (revision.len != 8) return error.InvalidDerivedCoverageOutcome;
+    const sequence = std.mem.readInt(u64, revision[0..8], .little);
+    if (sequence == 0) return false;
+    const identity = @import("doc_identity.zig");
+    const ordinal = try identity.lookupOrdinalTxn(alloc, txn, document) orelse return false;
+    const state = try identity.lookupStateTxn(txn, ordinal) orelse return false;
+    if (!state.isLive()) return false;
+    // Untouched older documents have no stamp. Every overwrite publishes
+    // its new primary revision atomically with the mutation.
+    return sequence >= (try localPrimaryRevision(alloc, txn, document) orelse state.created_generation);
+}
+
 pub fn localSourceProduced(plan: *const Manager.WritePlanSnapshot, artifact: []const u8, source: []const u8) bool {
     if (std.mem.eql(u8, artifact, source)) return true;
     const requirements = if (plan.completion_plan) |*value| value else return false;

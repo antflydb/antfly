@@ -10128,19 +10128,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const value = existing orelse continue;
                 const outcome = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
                 if (source_specific) {
+                    if (try readiness.localReceiptCurrent(scratch, &txn, marker_key, doc_key)) continue;
                     const revision_key = try readiness.localReceiptRevisionKeyAlloc(scratch, marker_key);
-                    const revision = txn.get(revision_key) catch |err| if (err == error.NotFound) null else return err;
-                    const ordinal = try @import("doc_identity.zig").lookupOrdinalTxn(scratch, &txn, doc_key);
-                    const identity = if (ordinal) |id| try @import("doc_identity.zig").lookupStateTxn(&txn, id) else null;
-                    if (revision) |bytes| {
-                        if (bytes.len != 8) return error.InvalidDerivedCoverageOutcome;
-                        if (identity) |state| {
-                            // Untouched older documents have no primary stamp yet.
-                            // New primary writes always install it atomically.
-                            const primary = (try readiness.localPrimaryRevision(scratch, &txn, doc_key)) orelse state.created_generation;
-                            if (state.isLive() and std.mem.readInt(u64, bytes[0..8], .little) >= primary) continue;
-                        }
-                    }
                     txn.delete(revision_key) catch |err| if (err != error.NotFound) return err;
                 }
                 try txn.delete(marker_key);

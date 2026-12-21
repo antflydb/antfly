@@ -91,6 +91,55 @@ pub const PendingDocumentGroup = struct {
     sequence: u64,
     doc_key: []const u8,
 
+    // Null means at least one ordinary source mutation needs the full plan.
+    // Scoped wakes union producer paths when multiple consumers share a row.
+    producers: ?std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = null,
+
+    pub fn includesProducer(self: *const PendingDocumentGroup, name: []const u8) bool {
+        const names = self.producers orelse return true;
+        return names.contains(name);
+    }
+
+    pub fn receiptConsumers(self: *const PendingDocumentGroup, name: []const u8) ?[]const []const u8 {
+        const producers = self.producers orelse return null;
+        const consumers = producers.get(name) orelse return null;
+        return consumers.items;
+    }
+
+    fn addProducer(self: *@This(), alloc: Allocator, producer: change_journal_mod.ReplayProducer) !void {
+        const names = if (self.producers) |*owned| owned else return;
+        const consumers = names.getPtr(producer.name) orelse blk: {
+            const owned = try alloc.dupe(u8, producer.name);
+            errdefer alloc.free(owned);
+            try names.put(alloc, owned, .empty);
+            break :blk names.getPtr(owned).?;
+        };
+        for (consumers.items) |index| if (std.mem.eql(u8, index, producer.index)) return;
+        const index = try alloc.dupe(u8, producer.index);
+        errdefer alloc.free(index);
+        try consumers.append(alloc, index);
+    }
+
+    fn clearProducers(self: *PendingDocumentGroup, alloc: Allocator) void {
+        if (self.producers) |*names| {
+            var it = names.iterator();
+            while (it.next()) |entry| {
+                for (entry.value_ptr.items) |index| alloc.free(index);
+                entry.value_ptr.deinit(alloc);
+                alloc.free(entry.key_ptr.*);
+            }
+            names.deinit(alloc);
+            self.producers = null;
+        }
+    }
+
+    fn merge(self: *PendingDocumentGroup, alloc: Allocator, sequence: u64, scoped: bool) void {
+        self.coalesced = self.coalesced or self.sequence != sequence;
+        self.sequence = sequence;
+        self.first_target_sequence = 0;
+        if (!scoped) self.clearProducers(alloc);
+    }
+
     pub fn targets(self: PendingDocumentGroup, generation: u64) bool {
         if (generation == 0) return false;
         if (self.first_target_sequence == 0) return !self.coalesced and generation == self.sequence;
@@ -347,13 +396,59 @@ pub const Source = struct {
         return .{ .groups = try pendingDocumentGroupsToOwnedSlice(alloc, &pending), .last_sequence = @max(stats.last_sequence, ctx.last_sequence) };
     }
 
+    /// A parked ticket pins the journal below its sequence. Recover the
+    /// selection from that exact record, once per distinct sequence in the
+    /// bounded, sorted due wave. Never borrow keys past the callback.
+    pub fn restoreRetrySelections(self: Source, alloc: Allocator, groups: []PendingDocumentGroup) !void {
+        const Context = struct {
+            alloc: Allocator,
+            scratch: change_journal_mod.BorrowedBinaryRecordScratch = .{},
+            rows: std.StringHashMapUnmanaged(*PendingDocumentGroup) = .empty,
+            sequence: u64 = 0,
+
+            fn consume(raw: *anyopaque, sequence: u64, payload: []const u8) !void {
+                const ctx: *@This() = @ptrCast(@alignCast(raw));
+                if (sequence != ctx.sequence or !change_journal_mod.looksLikeBinaryRecord(payload)) return;
+                const record = try change_journal_mod.decodeBinaryRecordBorrowedScratchSelected(ctx.alloc, payload, &ctx.scratch, .{
+                    .changed_doc_keys = false,
+                    .deleted_doc_keys = false,
+                    .overwritten_doc_keys = false,
+                    .receipts_only = true,
+                });
+                defer ctx.scratch.trimRetainedCapacity(ctx.alloc, 64 * 1024);
+                for (record.changed_artifact_keys) |key| {
+                    const producer = try change_journal_mod.ReplayProducer.decode(key) orelse continue;
+                    const group = ctx.rows.get(producer.document) orelse continue;
+                    if (group.producers == null) group.producers = .empty;
+                    try group.addProducer(ctx.alloc, producer);
+                }
+            }
+        };
+        var ctx = Context{ .alloc = alloc };
+        defer ctx.scratch.deinit(alloc);
+        defer ctx.rows.deinit(alloc);
+        var start: usize = 0;
+        while (start < groups.len) {
+            ctx.sequence = groups[start].sequence;
+            ctx.rows.clearRetainingCapacity();
+            while (start < groups.len and groups[start].sequence == ctx.sequence) : (start += 1) {
+                try ctx.rows.put(alloc, groups[start].doc_key, &groups[start]);
+            }
+            if (ctx.sequence != 0)
+                _ = try self.forEachMatchingRecord(alloc, ctx.sequence - 1, .enrichment, 1, &ctx, Context.consume);
+        }
+    }
+
     pub fn isSequenceVisible(self: Source, sequence: u64) !bool {
         return try self.vtable.is_sequence_visible(self.ptr, sequence);
     }
 };
 
 pub fn freePendingDocumentGroups(alloc: Allocator, groups: []PendingDocumentGroup) void {
-    for (groups) |group| alloc.free(group.doc_key);
+    for (groups) |*group| {
+        group.clearProducers(alloc);
+        alloc.free(group.doc_key);
+    }
     alloc.free(groups);
 }
 
@@ -816,6 +911,22 @@ const EnrichmentGroupContext = struct {
             if (!recordHasEnrichmentHint(record)) return;
             // Retain only the returned group's unique keys; input payloads
             // and scratch descriptors are borrowed through this callback.
+            if (record.changed_artifact_keys.len != 0 and
+                try change_journal_mod.ReplayProducer.decode(record.changed_artifact_keys[0]) != null)
+            {
+                for (record.changed_doc_keys) |key|
+                    try appendDocumentGroup(ctx.alloc, ctx.pending, sequence, key, true);
+                for (record.changed_artifact_keys) |key| {
+                    const producer = try change_journal_mod.ReplayProducer.decode(key) orelse return error.InvalidBinaryRecord;
+                    const group = ctx.pending.getPtr(producer.document) orelse return error.InvalidBinaryRecord;
+                    if (group.sequence != sequence) return error.InvalidBinaryRecord;
+                    try group.addProducer(ctx.alloc, producer);
+                }
+                for (record.changed_doc_keys) |key| {
+                    if (ctx.pending.getPtr(key).?.producers) |names| if (names.count() == 0) return error.InvalidBinaryRecord;
+                }
+                return;
+            }
             // Forced extraction writes exactly one guarded row. Any
             // ordinary write in the same group requires the full plan.
             const owner = if (record.changed_artifact_keys.len == 1)
@@ -857,7 +968,10 @@ fn primaryStoreIsSequenceVisible(ptr: *anyopaque, sequence: u64) !bool {
 
 fn cleanupPendingDocumentGroupMap(alloc: Allocator, pending: *std.StringHashMapUnmanaged(PendingDocumentGroup)) void {
     var it = pending.iterator();
-    while (it.next()) |entry| alloc.free(entry.key_ptr.*);
+    while (it.next()) |entry| {
+        entry.value_ptr.clearProducers(alloc);
+        alloc.free(entry.key_ptr.*);
+    }
     pending.deinit(alloc);
 }
 
@@ -867,25 +981,31 @@ fn appendPendingDocumentGroup(
     sequence: u64,
     doc_key: []const u8,
 ) !void {
+    return appendDocumentGroup(alloc, pending, sequence, doc_key, false);
+}
+
+fn appendDocumentGroup(
+    alloc: Allocator,
+    pending: *std.StringHashMapUnmanaged(PendingDocumentGroup),
+    sequence: u64,
+    doc_key: []const u8,
+    scoped: bool,
+) !void {
     // getOrPut grows before probing at capacity. Preserve allocation-free
     // updates there; new keys otherwise need only one lookup.
     const load_limit = @as(u64, pending.capacity()) * std.hash_map.default_max_load_percentage / 100;
     if (pending.count() >= load_limit) {
         if (pending.getPtr(doc_key)) |existing| {
-            existing.coalesced = existing.coalesced or existing.sequence != sequence;
-            existing.first_target_sequence = 0;
-            existing.sequence = sequence;
-            return;
+            return existing.merge(alloc, sequence, scoped);
         }
     }
     const gop = try pending.getOrPut(alloc, doc_key);
-    if (!gop.found_existing) {
-        // A failed ownership transfer must remove the borrowed map key.
-        errdefer _ = pending.remove(doc_key);
-        gop.key_ptr.* = try alloc.dupe(u8, doc_key);
-    }
+    if (gop.found_existing) return gop.value_ptr.merge(alloc, sequence, scoped);
+    // A failed ownership transfer must remove the borrowed map key.
+    errdefer _ = pending.remove(doc_key);
+    gop.key_ptr.* = try alloc.dupe(u8, doc_key);
     gop.value_ptr.* = .{
-        .coalesced = gop.found_existing and (gop.value_ptr.coalesced or gop.value_ptr.sequence != sequence),
+        .producers = if (scoped) .empty else null,
         .sequence = sequence,
         .doc_key = gop.key_ptr.*,
     };
@@ -2061,6 +2181,44 @@ test "replay source enrichment duplicate updates at map capacity do not allocate
     try std.testing.expectEqual(@as(u32, 8), pending.capacity());
     try std.testing.expectError(error.OutOfMemory, appendPendingDocumentGroup(failing.allocator(), &pending, 300, "g"));
     try std.testing.expectEqual(@as(u32, 6), pending.count());
+}
+
+test "replay source enrichment receipt selections union and ordinary writes win in either order" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReceiptReplayUnion, .{});
+}
+
+fn checkReceiptReplayUnion(alloc: Allocator) !void {
+    var scratch: change_journal_mod.BorrowedBinaryRecordScratch = .{};
+    defer scratch.deinit(alloc);
+    var pending = std.StringHashMapUnmanaged(PendingDocumentGroup).empty;
+    defer cleanupPendingDocumentGroupMap(alloc, &pending);
+    var ctx: EnrichmentGroupContext = .{ .alloc = alloc, .pending = &pending, .scratch = &scratch };
+    const doc = "a\x00b";
+    for ([_][]const u8{ "left", "right", "left", "", "right" }, 1..) |producer, sequence| {
+        // Exercise every allocation in the production decoder and grouping
+        // path independently of the fixture encoder's optional shrinks.
+        const fixture = std.testing.allocator;
+        const encoded = if (producer.len != 0) try (change_journal_mod.ReplayProducer{
+            .document = doc,
+            .name = producer,
+            .index = if (sequence == 3) "second" else "first",
+        }).encode(fixture) else null;
+        defer if (encoded) |key| fixture.free(key);
+        var record = try change_journal_mod.recordFromDerivedBatch(fixture, .{
+            .changed_artifact_keys = if (encoded) |key| &.{key} else &.{},
+            .generated_enrichment_refs = &.{.{ .kind = .asset, .index_name = producer, .doc_key = doc }},
+        }, sequence);
+        defer change_journal_mod.deinitRecord(fixture, &record);
+        const bytes = try change_journal_mod.encodeRecord(fixture, record);
+        defer fixture.free(bytes);
+        try EnrichmentGroupContext.consume(&ctx, sequence, bytes);
+        const group = pending.get(doc).?;
+        try std.testing.expectEqual(sequence, group.sequence);
+        try std.testing.expect(group.includesProducer("left"));
+        if (sequence == 3) try std.testing.expectEqual(@as(usize, 2), group.receiptConsumers("left").?.len);
+        try std.testing.expectEqual(sequence >= 2, group.includesProducer("right"));
+        try std.testing.expectEqual(sequence >= 4, group.includesProducer("unrelated"));
+    }
 }
 
 test "replay source enrichment trims oversized scratch on filtered callback exits" {
