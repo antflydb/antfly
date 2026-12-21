@@ -16,6 +16,7 @@
 //! Vector types and distance metrics matching antfly/lib/vector/vector.proto.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const math = std.math;
 const go_rand = @import("go_rand.zig");
 
@@ -536,15 +537,49 @@ test "persisted float16 projection metadata bounds adversarial scores" {
 
 // WASM represents f16 lanes as i16 in Zig 0.16 LLVM codegen. Widen each
 // scalar lane before packing f32 SIMD so the compiler never emits an invalid
-// vector fpext from i16. Native targets keep their vector conversion.
+// vector fpext from i16. x86 without F16C would call compiler-rt once per
+// lane, so it widens with integer SIMD instead. Other native targets keep
+// their vector conversion. Every path is exact, including subnormals.
 fn widenF16x8(values: [8]f16) @Vector(8, f32) {
-    const builtin = @import("builtin");
     if (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64) {
         var widened: [8]f32 = undefined;
         inline for (0..8) |lane| widened[lane] = @floatCast(values[lane]);
         return widened;
     }
+    if (comptime builtin.cpu.arch == .x86_64 and !builtin.cpu.has(.x86, .f16c)) return widenF16x8Integer(values);
     return @floatCast(@as(@Vector(8, f16), values));
+}
+
+/// Rebias the exponent with an exact multiply by 2^112, which also
+/// normalizes subnormals, then restore the all-ones exponent of inf and NaN.
+fn widenF16x8Integer(values: [8]f16) @Vector(8, f32) {
+    const U32 = @Vector(8, u32);
+    const F32 = @Vector(8, f32);
+    const bits: U32 = @as(@Vector(8, u16), @bitCast(values));
+    const magnitude = (bits & @as(U32, @splat(0x7fff))) << @splat(13);
+    const sign = (bits & @as(U32, @splat(0x8000))) << @splat(16);
+    const rebiased: U32 = @bitCast(@as(F32, @bitCast(magnitude)) * @as(F32, @splat(0x1p112)));
+    const exponent = @select(u32, magnitude >= @as(U32, @splat(0x7c00 << 13)), @as(U32, @splat(0x7f80_0000)), @as(U32, @splat(0)));
+    return @bitCast(rebiased | exponent | sign);
+}
+
+test "float16 widening is exact for every encoding" {
+    var first: u32 = 0;
+    while (first < 1 << 16) : (first += 8) {
+        var values: [8]f16 = undefined;
+        for (&values, 0..) |*value, lane| value.* = @bitCast(@as(u16, @intCast(first + lane)));
+        const selected: [8]f32 = widenF16x8(values);
+        const integer: [8]f32 = widenF16x8Integer(values);
+        for (values, selected, integer) |value, a, b| {
+            const expected: f32 = @floatCast(value);
+            if (math.isNan(expected)) {
+                try std.testing.expect(math.isNan(a) and math.isNan(b));
+            } else {
+                try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(a)));
+                try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(b)));
+            }
+        }
+    }
 }
 
 const ProjectionScore = struct { distance: f32, norm_squared: f32 };
