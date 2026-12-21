@@ -11898,6 +11898,8 @@ pub const DataServer = struct {
         next_candidate: usize = 0,
     };
 
+    const test_ttl_handoff = @hasDecl(build_options, "test_ttl_handoff") and build_options.test_ttl_handoff;
+
     fn runRelationalTtlJob(ptr: *anyopaque) !void {
         const job: *RelationalTtlJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
@@ -11914,6 +11916,9 @@ pub const DataServer = struct {
                 error.NotLeader, error.Canceled, error.Cancelled => return,
                 else => return err,
             } };
+        }
+        if (comptime test_ttl_handoff) {
+            try @import("../testing/ttl_handoff.zig").pause(job.io, observation.request.group_id, job.authority.?, &self.background_jobs_shutdown);
         }
         const ttl = @import("../api/relational_ttl.zig");
         while (true) {
@@ -12029,21 +12034,25 @@ pub const DataServer = struct {
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             if (server.hotStandbyWriteGate()) |gate| try gate.check();
             const fence = authority.catalog;
-            switch (self.work) {
+            const submission: anyerror!void = switch (self.work) {
                 .standalone => return error.NotLeader,
-                .raft => |work| try server.proposeRoutedRaftBatch(a, fence, table, req, context.cancellation, work),
-                .quepaxa => |work| {
+                .raft => |work| server.proposeRoutedRaftBatch(a, fence, table, req, context.cancellation, work),
+                .quepaxa => |work| submit_owned: {
                     const host = server.quepaxa_shards orelse return error.NotLeader;
                     const mount = switch (host.route(group)) {
                         .mounted => |value| value,
                         .unavailable, .raft => return error.NotLeader,
                     };
-                    if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
-                        try server.submitQuePaxaCompletion(mount, a, fence, table, req, context, work)
+                    break :submit_owned if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
+                        server.submitQuePaxaCompletion(mount, a, fence, table, req, context, work)
                     else
-                        try mount.batchOwned(a, fence, table, req, context.cancellation, work);
+                        mount.batchOwned(a, fence, table, req, context.cancellation, work);
                 },
-            }
+            };
+            submission catch |err| {
+                if (comptime test_ttl_handoff) @import("../testing/ttl_handoff.zig").failed(group, self.work, err);
+                return err;
+            };
             return {};
         }
     };

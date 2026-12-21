@@ -18,7 +18,9 @@
 import hashlib
 import json
 import os
+import re
 import secrets
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -853,7 +855,78 @@ def test_automatically_split_initial_fk_child_keeps_references(
 
 @backups._replication_backends(auth_enabled=True)
 def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluster):
-    cluster = three_by_three_backup_cluster
+    _assert_coordinated_ttl(three_by_three_backup_cluster)
+
+
+@pytest.fixture
+def ttl_handoff_gate(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTFLY_TEST_TTL_HANDOFF", str(tmp_path))
+    return tmp_path
+
+
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_TTL_HANDOFF") != "1" or not hasattr(signal, "SIGSTOP"),
+    reason="requires a POSIX Debug server built with -Dtest-ttl-handoff=true",
+)
+@backups._replication_backends(auth_enabled=True)
+def test_coordinated_ttl_rejects_resumed_owner(
+    ttl_handoff_gate, three_by_three_backup_cluster
+):
+    _assert_coordinated_ttl(three_by_three_backup_cluster, gate=ttl_handoff_gate)
+
+
+def _handoff_ttl(
+    cluster, session, gate, parent, child, group, snapshot, former, status
+):
+    def log(voter):
+        return cluster.data_log_paths[voter].read_text(errors="replace")
+
+    def paused(voter):
+        matches = re.findall(
+            rf"ttl handoff paused group={group} generation=(\d+)", log(voter)
+        )
+        return int(matches[-1]) if matches else None
+
+    captured = wait_until(lambda: paused(former), timeout_s=100)
+    assert captured, cluster.debug_logs()
+    assert (
+        cluster.wait_for_group_work_owner(session, parent, group, snapshot=snapshot)
+        == former
+    )
+    process = cluster.data_procs[former]
+    process.send_signal(signal.SIGSTOP)
+    try:
+        successor = cluster.wait_for_group_work_owner(
+            session, parent, group, snapshot=snapshot, excluded=former
+        )
+        assert successor != former
+    finally:
+        process.send_signal(signal.SIGCONT)
+
+    # The new worker must also have acquired authority. Hold it so that
+    # deletion by the old worker cannot be hidden by a second expiration.
+    current = wait_until(lambda: paused(successor), timeout_s=80)
+    assert current and current > captured, cluster.debug_logs()
+    assert wait_until(lambda: status(former, parent, "due-parent") == 200, timeout_s=20)
+    (gate / f"{group}-{captured}").touch()
+    error = (
+        "ShardWorkChanged"
+        if cluster.data_backend == "quepaxa"
+        else "GroupLeaderUnavailable"
+    )
+    failure = (
+        f"ttl handoff prepare failed group={group} generation={captured} err={error}"
+    )
+    assert wait_until(lambda: failure in log(former), timeout_s=20), (
+        cluster.debug_logs()
+    )
+    assert process.poll() is None
+    for table, key in ((parent, "due-parent"), (child, "due-child")):
+        assert status(successor, table, key) == 200, cluster.debug_logs()
+    (gate / f"{group}-{current}").touch()
+
+
+def _assert_coordinated_ttl(cluster, *, gate=None):
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     parent, child = "ttl_parent", "ttl_child"
@@ -921,7 +994,13 @@ def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluste
             assert initial is not None
         voters = tuple(i for i in range(len(cluster.data_procs)) if i != former)
         assert time.monotonic() - start < 30, "parent TTL elapsed before the crash"
-        cluster.restart_cold_majority(metadata=False, voters=voters)
+        if gate is None:
+            cluster.restart_cold_majority(metadata=False, voters=voters)
+        else:
+            _handoff_ttl(
+                cluster, session, gate, parent, child, group, snapshot, former, status
+            )
+            voters = tuple(range(len(cluster.data_procs)))
         assert wait_until(
             lambda: all(
                 status(voter, parent, "due-parent") == 404
@@ -933,6 +1012,8 @@ def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluste
             timeout_s=100,
         ), cluster.debug_logs()
 
+        if gate is not None:
+            return
         # Discovery can claim work. Wait for the actual cascade first so that
         # the test cannot take over the shard on the scheduler's behalf.
         successor = cluster.wait_for_group_work_owner(

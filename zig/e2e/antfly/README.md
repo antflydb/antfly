@@ -281,6 +281,26 @@ QuePaxa starts with a build from its first release series. Each cluster
 keeps its original replication mode. The route inventory excludes tests
 that switch binaries during the workload.
 
+### Live ownership transfer during relational TTL
+
+Run from `zig/` on POSIX with a stripped Debug server. The build option
+enables a local test gate after a TTL worker captures authority and before
+it starts planning a deletion. The fixture controls the gate through a
+temporary directory inherited by its own subprocesses.
+
+```bash
+zig build antfly -Dstrip=true -Doptimize=Debug -Dtest-ttl-handoff=true
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_QUEPAXA=1 \
+  ANTFLY_E2E_TTL_HANDOFF=1 uv run --project e2e/antfly --locked --with PyYAML \
+  python -m pytest -n0 e2e/antfly/test_relational_integrity_recovery.py::test_coordinated_ttl_rejects_resumed_owner
+```
+
+The test suspends the original process, transfers the parent shard and
+resumes its old worker. It holds the successor until the old prepare fails
+and both parent and child remain visible. The successor must then expire
+the parent and cascade to the child. The ordinary cold-quorum case runs
+without the build option and stays in the shared recovery matrix.
+
 ### Tenant recovery across replication backends
 
 Run the tenant recovery cases from the repository root with `ANTFLY_BIN`
