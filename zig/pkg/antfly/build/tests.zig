@@ -7157,6 +7157,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("document-collector-test", "Verify synchronous document collector ownership and allocation failures")
         .dependOn(&b.addRunArtifact(document_collector_tests).step);
 
+    const dense_replay_construction_tests = b.addTest(.{
+        .root_module = db_test_mod,
+        .filters = &.{
+            "db dense replay subtrees",
+            "db dense auto bulk finish wakes weak-sync replay",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("dense-replay-construction-test", "Verify external dense catch-up, publication and restart")
+        .dependOn(&b.addRunArtifact(dense_replay_construction_tests).step);
+
     const dense_replay_recovery_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{
