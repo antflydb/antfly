@@ -43,8 +43,12 @@ pub fn desired(x: Access, origin: Stream, tx: *docs.Control) !control.Request {
 }
 
 pub fn charge(x: Access, dest: Stream, tx: *docs.Control, key: S, data: docs.Batch, done: bool) !void {
+    return chargeTable(x, dest.name, tx, key, data, done);
+}
+
+pub fn chargeTable(x: Access, name: S, tx: *docs.Control, key: S, data: docs.Batch, done: bool) !void {
     const ledger = "placement/v1/transfers";
-    const row = try Stream.read(x, dest.name, ledger);
+    const row = try Stream.read(x, name, ledger);
     const prior = if (row) |value| try std.json.parseFromSliceLeaky(control.Ledger, x.a, value.json, .{}) else control.Ledger{};
     var counter = std.Io.Writer.Discarding.init(&.{});
     if (data.deletes.len != 0 or data.inserts.object.count() != 0) try std.json.Stringify.value(data, .{}, &counter.writer);
@@ -69,9 +73,9 @@ pub fn retire(x: Access, dest: Stream, owner: placement.Owner, limit: u8, req: d
     const data = docs.Batch{ .deletes = keys };
     const fence = try std.fmt.allocPrint(a, "c1/{d}/{s}handoff", .{ owner.target, x.bounds.from });
     try charge(x, dest, tx, fence, data, done);
-    if (done and prior == null and tx.writes.items.len == 0 and (req.attempt == null or req.attempt.?.continuous()))
+    if (done and prior == null and tx.writes.items.len == 0 and (req.attempt == null or (req.attempt.?.continuous() and req.attempt.?.task == null)))
         return replica.progress(a, "retired", dest.state.sequence, dest.state.sequence, 0);
-    if (req.attempt) |attempt| try attempt.advance(x, tx, keys.len, done and !attempt.continuous());
+    if (req.attempt) |attempt| try attempt.advance(x, tx, keys.len, done and (!attempt.continuous() or attempt.task != null));
     if (done) {
         try tx.pin(a, dest);
         try cuts.validate(adapter);

@@ -2505,7 +2505,8 @@ pub const Adapter = struct {
             }
         }
         const classification = if (self.server.tenantTraffic(self.identity.*)) try self.server.tenantProfile().?.lookup(table.id) else null;
-        const partitioned = classification != null and classification.?.tenant_keys;
+        const partitioned = classification != null and (classification.?.tenant_keys or
+            (classification.?.online_rekey and try @import("tenant_rekey.zig").ready(alloc, self, table)));
         const automatic = request.primary_key == null and request.index_equality == null and !request.primary_order;
         // The mandatory owner equality is also a useful leading index key.
         // Keep every user predicate (including contradictory equalities) and

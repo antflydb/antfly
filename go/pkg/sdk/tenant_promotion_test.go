@@ -189,7 +189,7 @@ func TestTenantPromotion(t *testing.T) {
 			target := TenantIndexPromotion{TenantID: "alpha", AudienceID: "red", Collection: "handbook", TableID: job.Scope.TableID, Principal: "basic:j", Revision: 1<<62 + 7, FirstGeneration: 6, InitialVersion: 72}
 			grant := TenantGrant{
 				GrantEpoch: 1<<61 + 1, Enabled: true, Revision: target.Revision, AudienceID: "red", Withdrawn: []string{"a"},
-				Replicate: true, ExportRows: true, RawChanges: true, WasmJobs: true, RestoreRows: true,
+				Replicate: true, Rekey: true, ExportRows: true, RawChanges: true, WasmJobs: true, RestoreRows: true,
 				NativeJobs: true, Transforms: []string{"normalize"}, TenantTools: true, TenantToolWrites: true,
 				GatewaySQLWrites: true, SQLTransactions: true,
 			}
@@ -298,7 +298,7 @@ func TestTenantPromotion(t *testing.T) {
 				if grant.GrantEpoch != 1<<61+1 || grant.Publication == nil || grant.Publication.TableID != target.TableID || grant.Revision != target.Revision || len(grant.Withdrawn) != 1 || grant.Withdrawn[0] != "a" {
 					t.Error("lost grant precision or withdrawal")
 				}
-				if !grant.Replicate || !grant.ExportRows || !grant.RawChanges || !grant.WasmJobs || !grant.RestoreRows ||
+				if !grant.Replicate || !grant.Rekey || !grant.ExportRows || !grant.RawChanges || !grant.WasmJobs || !grant.RestoreRows ||
 					!grant.NativeJobs || len(grant.Transforms) != 1 || grant.Transforms[0] != "normalize" ||
 					!grant.TenantTools || !grant.TenantToolWrites || !grant.GatewaySQLWrites || !grant.SQLTransactions {
 					t.Error("grant rotation dropped unrelated permissions")

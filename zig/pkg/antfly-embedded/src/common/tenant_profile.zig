@@ -168,6 +168,8 @@ pub const Profile = struct {
         server_jobs: bool = false,
         /// SQL-only RLS tables with native keys and no document dispatcher.
         native_sql_writes: bool = false,
+        /// Mixed reads, scoped inserts and verified per-tenant prefix activation.
+        online_rekey: bool = false,
         /// Explicit compatibility mode for old tables where an occupied
         /// key can be observable through a uniqueness conflict.
         allow_global_conflicts: bool = false,
@@ -263,8 +265,9 @@ pub const Profile = struct {
             if (entry.sql_transactions and (if (entry.native_sql_writes) !entry.tenant_keys else (!entry.sql_writes or !entry.durable_changes or entry.replica_source != null))) return error.InvalidConfig;
             if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
             if (entry.native_sql_writes and (self.grants_table_id == null or entry.document_api or entry.shared_reference or entry.audience_scoped)) return error.InvalidConfig;
+            if (entry.online_rekey and (!entry.native_sql_writes or entry.tenant_keys or entry.sql_transactions or entry.allow_global_conflicts or entry.exclusive_tenant != null)) return error.InvalidConfig;
             if (entry.allow_global_conflicts and (!entry.native_sql_writes or entry.tenant_keys)) return error.InvalidConfig;
-            if (entry.native_sql_writes and !entry.tenant_keys and !entry.allow_global_conflicts) return error.InvalidConfig;
+            if (entry.native_sql_writes and !entry.tenant_keys and !entry.online_rekey and !entry.allow_global_conflicts) return error.InvalidConfig;
             if (entry.export_rows and !entry.document_writes) return error.InvalidConfig;
             if (entry.raw_changes and !entry.durable_changes) return error.InvalidConfig;
             if (entry.restore_rows and (!entry.durable_changes or entry.replica_source != null)) return error.InvalidConfig;
@@ -702,7 +705,14 @@ test "native SQL, snapshot, log and executable job capabilities are independent 
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     profile.grants_table_id = 11;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.online_rekey = true;
+    try profile.validate();
+    entry.tenant_keys = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.tenant_keys = false;
     entry.allow_global_conflicts = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.online_rekey = false;
     try profile.validate();
     entry.tenant_keys = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());

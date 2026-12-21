@@ -27,6 +27,7 @@ const Server = http.ApiHttpServer;
 const Context = local.api_operation.RequestContext;
 const Row = local.api_table_read_source.LookupResponse;
 const Adapter = @import("execution.zig").Adapter;
+const managed = @import("tenant_managed.zig");
 const Kind = enum { sql, index, wasm, sync, replicate, cutover };
 // Keep SQL parameters in their original decimal representation through
 // submission, status changes, and the worker's reload of a pending record.
@@ -40,12 +41,14 @@ const Marker = struct {
 
     fn parse(a: A, raw: S) !Marker {
         // jq/j1/<table-id>/v1/<encoded tenant>/<principal>/...
-        if (!std.mem.startsWith(u8, raw, "jq/j1/")) return error.InvalidQueryRequest;
+        if (!std.mem.startsWith(u8, raw, "jq/")) return error.InvalidQueryRequest;
+        const controller = managed.managed(raw[3..]);
+        if (!controller and !std.mem.startsWith(u8, raw, "jq/j1/")) return error.InvalidQueryRequest;
         var parts = std.mem.splitScalar(u8, raw[6..], '/');
         _ = try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidQueryRequest, 10);
-        if (!std.mem.eql(u8, parts.next() orelse return error.InvalidQueryRequest, "v1")) return error.InvalidQueryRequest;
+        if (!std.mem.eql(u8, parts.next() orelse return error.InvalidQueryRequest, if (controller) "t" else "v1")) return error.InvalidQueryRequest;
         const tenant = parts.next() orelse return error.InvalidQueryRequest;
-        if (tenant.len == 0 or parts.next() == null) return error.InvalidQueryRequest;
+        if (tenant.len == 0 or (controller and tenant.len > 342) or parts.next() == null) return error.InvalidQueryRequest;
         const codec = std.base64.url_safe_no_pad.Decoder;
         const decoded = try a.alloc(u8, try codec.calcSizeForSlice(tenant));
         try codec.decode(decoded, tenant);
@@ -92,8 +95,14 @@ pub const Attempt = struct {
     id: S,
     row: Row,
     record: Record,
+    task: ?*managed.Task = null,
+
+    pub fn controller(id: S, row: Row, task: *managed.Task) Attempt {
+        return .{ .id = id, .row = row, .task = task, .record = .{ .table = task.source, .input = .{ .id = id, .task = .replicate, .source = task.source }, .username = "", .principal = task.worker, .instance = task.instance, .status = .pending, .sources = (&task.root)[0..1] } };
+    }
 
     pub fn check(self: Attempt, x: docs.Access) !void {
+        if (self.task) |task| return task.check(x, self.id);
         if (self.record.status != .pending or !std.mem.eql(u8, self.id, try key(x, self.record.input.id))) return error.Forbidden;
     }
     pub fn source(self: Attempt, name: S, id: ?u64) !void {
@@ -111,6 +120,14 @@ pub const Attempt = struct {
     }
     pub fn advance(self: Attempt, x: docs.Access, tx: *docs.Control, n: usize, finish: bool) !void {
         try self.check(x);
+        if (self.task) |task| {
+            task.rows = try std.math.add(u64, task.rows, n);
+            task.reason = .none;
+            task.stage = .none;
+            if (finish) task.phase = .ready else if (task.phase == .queued) task.phase = .copying;
+            try tx.observe(x.a, self.id, self.row);
+            return task.store(x.a, tx, self.id, false);
+        }
         var record = self.record;
         if (finish) {
             record.status = .completed;
@@ -296,7 +313,7 @@ pub const Recovery = struct {
         if (now < self.next_ns) return;
         self.next_ns = now +| std.time.ns_per_s;
         for (profile.tables) |entry| {
-            if (entry.server_jobs) break;
+            if (entry.server_jobs or entry.online_rekey) break;
         } else return;
         var budget: local.sql_memory_budget = .{ .backing = std.heap.page_allocator, .limit = 4 << 20 };
         var region = std.heap.ArenaAllocator.init(budget.allocator());
@@ -372,6 +389,7 @@ const Work = struct {
         var ctx: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s };
         const name = try grants.controlTable(a, server, ctx, profile.grants_table_id orelse return error.Forbidden);
         const row = (try (server.table_reads orelse return error.ReadUnavailable).lookup(a, name, self.id, .{ .include_primary_digest = true, .preserve_json_numbers = true, .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns }, .read_index)) orelse return error.ReadUnavailable;
+        if (managed.managed(self.id)) return managed.perform(a, server, ctx, name, self.id, self.tenant, row);
         var record = try std.json.parseFromSliceLeaky(Record, a, row.json, job_json);
         if (record.status != .pending) return;
         const revision = manager.authorization_revision.load(.acquire);

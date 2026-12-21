@@ -164,7 +164,8 @@ pub fn bindAccess(a: A, adapter: *sql.Adapter, req: Route, before: grants.Cut, t
     const table = tables[0];
     const entry = try config.lookup(table.id);
     if (entry.native_sql_writes) {
-        if (!req.sqlWrite() or req.attempt != null) return error.Forbidden;
+        const migration = req.op == .native_job and req.attempt != null and req.attempt.?.task != null and req.attempt.?.task.?.migration and entry.online_rekey;
+        if (!migration and (!req.sqlWrite() or req.attempt != null)) return error.Forbidden;
     } else if (table.storage_mode != .document or !entry.document_api or !entry.tenant_keys or entry.audience_scoped or entry.shared_reference) return error.Forbidden;
     try adapter.verify(a, table);
     const pin = if (adapter.tenant_policies) |cuts| cuts.owners.get(entry.replica_source orelse table.id) else null;
@@ -408,6 +409,11 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
         var route_sql = req;
         route_sql.program = req.program orelse req.point_program orelse return error.Forbidden;
         return @import("tenant_set.zig").execute(x, cuts, adapter, route_sql);
+    }
+    if (x.entry.online_rekey and req.op == .native_job) {
+        const attempt = req.attempt orelse return error.Forbidden;
+        try attempt.check(x);
+        return @import("tenant_rekey.zig").advance(x, cuts, adapter, attempt);
     }
     if (x.entry.native_sql_writes and req.sqlWrite()) {
         if (x.filter != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;

@@ -184,6 +184,8 @@ pub const Policy = struct {
     automatic_slots: u16 = 0,
     /// Permit local administrators to manage preauthorized catalog pairs.
     sql_management: bool = false,
+    /// Run admitted catalog plans on the native maintenance scheduler.
+    managed_workers: bool = false,
     transfers: ?control.Budget = null,
     migration_interval_ms: u32 = 60000,
     /// Unserved destinations only. Classification for layout cannot
@@ -198,7 +200,7 @@ pub const Policy = struct {
     revision: ?S = null,
 
     pub fn validate(self: Policy, tenant_keys: bool) !void {
-        if (self.sql_management and (self.transfers == null or self.automatic_slots == 0)) return error.InvalidConfig;
+        if ((self.sql_management or self.managed_workers) and (self.transfers == null or self.automatic_slots == 0)) return error.InvalidConfig;
         if (self.transfers) |b| try b.validate();
         if (self.revision) |value| {
             if (value.len != 64) return error.InvalidConfig;

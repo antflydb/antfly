@@ -10314,10 +10314,13 @@ pub const AntflyApiHandler = struct {
                 error.Forbidden => return jsonErrorResponse(ctx, 403, "tenant placement is not authorized"),
                 error.VersionConflict => return jsonErrorResponse(ctx, 409, "tenant placement changed"),
                 error.InvalidSqlParameters, error.InvalidConfig, error.SqlProgramLimitExceeded => return jsonErrorResponse(ctx, 400, "unsupported tenant placement"),
-                else => return jsonErrorResponse(ctx, 503, "tenant placement unavailable, check serving state before retrying"),
+                else => {
+                    if (comptime @import("builtin").mode == .debug) std.log.warn("tenant placement command: {s}", .{@errorName(err)});
+                    return jsonErrorResponse(ctx, 503, "tenant placement unavailable, check serving state before retrying");
+                },
             };
             if (result) |status| return ctx.status(200).json(sql_wire.SQLResponse{
-                .columns = &.{.{ .name = "placement", .type = .string }},
+                .columns = &.{.{ .name = if (cmd.migration != null) "migration" else "placement", .type = .string }},
                 .rows = &.{&.{.{ .string = status }}},
                 .rows_affected = 0,
                 .command_tag = "SHOW",

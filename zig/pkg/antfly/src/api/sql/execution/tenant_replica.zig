@@ -358,6 +358,9 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         const dedicated = try route.dedicated(id, x.table.id);
         if (p.mode == .catalog) {
             const r = try controller.desired(x, origin, &tx);
+            if (req.attempt) |attempt| if (attempt.task) |task| {
+                if (task.generation != r.generation or task.root != r.root or task.target != r.target) return error.VersionConflict;
+            };
             request = r;
             managed.?.generation = r.generation;
         }
@@ -386,7 +389,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             if (!try automatic(job_access, origin, route, managed.?, request, now, attempt, cuts, adapter, &tx))
                 return progress(a, "caught_up", origin.state.sequence, origin.state.sequence, 0);
         } else if (goal != .indexes and dedicated == (goal == .dedicated)) {
-            if (req.attempt) |attempt| if (!attempt.continuous()) {
+            if (req.attempt) |attempt| if (!attempt.continuous() or attempt.task != null) {
                 try attempt.done(job_access, &tx, 0);
                 try cuts.validate(adapter);
                 try tx.commit(x, dest);

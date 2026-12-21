@@ -870,6 +870,16 @@ two tenants with colliding local IDs, and test loss of a grant during a
 request. Retain the last approved boundary during rollback. A missing owner
 or a partially installed generation must deny access.
 
+For an existing SQL table with a verified tenant column, use the
+[online conversion](../reference/auth.md#converting-an-existing-sql-table-online).
+Keep the table ID, constraints and maintained indexes. A page conditionally
+deletes each old physical key and inserts the equivalent image under its
+tenant prefix in the same transaction as the grant guard and checkpoint.
+A separate validation pass activates prefix reads per tenant. The change
+preserves logical keys and changes physical identifiers. Mixed scans remain
+policy-filtered after interruption. Do not admit unscoped insert paths
+during conversion. See [worker recovery](tenant-placement-controller.md#durable-maintenance).
+
 Rekeying needs an independent ownership map. Use the [offline backfill](../reference/auth.md#validating-and-rekeying-a-document-export)
 for exports. For a fixed key space use the
 [Go migration API](../reference/auth.md#copying-while-application-writes-continue).

@@ -2603,6 +2603,293 @@ def test_tenant_exclusive_sql(tenant_cluster):
     assert sql("SELECT label FROM native_rows")["rows"] == [["visible"]]
 
 
+@pytest.mark.parametrize("tenant_cluster", [_quepaxa_case("quepaxa")], indirect=True)
+def test_tenant_document_rekey(tenant_cluster):
+    """Revocation fences the next data page. Resume retains the committed prefix."""
+    c = tenant_cluster
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_grants", {"num_shards": 1}
+        )
+        schema = {
+            "storage_mode": "document",
+            "default_type": "row",
+            "document_schemas": {
+                "row": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            k: {"type": "string"} for k in ("account", "label")
+                        },
+                    }
+                }
+            },
+        }
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_docs", {"num_shards": 1, "schema": schema}
+        )
+        data = {f"old-{i}": {"account": "t0", "label": f"value-{i}"} for i in range(5)}
+        data["old-other"] = {"account": "t1", "label": "other"}
+        taken = _native_key("t0", "old-4")
+        data[taken] = {"account": "t0", "label": "already-scoped"}
+        data["z" * 800] = {"account": "t0", "label": "long"}
+        _seed_cluster_docs_when_writable(c, admin, "tenant_docs", data)
+        entry = _install_tenant_policy(
+            c, admin, c.table_ids["tenant_docs"], "account", declarative=True
+        )
+    entry.update(
+        tenant_column="account",
+        tenant_keys=False,
+        native_sql_writes=True,
+        online_rekey=True,
+    )
+    base = _activate_tenant_tables(
+        c, [entry], placement={"transfers": {"page_rows": 1}}
+    )[0]
+    grant, sql, _ = _tenant_worker(c, base, ["tenant_docs"], replication=True)
+    grant(rekey=True)
+    start = "ALTER TENANT $1 SET MIGRATION ON tenant_docs = 'running' USING 'basic:tenant-worker' IF GENERATION "
+
+    def state():
+        return _placement_sql(base, "SHOW TENANT $1 MIGRATION ON tenant_docs")
+
+    _placement_sql(base, start + "0")
+    assert wait_until(lambda: int(state()["rows_moved"]) > 0, timeout_s=35), repr(
+        state()
+    )
+    grant()
+    assert wait_until(
+        lambda: state()["blocked_reason"] == "authorization", timeout_s=25
+    ), repr(state())
+    moved = int(state()["rows_moved"])
+    assert 0 < moved < 6
+    assert len(sql("SELECT label FROM tenant_docs")["rows"]) == 7
+    _placement_sql(
+        base,
+        "ALTER TENANT $1 SET MIGRATION ON tenant_docs = 'canceled' IF GENERATION 1",
+    )
+    assert int(state()["rows_moved"]) == moved
+    grant(rekey=True)
+    _placement_sql(base, start + "2")
+    assert wait_until(lambda: state()["phase"] == "ready", timeout_s=100), repr(state())
+    assert int(state()["rows_moved"]) == 6
+    rows = sql("SELECT _id,label FROM tenant_docs ORDER BY label")["rows"]
+    assert [r[1] for r in rows] == ["already-scoped", "long"] + [
+        f"value-{i}" for i in range(5)
+    ]
+    assert rows[0][0] == taken
+    assert len({r[0] for r in rows}) == 7
+    assert all(r[0].startswith("t/dDA/") and len(r[0]) <= 1024 for r in rows)
+    c.assert_processes_alive()
+
+
+def test_tenant_online_rekey(tenant_cluster):
+    """Convert an existing SQL primary key without dropping uniqueness or tenant isolation."""
+    c = tenant_cluster
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_grants", {"num_shards": 1}
+        )
+        leader = c.metadata_stable_leader_id(timeout_s=30)
+        assert leader
+        endpoint = c.metadata_admin_urls[leader - 1] + ANTFLY_PUBLIC_API_ROOT
+
+        def ddl(statement):
+            response = admin.post(
+                endpoint + "/sql", json={"statement": statement}, timeout=30
+            )
+            assert response.ok, response.text[:280]
+
+        ddl(
+            "CREATE TABLE documents (tenant_id TEXT NOT NULL, id TEXT NOT NULL, content TEXT, PRIMARY KEY (tenant_id,id))"
+        )
+
+        def identity():
+            response = admin.get(endpoint + "/tables/documents", timeout=10)
+            if response.ok:
+                return int(response.json()["table_id"])
+
+        table_id = wait_until(identity, timeout_s=30)
+        assert table_id
+        # Catalog admission can precede the first consistent data read.
+        assert wait_until(
+            lambda: (
+                admin.post(
+                    endpoint + "/sql",
+                    json={"statement": "SELECT id FROM documents LIMIT 1"},
+                    timeout=15,
+                ).ok
+            ),
+            timeout_s=30,
+        )
+        seed = "INSERT INTO documents (_id,tenant_id,id,content) VALUES "
+        ddl(seed + ",".join(f"('old{i:03}','t0','n{i}','original')" for i in range(67)))
+        ddl(seed + "('foreign','t1','n0','other')")
+        pin = _install_tenant_policy(
+            c, admin, table_id, table="documents", declarative=True
+        )
+    pin.update(native_sql_writes=True, tenant_keys=False, online_rekey=True)
+    base = _activate_tenant_tables(c, [pin])[0]
+    grant, sql, _ = _tenant_worker(c, base, ["documents"], replication=True)
+    grant()
+    status = "SHOW TENANT $1 MIGRATION ON documents"
+    action = "ALTER TENANT $1 SET MIGRATION ON documents = "
+
+    def state():
+        return _placement_sql(base, status)
+
+    def change(mode, gen, expected=200):
+        arg = " USING 'basic:tenant-worker'" if mode == "running" else ""
+        _placement_sql(
+            base,
+            action + f"'{mode}'" + arg + f" IF GENERATION {gen}",
+            expected=expected,
+        )
+
+    assert state()["phase"] == "idle"
+    sql(status, ["t0"], 403)
+    change("running", 0)
+    change("running", 0, 409)
+    assert wait_until(
+        lambda: state()["blocked_reason"] == "authorization", timeout_s=25
+    ), state()
+    change("canceled", 1)
+    assert state()["phase"] == "canceled"
+    grant(rekey=True)
+    assert sql("SELECT content FROM documents WHERE id='n0'")["rows"] == [["original"]]
+    sql(seed + "('wrong','t0','bad','raw')", expected=403)
+    change("running", 2)
+    assert wait_until(lambda: int(state()["rows_moved"]) > 0, timeout_s=35), (
+        repr(state()),
+        [s for s in c.debug_logs().splitlines() if "tenant maintenance" in s][-3:],
+    )
+    sql("UPDATE documents SET content='changed' WHERE id='n0'")
+    stmt = "INSERT INTO documents (tenant_id,id,content) VALUES ('t0','another','concurrent') RETURNING _id"
+    assert sql(stmt)["rows"][0][0].startswith("t/dDA/")
+    assert wait_until(lambda: state()["phase"] == "ready", timeout_s=90), state()
+    assert int(state()["rows_moved"]) == 67
+    change("canceled", 3, 409)
+    assert sql("SELECT content FROM documents WHERE id='n0'")["rows"] == [["changed"]]
+    keys = sql("SELECT _id FROM documents ORDER BY id")["rows"]
+    assert len(keys) == 68 and all(r[0].startswith("t/dDA/") for r in keys)
+    assert len({r[0] for r in keys}) == 68
+    sql(
+        "INSERT INTO documents (tenant_id,id,content) VALUES ('t0','n0','duplicate')",
+        expected=409,
+    )
+    sql(
+        "INSERT INTO documents (tenant_id,id,content) VALUES ('t1','x','cross')",
+        expected=403,
+    )
+    # A different tenant remains on mixed reads until independently enrolled.
+    cfg = json.loads(c.config_path.read_text())["tenant_isolation"]
+    spec = {
+        "TenantID": "t1",
+        "Worker": "basic:second-copy",
+        "Tables": {"documents": table_id},
+        "GrantsTableID": cfg["grants_table_id"],
+        "Rekey": True,
+    }
+    subprocess.run(
+        [
+            "go",
+            "test",
+            ".",
+            "-run",
+            "^TestTenantWorkerNative$",
+            "-count=1",
+            "-args",
+            "tenant-worker",
+            base,
+            json.dumps(spec),
+        ],
+        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
+        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
+        check=True,
+        timeout=180,
+    )
+    c.assert_processes_alive()
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
+def test_tenant_managed_placement(tenant_cluster):
+    """The approved runtime worker must start, move, return and retire without job SQL."""
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 2, documents=True, indexed_writes=True)
+    root, child = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    root.update(partitioned=True)
+    child.update(
+        replica_principal="basic:tenant-worker",
+        partition={"tenant_id": "t0", "name": "tenant_copy", "mode": "catalog"},
+    )
+    _activate_tenant_tables(
+        c,
+        [root, child],
+        placement={
+            "automatic_slots": 1,
+            "sql_management": True,
+            "managed_workers": True,
+            "transfers": {"page_rows": 1},
+        },
+    )
+    grant, sql, _ = _tenant_worker(
+        c, endpoints[0], ["tenant_docs", "tenant_copy"], replication=True
+    )
+    grant()
+    leader = 1 if c.backend == "quepaxa" else c.metadata_stable_leader_id(timeout_s=30)
+    base = endpoints[leader - 1]
+
+    def state():
+        return _placement_sql(base)[0]
+
+    def move(mode, gen):
+        try:
+            _placement_sql(
+                base, f"ALTER TENANT $1 SET PLACEMENT = '{mode}' IF GENERATION {gen}"
+            )
+        except AssertionError as exc:
+            raise AssertionError(
+                [
+                    s
+                    for s in c.debug_logs().splitlines()
+                    if "tenant placement command" in s
+                ][-3:]
+            ) from exc
+
+    def finished(name):
+        s = state()
+        return s["phase"] == "ready" and s["owner"] == name
+
+    move("dedicated", 0)
+    assert wait_until(
+        lambda: state()["blocked_reason"] == "authorization", timeout_s=30
+    ), state()
+    assert state()["owner"] == "shared"
+    grant(replicate=True)
+    assert wait_until(lambda: finished("dedicated"), timeout_s=65), (
+        repr(state()),
+        [
+            s
+            for s in c.debug_logs().splitlines()
+            if "tenant maintenance" in s or "tenant replica phase" in s
+        ][-4:],
+    )
+    key = _native_key("t0", "a")
+    sql("UPDATE tenant_docs SET label='changed' WHERE _id=$1", [key])
+    assert sql("SELECT label FROM tenant_copy")["rows"] == [["changed"]]
+    move("shared", 1)
+    assert wait_until(lambda: finished("shared"), timeout_s=65), state()
+    move("retire", 2)
+    assert wait_until(lambda: finished("shared"), timeout_s=65), state()
+    assert sql("SELECT label FROM tenant_copy")["rows"] == []
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [["changed"]]
+    c.assert_processes_alive()
+
+
 def test_tenant_sql_primary_key(tenant_cluster):
     """A logical composite primary key needs no caller-supplied storage key."""
     c = tenant_cluster

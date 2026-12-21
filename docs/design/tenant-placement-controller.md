@@ -93,7 +93,7 @@ logical table name as these choices change.
 [Operator SQL](../reference/auth.md#managing-placement-with-sql) edits
 existing catalog plans under a deployment opt-in. Exact single-pair slots
 can bootstrap from a pinned principal. A pool needs an approved worker
-per tenant. No SQL option can nominate a host, table ID or credential.
+per tenant. Placement SQL cannot nominate a host, table ID or credential.
 An update retains the worker, targets and pressure thresholds. It checks
 all request versions, content digests and owner epochs in one transaction.
 Status reads revalidate that same read set before returning. Membership
@@ -102,9 +102,70 @@ inventory, budgets and placement constraints and may own publication
 instead of enabling operator SQL. It never authorizes an application row
 from a placement observation.
 
+## Durable maintenance
+
+A plan publisher may request managed workers. Publish the immutable
+source and target IDs, approved principal, source name and generation
+under `w1/<root>/<tenant-prefix>state` alongside the plan and its queue
+marker in the private control table. Resolve physical routing names back
+to the public SQL catalog before publishing. Rebind them to the pinned IDs
+at execution. Replaying publication at the same generation retains progress.
+A higher generation fences old page commits. Existing externally submitted
+jobs remain available for unmanaged profiles.
+
+The runtime scans up to eight queue markers per sweep page. It rotates
+the starting job and shares existing bounded per-tenant admission and
+transfer budgets. Ingress workers rebuild a local basic or API-key
+identity for each attempt. A successful page pins the account incarnation,
+grant version and digest. Revocation fences writes through a predicate
+in the data transaction. A worker on another ingress without the account
+cannot substitute administrator privileges. Give a replacement its own
+account and explicitly authorize a new generation. Worker failures record
+a bounded stage and category conditional on the previously read ticket.
+A missing worker may leave a queued request waiting for its ingress.
+
+Explicit moves finish after observing the requested owner. Retirement
+finishes after the inactive prefix drains. Both remove the queue marker
+while retaining the operation record. Continuous modes retain the marker.
+Status describes worker progress and committed ownership separately.
+Owner epochs, policy enforcement and placement readiness checks remain
+authoritative even if an administrator has already observed a completed job.
+
+### Online SQL conversion
+
+Use the [migration statements](../reference/auth.md#converting-an-existing-sql-table-online)
+on an enrolled permanent SQL relation. The policy declaration and
+physical conversion have separate lifetimes. A table can contain many
+tenants, and each can move at a different rate. The `online_rekey` writer
+requires scoped identities on insert and allows existing identities for
+update and delete. Never enable unscoped writers after validation.
+
+One durable `r1/<table>/<tenant-prefix>state` record owns a primary-order
+cursor, schema, policy cut, generation and worker. Each page visits at
+most 32 rows and honors smaller transfer limits. For each legacy row the
+worker checks complete tenant visibility and ownership, prepares a delete
+with the exact source version and digest and an insert with an absence
+guard, then submits normalized SQL images to the normal integrity path.
+Secondary indexes and unique ownership follow the same transaction.
+Allocate fresh scoped IDs with the regular SQL identity generator.
+An encoded legacy ID could exceed the physical key bound or collide with
+a valid scoped identity. Absence predicates still protect existing rows.
+
+Data, the grant guard and cursor advance together. A concurrent write
+invalidates the old preimage and the worker retries the page. A crash
+before commit leaves the old cursor. A crash after commit resumes from
+the new cursor. No shadow copy or dual-write log needs cleanup.
+Cancellation changes the generation and removes the marker. A new pass
+starts from the beginning, skipping committed keys. A second independent
+scan checks the entire tenant before publishing readiness. Until that
+commit the SQL planner keeps mixed-key access under the same row policy.
+The marker enables prefix pruning only for the matching table and tenant.
+The table ID and application primary key survive. Physical identifiers
+change and are unsuitable as external references for this operation.
+
 ## Observation, admission and movement
 
-Start a continuous replica job in `observe` mode. Each interval measures
+Start in `observe` mode using managed dispatch or a continuous replica job. Each interval measures
 committed change sequences and optionally written key and value bytes on
 the active owner. With `meter_reads`, successful document lookups, scans
 and searches also contribute response bytes, read count, text and vector
@@ -210,7 +271,7 @@ Choose the unit of movement before allocating storage.
   the authenticated tenant on each relation and still verifies the mandatory
   row policy. Do not relabel a mixed table to extract one tenant. A mixed
   relation with tenant keys can move by prefix. Unordered mixed SQL keys
-  still require a schema migration before individual tenants can move.
+  can use online SQL conversion before individual tenants move.
 * A knowledge publication consists of immutable pages and separate live
   grant state. Opt in per publication. Copy bounded vector blocks, then
   their directory and finally the manifest. Verify every content digest and
@@ -240,7 +301,9 @@ deployment when shared ingress, metadata, storage or backup resources
 violate the service contract.
 
 Run the [placement suites](tenant-placement.md#verification) and
-`test_tenant_placement_catalog` and `test_tenant_group_cutover` in
+`test_tenant_placement_catalog`, `test_tenant_group_cutover`,
+`test_tenant_online_rekey`, `test_tenant_document_rekey` and
+`test_tenant_managed_placement` in
 `zig/e2e/antfly/test_tenant_failover.py`. The 100,000-identity unit test
 bounds meter state only. For capacity qualification, measure 1k, 10k and
 100k registered tenants with a skewed hot set. Compare throughput, p99

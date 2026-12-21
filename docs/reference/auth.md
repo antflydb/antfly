@@ -537,6 +537,73 @@ INSERT INTO documents (tenant_id, id, content) VALUES ('acme', 'one', 'First');
 SELECT content FROM documents WHERE id = 'one';
 ```
 
+### Converting an existing SQL table online
+
+The tenant key declaration installs the row policy. Converting a populated
+table is a separate, resumable operation. First verify the owner column
+against an independent assignment. Every row must have a valid tenant.
+Retain a backup and stable application keys. A conversion changes legacy
+physical `_id` values. The SQL writer generates a fresh opaque suffix
+for each legacy row. An already scoped key stays intact. Migrate external
+references to logical keys first.
+
+Use a permanent table in `default.public` with the mandatory boundary
+and full tenant visibility for the maintenance account. Every unique
+constraint must include the tenant column as a direct key. The native
+writer rejects triggers, foreign keys, sequence defaults, partial tenant
+policies for this operation and global uniqueness exceptions. Do not
+combine conversion with SQL transactions or the document change stream.
+Keep the profile on every writer and drain old or privileged raw writers
+before starting. Keep schema and policy publications stable during a pass.
+
+```json
+{"table_id":18,"tenant_column":"tenant_id","policy_generation":2,"catalog_epoch":9,"native_sql_writes":true,"online_rekey":true}
+```
+
+Under this profile the normal tenant SQL writer scopes every new insert.
+Updates and deletes still work on old rows. Use a separate local worker
+with read, write and replicate permissions on this table, the same tenant
+claim, no extra row filter and an enabled credential grant with `rekey`
+set to true. An administrator can create a new credential with
+`CreateTenantWorker` using a `TenantWorkerSpec` with `Rekey: true`,
+the deployment's grant epoch and grants table ID and the exact table map.
+Choose the serving ingress that will run the worker. Save the returned
+grant version for `RevokeTenantWorker`. The account password is discarded.
+A lost response requires inspection before issuing another command.
+
+Submit standalone local operator statements to `POST /db/v1/sql`.
+
+```sql
+SHOW TENANT 'acme' MIGRATION ON documents;
+ALTER TENANT 'acme' SET MIGRATION ON documents = 'running'
+    USING 'basic:acme-move' IF GENERATION 0;
+```
+
+Read the JSON value in the `migration` column. The initial state is
+`idle` at generation zero. Expect `queued`, `copying`, `validating`
+and finally `ready`. Inspect `blocked_at`, `blocked_reason` and
+`rows_moved` if progress stops. A missing local account needs attention
+on the worker ingress. Never infer completion from a row count. A stale
+generation returns HTTP 409. Check status after an uncertain response.
+The Go equivalents are `ShowTenantMigration` and `SetTenantMigration`.
+
+To pause an unfinished conversion, use the observed generation. Resume
+with the next observed generation after correcting the worker or policy.
+
+```sql
+ALTER TENANT 'acme' SET MIGRATION ON documents = 'canceled' IF GENERATION 1;
+ALTER TENANT 'acme' SET MIGRATION ON documents = 'running'
+    USING 'basic:acme-move' IF GENERATION 2;
+```
+
+Cancellation fences the next page and retains all committed rows. Resume
+rescans the table and skips converted keys. A validated tenant can use
+prefix reads while other tenants still use filtered scans. Keep
+`online_rekey` enabled until every owner has been independently verified.
+Only then replace it with `tenant_keys` across the deployment and enable
+whole-table range placement for that layout. Never
+remove the row policy or drop the private control records to roll back.
+
 ### SQL writes on existing tables
 
 For a permanent relational or document table, configure `grants_table_id`
@@ -562,12 +629,13 @@ An included payload, expression or collated key alone cannot establish
 this boundary. An unsafe constraint blocks writes for the entire table.
 
 **Upgrade existing configurations before restarting.** For legacy tables
-with global keys, migrate to tenant prefixes and owner-qualified constraints
-or explicitly configure `"tenant_keys":false,"allow_global_conflicts":true`.
+with global keys, migrate to owner-qualified constraints and [convert the
+keys online](#converting-an-existing-sql-table-online) or explicitly configure `"tenant_keys":false,"allow_global_conflicts":true`.
 In this compatibility mode a conflict can reveal occupancy to another
 tenant. Use it only where this disclosure is acceptable.
 
-Native SQL writes have no document stream, jobs or replica tracking.
+Native SQL writes have no document stream, document jobs or replica tracking.
+The online conversion uses a separate operator-controlled maintenance task.
 Do not combine them with `document_api`, `shared_reference` or
 `audience_scoped`. Triggers, foreign keys and sequence defaults are
 ineligible.
@@ -1050,14 +1118,38 @@ also call `SyncTenantReplica` one page at a time for indexing or retirement.
 See the [controller design](../design/tenant-placement-controller.md)
 for group publication, failure handling and retention.
 
+### Running placement workers automatically
+
+Set `placement.managed_workers` to true with positive `automatic_slots`
+and `transfers` limits. Keep `server_jobs` enabled on the approved
+destination. Upgrade every worker ingress and stop old continuous jobs
+for the same pairs before switching. When publishing externally, set
+`TenantPlacementPlan.ManagedWorkers` to true. SQL publication uses the
+loaded profile. Keep exactly one publisher for desired placement.
+
+A dedicated local account needs a tenant claim, read, write and replicate
+on each approved source and destination and an enabled grant with
+`replicate` set to true. Use `CreateTenantWorker` with the exact table
+map to create a fresh account or enroll an authorized existing worker
+in the plan. No customer or administrator password goes into a plan.
+
+The intent and queue markers commit together. The runtime schedules
+bounded pages, resumes interrupted work and removes the marker for
+completed explicit moves and retirement. Observation, automatic moves
+and secondary maintenance remain continuous. `SHOW TENANT ... PLACEMENT`
+is available to the local operator in managed mode even when an external
+publisher owns changes. Check `phase`, `blocked_at`, `blocked_reason`,
+`rows_moved` and the serving owner. Counts track page work and can include
+replayed or retired rows. They are independent of physical voter readiness.
+
 ### Managing placement with SQL
 
 To give a local database operator control after enrollment, set
 `tenant_isolation.placement.sql_management` to `true`. It defaults to
 `false` and requires transfer limits and automatic slots. Choose a single
 writer for desired state. Stop any external publisher before switching.
-Upgrade all participating nodes first. Keep a continuous `replicate` job
-running for each pair under the approved worker's own credential.
+Upgrade all participating nodes first. With managed workers disabled, keep
+a continuous `replicate` job running for each pair under its own credential.
 
 Use one statement per request to `POST /db/v1/sql` with a local
 administrator outside a tenant session. The tenant pgwire listener accepts
@@ -1075,8 +1167,9 @@ ALTER TENANT 'store-7' SET PLACEMENT = 'shared';
 IDs and counters are decimal strings. `ALTER` acknowledges the catalog
 commit. Wait for the serving owner before relying on a completed move.
 After a lost response, read the current generation and state. A stale
-condition returns HTTP 409. Reissuing the same mode without a condition
-does not create a new generation.
+condition returns HTTP 409. Reissuing an unchanged healthy plan preserves
+its generation. A missing or blocked managed worker can be re-enrolled by
+reissuing the mode with the observed generation.
 
 An exact catalog pair with a configured principal can start at generation
 zero. Pooled pairs and groups require an initial SDK plan. SQL addresses

@@ -415,6 +415,8 @@ pub const CompiledScalar = struct {
 /// validation, without sending administrative state into the plan cache.
 pub const TenantPlacement = struct {
     tenant: ast.Value,
+    migration: ?[]const u8 = null,
+    worker: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     expected: ?u64 = null,
 };
@@ -438,11 +440,18 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
     if (!p.peek(.string) and !p.peek(.placeholder)) return null;
     var result: TenantPlacement = .{ .tenant = try p.value() };
     if (alter and !p.keyword(.set)) return error.InvalidSqlSyntax;
-    if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
+    if (p.ddlWord("MIGRATION")) {
+        if (!p.ddlWord("ON")) return error.InvalidSqlSyntax;
+        result.migration = try p.identifier();
+    } else if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
     if (alter) {
         try p.expect(.eq);
         if (!p.peek(.string)) return error.InvalidSqlSyntax;
         result.mode = (try p.value()).string;
+        if (result.migration != null and p.ddlWord("USING")) {
+            if (!p.peek(.string)) return error.InvalidSqlSyntax;
+            result.worker = (try p.value()).string;
+        }
         if (p.ddlWord("IF")) {
             if (!p.ddlWord("GENERATION") or !p.peek(.number)) return error.InvalidSqlSyntax;
             const digits = p.tokens[p.pos].text;
@@ -6289,6 +6298,10 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     try std.testing.expectEqualStrings("O'Neill", move.tenant.string);
     try std.testing.expectEqualStrings("automatic", move.mode.?);
     try std.testing.expectEqual(std.math.maxInt(u64), move.expected.?);
+    const migrate = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON \"docs\" = 'running' USING 'basic:worker' IF GENERATION 3;")).?;
+    try std.testing.expectEqualStrings("docs", migrate.migration.?);
+    try std.testing.expectEqualStrings("basic:worker", migrate.worker.?);
+    try std.testing.expectEqual(3, migrate.expected.?);
     const show = (try tenantPlacement(a, "SHOW TENANT $1 PLACEMENT")).?;
     try std.testing.expect(show.tenant.parameter == 1 and show.mode == null);
     try std.testing.expect(try tenantPlacement(a, "SHOW TENANT MIGRATION FENCE $1 ON $2") == null);
@@ -6297,6 +6310,8 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
         "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION -1",
         "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 18446744073709551616",
         "SHOW TENANT $1 PLACEMENT extra",
+        "ALTER TENANT $1 SET PLACEMENT = 'observe' USING 'basic:a'",
+        "SHOW TENANT $1 MIGRATION ON a; DELETE FROM a",
     }) |bad| try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, bad));
 }
 

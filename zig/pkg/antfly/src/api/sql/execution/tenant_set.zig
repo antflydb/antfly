@@ -129,7 +129,7 @@ pub const State = struct {
     fn prepare(ptr: *anyopaque, a: A, table: catalog.Table, input: []const catalog.Mutation) ![]const catalog.Mutation {
         const self = from(ptr);
         if (table.id != self.access.table.id) return error.Forbidden;
-        if (!self.access.entry.native_sql_writes or self.access.entry.tenant_keys) {
+        if (!self.access.entry.native_sql_writes or self.access.entry.tenant_keys or (self.access.entry.online_rekey and self.route.op == .insert)) {
             for (input) |item| try self.access.key(item.key);
         }
         return self.adapter.prepareTenantMutations(a, table, input);
@@ -158,7 +158,7 @@ pub const State = struct {
         var data: docs.Batch = .{};
         var deletes: std.ArrayList(S) = .empty;
         for (input, predicates) |item, *guard| {
-            if (!x.entry.native_sql_writes or x.entry.tenant_keys) try x.key(item.key);
+            if (!x.entry.native_sql_writes or x.entry.tenant_keys or (x.entry.online_rekey and self.route.op == .insert)) try x.key(item.key);
             if (item.predicate_only or item.conflict_guard != null or item.trigger_suppressed) return error.Forbidden;
             if (self.route.op == .insert) {
                 if (!item.unique_absence or item.expected_version != 0 or item.row == null) return error.Forbidden;
@@ -177,7 +177,7 @@ pub const State = struct {
         data.deletes = deletes.items;
         self.route.source_streams = self.sources.values();
         const result = if (x.entry.native_sql_writes)
-            try self.publishNative(a, input, data, predicates)
+            try self.publishNative(a, input, data, predicates, null)
         else
             try docs.commitBatch(x, self.cuts, self.adapter, self.route, data, predicates, self.stream.?, input);
         self.committed = result;
@@ -190,7 +190,7 @@ pub const State = struct {
     }
     // Native tables have no managed change stream. Keep the normalized SQL
     // images and their owner predicates together with the live grant predicate.
-    fn publishNative(self: *State, a: A, input: []const catalog.Mutation, data: docs.Batch, predicates: []const local.storage_db_types.TransactionVersionPredicate) !docs.Response {
+    pub fn publishNative(self: *State, a: A, input: []const catalog.Mutation, data: docs.Batch, predicates: []const local.storage_db_types.TransactionVersionPredicate, checkpoint: ?docs.Control) !docs.Response {
         const x = self.access;
         const table = x.table;
         var writes: std.ArrayList(local.storage_db_types.BatchWrite) = .empty;
@@ -202,7 +202,7 @@ pub const State = struct {
         };
         const grants = @import("tenant_grant.zig");
         const control = try grants.controlTable(a, x.server, x.context, x.server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
-        var tx = try docs.Control.init(x);
+        var tx = checkpoint orelse try docs.Control.init(x);
         try tx.pinOwners(a, self.cuts, control, null);
         for (self.sources.values()) |source| try tx.pin(a, source);
         const Request = local.api_distributed_txn_contract.TableCommitRequest;
@@ -225,13 +225,14 @@ pub const State = struct {
             target.row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s));
         }
         try authorizeNative(self.adapter, x, self.route.op);
+        if (checkpoint != null) try authorizeNative(self.adapter, x, .delete);
         try self.cuts.validate(self.adapter);
         try x.grant.recheck(try grants.capture(a, x.server, x.caller, x.context));
         try x.context.ensureActive();
         const writer = x.server.table_writes orelse return error.ReadUnavailable;
         const receipt = try writer.commitTransactionWithCancellation(a, &.{
             target,
-            .{ .table_name = control, .predicates = tx.guards.items },
+            .{ .table_name = control, .predicates = tx.guards.items, .writes = tx.writes.items, .deletes = tx.deletes },
         }, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
         const commit = switch (receipt) {
             .conflict => return error.VersionConflict,
@@ -246,7 +247,7 @@ pub const State = struct {
         const self = from(ptr);
         const generate = self.native.vtable.generate_row_id orelse return error.SqlRowIdentityRequired;
         const suffix = try generate(self.native.ptr, a);
-        if (!self.access.entry.tenant_keys) return suffix;
+        if (!self.access.entry.tenant_keys and !self.access.entry.online_rekey) return suffix;
         defer a.free(suffix);
         const key = try std.mem.concat(a, u8, &.{ self.access.bounds.from, suffix });
         try self.access.key(key);
@@ -259,7 +260,7 @@ pub const State = struct {
 // Resolved SQL privilege information also exists on tables where the
 // caller holds explicit native permissions. Require both the live native
 // grant and the SQL credential's permission for this exact operation.
-fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void {
+pub fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void {
     const privileges = local.system_catalog_privileges.Access;
     var table = x.table;
     table.sql_required_privileges = privileges.bit(.select) | switch (op) {
@@ -276,7 +277,7 @@ fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void 
 // declarations can enforce uniqueness too. Only a direct binary owner
 // component separates tenants. INCLUDE columns and expressions do not.
 fn checkNativeKeys(x: docs.Access) !void {
-    if (!x.entry.tenant_keys and !x.entry.allow_global_conflicts) return error.Forbidden;
+    if (!x.entry.tenant_keys and !x.entry.online_rekey and !x.entry.allow_global_conflicts) return error.Forbidden;
     if (x.table.storage_mode == .document) return;
     var validator = try x.server.sql_schema_cache.pinValidator(x.server.sqlPlanCacheIo(), x.a, x.table.schema_json);
     defer validator.deinit();

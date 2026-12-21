@@ -99,6 +99,13 @@ continue to use the existing private control table and its replication.
 
 ## Range transitions
 
+For a mixed SQL relation, [convert legacy storage keys](../reference/auth.md#converting-an-existing-sql-table-online)
+before declaring the table tenant-keyed. Individual tenants can use
+prefix scans as their validation passes finish. Keep the physical
+range policy unchanged until all owners and physical prefixes have
+been checked. The table-wide declaration admits the layout to the range
+planner. A successful conversion alone makes no voter reservation.
+
 An active policy binds the exact group IDs and descriptor digests,
 including key bounds, at a topology generation. Changing an endpoint
 invalidates that proof even if the same nodes still store the bytes.
@@ -278,6 +285,10 @@ or raw storage access to application accounts.
 ### Bounded automation
 
 One continuous replica job runs under the pinned worker's authority.
+With [managed dispatch](../reference/auth.md#running-placement-workers-automatically),
+the publisher enqueues this job in the same transaction as its plan.
+Each page rechecks the generation. Explicit moves, return to shared and
+retirement have terminal states. A new generation supersedes a running job.
 The deployment bounds the number of eligible pairs with
 `automatic_slots`. There is no allocation triggered by a new tenant
 claim. Count committed batches at the active owner, normalized by
