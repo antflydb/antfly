@@ -1144,6 +1144,20 @@ fn runQuePaxaRoutedRestart() !void {
         defer routing.deinit(a);
         const right_fence = routing.fenceForRoute(routing.resolveRouteForKey("zulu").?);
         try std.testing.expectEqual(second_cfg.group, right_fence.route.group_id);
+        // Both peers share one table owner. Recovery needs an immutable
+        // assignment per checkpoint, even before publishing the mount.
+        const checkpoint = &second_replica.application_binding;
+        const placement = try checkpoint.placementFor(second_cfg.group, second_cfg.epoch, right_fence);
+        try std.testing.expectEqual(local_root.root_incarnation, placement.root);
+        try std.testing.expectEqual(local_root.store_id, placement.store);
+        try std.testing.expectEqual(second_cfg.node, placement.node);
+        try std.testing.expectEqual(options.authority.assignment.intent.record.replica_id, placement.replica);
+        try std.testing.expectEqual(options.authority.assignment.intent.record.metadata_version, placement.version);
+        try std.testing.expectError(error.InvalidTimelineOwner, checkpoint.placementFor(cfg.group, cfg.epoch, right_fence));
+        try std.testing.expectError(error.InvalidTimelineOwner, checkpoint.placementFor(second_cfg.group, second_cfg.epoch + 1, right_fence));
+        var wrong_metadata = right_fence;
+        wrong_metadata.metadata_incarnation = @as([32]u8, @splat(94));
+        try std.testing.expectError(error.InvalidTimelineOwner, checkpoint.placementFor(second_cfg.group, second_cfg.epoch, wrong_metadata));
         try std.testing.expectError(error.TopologyChanged, table_host.batcher().batchGroupRoutedWithCancellation(a, right_fence, "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
         var activated = right_fence;
         activated.statement_timeline = try app.metadata.table_manager.TableRecord.StatementTimeline.derive(binding.metadata_incarnation, binding.table_id, 1);

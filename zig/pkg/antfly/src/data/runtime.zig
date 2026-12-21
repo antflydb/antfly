@@ -2292,7 +2292,7 @@ pub const RaftTableApplyStateMachine = struct {
 
     /// Raw apply has already validated the ordered entry and durably
     /// recorded its identity. Reopen only that binding, never a live route.
-    fn applyStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, can_dispatch: bool) !void {
+    fn applyStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, can_dispatch: bool, driver: ApplyDriver) !void {
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -2317,6 +2317,10 @@ pub const RaftTableApplyStateMachine = struct {
         var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
         var owns_record = true;
         defer if (owns_record) record.deinit();
+        const checkpoint_member = switch (driver) {
+            .raft => null,
+            .quepaxa => |binding| try (binding orelse return error.InvalidTimelineOwner).placementFor(group_id, entry.term, record.value.fence),
+        };
         const control = @import("statement_route.zig");
         if (control.changesRoute(entry.data)) {
             const install = try control.decodeInstall(self.alloc, group_id, record.value.installed, entry.data);
@@ -2326,8 +2330,7 @@ pub const RaftTableApplyStateMachine = struct {
             const projected = try record.value.encode(self.alloc, group_id);
             defer self.alloc.free(projected);
             if (!std.mem.eql(u8, expected, projected)) return error.InvalidTimelineOwner;
-            const server = self.statement_server orelse return error.StorageKernelOwnerUnavailable;
-            const member = try server.statementApplyPlacement(group_id);
+            const member = checkpoint_member orelse try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
             return owner.installStatementAtRaftEntry(self.alloc, &install, member);
         }
         const target = record.value.target();
@@ -3000,7 +3003,7 @@ pub const RaftTableApplyStateMachine = struct {
     };
 
     pub fn stateMachine(self: *RaftTableApplyStateMachine) raft_engine.runtime.storage_iface.StateMachine {
-        return self.bindApply(.raft);
+        return bindApply(self, .raft);
     }
 
     // Queue slots and retirement fences are protected by the data Raft
@@ -3008,12 +3011,43 @@ pub const RaftTableApplyStateMachine = struct {
     // cursor, including during import. Never inspect or resume a Raft job
     // through that cursor, even if the numeric group id matches.
     pub fn quepaxaStateMachine(self: *RaftTableApplyStateMachine) raft_engine.runtime.storage_iface.StateMachine {
-        return self.bindApply(.quepaxa);
+        return bindApply(self, .quepaxa);
     }
 
-    const ApplyDriver = enum { raft, quepaxa };
+    // Replay can run before mount and under the peer mutex. Bind the
+    // validated local identity to the checkpoint delegate, never a lookup
+    // through the live router or the Raft catalog. Configuration identifies
+    // the log only. It is not evidence of exclusive leadership.
+    pub const CheckpointBinding = struct {
+        owner: *RaftTableApplyStateMachine,
+        group: u64,
+        table: u64,
+        metadata_group: u64,
+        incarnation: [32]u8,
+        configuration: u64,
+        member: antfly.raft.ReadSafetyBarrier.Placement,
 
-    fn bindApply(self: *RaftTableApplyStateMachine, comptime driver: ApplyDriver) raft_engine.runtime.storage_iface.StateMachine {
+        pub fn placementFor(binding: *const @This(), group: u64, configuration: u64, fence: antfly.metadata_api.CatalogRouteFence) !antfly.raft.ReadSafetyBarrier.Placement {
+            if (group == 0 or configuration == 0 or binding.group != group or binding.configuration != configuration or
+                fence.route.group_id != group or fence.table_id != binding.table or fence.metadata_group_id != binding.metadata_group or
+                !std.meta.eql(fence.metadata_incarnation, @as(?[32]u8, binding.incarnation))) return error.InvalidTimelineOwner;
+            return binding.member;
+        }
+
+        pub fn stateMachine(binding: *@This()) raft_engine.runtime.storage_iface.StateMachine {
+            return bindApply(binding, .mounted);
+        }
+
+        fn retire(ptr: *anyopaque, group: raft_engine.core.types.GroupId) void {
+            const binding: *@This() = @ptrCast(@alignCast(ptr));
+            if (binding.group == group) retireGroup(binding.owner, group);
+        }
+    };
+
+    const ApplyDriver = union(enum) { raft, quepaxa: ?*const CheckpointBinding };
+    const Delegate = enum { raft, quepaxa, mounted };
+
+    fn bindApply(self: *anyopaque, comptime driver: Delegate) raft_engine.runtime.storage_iface.StateMachine {
         return .{
             .ptr = self,
             // The delegate outlives this binding frame.
@@ -3022,7 +3056,7 @@ pub const RaftTableApplyStateMachine = struct {
                 .apply_ready_with_projection = applyCallback(driver, true),
                 .apply_progress = if (driver == .raft) applyProgress else null,
                 .is_apply_retryable = isApplyRetryable,
-                .retire_group = retireGroup,
+                .retire_group = if (driver == .mounted) CheckpointBinding.retire else retireGroup,
             },
         };
     }
@@ -3031,7 +3065,7 @@ pub const RaftTableApplyStateMachine = struct {
         return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
     }
 
-    fn applyCallback(comptime driver: ApplyDriver, comptime own_projection: bool) @FieldType(raft_engine.runtime.storage_iface.StateMachine.VTable, "apply_ready") {
+    fn applyCallback(comptime driver: Delegate, comptime own_projection: bool) @FieldType(raft_engine.runtime.storage_iface.StateMachine.VTable, "apply_ready") {
         return struct {
             fn run(
                 ptr: *anyopaque,
@@ -3040,8 +3074,10 @@ pub const RaftTableApplyStateMachine = struct {
                 committed_entries: []const raft_engine.core.Entry,
                 read_states: []const raft_engine.core.ReadState,
             ) anyerror!void {
-                const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
-                try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, own_projection, driver);
+                const binding: ?*CheckpointBinding = if (driver == .mounted) @ptrCast(@alignCast(ptr)) else null;
+                if (binding) |b| if (b.group != group_id) return error.InvalidTimelineOwner;
+                const self: *RaftTableApplyStateMachine = if (binding) |b| b.owner else @ptrCast(@alignCast(ptr));
+                try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, own_projection, if (driver == .raft) .raft else .{ .quepaxa = binding });
             }
         }.run;
     }
@@ -3192,7 +3228,7 @@ pub const RaftTableApplyStateMachine = struct {
                 defer if (trace) {
                     statement_ns = platform_time.monotonicNs() -| projected;
                 };
-                self.applyStatementEntry(group_id, entry, driver == .raft and snapshot == null and !own_projection) catch |err| switch (@as(anyerror, err)) {
+                self.applyStatementEntry(group_id, entry, driver == .raft and snapshot == null and !own_projection, driver) catch |err| switch (@as(anyerror, err)) {
                     error.ArtifactCatalogDrift, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending => return error.RaftApplyWriterUnavailable,
                     error.SplitSourceProjectionNotReady,
                     error.StorageBusy,

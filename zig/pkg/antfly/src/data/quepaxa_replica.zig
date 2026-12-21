@@ -112,6 +112,7 @@ pub fn Replica(comptime voters: usize) type {
         journal: wal.WAL,
         log: Log,
         results: TableApply.QuePaxaResults,
+        application_binding: TableApply.CheckpointBinding,
         machine: state_machine.DataStateMachine,
         checkpoint: Checkpoint,
         peer: Peer,
@@ -430,13 +431,26 @@ pub fn Replica(comptime voters: usize) type {
                 .table_name = binding.table,
             } else null };
             errdefer self.results.deinit();
+            // Capture by value before opening or replaying a checkpoint.
+            // The admission's borrowed catalog buffers expire after open.
+            const local = authority.local_root;
+            const record = authority.assignment.intent.record;
+            self.application_binding = .{
+                .owner = options.apply,
+                .group = config.group,
+                .table = binding.table_id,
+                .metadata_group = binding.metadata_group,
+                .incarnation = binding.metadata_incarnation,
+                .configuration = config.epoch,
+                .member = .{ .node = local.node_id, .store = local.store_id, .replica = record.replica_id, .version = record.metadata_version, .root = local.root_incarnation },
+            };
             self.machine = .{
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 // Recovery checks the latest projection against the QuePaxa
                 // WAL even when a snapshot was prepared on the source.
                 .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(options.projection, .retain),
-                .delegate = options.apply.quepaxaStateMachine(),
+                .delegate = self.application_binding.stateMachine(),
             };
             if (successor) |input| if (input.retained_root) |path| {
                 if (!admitted and !try Checkpoint.exists(io, self.genesis.dir)) {
