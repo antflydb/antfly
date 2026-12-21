@@ -231,6 +231,21 @@ func (frames *tenantFrameBuffer) readSnapshot(ctx context.Context, r io.Reader, 
 // the first destination request. Resume with the identical file. Keep the
 // destination private until the caller verifies the returned row count.
 func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte) (int, error) {
+	return c.restoreTenantSnapshot(ctx, r, tenant, source, table, key, "")
+}
+
+// RestoreTenantSnapshotPinned also requires the lowercase SHA-256 hex digest
+// of the entire encrypted snapshot from a trusted inventory. Every attempt,
+// including resume, checks it before contacting the destination. Keep the
+// input immutable and the destination private as for RestoreTenantSnapshot.
+func (c *AntflyClient) RestoreTenantSnapshotPinned(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte, sourceSHA256 string) (int, error) {
+	if !validPublicationDigest(sourceSHA256) {
+		return 0, errTenantBackup
+	}
+	return c.restoreTenantSnapshot(ctx, r, tenant, source, table, key, sourceSHA256)
+}
+
+func (c *AntflyClient) restoreTenantSnapshot(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte, sourceSHA256 string) (int, error) {
 	if r == nil || !tenantIdentifier.MatchString(source) || !tenantIdentifier.MatchString(table) {
 		return 0, errTenantBackup
 	}
@@ -247,6 +262,9 @@ func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 	s, err := frames.readSnapshot(ctx, r, aead, tenant, source, nil, nil)
 	if err != nil {
 		return 0, err
+	}
+	if sourceSHA256 != "" && sourceSHA256 != s.archive {
+		return 0, errTenantBackup
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return 0, err

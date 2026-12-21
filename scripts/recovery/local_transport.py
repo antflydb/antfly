@@ -291,7 +291,14 @@ TENANT_PHASES = (
 TENANT_METRICS = {
     f"tenant_{phase}_{field}": (phase, field)
     for phase in TENANT_PHASES
-    for field in ("elapsed_ns", "peak_rss_bytes", "allocated_bytes", "gc_cycles")
+    for field in (
+        "elapsed_ns",
+        "peak_rss_bytes",
+        "allocated_bytes",
+        "gc_cycles",
+        "verified_source_pin",
+    )
+    if phase != "export" or field != "verified_source_pin"
 }
 
 
@@ -313,6 +320,7 @@ def recovery_timings(case, name):
                 or not raw.isdecimal()
                 or len(raw) > 20
                 or (int(raw) == 0 and not key.endswith("_gc_cycles"))
+                or (key.endswith("_verified_source_pin") and raw != "1")
             ):
                 raise ValueError(f"invalid tenant measurement: {key}")
             measurements[key] = int(raw)

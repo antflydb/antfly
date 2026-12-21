@@ -95,8 +95,9 @@ func TestTenantLargeRestore(t *testing.T) {
 		logTenantProbeRSS(t, args[0])
 	}()
 	var auth struct {
-		Password string
-		Key      []byte
+		Password     string
+		SourceSHA256 string
+		Key          []byte
 	}
 	if err := json.NewDecoder(io.LimitReader(os.Stdin, 512)).Decode(&auth); err != nil {
 		t.Fatal(tenantProbeOutcome(err))
@@ -137,7 +138,7 @@ func TestTenantLargeRestore(t *testing.T) {
 		t.Fatal(tenantProbeOutcome(err))
 	}
 	restore := func(r io.ReadSeeker) (int, error) {
-		return c.RestoreTenantSnapshot(ctx, r, "t0", "tenant_docs", "tenant_restore", auth.Key)
+		return c.RestoreTenantSnapshotPinned(ctx, r, "t0", "tenant_docs", "tenant_restore", auth.Key, auth.SourceSHA256)
 	}
 	// Compare the persisted cursor with the authenticated file before
 	// resuming. Hash all rows in physical key order without retaining them.
@@ -164,10 +165,17 @@ func TestTenantLargeRestore(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil || info.rows != total {
+	if err != nil {
+		t.Fatal("archive verification", tenantProbeOutcome(err))
+	}
+	if info.archive != auth.SourceSHA256 {
+		t.Fatal("unexpected tenant archive generation")
+	}
+	if info.rows != total {
 		t.Logf("restore_phase=%s stage=archive rows=%d outcome=%s", args[0], info.rows, tenantProbeOutcome(err))
 		t.Fatal("archive rows", tenantProbeOutcome(err))
 	}
+	t.Logf("phase=%s verified_source_pin=1", args[0])
 	req := tenantRestoreRequest{TenantID: "t0", TenantColumn: info.column, Total: total, Archive: info.archive}
 	checkpoint := func() (tenantRestoreProgress, error) {
 		var p tenantRestoreProgress

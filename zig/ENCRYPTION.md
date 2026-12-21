@@ -11224,10 +11224,26 @@ recovery still requires the grants and dependent tables together.
 Both the encrypted APFS and ordinary stream fixtures passed with the
 file-backed Go SDK probe and stripped Debug CLI `2c01887d55de`.
 
+The [Go streaming SDK](../go/pkg/sdk/tenant_stream.go) accepts the
+trusted inventory's lowercase ciphertext SHA-256 with
+`RestoreTenantSnapshotPinned`. It compares the digest during the existing
+verification pass before contacting the destination, including on resume.
+Keep the file immutable across both passes. The incremental probe hashes
+the merged file as it writes it. This pins the merge output for restore
+and does not independently attest the base and segment generations.
+The pinned incremental APFS drill passed with stripped Debug CLI
+`d3207fca2848`, including the lost acknowledgement, interruption at
+128 rows and two successful 138-row completions. The Go SDK test
+rejects a different inventory digest before any destination request
+on both initial restore and resume.
+
 The [large restore probe](../go/pkg/sdk/tenant_large_restore_test.go)
 uses a fresh Go process for each phase and each restart check. It exports
 8,193 rows to an encrypted file larger than 32 MiB and syncs the file
-before tearing down the source. The fixture loads the source through the
+before tearing down the source. The fixture retains its digest outside the
+volume and requires a matching measurement from each subsequent probe
+before accepting its results. The packaged timings below predate this
+additional inventory check. The fixture loads the source through the
 reported shard leader, remounts the encrypted volume and starts a new
 cluster with fresh storage keys. Only the archive key is shared.
 Each SDK process runs with a 32 MiB Go memory target. RSS may be higher.

@@ -16,6 +16,7 @@
 """Kill elected processes in a private loopback Raft cluster with durable roots."""
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -1724,7 +1725,7 @@ def test_tenant_raft_partition(tenant_cluster):
 _TENANT_MEASUREMENT = re.compile(
     r"\s*tenant_large_restore_test\.go:\d+: (?:"
     r"phase=large-(?:export|interrupt|resume|checkpoint|verify) "
-    r"(?:peak_rss_bytes=(?:\d+|unavailable)|allocated_bytes=\d+ gc_cycles=\d+)"
+    r"(?:peak_rss_bytes=(?:\d+|unavailable)|allocated_bytes=\d+ gc_cycles=\d+|verified_source_pin=1)"
     r"|(?:export including sync bytes=\d+|verify and restore first \d+ rows"
     r"|reverify and restore remaining \d+ rows|verified \d+ destination rows) elapsed=[\d.hmsµun]+"
     r"|destination unavailable after \d+ rows, restarting readback"
@@ -1830,6 +1831,9 @@ def test_tenant_restore_progress_redaction(monkeypatch, capsys):
         "observed attempt=2 stalls=1 confirmed=4160",
     ]
     public = [prefix + event for event in events]
+    public.append(
+        "tenant_large_restore_test.go:170: phase=large-resume verified_source_pin=1"
+    )
     private = [
         "private",
         prefix + "write attempt=2 rows=4160 outcome=private",
@@ -2890,6 +2894,8 @@ def _check_large_tenant_restore(cluster, archive, properties):
                 api_url=endpoint,
             )
 
+    source_sha256 = ""
+
     def run(phase, base, password, *, voter=None):
         start = time.monotonic_ns()
         metrics = _run_tenant_probe(
@@ -2897,7 +2903,9 @@ def _check_large_tenant_restore(cluster, archive, properties):
             phase,
             base,
             str(archive),
-            input=json.dumps({"password": password, "key": key}),
+            input=json.dumps(
+                {"password": password, "key": key, "SourceSHA256": source_sha256}
+            ),
             # Allow the write budget plus three bounded six-minute
             # coordinator recovery windows from resumeTenantFixture.
             timeout=1200 + 3 * 360
@@ -2905,6 +2913,8 @@ def _check_large_tenant_restore(cluster, archive, properties):
             else 600,
             env={**os.environ, "GOMEMLIMIT": "32MiB"},
         )
+        if phase != "large-export":
+            assert metrics.count(f"phase={phase} verified_source_pin=1") == 1
         label = phase.removeprefix("large-")
         if voter is not None:
             label += f"_{voter}"
@@ -2928,6 +2938,8 @@ def _check_large_tenant_restore(cluster, archive, properties):
         grant(export_rows=True)
         run("large-export", base, password)
         assert (archive / "snapshot").stat().st_size > 32 << 20
+        with (archive / "snapshot").open("rb") as stream:
+            source_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         source.assert_processes_alive()
     with cluster() as target:
         bases = _install_document_cluster(
@@ -3530,8 +3542,6 @@ def _rotating_outages(c, endpoints, tenants, events):
 
 def test_tenant_rotating_outages_under_load(tenant_cluster, tmp_path):
     """Exercise the evidence chain with local outages, in a separate signature domain."""
-    import hashlib
-
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from tenant_capacity import outage_plan

@@ -58,7 +58,11 @@ def results(path, names, *, volume=False):
                     properties,
                     "property",
                     name=key,
-                    value="0" if key.endswith("gc_cycles") else "1234",
+                    value="0"
+                    if key.endswith("gc_cycles")
+                    else "1"
+                    if key.endswith("verified_source_pin")
+                    else "1234",
                 )
         if name == local.CUTOVER_CASE:
             properties = ET.SubElement(case, "properties")
@@ -399,7 +403,11 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     if focus == local.TENANT_FOCUS:
         assert report["tenant_restore"] == {
             phase: dict(
-                elapsed_ns=1234, peak_rss_bytes=1234, allocated_bytes=1234, gc_cycles=0
+                elapsed_ns=1234,
+                peak_rss_bytes=1234,
+                allocated_bytes=1234,
+                gc_cycles=0,
+                **({} if phase == "export" else {"verified_source_pin": 1}),
             )
             for phase in (
                 "export",
@@ -523,6 +531,21 @@ def test_volume_reports_cannot_mix_platforms(
         local.verify_results(
             path, matrix, require_volume=focus == "managed-encrypted-checkpoints"
         )
+
+
+@pytest.mark.parametrize("bad", [None, "0", "2", "01"])
+def test_tenant_checkpoint_requires_pin(tmp_path, bad):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.TENANT_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    node = suite.find(".//property[@name='tenant_checkpoint_2_verified_source_pin']")
+    if bad is None:
+        node.set("name", "unrelated")
+    else:
+        node.set("value", bad)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix, require_volume=True)
 
 
 @pytest.mark.parametrize("bad", ["missing", "duplicate", "unknown", "0", "nan", "-1"])

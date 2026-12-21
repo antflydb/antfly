@@ -18,6 +18,7 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -522,12 +523,14 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) 
 	}
 	defer segment.Close()
 	next := createTenantStreamFile(t, dir, "merged")
-	applied, err := ApplyTenantSnapshotSegment(ctx, next, base, segment, "t0", "tenant_docs", key, dir)
+	hash := sha256.New()
+	applied, err := ApplyTenantSnapshotSegment(ctx, io.MultiWriter(next, hash), base, segment, "t0", "tenant_docs", key, dir)
 	if err != nil || applied.After != 2 {
 		t.Fatal(applied, err)
 	}
+	pin := fmt.Sprintf("%x", hash.Sum(nil))
 	restore := func(r io.ReadSeeker) (int, error) {
-		return c.RestoreTenantSnapshot(ctx, r, "t0", "tenant_docs", "tenant_restore", key)
+		return c.RestoreTenantSnapshotPinned(ctx, r, "t0", "tenant_docs", "tenant_restore", key, pin)
 	}
 	info, err := next.Stat()
 	if err != nil {
@@ -773,12 +776,25 @@ func TestTenantRestoreLostPageResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	restore := func() (int, error) {
-		return c.RestoreTenantSnapshot(t.Context(), bytes.NewReader(snapshot.Bytes()), "t0", "docs", "dest", key)
+	pin := fmt.Sprintf("%x", sha256.Sum256(snapshot.Bytes()))
+	attempt := func(digest string) (int, error) {
+		return c.RestoreTenantSnapshotPinned(t.Context(), bytes.NewReader(snapshot.Bytes()), "t0", "docs", "dest", key, digest)
 	}
+	reject := func() {
+		t.Helper()
+		before := requests
+		for _, wrong := range []string{"", pin[:63], strings.Repeat("0", 64)} {
+			if n, err := attempt(wrong); n != 0 || err != errTenantBackup || requests != before {
+				t.Fatalf("unexpected pinned restore result %d %v requests=%d", n, err, requests)
+			}
+		}
+	}
+	reject()
+	restore := func() (int, error) { return attempt(pin) }
 	if n, err := restore(); n != 0 || !errors.Is(err, ErrTenantOperationUnavailable) {
 		t.Fatal("unconfirmed page", n, err)
 	}
+	reject()
 	if n, err := restore(); n != 2 || err != nil {
 		t.Fatal("resume", n, err)
 	}
