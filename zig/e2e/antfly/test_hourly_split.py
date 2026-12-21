@@ -679,10 +679,13 @@ class DebtGate(FreezeGate):
             if path.exists():
                 events.update(
                     re.findall(
-                        rb"statement_terminal id=([a-f0-9]{32}) event=(commit|retire)",
+                        rb"statement_terminal id=([a-f0-9]{32}) event=(commit|abort|retire)",
                         path.read_bytes(),
                     )
                 )
+        commits = {key for key, phase in events if phase == b"commit"}
+        aborts = {key for key, phase in events if phase == b"abort"}
+        assert commits.isdisjoint(aborts), events
         return events
 
     def hold_commit(self, name, docs):

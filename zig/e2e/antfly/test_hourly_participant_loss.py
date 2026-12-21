@@ -44,6 +44,15 @@ class ParticipantGate(split.DebtGate):
             self.blocked_resolutions.add(self.fault.transaction_identity(body))
         return True
 
+    def seed_retired(self):
+        # Topology changes can abort earlier attempts. Every decision
+        # must retire before we inject loss into the next transaction.
+        events = self.terminals()
+        commits = {key for key, phase in events if phase == b"commit"}
+        aborts = {key for key, phase in events if phase == b"abort"}
+        retired = {key for key, phase in events if phase == b"retire"}
+        return len(commits) == 1 and retired == commits | aborts
+
     def participant(self):
         with self.fault.lock:
             (decision,) = self.fault.committed_decisions
@@ -53,6 +62,32 @@ class ParticipantGate(split.DebtGate):
             groups = {group for _, group in self.blocked_resolutions}
             assert coordinator not in groups
             return min(map(int, groups))
+
+
+def test_seed_retirement_tracks_aborted_attempts(tmp_path):
+    from types import SimpleNamespace
+
+    log = tmp_path / "owner.log"
+    gate = ParticipantGate.__new__(ParticipantGate)
+    gate.cluster = SimpleNamespace(data_log_paths=[log])
+
+    def record(tag, event):
+        with log.open("a") as out:
+            print(f"statement_terminal id={tag * 32} event={event}", file=out)
+
+    record("a", "abort")
+    record("b", "commit")
+    record("b", "retire")
+    assert not gate.seed_retired()
+    record("a", "retire")
+    assert gate.seed_retired()
+    record("c", "retire")
+    assert not gate.seed_retired()
+    record("c", "commit")
+    assert not gate.seed_retired()
+    record("a", "commit")
+    with pytest.raises(AssertionError):
+        gate.seed_retired()
 
 
 @pytest.mark.skipif(
@@ -113,15 +148,7 @@ def test_hourly_committed_participant_loss(debt_cluster, owner_link_fault):
         try:
             # Establish the retired seed before the second decision so a
             # lagging seed cannot be mistaken for the pending transaction.
-            def seed_retired():
-                events = gate.terminals()
-                return (
-                    len(events) == 2
-                    and {phase for _, phase in events} == {b"commit", b"retire"}
-                    and len({key for key, _ in events}) == 1
-                )
-
-            assert wait_until(seed_retired, timeout_s=30, interval_s=0.25), (
+            assert wait_until(gate.seed_retired, timeout_s=30, interval_s=0.25), (
                 gate.terminals()
             )
             gate.hold_commit(name, {key: {"at": second} for key in keys})
