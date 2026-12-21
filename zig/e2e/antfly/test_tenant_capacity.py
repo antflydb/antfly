@@ -35,6 +35,48 @@ INVENTORY = {
 }
 
 
+def test_migration_counters_and_limits():
+    from tenant_migration_capacity import Latencies, MigrationSample, check_limits
+
+    values = iter([(100, 13), (220, 94), (125, 144)])
+    stats = MigrationSample([lambda: next(values)])
+    stats.sample()
+
+    def reply(tenant, recall):
+        return {
+            "index_stats": {"plan": "hbc", "recall_at_k": recall},
+            "responses": [{"hits": {"hits": [{"_source": {"label": tenant}}]}}],
+        }
+
+    for tenant in ("t0", "t3"):
+        stats.record(tenant, reply(tenant, 1), 5)
+    for body in (reply("t3", 1), reply("t0", 0.5)):
+        with pytest.raises(AssertionError):
+            stats.record("t0", body, 4)
+    run = stats.finish(2, {"other_p99_ms": 2.5})
+    assert run["hot_indexed_reads"] == 1
+    assert run["written_bytes"] == 131 and run["rss_growth_bytes"] == 120
+    assert run["other_p99_ratio"] == 2 and run["qps"] == 1
+    report = {"phases": {"copying": run}, "write_amplification": 10.0}
+    check_limits(
+        report, {"min_qps": 1, "max_other_p99_ratio": 2, "max_write_amplification": 10}
+    )
+    for bad in [
+        {"max_write_amplification": 9},
+        {"min_qps": 2},
+        {"max_other_p99_ratio": 1},
+        {"max_peak_rss_bytes": 210},
+    ]:
+        with pytest.raises(AssertionError):
+            check_limits(report, bad)
+    with pytest.raises(ValueError):
+        check_limits(report, {"max_typo": 1})
+    latency = Latencies()
+    for n in range(100000):
+        latency.add(n)
+    assert latency.p99() == 99000 and len(latency.hist) <= 5200
+
+
 def test_only_load_time_counts_towards_duration(monkeypatch):
     from types import SimpleNamespace
 

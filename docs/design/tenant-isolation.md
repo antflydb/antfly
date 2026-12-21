@@ -881,7 +881,9 @@ policy-filtered after interruption. The permanent table barrier requires
 signed, scoped new identities even during cancellation and rolling
 upgrades. Preflight reports logical primary key eligibility. Document
 migrations require explicit mapping of old IDs, available only through
-operator lookup. See [worker recovery](tenant-placement-controller.md#durable-maintenance).
+operator lookup and paginated export. A table- and generation-checked
+acknowledgement starts a retention window before explicit, bounded
+collection. See [worker recovery](tenant-placement-controller.md#durable-maintenance).
 
 Rekeying needs an independent ownership map. Use the [offline backfill](../reference/auth.md#validating-and-rekeying-a-document-export)
 for exports. For a fixed key space use the

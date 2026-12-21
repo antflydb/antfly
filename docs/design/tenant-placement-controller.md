@@ -195,6 +195,37 @@ write barrier, mappings and moved rows. A ticket written before the writer
 protocol was introduced cannot enable the prefix fast path. Reissue that
 conversion after installing the barrier and verifying external references.
 
+#### Mapping retention
+
+[Export and collection](../reference/auth.md#exporting-and-retiring-id-translations)
+use the same physical table identity and tenant ticket. Copy charges
+logical bytes in the same transaction as each batch. A completed
+ticket serializes all decisions on the mapping range. Export walks it
+in key order, verifies each full old ID against its storage key and
+checks the output scope. It rechecks the ticket after the scan.
+Cursor state lives with the consumer. Short pages may occur between
+shards. An empty page confirms completion.
+
+The operator owns reference updates and attests completion with an
+explicit retention interval. Acknowledgement and each collection
+transaction require both table ID and generation. Collection scans
+from the first remaining record and commits deletes, byte and row
+counters and the next generation together. The ready marker remains
+active. Timers never initiate removal. Recover control records with
+the application data and reconcile external consumers after restore.
+
+#### Recovery under policy changes
+
+A voter can apply several policy generations while another voter handles
+the acknowledgement requests. Replacing the pending local intent records
+its phase, generation, ordered position and exact publication digests
+in the same transaction. Cold replay can match that evidence without
+changing the current gate. Only completion of the local drain can issue
+a serving receipt. Exercise both SQL and document migrations by revoking
+the worker between pages, stopping the Raft metadata leader or a QuePaxa
+catalog voter and checking the durable checkpoint through another ingress
+before the voter rejoins.
+
 ## Observation, admission and movement
 
 Start in `observe` mode using managed dispatch or a continuous replica job. Each interval measures
@@ -344,6 +375,41 @@ demotion. Exercise ring wrap, duplicate workers, revocation, lost replies
 and interrupted group moves with deterministic fault schedules. Repeat
 the operator rollout on Kind and verify actual host losses on separate
 machines before claiming cross-host isolation.
+
+### Concurrent conversion and placement
+
+Run `test_tenant_migration_capacity` from `zig/e2e/antfly` with a built
+runtime. The default six-process regression registers eight tenants and
+moves two 48-row relations for the hot tenant. It issues writes with the
+migration barrier active and checks the rows after both conversions.
+Two clients query the hot tenant and a rotating neighbour throughout
+copy, promotion, indexed operation, demotion and validation. Each query
+checks its top result against the expected tenant and requests exact
+recall auditing. A run must observe an indexed plan on the dedicated
+owner. This fixture uses Linux or macOS process counters.
+
+```sh
+ANTFLY_MIGRATION_TENANTS=1000 ANTFLY_MIGRATION_ROWS=128 \
+ANTFLY_MIGRATION_REPORT=move.json \
+uv run pytest -s test_tenant_failover.py::test_tenant_migration_capacity
+```
+
+Increase tenant count and rows per relation independently up to 100,000.
+The report records phase durations, successful requests per second,
+rounded-up p99 latency including retries, neighbour p99 relative to
+baseline, retries, plans, minimum recall and sampled aggregate resident
+memory. It also records completed rows per second across the entire move
+and the ratio of process writes to source key and compact JSON bytes.
+This ratio includes replication, background work and owner changes.
+It differs from the logical mapping size. Memory peaks are sampled
+between requests and can miss short spikes. Short phases have few samples.
+Use repeated runs on comparable hosts for sizing.
+
+Set `ANTFLY_MIGRATION_LIMITS` to a JSON object with any of `min_qps`,
+`max_other_p99_ratio`, `max_retry_responses`, `max_peak_rss_bytes`,
+`max_rss_growth_bytes` or `max_write_amplification`. Thresholds apply per
+phase except for write amplification, which covers the entire move.
+Correctness checks apply even without performance limits.
 
 ### Local capacity observations
 

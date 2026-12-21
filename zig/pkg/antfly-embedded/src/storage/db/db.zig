@@ -10043,10 +10043,35 @@ pub const DB = struct {
         return stored;
     }
 
+    // A voter can receive a newer policy before being asked for a local
+    // receipt. Preserve the displaced intent in a separate namespace. It
+    // proves exact replay only and can never authorize a serving ACK.
+    fn displacedPolicyKey(buf: *[128]u8, prior: row_policy_bundle_mod.Receipt) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:row_policy_displaced:{d}:{s}", .{ prior.generation, @tagName(prior.phase) });
+    }
+
+    fn rememberDisplacedPolicy(txn: *docstore_mod.DocStore.Txn, pending: ?row_policy_bundle_mod.Receipt) !void {
+        const prior = pending orelse return;
+        var key: [128]u8 = undefined;
+        const value = prior.encode();
+        try txn.put(try displacedPolicyKey(&key, prior), &value);
+    }
+
     fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt, replay_snapshot: @import("../../system_catalog/policies.zig").InstallSnapshot) !?row_policy_bundle_mod.Receipt {
         if (try self.readRowPolicyReceiptLocked(expected)) |stored| return stored;
         const pending = try self.pendingRowPolicyReceipt();
         if (pending) |intent| if (intent.covers(expected)) return null;
+        var key_buf: [128]u8 = undefined;
+        const displaced = self.core.store.get(self.alloc, try displacedPolicyKey(&key_buf, expected)) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (displaced) |bytes| {
+            defer self.alloc.free(bytes);
+            const prior = try row_policy_bundle_mod.Receipt.decode(bytes);
+            if (!prior.covers(expected)) return error.InvalidRowPolicyReceipt;
+            return null;
+        }
 
         // A lagging replica can apply a later phase without ever issuing a
         // local ACK for the earlier one. After restart the Raft replay can
@@ -10506,6 +10531,7 @@ pub const DB = struct {
                 var txn = try self.core.store.beginWriteTxn();
                 errdefer txn.abort();
                 try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
+                try rememberDisplacedPolicy(&txn, prior_pending);
                 try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
                 try txn.put(receipt.key, receipt.value);
                 var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
@@ -10533,6 +10559,7 @@ pub const DB = struct {
             try txn.put(row_policy_bundle_mod.key, bundle_bytes);
             if (pending_phase) try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
             if (phase == .serving_install or phase == .serving_disable) try txn.delete(row_policy_bundle_mod.candidate_key);
+            try rememberDisplacedPolicy(&txn, prior_pending);
             try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
             try txn.put(table_catalog_mod.key, catalog_bytes.slice());
             try txn.put(receipt.key, receipt.value);

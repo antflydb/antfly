@@ -446,6 +446,7 @@ def _install_document_cluster(
     storage_mode="document",
     shards=1,
     staging_rule=None,
+    migration_rows=0,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
@@ -520,7 +521,10 @@ def _install_document_cluster(
             for i in range(offset, min(n, offset + page)):
                 tenant = f"t{i}"
                 encoded = _encode(tenant.encode())
-                for number in range(rows_per_tenant):
+                # Cross the adaptive exact-scan threshold on the hot tenant only.
+                for number in range(
+                    129 if migration_rows and i == 0 else rows_per_tenant
+                ):
                     key = "a" if number == 0 else f"a{number}"
                     docs[_native_key(tenant, key)] = {
                         column: tenant,
@@ -566,6 +570,39 @@ def _install_document_cluster(
                 sql_writes=True,
                 sql_set_writes=True,
             )
+        if migration_rows:
+            for name in ("legacy_a", "legacy_b"):
+                _create_cluster_table_when_admitted(
+                    c, admin, name, {"num_shards": 1, "schema": schema}
+                )
+                for offset in range(0, migration_rows, 128):
+                    batch = {
+                        f"legacy-{i:08}": {
+                            "account": "t0",
+                            "label": f"row-{i}",
+                            "embedding": [1, 0],
+                        }
+                        for i in range(offset, min(offset + 128, migration_rows))
+                    }
+                    _seed_cluster_docs_when_writable(
+                        c, admin, name, batch, timeout_s=60
+                    )
+                entry = _install_tenant_policy(
+                    c,
+                    admin,
+                    c.table_ids[name],
+                    column,
+                    name,
+                    declarative=True,
+                    migrate=True,
+                )
+                entry.update(
+                    tenant_column=column,
+                    tenant_keys=False,
+                    native_sql_writes=True,
+                    online_rekey=True,
+                )
+                tables.append(entry)
         if recovery:
             pin.update(native_jobs=True, sql_transactions=True)
             _create_cluster_table_when_admitted(
@@ -643,11 +680,26 @@ def _install_document_cluster(
             tables.append({**pin, **target, "replica_source": pin["table_id"]})
             if delegated:
                 tables[-1]["replica_principal"] = "basic:profile-writer"
+    if migration_rows:
+        pin.update(partitioned=True, adaptive_search=True)
+        tables[-1].update(
+            adaptive_search=True,
+            native_vector_index="dense",
+            native_text_index="words",
+            replica_principal="basic:tenant-worker",
+            partition={"tenant_id": "t0", "name": "tenant_copy", "mode": "catalog"},
+        )
+        placement = {
+            "automatic_slots": 1,
+            "sql_management": True,
+            "managed_workers": True,
+            "transfers": {"page_rows": min(32, max(16, migration_rows // 8))},
+        }
     return _activate_tenant_tables(
         c,
         tables,
         transaction_limits,
-        max_concurrent_requests=1 if indexed_writes else 8,
+        max_concurrent_requests=1 if indexed_writes and not migration_rows else 8,
         placement=placement,
     )
 
@@ -725,12 +777,25 @@ def _quepaxa_case(mode):
 def _placement_sql(
     base, statement="SHOW TENANT $1 PLACEMENT", params=("t0",), expected=200
 ):
-    response = requests.post(
-        base + "/sql",
-        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-        json={"statement": statement, "parameters": list(params)},
-        timeout=20,
-    )
+    # Concurrent worker commits can invalidate a SHOW read set. Never
+    # replay a mutation or change an explicitly expected rejection.
+    deadline = time.monotonic() + 20
+    while True:
+        response = requests.post(
+            base + "/sql",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            json={"statement": statement, "parameters": list(params)},
+            timeout=20,
+        )
+        if not (
+            expected == 200
+            and statement.startswith("SHOW TENANT ")
+            and response.status_code == 409
+            and time.monotonic() < deadline
+            and response.json() == {"error": "tenant placement changed"}
+        ):
+            break
+        time.sleep(0.05)
     assert response.status_code == expected, (
         statement,
         response.status_code,
@@ -2820,7 +2885,16 @@ def test_tenant_document_rekey(tenant_cluster):
             expected=code,
         )
 
-    first = export("")
+    try:
+        first = export("")
+    except AssertionError as exc:
+        raise AssertionError(
+            [
+                line
+                for line in c.debug_logs().splitlines()
+                if "tenant placement command" in line
+            ][-4:]
+        ) from exc
     assert first["next"] and len(first["mappings"]) == 1
     assert export("") == first
     export(first["next"], 409, "t1")
@@ -4913,6 +4987,205 @@ def test_capacity_objectives_check_each_endpoint_and_pass():
         qualify([sample, hot], min_qps=95)
     with pytest.raises(RuntimeError, match="retries"):
         qualify([sample, hot], max_retries=0)
+
+
+def test_tenant_migration_capacity(tenant_cluster):
+    """Small live regression by default. Increase the registry and move set independently."""
+    from concurrent.futures import ThreadPoolExecutor
+    from math import gcd
+
+    from tenant_migration_capacity import MigrationSample, check_limits, process_reader
+
+    c = tenant_cluster
+    n = int(os.getenv("ANTFLY_MIGRATION_TENANTS", "8"))
+    size = int(os.getenv("ANTFLY_MIGRATION_ROWS", "48"))
+    assert 3 <= n <= 100000 and 8 <= size <= 100000
+    stride = 7919
+    while gcd(stride, n - 1) != 1:
+        stride += 1
+    endpoints = _install_document_cluster(
+        c,
+        n,
+        documents=True,
+        indexed_writes=True,
+        partition_indexes=True,
+        rows_per_tenant=3,
+        migration_rows=size,
+    )
+    tables = ["legacy_a", "legacy_b"]
+    grant, sql, _ = _tenant_worker(
+        c, endpoints[0], ["tenant_docs", "tenant_copy", *tables], replication=True
+    )
+    grant(replicate=True, rekey=True)
+    base = endpoints[0]
+    readers = [process_reader(p.pid) for p in c.metadata_procs + c.data_procs]
+    phases = {}
+    requests_done = 0
+
+    def search(session, tenant, url):
+        start = time.monotonic()
+        retries = 0
+        while True:
+            response = session.post(
+                url + "/tables/tenant_docs/query",
+                headers=_headers(tenant, "tenant_docs"),
+                json={
+                    "fields": ["label"],
+                    "vector": [1, 0],
+                    "indexed": True,
+                    "index_stats": True,
+                    "audit_recall": True,
+                    "limit": 1,
+                },
+                timeout=20,
+            )
+            if response.ok:
+                break
+            if (
+                response.status_code not in (409, 429, 503)
+                or time.monotonic() - start > 30
+            ):
+                raise AssertionError(
+                    (tenant, response.status_code, response.text[:200])
+                )
+            assert "responses" not in response.json()
+            retries += 1
+            time.sleep(0.05)
+        return tenant, response.json(), 1000 * (time.monotonic() - start), retries
+
+    with (
+        ThreadPoolExecutor(max_workers=3) as pool,
+        requests.Session() as hot,
+        requests.Session() as other,
+    ):
+
+        def phase(name, done, budget):
+            nonlocal requests_done
+            stats = MigrationSample(readers)
+            started = time.monotonic()
+            poll = started
+            check = None
+            i = 0
+            while True:
+                # Alternate the hot tenant with a bounded, spread-out sample.
+                pos = requests_done
+                neighbour = 1 + (pos * stride) % (n - 1)
+                pending = [
+                    pool.submit(search, hot, "t0", endpoints[pos % len(endpoints)]),
+                    pool.submit(
+                        search,
+                        other,
+                        f"t{neighbour}",
+                        endpoints[(pos + 1) % len(endpoints)],
+                    ),
+                ]
+                for result in pending:
+                    tenant, response, ms, retries = result.result()
+                    stats.record(tenant, response, ms)
+                    stats.retry += retries
+                stats.sample()
+                requests_done += 1
+                i += 1
+                now = time.monotonic()
+                if now - started > budget:
+                    raise AssertionError("capacity phase timed out " + name)
+                if check is not None and check.done():
+                    if check.result():
+                        break
+                    check = None
+                if now >= poll and check is None:
+                    # Keep serving application requests during control-plane I/O.
+                    check = pool.submit(done, i)
+                    poll = now + 0.5
+            phases[name] = stats.finish(
+                time.monotonic() - started, phases.get("baseline")
+            )
+
+        phase("baseline", lambda count: count >= 12, 60)
+        baseline = MigrationSample(readers)
+        first = time.monotonic()
+        for name in tables:
+            _placement_sql(
+                base,
+                f"ALTER TENANT $1 SET MIGRATION ON {name} = 'running_mapped' USING 'basic:tenant-worker' IF GENERATION 0",
+            )
+
+        def progress():
+            return [
+                _placement_sql(base, f"SHOW TENANT $1 MIGRATION ON {name}")
+                for name in tables
+            ]
+
+        def copying(_):
+            checkpoints = progress()
+            return all(int(row["rows_moved"]) > 0 for row in checkpoints)
+
+        phase("converting", copying, 120 + size)
+        for name in tables:
+            sql(f"INSERT INTO {name} (account,label) VALUES ('t0','concurrent')")
+
+        def move(mode, generation):
+            _placement_sql(
+                base,
+                f"ALTER TENANT $1 SET PLACEMENT = '{mode}' IF GENERATION {generation}",
+            )
+
+            def ready(_):
+                s = _placement_sql(base)[0]
+                return (
+                    s["phase"] == "ready"
+                    and s["owner"] == mode
+                    and int(s["generation"]) == generation + 1
+                )
+
+            phase(mode, ready, 160)
+
+        move("dedicated", 0)
+        phase("indexed", lambda i: i >= 12, 60)
+        assert phases["indexed"]["hot_indexed_reads"] > 0, phases
+        move("shared", 1)
+        phase(
+            "validation",
+            lambda _: all(s["phase"] == "ready" for s in progress()),
+            180 + size,
+        )
+        elapsed = time.monotonic() - first
+        _, written = baseline.sample()
+        statuses = progress()
+        for name, s in zip(tables, statuses, strict=True):
+            assert int(s["mapping_count"]) == int(s["rows_moved"]) == size
+            assert sql(f"SELECT label FROM {name} WHERE label='concurrent'")[
+                "rows"
+            ] == [["concurrent"]]
+        # Denominator is canonical UTF-8 source ID and JSON bytes, twice
+        # because the fixture moves two independent identical relations.
+        source_bytes = 2 * sum(
+            len(f"legacy-{i:08}")
+            + len(
+                json.dumps(
+                    {"account": "t0", "label": f"row-{i}", "embedding": [1, 0]},
+                    separators=(",", ":"),
+                )
+            )
+            for i in range(size)
+        )
+        report = {
+            "tenants": n,
+            "moved": 2 * size,
+            "moves_per_second": 2 * size / elapsed,
+            "mapping_bytes": sum(int(s["mapping_bytes"]) for s in statuses),
+            "source_bytes": source_bytes,
+            "written_bytes": written - baseline.start_writes,
+            "write_amplification": (written - baseline.start_writes) / source_bytes,
+            "phases": phases,
+        }
+        print(
+            "tenant_migration_capacity", json.dumps(report, sort_keys=True), flush=True
+        )
+        if output := os.getenv("ANTFLY_MIGRATION_REPORT"):
+            Path(output).write_text(json.dumps(report, indent=2) + "\n")
+        check_limits(report, json.loads(os.getenv("ANTFLY_MIGRATION_LIMITS", "{}")))
+        c.assert_processes_alive()
 
 
 @pytest.mark.skipif(

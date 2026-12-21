@@ -195,6 +195,43 @@ test "row-policy coupled schema retains real readers and recovers exact serving 
     }
 }
 
+test "unacknowledged policy generations replay after a newer generation replaces the pending intent" {
+    const a = std.testing.allocator;
+    var dir = try @import("../../common/test_directory.zig").TestDirectory.init("unacked-policy-generation");
+    defer dir.cleanup();
+    const phases = [_]policies.Publication.Phase{ .pending_install, .serving_install };
+    {
+        var db = try open(a, dir.path(), null);
+        defer db.close();
+        try db.setSchemaJson(a, before_json);
+        for (1..3) |generation| {
+            for (phases, 0..) |phase, i| {
+                const encoded = try bundleBytes(a, generation, phase, false);
+                defer a.free(encoded);
+                var install = try request(a, 1, phase);
+                install.expected_generation = generation;
+                install.expected_catalog_epoch = generation + 1;
+                _ = try db.applyReplicatedRowPolicyPublication(encoded, install, .{ .term = 3, .index = generation * 2 + i });
+            }
+        }
+        _ = try db.loadRowPolicyReceipt(2, .serving_install);
+    }
+    var db = try open(a, dir.path(), null);
+    defer db.close();
+    for (phases, 0..) |phase, i| {
+        const encoded = try bundleBytes(a, 1, phase, false);
+        defer a.free(encoded);
+        const install = try request(a, 1, phase);
+        const position = @import("db.zig").OrderedApplyReceipt{ .term = 3, .index = 2 + i };
+        try std.testing.expect(try db.applyReplicatedRowPolicyPublication(encoded, install, position) == null);
+        try std.testing.expectError(error.NotFound, db.loadRowPolicyReceipt(1, phase));
+        var changed = install;
+        changed.expected_descriptor_digest[0] ^= 1;
+        try std.testing.expectError(error.InvalidRowPolicyReceipt, db.applyReplicatedRowPolicyPublication(encoded, changed, position));
+    }
+    try std.testing.expectEqual(5, (try db.loadRowPolicyReceipt(2, .serving_install)).applied_index);
+}
+
 test "row-policy coupled schema candidate survives cold open and rejects changed replay bytes" {
     const a = std.testing.allocator;
     var directory = try @import("../../common/test_directory.zig").TestDirectory.init("coupled-policy-candidate");

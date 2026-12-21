@@ -648,6 +648,58 @@ Only then replace it with `tenant_keys` across the deployment and enable
 whole-table range placement for that layout. Never
 remove the row policy or drop the private control records to roll back.
 
+#### Exporting and retiring ID translations
+
+A completed mapped conversion is immutable until a local operator
+retires its translations. Read the status first. `mapping_count` and
+`mappings_removed` count retained and deleted records. `mapping_bytes`
+counts the retained index keys and canonical JSON values in bytes. It
+excludes replication and storage engine overhead. A null count of bytes
+means an earlier binary moved rows before accounting was available.
+An export of those rows still reports each page's logical size.
+
+For a physical table with ID 72 and a ready ticket at generation 4,
+bind the tenant to `$1` and the empty string to `$2`.
+
+```sql
+SHOW TENANT $1 MIGRATION ON events MAPPINGS $2 AT 72 IF GENERATION 4;
+```
+
+Save the `mappings` array of `old` and `new` pairs and the returned
+`next` token together. Pass that token as `$2` for the next page.
+Only an empty token ends the export. Replaying the same cursor is
+safe within a generation. Compare the exported count to `mapping_count`.
+If another operator changes the generation, restart the export.
+Each request reads at most 32 mappings and honors a smaller transfer
+page limit. Use `ExportTenantMappings` in Go.
+
+Update external references and verify the consumer cutover before
+acknowledging. Choose a positive retention time in seconds that covers
+the required rollback and backup window. This example uses 30 days.
+
+```sql
+ALTER TENANT $1 SET MIGRATION ON events = 'acknowledged' RETAIN 2592000 AT 72 IF GENERATION 4;
+```
+
+Acknowledgement fixes the earliest collection time. Inspect
+`acknowledged_at_ms` and `retain_until_ms` as UTC Unix milliseconds.
+Keep host clocks synchronized. After the deadline, collect one page.
+
+```sql
+ALTER TENANT $1 SET MIGRATION ON events = 'collect' AT 72 IF GENERATION 5;
+```
+
+The Go methods are `AcknowledgeTenantMappings` and
+`CollectTenantMappings`. Every successful decision advances the
+generation. Read status again after each request, including timeouts.
+Continue with the current generation until `mapping_count` reaches zero.
+An early, duplicate or stale request fails with a conflict. Export
+closes when collection begins. Point lookup can still find retained
+entries. The application rows, their scoped keys and the ready ticket
+survive collection. Restoring an earlier backup can bring translations
+and an older retention decision back. Reconcile consumer state before
+resuming cleanup. No background timer deletes mappings.
+
 ### SQL writes on existing tables
 
 For a permanent relational or document table, configure `grants_table_id`

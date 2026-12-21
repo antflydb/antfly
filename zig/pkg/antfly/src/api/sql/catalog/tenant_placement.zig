@@ -200,7 +200,11 @@ fn mappingPage(a: A, catalog: Catalog, task: managed.Task, prefix: S, token: S) 
     const source = catalog.server.table_reads orelse return error.ReadUnavailable;
     const page = (try source.scan(a, catalog.name, last, upper, .{
         .limit = limit,
+        // Remote scans request documents through an explicit projection.
+        // A scan without fields may return only IDs from the storage owner.
         .include_documents = true,
+        .include_all_fields = false,
+        .fields = &.{ "old", "new" },
         .inclusive_from = false,
         .exclusive_to = true,
         .execution_deadline_ns = catalog.context.deadline_ns,
