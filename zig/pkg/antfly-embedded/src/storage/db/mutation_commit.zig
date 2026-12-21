@@ -4619,6 +4619,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (inline_algebraic_publication_count >= inline_algebraic_publications.len) break;
                     if (commit_participants.len >= @import("../commit_participant.zig").List.max_participants) break;
                     const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = target_name, .kind = .algebraic };
+                    // Inline staging contributes only this batch's facts but
+                    // advances the durable checkpoint through the entire prefix.
+                    // Leave gaps and initial admission to ordered replay before
+                    // suppressing any hints or enlisting a commit participant.
+                    if (inline_executor_has_workers) {
+                        const prior = S.ownerField(self, "executor").*.appliedSequence(target_name) orelse continue;
+                        if (prior == 0 or prior != sequence -| 1) continue;
+                    }
                     const prepared = prepareInlineAlgebraicPublication(
                         S.ownerField(self, "alloc").*,
                         S.ownerField(self, "core").*.store,

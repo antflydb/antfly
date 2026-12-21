@@ -62763,11 +62763,34 @@ pub const DB = struct {
             return encoded;
         }
 
+        fn temporalChanges(statement: *@This(), a: Allocator, after: u64) !?[]const algebraic_mod.index.TemporalChange {
+            const view = &statement.reader;
+            const req = view.request;
+            var gap = (try @import("temporal_delta.zig").collect(a, &view.txn, after, view.revision, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) orelse return null;
+            const changes = try a.alloc(algebraic_mod.index.TemporalChange, gap.touched.count());
+            var iter = gap.touched.iterator();
+            for (changes) |*change| {
+                try statement.validateCurrent();
+                const item = iter.next().?;
+                const id = item.key_ptr.*;
+                const live = try doc_identity.lookupLiveOrdinalTxn(a, &view.txn, id) != null;
+                if (live == item.value_ptr.deleted) return null;
+                const docs = try loadStoredSearchDocumentsManyAt(view.db, a, &.{id}, null, .{ .txn = &view.txn, .schema = view.schema });
+                if ((docs[0] != null) != live) return null;
+                if (docs[0]) |doc| {
+                    if (doc.len > gap.remaining) return null;
+                    gap.remaining -= doc.len;
+                }
+                change.* = .{ .key = id, .document = docs[0], .allow_missing_base = item.value_ptr.inserted };
+            }
+            return changes;
+        }
+
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
             try statement.beginScopeUse();
             statement.discardReservations();
             try statement.validateCurrent();
-            const projection = statement.temporal orelse {
+            var projection = statement.temporal orelse {
                 if (statement.constraints.len == 0 or shards != null) return error.UnsupportedQueryRequest;
                 return std.json.Stringify.valueAlloc(a, statement.temporal_decline, .{});
             };
@@ -62777,6 +62800,11 @@ pub const DB = struct {
             if (shards == null and try doc_identity.hasOutsideRangeFromTxn(a, reader.db.core.store, &reader.txn, statement.owner_range, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) {
                 try statement.validateCurrent();
                 return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined, .{});
+            }
+            var delta = std.heap.ArenaAllocator.init(a);
+            defer delta.deinit();
+            if (shards == null) {
+                if (projection.delta_after) |after| projection.changes = try statement.temporalChanges(delta.allocator(), after);
             }
             const result = try projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
             errdefer a.free(result);
@@ -64205,6 +64233,19 @@ pub const DB = struct {
             var txn = try self.core.store.beginReadTxn();
             errdefer txn.abort();
             if (try self.core.store.lastReplaySequenceFromTxn(&txn, 0) != seq) return error.CatalogGenerationChanged;
+            // Only a contiguous durable checkpoint from this transaction
+            // can bound the missing work. Never infer it from a worker cursor.
+            if (locked and decline == .scan_stale_temporal_index and !needs_visibility) {
+                const idx = entry.?;
+                if (try apply_state.loadProgressTxn(&txn, idx.config.name)) |progress| {
+                    if (progress.status == .clean and progress.config_hash == types.indexConfigHash(idx.config) and
+                        progress.applied_sequence < seq and seq - progress.applied_sequence <= @import("temporal_delta.zig").max_records)
+                    {
+                        projection = try @import("../query.zig").TemporalProjection.capture(arena.allocator(), idx.index);
+                        projection.?.delta_after = progress.applied_sequence;
+                    }
+                }
+            }
             break :blk TextStatement{
                 .db = self,
                 .txn = txn,
@@ -194722,4 +194763,45 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
     try std.testing.expectEqual(@as(usize, 0), hits[0].highlights.len);
     try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
     try std.testing.expectEqualStrings("alpha bird", chunks[0].highlights[0].fragments[0].text);
+}
+
+test "time series inline algebraic commit cannot skip a paused worker's pending hour" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("inline-temporal-gap");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const name = "hours";
+    try db.addIndex(.{ .name = name, .kind = .algebraic, .config_json =
+        \\{"version":1,"table":"docs","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    });
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    try db.batch(.{ .writes = &.{.{ .key = "seed", .value = early }}, .sync_level = .full_index });
+    var completion: execution_resources.BatchVisibilityCompletion = .{};
+    defer completion.deinit(a);
+    {
+        try std.testing.expect(try db.executor.pauseWorker(name));
+        defer db.executor.resumeWorker(name);
+        const applied = db.core.nextDerivedSequence();
+        try db.batch(.{ .writes = &.{.{ .key = "pending", .value = late }}, .sync_level = .write });
+        // Defer the visibility wait so the worker stays paused through commit.
+        try db.batchInternal(.{ .writes = &.{.{ .key = "sync", .value = early }}, .sync_level = .full_index }, null, .{ .visibility_completion = &completion });
+        const progress = try apply_state.loadProjectionCheckpoint(a, db.core.store, name);
+        try std.testing.expect(progress.applied_sequence <= applied);
+        try std.testing.expectEqual(applied + 2, completion.sequence.?);
+    }
+    try db.waitForSyncLevelWithCancellation(completion.sync_level, completion.sequence.?, completion.targets, .{}, completion.enrichment_fully_precomputed);
+    const index = db.core.index_manager.algebraicIndex(name).?.index;
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    var budget = algebraic_mod.index.TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&txn, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(index.alloc);
+        index.alloc.free(rows);
+    }
+    try std.testing.expectEqual(2, rows.len);
+    try std.testing.expectEqualStrings("1", rows[1].values[0].?);
+    try std.testing.expectEqualStrings("2", rows[0].values[0].?);
 }

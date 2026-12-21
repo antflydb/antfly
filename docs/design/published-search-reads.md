@@ -441,6 +441,27 @@ Implementation and qualification are tracked separately.
   WAL and cuts a full generation before a subsequent write would make
   it unflushable. The size bound conservatively sums both generations,
   so overlapping keys may cause an early cut.
+- [x] Run 954 on the changes in `ed6f07b305` passed 656 LSM tests
+  with 24 skips, no leaks and the FD link check. Run 951 reproduced
+  two failures before the fix. Deferred writes now charge the actual
+  candidate before WAL admission, including replacement keys. Ordered
+  soft WAL pressure and bulk hints leave SST construction to the worker.
+  Hard L0 pressure yields before append. Both partial and full flush
+  windows hand off compaction without a subsequent write. Writer
+  release leaves dirty manifest retirement to maintenance.
+- [x] Runs 955 and 956 verified pinned count retraction, final-document
+  addition, journal coalescing and refusal of missing coverage. Run 956
+  passed 110 time-series tests. The optimization is limited to static
+  temporal counts with a clean matching checkpoint. Decline to the
+  same statement scan beyond 64 records, 1,024 keys or 4 MiB of journal
+  and final document payload. These are work limits, not peak heap limits.
+- [x] Run 957 verified the hourly partial against a later index write.
+  Run 960 reproduced an inline publication skipping a paused worker.
+  Require the worker to have applied the previous revision before
+  inline publication. Run 961 passed 112 tests with no leaks, including
+  the paused-worker case and both hourly counts after catch-up.
+- [ ] Measure delta use and exact fallback latency on the concurrent
+  hourly workload. Require exact buckets and no mixed batch versions.
 - [ ] Reserve local headroom before WAL admission. Eliminate foreground
   flush and compaction loops for worker-backed stores. Keep synchronous
   durability for stores without a background owner.

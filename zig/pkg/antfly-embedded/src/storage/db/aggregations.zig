@@ -143,6 +143,7 @@ pub const Context = struct {
     temporal_materializations_exact: bool = false,
     /// Borrowed through the last materialized expression in this statement.
     statement_txn: ?*docstore_mod.DocStore.Txn = null,
+    temporal_changes: ?[]const algebraic_mod.index.TemporalChange = null,
     temporal_scan_budget: ?*algebraic_mod.index.TemporalScanBudget = null,
     control: @import("../../search/query.zig").ExecutionControl = .{},
     index_manager: ?*index_manager_mod.IndexManager = null,
@@ -17400,7 +17401,21 @@ pub fn temporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, st
             try partials.append(a, .{ .canonical_axis = axis, .metric = metric, .law_id = binding.law_id, .value = state });
         };
     }
-    return try partials.toOwnedSlice(a);
+    const base = try partials.toOwnedSlice(a);
+    const changes = ctx.temporal_changes orelse return base;
+    defer algebraic_mod.distributed.freePartials(a, base);
+    if (names.len != 1) return null;
+    const Selection = struct {
+        plan: TemporalPlan,
+        pub fn accept(self: @This(), tmp: Allocator, axis: []const u8) !bool {
+            return try selectTemporalAxisAlloc(tmp, self.plan, axis) != null;
+        }
+    };
+    return try index.temporalCountDeltaAlloc(a, ctx.statement_txn orelse return null, names[0], base, changes, scan_budget, Selection{ .plan = plan });
+}
+
+test {
+    _ = @import("temporal_delta.zig");
 }
 
 test "time series histogram allocation and in-flight cancellation are failure atomic" {
@@ -17650,4 +17665,43 @@ test "time series wide metric fold preserves bounded cells across measurement wi
             try std.testing.expectEqualStrings(bucket.aggregations[0].value_json.?, bucket.aggregations[width - 1].value_json.?);
         }
     }
+}
+
+test "time series pinned pending changes correct hourly partials without observing subsequent replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try algebraic_mod.index.Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .action = .upsert, .cleaned_value = early },
+        .{ .key = "b", .action = .upsert, .cleaned_value = early },
+    } });
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "later", .action = .upsert, .cleaned_value = early },
+    } });
+    const req: SearchAggregationRequest = .{ .name = "points", .type = "date_histogram", .field = "ts", .fixed_interval = "1h" };
+    const partials = (try temporalPartialsAlloc(a, &index, &store, req, &.{}, .{
+        .statement_txn = &txn,
+        .temporal_changes = &.{
+            .{ .key = "a", .document = late },
+            .{ .key = "b", .document = null },
+            .{ .key = "c", .document = late, .allow_missing_base = true },
+        },
+    })) orelse return error.MissingTemporalResult;
+    defer algebraic_mod.distributed.freePartials(a, @constCast(partials));
+    try std.testing.expectEqual(1, partials.len);
+    try std.testing.expectEqualStrings("2", partials[0].value);
+    try std.testing.expect((try temporalPartialsAlloc(a, &index, &store, req, &.{}, .{
+        .statement_txn = &txn,
+        .temporal_changes = &.{.{ .key = "unknown", .document = null }},
+    })) == null);
 }

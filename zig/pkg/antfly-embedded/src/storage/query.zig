@@ -573,6 +573,8 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
 /// Immutable interpretation of materialized rows. Owned by the statement
 /// arena. Always use the same primary transaction for the physical cells.
 pub const TemporalProjection = struct {
+    delta_after: ?u64 = null,
+    changes: ?[]const db_mod.algebraic.index.TemporalChange = null,
     name: []const u8,
     namespace: []const u8,
     config: []const u8,
@@ -598,7 +600,9 @@ pub const TemporalProjection = struct {
         const signature = try std.json.Stringify.valueAlloc(a, .{ .name = projection.name, .config = index.config() }, .{});
         var budget = @import("db/aggregations_contract.zig").HistogramOutputBudget{};
         var scan_budget = db_mod.algebraic.index.TemporalScanBudget{ .control = execution };
-        const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = txn };
+        if (shards_json == null and projection.delta_after != null and projection.changes == null)
+            return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+        const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = txn, .temporal_changes = projection.changes };
         if (shards_json) |json| {
             if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
             const shards = try std.json.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
@@ -627,11 +631,15 @@ pub const TemporalProjection = struct {
         const partials = try a.alloc([]const db_mod.algebraic.distributed.Partial, requests.len);
         var total_cells: usize = 0;
         for (requests, 0..) |request, i| {
-            partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, if (projection.delta_after != null) contract.TemporalDecline.scan_stale_temporal_index else contract.TemporalDecline.scan_temporal_materialization_declined, .{});
             total_cells += partials[i].len;
             if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
         }
         try execution.check();
+        if (projection.changes) |changes| {
+            if (@import("db/write_stall_trace.zig").enabled())
+                std.log.info("antfly_temporal_delta keys={d} cells={d}", .{ changes.len, total_cells });
+        }
         const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{ .signature = signature, .partials = partials }, .{});
         if (response.len > contract.temporal_max_bytes) {
             alloc.free(response);
