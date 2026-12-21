@@ -40106,7 +40106,9 @@ void antfly_metal_decode_runtime_set_parallel_row_kernels(antfly_metal_decode_ru
 
 static bool antfly_metal_parallel_rms_norm_rows(antfly_metal_decode_runtime *runtime, size_t rows, size_t hidden_size) {
     id<MTLComputePipelineState> pipeline = runtime->rms_norm_rows_simd4_reduce_pipeline;
-    return antfly_metal_parallel_row_kernels(runtime) && rows >= 1u && rows <= 32u &&
+    // Any row count: a prefill chunk of hundreds of rows otherwise scans each
+    // hidden vector twice on one scalar lane.
+    return antfly_metal_parallel_row_kernels(runtime) && rows >= 1u && rows <= 32768u &&
         hidden_size >= 128u && (hidden_size % 4u) == 0u && pipeline != nil &&
         pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= 256u;
 }
@@ -40373,7 +40375,9 @@ static void antfly_metal_dispatch_rms_norm_rows(
     }
     if (antfly_metal_a4b_simd4_rms_norm_rows_preferred(runtime, rows, hidden_size) ||
         antfly_metal_parallel_rms_norm_rows(runtime, rows, hidden_size)) {
-        const NSUInteger threads = hidden_size <= 512u ? 128u : 256u;
+        // Few rows spread one row over several SIMD groups; many rows already
+        // fill the device, so each takes a single group.
+        const NSUInteger threads = rows > 32u ? 32u : hidden_size <= 512u ? 128u : 256u;
         antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_rows_simd4_reduce_pipeline));
         [encoder setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
