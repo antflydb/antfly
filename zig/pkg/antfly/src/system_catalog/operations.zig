@@ -444,6 +444,17 @@ pub fn callSqlLockAuthority(svc: anytype, alloc: std.mem.Allocator, context: ope
     };
 }
 
+pub fn sqlPopulationLineage(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("server_call.zig").SqlPopulationLineageRequest) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.sqlPopulationLineage(alloc, svc.metadata_group_id, request);
+    errdefer alloc.free(bytes);
+    try context.ensureActive();
+    return bytes;
+}
+
 pub fn sqlSnapshotCohort(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("server_call.zig").SqlSnapshotCohortRequest) ![]u8 {
     if (request.owner != null and !context.setting_admin) return error.Forbidden;
     try context.ensureActive();
@@ -3309,16 +3320,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
         .restore_worker_apply => error.UnsupportedOperation,
-        .sql_population_lineage => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.sqlPopulationLineage(alloc, svc.metadata_group_id, request);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
+        .sql_population_lineage => |request| sqlPopulationLineage(svc, alloc, context, request),
         .sql_snapshot_cohort => |request| sqlSnapshotCohort(svc, alloc, context, request),
         .resolver_authority_mutate => |write| @import("../metadata/resolver_authority.zig").mutateOnService(svc, alloc, write, context),
         .resolver_catalog_read => |read| blk: {

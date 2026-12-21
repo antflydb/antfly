@@ -966,6 +966,7 @@ fn AdapterFor(comptime Group: type) type {
                     return err;
                 },
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
+                .sql_population_lineage => |scope| return operations.sqlPopulationLineage(&session, a, request, scope),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
                 .sql_publication_capture_work => |work| return operations.sqlPublicationCaptureWork(&session, a, request, work),
                 .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
