@@ -21,18 +21,65 @@
  * directory_storage.json and backup_across_storage.json for the shared
  * cases this complements).
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import koffi from "koffi";
 import { expect, it, vi } from "vitest";
-import { createWithOptions, openWithOptions } from "../src/database.js";
+import { createWithOptions, Database, openWithOptions } from "../src/database.js";
+import { InvalidArgumentError, UnsupportedError } from "../src/errors.js";
 import { restore, restoreFile } from "../src/files.js";
 import { withArchive } from "../src/marshal.js";
-import { loadNative } from "../src/native.js";
+import { loadNative, type NativeLibrary } from "../src/native.js";
 import { OpenMode, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
+
+it("never falls back to unpinned import for an invalid or unsupported digest", async () => {
+  const fallback = vi.fn();
+  const db = new Database(
+    { dbImportEncryptedFile: { async: fallback } } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    for (const sourceSha256 of ["", "a".repeat(63), "a".repeat(65), "g".repeat(64)]) {
+      await expect(db.importEncryptedFile("a.afe", "ring", { sourceSha256 })).rejects.toThrow(
+        InvalidArgumentError
+      );
+    }
+    await expect(
+      db.importEncryptedFile("a.afe", "ring", { sourceSha256: "a".repeat(64) })
+    ).rejects.toThrow(UnsupportedError);
+    expect(fallback).not.toHaveBeenCalled();
+  } finally {
+    await db.close();
+  }
+});
+
+it("passes the ciphertext digest as a hexadecimal slice to pinned import", async () => {
+  const pinned = vi.fn((...args: unknown[]) => {
+    const done = args.at(-1) as (error: null, result: number) => void;
+    done(null, 0);
+  });
+  const db = new Database(
+    { dbImportEncryptedFilePinned: { async: pinned } } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    const sourceSha256 = "AB12".repeat(16);
+    await db.importEncryptedFile("a.afe", "ring", { sourceSha256, stagingDir: "scratch" });
+    expect(pinned).toHaveBeenCalledWith(
+      null,
+      "a.afe",
+      "ring",
+      "scratch",
+      { ptr: Buffer.from(sourceSha256), len: 64 },
+      expect.any(Function)
+    );
+  } finally {
+    await db.close();
+  }
+});
 
 describeWithLibrary("restore into directory storage", () => {
   it("restores a .aflite backup into a directory and reopens it", async () => {
@@ -238,6 +285,17 @@ describeWithLibrary("encrypted Lite storage", () => {
         }
         const archive = join(dir, "logical.afe");
         await db.backupEncryptedFile(archive, fileKeyring);
+        const pinned = await createWithOptions(join(dir, "pinned.aflite"), { fileKeyring });
+        try {
+          const sourceSha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
+          await expect(
+            pinned.importEncryptedFile(archive, fileKeyring, { sourceSha256: "0".repeat(64) })
+          ).rejects.toThrow();
+          await pinned.importEncryptedFile(archive, fileKeyring, { sourceSha256 });
+          expect(await pinned.lookup("doc")).toEqual({ title: "encrypted" });
+        } finally {
+          await pinned.close();
+        }
         const recovered = await createWithOptions(join(dir, "restored.aflite"), { fileKeyring });
         try {
           await recovered.importEncryptedFile(archive, fileKeyring);

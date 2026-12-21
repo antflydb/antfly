@@ -675,7 +675,14 @@ same read fences as a plain export. The destination must be a new `.afe` file.
 An optional `tables` array includes the default table and the named selections.
 
 Import the result with `antfly_db_import_encrypted_file` on an empty mounted
-database. The importer authenticates each AFE frame as it copies records into
+database. For an inventory-selected generation use
+`antfly_db_import_encrypted_file_pinned` with the same arguments and a
+final `antfly_slice` containing 64 ASCII hex digits. The SHA-256 covers
+the complete AFE ciphertext including the envelope. The reader computes
+it while authenticating the stream. A malformed pin or digest mismatch
+returns an invalid argument and leaves the destination unpublished.
+
+The importer authenticates each AFE frame as it copies records into
 an unpublished destination generation under the destination's own storage
 policy. It validates the table catalog, record ordering, inner digest,
 authenticated end frame and physical EOF before activating restored schemas,

@@ -273,7 +273,10 @@ Closing a connection does not close another connection to the same file.
 - Portable `.afb` bytes are plaintext even from encrypted storage. For a
   streaming encrypted copy, use `Database::backup_encrypted_file` with an
   independent archive keyring and `Database::import_encrypted_file` on an
-  empty keyed destination.
+  empty keyed destination. Use `Database::import_encrypted_file_pinned`
+  to require an exact archive generation. Pass the trusted SHA-256 of
+  the entire `.afe` file as 64 hexadecimal characters after the staging
+  directory argument. Record a fresh digest after each rewrap or rekey.
 - `restore`/`restore_file` stage a portable `.afb` backup into a new
   database, of the storage kind `RestoreOptions::storage` selects (a
   backup of either kind restores into either kind); `Database::backup`/

@@ -27,6 +27,7 @@ import "C"
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"runtime"
 	"strings"
@@ -657,23 +658,39 @@ func (db *DB) BackupEncryptedFile(path, keyring string, optionsJSON []byte) erro
 }
 
 // ImportEncryptedFile recovers a .afe database archive into this empty handle.
-// The native reader streams into a private destination generation. Pass an empty string for streaming-only restore. Older libraries require protected plaintext scratch.
+// The native reader streams into a private destination generation. Pass an
+// empty stagingDir for streaming-only restore.
 func (db *DB) ImportEncryptedFile(path, keyring, stagingDir string) error {
+	return db.importEncryptedFile(path, keyring, stagingDir, nil)
+}
+
+// ImportEncryptedFilePinned requires the SHA-256 of the complete .afe file,
+// including its key envelope, as 64 hex digits from a trusted inventory.
+// A digest mismatch prevents publication into the empty destination.
+func (db *DB) ImportEncryptedFilePinned(path, keyring, stagingDir, sourceSHA256 string) error {
+	if len(sourceSHA256) != 64 {
+		return InvalidArgument
+	}
+	if _, err := hex.DecodeString(sourceSHA256); err != nil {
+		return InvalidArgument
+	}
+	return db.importEncryptedFile(path, keyring, stagingDir, []byte(sourceSHA256))
+}
+
+func (db *DB) importEncryptedFile(path, keyring, stagingDir string, pin []byte) error {
 	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 || strings.IndexByte(stagingDir, 0) >= 0 {
 		return InvalidArgument
 	}
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	handle, release, err := db.acquire()
-	if err != nil {
-		return err
-	}
-	defer release()
 	cPath, cKey, cStage := C.CString(path), C.CString(keyring), C.CString(stagingDir)
 	defer C.free(unsafe.Pointer(cPath))
 	defer C.free(unsafe.Pointer(cKey))
 	defer C.free(unsafe.Pointer(cStage))
-	return check(C.antfly_db_import_encrypted_file((*C.antfly_db)(handle), cPath, cKey, cStage))
+	return db.withInput(pin, func(handle unsafe.Pointer, digest C.antfly_slice) C.antfly_error_code {
+		if pin != nil {
+			return C.antfly_db_import_encrypted_file_pinned((*C.antfly_db)(handle), cPath, cKey, cStage, digest)
+		}
+		return C.antfly_db_import_encrypted_file((*C.antfly_db)(handle), cPath, cKey, cStage)
+	})
 }
 
 // ImportBackup imports a portable Antfly backup archive into this empty

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import multiprocessing
 import os
@@ -299,7 +300,13 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(require_na
             with pytest.raises(af.errors.AntflyError):
                 target.import_encrypted_file(backup, keyring=tmp_path / "missing.json")
             assert target.list_tables() == ["default"]
-            target.import_encrypted_file(backup, keyring=archive_key)
+            pin = hashlib.sha256(backup.read_bytes()).hexdigest()
+            for wrong in ("", "g" * 64, pin[:-1], "0" * 64):
+                with pytest.raises(af.errors.InvalidArgumentError):
+                    target.import_encrypted_file(backup, keyring=archive_key, source_sha256=wrong)
+                assert dest.read_bytes() == before
+                assert target.list_tables() == ["default"]
+            target.import_encrypted_file(backup, keyring=archive_key, source_sha256=pin.upper())
             assert target.status()["storage"]["page_size"] == 4096
             assert scratch.read_bytes() == b"unchanged"
         destinations.append((dest, has_billing))

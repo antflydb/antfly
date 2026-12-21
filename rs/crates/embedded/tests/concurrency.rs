@@ -344,6 +344,40 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
         }
         let archive = dir.join("logical.afe");
         db.backup_encrypted_file(&archive, &ring, []).unwrap();
+
+        use sha2::{Digest, Sha256};
+        let pin = format!("{:x}", Sha256::digest(std::fs::read(&archive).unwrap()));
+        let pinned_path = dir.join("pinned.aflite");
+        let pinned = Database::create(&pinned_path, &keyed).unwrap();
+        for invalid in ["", &pin[..63], &"x".repeat(64), &"0".repeat(64)] {
+            assert!(
+                pinned
+                    .import_encrypted_file_pinned(&archive, &ring, "", invalid)
+                    .is_err()
+            );
+        }
+        // A second valid archive with identical records has a different envelope.
+        let other = dir.join("another.afe");
+        db.backup_encrypted_file(&other, &ring, []).unwrap();
+        assert!(
+            pinned
+                .import_encrypted_file_pinned(&other, &ring, "", &pin)
+                .is_err()
+        );
+        drop(pinned);
+        let pinned = Database::open(&pinned_path, &keyed).unwrap();
+        pinned
+            .import_encrypted_file_pinned(&archive, &ring, "", &pin)
+            .unwrap();
+        drop(pinned);
+        let reopened = Database::open(&pinned_path, &keyed).unwrap();
+        assert!(
+            String::from_utf8(reopened.lookup_json("record").unwrap())
+                .unwrap()
+                .contains("encrypted archive")
+        );
+        drop(reopened);
+
         let recovered = Database::create(dir.join("restored.aflite"), &keyed).unwrap();
         recovered
             .import_encrypted_file(&archive, &ring, "")

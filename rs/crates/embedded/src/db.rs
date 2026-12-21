@@ -474,6 +474,35 @@ impl Database {
         })
     }
 
+    /// Import only the selected encrypted generation into this empty database.
+    ///
+    /// Supply the trusted SHA-256 of the complete .afe file as 64 hexadecimal
+    /// characters. Rewrapping changes this digest. Requires a native library
+    /// exporting `antfly_db_import_encrypted_file_pinned`.
+    pub fn import_encrypted_file_pinned(
+        &self,
+        path: impl AsRef<Path>,
+        keyring: impl AsRef<Path>,
+        staging_dir: impl AsRef<Path>,
+        source_sha256: &str,
+    ) -> Result<()> {
+        if source_sha256.len() != 64 || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::InvalidArgument);
+        }
+        let path = path_to_cstring(path.as_ref())?;
+        let keyring = path_to_cstring(keyring.as_ref())?;
+        let stage = path_to_cstring(staging_dir.as_ref())?;
+        self.with_input(source_sha256.as_bytes(), |handle, digest| unsafe {
+            sys::antfly_db_import_encrypted_file_pinned(
+                handle,
+                path.as_ptr(),
+                keyring.as_ptr(),
+                stage.as_ptr(),
+                digest,
+            )
+        })
+    }
+
     /// Imports a portable Antfly backup archive into this empty database.
     /// [`Error::OutcomeUnknown`] means the live handle adopted the imported
     /// generation, but crash durability could not be confirmed; inspect the

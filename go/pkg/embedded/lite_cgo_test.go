@@ -19,6 +19,7 @@ package embedded
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -3013,6 +3014,36 @@ func TestEncryptedLiteSQLConnection(t *testing.T) {
 		t.Fatalf("recovered record %s: %v", row, err)
 	}
 
+	// A second backup of the same database is independently authenticated
+	// but has a different ciphertext identity.
+	again := filepath.Join(dir, "second.afe")
+	if err := db.BackupEncryptedFile(again, ring, nil); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(wire))
+	pinned, err := CreateWithOptions(filepath.Join(dir, "pinned.aflite"), OpenOptions{FileKeyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	for _, bad := range []string{"", digest[:63], digest + "0", strings.Repeat("z", 64)} {
+		if err := pinned.ImportEncryptedFilePinned(archive, ring, "", bad); !errors.Is(err, InvalidArgument) {
+			t.Fatalf("malformed digest: got %v, want InvalidArgument", err)
+		}
+	}
+	if err := pinned.ImportEncryptedFilePinned(again, ring, "", digest); !errors.Is(err, InvalidArgument) || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("different archive generation: expected digest rejection, got %v", err)
+	}
+	if err := pinned.ImportEncryptedFilePinned(archive, ring, "", digest); err != nil {
+		t.Fatalf("retry after digest failure: %v", err)
+	}
+	if row, err := pinned.LookupJSON("record"); err != nil || !strings.Contains(string(row), "encrypted archive") {
+		t.Fatalf("pinned recovery: %s: %v", row, err)
+	}
 }
 
 func TestManagedDirectoryKeyring(t *testing.T) {

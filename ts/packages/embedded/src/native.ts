@@ -241,6 +241,15 @@ export interface NativeLibrary {
   dbImportEncryptedFile?: KoffiFunc<
     (handle: unknown, path: string, keyring: string, stagingDir: string) => number
   >;
+  dbImportEncryptedFilePinned?: KoffiFunc<
+    (
+      handle: unknown,
+      path: string,
+      keyring: string,
+      stagingDir: string,
+      sourceSha256: object
+    ) => number
+  >;
   dbImportBackup: KoffiFunc<(handle: unknown, backup: object) => number>;
   restoreBackupJson: KoffiFunc<
     (
@@ -577,6 +586,18 @@ function buildNative(): NativeLibrary {
     dbBackupEncryptedFile = undefined;
     dbImportEncryptedFile = undefined;
   }
+  let dbImportEncryptedFilePinned: NativeLibrary["dbImportEncryptedFilePinned"];
+  try {
+    dbImportEncryptedFilePinned = f("antfly_db_import_encrypted_file_pinned", "uint32_t", [
+      PAntflyDb,
+      "str",
+      "str",
+      "str",
+      AntflySlice,
+    ]);
+  } catch {
+    dbImportEncryptedFilePinned = undefined;
+  }
   let dbArtifactOriginCountsJson: NativeLibrary["dbArtifactOriginCountsJson"];
   try {
     dbArtifactOriginCountsJson = f("antfly_db_artifact_origin_counts_json", "uint32_t", [
@@ -682,6 +703,7 @@ function buildNative(): NativeLibrary {
     dbBackupFile,
     dbBackupEncryptedFile,
     dbImportEncryptedFile,
+    dbImportEncryptedFilePinned,
     dbBackup: f("antfly_db_backup", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
     dbImportBackup: f("antfly_db_import_backup", "uint32_t", [PAntflyDb, AntflySlice]),
     restoreBackupJson: f("antfly_restore_backup_json", "uint32_t", [

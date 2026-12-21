@@ -419,7 +419,12 @@ def restore_managed_archive(
     try:
         EnvelopeDependency.read(protection, "managed_afe", required=True)
         tables, recovery_sources = managed_dependencies(
-            config, work, archive, deadline, profile, checks=checks
+            {**config, "sha256": args.archive_sha256},
+            work,
+            archive,
+            deadline,
+            profile,
+            checks=checks,
         )
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise VerificationError(

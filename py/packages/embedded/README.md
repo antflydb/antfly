@@ -85,10 +85,15 @@ and import into a new keyed destination.
 ```python
 db.backup_to_file("copy.afe", keyring=archive_keys, tables=["orders"])
 with antfly_embedded.create("restored.aflite", file_keyring=destination_keys) as restored:
-    restored.import_encrypted_file("copy.afe", keyring=archive_keys)
+    restored.import_encrypted_file("copy.afe", keyring=archive_keys, source_sha256=inventory_sha256)
 ```
 
-The default table is always included alongside the selected named tables.
+Supply `inventory_sha256` from a trusted record of the exported AFE file.
+The optional `source_sha256` parameter covers the complete ciphertext,
+including the wrapping envelope. Refresh it after rewrapping or rekeying.
+An older native library without pinned import raises `UnsupportedError`
+when a pin is requested. The default table is always included alongside
+the selected named tables.
 
 ## Embedded inference (no database)
 

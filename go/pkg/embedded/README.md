@@ -243,6 +243,11 @@ A portable `.afb` contains plaintext even from encrypted storage. Keep the
 input slice unchanged until `ImportBackup` or `Restore` returns. For a
 streaming encrypted copy, use `BackupEncryptedFile` with an independent
 archive keyring and `ImportEncryptedFile` on an empty keyed destination.
+To recover a specific generation, call
+`ImportEncryptedFilePinned(path, keyring, "", sourceSHA256)`. Supply the 64
+hex digits from the trusted `antfly backup verify` receipt. The digest covers
+the full encrypted archive and changes after rewrap or rekey. This binding
+requires a native library exporting `antfly_db_import_encrypted_file_pinned`.
 
 `Backup` returns the whole archive in memory. `BackupToFile` streams it
 to a private file and atomically replaces the destination. Use

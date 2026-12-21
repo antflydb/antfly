@@ -1419,7 +1419,7 @@ def check_managed_recovery_rows(db, probes):
             raise ValueError("recovered decrypted value differs from expected digest")
 
 
-def managed_restore(archive, archive_keyring, scratch, operator_path):
+def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sha256):
     """Run the SDK inside the verifier's bounded child process."""
     import antfly_embedded as af
 
@@ -1437,7 +1437,12 @@ def managed_restore(archive, archive_keyring, scratch, operator_path):
         initial_tables = set(db.list_tables())
         if initial_tables.intersection([*tables, *ordinary_tables]):
             raise ValueError("expected explicitly named tables")
-        db.import_encrypted_file(archive, keyring=archive_keyring, staging_dir=scratch)
+        db.import_encrypted_file(
+            archive,
+            keyring=archive_keyring,
+            staging_dir=scratch,
+            source_sha256=archive_sha256,
+        )
     with af.open(database, mode=af.OpenMode.READONLY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=operator)
         if set(db.list_tables()) != initial_tables.union(tables, ordinary_tables):
@@ -1589,6 +1594,7 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
                 profile["archive_keyring"],
                 scratch,
                 operator,
+                copy["sha256"],
             ],
             deadline - time.monotonic(),
             request=json.dumps(request).encode(),

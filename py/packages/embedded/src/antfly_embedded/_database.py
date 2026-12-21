@@ -590,17 +590,31 @@ class Database:
         *,
         keyring: str | os.PathLike[str],
         staging_dir: str | os.PathLike[str] | None = None,
+        source_sha256: str | None = None,
     ) -> None:
         """Authenticate a .afe archive and import it into this empty database.
 
         The native reader streams into an unpublished generation of this database.
-        Older native libraries use staging_dir for plaintext scratch.
+        source_sha256 pins the entire AFE file, including the wrapping envelope,
+        to a trusted SHA-256 hex digest. Older libraries cannot verify a pin.
         """
         if not str(path).endswith(".afe"):
             raise errors.InvalidArgumentError()
-        restore = getattr(self._lib, "antfly_db_import_encrypted_file", None)
+        symbol = "antfly_db_import_encrypted_file"
+        extra: tuple[_ffi.AntflySlice, ...] = ()
+        if source_sha256 is not None:
+            if (
+                not isinstance(source_sha256, str)
+                or len(source_sha256) != 64
+                or any(c not in "0123456789abcdefABCDEF" for c in source_sha256)
+            ):
+                raise errors.InvalidArgumentError()
+            symbol += "_pinned"
+            pin, _keep = _ffi.make_slice(source_sha256.encode("ascii"))
+            extra = (pin,)
+        restore = getattr(self._lib, symbol, None)
         if restore is None:
-            raise errors.UnsupportedError(message="This native library lacks encrypted database archives")
+            raise errors.UnsupportedError(message=f"This native library lacks {symbol}")
         handle = self._acquire()
         try:
             errors.raise_for_outcome_code(
@@ -609,6 +623,7 @@ class Database:
                     _archive_path(path),
                     _archive_path(keyring),
                     _archive_path(staging_dir) if staging_dir is not None else None,
+                    *extra,
                 )
             )
         finally:

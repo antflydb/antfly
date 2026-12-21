@@ -471,12 +471,26 @@ export class Database implements AsyncDisposable {
     await this.#invokeCode(fn, path, keyring, jsonSlice(options));
   }
 
-  /** Stream a .afe archive into an unpublished generation. Older libraries use stagingDir for plaintext scratch. */
-  async importEncryptedFile(path: string, keyring: string, stagingDir = ""): Promise<void> {
-    const fn = this.#native.dbImportEncryptedFile;
-    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
+  /** Stream a .afe archive into an unpublished generation. Pin the entire ciphertext with sourceSha256. */
+  async importEncryptedFile(
+    path: string,
+    keyring: string,
+    options: string | { sourceSha256: string; stagingDir?: string } = ""
+  ): Promise<void> {
+    // Older callers pass a staging directory as the third argument.
+    const stagingDir = typeof options === "string" ? options : (options?.stagingDir ?? "");
     if ([path, keyring, stagingDir].some((value) => value.includes("\0")))
       throw new InvalidArgumentError("Invalid archive, keyring or staging path");
+    if (typeof options !== "string") {
+      const digest = options?.sourceSha256;
+      if (typeof digest !== "string" || !/^[0-9a-fA-F]{64}$/.test(digest))
+        throw new InvalidArgumentError("Expected a 64-character hexadecimal sourceSha256");
+      const pinned = this.#native.dbImportEncryptedFilePinned;
+      if (!pinned) throw new UnsupportedError("Loaded libantfly lacks pinned archive import");
+      return this.#invokeCode(pinned, path, keyring, stagingDir, stringSlice(digest));
+    }
+    const fn = this.#native.dbImportEncryptedFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
     await this.#invokeCode(fn, path, keyring, stagingDir);
   }
 

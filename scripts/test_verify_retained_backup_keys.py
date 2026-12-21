@@ -1891,6 +1891,7 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
 
     def scan(command, **kwargs):
         if command[2] == "--managed-restore-worker":
+            assert command[7] == digest
             sent_options, tables, ordinary_tables = json.loads(kwargs["input"])
             assert tables == ["reports"]
             assert ordinary_tables == []

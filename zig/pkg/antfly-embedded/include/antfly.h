@@ -395,6 +395,10 @@ antfly_error_code antfly_db_backup_encrypted_file(antfly_db *db, const char *pat
  * optional and may be NULL. Older libraries require protected plaintext scratch. */
 antfly_error_code antfly_db_import_encrypted_file(antfly_db *db, const char *path,
     const char *keyring, const char *staging_dir);
+/** Additionally require the SHA-256 of the complete AFE file, including the
+ * wrapping envelope, as exactly 64 ASCII hex digits. A mismatch cannot publish. */
+antfly_error_code antfly_db_import_encrypted_file_pinned(antfly_db *db, const char *path,
+    const char *keyring, const char *staging_dir, antfly_slice source_sha256);
 antfly_error_code antfly_db_import_backup(antfly_db *db, antfly_slice backup);
 antfly_error_code antfly_restore_backup_json(
     const char *dest_path,

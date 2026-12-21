@@ -288,6 +288,17 @@ Older libraries without the file export symbol buffer the full archive. Use `db.
 for streaming encrypted export. Keep import and restore buffers unchanged
 until the promise settles.
 
+To select an exact encrypted archive, pass the SHA-256 digest from trusted
+recovery inventory as the third argument. The digest covers the complete
+`.afe` file, including its key envelope. Record a new digest after rewrapping.
+A library without pinned import support raises `UnsupportedError`.
+
+```ts
+await db.importEncryptedFile("orders.afe", archiveKeyring, {
+  sourceSha256: inventory.sha256,
+});
+```
+
 A portable `.afb` backup (`backup()`) round-trips across storage kinds: it
 restores into either kind with the module-level `restore`/`restoreFile`, and
 imports into an *empty* database of either kind with `importBackup()`.

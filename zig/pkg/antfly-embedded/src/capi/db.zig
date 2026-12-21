@@ -4492,6 +4492,7 @@ pub fn antfly_db_backup_json(handle_ptr: ?*anyopaque, options: capi.Slice, out_b
 
 fn encryptedArchiveError(err: anyerror, context: []const u8) capi.ErrorCode {
     return switch (err) {
+        error.BackupArtifactIntegrityMismatch => capi.recordError(.invalid_argument, "encrypted archive does not match the expected SHA-256"),
         error.Unavailable => capi.recordError(.invalid_argument, "archive wrapping key unavailable"),
         error.CorruptInput, error.InvalidEncryptedBackup, error.EndOfStream => capi.recordError(.invalid_argument, "encrypted archive or wrapping key is invalid"),
         error.BackupInputLimitExceeded, error.BackupExpansionLimitExceeded, error.BackupManifestTooLarge => capi.recordError(.invalid_argument, "archive exceeds the size limit"),
@@ -4549,6 +4550,19 @@ fn exportArchiveFile(handle_ptr: ?*anyopaque, output: []const u8, protection: Ar
 pub fn antfly_db_import_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, staging_dir: ?[*:0]const u8) callconv(.c) capi.ErrorCode {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_import_encrypted_file), .{ .name = "antfly_db_import_encrypted_file" }), .{ handle_ptr, path, keyring, staging_dir });
+    return importEncryptedFile(handle_ptr, path, keyring, null);
+}
+
+pub fn antfly_db_import_encrypted_file_pinned(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, staging_dir: ?[*:0]const u8, source_sha256: capi.Slice) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_import_encrypted_file_pinned), .{ .name = "antfly_db_import_encrypted_file_pinned" }), .{ handle_ptr, path, keyring, staging_dir, source_sha256 });
+    capi.clearLastError();
+    if (source_sha256.len != 64 or source_sha256.ptr == null) return capi.mapError(error.InvalidArgument);
+    const digest = @import("../common/backup_files.zig").parseSourceSha256(source_sha256.ptr.?[0..64]) catch return capi.mapError(error.InvalidArgument);
+    return importEncryptedFile(handle_ptr, path, keyring, digest);
+}
+
+fn importEncryptedFile(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, expected: ?[32]u8) capi.ErrorCode {
     capi.clearLastError();
     const input = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
     const key_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
@@ -4563,7 +4577,7 @@ pub fn antfly_db_import_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]cons
     defer thread_io.deinit();
     const io = thread_io.io();
     var archive: @import("database_backup.zig").EncryptedInput = undefined;
-    archive.init(a, io, input, key_path) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    archive.initWithPin(a, io, input, key_path, expected) catch |err| return encryptedArchiveError(err, @src().fn_name);
     defer archive.deinit(a, io);
     return importDatabaseImage(guard.handle, &archive.archive);
 }
@@ -12663,6 +12677,7 @@ comptime {
         "antfly_db_backup_file",
         "antfly_db_backup_encrypted_file",
         "antfly_db_import_encrypted_file",
+        "antfly_db_import_encrypted_file_pinned",
         "antfly_db_import_backup",
         "antfly_restore_backup_json",
         "antfly_restore_backup_file_json",

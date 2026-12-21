@@ -362,10 +362,16 @@ pub const EncryptedInput = struct {
     reader: std.Io.File.Reader,
     limit_buffer: [8192]u8,
     limited: std.Io.Reader.Limited,
+    hash_buffer: [8192]u8,
+    hashed: std.Io.Reader.Hashed(std.crypto.hash.sha2.Sha256),
     source: codec.Opener,
     archive: StreamArchive,
 
     pub fn init(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8) !void {
+        return self.initWithPin(alloc, io, path, keyring, null);
+    }
+
+    pub fn initWithPin(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8, expected: ?[32]u8) !void {
         if (!std.mem.endsWith(u8, path, ".afe") or keyring.len == 0) return error.InvalidArgument;
         self.file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
         errdefer self.file.close(io);
@@ -376,9 +382,16 @@ pub const EncryptedInput = struct {
         self.limited = self.reader.interface.limited(.limited64(stat.size), &self.limit_buffer);
         var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
         const max_bytes = lite_restore.max_afb_file_bytes;
-        self.source = try codec.Opener.init(alloc, ring.provider(), &self.limited.interface, max_bytes);
+        // Hash the original ciphertext on the same pass as authentication.
+        // Unpinned restores retain the direct reader and skip hashing.
+        const stream = if (expected != null) blk: {
+            self.hashed = .init(&self.limited.interface, .init(.{}), &self.hash_buffer);
+            break :blk &self.hashed.reader;
+        } else &self.limited.interface;
+        self.source = try codec.Opener.init(alloc, ring.provider(), stream, max_bytes);
         errdefer self.source.deinit(alloc);
         self.archive = try StreamArchive.init(alloc, &self.source, &self.limited, @min(stat.size, max_bytes));
+        if (expected) |digest| self.archive.pin = .{ .expected = digest, .hash = &self.hashed.hasher };
     }
 
     pub fn deinit(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io) void {
@@ -393,6 +406,7 @@ pub const EncryptedInput = struct {
 /// generation can be published. No archive-sized payload spans are retained.
 pub const StreamArchive = struct {
     source: ?*@import("../storage/encrypted_backup.zig").Opener,
+    pin: ?struct { expected: [32]u8, hash: *std.crypto.hash.sha2.Sha256 } = null,
     verified: bool = false,
     plain_buffer: []u8 = &.{},
     has_managed: bool = false,
@@ -546,6 +560,9 @@ pub const StreamArchive = struct {
         if (self.chunk.len != 0 or try self.nextFrame() != null) return error.InvalidBackupRequest;
         var extra: [1]u8 = undefined;
         if (self.input.remaining != .nothing or try self.input.unlimited.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+        if (self.pin) |pin| {
+            if (!std.mem.eql(u8, &pin.expected, &pin.hash.finalResult())) return error.BackupArtifactIntegrityMismatch;
+        }
         self.verified = true;
     }
 };

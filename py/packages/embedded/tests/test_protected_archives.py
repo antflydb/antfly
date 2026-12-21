@@ -327,7 +327,13 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
         path = tmp_path / (file.stem + "-restored")
         with af.open(path, storage=af.Storage.DIRECTORY) as target:
             target.configure_protected_tables(options, signing_secret=secret)
-            target.import_encrypted_file(file, keyring=archive_key, staging_dir=scratch)
+            with file.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            with pytest.raises(af.errors.InvalidArgumentError):
+                target.import_encrypted_file(file, keyring=archive_key, source_sha256="0" * 64)
+            assert target.list_tables() == ["default"]
+            assert not list(path.rglob("*.aflite"))
+            target.import_encrypted_file(file, keyring=archive_key, staging_dir=scratch, source_sha256=digest)
         file.unlink()
         archive_key.rename(offline_archive_key)
         with af.open(path, storage=af.Storage.DIRECTORY) as target:

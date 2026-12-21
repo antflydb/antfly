@@ -17,7 +17,10 @@
 
 from __future__ import annotations
 
-from antfly_embedded import _ffi
+import pytest
+
+from antfly_embedded import _ffi, errors
+from antfly_embedded._database import Database
 
 
 class _Function:
@@ -51,3 +54,12 @@ def test_configure_still_requires_core_exports() -> None:
     except AttributeError:
         return
     raise AssertionError("a missing core export must fail configuration")
+
+
+def test_pinned_import_never_falls_back_to_an_unpinned_library(monkeypatch: pytest.MonkeyPatch) -> None:
+    lib = _LibraryWithout("antfly_db_import_encrypted_file_pinned")
+    _ffi._configure(lib)  # type: ignore[arg-type]
+    monkeypatch.setattr(lib, "antfly_db_close", lambda handle: None)
+    monkeypatch.setattr(_ffi, "get_lib", lambda: lib)
+    with Database(1) as db, pytest.raises(errors.UnsupportedError):
+        db.import_encrypted_file("retained.afe", keyring="ring", source_sha256="a" * 64)

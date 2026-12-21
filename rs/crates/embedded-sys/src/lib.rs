@@ -548,6 +548,13 @@ unsafe extern "C" {
         keyring: *const c_char,
         staging_dir: *const c_char,
     ) -> antfly_error_code;
+    pub fn antfly_db_import_encrypted_file_pinned(
+        db: *mut antfly_db,
+        path: *const c_char,
+        keyring: *const c_char,
+        staging_dir: *const c_char,
+        source_sha256: antfly_slice,
+    ) -> antfly_error_code;
     pub fn antfly_db_import_backup(db: *mut antfly_db, backup: antfly_slice) -> antfly_error_code;
     pub fn antfly_restore_backup_json(
         dest_path: *const c_char,

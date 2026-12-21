@@ -278,6 +278,11 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_db_backup_file", [_VOID_P, ctypes.c_char_p, AntflySlice], _ERR),
     ("antfly_db_backup_encrypted_file", [_VOID_P, ctypes.c_char_p, ctypes.c_char_p, AntflySlice], _ERR),
     ("antfly_db_import_encrypted_file", [_VOID_P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p], _ERR),
+    (
+        "antfly_db_import_encrypted_file_pinned",
+        [_VOID_P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, AntflySlice],
+        _ERR,
+    ),
     ("antfly_db_backup_json", [_VOID_P, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_import_backup", [_VOID_P, AntflySlice], _ERR),
     (
@@ -514,6 +519,7 @@ _OPTIONAL_FUNCTIONS = frozenset(
         "antfly_db_backup_file",
         "antfly_db_backup_encrypted_file",
         "antfly_db_import_encrypted_file",
+        "antfly_db_import_encrypted_file_pinned",
         "antfly_db_open_with_keyring",
         "antfly_lite_create_with_keyring",
         "antfly_lite_open_with_keyring",

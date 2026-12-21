@@ -4783,6 +4783,23 @@ an independent destination key. Point lookup and ranked search passed
 after removing the archive and its key.
 [Wide-key recovery drill](e2e/antfly/test_encrypted_volume_recovery.py)
 
+For an embedded database AFE, pass the verified ciphertext SHA-256 from
+your recovery inventory to the native SDK. Python accepts `source_sha256`
+on `import_encrypted_file`. TypeScript accepts `{ sourceSha256 }` on
+`importEncryptedFile`. Go and Rust expose `ImportEncryptedFilePinned`
+and `import_encrypted_file_pinned`. All four use
+`antfly_db_import_encrypted_file_pinned`. The reader checks the digest
+during the same pass as frame authentication, before activating staged
+indexes or publishing the destination. The managed recovery worker
+requires this check for local retirement inventory and provider drills.
+
+The stripped macOS arm64 Debug library `93ee9d5a3687` passed pinned
+imports through all four local SDK bindings. The Python managed archive
+drill rejected a wrong pin on full and scoped exports, verified that no
+child files were published and retried with the correct inventory digest.
+Use a matching library for Go and Rust builds. Python and TypeScript
+reject pinned imports when the loaded library lacks the new entry point.
+
 The SDK file restore path reads plaintext AFB in 256 KiB chunks and
 shares the staged Lite activation logic with AFE. The AFB digest and
 exact input length must pass before activation. AFB cannot carry managed
