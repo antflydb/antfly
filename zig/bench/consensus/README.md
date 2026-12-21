@@ -1917,6 +1917,17 @@ The same slot index reduces heap for 65,536 live windowed receipts from
 16,002,032 to 13,904,872 bytes on stripped ReleaseFast macOS arm64. Both
 builds recover every original receipt with zero WAL reads during lookup.
 
+Add `-Dquepaxa-receipt-churn=true` to the receipt memory benchmark to issue
+each command just before its decision for two full retry windows. The
+stripped ReleaseFast run on macOS arm64 checked the live index after every
+decision and all 2,097,152 lookups after compaction and cold recovery.
+The recovered voter rejected 1,048,577 expired requests and retained 1,048,575
+IDs with their original positions and command digests. The request issued at
+the start of the last window expired exactly at the cut. Lookup made zero
+WAL reads. The voter retained 426,134,184 heap bytes excluding the in-memory
+WAL. The retry window bounds indexed IDs. Committed prefix evidence and
+opaque receipts still grow with history.
+
 Two exploratory loopback pairs used the previous data build (`6daa176939`)
 and the slot-index build (`5295d720ae`) with the same metadata executable.
 Both builds used stripped Debug artifacts. The public mixed workload used

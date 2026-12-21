@@ -111,6 +111,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .name = "quepaxa-receipt-memory",
         .root_module = receipt_memory,
     }));
+    if (b.option(bool, "quepaxa-receipt-churn", "Measure two full windows of command receipts") orelse false) receipt_memory_run.addArg("--churn");
     b.step("quepaxa-receipt-memory-bench", "Measure heap retained by recovered compacted receipts").dependOn(&receipt_memory_run.step);
     shard_comparison.addImport("quepaxa", quepaxa_mod);
     shard_comparison.addImport("raft_engine", raft_engine_mod);
