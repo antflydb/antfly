@@ -30223,7 +30223,9 @@ const RouteGrouping = struct {
 
     fn build(compute: *CudaCompute, ids: buffer_mod.DeviceBuffer, routes: usize, experts: usize) !?RouteGrouping {
         if (compute.kernels.route_group_count == null or compute.kernels.q4_0_grouped_mm == null) return null;
-        const max_tiles = @import("antfly_tile").quant_matmul.maxTiles(routes, experts);
+        // CUDA has no narrow-tile kernel variant (plan-2106): always the
+        // wide tile row count.
+        const max_tiles = @import("antfly_tile").quant_matmul.maxTiles(routes, experts, @import("antfly_tile").quant_matmul.max_group_tile_rows);
         if (max_tiles > 65535) return null;
         const counts_bytes = experts * 4;
         const total = counts_bytes * 2 + routes * 4 + max_tiles * 16 + 16;

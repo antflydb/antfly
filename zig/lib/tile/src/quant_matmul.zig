@@ -69,6 +69,16 @@ pub const Format = enum {
             .q6_k => "antfly_qmm_q6_k",
         };
     }
+    /// A 64-thread/2-simdgroup stager for a 32-row tile (see `narrow` on
+    /// `Matmul`): only the format whose grouped host occupancy was measured
+    /// sparse (plan-2106) has one, so this errors for the rest rather than
+    /// generating an unverified kernel no caller asked for.
+    fn narrowStager(f: Format) []const u8 {
+        return switch (f) {
+            .q4_k => "antfly_qmm_q4_k_narrow",
+            .q4_0, .q6_k => @compileError("no narrow stager rendered for this format yet"),
+        };
+    }
 };
 
 pub const Input = enum { f32, f16 };
@@ -78,6 +88,12 @@ pub const Matmul = struct {
     format: Format,
     input: Input = .f32,
     grouped: bool = false,
+    /// Renders a 32-row-tile, 64-thread/2-simdgroup variant instead of the
+    /// 64-row/128-thread one. Grouped-only: a dense tile always starts at
+    /// row 0 of a 64-row threadgroup, so there is no dense use for a
+    /// smaller tile. See `antfly_qmm_tile_narrow` for why this halves the
+    /// per-tile work rather than just relabeling it.
+    narrow: bool = false,
 };
 
 pub const helpers =
@@ -115,6 +131,34 @@ pub const helpers =
     \\            const uchar b = qs[j];
     \\            const float q = float(hi ? (b >> 4) : (b & 15u));
     \\            wt[(khalf * 16u + j) * 64u + col] = half(d * q - m);
+    \\        }
+    \\    }
+    \\};
+    \\// Narrow (32-row) weight stager: the same dequantization as
+    \\// antfly_qmm_q4_k, but one thread (col = tid, 64 threads) covers both
+    \\// K-halves instead of thread bit 6 selecting one. `block`, `sc`/`mn`,
+    \\// `d`, `m` and `hi` don't depend on khalf, so hoisting them out of the
+    \\// loop changes no value computed, only how many threads compute it
+    \\// (plan-2106: the output this stages into is read back bit-identically
+    \\// by the same simdgroup_multiply_accumulate sequence as the wide
+    \\// kernel's first two simdgroups already run for any tile <=32 rows).
+    \\struct antfly_qmm_q4_k_narrow {
+    \\    typedef half Tile;
+    \\    static void stage(threadgroup half *wt, device const uchar *weight, uint first_o, uint out_dim, uint in_dim, uint k0, uint tid) {
+    \\        const uint col = tid;
+    \\        device const uchar *block = weight + (min(first_o + col, out_dim - 1u) * (in_dim >> 8) + (k0 >> 8)) * 144u;
+    \\        const uint sub = (k0 & 255u) >> 5;
+    \\        float sc, mn; antfly_qmm_q4_k_scale_min(block + 4u, sub, sc, mn);
+    \\        const float d = antfly_qmm_half(block) * sc;
+    \\        const float m = antfly_qmm_half(block + 2u) * mn;
+    \\        const bool hi = (sub & 1u) != 0u;
+    \\        for (uint khalf = 0; khalf < 2u; ++khalf) {
+    \\            device const uchar *qs = block + 16u + (sub >> 1) * 32u + khalf * 16u;
+    \\            for (uint j = 0; j < 16u; ++j) {
+    \\                const uchar b = qs[j];
+    \\                const float q = float(hi ? (b >> 4) : (b & 15u));
+    \\                wt[(khalf * 16u + j) * 64u + col] = half(d * q - m);
+    \\            }
     \\        }
     \\    }
     \\};
@@ -192,6 +236,56 @@ pub const helpers =
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\}
+    \\// A 32-row, 64-thread/2-simdgroup grouped tile: each simdgroup covers
+    \\// all 32 rows times one 32-column half, exactly what simdgroups 0 and
+    \\// 1 of antfly_qmm_tile already compute for a <=32-row tile (the other
+    \\// two simdgroups there only ever computed rows 32-63, discarded by the
+    \\// `r < rows` guard for such a tile). Grouped-only: rows always start
+    \\// at local row 0 of the tile, so there is no `first_r`.
+    \\template<typename F, typename Input>
+    \\inline void antfly_qmm_tile_narrow(device const Input *input, device const uchar *weight, device float *output, uint in_dim, uint out_dim,
+    \\        uint first_o, uint rows, device const uint *routes, uint start, uint routes_per_input,
+    \\        uint tid, ushort sg, threadgroup float *shared_f) {
+    \\    typedef typename F::Tile Tile;
+    \\    threadgroup Tile *wt = (threadgroup Tile *)shared_f;
+    \\    threadgroup Tile *xt = wt + 32 * 64;
+    \\    simdgroup_matrix<float, 8, 8> acc[4][4];
+    \\    for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    \\    const uint sg_n = uint(sg) * 32u;
+    \\    for (uint k0 = 0; k0 < in_dim; k0 += 32u) {
+    \\        F::stage(wt, weight, first_o, out_dim, in_dim, k0, tid);
+    \\        for (uint i = 0; i < 4u; ++i) {
+    \\            const uint idx = tid + i * 64u; const uint r = idx >> 3; const uint k4 = (idx & 7u) * 4u;
+    \\            vec<Input, 4> v = vec<Input, 4>(0);
+    \\            if (r < rows) {
+    \\                const uint in_row = routes_per_input != 0u ? routes[start + r] / routes_per_input : routes[start + r];
+    \\                v = *reinterpret_cast<device const vec<Input, 4> *>(input + ulong(in_row) * in_dim + k0 + k4);
+    \\            }
+    \\            *reinterpret_cast<threadgroup vec<Tile, 4> *>(xt + r * 32u + k4) = vec<Tile, 4>(v);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for (uint kk = 0; kk < 32u; kk += 8u) {
+    \\            simdgroup_matrix<Tile, 8, 8> a[4], b[4];
+    \\            for (uint i = 0; i < 4u; ++i) simdgroup_load(a[i], xt + (i * 8u) * 32u + kk, 32u);
+    \\            for (uint j = 0; j < 4u; ++j) simdgroup_load(b[j], wt + kk * 64u + sg_n + j * 8u, 64u);
+    \\            for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    for (uint s = 0; s < 2u; ++s) {
+    \\        if (uint(sg) == s) for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) simdgroup_store(acc[i][j], shared_f + i * 8u * 32u + j * 8u, 32u);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const uint c0 = s * 32u;
+    \\        for (uint e = tid; e < 1024u; e += 64u) {
+    \\            const uint r = e >> 5, c = c0 + (e & 31u);
+    \\            if (r < rows && first_o + c < out_dim) {
+    \\                const uint out_row = routes[start + r];
+    \\                output[ulong(out_row) * out_dim + first_o + c] = shared_f[e];
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\}
     \\struct antfly_qmm_grouped_params { uint in_dim, out_dim, source_out_dim, row_offset, routes_per_input, max_tiles; };
     \\
 ;
@@ -199,6 +293,20 @@ pub const helpers =
 pub fn renderEntry(comptime desc: Matmul) []const u8 {
     const input = if (desc.input == .f16) "half" else "float";
     const shared = "2048";
+    if (desc.narrow) {
+        if (!desc.grouped) @compileError("narrow matmul entries are grouped-only");
+        return fmt(
+            \\kernel void {0s}(device const {1s} *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *routes [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant antfly_qmm_grouped_params &p [[buffer(5)]], device const uint *tile_count [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {{
+            \\    threadgroup float shared_f[{2s}];
+            \\    if (group_pos.y >= tile_count[0] || group_pos.x * 64u >= p.out_dim) return;
+            \\    const uint4 tile = tiles[group_pos.y];
+            \\    const ulong row_bytes = ulong(p.in_dim / {3d}u) * {5d}u;
+            \\    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;
+            \\    antfly_qmm_tile_narrow<{4s}, {1s}>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);
+            \\}}
+            \\
+        , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.narrowStager(), desc.format.blockBytes() });
+    }
     if (!desc.grouped) return fmt(
         \\kernel void {0s}(device const {1s} *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {{
         \\    threadgroup float shared_f[{2s}];
@@ -430,17 +538,25 @@ pub fn renderCudaPlaneSource(comptime descs: []const Plane) []const u8 {
 }
 
 /// Expert grouping for the grouped form (`route_group` kernels rendered with
-/// it): count routes per expert, lay out each expert's tiles of up to 64
-/// rows, and scatter route indices into expert order. The layout kernel also
-/// writes an indirect-dispatch triple (`tile_count[1..3]`, contiguous so it
-/// can be bound directly as `dispatchThreadgroupsWithIndirectBuffer`'s
-/// argument) sized to the tiles it actually built, `grid_x` by `n` by one,
-/// so the grouped product kernel's grid need not cover `max_tiles`' worst
-/// case: real routing is usually far sparser than one route per expert per
-/// tile, so most of that worst case would otherwise dispatch threadgroups
-/// that do no work beyond an immediate bounds-check return.
+/// it): count routes per expert, lay out each expert's tiles of up to
+/// `p.tile_rows` rows, and scatter route indices into expert order. The
+/// layout kernel also writes an indirect-dispatch triple (`tile_count[1..3]`,
+/// contiguous so it can be bound directly as
+/// `dispatchThreadgroupsWithIndirectBuffer`'s argument) sized to the tiles
+/// it actually built, `grid_x` by `n` by one, so the grouped product
+/// kernel's grid need not cover `max_tiles`' worst case: real routing is
+/// usually far sparser than one route per expert per tile, so most of that
+/// worst case would otherwise dispatch threadgroups that do no work beyond
+/// an immediate bounds-check return.
+///
+/// `tile_rows` is a runtime property, not a literal, so one host launcher
+/// can route sparse calls (few routes per expert) to a product kernel built
+/// for a smaller tile instead of always paying for `max_group_tile_rows`'
+/// worth of mostly-padding simdgroup-matrix work; see
+/// `routeGroupTileRowsFor` for how a caller should choose it from its own
+/// `routes`/`experts` counts (generated, not a model name).
 pub const grouping =
-    \\struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x; };
+    \\struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x, tile_rows; };
     \\kernel void antfly_route_group_count(device const uint *ids [[buffer(0)]], device atomic_uint *counts [[buffer(1)]], constant antfly_route_group_params &p [[buffer(2)]], uint r [[thread_position_in_grid]]) {
     \\    if (r < p.routes && ids[r] < p.experts) atomic_fetch_add_explicit(&counts[ids[r]], 1u, memory_order_relaxed);
     \\}
@@ -452,7 +568,7 @@ pub const grouping =
     \\    for (uint e = 0u; e < p.experts; ++e) {
     \\        const uint c = counts[e];
     \\        cursors[e] = offset;
-    \\        for (uint s = 0u; s < c && n < p.max_tiles; s += 64u) tiles[n++] = uint4(e, offset + s, min(64u, c - s), 0u);
+    \\        for (uint s = 0u; s < c && n < p.max_tiles; s += p.tile_rows) tiles[n++] = uint4(e, offset + s, min(p.tile_rows, c - s), 0u);
     \\        offset += c;
     \\        counts[e] = 0u;
     \\    }
@@ -467,23 +583,49 @@ pub const grouping =
     \\
 ;
 
-/// Rows of one grouped tile; the layout kernel above cuts each expert's
-/// routes into tiles of this many rows.
-pub const group_tile_rows = 64;
-comptime {
-    if (std.mem.indexOf(u8, grouping, std.fmt.comptimePrint("s += {d}u) tiles[n++] = uint4(e, offset + s, min({d}u, c - s), 0u);", .{ group_tile_rows, group_tile_rows })) == null)
-        @compileError("grouping layout kernel and group_tile_rows disagree");
+/// The largest tile row count any registered product kernel supports
+/// (`routeDirectoryMetalSource`-style descriptions are free to add smaller
+/// ones; this caps `maxTiles`' worst case and the tile list's row-capacity
+/// field, not any one kernel's actual tile size).
+pub const max_group_tile_rows = 64;
+
+/// A call with this few routes per expert (on average, across all experts,
+/// not just the ones actually used) is sparse enough that even a 32-row
+/// product kernel tile is mostly padding past that point; below it, pick
+/// the smaller tile. Measured on Qwen4 prefill (512-row chunk, 256 experts,
+/// top-k 16): 4096 routes / 256 experts = 16, actual mean routes per used
+/// expert 25.76 of a 64-row tile (36% full) -- well under this threshold.
+pub const narrow_tile_threshold_routes_per_expert = 32;
+
+/// Tile rows a host launcher should request for the given call shape,
+/// generated so no caller needs to special-case a model to get the right
+/// pick. `narrow_tile_rows` is the smaller tile size the caller has a
+/// product kernel for (32 where only a 32-row variant of a format is
+/// registered); callers without one should just pass `max_group_tile_rows`
+/// for both arguments to always get the wide tile.
+pub fn routeGroupTileRowsFor(routes: usize, experts: usize, narrow_tile_rows: usize) usize {
+    if (experts == 0) return max_group_tile_rows;
+    return if (routes <= experts * narrow_tile_threshold_routes_per_expert) narrow_tile_rows else max_group_tile_rows;
 }
 
-/// Tiles a grouped launch must cover: every expert's partial tile.
-pub fn maxTiles(routes: usize, experts: usize) usize {
-    return routes / group_tile_rows + @min(routes, experts);
+/// Tiles a grouped launch must cover: every expert's partial tile, at the
+/// given tile row count (the worst case, one route past a boundary per
+/// expert, is largest at `max_group_tile_rows`; a caller dispatching at a
+/// smaller `tile_rows` needs this recomputed for that size).
+pub fn maxTiles(routes: usize, experts: usize, tile_rows: usize) usize {
+    return routes / tile_rows + @min(routes, experts);
 }
 
-/// Host launchers size the tile list and the launch grid from this.
+/// Host launchers size the tile list (at the widest tile rows any call
+/// might request) and compute each call's own tile_rows and max_tiles from
+/// this. `ANTFLY_ROUTE_GROUP_TILE_ROWS_FOR` mirrors `routeGroupTileRowsFor`
+/// above exactly; keep them in sync.
 pub const grouping_contract_header = std.fmt.comptimePrint(
-    "#define ANTFLY_ROUTE_GROUP_TILE_ROWS {d}u\n#define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts) ((routes) / ANTFLY_ROUTE_GROUP_TILE_ROWS + ((routes) < (experts) ? (routes) : (experts)))\n",
-    .{group_tile_rows},
+    "#define ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS {d}u\n" ++
+        "#define ANTFLY_ROUTE_GROUP_NARROW_THRESHOLD {d}u\n" ++
+        "#define ANTFLY_ROUTE_GROUP_TILE_ROWS_FOR(routes, experts, narrow_tile_rows) ((experts) == 0u ? ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS : ((routes) <= (experts) * ANTFLY_ROUTE_GROUP_NARROW_THRESHOLD ? (narrow_tile_rows) : ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS))\n" ++
+        "#define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts, tile_rows) ((routes) / (tile_rows) + ((routes) < (experts) ? (routes) : (experts)))\n",
+    .{ max_group_tile_rows, narrow_tile_threshold_routes_per_expert },
 );
 
 /// A stable, first-use-ordered expert grouping directory for Metal: unlike
@@ -823,8 +965,21 @@ test "routeDirectoryMetalSource renders the frozen A4B directory byte-for-byte" 
 }
 
 test "grouped tile bound covers every expert's partial tile" {
-    try std.testing.expectEqual(@as(usize, 4096 / 64 + 256), maxTiles(4096, 256));
-    try std.testing.expectEqual(@as(usize, 8), maxTiles(8, 256));
+    try std.testing.expectEqual(@as(usize, 4096 / 64 + 256), maxTiles(4096, 256, 64));
+    try std.testing.expectEqual(@as(usize, 8), maxTiles(8, 256, 64));
+    try std.testing.expectEqual(@as(usize, 4096 / 32 + 256), maxTiles(4096, 256, 32));
+}
+
+test "routeGroupTileRowsFor picks the narrow tile only when sparse" {
+    // 4096 routes over 256 experts (16/expert) is the measured Qwen4 shape:
+    // sparse, picks narrow.
+    try std.testing.expectEqual(@as(usize, 32), routeGroupTileRowsFor(4096, 256, 32));
+    // Dense: every expert near a full 64-row tile on average, picks wide.
+    try std.testing.expectEqual(@as(usize, 64), routeGroupTileRowsFor(4096, 4, 32));
+    // No narrow kernel registered for this caller: always wide.
+    try std.testing.expectEqual(@as(usize, 64), routeGroupTileRowsFor(4096, 256, 64));
+    // No experts: degenerate, defined as wide.
+    try std.testing.expectEqual(@as(usize, 64), routeGroupTileRowsFor(0, 0, 32));
 }
 
 test "quant matmul renders dense and grouped entries" {
@@ -837,7 +992,16 @@ test "quant matmul renders dense and grouped entries" {
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q4_k, float, false>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q6_k, float, true>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q4_0, half, false>") != null);
-    try std.testing.expectEqual(@as(usize, 2 + 4), maxTiles(130, 4));
+    try std.testing.expectEqual(@as(usize, 2 + 4), maxTiles(130, 4, 64));
+}
+
+test "quant matmul renders a narrow grouped entry over the narrow stager" {
+    const descs = [_]Matmul{
+        .{ .name = "antfly_q4_k_grouped_mm_32", .format = .q4_k, .grouped = true, .narrow = true },
+    };
+    const source = comptime renderFamily(&descs);
+    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile_narrow<antfly_qmm_q4_k_narrow, float>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "kernel void antfly_q4_k_grouped_mm_32(") != null);
 }
 
 test "quant matmul renders plane entries over the tile stagers" {
