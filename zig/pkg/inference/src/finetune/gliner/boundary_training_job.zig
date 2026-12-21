@@ -24,6 +24,7 @@ const native = @import("boundary_native_trainer.zig");
 const limits_mod = @import("boundary_training_limits.zig");
 const source_mod = @import("boundary_training_source.zig");
 const dataset_mod = @import("boundary_dataset.zig");
+const qat_mod = @import("boundary_qat.zig");
 const peft = @import("boundary_peft_graph.zig");
 const step = @import("boundary_train_step.zig");
 const objectives = @import("boundary_train_objectives.zig");
@@ -87,6 +88,7 @@ pub const Config = struct {
     attention_profile: step.AttentionProfile = .materialized_v1,
     activation_profile: step.ActivationProfile = .retained_v1,
     peft: ?peft.Config = null,
+    qat: ?qat_mod.Schedule = null,
     distillation: ?Distillation = null,
     tokenization: Tokenization = .{},
     capacities: step.Capacities = .{},
@@ -201,6 +203,7 @@ pub fn validate(config: Config) !void {
     if (try std.math.add(usize, config.export_limits.max_scratch_bytes, 4 * mib) > config.memory.job_bytes) return error.BoundaryTrainingRunLimitExceeded;
     for ([_][]const u8{ config.source_dir, config.train_file, config.output_dir }) |path| if (!pathValid(path)) return error.InvalidBoundaryTrainingJobPath;
     for ([_]?[]const u8{ config.calibration_file, config.test_file, config.resume_from }) |path| if (path) |value| if (!pathValid(value)) return error.InvalidBoundaryTrainingJobPath;
+    if (config.qat) |q| try qat_mod.validate(q, config.peft, config.execution == .resident_cuda);
     if (config.run.adapter_config_sha256 != null) return error.InvalidBoundaryTrainingJob;
     if (config.resume_from == null and config.expected_restore_state_sha256 != null) return error.InvalidBoundaryTrainingJob;
     const adapter = config.run.mode == .lora or config.run.mode == .dora;
@@ -358,6 +361,7 @@ fn executeOwned(a: Allocator, io: std.Io, config: Config, admission: *memory.Adm
         .calibration_sha256 = calibration_sha256,
         .test_sha256 = test_sha256,
         .peft = config.peft,
+        .qat = config.qat,
         .processor = tokenization,
         .capacities = config.capacities,
         .weights = config.weights,

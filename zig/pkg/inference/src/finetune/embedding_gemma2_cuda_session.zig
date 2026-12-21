@@ -89,6 +89,18 @@ pub const ResidentAdapterState = struct {
     generation: u64 = 0,
     accumulated_microbatches: u32 = 0,
     logical_batch_active: bool = false,
+    merged_weights: ?[]const DeviceBuffer = null,
+
+    pub fn qatMatrices(self: *ResidentAdapterState, a: std.mem.Allocator, alpha: f32, names: [][]const u8) ![adapter_state.adapter_count]@import("qat_cuda.zig").Matrix {
+        var matrices: [adapter_state.adapter_count]@import("qat_cuda.zig").Matrix = undefined;
+        for (self.layout.descriptors, &matrices, names, 0..) |d, *matrix, *name, i| {
+            var buf: [256]u8 = undefined;
+            name.* = try a.dupe(u8, try d.writeBaseName(&buf));
+            const pair = try self.adapterSlice(i);
+            matrix.* = .{ .base = try self.compute.embeddingGemma2Bf16Weight(name.*), .cols = d.input_dim, .rows = d.output_dim, .rank = d.rank, .scale = alpha / @as(f32, @floatFromInt(d.rank)), .a = pair.a_master, .b = pair.b_master };
+        }
+        return matrices;
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,

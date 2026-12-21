@@ -264,7 +264,9 @@ pub const BertAutodiffCtx = struct {
             batch,
             seq_len,
             .{
-                .input_ids = input_ids,
+                // The harness uses [batch, seq]. BERT gathers word,
+                // position and token-type embeddings with flat indices.
+                .input_ids = try bld.reshape(input_ids, ml.graph.Shape.init(bld.graph.node(input_ids).output_shape.dtype, &.{total})),
                 .position_ids = position_ids,
                 .token_type_ids = token_type_ids,
                 .attn_bias = attn_bias,
@@ -302,7 +304,7 @@ pub const BertAutodiffCtx = struct {
         // Position IDs: [0, 1, ..., seq_len-1] repeated per batch item.
         const pos_ids = try graph_input_binder.BertPlaceholderPrep.buildPositionIds(allocator, batch, seq_len);
         defer allocator.free(pos_ids);
-        if (graph_input_binder.findParameterByName(graph, "__bert_position_ids")) |node_id| {
+        if (@import("graph_weight_bridge.zig").findParameterByName(graph, "__bert_position_ids")) |node_id| {
             const pos_f32 = try allocator.alloc(f32, total);
             defer allocator.free(pos_f32);
             for (pos_ids, 0..) |id, i| pos_f32[i] = @floatFromInt(id);
@@ -312,7 +314,7 @@ pub const BertAutodiffCtx = struct {
         }
 
         // Token type IDs: all zeros.
-        if (graph_input_binder.findParameterByName(graph, "__bert_token_type_ids")) |node_id| {
+        if (@import("graph_weight_bridge.zig").findParameterByName(graph, "__bert_token_type_ids")) |node_id| {
             const tt_f32 = try allocator.alloc(f32, total);
             defer allocator.free(tt_f32);
             @memset(tt_f32, 0);
@@ -324,7 +326,7 @@ pub const BertAutodiffCtx = struct {
         // Attention bias: derived from attention_mask via buildAttnBias.
         // Produces [batch * num_heads, seq_len, seq_len] with -1e9 at
         // padded positions and 0.0 at valid positions.
-        if (graph_input_binder.findParameterByName(graph, "__bert_attn_bias")) |node_id| {
+        if (@import("graph_weight_bridge.zig").findParameterByName(graph, "__bert_attn_bias")) |node_id| {
             const bias = try graph_input_binder.BertPlaceholderPrep.buildAttnBias(
                 allocator,
                 attention_mask,

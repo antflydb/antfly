@@ -57,6 +57,7 @@ pub const Options = struct {
     alpha: f32 = default_alpha,
     target_modules: []const []const u8,
     training_provenance_json: []const u8,
+    qat: ?@import("qat_codec.zig").Schedule = null,
 };
 
 pub const ExportReport = struct {
@@ -111,7 +112,7 @@ pub fn exportBundle(allocator: std.mem.Allocator, options: Options, adapters: []
     try writeAdapter(allocator, staging.path, options, adapters);
     const merged_path = try std.fs.path.join(allocator, &.{ staging.path, merged_file_name });
     defer allocator.free(merged_path);
-    const counts = try writeMergedCheckpoint(allocator, base_weight_path, merged_path, options.alpha / @as(f32, @floatFromInt(options.rank)), adapters);
+    const counts = try writeMergedCheckpoint(allocator, base_weight_path, merged_path, options.alpha / @as(f32, @floatFromInt(options.rank)), adapters, options.qat);
     const output_sha = try sha256FileHex(allocator, merged_path);
     defer allocator.free(output_sha);
     try writeIdentityFiles(allocator, staging.path, options, adapters, actual_base_sha, output_sha);
@@ -207,7 +208,7 @@ fn writeAdapter(allocator: std.mem.Allocator, staging: []const u8, options: Opti
     try writeFileSynced(allocator, staging, adapter_config_file_name, json.written());
 }
 
-fn writeMergedCheckpoint(allocator: std.mem.Allocator, base_path: []const u8, output_path: []const u8, scale: f32, adapters: []const AdapterTensor) !struct { merged: usize, copied: usize } {
+fn writeMergedCheckpoint(allocator: std.mem.Allocator, base_path: []const u8, output_path: []const u8, scale: f32, adapters: []const AdapterTensor, quantized: ?@import("qat_codec.zig").Schedule) !struct { merged: usize, copied: usize } {
     var reader = try safetensors.MMapReader.openFileAbsolute(allocator, base_path);
     defer reader.deinit();
     const names = try reader.header.tensorNames(allocator);
@@ -261,7 +262,9 @@ fn writeMergedCheckpoint(allocator: std.mem.Allocator, base_path: []const u8, ou
             const raw = tensorRaw(&reader, meta);
             const values = try allocator.alloc(u16, adapter.out_features * adapter.in_features);
             defer allocator.free(values);
-            for (values, 0..) |*slot, idx| {
+            if (quantized) |schedule| {
+                try @import("qat_bf16.zig").merge(schedule.format, values, raw, adapter.in_features, adapter.rank, scale, adapter.A, adapter.B);
+            } else for (values, 0..) |*slot, idx| {
                 const base_bits = std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little);
                 const base_value: f32 = @bitCast(@as(u32, base_bits) << 16);
                 const out = idx / adapter.in_features;

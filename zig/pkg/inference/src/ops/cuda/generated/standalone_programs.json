@@ -794,6 +794,26 @@
     "bf16": false
   },
   {
+    "family": "merged_lora_q8",
+    "file": "merged_lora_q8.ptx",
+    "entry": "antfly_merged_lora_bf16_q8_0",
+    "producer": "merged_lora_q8.cu",
+    "exports": [
+      "antfly_merged_lora_bf16_q8_0",
+      "antfly_merged_lora_bf16_q4_k"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
     "family": "adamw_f32",
     "file": "adamw_f32.ptx",
     "entry": "antfly_adamw_f32_fused_moments",

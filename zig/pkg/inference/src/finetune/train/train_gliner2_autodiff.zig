@@ -51,6 +51,7 @@
 //   --initial-adapter-checkpoint <path>
 //                                  Optional PEFT safetensors checkpoint used to seed LoRA weights
 //   --backend <name>              auto, cuda, metal, or native (default: auto)
+//   --qat-q8-0-start <updates>   Native Q8_0 simulation on all LoRA weights, zero dropout
 //   --lora-only-trainables       Freeze regular task-head params; train LoRA only
 //   --eval-every-epochs <n>      Evaluate every N epochs (default: 1 with --eval-data)
 //   --eval-batch-size <n>        Logical held-out batch size (default: 8)
@@ -84,6 +85,7 @@ const gliner2_bundle = inference.finetune.gliner2;
 const gliner2_autodiff = inference.finetune.gliner2_real_autodiff;
 const real_autodiff = inference.finetune.real_autodiff_trainer;
 const optimizers = ml.graph.optimizers;
+const qat_export = inference.finetune.gliner2_qat;
 const run_validation = inference.finetune.gliner2_run_validation;
 const deberta_arch = inference.architectures.deberta;
 const deberta_graph = inference.architectures.deberta_graph;
@@ -135,6 +137,8 @@ const Options = struct {
     compiled_required: bool = false,
     dump_span_parity: bool = false,
     dump_optimizer_parity: bool = false,
+    qat_format: qat_export.Format = .q8_0,
+    qat_start: ?u64 = null,
     lora_only_trainables: bool = false,
     deterministic: bool = false,
     report_to: ReportTo = .stdout,
@@ -222,6 +226,8 @@ pub fn main(init: std.process.Init) !void {
     var compiled_required: bool = false;
     var dump_span_parity: bool = false;
     var dump_optimizer_parity: bool = false;
+    var qat_format: qat_export.Format = .q8_0;
+    var qat_start: ?u64 = null;
     var lora_only_trainables: bool = false;
     var deterministic: bool = false;
     var report_to: ReportTo = .stdout;
@@ -349,6 +355,10 @@ pub fn main(init: std.process.Init) !void {
             dump_span_parity = true;
         } else if (std.mem.eql(u8, arg, "--dump-optimizer-parity")) {
             dump_optimizer_parity = true;
+        } else if (std.mem.eql(u8, arg, "--qat-q8-0-start") or std.mem.eql(u8, arg, "--qat-q4-k-start")) {
+            if (std.mem.eql(u8, arg, "--qat-q4-k-start")) qat_format = .q4_k;
+            if (qat_start != null) return error.InvalidQatSchedule;
+            qat_start = try std.fmt.parseUnsigned(u64, args.next() orelse return error.InvalidQatSchedule, 10);
         } else if (std.mem.eql(u8, arg, "--lora-only-trainables")) {
             lora_only_trainables = true;
         } else if (std.mem.eql(u8, arg, "--deterministic")) {
@@ -475,6 +485,8 @@ pub fn main(init: std.process.Init) !void {
         .compiled_required = compiled_required,
         .dump_span_parity = dump_span_parity,
         .dump_optimizer_parity = dump_optimizer_parity,
+        .qat_format = qat_format,
+        .qat_start = qat_start,
         .lora_only_trainables = lora_only_trainables,
         .deterministic = deterministic,
         .report_to = report_to,
@@ -1096,6 +1108,50 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
     }
 
     // ------------------------------------------------------------------
+    // Parse LoRA target patterns before sizing the simulated operands
+    // ------------------------------------------------------------------
+    var target_patterns = std.ArrayListUnmanaged([]const u8).empty;
+    defer target_patterns.deinit(allocator);
+    {
+        var iter = std.mem.tokenizeScalar(u8, opts.lora_targets, ',');
+        while (iter.next()) |tok| {
+            try target_patterns.append(allocator, std.mem.trim(u8, tok, " "));
+        }
+    }
+    const resolved_target_patterns = try gliner2_bundle.expandLoRATargetModules(allocator, target_patterns.items);
+    defer {
+        for (resolved_target_patterns) |item| allocator.free(item);
+        allocator.free(resolved_target_patterns);
+    }
+
+    var qat_binding_bytes: u64 = 0;
+    var qat_scratch_bytes: u64 = 0;
+    if (opts.qat_start != null) {
+        if (selected_backend != .native) return error.UnsupportedQatRecipe;
+        // Bound simultaneous FP32 operands from the loaded checkpoint. A
+        // projection matching overlapping suffixes is still bound only once.
+        var weights = native_ws.resident_weights.iterator();
+        while (weights.next()) |entry| {
+            const shape = entry.value_ptr.tensor.shape;
+            if (shape.len != 2) continue;
+            for (resolved_target_patterns) |pattern| {
+                if (std.mem.indexOf(u8, entry.key_ptr.*, pattern) == null) continue;
+                if (shape[0] <= 0 or shape[1] <= 0) return error.InvalidQatShape;
+                const rows: u64 = @intCast(shape[0]);
+                const cols: u64 = @intCast(shape[1]);
+                if (cols % opts.qat_format.width() != 0) return error.InvalidQatShape;
+                const matrix = try std.math.mul(u64, try std.math.mul(u64, rows, cols), @sizeOf(f32));
+                qat_binding_bytes = try std.math.add(u64, qat_binding_bytes, matrix);
+                const factors = saturatedProduct(&.{ saturatedSum(&.{ rows, cols }), opts.lora_rank, @sizeOf(f32) });
+                qat_scratch_bytes = @max(qat_scratch_bytes, saturatedSum(&.{ matrix, factors }));
+                break;
+            }
+        }
+        if (qat_binding_bytes == 0) return error.MissingQatParameter;
+        print("  QAT binding budget {d} bytes + {d} bytes scratch\n", .{ qat_binding_bytes, qat_scratch_bytes });
+    }
+
+    // ------------------------------------------------------------------
     // 6d. Memory pre-flight. The disentangled-attention intermediates scale
     // batch*S^2 and have previously hard-OOMed the whole machine (not just
     // this process) on 16GB hosts. Legacy frame-retained execution must budget
@@ -1112,7 +1168,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
         const est_max_spans: u64 = @as(u64, effective_seq_len) * @as(u64, @max(opts.max_span_width, 1));
         const est_entity_types: u64 = @intCast(@max(entity_types.len, 1));
         const preflight_batch_size: u64 = @intCast(effective_batch_size);
-        const est = estimateTrainingPeakBytes(
+        const graph_bytes = estimateTrainingPeakBytes(
             @intCast(deberta_config.vocab_size),
             @intCast(deberta_config.hidden_size),
             @intCast(deberta_config.intermediate_size),
@@ -1128,6 +1184,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
             structure_max_instances,
             max_schema_tasks,
         );
+        const est = try std.math.add(u64, graph_bytes, try std.math.add(u64, qat_binding_bytes, qat_scratch_bytes));
         estimated_peak_bytes = est;
         if (selected_backend == .cuda) {
             if (comptime build_options.enable_cuda) {
@@ -1182,23 +1239,6 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
                 print("warning: --allow-large-memory set; proceeding past the safe memory budget\n", .{});
             }
         }
-    }
-
-    // ------------------------------------------------------------------
-    // 7. Parse LoRA target patterns
-    // ------------------------------------------------------------------
-    var target_patterns = std.ArrayListUnmanaged([]const u8).empty;
-    defer target_patterns.deinit(allocator);
-    {
-        var iter = std.mem.tokenizeScalar(u8, opts.lora_targets, ',');
-        while (iter.next()) |tok| {
-            try target_patterns.append(allocator, std.mem.trim(u8, tok, " "));
-        }
-    }
-    const resolved_target_patterns = try gliner2_bundle.expandLoRATargetModules(allocator, target_patterns.items);
-    defer {
-        for (resolved_target_patterns) |item| allocator.free(item);
-        allocator.free(resolved_target_patterns);
     }
 
     // ------------------------------------------------------------------
@@ -1274,6 +1314,10 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
     const steps_per_epoch: usize = @intCast(plan.steps_per_epoch);
     const steps_per_epoch_u64: u64 = plan.steps_per_epoch;
     const target_optimizer_steps: u64 = plan.target_optimizer_steps;
+    if (opts.qat_start) |start| {
+        if (start >= target_optimizer_steps) return error.InvalidQatSchedule;
+        if (opts.lora_dropout != 0 or regular_trainable_params.len != 0) return error.UnsupportedQatRecipe;
+    }
     if (target_optimizer_steps > std.math.maxInt(u32)) return error.TooManyOptimizerSteps;
     const schedule_horizon_steps: u64 = plan.schedule_horizon_steps;
     const planned_epoch_count: u64 = plan.planned_epoch_count;
@@ -1385,6 +1429,10 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
         allocator,
         &cb,
         .{
+            .qat = if (opts.qat_start) |start| .{
+                .schedule = .{ .format = opts.qat_format, .start_step = start },
+                .max_binding_bytes = std.math.cast(usize, qat_binding_bytes) orelse return error.QatExceedsLayerBudget,
+            } else null,
             .lora = lora_config,
             .optimizer = .{ .weight_decay = opts.weight_decay },
             .lr_schedule = lr_schedule,
@@ -1539,6 +1587,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
             entity_types.len,
             if (opts.eval_data != null) opts.eval_every_epochs else 0,
             opts.early_stopping_threshold,
+            opts.qat_start,
         )
     else
         ResumeMetrics{};
@@ -1999,10 +2048,12 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
                 &trainer,
                 &gliner_ctx,
             );
-            new_best = try eval_state.observe(completed_epochs, eval_loss, opts.early_stopping_threshold);
+            new_best = try eval_state.observeStep(completed_epochs, eval_loss, opts.early_stopping_threshold, trainer.optimizerSteps(), opts.qat_start);
             try writeEvalMetric(metrics_writer, epoch_number, eval_loss, eval_examples.len, new_best, eval_state);
             early_stopped = eval_state.shouldStop(opts.early_stopping_patience);
-            print("  held-out eval -- loss={d:.6}  best={d:.6} (epoch {d}){s}\n", .{
+            if (eval_state.best_loss == null) {
+                print("  held-out warm-up loss={d:.6} (before QAT activation)\n", .{eval_loss});
+            } else print("  held-out eval -- loss={d:.6}  best={d:.6} (epoch {d}){s}\n", .{
                 eval_loss,
                 eval_state.best_loss.?,
                 eval_state.best_epoch,
@@ -2065,13 +2116,29 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
         try trainer.loadTrainingStateWeightsForExport(best_checkpoint_path.?, &training_state_fingerprint.?);
         print("  selected best checkpoint from epoch {d} for export\n", .{eval_state.best_epoch});
     }
+    const selected_step = if (eval_state.best_loss != null) eval_state.best_step else trainer.optimizerSteps();
+    if (opts.qat_start) |start| {
+        if (selected_step <= start) return error.NoActiveQatUpdates;
+        if (best_checkpoint_path) |path| {
+            const counters = try trainer.inspectTrainingState(path, &training_state_fingerprint.?);
+            if (counters.optimizer_steps != selected_step) return error.BestCheckpointDoesNotMatchResumeMetrics;
+        }
+    }
+    var bundle = if (opts.qat_start != null) try qat_export.Export.init(allocator, compat.testingIo(), opts.out_dir) else null;
+    defer if (bundle) |*b| b.stage.deinit();
+    var export_opts = opts;
+    if (bundle) |b| export_opts.out_dir = b.stage.path;
     try trainer.syncDeviceTrainablesToHost();
-    try trainer.saveAdapters(opts.out_dir);
+    try trainer.saveAdapters(export_opts.out_dir);
+    if (opts.qat_start) |start| {
+        try trainer.exportQatProjections(compat.testingIo(), export_opts.out_dir);
+        print("  {s} projection export after {d} active optimizer updates ({d} training bindings)\n", .{ opts.qat_format.dtype().name(), selected_step - start, trainer.qat_bindings });
+    }
     const autodiff_params = try collectAutodiffAdapterParams(allocator, &trainer);
     defer allocator.free(autodiff_params);
     var peft_export = try gliner2_bundle.exportAutodiffAdaptersAsPeftBundle(
         allocator,
-        opts.out_dir,
+        export_opts.out_dir,
         opts.model_dir,
         opts.lora_rank,
         opts.lora_alpha,
@@ -2084,11 +2151,11 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
     defer regular_params.deinit();
     var regular_export = try gliner2_bundle.exportAutodiffRegularParamsAsSafetensors(
         allocator,
-        opts.out_dir,
+        export_opts.out_dir,
         regular_params.params,
     );
     defer gliner2_bundle.freeAutodiffRegularParamExportSummary(allocator, &regular_export);
-    const adapter_bundle_fingerprint_sha256 = try gliner2AdapterBundleFingerprintAlloc(allocator, opts.out_dir);
+    const adapter_bundle_fingerprint_sha256 = try gliner2AdapterBundleFingerprintAlloc(allocator, export_opts.out_dir);
     defer allocator.free(adapter_bundle_fingerprint_sha256);
     const best_checkpoint_sha256 = if (eval_state.best_loss != null)
         (try sha256RegularFileAlloc(allocator, best_checkpoint_path.?)) orelse return error.BestCheckpointNotRegular
@@ -2099,7 +2166,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
     const final_avg = if (total_steps > 0) cumulative_loss / @as(f64, @floatFromInt(total_steps)) else 0.0;
     try writeTrainingManifest(
         allocator,
-        opts,
+        export_opts,
         backendLabel(selected_backend),
         train_data_sha256,
         eval_data_sha256,
@@ -2138,7 +2205,8 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
         },
         graph_cache_stats,
     );
-    print("\nLoRA adapters saved to {s}\n", .{opts.out_dir});
+    if (bundle) |*b| try b.publish(run_validation.metrics_file_name, &.{ best_checkpoint_relative_path, retained_resume_checkpoint_relative_path });
+    print("\nLoRA adapters saved to {s}\n", .{export_opts.out_dir});
 
     print("training complete -- {d} total steps, final avg loss={d:.6}\n", .{ total_steps, final_avg });
 }
@@ -2437,34 +2505,7 @@ fn writeEpochMetric(
     try writer.writeByte('\n');
 }
 
-const EvalSelectionState = struct {
-    best_loss: ?f64 = null,
-    best_epoch: u64 = 0,
-    bad_epochs: u32 = 0,
-    eval_count: u64 = 0,
-
-    fn observe(self: *EvalSelectionState, epoch: u64, loss: f64, threshold: f64) !bool {
-        if (!std.math.isFinite(loss) or !std.math.isFinite(threshold) or threshold < 0.0) return error.NonFiniteEvalLoss;
-        const previous_best = self.best_loss;
-        const is_best = previous_best == null or loss < previous_best.?;
-        const early_stopping_improved = previous_best == null or loss < previous_best.? - threshold;
-        if (is_best) {
-            self.best_loss = loss;
-            self.best_epoch = epoch;
-        }
-        if (early_stopping_improved) {
-            self.bad_epochs = 0;
-        } else {
-            self.bad_epochs = std.math.add(u32, self.bad_epochs, 1) catch std.math.maxInt(u32);
-        }
-        self.eval_count += 1;
-        return is_best;
-    }
-
-    fn shouldStop(self: EvalSelectionState, patience: u32) bool {
-        return patience > 0 and self.bad_epochs >= patience;
-    }
-};
+const EvalSelectionState = qat_export.EvalSelectionState;
 
 fn resumeStopsBeforeTraining(resumed: bool, state: EvalSelectionState, patience: u32) bool {
     return resumed and state.shouldStop(patience);
@@ -2559,6 +2600,7 @@ fn writeTrainingManifest(
     {
         return error.InconsistentBestCheckpointProvenance;
     }
+    const projection_digest = if (opts.qat_start != null) try qat_export.projectionDigest(compat.testingIo(), opts.out_dir) else null;
     const manifest_path = try std.fs.path.join(allocator, &.{ opts.out_dir, run_validation.manifest_file_name });
     defer allocator.free(manifest_path);
 
@@ -2595,6 +2637,13 @@ fn writeTrainingManifest(
         .early_stopping_threshold = opts.early_stopping_threshold,
         .early_stopped = early_stopped,
         .eval_count = eval_state.eval_count,
+        .qat = if (opts.qat_start) |start| .{
+            .format = @tagName(opts.qat_format),
+            .start_step = start,
+            .projection_sha256 = &projection_digest.?,
+            .selected_step = if (eval_state.best_loss != null) eval_state.best_step else optimizer_steps,
+            .active_updates = (if (eval_state.best_loss != null) eval_state.best_step else optimizer_steps) - start,
+        } else null,
         .best_eval_loss = eval_state.best_loss,
         .best_epoch = if (eval_state.best_loss != null) eval_state.best_epoch else null,
         .early_stopping_bad_epochs = eval_state.bad_epochs,
@@ -3093,6 +3142,10 @@ fn trainingStateFingerprint(
     }, .{}, &encoded.writer);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(encoded.written());
+    if (opts.qat_start) |start| {
+        hasher.update(if (opts.qat_format == .q8_0) "qat-q8_0-v1" else "qat-q4_k-v1");
+        hasher.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, start)));
+    }
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     return digest;
@@ -3829,6 +3882,7 @@ const ResumeMetricsParser = struct {
     entity_type_count: usize,
     eval_every_epochs: u32,
     early_stopping_threshold: f64,
+    qat_start: ?u64 = null,
     saw_eval_for_epoch: bool = false,
     eval_was_best: bool = false,
 
@@ -3932,7 +3986,7 @@ const ResumeMetricsParser = struct {
             {
                 return error.TrainingMetricsCheckpointMismatch;
             }
-            const improved = try self.result.eval_state.observe(epoch, eval_loss, self.early_stopping_threshold);
+            const improved = try self.result.eval_state.observeStep(epoch, eval_loss, self.early_stopping_threshold, self.result.max_optimizer_step, self.qat_start);
             if (improved != is_best_value.bool) return error.TrainingMetricsCheckpointMismatch;
             self.saw_eval_for_epoch = true;
             self.eval_was_best = improved;
@@ -3981,6 +4035,7 @@ fn inspectResumeMetrics(
     entity_type_count: usize,
     eval_every_epochs: u32,
     early_stopping_threshold: f64,
+    qat_start: ?u64,
 ) !ResumeMetrics {
     const io = compat.testingIo();
     var file = try std.Io.Dir.cwd().openFile(io, metrics_path, .{});
@@ -3989,6 +4044,7 @@ fn inspectResumeMetrics(
     defer allocator.free(reader_buffer);
     var reader = file.readerStreaming(io, reader_buffer);
     var parser = try ResumeMetricsParser.init(expected_steps, expected_optimizer_steps, expected_epochs, entity_type_count, eval_every_epochs, early_stopping_threshold);
+    parser.qat_start = qat_start;
     var cursor: u64 = 0;
     while (parser.result.epoch_count < expected_epochs) {
         const raw_line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
@@ -5489,6 +5545,8 @@ fn printUsage() void {
         \\  --lora-rank <n>           LoRA rank (default: 16)
         \\  --lora-alpha <f>          LoRA alpha scaling (default: 32)
         \\  --lora-dropout <f>        LoRA dropout probability (default: 0)
+        \\  --qat-q4-k-start <steps>   Q4_K with 256-aligned input widths (native, LoRA only, zero dropout)
+        \\  --qat-q8-0-start <steps>   Q8_0 after this many updates (native, LoRA only, zero dropout)
         \\  --lora-targets <csv>      Target module groups (default: encoder,span_rep,classifier,count_embed,count_pred)
         \\  --num-classes <n>         Entity classes incl. O tag (default: 5; total-loss derives this)
         \\  --entity-types <csv>      Entity label order seed for classes 1..N

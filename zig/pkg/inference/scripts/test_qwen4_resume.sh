@@ -18,7 +18,7 @@
 # supervised token count. Checkpoint after step three of five.
 set -euo pipefail
 if (( $# < 2 )); then
-    echo "usage: $0 MODEL DATASET [--eval-dataset FILE] [--feature-cache DIR] [--check-local]" >&2
+    echo "usage: $0 MODEL DATASET [--eval-dataset FILE] [--feature-cache DIR] [--check-local] [--qat-q8-0-start N]" >&2
     exit 1
 fi
 package=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,10 +31,12 @@ trap 'rm -rf -- "$root"' EXIT
 cache=$root/features
 check_local=false
 eval_args=()
+qat_args=()
 while (( $# )); do
     case $1 in
         --eval-dataset) eval_args=("$1" "$2"); shift 2 ;;
         --feature-cache) cache=$2; shift 2 ;;
+        --qat-q8-0-start) qat_args=("$1" "$2"); shift 2 ;;
         --check-local) check_local=true; shift ;;
         *) echo "unknown argument $1" >&2; exit 1 ;;
     esac
@@ -44,13 +46,16 @@ run_training() {
     shift
     bash "$package/scripts/test_cuda_ranks.sh" "$package/zig-out/bin/antfly-inference-qwen4-train-cuda" \
         train "$model" "$data" "$root/$name" --steps 5 --rank 4 --batch-size 6 --save-state \
-        "${eval_args[@]}" "$@"
+        "${eval_args[@]}" "${qat_args[@]}" "$@"
 }
 compare_runs() {
     local file
     for file in training_state.safetensors adapter_model.safetensors; do
         cmp "$root/full/$file" "$root/$1/$file"
     done
+    if (( ${#qat_args[@]} )); then
+        cmp "$root/full/qat/projections.gguf" "$root/$1/qat/projections.gguf"
+    fi
     local pattern='"(features_blake3|train_nll_after|eval_nll_after)"'
     grep -E "$pattern" "$root/full/result.json" > "$root/full.metrics"
     grep -E "$pattern" "$root/$1/result.json" > "$root/$1.metrics"
@@ -76,6 +81,12 @@ run_training resumed --feature-cache "$cache" --resume-state "$step"
 grep -q '"resumed_steps": 3' "$root/resumed/result.json"
 grep -q '"feature_cache_hit": true' "$root/resumed/result.json"
 compare_runs resumed
+if (( ${#qat_args[@]} )); then
+    saved_qat_args=("${qat_args[@]}")
+    qat_args=()
+    expect_failure missing-qat LoraTrainingStateConfigurationMismatch --resume-state "$step"
+    qat_args=("${saved_qat_args[@]}")
+fi
 expect_failure changed-seed LoraTrainingStateConfigurationMismatch --resume-state "$step" --seed 8
 # Flip one low bit of the first FP32 value after the SafeTensors header.
 cp "$step" "$root/damaged"

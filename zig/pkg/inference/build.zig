@@ -2053,6 +2053,11 @@ pub fn build(b: *std.Build) void {
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_audio_tests, .{ .dest_sub_path = "media-chunk-audio-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_planning_tests, .{ .dest_sub_path = "media-chunk-planning-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_sampling_tests, .{ .dest_sub_path = "media-chunk-sampling-tests" }).step);
+    const qat_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "QAT ", " integration: loss decreases over training steps" } });
+    const run_qat = b.addRunArtifact(qat_tests);
+    // CUDA availability and ANTFLY_REQUIRE_CUDA_TESTS can change between runs.
+    run_qat.has_side_effects = true;
+    b.step("test-qat", "Check native graph Q8_0 and Q4_K training, resume and projection exports").dependOn(&run_qat.step);
     // Shot-boundary detection and plan execution: geometry, windowing,
     // timeline and plan tests always run; ONNX parity, plan conformance and
     // accelerated-backend checks run when ANTFLY_TRANSNETV2_MODEL (or the

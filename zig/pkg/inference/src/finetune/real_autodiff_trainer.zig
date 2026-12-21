@@ -140,7 +140,15 @@ pub const ReduceDeviceGradsFn = *const fn (
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
+const qat_mod = @import("qat.zig");
+pub const GraphQat = struct {
+    schedule: qat_mod.GraphSchedule,
+    /// Cap the combined live frozen bindings. Scratch is one extra
+    /// projection plus the two rank factors. All injected weights participate.
+    max_binding_bytes: usize = 128 * 1024 * 1024,
+};
 pub const TrainerConfig = struct {
+    qat: ?GraphQat = null,
     /// LoRA injection config (target patterns + rank + alpha).
     lora: lora_mod.LoRAConfig,
     /// AdamW optimizer config for all LoRA parameters.
@@ -710,6 +718,7 @@ pub const RealAutodiffTrainer = struct {
     /// Registered prefixes must outlive the trainer (string literals).
     conditional_optimizer_families: [max_conditional_optimizer_families]ConditionalOptimizerFamily = undefined,
     conditional_optimizer_family_count: usize = 0,
+    qat_bindings: usize = 0,
     lora_params: std.ArrayListUnmanaged(ParamSlot) = .empty,
     /// Per-regular-parameter state for non-LoRA trainables such as task heads.
     regular_params: std.ArrayListUnmanaged(ParamSlot) = .empty,
@@ -848,6 +857,13 @@ pub const RealAutodiffTrainer = struct {
         compute_backend: *const ComputeBackend,
         config: TrainerConfig,
     ) !RealAutodiffTrainer {
+        if (config.qat) |q| {
+            if (config.lora.sharing != .by_weight or config.lora.dropout != 0 or config.lora.rank == 0 or
+                !(config.lora.alpha > 0) or !std.math.isFinite(config.lora.alpha) or config.regular_trainable_params.len != 0 or
+                compute_backend.kind() != .native or config.execution_engine != .interpreter or
+                (q.schedule.mode == .ptq and q.schedule.start_step != 0) or q.max_binding_bytes == 0)
+                return error.UnsupportedQatRecipe;
+        }
         return .{
             .allocator = allocator,
             .compute_backend = compute_backend,
@@ -1097,6 +1113,72 @@ pub const RealAutodiffTrainer = struct {
         return self.runStep(input, .eval);
     }
 
+    /// Resolve from the injected graph rather than guessing a family's
+    /// projection names. Borrow the names until the next graph swap.
+    fn qatTargets(self: *RealAutodiffTrainer, a: std.mem.Allocator) ![]qat_mod.Projection {
+        const policy = self.config.qat orelse return error.MissingQatConfig;
+        const gs = if (self.graph_state) |*state| state else return error.GraphNotBuilt;
+        const adapters = gs.lora_adapter.adapterNames();
+        if (adapters.len == 0 or self.lora_params.items.len != 2 * adapters.len) return error.MissingQatParameter;
+        const result = try a.alloc(qat_mod.Projection, adapters.len);
+        errdefer a.free(result);
+        var total: usize = 0;
+        for (adapters, result, 0..) |adapter, *target, i| {
+            const left = self.lora_params.items[2 * i];
+            const right = self.lora_params.items[2 * i + 1];
+            if (!std.mem.eql(u8, left.name, adapter.lora_a_name) or !std.mem.eql(u8, right.name, adapter.lora_b_name)) return error.GraphTrainableSetMismatch;
+            const id = findParameterByName(&gs.graph, adapter.base_name) orelse return error.MissingQatParameter;
+            const s = gs.graph.node(id).output_shape;
+            if (s.rank() != 2 or s.dim(0) <= 0 or s.dim(1) <= 0 or @mod(s.dim(1), @as(i64, @intCast(policy.schedule.format.width()))) != 0 or
+                left.dims.len != 2 or right.dims.len != 2 or left.dims[1] != s.dim(1) or right.dims[0] != s.dim(0)) return error.InvalidQatShape;
+            target.* = .{ .name = adapter.base_name, .rows = @intCast(s.dim(0)), .cols = @intCast(s.dim(1)), .rank = self.config.lora.rank, .alpha = self.config.lora.alpha };
+            const elems = try std.math.mul(usize, target.rows, target.cols);
+            total = try std.math.add(usize, total, try std.math.mul(usize, elems, 4));
+            if (total > policy.max_binding_bytes) return error.QatExceedsLayerBudget;
+        }
+        return result;
+    }
+
+    /// Export a projection-only GGUF. Dense master factors remain untouched.
+    pub fn exportQatProjections(self: *RealAutodiffTrainer, io: std.Io, root: []const u8) !void {
+        const overlay = @import("qat_codec.zig").Overlay;
+        const q = self.config.qat orelse return error.MissingQatConfig;
+        try q.schedule.check(self.optimizerSteps());
+        if (self.accum_count != 0) return error.CheckpointDuringGradientAccumulation;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const targets = try self.qatTargets(a);
+        const matrices = try a.alloc(overlay.Matrix, targets.len);
+        for (targets, matrices) |p, *matrix| matrix.* = .{ .name = p.name, .rows = p.rows, .cols = p.cols, .format = q.schedule.format };
+        const dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+        defer dir.close(io);
+        const out = try overlay.create(a, io, dir, matrices);
+        defer out.file.close(io);
+        for (targets, 0..) |p, i| {
+            const base = try self.compute_backend.acquireWeight(p.name);
+            defer self.compute_backend.free(base);
+            const w = try self.compute_backend.toFloat32(base, self.allocator);
+            defer self.allocator.free(w);
+            const codes = try self.allocator.alloc(u8, try q.schedule.format.encodedLen(w.len));
+            defer self.allocator.free(codes);
+            try p.simulateFormat(q.schedule.format, w, self.lora_params.items[i * 2].weights, self.lora_params.items[i * 2 + 1].weights, codes, false);
+            try out.file.writePositionalAll(io, codes, out.offsets.get(p.name).?);
+        }
+    }
+
+    fn qatIdentity(self: *RealAutodiffTrainer) ![32]f32 {
+        const targets = try self.qatTargets(self.allocator);
+        defer self.allocator.free(targets);
+        const data = try std.json.Stringify.valueAlloc(self.allocator, .{ .version = 1, .targets = targets, .schedule = self.config.qat.?.schedule, .accumulation = self.config.grad_accum_steps }, .{});
+        defer self.allocator.free(data);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+        var values: [32]f32 = undefined;
+        for (digest, &values) |d, *v| v.* = @floatFromInt(d);
+        return values;
+    }
+
     pub fn optimizerSteps(self: *const RealAutodiffTrainer) u64 {
         return self.optimizer_step_count;
     }
@@ -1178,6 +1260,11 @@ pub const RealAutodiffTrainer = struct {
             .data = &counters,
             .shape = &.{counters.len},
         });
+        var qat_identity: [32]f32 = undefined;
+        if (self.config.qat != null) {
+            qat_identity = try self.qatIdentity();
+            try tensors.append(self.allocator, .{ .name = "__qat_identity", .data = &qat_identity, .shape = &.{32} });
+        }
         var fingerprint_values: [32]f32 = undefined;
         if (run_fingerprint) |fingerprint| {
             for (fingerprint, 0..) |byte, idx| fingerprint_values[idx] = @floatFromInt(byte);
@@ -1251,6 +1338,7 @@ pub const RealAutodiffTrainer = struct {
         if (restored.optimizer_steps > std.math.maxInt(u32)) return error.CheckpointStepOverflow;
         if (expected_run_fingerprint) |expected| try validateTrainingStateFingerprint(reader, expected);
 
+        try self.validateQatIdentity(reader);
         try self.loadTrainingStateSlots(reader, self.lora_params.items, restored.optimizer_steps);
         try self.loadTrainingStateSlots(reader, self.regular_params.items, restored.optimizer_steps);
         self.step_count = restored.micro_batch_steps;
@@ -1260,6 +1348,15 @@ pub const RealAutodiffTrainer = struct {
     }
 
     /// Validate a recoverable checkpoint without mutating trainer state.
+    fn validateQatIdentity(self: *RealAutodiffTrainer, reader: *safetensors.MMapReader) !void {
+        if (reader.header.tensors.contains("__qat_identity") != (self.config.qat != null)) return error.TrainingStateFingerprintMismatch;
+        if (self.config.qat != null) {
+            var saved = try reader.readTensor("__qat_identity");
+            defer saved.deinit();
+            if (saved.dtype != .f32 or !std.mem.eql(f32, saved.asFloat32(), &try self.qatIdentity())) return error.TrainingStateFingerprintMismatch;
+        }
+    }
+
     pub fn inspectTrainingState(
         self: *RealAutodiffTrainer,
         path: []const u8,
@@ -1275,6 +1372,7 @@ pub const RealAutodiffTrainer = struct {
         const counters = try decodeTrainingStateCounters(counter_tensor.asFloat32());
         if (counters.optimizer_steps > counters.micro_batch_steps) return error.InvalidTrainingStateCounters;
         if (expected_run_fingerprint) |expected| try validateTrainingStateFingerprint(&reader, expected);
+        try self.validateQatIdentity(&reader);
         return counters;
     }
 
@@ -1586,6 +1684,17 @@ pub const RealAutodiffTrainer = struct {
         if (input.bind_arch_inputs) |bind_fn| {
             if (!use_cached_runtime_inputs or self.hasUnboundRuntimePlaceholders(&gs.graph, &rt)) {
                 try bind_fn(input.ctx, self.compute_backend, self.allocator, &gs.graph, &rt, input.batch, input.seq_len, input.attention_mask);
+            }
+        }
+        // This is independent of architecture binding and its input cache.
+        // Only the master factors enter Adam. Evaluation models deployment
+        // for both QAT and the ordinary PTQ control.
+        if (self.config.qat) |q| {
+            const targets = try self.qatTargets(self.allocator);
+            defer self.allocator.free(targets);
+            if (mode == .eval or q.schedule.active(self.optimizerSteps())) {
+                try qat_mod.bind(q.schedule.format, targets, self.compute_backend, self.allocator, &gs.graph, &rt);
+                if (mode == .train) self.qat_bindings += targets.len;
             }
         }
         const runtime_transfer_after = self.compute_backend.trainingRuntimeStats();
@@ -3286,7 +3395,7 @@ fn nsToMs(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
 }
 
-fn currentResidentBytes() usize {
+pub fn currentResidentBytes() usize {
     const usage = std.posix.getrusage(std.posix.rusage.SELF);
     if (usage.maxrss <= 0) return 0;
     const maxrss: usize = @intCast(usage.maxrss);
@@ -4187,5 +4296,30 @@ test "RealAutodiffTrainer: device AdamW batch skips absent optimizer families an
             host_state.param_states.get(name).?.step_count,
             findTestParamSlot(&trainer, name).?.adam_step_count,
         );
+    }
+}
+
+/// Shared integration assertion for the tiny native model fixtures.
+pub fn checkQatExport(trainer: *RealAutodiffTrainer) !void {
+    const gguf = @import("../gguf/root.zig");
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const a = std.testing.allocator;
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    try trainer.exportQatProjections(std.testing.io, path);
+    const bytes = try dir.dir.readFileAlloc(std.testing.io, @import("qat_codec.zig").Overlay.path, a, .limited(64 * 1024 * 1024));
+    defer a.free(bytes);
+    var file = try gguf.format.parse(a, bytes);
+    defer file.deinit(a);
+    try gguf.format.validateTensorDataRanges(&file, bytes.len);
+    const targets = try trainer.qatTargets(a);
+    defer a.free(targets);
+    try std.testing.expect(targets.len > 0);
+    try std.testing.expectEqual(targets.len, file.tensors.len);
+    for (targets, file.tensors) |p, t| {
+        try std.testing.expectEqualStrings(p.name, t.name);
+        try std.testing.expectEqualStrings(trainer.config.qat.?.schedule.format.dtype().name(), t.tensor_type.name());
+        try std.testing.expectEqualSlices(u64, &.{ p.cols, p.rows }, t.dimensions);
     }
 }

@@ -18,6 +18,7 @@ const std = @import("std");
 const parallel = @import("ops/cuda/data_parallel.zig");
 const features_store = @import("finetune/qwen4_feature_store.zig");
 const state = @import("finetune/cuda_lora_state.zig");
+const qat = @import("finetune/qat_head_cuda.zig");
 const head = @import("finetune/qwen4_head.zig");
 const training = @import("finetune/frozen_head_lora_cuda.zig");
 const checkpoint = @import("finetune/cuda_lora_checkpoint.zig");
@@ -42,6 +43,7 @@ const Options = struct {
     batch_size: u32 = 16,
     learning_rate: f64 = 0.001,
     seed: u64 = 7,
+    quantization: ?qat.Schedule = null,
 
     fn parse(args: []const [:0]const u8) !Options {
         var opts: Options = .{};
@@ -53,10 +55,18 @@ const Options = struct {
                 opts.save_state = true;
                 continue;
             }
+            if (std.mem.eql(u8, flag, "--ptq-q8-0") or std.mem.eql(u8, flag, "--ptq-q4-k")) {
+                if (opts.quantization != null) return error.InvalidArguments;
+                opts.quantization = .{ .format = if (std.mem.eql(u8, flag, "--ptq-q8-0")) .q8_0 else .q4_k, .mode = .ptq };
+                continue;
+            }
             if (i == args.len) return error.InvalidArguments;
             const value = args[i];
             i += 1;
-            if (std.mem.eql(u8, flag, "--eval-dataset")) {
+            if (std.mem.eql(u8, flag, "--qat-q8-0-start") or std.mem.eql(u8, flag, "--qat-q4-k-start")) {
+                if (opts.quantization != null) return error.InvalidArguments;
+                opts.quantization = .{ .format = if (std.mem.eql(u8, flag, "--qat-q8-0-start")) .q8_0 else .q4_k, .start_step = try std.fmt.parseInt(u32, value, 10) };
+            } else if (std.mem.eql(u8, flag, "--eval-dataset")) {
                 opts.eval = value;
             } else if (std.mem.eql(u8, flag, "--feature-cache")) {
                 opts.cache = value;
@@ -81,6 +91,7 @@ const Options = struct {
         }
         if (opts.rank == 0 or opts.rank > width or opts.steps == 0 or opts.steps > 16777216 or opts.batch_size == 0 or !training.validLearningRate(opts.learning_rate)) return error.InvalidArguments;
         if (opts.cache != null and opts.storage == .local) return error.FeatureCacheRequiresSharedStorage;
+        if (opts.quantization) |q| try q.check(opts.steps);
         return opts;
     }
 };
@@ -282,6 +293,9 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
         try g.agree(&ctx, state.finish(restored));
         if (completed > 0) try trainer.verifyState();
     }
+    var quantized = if (opts.quantization != null) try qat.Head.init(a, &trainer, opts.quantization.?) else null;
+    defer if (quantized) |*q| q.deinit(a, &trainer);
+    if (quantized) |*q| try q.bind(&trainer, true);
     const before = if (world.rank == 0) try batches.evaluate(&trainer, data) else 0;
     const eval_before = if (eval) |d| try batches.evaluate(&trainer, d) else null;
     var rng = std.Random.DefaultPrng.init(opts.seed);
@@ -303,6 +317,7 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
         var shard = data;
         shard.order = data.order[local.start..local.end];
         const batch = try batches.gather(&ctx, shard, 0);
+        if (quantized) |*q| try q.bind(&trainer, opts.quantization.?.active(step - 1));
         const result = try trainer.train(batch, @intCast(step), opts.learning_rate);
         const loss = if (trainer.group) |g| try g.meanLoss(&ctx, result.loss) else result.loss;
         if (world.rank == 0) std.debug.print("step={} tokens={} nll={d} grad_norm={d}\n", .{ step, end - first, loss, result.gradient_norm });
@@ -321,9 +336,15 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
     try trainer.verifyState();
     if (world.rank != 0) return;
     try checkpoint.saveAndVerify(a, io, stage, model, &trainer, null);
+    if (quantized) |*q| {
+        try q.bind(&trainer, true);
+        try q.save(a, io, stage, &trainer);
+    }
     const save = opts.save_state or opts.checkpoint_every > 0;
     if (save) try state.save(a, io, stage, &ctx, state.headSlots(&trainer), opts.steps, identity);
     try checkpoint.writeResult(a, io, stage, .{
+        .qat = opts.quantization,
+        .qat_updates = if (opts.quantization) |q| q.count(opts.steps) else 0,
         .steps = opts.steps,
         .world_size = world.size,
         .resumed_steps = completed,
@@ -349,6 +370,11 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
 fn trainingDigest(opts: Options, world: parallel.World, inputs: state.Digest, train_hash: state.Digest) state.Digest {
     var hash = state.Hasher.init(.{});
     hash.update("qwen4-head-adamw-inplace-shuffle-v1");
+    if (opts.quantization) |q| {
+        hash.update(if (q.format == .q8_0) "qwen4-output-q8_0-v1" else "qwen4-output-q4_k-v1");
+        hash.update(@tagName(q.mode));
+        state.hashInt(&hash, u64, q.start_step);
+    }
     hash.update(&inputs);
     hash.update(&train_hash);
     world.bind(&hash);
@@ -363,7 +389,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 5 and std.mem.eql(u8, args[1], "train")) return train(init, args[2], args[3], args[4], try Options.parse(args[5..]));
     if (args.len == 5 and std.mem.eql(u8, args[1], "merge")) return @import("finetune/lora_merge.zig").runCuda(init.io, args[2], args[3], args[4], .qwen4);
-    std.debug.print("usage: {s} merge MODEL ADAPTER OUTPUT_DIR\n       {s} train MODEL DATASET.jsonl OUTPUT [--eval-dataset FILE] [--feature-storage shared|local] [--feature-cache DIR] [--save-state] [--checkpoint-every N] [--resume-state FILE] [--rank N] [--steps N] [--batch-size N] [--learning-rate RATE] [--seed N]\n", .{ args[0], args[0] });
+    std.debug.print("usage: {s} merge MODEL ADAPTER OUTPUT_DIR\n       {s} train MODEL DATASET.jsonl OUTPUT [--eval-dataset FILE] [--feature-storage shared|local] [--feature-cache DIR] [--save-state] [--qat-q8-0-start N | --ptq-q8-0 | --qat-q4-k-start N | --ptq-q4-k] [--checkpoint-every N] [--resume-state FILE] [--rank N] [--steps N] [--batch-size N] [--learning-rate RATE] [--seed N]\n", .{ args[0], args[0] });
     if (args.len != 2 or !std.mem.eql(u8, args[1], "--help")) return error.InvalidArguments;
 }
 
