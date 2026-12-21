@@ -1466,6 +1466,19 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
 
     if measure:
         resource_samples.append(hourly_resources(api._server, "retired"))
+        if qualified and mode == "distributed" and rounds >= 1200:
+            # Include idle maintenance in the same high-water bounds. RSS
+            # alone cannot distinguish allocator reuse from pinned readers.
+            for seconds in range(10, 61, 10):
+                time.sleep(10)
+                resource_samples.append(
+                    hourly_resources(api._server, f"idle-{seconds}")
+                )
+            resumed = {}
+            outcome = read(api.s, restrict=True, minimum=final_cut, proof=resumed)
+            assert outcome == ("materialized_temporal",), outcome
+            assert same_versions(resumed, final_cut), (resumed, final_cut)
+            resource_samples.append(hourly_resources(api._server, "resumed"))
         check_hourly_resources(resource_samples)
 
     # Preserve every failed request, but collect retirement and high-water

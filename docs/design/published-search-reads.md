@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Raft runs 1014 and 1018 returned 5,046 exact reads across 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Runs 1014 and 1018 passed both internal and public deadline gates after the committed membership read fix. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | All 624 decisions retired per run. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Runs 1043–1045 at `c443aaeb2c` returned 7,361 exact reads across 2,400 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Runs 1043–1045 passed both internal and public deadline gates after the committed membership read fix. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | All 2,472 decisions retired across runs 1043–1045. Up to ten commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -135,7 +135,7 @@ resource sampling and decision retirement. All 2,567 reads were exact
 in 593.678 s (4.32/s). Materialized p99 was 1,647 ms for 2,463 reads,
 90 forced scans reached 10,925 ms and 14 natural fallbacks reached
 4,090 ms. Read p99 overall was 6,923 ms and batch p99 was 1,897 ms.
-Up to ten commits overlapped a scan. All 624 decisions retired. Combined
+Up to nine commits overlapped a scan on the combined candidate. All 624 decisions retired. Combined
 RSS peaked at 2,013,744 KiB and finished at 1,245,216 KiB. Allocated
 disk peaked at 518,952 KiB and metadata WAL size fell four times.
 
@@ -673,6 +673,67 @@ Implementation and qualification are tracked separately.
   pending reservation or false summary remained, reopened the victim and
   committed the original entry on redelivery. All 137 storage, four local
   and 14 mounted QuePaxa tests passed without skips or leaks.
+- [x] Build 1030 at `e4c0ae6439` passed 137 steps. Run 1031 repeated
+  the 120,000 row workload with 16 shards and 600 replacements. All
+  3,595 reads matched, internal waits were empty and 624 decisions
+  retired. Up to ten commits overlapped one scan. Materialized p99 was
+  1,763 ms (3,468 reads), forced p99 14,915 ms (127 reads) and batch p99
+  3,816 ms. Peak combined RSS was 1,257,792 KiB, ending at 463,072 KiB.
+  Peak disk use was 482,884 KiB. Compilation of a separate library test
+  overlapped part of this run. Do not infer isolated latency from it.
+- [x] One 300 ms turn in 1031 spent 299 ms collecting a result. Run
+  1032 independently reproduced a driver wait when the worker's wake
+  callback was parked. This does not identify the cause of that turn.
+  At `a24527d223` the worker copies the host proxy before publishing
+  completion and stops accessing the slot at publication. Collection
+  consumes the result without waiting for notification. Pool shutdown
+  joins notifications before host teardown. Run 1033 passed all 435 Raft
+  tests including sibling progress with the first notification parked.
+- [ ] Build 1034 passed 137 steps at `a24527d223`. Runs 1035 and
+  1036 failed on initial disk admission. Neither qualifies concurrent
+  reads. In 1036 a background read also timed out at applied index 75.
+  Commit 76 repeatedly deferred at the same serialized writer gate held
+  for 7,076 ms by projection work. It subsequently committed. Keep the
+  disk floor and read deadlines unchanged.
+- [ ] Run 1037 started with 33 GiB free. Three readers failed fence
+  acquisition on one shard at batch 418 (HTTP 504). The other 3,542
+  reads were exact and all 624 decisions retired. Internal wait counters
+  were empty. No causal attribution to the 1036 commit delay.
+- [x] At `c443aaeb2c` ordinary timeline resolution classifies final
+  physical inserts and deletes. Only primary, identity, replay, transaction
+  and document watermark families qualify. Unknown effects, callback
+  participants and graph evidence keep exclusive ownership. Projection
+  batches with missing document values also take both domains. Other
+  projections pin identity lookups in a native transaction and restrict
+  writes to their own accounting families. Publication is still atomic.
+  Run 1038 passed eight statement cases with a parked projection, mixed
+  key rejection and durable resolution. Runs 1039 and 1040 exposed a
+  missing identity lookup in the initial guard. Run 1041 passed all 52
+  replay cases plus one local check after pinning identity. Build 1042
+  passed all 137 steps with the combined changes.
+- [x] Runs 1043 and 1044 at `c443aaeb2c` passed the traced 16-shard
+  workload with 120,000 rows, 600 replacements each and unchanged
+  deadlines. Both had zero failed requests, incorrect buckets, mixed
+  versions and internal waits. Each retired 624 decisions with none
+  pending and up to nine commits during a scan. Run 1043 returned
+  1,700 reads with materialized, forced scan and batch p99 of 1,479,
+  5,816 and 1,356 ms. Peak combined RSS was 2,025,408 KiB at retirement,
+  with disk peaking at 447,736 KiB. Run 1044 returned 2,066 reads with
+  p99 of 1,510, 5,821 and 1,606 ms respectively. Peak combined RSS was
+  1,735,488 KiB and disk peaked at 472,284 KiB. These runs do not
+  conclusively attribute the earlier admission timeouts.
+- [x] Run 1045 doubled the workload to 1,200 replacements in one
+  process with the same binary and deadlines. All 3,595 reads matched.
+  No public errors or internal waits. All 1,224 decisions retired.
+  Materialized p99 was 1,712 ms (3,379 reads), forced scan p99 5,534 ms
+  (216 reads), batch p99 1,426 ms. Ten commits overlapped a scan.
+  Combined RSS peaked at 2,113,632 KiB, fell to 607,680 KiB at retirement
+  and 337,696 KiB after 60 seconds idle. The resumed materialized query
+  met the original revision floor with unchanged shard document versions.
+  Peak combined disk use was 644,320 KiB with nine metadata WAL drops.
+  Process RSS measures neither precise reader ownership nor leaked bytes.
+  These are local Raft results. They do not qualify distributed QuePaxa,
+  v0.3.x or production.
 - [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
@@ -948,7 +1009,7 @@ isolation under a blocked apply.
   were exact in 606.003 measured seconds (3.90/s), with no public
   failures. Materialized p99 was 1.746 s (2,273), forced scan maximum
   11.083 s (87), natural fallback maximum 3.121 s (6), overall read p99
-  7.889 s and batch p99 1.889 s. Up to ten commits overlapped a scan.
+  7.889 s and batch p99 1.889 s. Up to nine commits overlapped a scan on the combined candidate.
   All 624 decisions retired. Peak combined RSS was 1,731,536 KiB, final
   1,638,688 KiB. Allocated disk peaked at 480,504 KiB. Metadata WAL
   shrank five times. Seven internal ReadIndex timeouts (four busy Raft
@@ -992,7 +1053,7 @@ isolation under a blocked apply.
   measured workload. All 2,627 reads were exact (2,525 materialized,
   95 forced scans and seven natural fallbacks). No public request failed.
   Read p99 was 7.499 s overall and 1.760 s materialized, forced scan max
-  10.356 s, batch p99 2.419 s. Up to ten commits overlapped a scan.
+  10.356 s, batch p99 2.419 s. Up to nine commits overlapped a scan on the combined candidate.
   All 624 decisions retired with none pending. Combined RSS peaked at
   1,936,304 KiB and finished at 1,616,720 KiB. During seed, commit apply
   at index 221 took 9.651 s during a 9.652 s Raft turn with no
