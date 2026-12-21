@@ -15860,7 +15860,7 @@ pub const DB = struct {
         defer alloc.free(key);
         const raw = (try self.core.getStoreValue(alloc, key)) orelse return null;
         defer alloc.free(raw);
-        const target = try intent.generation(raw);
+        const target = try intent.extractionGeneration(raw);
         const matches_config = blk: {
             self.core.index_manager.catalog_mutex.lockShared();
             defer self.core.index_manager.catalog_mutex.unlockShared();
@@ -16149,7 +16149,7 @@ pub const DB = struct {
         selection: execution_resources.ExtractionSelection,
         sequence_out: ?*u64,
     ) !bool {
-        const only_incomplete = selection == .incomplete or selection == .needs_review;
+        const only_incomplete = selection == .incomplete or selection == .needs_review or selection == .page_digests;
         const source_alias = try self.resolutionSourceAlloc(alloc, requested_name);
         defer if (source_alias) |source| alloc.free(source);
         const artifact_name = source_alias orelse requested_name;
@@ -25360,6 +25360,23 @@ pub const DB = struct {
             defer producer.deinit(alloc);
             if (producer.type != .document_extraction) return error.InvalidArgument;
         }
+        // Older replicas interpret an unknown selective receipt as
+        // incomplete-only work. Fence the whole group before acceptance.
+        if (req.selection == .page_digests and try self.maintenanceRequiresOrderedApply()) {
+            const inventory = @import("artifact_inventory.zig");
+            const floor = inventory.content_aware_ocr_protocol;
+            var desired = try self.artifactInventoryDesired(alloc, floor);
+            defer desired.command.catalogs.deinit(alloc);
+            if (!desired.activatable or desired.command.binding.effect_protocol < floor) {
+                const dispatcher = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactPublicationPending;
+                if (desired.command.binding.effect_protocol >= floor) {
+                    const proposal = try @import("artifact_catalog_proposal.zig").encode(alloc, desired.command);
+                    defer alloc.free(proposal);
+                    try dispatcher.submit(desired.command.namespace, proposal);
+                }
+                return error.ArtifactPublicationPending;
+            }
+        }
         var effective_req = req;
         if (req.shard_cursors.len > 0) {
             if (req.shard_cursors.len != 1) return error.InvalidArgument;
@@ -25404,7 +25421,7 @@ pub const DB = struct {
         if (effective_req.selection == .preview_review) result.review_preview = .{};
         for (scanned.hashes[0..process_len]) |doc| {
             result.scanned += 1;
-            if (review) {
+            if (review or effective_req.selection == .page_digests) {
                 const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
                 defer alloc.free(key);
                 const manifest = (try self.core.getStoreValue(alloc, key)) orelse {
@@ -25421,19 +25438,27 @@ pub const DB = struct {
                         continue;
                     },
                 };
-                const selected = published.quality.selected(review_mask);
-                if (selected == 0 or !published.complete() or published.pdf_sha256 == null or published.review_pages == 0 or (published.retained_ocr orelse 0) < published.review_pages) {
-                    if (result.review_preview) |*preview| if (!published.quality_known) {
-                        preview.unknown_documents += 1;
-                    };
-                    result.skipped += 1;
-                    continue;
-                }
-                if (result.review_preview) |*preview| {
-                    preview.documents += 1;
-                    preview.pages += selected;
-                    preview.reused_ocr_pages += @intCast(published.retained_ocr.? - selected);
-                    continue;
+                if (effective_req.selection == .page_digests) {
+                    if (!published.canRepairDigests()) {
+                        result.failed += 1;
+                        try appendArtifactReprocessFailure(alloc, &failures, doc.id, error.OcrResumeRequiresFullReprocess);
+                        continue;
+                    }
+                } else {
+                    const selected = published.quality.selected(review_mask);
+                    if (selected == 0 or !published.complete() or published.pdf_sha256 == null or published.review_pages == 0 or (published.retained_ocr orelse 0) < published.review_pages) {
+                        if (result.review_preview) |*preview| if (!published.quality_known) {
+                            preview.unknown_documents += 1;
+                        };
+                        result.skipped += 1;
+                        continue;
+                    }
+                    if (result.review_preview) |*preview| {
+                        preview.documents += 1;
+                        preview.pages += selected;
+                        preview.reused_ocr_pages += @intCast(published.retained_ocr.? - selected);
+                        continue;
+                    }
                 }
             }
             if (effective_req.selection == .incomplete) {
@@ -25457,7 +25482,7 @@ pub const DB = struct {
                     }
                 }
             }
-            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else .all, null) catch |err| switch (err) {
+            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else if (effective_req.selection == .page_digests) .page_digests else .all, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     result.failed += 1;

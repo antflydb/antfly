@@ -43,6 +43,20 @@ fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
         error.ReadRequestFailed;
 }
 
+// A transport deadline carries no evidence of model execution. Owners
+// still check the inherited cancellation/deadline when the call unwinds.
+fn readTransportError(err: anyerror) anyerror {
+    return switch (err) {
+        error.Timeout, error.ConnectionTimedOut, error.DeadlineExceeded => error.ReadRequestTimeout,
+        else => err,
+    };
+}
+test "remote read transport preserves cancellation and classifies unknown deadlines" {
+    try std.testing.expectEqual(error.Canceled, readTransportError(error.Canceled));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readTransportError(error.Timeout));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(std.testing.allocator, null, 408, false, ""));
+}
+
 fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, capability_stale: bool, body: []const u8) anyerror {
     return readClassifiedHttpError(alloc, status, capability_stale, body, document_failure.capacityReason(alloc, status, body, retry_after_ms));
 }
@@ -56,6 +70,7 @@ fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool
             }
         }
     }
+    if (document_failure.readTimeout(alloc, status, body)) |err| return err;
     if (status == 413) return error.ReaderRequestTooLarge;
     if (status == 401 or status == 403) return error.InferenceEndpointAccessDenied;
     return readHttpStatusError(status, capability_stale);
@@ -79,7 +94,7 @@ fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.I
 fn reportReaderResponseError(response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64, cause: anyerror, capacity: ?document_failure.CapacityReason, body_delay: ?u64) anyerror {
     var delay = body_delay;
     recordAdmissionRetryAfter(response, io, &delay);
-    if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited) {
+    if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited or cause == error.ReadModelLoadTimeout) {
         if (retry_after_ms) |out| if (delay) |ms| {
             out.* = @max(out.* orelse 0, ms);
         };
@@ -124,6 +139,11 @@ test "reader preserves native OCR truncation across HTTP without accepting arbit
 }
 
 test "reader classifies retryable HTTP statuses" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(error.ReadExecutionTimeout, readAntflyHttpError(a, null, 504, false,
+        \\{"error":"INFERENCE_TIMEOUT","phase":"executing","retryable":true}
+    ));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(a, null, 504, false, "gateway"));
     try std.testing.expect(readHttpStatusError(429, false) == error.InferenceUpstreamRateLimited);
     try std.testing.expect(readHttpStatusError(503, false) == error.ReadTransientFailure);
     try std.testing.expect(readHttpStatusError(400, false) == error.ReadRequestFailed);
@@ -980,7 +1000,7 @@ const AntflyReaderState = struct {
             }
             const wire_timer = pipeline_metrics.start(.reader_http);
             defer wire_timer.finish();
-            var response = try self.http.post(url, .{ .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .cancellation = self.cancellation, .max_response_size = req.max_response_bytes });
+            var response = self.http.post(url, .{ .max_retries = 0, .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .response_reserve_ms = 2000, .cancellation = self.cancellation, .max_response_size = req.max_response_bytes }) catch |err| return readTransportError(err);
             defer response.deinit();
             if (!response.ok()) return readAntflyResponseError(alloc, response, self.http.io, self.retry_after_ms);
             const response_body = response.body orelse return error.InvalidReadResultCount;
@@ -1028,14 +1048,16 @@ const AntflyReaderState = struct {
         const headers = header_buf[0..header_count];
         const wire_timer = pipeline_metrics.start(.reader_http);
         defer wire_timer.finish();
-        var resp = try self.http.post(url, .{
+        var resp = self.http.post(url, .{
+            .max_retries = 0,
             .json = body,
             .headers = headers,
             .timeout_ms = self.timeout_ms,
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = 2000,
             .max_response_size = req.max_response_bytes,
             .cancellation = self.cancellation,
-        });
+        }) catch |err| return readTransportError(err);
         defer resp.deinit();
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
@@ -1113,14 +1135,16 @@ const AntflyReaderState = struct {
         header_count += 1;
         const wire_timer = pipeline_metrics.start(.reader_http);
         defer wire_timer.finish();
-        var resp = try self.http.post(url, .{
+        var resp = self.http.post(url, .{
+            .max_retries = 0,
             .borrowed_body_segments = body.segments,
             .headers = header_buf[0..header_count],
             .timeout_ms = self.timeout_ms,
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = 2000,
             .max_response_size = req.max_response_bytes,
             .cancellation = self.cancellation,
-        });
+        }) catch |err| return readTransportError(err);
         defer resp.deinit();
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 

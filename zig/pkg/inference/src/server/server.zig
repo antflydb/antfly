@@ -3593,6 +3593,7 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
     return switch (err) {
         error.Timeout => ctx.status(504).json(.{
             .@"error" = "INFERENCE_TIMEOUT",
+            .phase = "loading_model",
             .message = "the inference deadline expired while loading the model",
             .retryable = true,
         }),
@@ -3623,6 +3624,62 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
             .message = @errorName(err),
         }),
     };
+}
+
+// Image reads may cross a microbatch thread. Record only positively
+// observed phases. Once a page enters execution, a later model lookup in
+// the same request cannot turn its timeout into an admission refusal.
+const ReadDeadline = struct {
+    phase: std.atomic.Value(u8) = .init(0),
+    parent: ?execution_control_mod.ProgressSink = null,
+
+    fn bind(self: *@This(), ctl: *InferenceExecutionControl) void {
+        self.parent = ctl.progress;
+        ctl.progress = .{ .ptr = self, .update_fn = observe };
+    }
+    fn observe(ptr: ?*anyopaque, progress: execution_control_mod.Progress) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr.?));
+        const rank: u8 = switch (progress.phase) {
+            .loading_model, .loading_weights, .preparing_weights => 1,
+            .queued, .tokenizing => 2,
+            .executing, .serializing, .publishing => 3,
+        };
+        _ = self.phase.fetchMax(rank, .monotonic);
+        if (self.parent) |sink| sink.update(progress);
+    }
+    fn name(self: *const @This()) []const u8 {
+        return switch (self.phase.load(.monotonic)) {
+            1 => "loading_model",
+            2 => "preparing",
+            3 => "executing",
+            else => "unknown",
+        };
+    }
+};
+
+fn inferenceTimeoutResponse(ctx: *httpx.Context, phase: []const u8) !httpx.Response {
+    return ctx.status(504).json(.{
+        .@"error" = "INFERENCE_TIMEOUT",
+        .phase = phase,
+        .message = "the inference deadline expired",
+        .retryable = true,
+    });
+}
+
+test "reader deadline phase never reclassifies executed work as cold" {
+    var ctl = InferenceExecutionControl{};
+    var state = ReadDeadline{};
+    state.bind(&ctl);
+    try std.testing.expectEqualStrings("unknown", state.name());
+    try ctl.update(.loading_weights, 0, 1);
+    try std.testing.expectEqualStrings("loading_model", state.name());
+    var bridge = Node.ReadCancellationBridge{ .control = &ctl };
+    const nested = bridge.retainedControl();
+    try nested.update(.queued, 0, 1);
+    try std.testing.expectEqualStrings("preparing", state.name());
+    try nested.update(.executing, 0, 1);
+    try ctl.update(.loading_model, 0, 1);
+    try std.testing.expectEqualStrings("executing", state.name());
 }
 
 fn inferenceFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
@@ -7008,6 +7065,7 @@ pub const Node = struct {
             runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null),
         );
         defer direct_generation_slot.release();
+        if (execution_control.progress != null) try execution_control.update(.executing, 0, 1);
         const prompt_cache_requested = prompt_cache_key != null and
             self.config.prompt_cache.enabled and
             promptCacheBackendEligible(self.config.prompt_cache.mode, backend_kind);
@@ -10916,6 +10974,7 @@ pub const Node = struct {
             .continue_ctx = &page_control,
             .continue_fn = Continue.check,
         };
+        try control.update(.executing, 0, 1);
         var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk });
         defer result.deinit();
         try control.check();
@@ -11202,6 +11261,7 @@ pub const Node = struct {
         }
         fn runInner(self: *@This()) !void {
             try self.checkPage();
+            try self.payload.control.update(.executing, 0, 1);
             const messages = [_]generation.Message{.{ .role = "user", .content = self.payload.prompt, .image_bytes = &self.image, .content_parts = &self.parts }};
             var result = try self.pipeline.generate(&messages, .{ .max_tokens = self.payload.max_tokens, .prefill_chunk_size = self.lease.prefill_chunk_size });
             defer result.deinit();
@@ -11508,6 +11568,7 @@ pub const Node = struct {
         defer resident_model_handle.release();
         const manifest = &resident_model_handle.get().manifest;
         if (!isGenerativeReadModel(manifest)) return error.InvalidModelForReading;
+        try control.update(.queued, 0, 1);
         try validateReadCacheDType(resident_model_handle.get(), control.reader_cache_dtype);
         const contract = try resolvedInferenceExecutorContract(self, "read", manifest);
         const max_tokens: i32 = @intCast(resolveGenerativeReadMaxTokens(manifest, requested_max_tokens, contract.batch.max_output_tokens_per_item));
@@ -26351,7 +26412,10 @@ pub const Node = struct {
             var detector = readers_mod.LoadedReader.loadFromDirWithControl(ctx.allocator, selected.path, &self.session_manager, &self.model_manager, ctl) catch |err| return modelLoadFailureResponse(ctx, err);
             defer detector.deinit();
             if (detector != .multistage) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
-            const batch = detector.readBatchReported(image_datas, .{ .task = .detect, .execution_control = ctl }) catch |err| return inferenceFailureResponse(ctx, err);
+            const batch = detector.readBatchReported(image_datas, .{ .task = .detect, .execution_control = ctl }) catch |err| switch (err) {
+                error.Timeout => return inferenceTimeoutResponse(ctx, "executing"),
+                else => return inferenceFailureResponse(ctx, err),
+            };
             defer {
                 for (batch.results) |*result| result.deinit();
                 ctx.allocator.free(batch.results);
@@ -26362,6 +26426,8 @@ pub const Node = struct {
 
         if (is_qwen3vl) {
             if (try rejectDisallowedModel(self, ctx, model_path)) |response| return response;
+            var deadline = ReadDeadline{};
+            deadline.bind(&execution_control);
             const qwen_results = self.readGenerativeImagesWithAdmission(
                 ctx.allocator,
                 model_path,
@@ -26372,6 +26438,7 @@ pub const Node = struct {
                 execution_control,
                 readers_api.itemCompletionRequested(attachment_envelope != null, ctx.header(readers_api.completion_header)),
             ) catch |err| switch (err) {
+                error.Timeout => return inferenceTimeoutResponse(ctx, deadline.name()),
                 error.ReadOutputTruncated => return ctx.status(400).json(.{
                     .@"error" = "OUTPUT_TRUNCATED",
                     .finish_reason = "length",
@@ -26431,6 +26498,7 @@ pub const Node = struct {
             &self.model_manager,
             execution_control,
         ) catch |err| switch (err) {
+            error.Timeout => return modelLoadFailureResponse(ctx, err),
             error.InvalidModelForReading => return ctx.status(400).json(.{
                 .@"error" = "INVALID_MODEL",
                 .message = "model does not support reading (missing encoder/decoder model files)",
@@ -26480,6 +26548,7 @@ pub const Node = struct {
             .max_tokens = max_tokens,
             .execution_control = execution_control,
         }) catch |err| switch (err) {
+            error.Timeout => return inferenceTimeoutResponse(ctx, "executing"),
             error.ImageDecodeFailed => return readImageErrorResponse(ctx, err),
             error.InvalidMaxTokens => return ctx.status(400).json(.{
                 .@"error" = "INVALID_REQUEST",

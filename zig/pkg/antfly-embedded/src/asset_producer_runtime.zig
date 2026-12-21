@@ -4107,6 +4107,7 @@ pub const Runtime = struct {
         var response = http.requestToWriter(.POST, url, .{
             .headers = headers[0..count],
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = 2000,
             .body_stream = .{ .context = &transport.upload, .read = protocol.Queue.read },
             .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
             .cancellation = httpx.CancellationToken.fromCallback(self.execution.cancellation.ptr, self.execution.cancellation.is_cancelled_fn),
@@ -4119,9 +4120,16 @@ pub const Runtime = struct {
             // rejection independently of the missing framed final.
             if ((err == error.DocumentStorageNotConfigured or err == error.InferenceTransportUnavailable) and
                 transport.status != 0 and (transport.status < 200 or transport.status >= 300)) return documentRemoteStatus(transport.status);
+            if (err == error.Timeout or err == error.ConnectionTimedOut or err == error.DeadlineExceeded) return error.ReadRequestTimeout;
             return err;
         };
         defer response.deinit();
+        // A deadline can arrive before the duplex RPC opens. Parse the
+        // bounded HTTP envelope only after receiving it completely.
+        if (readers.document_failure.readTimeout(a, transport.status, transport.refusal_body.items)) |cause| {
+            if (cause == error.ReadModelLoadTimeout) readers.recordAdmissionRetryAfter(response, transport.io, self.retry_after_ms);
+            return cause;
+        }
         if (transport.capacityRefused(self.retry_after_ms)) {
             readers.recordAdmissionRetryAfter(response, transport.io, self.retry_after_ms);
             return error.InferenceCapacityUnavailable;
@@ -11108,7 +11116,15 @@ test "index document checkpoint producer replays accepted work and completed out
 fn documentRemoteError(a: Allocator, status: i32, body: []const u8, retry_after_ms: ?*?u64) anyerror {
     if (status == 503 and readers.document_failure.captureCapacityRefusal(a, 503, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
     if (readers.document_failure.recognized(a, body)) |failure| return failure.cause.?;
+    if (readers.document_failure.readTimeout(a, status, body)) |err| return err;
     return documentRemoteStatus(status);
+}
+test "index document checkpoint producer keeps reader timeout phases across signed status codes" {
+    try std.testing.expectEqual(error.ReadRequestTimeout, documentRemoteStatus(504));
+    try std.testing.expectEqual(error.InferenceTransportUnavailable, documentRemoteError(std.testing.allocator, -1, "", null));
+    try std.testing.expectEqual(error.ReadModelLoadTimeout, documentRemoteError(std.testing.allocator, 504,
+        \\{"error":"INFERENCE_TIMEOUT","phase":"loading_model","retryable":true}
+    , null));
 }
 fn documentRemoteStatus(status: i32) anyerror {
     return switch (status) {
@@ -11117,7 +11133,7 @@ fn documentRemoteStatus(status: i32) anyerror {
         405, 501 => error.DocumentStorageNotConfigured,
         400, 415, 422 => error.InvalidDocumentSource,
         413 => error.ResourceLimitExceeded,
-        408, 504 => error.Timeout,
+        408, 504 => error.ReadRequestTimeout,
         429 => error.InferenceUpstreamRateLimited,
         else => error.InferenceTransportUnavailable,
     };
@@ -11239,6 +11255,10 @@ test "index document checkpoint producer uses duplex remote execution with table
             defer opening.deinit(ctx.allocator);
             try std.testing.expectEqual(.start, opening.header.kind);
             const rejection = self.reject_status.load(.acquire);
+            if (rejection == 504) {
+                try ctx.setHeader("Retry-After", "9");
+                return ctx.status(504).json(.{ .@"error" = "INFERENCE_TIMEOUT", .phase = "loading_model", .retryable = true });
+            }
             if (rejection == 503) {
                 try ctx.setHeader("Retry-After", "17");
                 return ctx.status(503).json(.{ .@"error" = "SERVICE_UNAVAILABLE", .reason = "inference_admission", .retryable = true });
@@ -11321,6 +11341,10 @@ test "index document checkpoint producer uses duplex remote execution with table
     try std.testing.expectError(error.InferenceUpstreamRateLimited, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 23_000), delay);
     delay = null;
+    peer.reject_status.store(504, .release);
+    try std.testing.expectError(error.ReadModelLoadTimeout, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 9000), delay);
+    delay = null;
     peer.reject_status.store(503, .release);
     try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 17000), delay);
@@ -11336,7 +11360,7 @@ test "index document checkpoint producer uses duplex remote execution with table
     const replay = try producer.produce(a, request);
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
-    try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 8), peer.calls.load(.acquire));
 }
 
 test "index document checkpoint producer checks OCR inside mixed documents" {

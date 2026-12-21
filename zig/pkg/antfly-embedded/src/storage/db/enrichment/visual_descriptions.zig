@@ -46,7 +46,7 @@ fn header(line: []const u8, offset: usize) !Block {
         n.* = std.fmt.parseInt(u16, s, 10) catch return error.InvalidVisualDescription;
         if (n.* > 1000) return error.InvalidVisualDescription;
     }
-    if (parts.next() != null or box[0] >= box[2] or box[1] >= box[3]) return error.InvalidVisualDescription;
+    if (parts.next() != null) return error.InvalidVisualDescription;
     return .{ .box = box, .visual = visual, .start = offset + end + 1 };
 }
 
@@ -58,6 +58,7 @@ const max_visual_bytes = 16 * 1024 + 7; // Including the seven original separato
 
 const Captions = struct {
     literal_only: bool,
+    rejected_visual: ?*bool = null,
     selected: []const document.CaptionRegion,
     page_number: u32,
     text: std.ArrayList(u8) = .empty,
@@ -66,6 +67,15 @@ const Captions = struct {
     fn add(self: *Captions, a: std.mem.Allocator, block: Block, body: []const u8, w: u32, h: u32) !void {
         const value = std.mem.trim(u8, body, &std.ascii.whitespace);
         if (value.len == 0 or std.mem.indexOf(u8, value, "![") != null) return error.InvalidVisualDescription;
+        // A delimited visual block cannot supply literal text. In a joint
+        // read we can discard that entire block without guessing its box.
+        // A malformed boundary or literal region still invalidates the read.
+        if (block.box[0] >= block.box[2] or block.box[1] >= block.box[3]) {
+            if (!block.visual) return error.InvalidVisualDescription;
+            const rejected = self.rejected_visual orelse return error.InvalidVisualDescription;
+            rejected.* = true;
+            return;
+        }
         if (self.literal_only) {
             if (block.visual) return;
             if (self.regions.items.len >= 1024) return error.InvalidVisualDescription;
@@ -117,19 +127,28 @@ const Captions = struct {
 // Replace the entire response atomically. Spans from the unfiltered reader
 // response cannot be reused after removing text and printed captions.
 pub fn filter(a: std.mem.Allocator, parsed: anytype, unit: document.Unit, page: bool, selected: []const document.CaptionRegion) !void {
-    return project(a, parsed, unit, page, selected, false);
+    return project(a, parsed, unit, page, selected, false, null);
 }
 
 pub fn literal(a: std.mem.Allocator, parsed: anytype, unit: document.Unit) !void {
-    return project(a, parsed, unit, false, &.{}, true);
+    return project(a, parsed, unit, false, &.{}, true, null);
 }
 
-fn project(a: std.mem.Allocator, parsed: anytype, unit: document.Unit, page: bool, selected: []const document.CaptionRegion, literal_only: bool) !void {
+// The scratch projection is private until the literal projection also
+// succeeds. A bad visual alone must never count as a text-free success.
+pub fn split(a: std.mem.Allocator, scratch: std.mem.Allocator, parsed: anytype, generated: anytype, unit: document.Unit) !bool {
+    var rejected = false;
+    try project(scratch, generated, unit, false, &.{}, false, &rejected);
+    try project(a, parsed, unit, false, &.{}, true, &rejected);
+    return rejected;
+}
+
+fn project(a: std.mem.Allocator, parsed: anytype, unit: document.Unit, page: bool, selected: []const document.CaptionRegion, literal_only: bool, rejected_visual: ?*bool) !void {
     const text = parsed.text;
     if (text.len > 256 * 1024 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidVisualDescription;
     const w = unit.ocr_rendered_width orelse return error.InvalidVisualDescription;
     const h = unit.ocr_rendered_height orelse return error.InvalidVisualDescription;
-    var out: Captions = .{ .literal_only = literal_only, .selected = selected, .page_number = unit.page_number orelse return error.InvalidVisualDescription };
+    var out: Captions = .{ .literal_only = literal_only, .rejected_visual = rejected_visual, .selected = selected, .page_number = unit.page_number orelse return error.InvalidVisualDescription };
     defer out.text.deinit(a);
     defer {
         for (out.regions.items) |r| a.free(r.text);
@@ -157,6 +176,7 @@ fn project(a: std.mem.Allocator, parsed: anytype, unit: document.Unit, page: boo
             try out.add(a, b, text[b.start..], w, h);
         }
     }
+    if (literal_only and out.text.items.len == 0 and rejected_visual != null and rejected_visual.?.*) return error.InvalidVisualDescription;
     const replacement = try out.text.toOwnedSlice(a);
     errdefer a.free(replacement);
     const boxes = try out.regions.toOwnedSlice(a);
