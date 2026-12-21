@@ -134,6 +134,7 @@ pub fn spoolWithMembers(idx: *hbc.HBCIndex, source: Source, path: []const u8, op
     const transformed = try a.alloc(f32, source.dims);
     defer a.free(transformed);
     for (source.start..source.start + source.count) |i| {
+        if (i % 256 == 0) if (options.check) |check| try check(options.context orelse return error.MissingCheckContext);
         try reader.interface.readSliceAll(std.mem.sliceAsBytes(vector));
         var key: [24]u8 = undefined;
         const expected = try std.fmt.bufPrint(&key, "doc:{d:0>10}", .{i});

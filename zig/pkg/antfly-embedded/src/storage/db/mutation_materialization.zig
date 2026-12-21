@@ -3685,7 +3685,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
 
                     const dense_embedding_start_ns = monotonicTimeNs();
-                    try ctx.index_manager.applyDenseEmbeddingWritesByNameWithOptions(ctx.store, index_ref.name, dense_embeddings.writes, batch_options);
+                    if (external and admitted_replay != null and batch.sequence != 0 and
+                        (if (ctx.index_manager.resource_manager) |rm| rm.dense_replay_subtrees else false))
+                    {
+                        try ctx.index_manager.applyDenseEmbeddingReplay(ctx.store, index_ref.name, dense_embeddings.writes, batch_options, batch.sequence, ctx.store.lastReplaySequence(0));
+                    } else {
+                        try ctx.index_manager.applyDenseEmbeddingWritesByNameWithOptions(ctx.store, index_ref.name, dense_embeddings.writes, batch_options);
+                    }
                     if (!ctx.projection_only)
                         try accountDenseCoverageWithPlan(ctx, index_ref.name, batch, dense_embeddings.writes, coverage_plan);
                     if (profile) |active_profile| {

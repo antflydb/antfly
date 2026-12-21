@@ -10701,6 +10701,138 @@ pub fn batchApplyOptions(
     seedRetainedVectorsAfterCommit(self, writes, insert_options);
 }
 
+/// Build a bounded replay range without splitting unrelated cold postings.
+/// Publish its routing link, metadata, reverse map and codes in the caller's
+/// existing HBC transaction. No independent commit or visibility frontier.
+fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.BatchInsertItem, options: hbc_runtime.BatchInsertOptions, now_fn: fn () u64, elapsed_fn: fn (u64) u64) !bool {
+    if (!options.assume_absent_ids or !options.skip_vector_store or !options.bulk_ingest or
+        self.config.metric != .cosine or !self.config.use_quantization or self.config.quantization_bits != 4 or
+        self.config.branching_factor < 2 or self.config.leaf_size == 0 or
+        self.metadata.active_count <= self.config.leaf_size or items.len < @as(usize, self.config.leaf_size) * 2) return false;
+    const dims: usize = self.config.dims;
+    if (dims == 0 or items.len > 16 * 1024 or items.len > 32 * 1024 * 1024 / @sizeOf(f32) / dims) return false;
+    try self.bindTxnLike(txn);
+    {
+        var root = try loadNode(self, txn, self.metadata.root_node);
+        defer root.deinit(self.alloc);
+        if (root.is_leaf) return false;
+    }
+    const workspace: u64 = items.len * (dims * @sizeOf(f32) + @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert) + @sizeOf(usize));
+    addApplyWorkspaceBytes(self, workspace);
+    defer releaseApplyWorkspaceBytes(self, workspace);
+    const start = now_fn();
+    const a = self.alloc;
+    const order = try a.alloc(usize, items.len);
+    defer a.free(order);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, order, items, lessBatchInsertItemVectorId);
+    // Preserve the ordinary duplicate/update path, including its ordering.
+    for (order[1..], order[0 .. order.len - 1]) |i, j| if (items[i].vector_id == items[j].vector_id) return false;
+    const inputs = try a.alloc(bulk_build.PreparedBulkBuildInput, items.len);
+    defer a.free(inputs);
+    const matrix = try a.alloc(f32, dims * items.len);
+    defer a.free(matrix);
+    for (order, 0..) |slot, i| {
+        if (i % 256 == 0) try self.checkConstruction();
+        const item = items[slot];
+        if (item.vector.len != dims) return error.InvalidDimensions;
+        const transformed = matrix[i * dims ..][0..dims];
+        if (item.transformed) |existing| {
+            if (existing.len != dims) return error.InvalidDimensions;
+            @memcpy(transformed, existing);
+        } else _ = self.transformVector(item.vector, transformed);
+        try kmeans.validateClusteringVector(transformed, dims);
+        inputs[i] = .{ .vector_id = item.vector_id, .metadata = item.metadata, .vector = item.vector, .transformed = transformed };
+    }
+    for (inputs) |input| {
+        self.invalidateVectorCache(input.vector_id);
+        if (input.metadata.len != 0) {
+            var key: [10]u8 = undefined;
+            try self.putNamespaced(txn, .vecs, hbc.encodeVecMetaKey(&key, input.vector_id), input.metadata);
+        }
+    }
+    // Preserve depth-first routing order, including neighbors within
+    // each child. IDs are unrelated to the geometry. Route against
+    // exact centroids so quantization errors do not compound across
+    // successive generations. Historical leaf vectors stay on disk.
+    const prepared = try a.alloc(PreparedBatchInsert, inputs.len);
+    defer a.free(prepared);
+    {
+        var routing = try self.acquireRoutingScratch();
+        defer self.releaseRoutingScratch(&routing);
+        _ = try routeBatchInsertsToLeaves(self, txn, matrix, inputs.len, false, prepared, &routing.scratch);
+    }
+    for (prepared, order) |point, *slot| slot.* = point.item_index;
+    var cursor: usize = 0;
+    while (cursor < prepared.len) {
+        try self.checkConstruction();
+        const n = @min(prepared.len - cursor, self.config.leaf_size);
+        // Avoid a single sparse tail without repacking the rest of the run.
+        const remaining = prepared.len - cursor;
+        const end = cursor + if (remaining > n and remaining - n < n / 2) (remaining + 1) / 2 else n;
+        try attachReplayCluster(self, txn, inputs, order[cursor..end]);
+        cursor = end;
+    }
+    self.metadata.active_count = try std.math.add(u64, self.metadata.active_count, items.len);
+    self.write_profile.bulk_build_tree_ns += elapsed_fn(start);
+    return true;
+}
+
+/// A window can cover many unrelated parts of the tree. Resolve the
+/// nearest live parent per cluster. Previous links can split ancestors,
+/// so a parent captured during initial routing would no longer be valid.
+fn attachReplayCluster(self: anytype, txn: anytype, inputs: []const bulk_build.PreparedBulkBuildInput, indexes: []const usize) !void {
+    const a = self.alloc;
+    const center = try a.alloc(f32, self.config.dims);
+    defer a.free(center);
+    @memset(center, 0);
+    for (indexes) |i| vec.add(center, inputs[i].transformed);
+    normalizeCentroidForMetric(self, center);
+    var parent = try loadNode(self, txn, self.metadata.root_node);
+    defer parent.deinit(a);
+    var depth: usize = 0;
+    while (true) : (depth += 1) {
+        if (parent.is_leaf or parent.children.len == 0 or depth >= 128) return error.Corrupted;
+        var nearest: u64 = 0;
+        var distance = std.math.inf(f32);
+        for (parent.children) |child_id| {
+            var child = try loadNode(self, txn, child_id);
+            defer child.deinit(a);
+            if (child.is_leaf) {
+                nearest = 0;
+                break;
+            }
+            const d = vec.distance(center, child.centroid, self.config.metric);
+            if (d < distance) {
+                distance = d;
+                nearest = child_id;
+            }
+        }
+        if (nearest == 0) break;
+        const next = try loadNode(self, txn, nearest);
+        parent.deinit(a);
+        parent = next;
+    }
+    var built = try buildBulkLeafIndexed(self, txn, self.nextNodeId(), inputs, indexes, parent.id, 0);
+    defer built.deinit(a);
+    try parent.ensureUnbacked(a);
+    const children = try a.alloc(u64, parent.children.len + 1);
+    @memcpy(children[0..parent.children.len], parent.children);
+    children[parent.children.len] = built.node_id;
+    a.free(parent.children);
+    parent.children = children;
+    const eager = hbc_runtime.BatchInsertOptions{};
+    if (parent.children.len > self.config.branching_factor) {
+        try splitInternalWithOptions(self, txn, &parent, eager, nowNsI128Fixed, elapsedSinceNsFixed);
+        // The old parent may have disappeared, including all ancestors.
+        try recomputeAncestorCentroidsWithOptions(self, txn, try loadNodeParent(self, txn, built.node_id), eager);
+    } else {
+        try recomputeInternalCentroid(self, txn, &parent);
+        try self.saveNodeWithOptionsMode(txn, &parent, eager, false);
+        try recomputeAncestorCentroidsWithOptions(self, txn, parent.parent, eager);
+    }
+}
+
 pub fn batchInsertWithMetadataOptions(
     self: anytype,
     items: []const hbc_runtime.BatchInsertItem,
@@ -10720,7 +10852,9 @@ pub fn batchInsertWithMetadataOptions(
             try self.beginRuntimeBatchTxn();
         errdefer batch.abort();
         errdefer abortVectorCacheMutationsIfSupported(self);
-        const grouped = if (options.coalesce_leaf_writes)
+        const appended = if (comptime @hasField(Index, "bulk_commit_rotation")) options.append_replay_subtree and
+            self.bulk_commit_rotation.budget == 0 and try appendReplaySubtree(self, &batch, items, options, now_fn, elapsed_fn) else false;
+        const grouped = if (appended) true else if (options.coalesce_leaf_writes)
             try batchInsertAssumeAbsentGroupedTxnOptions(self, &batch, items, options, now_fn, elapsed_fn)
         else
             false;
@@ -10731,6 +10865,12 @@ pub fn batchInsertWithMetadataOptions(
         try batch.commit();
         self.write_profile.insert_commit_ns += elapsed_fn(commit_start);
         try finishPublishSearchStateIfSupported(self, publishing);
+        if (comptime @hasField(Index, "bulk_commit_rotation")) {
+            if (appended) {
+                self.write_profile.appended_run_count += 1;
+                self.write_profile.appended_run_rows += items.len;
+            }
+        }
         seedRetainedVectorsAfterCommit(self, items, options);
     } else {
         const publishing = try beginPublishSearchStateIfSupported(self);

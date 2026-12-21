@@ -1,6 +1,6 @@
 # Streamed HBC segment experiment
 
-This standalone test compares incremental insertion, coalesced insertion and independent sampled Lloyd trees. It uses cosine distance, four-bit RaBitQ with rotation, 128-member leaves, fanout 16 and one external float32 vector source. It leaves database behavior and defaults unchanged. The streamed e-means builder requires squared L2.
+This standalone test compares incremental insertion, coalesced insertion and independent sampled Lloyd trees. It uses cosine distance, four-bit RaBitQ with rotation, 128-member leaves, fanout 16 and one external float32 vector source. The database experiment is opt-in. No persisted option or default changes. The streamed e-means builder requires squared L2.
 
 ## Reproduce
 
@@ -18,6 +18,9 @@ run_hbc_segment_trial() {
 }
 run_hbc_segment_trial replay 128 64
 run_hbc_segment_trial coalesced 128 64
+run_hbc_segment_trial coalesced 4096 64
+run_hbc_segment_trial attached 4096 64
+run_hbc_segment_trial tiered 4096 64
 run_hbc_segment_trial lloyd 8192 64
 run_hbc_segment_trial lloyd 8192 16
 run_hbc_segment_trial global 8192 64
@@ -43,6 +46,8 @@ The merge reads persisted metadata from the reopened segments in 256-ID windows 
 | Mode | Unit size | Construction and search |
 |---|---|---|
 | `replay` | Insert batch | Bulk bootstrap followed by incremental known-new inserts |
+| `attached` | Replay window | Attach new leaf clusters within the existing tree. Fail the trial if the attachment path never ran |
+| `tiered` | Run size | Publish separate sampled Lloyd trees and consolidate from the same immutable source while readers continue |
 | `coalesced` | Insert batch | One ingestion session with coalesced leaf writes, quantized routing and splits deferred to the batch boundary |
 | `lloyd` | Segment | Stream each disjoint range into its own native index. Merge up to 100 exactly scored hits per tree by distance and then ID |
 | `global` | Segment | Same Lloyd construction. Merge up to 200 estimates per tree and read exact vectors for at most 200 global candidates |
@@ -99,3 +104,47 @@ test "$status" = 0
 ```
 
 Repeat with `coalesced 4096`. For 131,072 rows use `global 32768` for four trees. Check both logs against the corresponding solo ranking digest. Report the slower build and device totals for the pair. The individual workers’ cgroup intervals overlap and must never be added. Require aggregate read bytes to cover both files. This case introduces competition for CPU, memory and writes as well as reads.
+
+## Database replay
+
+Set `ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=1` at server startup to test the `attached` strategy. Enable `ANTFLY_BENCH_METRICS=1` for `antfly_bench_replay_subtrees` counts. Always check that these counts are nonzero in a treatment run. Remove the experiment variable to use ordinary replay on subsequent writes. Existing published leaves remain readable either way.
+
+The derived worker uses this strategy only for admitted catch-up of an external four-bit cosine HBC index with an exact-vector loader. Each index enters catch-up mode at 32 outstanding source sequence numbers and leaves when the current window reaches the durable target. A coalesced window of at least 4,096 writes is independently eligible, even when its last record reaches that target. These numbers are scheduling heuristics. The source journal and normal index publication still determine visibility.
+
+The empty index uses its normal builder. After ID assignment the worker separates additions from existing members and deletes. Eligible additions use a bounded transformed matrix (32 MiB and 16,384 rows at most, at least two leaves). They produce new leaves, reverse mappings and metadata in the existing transaction. Only routing nodes need to split. Rewrites and removals take the normal mutation paths. There is one searchable tree. Existing posting checkpoints consolidate storage. They do not restore the geometry of a fresh global build.
+
+Run from `zig/` with the normal repository toolchain.
+
+```sh
+zig test lib/vectorindex/src/hbc_segments.zig
+zig build index-manager-test -- --test-filter 'dense replay subtrees'
+zig build dense-replay-construction-test
+```
+
+Keep recall against exhaustive cosine search separate from restart equivalence. Changing the builder can change approximate results. Reopening a fixed generation must reproduce its ordered hits. The database regression uses a populated index, explicit embeddings, delayed replay, updates and deletion. The standalone fixture measures the HBC portion without text, primary-store or HTTP costs.
+
+## Background consolidation experiment
+
+The `tiered` benchmark tests a separate controller on immutable, append-only input. It compacts four neighboring runs of comparable sizes, merges the smallest adjacent pair near the 16-run limit, blocks additional publication at that limit, and drains to one tree. Search pins the predecessor while the worker builds. A manifest commit revalidates the input ranges and preserves concurrent suffixes. Interrupted candidates are never considered published just because their directory exists.
+
+Use `ANTFLY_BENCH_MEMORY_MIB` to bound the index allocator, `ANTFLY_BENCH_INTERRUPT_AFTER` to inject a pre-publication interruption and `ANTFLY_BENCH_RESUME=1` to reopen an existing tiered fixture. The reader samples at two arrivals per second. After two consecutive probes above 50 ms, a merge yields for 2 ms per 8 ms of work at cancellation checkpoints. Three probes at or below 40 ms end pacing. Construction always gets a positive work interval. Count missed probes separately from completed requests.
+
+The independent-tree manifest does not encode database update, deletion or authorization coverage. It is confined to the benchmark. Do not use its consolidation times or recall to describe database replay. Report the time to all rows searchable, time to one consolidated generation, retirement delay, concurrent probe latency and misses, I/O and exact-oracle recall for each phase. A full paper trial requires an independently qualified database run.
+
+## Embedded database comparison
+
+The same fixture can be streamed through ordinary database writes. Use a distinct, absent output directory per arm. The benchmark retains each database for inspection. The command below uses the synthetic fixture created earlier.
+
+```sh
+zig build dense-stack-bench -Doptimize=fast -Dstrip=true
+export ANTFLY_DENSE_FIXTURE_DIR="$fixture"
+ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 \
+  ANTFLY_DENSE_FIXTURE_OUTPUT="$fixture/control-db" \
+  zig-out/bin/dense_stack_bench --dims 768 --batch-size 4096
+ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=1 \
+  ANTFLY_DENSE_FIXTURE_REQUIRE_ATTACH=1 \
+  ANTFLY_DENSE_FIXTURE_OUTPUT="$fixture/attached-db" \
+  zig-out/bin/dense_stack_bench --dims 768 --batch-size 4096
+```
+
+This mode derives row and query counts from the binary files. It uses one cosine index, explicit packed float32 embeddings, `sync_level=write`, top 100 and search effort 0.50. The first batch becomes searchable before further ingestion begins. A separate reader issues two requests per second. Late requests that exceed its single slot count as skipped. Compare acknowledgement and searchable times from the first batch, total applied rows and sequences, probe counts, write latency, read latency, held-out recall and ordered results after a clean restart. Probes run independently of the writer. The serving latency sample holds the most recent 65,536 successful requests. The internal benchmark has no network client, policy service or concurrent text index. It cannot establish the paper workload's tenant or serving guarantees.
