@@ -136,7 +136,8 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     try std.testing.expectEqual(before_retry.index, (try second.readCut()).index);
     try std.testing.expectEqual(null, try cluster.logs[1].committedRequest(payload.request));
 
-    const later = try second.proposeAfter(before_retry, 2, .{ .upsert_table = .{ .table_id = 7, .name = "after_enum" } });
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "after_enum" } };
+    const later = try second.proposeAfter(before_retry, 2, command);
     _ = try second.waitForApplied(later);
     const snapshot_bytes = try second.exportSnapshot(tmp);
     const path = try std.fmt.allocPrintSentinel(tmp, ".zig-cache/tmp/{s}/compact", .{cluster.dir.sub_path}, 0);
@@ -150,6 +151,29 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     try std.testing.expect(!try compacted.matchesCommittedSlotBound(later.index, later.value));
     try std.testing.expectEqual(null, try compacted.committedRequest(payload.request));
     try std.testing.expectEqual(later.index, (try compacted.committedRequest(2)).?.index);
+
+    // Compact payloads while retaining the prefix and identified receipt.
+    // An old cut cannot authorize fresh work, but replaying the exact
+    // identified transition must still recover the original result.
+    var peer: fixture.Group = .{
+        .io = std.testing.io,
+        .alloc = a,
+        .log = &compacted,
+        .config = cluster.peers[1].config,
+        .transport = cluster.peers[1].transport,
+    };
+    var resumed = try Catalog.open(&peer, &second_store, .recover);
+    try std.testing.expectError(error.PrefixChanged, resumed.proposeAfter(before_retry, 3, command));
+    try std.testing.expectError(error.PrefixChanged, resumed.proposeJournaledAfter(before_retry, command));
+    const replay = try resumed.proposeAfter(before_retry, 2, command);
+    try std.testing.expectEqualDeep(later, replay);
+    // A receipt alone cannot certify application on a recovering voter.
+    try std.testing.expectError(error.SnapshotRequired, resumed.waitForApplied(replay));
+    const applied = try resumed.appliedIndex(group);
+    try compacted.confirmCompactedApplication(.{ .index = applied, .hash = try compacted.prefixHash(applied) });
+    try std.testing.expectEqual(later.index, (try resumed.waitForApplied(replay)).applied_index);
+    try std.testing.expectEqual(later.index, compacted.committed);
+    try std.testing.expectEqual(null, try compacted.committedRequest(3));
 }
 
 test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
