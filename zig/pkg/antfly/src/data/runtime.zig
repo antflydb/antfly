@@ -1259,11 +1259,13 @@ pub const RaftTableApplyStateMachine = struct {
         group: u64,
         term: u64,
         index: u64,
-        elapsed_ns: u64 = 0,
-
         pub fn run(job: *@This()) !void {
             const start = platform_time.monotonicNs();
-            defer job.elapsed_ns = platform_time.monotonicNs() -| start;
+            defer {
+                const elapsed = platform_time.monotonicNs() -| start;
+                if (DataServer.trace_statement_rounds and elapsed >= 100 * std.time.ns_per_ms)
+                    std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d}", .{ job.group, job.index, if (job.decoded.committed_participant) "commit" else job.decoded.operation_tag, elapsed / std.time.ns_per_ms });
+            }
             try job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, job.record.value.target(), .{ .term = job.term, .index = job.index }, &job.decoded, terminalFailure);
         }
 
@@ -2286,8 +2288,6 @@ pub const RaftTableApplyStateMachine = struct {
                     else => return err,
                 } orelse unreachable;
                 defer job.deinit();
-                if (DataServer.trace_statement_rounds and job.elapsed_ns >= 100 * std.time.ns_per_ms)
-                    std.log.warn("ordered storage completion group={d} elapsed_ms={d}", .{ group_id, job.elapsed_ns / std.time.ns_per_ms });
                 return self.finishStatementEntry(group_id, entry, job.record.value.table, &job.decoded);
             }
         };
@@ -2316,7 +2316,7 @@ pub const RaftTableApplyStateMachine = struct {
         const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         var decoded = try @import("statement_entry.zig").decode(self.alloc, target, entry.data);
         defer if (owns_record) decoded.deinit(self.alloc);
-        if (can_dispatch and !self.storage_closing and decoded.participant_body != null) {
+        if (can_dispatch and !self.storage_closing and decoded.independentStorageApply()) {
             if (self.workers) |*workers| {
                 workers.submit(group_id, entry.term, entry.index, .{
                     .alloc = self.alloc,

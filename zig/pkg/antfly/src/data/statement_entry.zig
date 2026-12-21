@@ -738,11 +738,19 @@ pub const Owned = struct {
     participant_body: ?[]u8 = null,
     operation_tag: []const u8 = "statement",
     committed_participant: bool = false,
+    closes_frontier: bool = false,
+
     coordinator_event: if (trace_enabled) ?CoordinatorEvent else void = if (trace_enabled) null else {},
     stamp: Stamp.Bytes,
     rows: ?batch.OwnedBatchRequest,
 
     const trace_enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+
+    // Split source controls can wrap a close. Their projection and
+    // visibility effects must remain on the topology driver's lane.
+    pub fn independentStorageApply(self: *const Owned) bool {
+        return self.source == null and (self.closes_frontier or self.participant_body != null);
+    }
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
         if (self.source) |control| {
@@ -1318,7 +1326,7 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
             .coordinator_event = if (Owned.trace_enabled) phase.value.coordinatorEvent(target.fence.route.group_id) else {},
         };
     }
-    return .{ .stamp = wire.statement_v1, .operation_tag = @tagName(payload), .rows = try decodeRows(a, payload, wire.statement_rows) };
+    return .{ .stamp = wire.statement_v1, .operation_tag = @tagName(payload), .closes_frontier = payload == .close, .rows = try decodeRows(a, payload, wire.statement_rows) };
 }
 
 /// Replay only while holding the descriptor lease for this log position.
@@ -1423,6 +1431,12 @@ pub fn checkOrderedEnvelope() !void {
     var idle = try decode(a, target, closed);
     defer idle.deinit(a);
     try std.testing.expect(idle.rows == null);
+    try std.testing.expect(idle.independentStorageApply());
+    const wrapped = try (SourceControl{ .transition = 1, .attempt = 1, .destination = target.fence.route.group_id + 1, .prior = @splat(1), .boundary = "m" }).encode(a, closed);
+    defer a.free(wrapped);
+    var rollback = try decode(a, target, wrapped);
+    defer rollback.deinit(a);
+    try std.testing.expect(!rollback.independentStorageApply());
     try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, req));
     try std.testing.expectError(error.MissingTimelineRows, encode(a, target, payload, null));
     req.activate_range_tracking = true;

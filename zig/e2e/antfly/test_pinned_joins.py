@@ -239,6 +239,10 @@ def run_join(cluster, same_table, fault=None, admission_fault=None):
                 initial_version, floor = read(1)
             finally:
                 admission_fault.observe_response = original
+                # Keep the fault boundary visible even when the first read
+                # fails before it reaches a remote admission.
+                with lock:
+                    print("join admission statuses", admissions[:8], flush=True)
             assert admissions[:2] == [503, 200], admissions
         assert initial_version == 0
         with ThreadPoolExecutor(max_workers=1) as pool:
