@@ -217,12 +217,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var load_warmup = true;
     // `--prefill-chunk N`: run the prompt through `qwen4.prefill` in chunks
     // of up to N rows through one forward pass each, instead of one
-    // `qwen4.step` per prompt token. 64 tokens ids-identical to the old
-    // per-token path on both a short and a 1025-token prompt on CUDA
-    // (also forcing the host MoE and host gated-delta fallbacks once, to
-    // exercise them too), while prefill is 3.6-4.4x faster; --prefill-chunk
-    // 1 restores the old per-token path byte for byte.
-    var prefill_chunk: usize = 64;
+    // `qwen4.step` per prompt token. Chunks of 1, 64 and 512 rows give the
+    // same ids on CUDA (904-token prompt) and on Metal (523-token prompt);
+    // 512 rows prefill 2.2x faster than one row on CUDA and 6x faster than
+    // 16 rows on Metal. --prefill-chunk 1 restores the per-token path byte
+    // for byte.
+    var prefill_chunk: usize = 512;
     // `--warm-prefill 1`: the load warmup runs the whole prompt once on a
     // throwaway sequence, so the timed prefill is the steady-state cost a
     // resident server pays (every routed expert already touched) rather
