@@ -6197,6 +6197,54 @@ fn abortParticipants(
     return abortParticipantsWithOptions(alloc, worker, txn_id, timestamp, participants, participant_ids, attempted_count, slots, .{});
 }
 
+// Never release participant intents until the coordinator has durably
+// aborted. If delivery failed and the same transaction is still pending,
+// retry only the original decision, never BEGIN, PREPARE or the user write.
+fn confirmCoordinatorAbort(
+    alloc: std.mem.Allocator,
+    worker: ParticipantWorker,
+    coordinator: ParticipantTxn,
+    txn_id: db_mod.types.TxnId,
+    timestamp: u64,
+) !void {
+    const decision: TxnResolveRequest = .{
+        .restore_staging_scope = coordinator.restore_staging_scope,
+        .restore_staging_plan_id = coordinator.restore_staging_plan_id,
+        .txn_id = txn_id,
+        .status = .aborted,
+        .commit_version = timestamp,
+        .sync_level = .write,
+    };
+    const group = coordinator.group_id;
+    const table = coordinator.table_name;
+    worker.resolveGroup(alloc, group, table, decision) catch |err| {
+        const probe = coordinator.statusRequest(txn_id);
+        const bounded = if (probe.restore_staging_scope != null or probe.route_fence != null)
+            worker.vtable.status_group_scoped != null
+        else
+            worker.vtable.status_group_until != null;
+        const deadline = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+        const status = worker.statusGroupWithRequest(alloc, group, table, probe, if (bounded) deadline else null) catch
+            return error.AbortDecisionNotDurable;
+        switch (status) {
+            .aborted => return,
+            .committed => return error.AbortDecisionNotDurable,
+            .pending => {},
+        }
+        // Legacy workers can still confirm a lost reply. Only transports
+        // enforcing the shared deadline can issue another decision.
+        if (!bounded or worker.vtable.resolve_group_until == null) return error.AbortDecisionNotDurable;
+        if (!HostedParticipantWorker.decisionRouteUnavailable(err) and err != error.Timeout and
+            err != error.DeadlineExceeded and err != error.RaftBatchWriteOutcomeUnknown)
+            return error.AbortDecisionNotDurable;
+        worker.resolveGroupUntil(alloc, group, table, decision, deadline) catch {
+            const final = worker.statusGroupWithRequest(alloc, group, table, probe, deadline) catch
+                return error.AbortDecisionNotDurable;
+            if (final != .aborted) return error.AbortDecisionNotDurable;
+        };
+    };
+}
+
 fn abortParticipantsWithOptions(
     alloc: std.mem.Allocator,
     worker: ParticipantWorker,
@@ -6212,30 +6260,7 @@ fn abortParticipantsWithOptions(
     std.debug.assert(participant_ids.len == participants.len);
     std.debug.assert(attempted_count > 0 and attempted_count <= participants.len);
 
-    // The first participant is the coordinator. Do not report an aborted
-    // transaction until its abort decision is durable; otherwise a prepared
-    // transaction can be stranded forever while the client is told it lost.
-    const coordinator = participants[0];
-    worker.resolveGroup(alloc, coordinator.group_id, coordinator.table_name, .{
-        .restore_staging_scope = coordinator.restore_staging_scope,
-        .restore_staging_plan_id = coordinator.restore_staging_plan_id,
-        .txn_id = txn_id,
-        .status = .aborted,
-        .commit_version = timestamp,
-        // An abort is a transaction decision just like a commit. Do not tell
-        // the client it lost until the coordinator decision is committed and
-        // applied; follower delivery remains recoverable from that record.
-        .sync_level = .write,
-    }) catch {
-        const status = worker.statusGroupWithRequest(
-            alloc,
-            coordinator.group_id,
-            coordinator.table_name,
-            coordinator.statusRequest(txn_id),
-            null,
-        ) catch return error.AbortDecisionNotDurable;
-        if (status != .aborted) return error.AbortDecisionNotDurable;
-    };
+    try confirmCoordinatorAbort(alloc, worker, participants[0], txn_id, timestamp);
 
     // The coordinator decision must be durable before any independent cleanup.
     runAbortFollowerFanout(worker, txn_id, timestamp, participants, participant_ids, attempted_count, false, slots, options);
@@ -6259,20 +6284,7 @@ fn abortParticipantsWithContactMask(
     // Resolve the entire durable cohort; unavailable followers remain enlisted.
     if (retained) return abortParticipantsWithOptions(alloc, worker, txn_id, timestamp, participants, participant_ids, participants.len, slots, options);
 
-    const coordinator = participants[0];
-    worker.resolveGroup(alloc, coordinator.group_id, coordinator.table_name, .{
-        .restore_staging_scope = coordinator.restore_staging_scope,
-        .restore_staging_plan_id = coordinator.restore_staging_plan_id,
-        .txn_id = txn_id,
-        .status = .aborted,
-        .commit_version = timestamp,
-        .sync_level = .write,
-    }) catch {
-        const status = worker.statusGroupWithRequest(alloc, coordinator.group_id, coordinator.table_name, coordinator.statusRequest(txn_id), null) catch
-            return error.AbortDecisionNotDurable;
-        if (status != .aborted) return error.AbortDecisionNotDurable;
-    };
-
+    try confirmCoordinatorAbort(alloc, worker, participants[0], txn_id, timestamp);
     runAbortFollowerFanout(worker, txn_id, timestamp, participants, participant_ids, null, true, slots, options);
 }
 
@@ -7952,6 +7964,98 @@ fn consumerTests() type {
                 ),
             );
             try std.testing.expectEqual(@as(usize, 1), local_probe.calls);
+        }
+
+        test "distributed txn coordinator abort retries only a confirmed pending decision within one deadline" {
+            const Recorder = struct {
+                const Status = db_mod.types.TxnStatus;
+                first: Status = .pending,
+                last: Status = .aborted,
+                first_code: u16 = 504,
+                first_body: []const u8 = "request deadline exceeded",
+                unavailable: bool = false,
+                lose_retry: bool = false,
+                calls: usize = 0,
+                remaining: u32 = 5000,
+                scoped: bool = false,
+                valid: bool = true,
+
+                fn run(self: *@This()) !void {
+                    var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), ParticipantTestRouter.iface(), undefined, .{ .ptr = self, .vtable = &.{ .execute = execute } });
+                    _ = hosted.withInternalServiceAuth("recovery-service-test-secret", "cluster-a");
+                    const coordinator: ParticipantTxn = .{
+                        .table_name = "docs",
+                        .group_id = 7,
+                        .topology_epoch = 11,
+                        .restore_staging_scope = if (self.scoped) @splat(1) else null,
+                        .restore_staging_plan_id = if (self.scoped) @splat(2) else null,
+                    };
+                    const result = confirmCoordinatorAbort(std.testing.allocator, hosted.worker(), coordinator, @splat(3), 42);
+                    try std.testing.expect(self.valid);
+                    return result;
+                }
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    const probe = self.calls % 2 == 0;
+                    const expected = if (probe)
+                        try encodeTxnStatusRequestWithScope(alloc, .{
+                            .txn_id = @splat(3),
+                            .restore_staging_scope = if (self.scoped) @splat(1) else null,
+                            .restore_staging_plan_id = if (self.scoped) @splat(2) else null,
+                        })
+                    else
+                        try encodeTxnResolveRequest(alloc, .{
+                            .txn_id = @splat(3),
+                            .status = .aborted,
+                            .commit_version = 42,
+                            .sync_level = .write,
+                            .restore_staging_scope = if (self.scoped) @splat(1) else null,
+                            .restore_staging_plan_id = if (self.scoped) @splat(2) else null,
+                        });
+                    defer alloc.free(expected);
+                    const suffix = if (probe) "/7/tables/docs/txn-status" else "/7/tables/docs/txn-resolve";
+                    if (!std.mem.endsWith(u8, req.uri, suffix) or !std.mem.eql(u8, expected, req.body) or
+                        req.header("X-Antfly-Trusted-Principal") == null) self.valid = false;
+                    if (self.calls > 1) {
+                        const remaining = req.timeout_ms orelse 0;
+                        if (remaining == 0 or remaining > self.remaining) self.valid = false;
+                        self.remaining = remaining;
+                    }
+                    if (self.calls == 1) return .{ .status = self.first_code, .body = try alloc.dupe(u8, self.first_body) };
+                    if (probe) {
+                        if (self.unavailable) return error.Timeout;
+                        return .{ .status = 200, .body = try encodeTxnStatusResponse(alloc, .{ .status = if (self.calls == 2) self.first else self.last }) };
+                    }
+                    if (self.lose_retry) return error.Timeout;
+                    return .{ .status = 200 };
+                }
+            };
+            for ([_]bool{ false, true }) |scoped| {
+                var recovered: Recorder = .{ .scoped = scoped };
+                try recovered.run();
+                try std.testing.expectEqual(@as(usize, 3), recovered.calls);
+                for ([_]Recorder.Status{ .aborted, .pending, .committed }) |last| {
+                    var lost: Recorder = .{ .scoped = scoped, .lose_retry = true, .last = last };
+                    if (last == .aborted) try lost.run() else try std.testing.expectError(error.AbortDecisionNotDurable, lost.run());
+                    try std.testing.expectEqual(@as(usize, 4), lost.calls);
+                }
+            }
+            var aborted: Recorder = .{ .first = .aborted };
+            try aborted.run();
+            try std.testing.expectEqual(@as(usize, 2), aborted.calls);
+            var failures = [_]Recorder{
+                .{ .first = .committed },
+                .{ .unavailable = true },
+                .{ .first_code = 409, .first_body = "decision conflict" },
+                .{ .first_code = 403 },
+                .{ .first_body = "gateway timeout" },
+            };
+            for (&failures) |*failed| {
+                try std.testing.expectError(error.AbortDecisionNotDurable, failed.run());
+                try std.testing.expectEqual(@as(usize, 2), failed.calls);
+            }
         }
 
         test "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery" {

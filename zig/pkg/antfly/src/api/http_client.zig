@@ -5682,6 +5682,10 @@ pub const ApiHttpClient = struct {
         if (unsupported_route) if (resp.header(internal_batch_forwarding.outcome_header)) |outcome| {
             if (std.mem.eql(u8, outcome, internal_batch_forwarding.outcome_unknown_v1)) return error.RaftBatchWriteOutcomeUnknown;
         };
+        // Preserve a participant's explicit decision deadline. A generic
+        // gateway 504 is not evidence about the participant's state.
+        if (resp.status == 504 and std.mem.eql(u8, suffix_name, routes.Routes.txn_resolve_suffix) and
+            std.mem.eql(u8, resp.body, "request deadline exceeded")) return error.DeadlineExceeded;
         switch (resp.status) {
             200 => return .{},
             202 => {

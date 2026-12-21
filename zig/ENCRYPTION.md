@@ -11119,6 +11119,20 @@ rows and an idempotent repeat.
 Only an explicit tenant operation unavailable response allows another
 restore attempt. The probe checks durable progress first and stops after
 three consecutive stalls. Conflicts and permission errors stop immediately.
+A failed transaction prepare can leave outstanding intents. Before
+releasing any participant, the [transaction coordinator](pkg/antfly/src/api/distributed_txn.zig)
+requires a durable abort. If submitting the abort fails, the coordinator
+checks status. A pending result after a transient transport failure permits
+one more submission of the identical abort, with the same transaction ID,
+version, restore scope and plan. The status probe, retry and any final
+probe share a five-second deadline on transports supporting bounded
+recovery. A lost retry reply requires a confirmed abort. An unknown or
+committed result cannot authorize cleanup. No user writes are replayed.
+
+The focused `antfly-api-aborted-prepare-unavailability-test` step covers
+this path. The packaged timings below predate bounded abort recovery.
+They do not measure how often the retry avoids background maintenance.
+
 The fixture polls promptly for a committed page. An unchanged checkpoint
 can coexist with unresolved intents. It polls for up to six minutes before
 re-entering restore, covering the default five-minute pending transaction

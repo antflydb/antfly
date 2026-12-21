@@ -1291,6 +1291,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
             "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
+            "distributed txn coordinator abort retries only a confirmed pending decision within one deadline",
             "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery",
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator never restarts a transaction id on topology change",
@@ -1733,7 +1734,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&api_internal_batch_outcome_tests.run(b).step);
     const api_aborted_prepare_unavailability_tests = b.addTest(.{
         .root_module = api_table_writes_docid_test_mod,
-        .filters = &.{ "distributed txn coordinator aborts only participants that may have begun", "distributed txn coordinator never aborts after durable commit decision" },
+        .filters = &.{
+            "distributed txn coordinator aborts only participants that may have begun",
+            "distributed txn coordinator never aborts after durable commit decision",
+            "distributed txn coordinator abort retries only",
+            "distributed txn abort fanout preserves",
+            "distributed txn metadata recovery uses the same decision",
+            "distributed txn retries an ambiguous coordinator decision",
+            "distributed txn bounds unresolved coordinator decision",
+            "distributed txn propagates one absolute deadline",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-aborted-prepare-unavailability-test", "Run durable-abort retryability classification regression")
