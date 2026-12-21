@@ -102,6 +102,14 @@ Raft expiry captures the catalog assignment under the runtime lock before scanni
 
 The [shared HTTP regression](../../e2e/antfly/test_changefeed_cluster.py) submits a quota report against a healthy feed with the correct revision, epoch and consumer identity. Both engines accepted this request on `cc8dd214be`. A fresh observation establishes that pressure existed at the grant read. The data read and catalog proposal are separate operations, so pressure can change again between them.
 
+## Cross-shard completion during leader discovery
+
+The [lost-reply scenario](../../e2e/antfly/test_changefeed_cluster.py) exposed a failure before the intended fault. A Raft frontend received three successful BEGIN replies and one successful PREPARE before reporting `GroupLeaderUnavailable`. The second PREPARE never reached the proxy. The client received an unknown outcome, so the test discarded the cluster without resubmitting the batch.
+
+The [data server](../../pkg/antfly/src/data/runtime.zig) refreshes missing history routes before forwarding. A nonmember may wait through one peer cache cooldown for an eligible leader, subject to the original request budget. A hosted replica cannot replace its own missing leader observation with a metadata hint. Only discovery repeats. After dispatch, the mutation outcome rules still apply.
+
+The [proxy](../../e2e/antfly/test_online_merge_recovery.py) decodes the exact prepare envelope and records the transaction ID for each phase. The test checks one accepted BEGIN and PREPARE per shard for the committed transaction. It drops the successful COMMIT response, crashes all data processes and recovers the feed with the accepting voter offline. Both engines passed on the stripped Debug build. Five additional Raft runs passed on fresh clusters. Those runs do not establish a bound on failover latency.
+
 ## Follow-up on relational pages
 
 The [scheduler](../../pkg/antfly/src/api/http_server.zig) passes its original shard assignment to activation and retirement page commits, including failure records and smaller retries. Before BEGIN, the [coordinator](../../pkg/antfly/src/api/distributed_txn.zig) requires a participant for the scheduled table and group carrying the right command and range key. A row predicate alone cannot satisfy that check. The [data server](../../pkg/antfly/src/data/runtime.zig) routes that participant’s PREPARE through the existing local Raft or QuePaxa owned writer. A successor may resolve a transaction already prepared.

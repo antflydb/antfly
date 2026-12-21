@@ -1075,7 +1075,8 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                     f"commit reply not observed, public response: "
                     f"{result.status_code if result is not None else None} "
                     f"{result.text if result is not None else ''}\n"
-                    f"{fault.transaction_observations}\n"
+                    f"transaction phases: {fault.transaction_observations}\n"
+                    f"owner failures: {fault.failed_responses()}\n"
                     f"{backups._read_log_tail(frontend_log)}\n{cluster.debug_logs()}"
                 )
             coordinator, committed = fault.accepted_request
@@ -1099,6 +1100,24 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                 assert not response.ok, response.text
             except requests.RequestException:
                 pass
+
+        # Every participant must have accepted exactly one BEGIN and one
+        # PREPARE for this transaction before the lost COMMIT reply.
+        def accepted_paths(phase):
+            return [
+                path
+                for _, path, observed, status, _, txn_id in fault.transaction_observations
+                if observed == phase
+                and status == 201
+                and txn_id == committed["_transaction"]["txn_id"]
+            ]
+
+        begun = accepted_paths("begin_ordinary_completion_v1")
+        prepared = accepted_paths("prepare_ordinary_completion_v1")
+        assert len(begun) == len(set(begun)) == len(documents), (
+            fault.transaction_observations
+        )
+        assert sorted(prepared) == sorted(begun), fault.transaction_observations
 
         # Leave the voter that accepted the COMMIT offline and reopen only
         # the surviving majority. A retry of the original write could hide

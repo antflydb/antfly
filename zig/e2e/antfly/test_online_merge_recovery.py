@@ -219,6 +219,19 @@ def parse_owner_control(body, path):
             control = json.loads(control["batch_json"])
         except ValueError:
             return {}
+    # Exact BEGIN and PREPARE carry the serialized private batch as a
+    # string. Decode only that envelope, leaving arbitrary strings opaque.
+    if (
+        path.endswith("/batch-routed-v1")
+        and isinstance(control, list)
+        and len(control) == 2
+        and control[0] == "exact-prepare-batch-v1"
+        and isinstance(control[1], str)
+    ):
+        try:
+            control = json.loads(control[1])
+        except ValueError:
+            return {}
     # Ordinary writes tag the begin request with the transaction producer.
     # The fault needs this coordinator's accepted decision before it can
     # intercept a participant's reply for the same transaction.
@@ -245,7 +258,6 @@ def parse_owner_control(body, path):
             "row-semantics-batch-v4",
             "document-revisions-batch-v1",
             "prepared-enrichments-batch-v1",
-            "exact-prepare-batch-v1",
         ):
             control = payload
     if not isinstance(control, dict):
@@ -543,6 +555,7 @@ class OwnerLinkFault:
                             txn.get("phase"),
                             response.status_code,
                             response.text[:256],
+                            txn.get("txn_id"),
                         )
                     )
                 return
@@ -788,6 +801,25 @@ def test_owner_link_fault_matches_versioned_control_batches(marker, window, payl
     control = parse_owner_control(body, "/internal/groups/7/batch-routed-v1")
     assert fault.block(0, control)
     assert fault.observed() == {0}
+
+
+def test_owner_link_fault_tracks_exact_prepare_without_losing_its_reply():
+    fault = OwnerLinkFault("completion_commit_reply")
+    fault.heal_with_lost_reply()
+    path = "/internal/v1/groups/7/tables/rows/batch-routed-v1"
+    payload = {
+        "_transaction": {"phase": "prepare_ordinary_completion_v1", "txn_id": "example"}
+    }
+    wire = json.dumps(["exact-prepare-batch-v1", json.dumps(payload)]).encode()
+    control = parse_owner_control(wire, path)
+    assert control["_transaction"] == payload["_transaction"]
+    assert not fault.drop_reply(0, control)
+    assert parse_owner_control(b'["exact-prepare-batch-v1","bad"]', path) == {}
+    assert parse_owner_control(json.dumps(payload).encode(), path) == control
+    payload["_transaction"].update(phase="resolve_completion_v1", status="committed")
+    decision = parse_owner_control(json.dumps(payload).encode(), path)
+    assert fault.drop_reply(0, decision)
+    assert not fault.drop_reply(0, decision)
 
 
 def test_owner_link_fault_interrupts_only_a_committed_restore_follower():
