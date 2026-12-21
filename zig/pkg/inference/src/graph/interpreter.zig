@@ -2677,6 +2677,14 @@ pub fn executeNode(
             return executeGeluBackwardFallback(graph.allocator, graph.node(ins[0]).output_shape, cb, V.get(ins[0]), V.get(ins[1]), true);
         },
 
+        .fused_channel_residual => |attrs| {
+            const run = cb.vtable.channelResidual orelse return error.UnsupportedPrimitiveOp;
+            return run(cb.ptr, V.get(ins[0]), V.get(ins[1]), graph.node(node_id).output_shape.dims[0..4].*, attrs);
+        },
+        .fused_conv2d_post => |attrs| {
+            const run = cb.vtable.convPost orelse return error.UnsupportedPrimitiveOp;
+            return run(cb.ptr, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), if (ins.len == 4) V.get(ins[3]) else null, attrs);
+        },
         .fused_hard_activation => |activation| {
             const run = cb.vtable.hardActivation orelse return error.UnsupportedPrimitiveOp;
             return run(cb.ptr, V.get(ins[0]), activation);

@@ -344,7 +344,7 @@ fn executeNativePlannedNode(
             );
         },
         .fused_gelu => try cb.gelu(valueAt(values, inputs[0])),
-        .fused_gelu_exact, .fused_hard_activation, .fused_add_mul_scalar => try interpreter.executeNode(graph, cb, values, node_id, exec_state),
+        .fused_conv2d_post, .fused_channel_residual, .fused_gelu_exact, .fused_hard_activation, .fused_add_mul_scalar => try interpreter.executeNode(graph, cb, values, node_id, exec_state),
         .fused_relu => try cb.relu(valueAt(values, inputs[0])),
         .fused_quick_gelu => try cb.quickGelu(valueAt(values, inputs[0])),
         .fused_softmax => |attrs| try cb.primSoftmax(valueAt(values, inputs[0]), attrs.dim),

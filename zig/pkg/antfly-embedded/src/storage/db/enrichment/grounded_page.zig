@@ -62,8 +62,12 @@ pub fn save(a: std.mem.Allocator, unit: *document.Unit, page: Page) !void {
 
 // Coverage is deliberately asymmetric. A tiny stamp in a large detection,
 // or an entire page block overlapping a small sign, proves nothing.
+fn intersectionArea(box: PixelBox, text: PixelBox) f64 {
+    return @max(0, @min(box[2], text[2]) - @max(box[0], text[0])) * @max(0, @min(box[3], text[3]) - @max(box[1], text[1]));
+}
+
 fn covered(box: PixelBox, text: PixelBox) bool {
-    const intersection = @max(0, @min(box[2], text[2]) - @max(box[0], text[0])) * @max(0, @min(box[3], text[3]) - @max(box[1], text[1]));
+    const intersection = intersectionArea(box, text);
     const area = (box[2] - box[0]) * (box[3] - box[1]);
     const ref = (text[2] - text[0]) * (text[3] - text[1]);
     return area > 0 and ref > 0 and intersection >= 0.7 * area and intersection >= 0.5 * ref;
@@ -72,15 +76,17 @@ fn covered(box: PixelBox, text: PixelBox) bool {
 pub fn coversNative(unit: document.Unit, page: Page) bool {
     const d = unit.native_text_diagnostics orelse return false;
     const g = d.glyph_mappings orelse return false;
-    if (!d.extraction_complete or d.semantic_coverage == .unknown or d.has_unrendered_annotations or d.actual_text_incomplete or d.outline_fallback or d.outside_page_runs != 0 or d.invisible_runs != 0 or d.unaligned_runs != 0 or d.unpositioned_spans != 0 or d.emitted_run_count == 0 or d.emitted_run_count != d.source_run_count or g.direct == 0 or g.fallback != 0 or g.unresolved != 0 or (unit.page_rotation orelse 0) != 0) return false;
+    if (!d.extraction_complete or d.has_nontext_visual or document.footerIdentifier(unit.text) or d.semantic_coverage == .unknown or d.has_unrendered_annotations or d.actual_text_incomplete or d.outline_fallback or d.outside_page_runs != 0 or d.invisible_runs != 0 or d.unaligned_runs != 0 or d.unpositioned_spans != 0 or d.emitted_run_count == 0 or d.emitted_run_count != d.source_run_count or g.direct == 0 or g.fallback != 0 or g.unresolved != 0 or (unit.page_rotation orelse 0) != 0) return false;
     if (page.detections.len == 0 or unit.text_regions.len > 1024 or !document.hasMeaningfulOcrContent(unit.text) or document.uncertainIdentifier(unit.text) or std.ascii.findIgnoreCase(unit.text, "[redacted]") != null) return false;
     const b = unit.page_bbox orelse return false;
     const scale = @as(f64, @floatFromInt(unit.ocr_effective_render_dpi orelse return false)) / 72;
     const h: f64 = @floatFromInt(page.height);
     if (scale <= 0 or @ceil((b[2] - b[0]) * scale) != @as(f64, @floatFromInt(page.width)) or @ceil((b[3] - b[1]) * scale) != h) return false;
+    const meaningful = retainedSpans(unit);
     for (page.detections) |det| {
         if (det.confidence < 0.9) return false;
-        for (unit.text_regions) |region| {
+        for (unit.text_regions, 0..) |region, i| {
+            if (!meaningful[i]) continue;
             const t = region.bbox;
             if (covered(det.bbox, .{ (t[0] - b[0]) * scale, h - (t[3] - b[1]) * scale, (t[2] - b[0]) * scale, h - (t[1] - b[1]) * scale })) break;
         } else return false;
@@ -88,15 +94,122 @@ pub fn coversNative(unit: document.Unit, page: Page) bool {
     return true;
 }
 
-pub fn missingRegions(a: std.mem.Allocator, page: Page, regions: []const document.OcrReaderRegion) ![]const PixelBox {
-    var boxes: std.ArrayList(PixelBox) = .empty;
-    errdefer boxes.deinit(a);
-    for (page.detections) |det| {
-        for (regions) |region| {
-            if (region.coordinate_space == .image_pixels_top_left and document.hasMeaningfulOcrContent(region.text) and covered(det.bbox, region.bbox orelse continue)) break;
-        } else try boxes.append(a, det.bbox);
+// A caption may mention lettering that the literal pass missed. Treat such
+// quotations as a reason to inspect the source, never as transcription.
+// Bound the work across the page, including adversarial repeated prefixes.
+fn mentionsMissingText(description: []const u8, literal: []const u8, budget: *usize) bool {
+    for ([_][2][]const u8{ .{ "\"", "\"" }, .{ "“", "”" }, .{ "«", "»" } }) |quotes| {
+        var rest = description;
+        while (std.mem.indexOf(u8, rest, quotes[0])) |start| {
+            rest = rest[start + quotes[0].len ..];
+            const end = std.mem.indexOf(u8, rest, quotes[1]) orelse break;
+            const phrase = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
+            rest = rest[end + quotes[1].len ..];
+            if (!document.hasMeaningfulOcrContent(phrase)) continue;
+            if (budget.* == 0 or phrase.len > 512 or phrase.len > literal.len) return true;
+            budget.* -= 1;
+            var cursor: usize = 0;
+            while (std.ascii.findIgnoreCasePos(literal, cursor, phrase)) |at| {
+                const after = at + phrase.len;
+                if ((at == 0 or !std.ascii.isAlphanumeric(literal[at - 1])) and (after == literal.len or !std.ascii.isAlphanumeric(literal[after]))) break;
+                cursor = after;
+                if (cursor > literal.len - phrase.len) return true;
+            } else return true;
+        }
     }
-    return boxes.toOwnedSlice(a);
+    return false;
+}
+
+test "content aware OCR caption hints require distinct uncorroborated words" {
+    var budget: usize = 64;
+    try std.testing.expect(!mentionsMissingText("A door", "", &budget));
+    try std.testing.expect(!mentionsMissingText("The sign says \"Open\"", "OPEN now", &budget));
+    try std.testing.expect(mentionsMissingText("The sign says “Open”", "unopened", &budget));
+    try std.testing.expect(mentionsMissingText("The door says \"EXIT\"", "", &budget));
+    try std.testing.expect(!mentionsMissingText("The sign says \"...\"", "", &budget));
+}
+
+pub fn withCaptionHints(a: std.mem.Allocator, page: Page, literal: []const u8) ![]const PixelBox {
+    if (page.generated.len == 0) return page.missing;
+    var result: std.ArrayList(PixelBox) = .empty;
+    errdefer result.deinit(a);
+    try result.appendSlice(a, page.missing);
+    var budget: usize = 64;
+    for (page.generated) |region| {
+        if (!mentionsMissingText(region.text, literal, &budget)) continue;
+        if (region.coordinate_space != .image_pixels_top_left) return error.InvalidVisualDescription;
+        const box = @import("ocr_routing.zig").translate(.{ 0, 0, page.width, page.height }, region.bbox) orelse return error.InvalidVisualDescription;
+        // Keep precise detector crops ahead of larger visual hints.
+        for (result.items) |prior| {
+            if (covered(box, prior)) break;
+        } else try result.append(a, box);
+    }
+    return result.toOwnedSlice(a);
+}
+
+// Compare in page points after native/reader selection. A draft may be
+// discarded or shortened, and a transcription-only reader can also return
+// typed regions. Only text linked to retained bytes can satisfy a detection.
+fn pageBox(unit: document.Unit, det: Detection) ?PixelBox {
+    const box = unit.page_bbox orelse return null;
+    const pdf = @import("antfly_pdf");
+    return pdf.nativeRasterBboxToPagePoints(.{ .min_x = box[0], .min_y = box[1], .max_x = box[2], .max_y = box[3] }, unit.ocr_effective_render_dpi orelse return null, unit.ocr_rendered_width orelse return null, unit.ocr_rendered_height orelse return null, unit.page_rotation, det.bbox);
+}
+
+// Validate each span once per page. A malformed or oversized span list
+// cannot authorize a skip. Bound total UTF-8 scanning even for aliases.
+fn retainedSpans(unit: document.Unit) [1024]bool {
+    var meaningful: [1024]bool = @splat(false);
+    if (unit.text_regions.len > meaningful.len) return meaningful;
+    var remaining = unit.text.len;
+    for (unit.text_regions, 0..) |region, i| {
+        const span = region.span;
+        if (span[0] >= span[1] or span[1] > unit.text.len) continue;
+        const bytes = unit.text[span[0]..span[1]];
+        if (bytes.len > remaining) break;
+        remaining -= bytes.len;
+        meaningful[i] = document.hasMeaningfulOcrContent(bytes);
+    }
+    return meaningful;
+}
+
+const Coverage = enum { outside, ambiguous, matched };
+
+fn coverage(unit: document.Unit, det: Detection, meaningful: *const [1024]bool) Coverage {
+    const target = pageBox(unit, det) orelse return .outside;
+    if (unit.text_regions.len > meaningful.len) return .outside;
+    var status: Coverage = .outside;
+    for (unit.text_regions, 0..) |region, i| {
+        if (!meaningful[i]) continue;
+        if (covered(target, region.bbox)) return .matched;
+        if (intersectionArea(target, region.bbox) > 0) status = .ambiguous;
+    }
+    return status;
+}
+
+pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
+    const raw = unit.grounded_page_json orelse return;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var page = try std.json.parseFromSliceLeaky(Page, scratch, raw, .{});
+    if (page.width != unit.ocr_rendered_width or page.height != unit.ocr_rendered_height or page.detections.len > 1024 or page.version != 1) return error.InvalidDetection;
+    var boxes: std.ArrayList(PixelBox) = .empty;
+    // Spend the crop budget on wholly unrepresented locations first.
+    // Keep ambiguous overlaps for review, even when the budget runs out.
+    if (page.detections.len != 0) {
+        const meaningful = retainedSpans(unit.*);
+        var ambiguous: std.ArrayList(PixelBox) = .empty;
+        for (page.detections) |det| switch (coverage(unit.*, det, &meaningful)) {
+            .outside => try boxes.append(scratch, det.bbox),
+            .ambiguous => try ambiguous.append(scratch, det.bbox),
+            .matched => {},
+        };
+        try boxes.appendSlice(scratch, ambiguous.items);
+    }
+    page.missing = boxes.items;
+    page.missing = try withCaptionHints(scratch, page, unit.text);
+    if (page.missing.len != 0 or document.hasUncoveredDetection(unit.*)) try save(a, unit, page);
 }
 
 const recovery = @import("ocr_region_recovery.zig");
@@ -143,10 +256,46 @@ test "content aware OCR rejects detector silence and finds omitted signs" {
     const page = try decode(a,
         \\[{"text":"","regions":[{"text":"","bbox":[1,2,21,12],"confidence":0.99,"coordinate_space":"image_pixels_top_left"}]}]
     , "sample", 100, 100);
-    try std.testing.expect((try missingRegions(a, page, &.{})).len == 1);
-    try std.testing.expect((try missingRegions(a, page, &.{.{ .text = "NOTICE", .bbox = .{ 1, 2, 21, 12 }, .coordinate_space = .image_pixels_top_left }})).len == 0);
+    var regions = [_]document.TextRegion{.{ .span = .{ 0, 6 }, .bbox = .{ 1, 88, 21, 98 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .method = @constCast("ocr_text"), .text = @constCast("NOTICE"), .page_bbox = .{ 0, 0, 100, 100 }, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .ocr_effective_render_dpi = 72, .text_regions = &regions, .ocr_attempted = true };
+    try save(a, &unit, page);
+    try reconcile(a, &unit);
+    try std.testing.expect(!document.hasUncoveredDetection(unit));
+    unit.text = &.{};
+    try reconcile(a, &unit);
+    try std.testing.expect(document.hasUncoveredDetection(unit));
+    try std.testing.expect(document.pageTasks(unit).?.ocr == .partial);
+    unit.text = @constCast("NOTICE");
+    try reconcile(a, &unit);
+    try std.testing.expect(!document.hasUncoveredDetection(unit));
+    unit.native_text_diagnostics = .{ .source_run_count = 1, .emitted_run_count = 1, .glyph_mappings = .{ .direct = 6 } };
+    try std.testing.expect(coversNative(unit, page));
+    unit.native_text_diagnostics.?.has_nontext_visual = true;
+    try std.testing.expect(!coversNative(unit, page));
+    unit.native_text_diagnostics.?.has_nontext_visual = false;
+    unit.text = @constCast("ABCD00000001");
+    try std.testing.expect(!coversNative(unit, page));
     try std.testing.expectError(error.InvalidDetection, decode(a, "[]", "sample", 100, 100));
     try std.testing.expectError(error.InvalidDetection, decode(a,
         \\[{"text":"","regions":[{"text":"","bbox":[1,2,101,12],"confidence":0.99,"coordinate_space":"image_pixels_top_left"}]}]
     , "sample", 100, 100));
+}
+
+test "content aware OCR spends the last recovery slot outside a coarse text block" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var regions = [_]document.TextRegion{.{ .span = .{ 0, 6 }, .bbox = .{ 0, 60, 100, 100 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1, .method = @constCast("ocr_text"), .text = @constCast("NOTICE"), .page_bbox = .{ 0, 0, 100, 100 }, .ocr_rendered_width = 100, .ocr_rendered_height = 100, .ocr_effective_render_dpi = 72, .text_regions = &regions, .ocr_attempted = true };
+    const first = Detection{ .bbox = .{ 2, 4, 24, 10 }, .text = "", .confidence = 0.97, .coordinate_space = "image_pixels_top_left" };
+    var second = first;
+    second.bbox = .{ 50, 70, 80, 90 };
+    try save(a, &unit, .{ .width = 100, .height = 100, .detections = &.{ first, second } });
+    try reconcile(a, &unit);
+    const one = (try plan(a, unit, 100, 100, 1)).?;
+    try std.testing.expectEqual(@as(u32, 54), one.boxes[0].top);
+    const both = (try plan(a, unit, 100, 100, 2)).?;
+    try std.testing.expectEqual(@as(usize, 2), both.count);
+    try std.testing.expectEqual(@as(u32, 0), both.boxes[1].top);
+    try std.testing.expect(document.hasUncoveredDetection(unit));
 }

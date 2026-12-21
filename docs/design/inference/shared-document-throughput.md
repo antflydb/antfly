@@ -237,7 +237,9 @@ Both the graph interpreter and the native partition executor use the same exact 
 
 On macOS 15 or later, eligible large convolutions split lowering and BLAS together by output band. Each worker saves and restores its own BLAS threading mode. Keep the full reduction on one worker and restore settings before returning the worker to the caller. Smaller convolutions keep their normal matrix dispatch.
 
-Further candidates include post-reduction channel offsets, ReLU and exact GELU on single-consumer convolution outputs. For an ONNX Add after Conv, perform the addition after summation. Moving it into the initial bias can change rounding. Validate shared branches, odd tails, retained outputs and dynamic shapes against the unfused graph before enabling each pattern.
+The final native ONNX pass in `graph/native_image_fusion.zig` owns two rewrites. A convolution can apply a channel offset or normalization and then an activation while its result is still hot. A channel residual can compute the gated product and add the original plane in one pass. Match static F32 NCHW axes and preserve operand order. A graph output or second live consumer protects the intermediate. Recompute liveness after the rewrite and retain all externally bound IDs.
+
+Four shared programs in `ops/native_compute.zig` handle the new execution paths. `ConvPost` adds offsets after the full reduction and preserves the individual steps of normalization, hard activations, ReLU and exact GELU. `ChannelResidualRows` keeps the gate distinct and never writes through a borrowed plane. `PointwiseBands` partitions large 1×1 products across the existing pool with strided inputs and outputs. `MaxPool2x2Rows` schedules independent rows. Existing spatial and depthwise programs apply aligned post operations in the worker. Irregular tails keep the reference order. The depthwise strip path uses clipped shuffles for supported 3×3, 5×5 and 7×7 geometries. Keep cached weights immutable and avoid folding channel offsets into the initial bias, which changes rounding.
 
 In the v5 mobile graph the new gate fusion reduced standalone multiplies from 40 to 16 and separate scalar affine operations from 52 to 4. The 34 hard activations remained. Each v6 graph has 13 different-input gates that cannot use the self-product rule. Never infer the gate identity from the output shape. A four-thread alternating trial on the maintenance branch measured 31.76 → 26.26 ms for mobile, 18.59 → 18.63 ms for tiny and 38.53 → 37.98 ms for small when adding the adjacent scalar stages and using the shared GELU path. The host had competing builds. Treat the v6 differences as noise.
 
@@ -255,7 +257,7 @@ A separate Darwin dispatch experiment improved tiny from 19.24 to 16.94 ms but r
 
 See the [CPU qualification procedure](../pdf/content-aware-ocr.md#cpu-qualification) for the reference inputs and speed gate.
 
-### Warm detector graph measurements
+### Warm detector graph measurements before convolution post operations
 
 Apple M4 Max, native CPU, stripped Zig 0.17.0 ReleaseFast, Metal disabled, ORT 1.32.0 CPU execution provider. Each cell is a median over 26 measured samples in the alternating run described above. Other compilations were active on this host. Input SHA-256 was `d428a5e48b9185f5bd8a65c2943b122107fed276b3d8cc2968f358cb2ece9faa`. The comparator checks the weights against the export pins in `scripts/bench/paddle_reference.py`.
 
@@ -269,3 +271,22 @@ Apple M4 Max, native CPU, stripped Zig 0.17.0 ReleaseFast, Metal disabled, ORT 1
 | v6-small | 4 | 21.72 | 17.95 | 2.83e-05 |
 
 No pixel crossed a detection threshold. All single-thread cells met the speed target. The four-thread comparison failed the performance gate. Repeat on an idle deployment-class host before sizing a pool. Graph timing alone cannot establish request latency or text recall.
+
+### Warm graphs with convolution post operations
+
+The same graph gate, input digest and thread budgets were used again on the M4 Max. No detection threshold crossings occurred.
+
+| Export | Threads | Native ms | ORT ms | Maximum absolute error |
+|---|---:|---:|---:|---:|
+| v5-mobile | 1 | 18.70 | 31.11 | 1.9e-05 |
+| v6-tiny | 1 | 13.53 | 20.57 | 5.36e-05 |
+| v6-small | 1 | 26.80 | 42.32 | 2.83e-05 |
+| v5-mobile | 4 | 10.60 | 12.56 | 1.79e-05 |
+| v6-tiny | 4 | 8.99 | 9.62 | 5.36e-05 |
+| v6-small | 4 | 18.16 | 19.46 | 2.83e-05 |
+
+All six comparisons passed in this run. Earlier four-thread runs were mixed, with tiny and small at 9.08 and 16.28 ms against 7.61 and 15.57 ms before the latest depthwise scheduling changes. A separate alternating four-thread comparison of the frozen native binary with the new one measured 19.42 → 22.40, 19.82 → 14.90 and 29.81 → 23.66 ms for mobile, tiny and small respectively. Mobile regressed in that window. Concurrent compilations made the four-thread results variable. Require repeated trials on idle deployment hardware before selecting a worker count.
+
+A repeat on the same binaries measured 20.25/33.74, 15.09/23.53, 28.53/46.13 ms at one thread and 12.97/13.32, 9.19/8.34, 13.87/15.95 ms at four threads. Each pair is native/ORT, in mobile, tiny and small order. Tiny missed the four-thread target on the repeat. No score crossed the threshold.
+
+Profile by convolution shape and thread budget at the deployed resolution. Measure packing, lowering, compute and time waiting for helpers separately. Prefer reusing prepared weights and avoiding full-frame temporary layouts over adding more elementwise passes. Recheck retained memory with multiple resident sessions and compare actual decoded regions as well as heatmap errors.

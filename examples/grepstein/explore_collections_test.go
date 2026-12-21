@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -380,6 +381,34 @@ func TestExplorerCollectionIndexIsolation(t *testing.T) {
 	}
 }
 
+func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
+	var g pageGeometry
+	g.Width, g.Height = 500, 900
+	g.Grounding = `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":"OPEN","box":[1,2,30,50]}]}`
+	g.Recovery.Route, g.Recovery.Outcome, g.Recovery.Calls = "detected", "review", 1
+	g.Recovery.ModelHash = fmt.Sprintf("%x", sha256.Sum256([]byte("alternate")))
+	if got := g.reviewCandidates(); got == nil || got.Items[0].Text != "OPEN" {
+		t.Fatal(got)
+	}
+	for _, change := range []func(*pageGeometry){
+		func(p *pageGeometry) { p.Width++ },
+		func(p *pageGeometry) { p.Recovery.ModelHash = "bad" },
+		func(p *pageGeometry) { p.Recovery.Outcome = "failed" },
+		func(p *pageGeometry) { p.Recovery.Route = "photo" },
+		func(p *pageGeometry) { p.Recovery.Calls = 0 },
+		func(p *pageGeometry) { p.Grounding = strings.ReplaceAll(p.Grounding, "30,50", "30,950") },
+		func(p *pageGeometry) {
+			p.Grounding = strings.ReplaceAll(p.Grounding, "OPEN", strings.Repeat("a", 8193))
+		},
+	} {
+		bad := g
+		change(&bad)
+		if bad.reviewCandidates() != nil {
+			t.Fatal("invalid suggestion was returned")
+		}
+	}
+}
+
 func TestPageRegions(t *testing.T) {
 	version := strings.Repeat("a", 64) + ":1"
 	revision := "1"
@@ -399,7 +428,7 @@ func TestPageRegions(t *testing.T) {
 			t.Error("alias missing")
 		}
 		if queries%2 == 1 {
-			if strings.Contains(string(raw), "text_regions") {
+			if strings.Contains(string(raw), "text_regions") || strings.Contains(string(raw), "grounded_page_json") {
 				t.Error("large cursor projection")
 			}
 			fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"_sort":["a","b"]}]}}]}`)
@@ -411,14 +440,18 @@ func TestPageRegions(t *testing.T) {
 		if stale.Load() {
 			revision = "2"
 		}
-		fmt.Fprint(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"hierarchy":{"artifact":{"name":"units"}},"_source":{"text":"private transcript","provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}]}}}]}}]}`)
+		if strings.Contains(string(raw), "grounded_page_json") != (queries == 2) {
+			t.Error("unexpected grounding projection")
+		}
+		grounding := `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","generated":[{"text":"generated story"}],"candidates":[{"text":"private crop","box":[1,2,30,50]}]}`
+		fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":"pin","hits":{"hits":[{"hierarchy":{"artifact":{"name":"units"}},"_source":{"text":"private transcript","provenance":{"page_number":2,"page_bbox":[0,0,5,5],"text_regions":[{"bbox":[1,1,2,2],"text":"private"}],"ocr_rendered_width":500,"ocr_rendered_height":900,"ocr_recovery":{"route":"detected","outcome":"review","calls":1,"configured_model_sha256":"%x"},"grounded_page_json":%q}}}]}}]}`, sha256.Sum256([]byte("alternate")), grounding)
 	}))
 	defer server.Close()
 	c := explorerCollection{Profile: "pdf", tableURL: server.URL, TextIndex: "document_search"}
 	adminRequest := httptest.NewRequest("GET", "/api/page-regions?id=x&page=11&artifact=units&version="+version, nil)
 	adminResult := httptest.NewRecorder()
 	c.handler(server.Client(), "", nil).ServeHTTP(adminResult, adminRequest.WithContext(context.WithValue(adminRequest.Context(), iapIdentity{}, "engineer@antfly.io")))
-	if adminResult.Code != 200 || !strings.Contains(adminResult.Body.String(), "private transcript") {
+	if adminResult.Code != 200 || !strings.Contains(adminResult.Body.String(), "private transcript") || !strings.Contains(adminResult.Body.String(), "private crop") || strings.Contains(adminResult.Body.String(), "generated story") {
 		t.Fatal(adminResult.Body.String())
 	}
 	for i, want := range []int{200, 409, 409} {

@@ -622,6 +622,11 @@ pub fn createSessionWithOptions(
     var program_owned = true;
     errdefer if (program_owned) program.deinit();
     try validateImportedGraph(&program.graph, "shared_preparation");
+    if (requested_backend == .native and try @import("../graph/native_image_fusion.zig").run(allocator, &program.graph)) {
+        const analysis = try graph_interpreter.CachedAnalysis.compute(allocator, &program.graph);
+        program.analysis.deinit(allocator);
+        program.analysis = analysis;
+    }
     try validateRuntimeShapeBackend(&program.graph, requested_backend);
 
     const remapped_params = try remapReachableParameters(
