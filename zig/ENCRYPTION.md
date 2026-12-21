@@ -3986,10 +3986,8 @@ Run from the repository root with the proxy and PostgreSQL tools above.
 ```sh
 (cd go/pkg/sdk && GOWORK=off GOTOOLCHAIN=go1.27.5 go test -c -o ../../../zig/zig-out/bin/tls-ingress.test .)
 ANTFLY_GO_TLS_PROBE="$PWD/zig/zig-out/bin/tls-ingress.test" \
-ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" \
-zig/e2e/antfly/.venv/bin/python -m pytest -q \
-  zig/e2e/antfly/test_post_quantum_ingress.py::test_hybrid_tls_proxy_for_http_and_pgwire \
-  zig/e2e/antfly/test_post_quantum_ingress.py::test_strict_tls_relay_verifies_both_http_and_pgwire_hops
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus go-sdk-ingress --binary zig/zig-out/bin/antfly
 ```
 
 The three ingress profiles and two-hop relay passed locally with Go 1.27.5,
@@ -11229,6 +11227,36 @@ zig/e2e/antfly/.venv/bin/python -m pytest -q \
   zig/e2e/antfly/test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot
 ```
 
+For a machine-readable report, use the same probe to run the six local
+tenant cases. The runner records hashes of the CLI and probe, rejects
+missing or skipped cases, and requires evidence of an encrypted filesystem
+on every case. It exercises transactions, backup and restore, snapshot and
+log delivery, gateway grants, incremental recovery and the large restore.
+The large case records elapsed nanoseconds, peak RSS, allocated bytes and
+GC cycles separately for export, interruption, each of three checkpoint
+checks, resume and final readback. Elapsed time includes process startup.
+The runner requires the probe from this checkout with these measurements.
+
+```sh
+ANTFLY_TENANT_SDK_PROBE="$PWD/zig/zig-out/bin/tenant-stream.test" \
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-tenant-sdk --binary zig/zig-out/bin/antfly
+```
+
+On encrypted APFS the six cases passed with CLI `5b123026b9b2` and
+SDK probe `4bcf97b141dc`. Independent destination readback matched all
+8,193 rows. The 32 MiB Go runtime target applied separately to each
+process. Peak RSS includes the client process and excludes the cluster.
+This baseline predates the coordinator abort retry and the #2216 merge.
+
+| Baseline phase | Wall time | Peak SDK RSS |
+|---|---:|---:|
+| Export and sync | 61.87 s | 30.2 MiB |
+| Restore through row 4,096 and interrupt | 872.14 s | 30.5 MiB |
+| Checkpoint after voter restarts 1, 2 and 3 | 0.21, 0.18, 2.66 s | 27.8, 28.0, 28.8 MiB |
+| Reverify and resume | 995.78 s | 29.3 MiB |
+| Independent readback | 66.59 s | 31.1 MiB |
+
 The [incremental merge](../go/pkg/sdk/tenant_delta.go) buffers ciphertext
 in 32 KiB blocks on the active output and each of its two inputs. A run
 must flush successfully before it can be read. Idle runs retain no I/O
@@ -13819,6 +13847,31 @@ Validation reads pin the hidden target through its restore plan and scope.
 The native owner checks the physical pin against the current initialized
 image. Resolution and acknowledgments use the same scoped descriptor as
 transaction preparation.
+
+**SQL owner recovery on encrypted volumes.** From the repository root,
+run the protected SQL cases against both Raft and QuePaxa with
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-sql-owners --binary zig/zig-out/bin/antfly
+```
+
+The 16 cases cover boot pins through metadata failover, distinct foreign-key
+owners, voter replacement and five combinations of private owner loss per
+backend. The fixture checks that the cluster root, voter directories and
+configured keyrings resolve onto the disposable encrypted disk before
+and after the scenario. The Raft cases enable primary, transfer, snapshot
+and WAL protection. QuePaxa also protects metadata. Fixture keys are
+synthetic and local to the test disk. Production KMS isolation requires
+separate qualification. The release selection excludes the Debug-only
+pre-stamp crash injection.
+
+The current replacement drill rotates five directory envelopes per incoming
+voter. These cover both table primaries, both change journals and the API
+transaction session store. Each store retains its identity, changes its
+envelope digest and rejects the old keyring. The Raft WAL keeps its own
+keyring. The boot drill creates both UNLOGGED images after enrollment and
+checks that repeating enrollment preserves the verifier and first receipt.
 
 **Replacement data voter.** Stripped Debug CLI `af254d246378` passed
 `test_enrolled_owner_becomes_encrypted_replacement_voter` on encrypted

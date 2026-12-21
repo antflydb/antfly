@@ -325,3 +325,40 @@ def test_disposable_volume_preserves_data_after_offline():
         assert (mount / "sentinel").read_bytes() == b"recover this file"
         raise ValueError("caller failed")
     assert not mount.parent.exists()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_owner_volume_checks_every_voter_and_keyring(tmp_path, monkeypatch, backend):
+    from test_backup_restore import _assert_owner_device
+
+    mount = tmp_path / "encrypted"
+    mount.mkdir()
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == mount)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    escaped = mount / "escaped"
+    escaped.symlink_to(outside, target_is_directory=True)
+    roles = ["PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"]
+    if backend == "quepaxa":
+        roles.append("METADATA")
+    keyrings = {}
+    for role in roles:
+        path = mount / role
+        path.touch()
+        keyrings[f"ANTFLY_{backend.upper()}_{role}_KEYRING"] = str(path)
+    cluster = SimpleNamespace(
+        backend=backend,
+        root=mount,
+        data_volumes=[mount, mount, mount],
+        process_env=keyrings,
+    )
+    _assert_owner_device(mount, cluster)
+    cluster.data_volumes[1] = escaped
+    with pytest.raises(AssertionError):
+        _assert_owner_device(mount, cluster)
+    cluster.data_volumes[1] = mount
+    for setting, path in keyrings.items():
+        keyrings[setting] = str(escaped)
+        with pytest.raises(AssertionError):
+            _assert_owner_device(mount, cluster)
+        keyrings[setting] = path

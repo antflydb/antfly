@@ -22,6 +22,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -42,6 +43,20 @@ from test_backup_restore import _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
 three_by_three_backup_cluster = _cluster_fixture
+
+
+@pytest.fixture
+def encrypted_owner_workspace(monkeypatch):
+    from encrypted_volumes import encrypted_image
+
+    with encrypted_image("sql-owner", size_gib=8) as root:
+        # Ensure subprocess and Python temporary state share the cluster disk.
+        monkeypatch.setenv("TMPDIR", str(root))
+        monkeypatch.setattr(tempfile, "tempdir", str(root))
+        for backend in ("RAFT", "QUEPAXA"):
+            for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
+                monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+        yield root
 
 
 def _close_cleanly(server):
@@ -698,13 +713,18 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             {
                 "backend": "raft",
                 "auth_enabled": True,
+                "owner_volume": True,
+                "protect_raft_wal": True,
                 "protect_primary": True,
                 "protect_raft_transfer": True,
             },
             id="protected-raft",
         ),
         _quepaxa_backend(
-            test_id="protected-quepaxa", auth_enabled=True, protect_quepaxa_replica=True
+            test_id="protected-quepaxa",
+            auth_enabled=True,
+            owner_volume=True,
+            protect_quepaxa_replica=True,
         ),
     ],
     indirect=True,
@@ -722,45 +742,6 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     protected = (
         f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING" in cluster.process_env
     )
-    if protected:
-        # Establish a classical predecessor on the live cluster before
-        # activating the ML-DSA enrollment. Both images use the same owner.
-        first = (
-            1
-            if cluster.backend == "quepaxa"
-            else cluster.metadata_stable_leader_id(timeout_s=30)
-        )
-        assert first, cluster.debug_logs()
-
-        def classical_ready():
-            value = _boot_observation(cluster.metadata_admin_urls[first - 1], node=node)
-            if (
-                not value
-                or not value.get("registration_current")
-                or not value.get("record")
-            ):
-                return None
-            return value if value["record"]["phase"] == "ready" else None
-
-        classical = wait_until(classical_ready, timeout_s=30)
-        assert classical, cluster.debug_logs()
-        assert not classical.get("sql_binding_pq_key_id")
-        created = _sql(
-            cluster,
-            "CREATE UNLOGGED TABLE prior_image (id BIGINT PRIMARY KEY)",
-            api_url=writer,
-        )
-        prior_table = int(created["ddl_receipt"]["table_id"])
-        assert (
-            _sql(cluster, "INSERT INTO prior_image VALUES (7)", api_url=writer)[
-                "rows_affected"
-            ]
-            == 1
-        )
-        prior = _boot_observation(
-            cluster.metadata_admin_urls[first - 1], prior_table, node=node
-        )["initialized"]
-        assert prior["kind"] == "initialized" and prior["version"] == 1
     cluster._enroll_store_roots(prepare_pq=True)
     if cluster.backend == "quepaxa":
         for index in range(len(cluster.metadata_procs)):
@@ -807,6 +788,26 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     before = observe(leader)
     pin = bytes(before["sql_binding_pq_key_id"])
     assert len(pin) == 32 and any(pin)
+    if protected:
+        # Both images require the enrolled verifier. Repeating enrollment
+        # between writes must preserve the pin and the first receipt.
+        created = _sql(
+            cluster,
+            "CREATE UNLOGGED TABLE prior_image (id BIGINT PRIMARY KEY)",
+            api_url=writer,
+        )
+        prior_table = int(created["ddl_receipt"]["table_id"])
+        assert (
+            _sql(cluster, "INSERT INTO prior_image VALUES (7)", api_url=writer)[
+                "rows_affected"
+            ]
+            == 1
+        )
+        prior = observe(leader, table_id=prior_table)["initialized"]
+        assert prior["kind"] == "initialized" and prior["version"] == 2
+        cluster._enroll_store_roots(prepare_pq=True)
+        assert bytes(observe(leader)["sql_binding_pq_key_id"]) == pin
+        assert observe(leader, table_id=prior_table)["initialized"] == prior
     created = _sql(
         cluster,
         "CREATE UNLOGGED TABLE failover_image (id BIGINT PRIMARY KEY)",
@@ -901,8 +902,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
 
     remaining = next(i for i in range(3) if i + 1 not in (leader, successor))
     cluster.restart_crashed_node(metadata=True, index=remaining)
-    # A crash must reset both UNLOGGED images, including the one first
-    # initialized under the classical policy. The owner pin is durable.
+    # A crash must reset both UNLOGGED images and preserve the owner pin.
     owner = cluster.data_procs[0]
     owner.kill()
     owner.wait(timeout=10)
@@ -948,11 +948,15 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
 _encrypted_fk_clusters = pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        _quepaxa_backend(auth_enabled=True, protect_quepaxa_replica=True),
+        _quepaxa_backend(
+            auth_enabled=True, owner_volume=True, protect_quepaxa_replica=True
+        ),
         pytest.param(
             dict(
                 backend="raft",
                 auth_enabled=True,
+                owner_volume=True,
+                protect_raft_wal=True,
                 protect_primary=True,
                 protect_raft_transfer=True,
             ),
@@ -1524,6 +1528,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
 def _rewrap_replacement_primaries(cluster, node, groups):
     from test_backup_restore import (
         _raft_wal_directories,
+        _session_directory,
         _table_directory_stores,
         _verify_directory_key,
     )
@@ -1541,31 +1546,33 @@ def _rewrap_replacement_primaries(cluster, node, groups):
         )
     )
     stores = set()
+    directories = [_session_directory(replica, identity)]
     for group in groups:
-        for directory, owner in _table_directory_stores(
-            replica, group, identity, cluster.backend
-        ):
-            previous = _verify_directory_key(
-                cluster.cli_binary, directory, owner, old, old_id
-            )
-            command = [
-                cluster.cli_binary,
-                "storage",
-                "rewrap-directory-primary",
-                directory,
-                owner,
-                old,
-                new,
-            ]
-            subprocess.run(command, capture_output=True, check=True, timeout=15)
-            current = _verify_directory_key(
-                cluster.cli_binary, directory, owner, new, "next"
-            )
-            assert current["store_id"] == previous["store_id"]
-            assert current["sha256"] != previous["sha256"]
-            _verify_directory_key(cluster.cli_binary, directory, owner, old, None)
-            stores.add(current["store_id"])
-    assert len(stores) == 4
+        directories.extend(
+            _table_directory_stores(replica, group, identity, cluster.backend)
+        )
+    for directory, owner in directories:
+        previous = _verify_directory_key(
+            cluster.cli_binary, directory, owner, old, old_id
+        )
+        command = [
+            cluster.cli_binary,
+            "storage",
+            "rewrap-directory-primary",
+            directory,
+            owner,
+            old,
+            new,
+        ]
+        subprocess.run(command, capture_output=True, check=True, timeout=15)
+        current = _verify_directory_key(
+            cluster.cli_binary, directory, owner, new, "next"
+        )
+        assert current["store_id"] == previous["store_id"]
+        assert current["sha256"] != previous["sha256"]
+        _verify_directory_key(cluster.cli_binary, directory, owner, old, None)
+        stores.add(current["store_id"])
+    assert len(stores) == 5
     if cluster.backend == "raft":
         ((directory, owner),) = _raft_wal_directories(
             replica, node, groups[:1], identity
@@ -1592,6 +1599,7 @@ def _rewrap_replacement_primaries(cluster, node, groups):
                 "auth_enabled": True,
                 "data_voters": 4,
                 "protect_raft_wal": True,
+                "owner_volume": True,
                 "protect_primary": True,
                 "protect_raft_transfer": True,
             },
@@ -1600,6 +1608,7 @@ def _rewrap_replacement_primaries(cluster, node, groups):
         _quepaxa_backend(
             auth_enabled=True,
             data_voters=4,
+            owner_volume=True,
             protect_quepaxa_replica=True,
             repair_placements=True,
         ),
@@ -1676,10 +1685,19 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
             else cluster.metadata_stable_leader_id(timeout_s=30)
         )
         assert leader
+        if cluster.backend == "quepaxa":
+            # The pre-enrollment process predates the SQL boot protocol.
+            # Register under the new policy before testing a clean close.
+            close_owner()
+            cluster.restart_crashed_node(metadata=False, index=index)
+        first_boot = observe()
+        first_pin = bytes(first_boot["sql_binding_pq_key_id"])
+        assert len(first_pin) == 32 and any(first_pin)
         close_owner()
-        observe(phase="clean")
+        closed = observe(phase="clean")
+        assert closed["record"]["generation"] == first_boot["record"]["generation"]
         cluster.restart_crashed_node(metadata=False, index=index)
-        observe()
+        assert bytes(observe()["sql_binding_pq_key_id"]) == first_pin
         # UNLOGGED creation selects the lowest ready boot. Drain lower
         # numbers before DDL, then rejoin every original replica before
         # requesting a change to the data voter roster.

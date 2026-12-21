@@ -1721,8 +1721,77 @@ def test_tenant_raft_partition(tenant_cluster):
     c.assert_processes_alive()
 
 
+_TENANT_MEASUREMENT = re.compile(
+    r"\s*tenant_large_restore_test\.go:\d+: (?:"
+    r"phase=large-(?:export|interrupt|resume|checkpoint|verify) "
+    r"(?:peak_rss_bytes=(?:\d+|unavailable)|allocated_bytes=\d+ gc_cycles=\d+)"
+    r"|(?:export including sync bytes=\d+|verify and restore first \d+ rows"
+    r"|reverify and restore remaining \d+ rows|verified \d+ destination rows) elapsed=[\d.hmsµun]+"
+    r"|destination unavailable after \d+ rows, restarting readback"
+    r"|tenant unavailable after \d+ confirmed rows, rechecking progress"
+    r"|checkpoint after unavailable response rows=\d+)"
+)
+
+
+def _run_tenant_probe(name, *args, input, timeout, env=None):
+    result = subprocess.run(
+        [
+            os.environ["ANTFLY_TENANT_SDK_PROBE"],
+            "-test.v",
+            f"-test.run=^{name}$",
+            "--",
+            *args,
+        ],
+        input=input,
+        text=True,
+        timeout=timeout,
+        env=env,
+        stdout=subprocess.PIPE,
+    )
+    # The Go runner also exits successfully for a missing or skipped test.
+    # Only forward the probe's recovery counters, never its stdin.
+    metrics = []
+    for line in result.stdout.splitlines():
+        if _TENANT_MEASUREMENT.fullmatch(line):
+            metrics.append(line.split(": ", 1)[1])
+            print(line, flush=True)
+    result.check_returncode()
+    if not any(
+        line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
+    ):
+        pytest.fail(f"tenant SDK probe did not complete {name}")
+    return metrics
+
+
+def test_tenant_sdk_probe_requires_named_pass(monkeypatch, capsys):
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
+    name = "TestTenantLargeRestore"
+
+    def run(output):
+        def complete(command, **options):
+            assert f"-test.run=^{name}$" in command
+            return subprocess.CompletedProcess(command, 0, stdout=output)
+
+        monkeypatch.setattr(subprocess, "run", complete)
+        _run_tenant_probe(name, input="private", timeout=1)
+
+    for output in (
+        "PASS",
+        f"--- SKIP: {name} (0.01s)",
+        f"--- PASS: {name}Other (0.01s)",
+    ):
+        with pytest.raises(pytest.fail.Exception, match="did not complete"):
+            run(output)
+    metric = "tenant_large_restore_test.go:50: phase=large-verify peak_rss_bytes=2345"
+    run(f"{metric}\ntenant_large_restore_test.go:51: private\n--- PASS: {name} (0.02s)")
+    assert capsys.readouterr().out.strip() == metric
+
+
 def test_tenant_transaction(tenant_cluster):
-    c = tenant_cluster
+    _check_tenant_transaction(tenant_cluster)
+
+
+def _check_tenant_transaction(c):
     base = _install_document_cluster(
         c, 3, documents=True, delivery=True, recovery=True
     )[0]
@@ -1817,18 +1886,12 @@ def test_tenant_transaction(tenant_cluster):
     command(commit, payload, 403)
     grant(**caps)
     command(commit, payload, 409)
-    if probe := os.getenv("ANTFLY_TENANT_SDK_PROBE"):
-        subprocess.run(
-            [
-                probe,
-                "-test.run=^TestTenantNativeTransaction$",
-                "--",
-                "tenant-transaction",
-                base,
-            ],
+    if os.getenv("ANTFLY_TENANT_SDK_PROBE"):
+        _run_tenant_probe(
+            "TestTenantNativeTransaction",
+            "tenant-transaction",
+            base,
             input=password,
-            text=True,
-            check=True,
             timeout=60,
         )
         assert sql("SELECT label FROM tenant_docs")["rows"] == [["second"]]
@@ -1900,7 +1963,10 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
 
 
 def test_tenant_restore_and_transform(tenant_cluster):
-    c = tenant_cluster
+    _check_tenant_restore_and_transform(tenant_cluster)
+
+
+def _check_tenant_restore_and_transform(c):
     base = _install_document_cluster(
         c, 3, documents=True, delivery=True, recovery=True
     )[0]
@@ -1964,19 +2030,14 @@ def test_tenant_restore_and_transform(tenant_cluster):
     }
     command(restore, page, 403, table="tenant_restore")
     assert sql("SELECT label FROM tenant_restore")["rows"] == []
-    probe = os.getenv("ANTFLY_TENANT_SDK_PROBE")
-    if probe:
+    if os.getenv("ANTFLY_TENANT_SDK_PROBE"):
         values = ",".join(
             f"('{_native_key('t0', f'bulk{i}')}', 't0', 'bulk', '[1,0]')"
             for i in range(129)
         )
         sql("INSERT INTO tenant_docs (_id,account,label,embedding) VALUES " + values)
-        subprocess.run(
-            [probe, "-test.run=^TestTenantNativeBackup$", "--", "tenant-backup", base],
-            input=password,
-            text=True,
-            check=True,
-            timeout=105,
+        _run_tenant_probe(
+            "TestTenantNativeBackup", "tenant-backup", base, input=password, timeout=105
         )
         assert sql("SELECT count(*) FROM tenant_restore")["rows"] == [["130"]]
     else:
@@ -2647,7 +2708,7 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
                     yield c
 
         if large:
-            _check_large_tenant_restore(cluster, archive)
+            _check_large_tenant_restore(cluster, archive, request.node.user_properties)
         else:
             _check_tenant_streamed_snapshot(cluster, archive)
             expected.add("merged")
@@ -2720,7 +2781,7 @@ def test_restore_diagnostics():
     }
 
 
-def _check_large_tenant_restore(cluster, archive):
+def _check_large_tenant_restore(cluster, archive, properties):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
     def seed(c, admin):
@@ -2766,25 +2827,30 @@ def _check_large_tenant_restore(cluster, archive):
                 api_url=endpoint,
             )
 
-    def run(phase, base, password):
-        subprocess.run(
-            [
-                os.environ["ANTFLY_TENANT_SDK_PROBE"],
-                "-test.v",
-                "-test.run=^TestTenantLargeRestore$",
-                "--",
-                phase,
-                base,
-                str(archive),
-            ],
+    def run(phase, base, password, *, voter=None):
+        start = time.monotonic_ns()
+        metrics = _run_tenant_probe(
+            "TestTenantLargeRestore",
+            phase,
+            base,
+            str(archive),
             input=json.dumps({"password": password, "key": key}),
-            text=True,
-            check=True,
             # The writes include reconciliation of uncertain commits. Keep
             # the independent read phases on the shorter deadline.
             timeout=1200 if phase in ("large-interrupt", "large-resume") else 600,
             env={**os.environ, "GOMEMLIMIT": "32MiB"},
         )
+        label = phase.removeprefix("large-")
+        if voter is not None:
+            label += f"_{voter}"
+        properties.append((f"tenant_{label}_elapsed_ns", time.monotonic_ns() - start))
+        for metric in metrics:
+            if metric.startswith("phase="):
+                reported, *values = metric.split()
+                assert reported == f"phase={phase}"
+                for value in values:
+                    key_name, number = value.split("=")
+                    properties.append((f"tenant_{label}_{key_name}", int(number)))
 
     with cluster() as source:
         base = _install_document_cluster(
@@ -2822,7 +2888,7 @@ def _check_large_tenant_restore(cluster, archive):
                 _stop(target, False, index)
                 target.restart_crashed_node(metadata=False, index=index)
                 assert wait_until(target.all_data_nodes_registered, timeout_s=60)
-                run("large-checkpoint", base, password)
+                run("large-checkpoint", base, password, voter=index + 1)
             run("large-resume", base, password)
             run("large-verify", base, password)
         finally:
@@ -2836,18 +2902,12 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
     def run(op, url, password):
-        subprocess.run(
-            [
-                os.environ["ANTFLY_TENANT_SDK_PROBE"],
-                "-test.run=^TestTenantNativeStream$",
-                "--",
-                op,
-                url,
-                str(tmp_path),
-            ],
+        _run_tenant_probe(
+            "TestTenantNativeStream",
+            op,
+            url,
+            str(tmp_path),
             input=json.dumps({"password": password, "key": key}),
-            text=True,
-            check=True,
             timeout=90,
         )
 
@@ -2893,7 +2953,10 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
 
 
 def test_tenant_snapshot_and_log(tenant_cluster):
-    c = tenant_cluster
+    _check_tenant_snapshot_and_log(tenant_cluster)
+
+
+def _check_tenant_snapshot_and_log(c):
     base, peer, third = _install_document_cluster(c, 3, documents=True, delivery=True)
     password = secrets.token_urlsafe(24)
     grant, sql, command = _tenant_worker(
@@ -2996,25 +3059,18 @@ def test_tenant_snapshot_and_log(tenant_cluster):
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     assert command(export, resume(current))["rows"] == {}
     assert read(deleted)["entry"]["sequence"] == deleted["cursor"] + 1
-    probe = os.getenv("ANTFLY_TENANT_SDK_PROBE")
-    if probe:
-        subprocess.run(
-            [
-                probe,
-                "-test.run=^TestTenantNativeDelivery$",
-                "--",
-                "tenant-delivery",
-                base,
-            ],
+    if os.getenv("ANTFLY_TENANT_SDK_PROBE"):
+        _run_tenant_probe(
+            "TestTenantNativeDelivery",
+            "tenant-delivery",
+            base,
             input=json.dumps(
                 {
                     "password": password,
                     "cursor": {"scope": deleted["scope"], "after": deleted["cursor"]},
                 }
             ),
-            text=True,
             timeout=45,
-            check=True,
         )
     grant(export_rows=True, raw_changes=True)
     command(export, resume(current), 409)
@@ -3110,6 +3166,20 @@ def _check_encrypted_tenant(request, monkeypatch, name, check):
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             check(cluster)
     record_volume_evidence(request)
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
+)
+@pytest.mark.parametrize("operation", ["transaction", "backup", "delivery"])
+def test_encrypted_tenant_sdk(request, monkeypatch, operation):
+    check = {
+        "transaction": _check_tenant_transaction,
+        "backup": _check_tenant_restore_and_transform,
+        "delivery": _check_tenant_snapshot_and_log,
+    }[operation]
+    _check_encrypted_tenant(request, monkeypatch, "tenant-" + operation, check)
 
 
 def _check_document_grant_withdrawal(c):
@@ -3758,6 +3828,15 @@ def _check_tenant_gateway_sdk(c):
             url, headers={**headers, **extra}, data=body, timeout=10
         )
         assert rejected.status_code == 403
+    if os.getenv("ANTFLY_TENANT_SDK_PROBE"):
+        _run_tenant_probe(
+            "TestTenantGatewayNative",
+            "tenant-gateway",
+            bases[leader - 1],
+            input="",
+            timeout=180,
+        )
+        return
     subprocess.run(
         [
             "go",

@@ -49,6 +49,17 @@ def results(path, names, *, volume=False):
                 ),
                 value=local.volume_profile(),
             )
+        if name == local.TENANT_LARGE_CASE:
+            properties = case.find("properties")
+            if properties is None:
+                properties = ET.SubElement(case, "properties")
+            for key in local.TENANT_METRICS:
+                ET.SubElement(
+                    properties,
+                    "property",
+                    name=key,
+                    value="0" if key.endswith("gc_cycles") else "1234",
+                )
         if name == local.CUTOVER_CASE:
             properties = ET.SubElement(case, "properties")
             for key, value in TIMINGS.items():
@@ -300,11 +311,16 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-replica-recovery", 19, {"antfly"}),
+        ("encrypted-sql-owners", 16, {"antfly"}),
+        ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
+        ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
+    monkeypatch.setenv("ANTFLY_GO_TLS_PROBE", "probe")
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
     monkeypatch.setenv("ANTFLY_PRE_FIELD_ROLES_BIN", "ambient")
     monkeypatch.setenv("AWS_PROFILE", "ambient")
     monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
@@ -331,6 +347,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "ANTFLY_RELEASED_LAKE_BIN",
             "ANTFLY_S3_TEST_TLS_PROXY",
         }.intersection(env)
+        assert ("ANTFLY_GO_TLS_PROBE" in env) == (focus == local.GO_TLS_FOCUS)
+        assert ("ANTFLY_TENANT_SDK_PROBE" in env) == (focus == local.TENANT_FOCUS)
         assert ("ANTFLY_HAPROXY" in env) == ("haproxy" in expected_tools)
         assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
         assert command[command.index("-p") + 1] == "no:cacheprovider"
@@ -339,7 +357,13 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             name.split("[")[0]
             if "column_replacement" in name
             or "multi_roster_retirement" in name
-            or focus in (local.REPLICA_FOCUS, local.PEER_FOCUS)
+            or focus
+            in (
+                local.REPLICA_FOCUS,
+                local.PEER_FOCUS,
+                local.TENANT_FOCUS,
+                local.GO_TLS_FOCUS,
+            )
             else name
             for name in expected
         }
@@ -350,10 +374,18 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
             local.NATIVE_FOCUS,
+            local.TENANT_FOCUS,
+            local.OWNER_FOCUS,
         )
         assert env.get("ANTFLY_E2E_QUEPAXA") == (
             "1"
-            if focus in (local.REPLICA_FOCUS, local.NATIVE_FOCUS, local.PEER_FOCUS)
+            if focus
+            in (
+                local.REPLICA_FOCUS,
+                local.NATIVE_FOCUS,
+                local.PEER_FOCUS,
+                local.OWNER_FOCUS,
+            )
             else None
         )
         assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
@@ -364,6 +396,23 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     report = local.qualify_focused(tools[0], focus)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus == local.TENANT_FOCUS:
+        assert report["tenant_restore"] == {
+            phase: dict(
+                elapsed_ns=1234, peak_rss_bytes=1234, allocated_bytes=1234, gc_cycles=0
+            )
+            for phase in (
+                "export",
+                "interrupt",
+                "checkpoint_1",
+                "checkpoint_2",
+                "checkpoint_3",
+                "resume",
+                "verify",
+            )
+        }
+    else:
+        assert "tenant_restore" not in report
     if focus in local.VOLUME_FOCUSES:
         assert report["volume_recovery"] == {
             "profile": local.volume_profile(),
@@ -474,3 +523,36 @@ def test_volume_reports_cannot_mix_platforms(
         local.verify_results(
             path, matrix, require_volume=focus == "managed-encrypted-checkpoints"
         )
+
+
+@pytest.mark.parametrize("bad", ["missing", "duplicate", "unknown", "0", "nan", "-1"])
+def test_tenant_phase_evidence(tmp_path, bad):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.TENANT_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    node = suite.find(".//property[@name='tenant_resume_peak_rss_bytes']")
+    if bad == "duplicate":
+        case = next(case for case in suite if case.get("name").endswith("[large]"))
+        case.find("properties").append(node)
+    elif bad == "unknown":
+        node.set("name", "tenant_resume_estimate")
+    elif bad == "missing":
+        node.set("name", "unrelated")
+    else:
+        node.set("value", bad)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "focus,setting",
+    [
+        (local.TENANT_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.GO_TLS_FOCUS, "ANTFLY_GO_TLS_PROBE"),
+    ],
+)
+def test_sdk_focus_requires_explicit_probe(tools, monkeypatch, focus, setting):
+    monkeypatch.delenv(setting, raising=False)
+    with pytest.raises(ValueError, match=setting):
+        local.qualify_focused(tools[0], focus)

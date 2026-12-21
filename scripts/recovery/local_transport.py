@@ -62,13 +62,62 @@ SNAPSHOT_FOCUS = "managed-snapshot-tls"
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 PEER_FOCUS = "consensus-peer-tls"
-VOLUME_FOCUSES = ("managed-encrypted-checkpoints", REPLICA_FOCUS, NATIVE_FOCUS)
+TENANT_FOCUS = "encrypted-tenant-sdk"
+OWNER_FOCUS = "encrypted-sql-owners"
+GO_TLS_FOCUS = "go-sdk-ingress"
+VOLUME_FOCUSES = (
+    "managed-encrypted-checkpoints",
+    REPLICA_FOCUS,
+    NATIVE_FOCUS,
+    TENANT_FOCUS,
+    OWNER_FOCUS,
+)
 PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
     "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
     "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
 }
+GO_TLS_CASES = {
+    "test_hybrid_tls_proxy_for_http_and_pgwire": (
+        "X25519MLKEM768-rsa:2048",
+        "SecP384r1MLKEM1024-rsa:2048",
+        "SecP384r1MLKEM1024-ML-DSA-87",
+    ),
+    "test_strict_tls_relay_verifies_both_http_and_pgwire_hops": (None,),
+}
+# Select protected variants only. The pre-stamp crash hook is Debug-only.
+OWNER_CASES = {
+    f"{test}[{variant}{backend}]": (None,)
+    for backend in ("raft", "quepaxa")
+    for test, variant in (
+        (
+            "test_sql_boot_pin_survives_metadata_failover_and_owner_restart",
+            "protected-",
+        ),
+        ("test_encrypted_fk_distinct_owners", ""),
+        ("test_enrolled_owner_becomes_encrypted_replacement_voter", ""),
+        *(
+            ("test_encrypted_private_fk_owner_loss", scenario + "-")
+            for scenario in (
+                "local-parent",
+                "remote-parent",
+                "both-lost",
+                "three-lost",
+                "mixed-parents",
+            )
+        ),
+    )
+}
 FOCUSED = {
+    OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
+    GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
+    TENANT_FOCUS: {
+        "test_tenant_failover": {
+            "test_encrypted_tenant_sdk": ("transaction", "backup", "delivery"),
+            "test_encrypted_tenant_gateway_sdk": (None,),
+            "test_encrypted_tenant_streamed_snapshot": ("incremental", "large"),
+        }
+    },
     PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
     NATIVE_FOCUS: {
         "test_backup_restore": {
@@ -133,13 +182,8 @@ TLS_TOOLS = (("haproxy", "ANTFLY_HAPROXY"), ("openssl", "ANTFLY_PQ_OPENSSL"))
 SERVER = {
     **MANAGED_CHECKPOINTS,
     "test_post_quantum_ingress": {
-        "test_hybrid_tls_proxy_for_http_and_pgwire": (
-            "X25519MLKEM768-rsa:2048",
-            "SecP384r1MLKEM1024-rsa:2048",
-            "SecP384r1MLKEM1024-ML-DSA-87",
-        ),
+        **GO_TLS_CASES,
         **PEER_CASES,
-        "test_strict_tls_relay_verifies_both_http_and_pgwire_hops": (None,),
     },
     "test_standby": {
         "test_standby_requires_hybrid_tls_with_private_ca": (
@@ -232,10 +276,47 @@ CUTOVER_METRICS = (
 )
 
 
+TENANT_LARGE_CASE = (
+    "test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot[large]"
+)
+TENANT_PHASES = (
+    "export",
+    "interrupt",
+    "checkpoint_1",
+    "checkpoint_2",
+    "checkpoint_3",
+    "resume",
+    "verify",
+)
+TENANT_METRICS = {
+    f"tenant_{phase}_{field}": (phase, field)
+    for phase in TENANT_PHASES
+    for field in ("elapsed_ns", "peak_rss_bytes", "allocated_bytes", "gc_cycles")
+}
+
+
 def recovery_timings(case, name):
     timings = {}
+    measurements = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name")
+        if key and key.startswith("tenant_"):
+            if (
+                name != TENANT_LARGE_CASE
+                or key not in TENANT_METRICS
+                or key in measurements
+            ):
+                raise ValueError(f"misplaced or repeated tenant measurement: {key}")
+            raw = prop.get("value", "")
+            if (
+                not raw.isascii()
+                or not raw.isdecimal()
+                or len(raw) > 20
+                or (int(raw) == 0 and not key.endswith("_gc_cycles"))
+            ):
+                raise ValueError(f"invalid tenant measurement: {key}")
+            measurements[key] = int(raw)
+            continue
         if key not in CUTOVER_METRICS:
             continue
         if name != CUTOVER_CASE or key in timings:
@@ -244,6 +325,13 @@ def recovery_timings(case, name):
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError(f"invalid recovery measurement: {key}")
         timings[key] = seconds
+    if name == TENANT_LARGE_CASE:
+        if missing := TENANT_METRICS.keys() - measurements.keys():
+            raise ValueError(f"missing tenant measurements: {sorted(missing)}")
+        phases = {phase: {} for phase in TENANT_PHASES}
+        for key, (phase, field) in TENANT_METRICS.items():
+            phases[phase][field] = measurements[key]
+        return {"tenant_restore": phases}
     if name == CUTOVER_CASE:
         if missing := set(CUTOVER_METRICS) - timings.keys():
             raise ValueError(f"missing recovery measurements: {sorted(missing)}")
@@ -273,7 +361,11 @@ def verify_results(path, matrix, *, require_volume=False):
     marker = None
     if matrix == FOCUSED[NATIVE_FOCUS]:
         marker = archive_marker
-    elif require_volume or matrix == FOCUSED[REPLICA_FOCUS]:
+    elif require_volume or matrix in (
+        FOCUSED[REPLICA_FOCUS],
+        FOCUSED[TENANT_FOCUS],
+        FOCUSED[OWNER_FOCUS],
+    ):
         marker = checkpoint_marker
     seen = set()
     timings = {}
@@ -384,15 +476,20 @@ def report_run(scope, tools, builds, started, cases, timings):
     for name, path in tools.items():
         if file_generation(path.stat()) != builds[name][0]:
             raise ValueError(f"executable changed during qualification: {name}")
-    return {
+    report = {
         "version": 1,
         "scope": scope,
         "started_at": started.isoformat(),
         "finished_at": datetime.now(UTC).isoformat(),
         "sha256": {name: digest for name, (_, digest) in builds.items()},
         "passed": cases,
-        **({"signed_recovery": timings} if timings else {}),
     }
+    if timings:
+        if "tenant_restore" in timings:
+            report["tenant_restore"] = timings["tenant_restore"]
+        else:
+            report["signed_recovery"] = timings
+    return report
 
 
 def qualify_focused(binary, focus):
@@ -406,8 +503,21 @@ def qualify_focused(binary, focus):
         SNAPSHOT_FOCUS,
         PEER_FOCUS,
     )
-    env = local_environment(tools, TLS_TOOLS if tls else ())
-    if focus in (REPLICA_FOCUS, NATIVE_FOCUS, PEER_FOCUS):
+    required = TLS_TOOLS if tls else ()
+    if focus == TENANT_FOCUS:
+        if not os.environ.get("ANTFLY_TENANT_SDK_PROBE"):
+            raise ValueError("set ANTFLY_TENANT_SDK_PROBE to the Go tenant probe")
+        required = (("tenant_sdk", "ANTFLY_TENANT_SDK_PROBE"),)
+    if focus == GO_TLS_FOCUS:
+        if not os.environ.get("ANTFLY_GO_TLS_PROBE"):
+            raise ValueError("set ANTFLY_GO_TLS_PROBE to the Go TLS probe")
+        required = (
+            *TLS_TOOLS,
+            ("psql", "ANTFLY_PSQL"),
+            ("go_tls", "ANTFLY_GO_TLS_PROBE"),
+        )
+    env = local_environment(tools, required)
+    if focus in (REPLICA_FOCUS, NATIVE_FOCUS, PEER_FOCUS, OWNER_FOCUS):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
     if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"

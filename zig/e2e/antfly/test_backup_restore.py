@@ -2637,16 +2637,24 @@ def _assert_archive_device(mount, *paths):
         assert resolved.stat().st_dev == mount.stat().st_dev, resolved
 
 
-def _assert_archive_cluster_device(mount, cluster):
+def _assert_owner_device(mount, cluster):
+    roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"]
+    if cluster.backend == "quepaxa":
+        roles.append("METADATA")
     _assert_archive_device(
         mount,
         cluster.root,
         *cluster.data_volumes,
         *(
-            cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
-            for role in ("PRIMARY", "WAL", "DATA", "METADATA", "DATA_SNAPSHOT")
+            cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_{role}_KEYRING"]
+            for role in roles
         ),
     )
+
+
+def _assert_archive_cluster_device(mount, cluster):
+    assert cluster.backend == "quepaxa"
+    _assert_owner_device(mount, cluster)
 
 
 @pytest.fixture
@@ -2723,6 +2731,13 @@ def three_by_three_backup_cluster(
             pytest.skip(f"antfly binary not built for unspecified roles: {resolved}")
 
     options = getattr(request, "param", None)
+    owner_mount = None
+    if isinstance(options, dict) and options.get("owner_volume"):
+        options = options.copy()
+        options.pop("owner_volume")
+        if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1":
+            owner_mount = request.getfixturevalue("encrypted_owner_workspace")
+            options["root_parent"] = owner_mount
     if isinstance(options, dict) and options.get("native_archive"):
         options = options.copy()
         options.pop("native_archive")
@@ -2739,7 +2754,12 @@ def three_by_three_backup_cluster(
             binary, online_merge_enabled=options, **binaries
         )
     try:
+        if owner_mount is not None:
+            _assert_owner_device(owner_mount, cluster)
         yield cluster
+        if owner_mount is not None:
+            _assert_owner_device(owner_mount, cluster)
+            record_volume_evidence(request)
     finally:
         report = getattr(request.node, "rep_call", None)
         cluster.stop(test_failed=bool(report and report.failed))
