@@ -1109,6 +1109,10 @@ pub const Status = enum(u32) {
     conflicting_split_transition = 1155,
     lite_retirement_backlog_exceeded = 1156,
     invalid_manifest = 1157,
+    read_request_timeout = 1158,
+    read_execution_timeout = 1159,
+    read_model_load_timeout = 1160,
+    inference_capacity_unavailable = 1161,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

@@ -62,6 +62,9 @@ pub const Request = struct {
     attempt_report_request: ?u128 = null,
     attempt_report_number: u32 = 0,
     remaining_timeout_header: ?[]const u8 = null,
+    /// Leave bounded time for the peer to return a structured deadline
+    /// response. Never deduct more than 5% of a short remaining budget.
+    response_reserve_ms: u64 = 0,
     /// Borrowed through synchronous execution, including retries and redirects.
     /// Called before request bytes can reach the peer, never during setup.
     /// The callback must be nonblocking and must not reset earlier send proof.
