@@ -677,10 +677,31 @@ The server accepts no tenant-supplied executable or file path.
 
 ### Retrieval and indexes
 
+#### Shared relational storage
+
+SQL can use a shared relational index such as `(account, status, created_at)`
+when `account` is the configured tenant column. On a protected relation
+the adapter supplies the authenticated equality first. It keeps contradictory
+caller predicates, the primary span and the signed owner proof. Each input
+of a join goes through its own binding. A shared reference has no synthetic
+tenant predicate. The additional condition never displaces a caller condition
+at the wire limit.
+
+For a complete tenant span the storage reader considers READY indexes whose
+first key matches the binary tenant equality and whose next key narrows the
+search. It probes costs in the pinned snapshot. It retains the intersection
+of the requested primary span and shard ownership separately from the
+secondary bounds. Every secondary hit must fall in that intersection and
+pass the primary row policy before projection. An ordered primary request,
+point lookup or continuation keeps its primary path. SQL still owns final
+ordering across shards. No per-customer catalog entries are needed.
+
+#### Document and knowledge retrieval
+
 | Path | Visibility and freshness |
 | --- | --- |
 | Document query | Bounded ReadIndex scan of the selected prefix with an owner proof and credential filter. Score text and vectors and compute metrics from the admitted primary images. |
-| Indexed document query | Look up private text and angular postings, deduplicate keys, read authorized primaries and compare the original stream head again before ranking. |
+| Indexed document query | Look up private text and angular postings, deduplicate keys, read authorized primaries and compare the original stream head again before delivery. |
 | Document graph search | Build the adjacency map and angular index in the request arena. Keys identify nodes. Missing targets cannot bridge components. Use exact mode for exhaustive ranking. |
 | Uniform evidence | Use the protected audience projection. The caller cannot choose the audience. |
 | Published contributions | Bind an ordinal bitmap to a specific immutable publication, credential, revision and expiry. Skip denied directories and intersect postings with that bitmap before fetching vectors. |
@@ -688,7 +709,7 @@ The server accepts no tenant-supplied executable or file path.
 | [Reader-specific resolution](source-knowledge.md#reader-specific-resolution) | Versions 6 and 7 build semantic candidates only after the last ACL intersection. Version 7 also binds a bounded scoring expression to the publication. Both named contributions must survive for a curation decision to apply. |
 | External authority | Optional extension for versions 5 through 7 for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
 
-The document posting directory lives in the private control table under
+The original document posting directory lives in the private control table under
 `c1/<table-id>/t/<tenant>/i1/`. Each document has a reverse directory
 and each normalized term or angular bucket has a posting list. Changes
 to both directions commit with the primary write and stream head. A
@@ -711,6 +732,54 @@ general persistent HBC or full-text index needs a matching generation of
 owner-visible postings at every shard, including after a split or rebuild.
 A stale index may omit an eligible row even when final hydration is correct.
 Keep general index routes closed until they can prove coverage at that cut.
+
+#### Checkpointed tenant postings
+
+With `adaptive_search`, the dispatcher writes the private `i2/` directory.
+The first participating stream sequence identifies the generation. Its
+schema version, coverage checkpoint and counters live in the same stream
+head as the change sequence. A schema change starts a fresh generation on
+the next write. Earlier records cannot supply current candidates. Readers
+that understand the extended head refuse to downgrade it to the old layout.
+Upgrade serving nodes before activating this option.
+
+Only a writer with whole-tenant visibility and no credential filter can
+advance coverage. A bounded, authorized key scan consumes a contiguous
+prefix of primary keys with reverse records in this generation or changes
+in this transaction. It stops at the first gap. Only an empty continuation
+proves exhaustion, including across shard boundaries. Writes behind the
+checkpoint maintain their own postings. A competing dispatcher commit
+invalidates the head predicate. Control records, primary rows, grant and
+stream head participate in the same transaction. Direct storage edits
+outside the dispatcher invalidate these assumptions.
+
+Small lists are inline. Larger lists split into 32 stable buckets by
+document key. Splitting one list reads at most 128 inline keys plus the
+pending edits. A subsequent edit reads and rewrites just its bucket and
+directory. The directory commits to the count, serialized length and
+SHA-256 digest of each nonempty bucket. Missing or inconsistent pages
+fail the query. The reader compares the stream version, sequence and
+digest again before delivery. A promotion is durable and lazy. Other lists
+move as they receive changes, without a stop-the-world copy. The physical
+units are private records in the shared store, with no new Raft groups.
+Removing the last entry deletes the page and any empty directory under
+the same head predicate. Deleting a document also removes its reverse
+record, including in a multi-table transaction.
+
+The planner normally re-reads each candidate by key. For an unfiltered
+whole-tenant reader, at least 64 candidates covering at least half of a
+tenant with at most 512 documents can use one authorized range read.
+The result is intersected with the candidate set. If a candidate is
+missing, the reader retries with individual primary lookups. This avoids
+treating a short range page as proof that a candidate was deleted.
+
+The policy and grant checks apply equally to a scan and to indexed
+hydration. Authorization never depends on heat estimates, index counters
+or token matches. A bounded, node-local activity table evicts estimates on
+collision and only affects promotion. Per-query diagnostics require current
+whole-tenant visibility. Recall auditing runs the same scorer over an
+exhaustive authorized scan and compares the top K IDs under the stream
+fence. It is optional because this extra scan can exceed the normal limits.
 
 ### Tenant replication and write handoff
 

@@ -596,8 +596,8 @@ keys before enabling indexed queries.
 
 Check `rows_affected` or use `IndexTenantDocuments(ctx, "documents", keys)`
 and check its mutation outcome. Reindexing issues a change event and leaves
-the primary unchanged. Keep direct writers off this table. The server
-cannot infer completeness of a partial backfill.
+the primary unchanged. Keep direct writers off this table. With only
+`search_index` the server cannot infer completeness of a partial backfill.
 
 Add `"indexed":true` to a query with `text`, `vector` or both. Omit
 `query` and `filter_query`. The index uses at most 256 unique label terms
@@ -608,6 +608,65 @@ candidates and fewer than 4,096 visible documents. Narrow the query or
 split the batch if it exceeds a bound. Vector and hybrid retrieval are
 approximate. Counts and aggregates describe the authorized candidates.
 Omit `indexed` for exhaustive scoring within the scan limit.
+
+#### Adaptive tenant search
+
+After upgrading all serving nodes, set both `"search_index":true` and
+`"adaptive_search":true` on the document table. The first indexed write
+activates the new format for that tenant. Keep both options enabled from
+then on. Backfill existing rows in ascending physical key order with
+`INDEX TENANT DOCUMENTS`, using a credential that can read the whole
+tenant and write the table. Repeat the backfill after schema changes.
+The dispatcher checks the keys against an authorized scan, including when
+upgrading from the original posting format. A missing key keeps the
+checkpoint open. Until coverage is complete, requests use the bounded
+exhaustive path and can fail at the scan limit.
+
+| Request | Plan with complete coverage |
+| --- | --- |
+| Text only, `indexed:true` | Use the tenant's normalized label postings. |
+| Text only, default | Use postings for a promoted tenant when all documents have labels. Otherwise scan. |
+| Vector or hybrid, `indexed:true` | Score exhaustively through 128 documents. Above that, rerank angular candidates and any text matches. |
+| Vector or hybrid, default | Score exhaustively. |
+| Additional query or filter | Use the authorized scan. Omit `indexed`. |
+
+Over 128 documents, or after 120 searches within a node's one-minute
+activity window, the next write enables partitioning. Inline lists split
+on update at 32 keys for promoted tenants and above 128 keys otherwise.
+Each of the 32 buckets can hold up to 16,384 keys and 2 MiB. Per table
+operation the index allows 4,096 control-record reads and 4,096 writes,
+up to 16 MiB in each direction. The same 512-list update and 16,384
+candidate limits apply. Indexed hydration admits fewer than 4,096 visible
+documents and at most 16 MiB of row data.
+
+To measure the plan, send the following to `POST /db/v1/tables/documents/query`.
+
+```json
+{"indexed":true,"vector":[1,0],"limit":10,"index_stats":true,"audit_recall":true}
+```
+
+The top-level `index_stats` contains the plan, generation, coverage,
+document and posting counts, logical posting bytes, partition counts,
+cumulative maintenance writes, bytes and nanoseconds, per-query candidate
+and visible counts, index reads, bytes read and elapsed nanoseconds.
+`dense_read` is true when a single authorized range scan supplied all
+the candidates. Counts and aggregates still use only matching rows.
+`audit_recall` adds `recall_at_k` by comparing an indexed vector or hybrid
+page with exhaustive top K under the same stream head. The extra scan
+must fit the normal scan limit. Use zero offset and a positive limit.
+Only callers with whole-tenant visibility and no credential filter can
+request statistics. In Go, use `QueryTenantDocuments` with
+`sdk.TenantDocumentQuery` and read `result.IndexStats`.
+
+For tenant-keyed relational tables, define a shared relational index with
+the tenant column first, followed by frequently constrained columns. For
+example, a table whose tenant column is `account` can use
+`{"name":"account_status","keys":[{"column":"account"},{"column":"status"}]}`
+in `relational_indexes`. A SQL predicate on `status` can then use the
+authenticated tenant equality automatically. This optimization works
+independently of the document search flags.
+
+#### Document graph traversal
 
 For graph traversal call `SearchTenantDocuments` or send this body to
 `POST /db/v1/sql`. Each document supplies a `label`, an `embedding` and

@@ -156,6 +156,9 @@ pub const Profile = struct {
         replica_principal: ?[]const u8 = null,
         durable_changes: bool = false,
         search_index: bool = false,
+        /// Opt into the checkpointed, partitioned posting format after all
+        /// serving nodes understand the extended change stream head.
+        adaptive_search: bool = false,
         /// Only the fixed, grant-bound retrieval projection can read this
         /// relation. Ordinary SQL must never expose another audience's rows.
         audience_scoped: bool = false,
@@ -212,6 +215,7 @@ pub const Profile = struct {
                     !std.mem.eql(u8, entry.tenant_column, origin.tenant_column)) return error.InvalidConfig;
             }
             if ((entry.sql_writes or entry.durable_changes or entry.search_index) and !entry.document_writes) return error.InvalidConfig;
+            if (entry.adaptive_search and !entry.search_index) return error.InvalidConfig;
             if (entry.document_writes and (!entry.document_api or self.grants_table_id == null)) return error.InvalidConfig;
             if (entry.audience_scoped and (entry.shared_reference or self.grants_table_id == null)) return error.InvalidConfig;
             for (self.tables[0..i]) |other| if (other.table_id == entry.table_id) return error.InvalidConfig;
@@ -432,6 +436,12 @@ test "following validated publications still pins the floor and isolates documen
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     profile.grants_table_id = 11;
     try profile.validate();
+    tables[0].adaptive_search = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    tables[0].search_index = true;
+    try profile.validate();
+    tables[0].search_index = false;
+    tables[0].adaptive_search = false;
     var copy = profile;
     try copy.cloneTables(std.testing.allocator);
     defer copy.freeTables(std.testing.allocator);

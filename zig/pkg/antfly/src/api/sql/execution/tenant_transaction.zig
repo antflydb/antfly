@@ -143,7 +143,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         try @import("tenant_replica.zig").admit(part.x, stream, &tx);
         request.* = try docs.prepareParticipant(part.x, cuts, .{ .table = part.name, .op = .transaction }, part.batch, part.guards.items, stream, &.{}, &tx);
     }
-    requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .predicates = tx.guards.items };
+    requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items };
     for (parts.values()) |part| {
         try authorize(part.x, part.name);
         try adapter.verify(a, part.x.table);

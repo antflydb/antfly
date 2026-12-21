@@ -23,6 +23,7 @@ const sql = @import("execution.zig");
 const jobs = @import("tenant_jobs.zig");
 const delivery = @import("tenant_delivery.zig");
 const postings = @import("tenant_postings.zig");
+const adaptive = @import("tenant_adaptive.zig");
 const grants = @import("tenant_grant.zig");
 const quota = @import("tenant_quota.zig");
 const profile = local.common_config.TenantProfile;
@@ -209,6 +210,13 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
         .query, .search => blk: {
             const engine = local.sql_runtime.tenant_retrieval.document_search;
             const input = try engine.Input.parse(a, body, req.op == .search, name);
+            if (input == .query) {
+                const q = input.query;
+                if (q.index_stats and (!access.entry.adaptive_search or req.tool_grant != null or !try wholeTenant(access, &cuts))) return error.Forbidden;
+                if (access.entry.adaptive_search and (q.indexed or q.index_stats or
+                    (q.text != null and q.vector == null and q.query == null and q.filter_query == null)))
+                    break :blk .{ .body = try adaptive.query(access, input, name, try wholeTenant(access, &cuts)) };
+            }
             const rows = if (input == .query and input.query.indexed)
                 try postings.candidates(access, input.query)
             else
@@ -242,6 +250,11 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     return response;
 }
 
+fn wholeTenant(x: Access, cuts: *sql.Adapter.TenantPolicies) !bool {
+    const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
+    return cut.whole_tenant and x.filter == null;
+}
+
 // Private invalidations never contain payloads. A ring reader that fell
 // behind must rescan. Durable streams keep each sequence separately. The
 // head CAS serializes the writes for a (physical table, tenant) stream.
@@ -271,6 +284,10 @@ pub const Stream = struct {
             stream.version = doc.version;
         }
         try stream.state.admit(x.entry.durable_changes, x.entry.search_index);
+        if (stream.state.search) |state| {
+            if (!x.entry.adaptive_search or !stream.state.indexed or !state.valid(stream.state.sequence)) return error.Forbidden;
+            if (state.through.len != 0) try x.key(state.through);
+        }
         try stream.state.admitRaw(x.entry.raw_changes);
         return stream;
     }
@@ -490,8 +507,10 @@ pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Rou
     var head = stream.state;
     head.sequence = seq;
     head.indexed = x.entry.search_index;
+    if (x.entry.adaptive_search) {
+        head.search = try adaptive.prepare(x, stream, tx, data, seq, try wholeTenant(x, cuts));
+    } else if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
     try tx.writes.append(x.a, .{ .key = stream.head, .value = try std.json.Stringify.valueAlloc(x.a, head, .{ .emit_null_optional_fields = false }) });
-    if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
     const proof = try x.server.rowPolicyWriteProofForPurpose(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, if (req.program != null or req.op == .transaction) .sql_write else .ordinary) orelse return error.Forbidden;
     return .{ .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) };
 }

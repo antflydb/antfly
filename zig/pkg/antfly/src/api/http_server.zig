@@ -4575,6 +4575,7 @@ pub const ApiHttpServer = struct {
     connections_cache: connections_api.Cache = .{ .alloc = undefined },
     local_resource_manager: resource_manager_mod.ResourceManager,
     tenant_admission: common_config.TenantAdmission = .{},
+    tenant_search_activity: @import("sql/execution/tenant_search_activity.zig").Activity = .{},
     tenant_jobs: @import("sql/execution/tenant_jobs.zig").Recovery = .{},
     shared_resource_manager: ?*resource_manager_mod.ResourceManager,
     query_embedding_cache: query_embedding_cache.QueryEmbeddingCache,

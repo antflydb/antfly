@@ -995,6 +995,7 @@ const DocumentsCampaign = struct {
     pub const cold_catalog = true;
     pub const configureAuth = GrantCampaign.configureAuth;
     config: *local.common_config.Config,
+    adaptive: bool = false,
     base: Campaign = .{ .tenant_keys = true },
     grants_id: u64 = 0,
     pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
@@ -1066,6 +1067,7 @@ const DocumentsCampaign = struct {
         table.sql_set_writes = true;
         table.server_jobs = true;
         table.search_index = true;
+        table.adaptive_search = self.adaptive;
         const a = std.testing.allocator;
         const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .pgwire_reads = true, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
         defer a.free(raw);
@@ -1120,6 +1122,13 @@ const DocumentsCampaign = struct {
             \\{"indexed":true,"text":"CREATED","vector":[1,0],"fields":["label"]}
         ;
         try check(&reader, search, indexed, 200, "created");
+        const stats =
+            \\{"indexed":true,"text":"visible","fields":["label"],"index_stats":true}
+        ;
+        if (self.adaptive) {
+            try check(&reader, search, stats, 200, "\"complete\":false");
+            try check(&reader, search, stats, 200, "visible");
+        } else try check(&reader, search, stats, 403, null);
         try check(&reader, search, "{\"indexed\":true,\"text\":\"created\",\"fields\":[\"label\"]}", 200, "created");
         try check(&reader, search, "{\"indexed\":true,\"vector\":[1,0],\"fields\":[\"label\"]}", 200, "created");
         try check(&reader, search, "{\"indexed\":true,\"text\":\"created\",\"filter_query\":{}}", 400, null);
@@ -1129,7 +1138,7 @@ const DocumentsCampaign = struct {
         try check(&reader, sql, poll, 200, "t/YWxwaGE/Yw");
         try check(&writer, batch, "{\"deletes\":[\"t/YWxwaGE/Yw\"]}", 201, "committed");
         try check(&reader, docs ++ "/t%2FYWxwaGE%2FYw", null, 404, null);
-        try check(&reader, search, indexed, 200, "\"hits\":[]");
+        try check(&reader, search, indexed, 200, if (self.adaptive) "visible" else "\"hits\":[]");
         try check(&reader, sql, poll, 200, "invalidate");
         try check(&reader, sql,
             \\{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{"after":3},"tenant_docs"]}
@@ -1181,6 +1190,10 @@ const DocumentsCampaign = struct {
             \\{"statement":"INDEX TENANT DOCUMENTS $1 ON $2","parameters":[{"keys":["t/YmV0YQ/Yg"]},"tenant_docs"]}
         , 403, null);
         try check(&writer, sql, backfill, 200, "\"rows_affected\":1");
+        if (self.adaptive) {
+            try check(&reader, search, stats, 200, "\"plan\":\"inverted\"");
+            try check(&reader, search, "{\"indexed\":true,\"index_stats\":true,\"vector\":[0,1]}", 200, "\"plan\":\"scan\"");
+        }
         try check(&reader, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "visible");
         try check(&writer, sql,
             \\{"statement":"INSERT INTO tenant_docs (_id,tenant_id,label,embedding) VALUES ('t/YWxwaGE/dA','alpha','project','[1,0]'),('t/YWxwaGE/dQ','alpha','project','[0,1]') RETURNING label"}
@@ -1202,12 +1215,23 @@ const DocumentsCampaign = struct {
         }
         try many.appendSlice(a, " RETURNING label");
         try check(&writer, sql, try std.json.Stringify.valueAlloc(a, .{ .statement = many.items }, .{}), 200, "\"rows_affected\":129");
+        if (self.adaptive) {
+            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"candidates\":129");
+            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"dense_read\":true");
+            try check(&reader, search, "{\"indexed\":true,\"vector\":[1,0],\"index_stats\":true,\"audit_recall\":true}", 200, "\"recall_at_k\":1");
+            try check(&reader, search, "{\"indexed\":true,\"vector\":[1,0],\"index_stats\":true}", 200, "\"plan\":\"angular\"");
+        }
         try check(&writer, sql,
             \\{"statement":"UPDATE tenant_docs SET label='changed' WHERE label='many' RETURNING label"}
         , 200, "\"rows_affected\":129");
         try check(&writer, sql,
             \\{"statement":"DELETE FROM tenant_docs WHERE label='changed' RETURNING _id"}
         , 200, "\"rows_affected\":129");
+        if (self.adaptive) {
+            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"candidates\":0");
+            try check(&reader, search, stats, 200, "\"documents\":1");
+            try check(&reader, search, stats, 200, "\"partitioned_lists\":0");
+        }
         // A queued job must compare the same exact NUMERIC parameter as a
         // synchronous statement, even after the worker reloads its record.
         const submit =
@@ -1262,6 +1286,7 @@ const DocumentsCampaign = struct {
         try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY hide_visible ON tenant_docs AS RESTRICTIVE FOR SELECT TO PUBLIC USING (label = 'other')", null);
         const next = try lifecycle.waitPublication(ctx, pin.table_id, .active, pin.policy_generation.?);
         try check(&writer, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "\"hits\":[]");
+        try check(&writer, search, stats, 403, null);
         try check(&writer, docs ++ "/t%2FYWxwaGE%2FYQ", null, 404, null);
         try lifecycle.command(ctx, ctx.admin_headers, "DROP POLICY hide_visible ON tenant_docs", null);
         const restored = try lifecycle.waitPublication(ctx, pin.table_id, .active, next);
@@ -1276,6 +1301,12 @@ const DocumentsCampaign = struct {
         try std.testing.expect(std.mem.indexOf(u8, denied.body, "visible") == null);
     }
 };
+
+test "mounted SQL original joins document profile adaptive tenant indexes verify coverage and authorization" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(DocumentsCampaign, .{ .config = &config, .adaptive = true });
+}
 
 test "mounted SQL original joins document profile fences batch query graph cursor and change polling" {
     var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
@@ -1500,4 +1531,73 @@ const TenantQuorumCampaign = struct {
 
 test "mounted SQL original joins tenant reservations survive a three-voter leader transfer and leader loss" {
     try fixture.runWithState(TenantQuorumCampaign, .{});
+}
+
+const TenantRelationalCampaign = struct {
+    pub const native_auth = true;
+    pub const cold_catalog = true;
+    pub const configureAuth = Campaign.configureAuth;
+    config: *local.common_config.Config,
+    base: Campaign = .{ .tenant_keys = true },
+    grants_id: u64 = 0,
+
+    pub fn nodeConfig(self: *@This()) *const local.common_config.Config {
+        return self.config;
+    }
+    pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
+        var arena = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const grants = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"enabled":{"type":"boolean"},"audience_id":{"type":"string"},"revision":{"type":"integer"}}}}}}
+        , .{});
+        const grant = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"enabled":true,"revision":1,"audience_id":"red"}
+        , .{});
+        try Campaign.seed(ctx, "tenant_grants", grants, &.{
+            .{ .key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
+        });
+        self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        const schema = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"storage_mode":"relational","default_type":"row","relational_indexes":[{"name":"owner_label","keys":[{"column":"tenant_id"},{"column":"label"}]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"keyword"},"label":{"type":"keyword"}},"required":["tenant_id","label"],"additionalProperties":false}}}}
+        , .{});
+        const rows = try std.json.parseFromSliceLeaky([]Row, a,
+            \\[{"key":"t/YWxwaGE/YQ","value":{"tenant_id":"alpha","label":"same"}},{"key":"t/YmV0YQ/Yg","value":{"tenant_id":"beta","label":"same"}},{"key":"t/YWxwaGE/Yw","value":{"tenant_id":"alpha","label":"extra"}}]
+        , .{});
+        try Campaign.seed(ctx, "tenant_docs", schema, rows);
+        try self.base.activatePolicy(ctx, a);
+    }
+    pub fn afterCatalogDrain(self: *@This()) !void {
+        var table = self.base.approved.?;
+        table.native_sql_writes = true;
+        const a = std.testing.allocator;
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
+        defer a.free(raw);
+        const config = try local.common_config.Config.parseFromSlice(a, raw);
+        self.config.deinit();
+        self.config.* = config;
+    }
+    pub fn afterRestart(_: *@This(), ctx: *fixture.Context) !void {
+        _ = try fixture.waitServingSchema(ctx, "tenant_grants", 0);
+        _ = try fixture.waitServingSchema(ctx, "tenant_docs", 0);
+        const auth = try fixture.basicAuthorization(ctx.alloc, "tenant-reader", "test-only-password");
+        defer ctx.alloc.free(auth);
+        var tenant = ctx.*;
+        tenant.reader_headers = &.{.{ .name = "authorization", .value = auth }};
+        try Campaign.expectPair(&tenant, "SELECT tenant_id,label FROM tenant_docs WHERE label='same'", "alpha", "same");
+        try Campaign.expectPair(&tenant, "SELECT a.tenant_id,b.label FROM tenant_docs a JOIN tenant_docs b ON a.label=b.label WHERE a.label='same' AND b.label='same'", "alpha", "same");
+        try Campaign.expectPair(&tenant, "SELECT tenant_id,label FROM tenant_docs WHERE label >= 'extra' ORDER BY label DESC LIMIT 1", "alpha", "same");
+        var other = try query(&tenant, "SELECT tenant_id,label FROM tenant_docs WHERE tenant_id='beta' AND label='same'", false, &.{});
+        defer other.deinit(ctx.alloc);
+        try std.testing.expectEqual(200, other.status);
+        var parsed = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, other.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(0, parsed.value.rows.len);
+    }
+};
+
+test "mounted SQL original joins tenant relational index scopes both sides and keeps contradictory predicates" {
+    var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");
+    defer config.deinit();
+    try fixture.runWithState(TenantRelationalCampaign, .{ .config = &config });
 }

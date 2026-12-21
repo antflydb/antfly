@@ -2465,8 +2465,17 @@ pub const Adapter = struct {
                 if (!scanPermissionsAllow(identity.permissions, table)) return error.Forbidden;
             }
         }
-        const conditions = try alloc.alloc(db_types.RelationalRowQuery.Condition, request.conditions.len);
-        for (request.conditions, conditions) |condition, *output| output.* = .{
+        const classification = if (self.server.tenantTraffic(self.identity.*)) try self.server.tenantProfile().?.lookup(table.id) else null;
+        const partitioned = classification != null and classification.?.tenant_keys;
+        const automatic = request.primary_key == null and request.index_equality == null and !request.primary_order;
+        // The mandatory owner equality is also a useful leading index key.
+        // Keep every user predicate (including contradictory equalities) and
+        // leave the full 256-condition envelope available to existing queries.
+        const scoped = classification != null and !classification.?.shared_reference and table.storage_mode == .relational and
+            automatic and request.after == null and request.conditions.len < 256;
+        const offset: usize = @intFromBool(scoped);
+        const conditions = try alloc.alloc(db_types.RelationalRowQuery.Condition, request.conditions.len + offset);
+        for (request.conditions, conditions[offset..]) |condition, *output| output.* = .{
             .column = condition.column,
             .op = switch (condition.op) {
                 .neq => .ne,
@@ -2498,7 +2507,7 @@ pub const Adapter = struct {
                     .index = if (request.index_equality) |probe| probe.name else null,
                     .lower = if (request.index_equality) |probe| .{ .values = probe.values } else null,
                     .upper = if (request.index_equality) |probe| .{ .values = probe.values } else null,
-                    .auto_index = request.primary_key == null and request.index_equality == null and !request.primary_order,
+                    .auto_index = automatic,
                     .schema_version = table.schema_version,
                 },
             },
@@ -2524,7 +2533,7 @@ pub const Adapter = struct {
             scan_request.from = key;
             scan_request.to = try pointUpperBound(alloc, key);
         }
-        if (self.server.tenantTraffic(self.identity.*) and (try self.server.tenantProfile().?.lookup(table.id)).tenant_keys) {
+        if (partitioned or scoped) {
             // A range only prunes work. The owner must still verify every
             // image against the original signed proof on every page.
             if (scan_request.opts.row_policy_principal_proof.len == 0)
@@ -2532,6 +2541,13 @@ pub const Adapter = struct {
             const module = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
             const tenant = try module.selected(alloc, (self.identity.* orelse return error.Forbidden).metadata_json) orelse return error.Forbidden;
             defer alloc.free(tenant);
+            if (scoped) conditions[0] = .{
+                .column = classification.?.tenant_column,
+                .op = .eq,
+                .value = .{ .string = try alloc.dupe(u8, tenant) },
+                .collation = "binary",
+            };
+            if (!partitioned) return scan_request;
             const bounds = try module.Range.init(alloc, tenant, request.primary_key orelse request.after);
             if (request.primary_key == null) {
                 scan_request.from = bounds.from;
