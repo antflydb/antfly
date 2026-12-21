@@ -855,6 +855,21 @@ def test_tenant_placement_catalog(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _tenant_control(c, table_id, name):
+    path = f"c1/{table_id}/t/{_encode(b't0')}/{name}"
+    row = requests.get(
+        c.data_api_urls[0]
+        + "/tables/tenant_grants/documents/"
+        + path.replace("/", "%2F"),
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=10,
+    )
+    if row.status_code == 404:
+        return {}
+    assert row.ok, row.text[:200]
+    return row.json()
+
+
 @pytest.mark.parametrize(
     "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
 )
@@ -884,9 +899,11 @@ def test_tenant_group_cutover(tenant_cluster):
                 "pooled": True,
                 "mode": "catalog",
                 "name": replica,
-                "window_ms": 2500,
+                # Allow both independent jobs to sample each window, including
+                # the commit and lease renewal on a slow consensus backend.
+                "window_ms": 8000,
                 "windows": 2,
-                "cooldown_ms": 5000,
+                "cooldown_ms": 10000,
                 "promote_writes": 1,
                 "demote_writes": 0,
             },
@@ -948,18 +965,8 @@ def test_tenant_group_cutover(tenant_cluster):
         check=True,
         timeout=180,
     )
-    with requests.Session() as admin:
-        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        for m in members:
-            path = f"c1/{m['root']}/t/{_encode(b't0')}/placement"
-            stored = admin.get(
-                c.data_api_urls[0]
-                + "/tables/tenant_grants/documents/"
-                + path.replace("/", "%2F"),
-                timeout=10,
-            )
-            assert stored.ok, stored.text[:160]
-            assert stored.json()["members"] == members
+    for m in members:
+        assert _tenant_control(c, m["root"], "placement")["members"] == members
     for _, _, _, replica in pairs:
         assert sql(f"SELECT label FROM {replica}")["rows"] == []
     key = _native_key("t0", "a")
@@ -1010,22 +1017,47 @@ def test_tenant_group_cutover(tenant_cluster):
             {"id": "balance", "task": "replicate", "source": name},
             table=replica,
         )
-    # A busy sibling prevents a cold member from demoting the group.
-    for i in range(17):
-        sql("UPDATE tenant_more SET label=$1 WHERE _id=$2", [f"busy{i}", key])
-        assert owners(1, "dedicated")
-        time.sleep(0.7)
-    assert wait_until(lambda: owners(2, "shared"), timeout_s=75)
-    # Pressure on one member suffices to promote the whole family.
-    for i in range(45):
-        if owners(3, "dedicated"):
-            break
-        sql("UPDATE tenant_docs SET label=$1 WHERE _id=$2", [f"busy{i}", key])
-        time.sleep(0.7)
-    assert wait_until(lambda: owners(3, "dedicated"), timeout_s=45)
+
+    def drive_until(table, ready):
+        deadline = time.monotonic() + 90
+        i = 0
+        while time.monotonic() < deadline:
+            label = f"busy{i}"
+            sql(f"UPDATE {table} SET label=$1 WHERE _id=$2", [label, key])
+            if ready():
+                return label
+            i += 1
+            time.sleep(0.8)
+        raise AssertionError(
+            (
+                table,
+                _placement_sql(base),
+                _tenant_control(c, members[0]["root"], "decision"),
+            )
+        )
+
+    # Actually witness a cold vote while its sibling is busy. A fixed write
+    # count can finish before the controller has sampled either member.
+    last_more = drive_until(
+        "tenant_more",
+        lambda: _tenant_control(c, child["table_id"], "observation").get("moving"),
+    )
+    assert owners(1, "dedicated")
+    assert not _tenant_control(c, members[0]["root"], "decision")
+    assert wait_until(lambda: owners(2, "shared"), timeout_s=90)
+
+    # Wait for the next durable decision, then leave the writers quiet for
+    # the final checkpoint. The previous decision has the opposite direction.
+    def promoting():
+        d = _tenant_control(c, members[0]["root"], "decision")
+        return d.get("dedicated") is False and d["epochs"][:2] == [2, 2]
+
+    last_docs = drive_until("tenant_docs", promoting)
+    assert wait_until(lambda: owners(3, "dedicated"), timeout_s=90)
     for _, _, _, replica in pairs:
         command("CANCEL TENANT JOB", {"id": "balance"}, table=replica)
-    assert sql("SELECT label FROM tenant_more")["rows"] == [["busy16"]]
+    assert sql("SELECT label FROM tenant_more")["rows"] == [[last_more]]
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [[last_docs]]
     c.assert_processes_alive()
 
 
@@ -1361,20 +1393,9 @@ def test_tenant_partition_automatic(tenant_cluster, catalog):
         {**job, "task": "replicate", "source": "tenant_docs"},
         table="tenant_copy",
     )
-    prefix = f"c1/{root['table_id']}/t/{_encode(b't0')}/"
 
     def control(name):
-        row = requests.get(
-            c.data_api_urls[0]
-            + "/tables/tenant_grants/documents/"
-            + (prefix + name).replace("/", "%2F"),
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=10,
-        )
-        if row.status_code == 404:
-            return {}
-        assert row.ok, row.text[:200]
-        return row.json()
+        return _tenant_control(c, root["table_id"], name)
 
     def write(label):
         sql(
