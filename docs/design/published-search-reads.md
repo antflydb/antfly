@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | Raft run 968 returned 2,608 exact reads across 600 rotations. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Raft run 968 had zero public failures, internal timeouts or uncertain outcomes. | Recheck failover and activation. |
+| No avoidable search failures | Run 968 passed. Run 974 had four public admission timeouts despite zero read-index timeouts. | Resolve fence delays and requalify before activation. |
 | Bounded readers with writer progress | All 624 decisions retired. Up to 11 commits finished during a scan in 968. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
@@ -490,9 +490,29 @@ Implementation and qualification are tracked separately.
 - [x] Run 969 passed the three participant replacement and outstanding
   split tests. Run 971 explicitly enabled the parked worker test skipped
   by 970. The sibling completed a write and read during the pause.
+- [x] Run 972 passed 30 admission tests including canonical cursor reuse
+  across 131 pinned rows during update and deletion. Build 973 passed
+  137 steps. Typed and noncanonical rows still use pinned hydration.
+- [ ] Run 974 failed availability. Of 2,451 requests, 2,324 materialized
+  and 123 forced scans completed with exact results. Four hit HTTP 504
+  at the fence, three around batch 67 (5,820 ms), one near batch 359.
+  No read-index timeout was recorded. All 624 decisions retired and up
+  to eight commits completed during a scan. Materialized p99 was 1,750 ms,
+  forced scan p99 7,361 ms and batch p99 2,171 ms. Peak RSS 1,676,512 KiB.
+  Trace capture failures and incompatible visibility intervals separately.
+  Do not infer causation from the scan time improvement.
+- [x] Run 975 passed 14 QuePaxa mounted-table tests. Checkpoint replay
+  binds placement to the validated replica and rejects mismatched group,
+  incarnation or configuration. This does not certify leadership.
+- [ ] Prove QuePaxa baseline discovery, exact prefix admission and
+  quorum-confirmed recovery before enabling automatic activation.
 - [ ] Exercise forced scans under sustained pressure and compare equivalent
   runs without verbose tracing. Retain the internal deadline gate.
-- [ ] Reserve local headroom before WAL admission. Eliminate foreground
+- [x] Run 976 passed 657 LSM tests plus the native FD test, 24 skips
+  and no reported leaks. Ordered rotation reserves the queue slots and
+  one header before WAL append. Injected allocation failure leaves no
+  WAL record, immutable generation or publication attempt.
+- [ ] Audit other local capacity reservations. Eliminate foreground
   flush and compaction loops for worker-backed stores. Keep synchronous
   durability for stores without a background owner.
 - [ ] Verify replay, flush and compaction progress with saturated

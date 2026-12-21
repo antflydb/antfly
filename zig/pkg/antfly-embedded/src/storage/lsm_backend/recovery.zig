@@ -311,6 +311,10 @@ fn cleanup(comptime BackendType: type, backend: *BackendType, finalize_deferred:
         }
     }
     backend.mutable.deinit(backend.allocator);
+    if (@hasField(BackendType, "rotation_header")) {
+        if (backend.rotation_header) |header| backend.allocator.destroy(header);
+        backend.rotation_header = null;
+    }
     if (@hasField(BackendType, "immutable_memtables")) {
         for (backend.immutable_memtables.items) |state| {
             state.deinit(backend.allocator);

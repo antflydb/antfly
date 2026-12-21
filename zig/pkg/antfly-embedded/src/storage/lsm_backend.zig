@@ -691,7 +691,7 @@ pub const Backend = struct {
     pub var test_deep_mutable_snapshots: bool = false;
     /// One-shot commit fault for outcome-classification tests.
     pub const TestCommitFault = struct {
-        at: enum { before_wal_append, after_wal_append, after_publish },
+        at: enum { reserve_rotation, before_wal_append, after_wal_append, after_publish },
         err: anyerror,
     };
     pub var test_commit_fault: if (builtin.is_test) ?TestCommitFault else void = if (builtin.is_test) null else {};
@@ -1847,6 +1847,9 @@ pub const Backend = struct {
     mutable_read_snapshot: ?*State = null,
     mutable_snapshot_reader_refs: std.ArrayListUnmanaged(MutableSnapshotReaderRef) = .empty,
     mutable_snapshot_reader_ref_by_state: std.AutoHashMapUnmanaged(*const State, usize) = .empty,
+    // One uninitialized queue header under Backend.mu. Aborted writes
+    // leave it available for the next rotation, including maintenance.
+    rotation_header: ?*State = null,
     immutable_memtables: std.ArrayListUnmanaged(*State) = .empty,
     immutable_wal_ranges: std.ArrayListUnmanaged(WalSegmentRange) = .empty,
     immutable_head: usize = 0,
@@ -5406,15 +5409,23 @@ pub const Backend = struct {
         return try self.directIngestMutableAtBulkFinishIfPossible();
     }
 
-    fn rotateMutableToImmutable(self: *Backend) !void {
-        if (self.mutable.entryCount() == 0) return;
-        self.invalidateMutableReadSnapshot();
-        const rotated_logical_bytes = self.mutable.logical_bytes;
-        const rotated = try self.allocator.create(State);
-        errdefer self.allocator.destroy(rotated);
+    fn reserveRotation(self: *Backend) !void {
         try self.immutable_memtables.ensureUnusedCapacity(self.allocator, 1);
         try self.immutable_wal_ranges.ensureUnusedCapacity(self.allocator, 1);
+        if (self.rotation_header == null) {
+            try takeTestCommitFault(.reserve_rotation);
+            self.rotation_header = try self.allocator.create(State);
+        }
+    }
+
+    fn rotateMutableToImmutable(self: *Backend) !void {
+        if (self.mutable.entryCount() == 0) return;
+        try self.reserveRotation();
+        self.invalidateMutableReadSnapshot();
+        const rotated_logical_bytes = self.mutable.logical_bytes;
+        const rotated = self.rotation_header.?;
         rotated.* = try self.mutable.toStateMove(self.allocator);
+        self.rotation_header = null;
         self.immutable_memtables.appendAssumeCapacity(rotated);
         self.mutable_relief_requested = false;
         self.active_immutable_logical_bytes +|= rotated_logical_bytes;
@@ -6673,6 +6684,10 @@ pub const Backend = struct {
                         return error.WriterLocked;
                     }
                 }
+                // Reserve both queue slots and the frozen root header before
+                // WAL admission. The same serialized publication consumes them.
+                if (ordered and self.workerOwnsOrderedFlush() and self.shouldDeferCommitFlush() and self.shouldFlushCandidate(candidate))
+                    try self.reserveRotation();
                 if (self.options.resource_manager) |manager| {
                     trace.sourcePhase("lsm_candidate_budget");
                     const actual = self.estimateInMemoryStateBytesWithCandidateLocked(candidate);
@@ -8504,10 +8519,14 @@ pub const Backend = struct {
     }
 
     fn shouldFlushMutable(self: *const Backend) bool {
-        if (self.mutable.entryCount() == 0) return false;
+        return self.shouldFlushCandidate(&self.mutable);
+    }
+
+    fn shouldFlushCandidate(self: *const Backend, candidate: *const ActiveMemTable) bool {
+        if (candidate.entryCount() == 0) return false;
         const byte_threshold = self.effectiveFlushThresholdBytes();
-        if (byte_threshold > 0) return stateMeetsByteFlushThreshold(&self.mutable, byte_threshold);
-        return self.mutable.entryCount() >= self.effectiveFlushThreshold();
+        if (byte_threshold > 0) return stateMeetsByteFlushThreshold(candidate, byte_threshold);
+        return candidate.entryCount() >= self.effectiveFlushThreshold();
     }
 
     fn shouldFlushMutableForIdleLocked(self: *Backend) bool {
@@ -11256,6 +11275,33 @@ fn implementationTests() type {
             defer job.deinit(job.ptr);
             try job.run(job.ptr);
             try std.testing.expect(!backend.manifest_dirty);
+        }
+
+        test "lsm ordered rotation allocation fails before WAL" {
+            var lane = WindowFlushLane{};
+            const executor = BackgroundExecutor.initLane(lane.lane(), 795);
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/ordered-header", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+            });
+            defer backend.close();
+            var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+            defer write.abort();
+            try write.put(.{}, "key", "value");
+            Backend.test_commit_fault = .{ .at = .reserve_rotation, .err = error.OutOfMemory };
+            defer Backend.test_commit_fault = null;
+            try std.testing.expectError(error.OutOfMemory, write.commit());
+            try std.testing.expect(backend.rotation_header == null);
+            try std.testing.expectEqual(0, backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(0, backend.write_stats.wal_append_records);
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqual(0, backend.write_publication_attempts);
+            try std.testing.expect(lane.submitted_job == null);
         }
 
         test "lsm ordered deferred byte cap refuses indivisible candidate before WAL" {
