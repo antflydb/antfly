@@ -469,6 +469,14 @@ def admission_wait_counts(lines):
     """Keep only bounded categories from the local fixture after timing."""
     counts = Counter()
     for line in lines:
+        if "data read-index backlog " in line:
+            progress = re.search(r" progress=(idle|running|ready)\b", line)
+            if progress:
+                counts["worker_" + progress[1]] += 1
+            if " capacity=false " in line:
+                counts["pool_full"] += 1
+            if " persistence=none " not in line:
+                counts["persisting"] += 1
         if "data read-index wait failed error=ReadIndexTimeout " in line:
             counts["read_index_timeout"] += 1
             position = re.search(r" commit=(\d+) applied=(\d+)", line)
@@ -487,6 +495,8 @@ def test_hourly_admission_timeout_accounting():
     prefix = "data read-index wait failed error=ReadIndexTimeout "
     assert admission_wait_counts(
         [
+            "data read-index backlog capacity=false persistence=ready progress=running",
+            "data read-index backlog capacity=true persistence=none progress=ready",
             prefix + "raft_lock_busy=true commit=null applied=null",
             prefix + "raft_lock_busy=false commit=85 applied=84",
             prefix + "raft_lock_busy=false commit=91 applied=91",
@@ -494,6 +504,10 @@ def test_hourly_admission_timeout_accounting():
             "runtime callback returned untransportable error method=test",
         ]
     ) == {
+        "worker_running": 1,
+        "worker_ready": 1,
+        "pool_full": 1,
+        "persisting": 1,
         "read_index_timeout": 3,
         "apply_behind": 1,
         "raft_busy": 1,
@@ -608,6 +622,32 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
     assert check({}) == ["h_wrong_mass", "h_mixed_bins"]
 
 
+def hourly_config(shards, mode):
+    field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
+    recipe = {
+        "type": "algebraic",
+        "derive_from_schema": True,
+        "aggregates": [{"name": "h", "op": "count", "time": "at", "bucket": "hour"}],
+    }
+    return {
+        "num_shards": shards,
+        "schema": {
+            "default_type": "trip",
+            "document_schemas": {
+                "trip": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"at": field, "other": field},
+                    }
+                }
+            },
+        },
+        "indexes": {}
+        if mode in ("plain", "backfill", "bounded_scan")
+        else {"counts": recipe},
+    }, recipe
+
+
 @pytest.mark.parametrize(
     "mode,n,shards,rounds",
     [
@@ -673,29 +713,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert re.fullmatch(r"hourly_[a-z0-9_]+", qualified) and shards > 1
     name = qualified or f"hourly_{mode}_{time.time_ns()}"
     table = f"/tables/{name}"
-    field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
-    recipe = {
-        "type": "algebraic",
-        "derive_from_schema": True,
-        "aggregates": [{"name": "h", "op": "count", "time": "at", "bucket": "hour"}],
-    }
-    config = {
-        "num_shards": shards,
-        "schema": {
-            "default_type": "trip",
-            "document_schemas": {
-                "trip": {
-                    "schema": {
-                        "type": "object",
-                        "properties": {"at": field, "other": field},
-                    }
-                }
-            },
-        },
-        "indexes": {}
-        if mode in ("plain", "backfill", "bounded_scan")
-        else {"counts": recipe},
-    }
+    config, recipe = hourly_config(shards, mode)
     if qualified:
         enroll_local_owner(api)
     finish_create_table(api, name, api._request("POST", table, config))
@@ -1394,6 +1412,13 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     # evidence even when the workload missed its availability gate.
     assert sum(results.values()) > 4 and all(map(successful, results)), results
 
+    if qualified and mode == "distributed" and rounds >= 600:
+        # Include seed, final exact scan and retirement. A successful HTTP
+        # response cannot erase a missed internal read deadline.
+        with api._server.data_log_path.open(errors="replace") as stream:
+            waits = admission_wait_counts(stream)
+        assert not (waits["read_index_timeout"] or waits["uncertain_apply"]), waits
+
     crash = os.getenv("ANTFLY_HOURLY_CRASH_DECISION")
     if qualified and tagged and crash:
         # Stop only the disposable local fixture. Verify the intended cut
@@ -1534,3 +1559,135 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             scan,
             scanned_cut,
         )
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1",
+    reason="requires the traced local migration binary and ordered storage",
+)
+def test_ordered_storage_managed_isolation(stateful_api):
+    """A sleeping storage worker must not stall unrelated table progress."""
+    api = stateful_api
+    assert os.environ["ANTFLY_TEST_ORDERED_APPLY"] == "1"
+    assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
+    assert not os.getenv("ANTFLY_STATEFUL_URL")
+    enroll_local_owner(api)
+    parked, sibling = "hourly_parked", "hourly_sibling"
+    query = {
+        "count": True,
+        "limit": 0,
+        "profile": True,
+        "aggregations": {
+            "h": {
+                "type": "date_histogram",
+                "field": "at",
+                "calendar_interval": "hour",
+                "min_doc_count": 1,
+            }
+        },
+    }
+    config, _ = hourly_config(4, "indexed")
+    groups = {}
+    for name in (parked, sibling):
+        path = f"/tables/{name}"
+        finish_create_table(api, name, api._request("POST", path, config))
+        deadline = time.monotonic() + 90
+        while True:
+            probe = api.s.post(
+                api.url + path + "/query",
+                json=query,
+                timeout=10,
+            )
+            if activated_read(probe, 4) == "active":
+                payload = probe.json()
+                result = payload.get("responses", [payload])[0]
+                groups[name] = {int(row["group_id"]) for row in result["shard_reads"]}
+                break
+            assert time.monotonic() < deadline, name
+            time.sleep(0.1)
+
+    assert groups[parked].isdisjoint(groups[sibling])
+    docs = {
+        f"{prefix}{i}": {"at": f"2026-12-01T{i:02}:00:00Z"}
+        for i, prefix in enumerate(["*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"])
+    }
+
+    def check_outcome(response, *, released):
+        # The deliberate delay can exceed the decision probe deadline if
+        # the worker owns the coordinator. Never retry a stateless batch.
+        if response.status_code == 409:
+            outcome = response.json()
+            assert outcome["code"] == "transaction_outcome_unknown"
+            assert outcome["retryable"] is False
+        elif response.status_code == 202:
+            assert response.json()["status"] == "committed_pending"
+        else:
+            assert released and response.status_code in (200, 201), response.text[:500]
+            assert response.json()["status"] == "committed"
+
+    def write():
+        # An independent session avoids serializing on the API helper lock.
+        return requests.post(
+            api.url + f"/tables/{parked}/batch",
+            headers=api.s.headers,
+            json={"inserts": docs, "sync_level": "full_index"},
+            timeout=40,
+        )
+
+    with api._server.data_log_path.open("rb") as trace, ThreadPoolExecutor(1) as pool:
+        trace.seek(0, 2)
+        pending = pool.submit(write)
+        deadline = time.monotonic() + 25
+        evidence = b""
+        while not (
+            hold := re.search(
+                rb"ordered commit parked group=(\d+) index=(\d+)\b", evidence
+            )
+        ):
+            if pending.done():
+                check_outcome(pending.result(), released=False)
+            assert time.monotonic() < deadline, "storage hold never started"
+            evidence += trace.read()
+            time.sleep(0.01)
+        assert int(hold[1]) in groups[parked]
+        started = time.monotonic()
+        for version in range(3):
+            row = {"at": f"2026-12-01T{version:02}:00:00Z"}
+            result = api.batch_write_with_timeout(
+                sibling, inserts={"a": row}, sync_level="full_index", timeout_s=8
+            )
+            assert result["status"] == "committed", result
+            barrier = api.s.get(
+                api.url + f"/tables/{sibling}/documents/a",
+                params={"consistency": "read_index"},
+                timeout=8,
+            )
+            assert barrier.status_code == 200 and barrier.json() == row
+            proof = api.s.post(
+                api.url + f"/tables/{sibling}/query",
+                json=query,
+                timeout=8,
+            )
+            assert activated_read(proof, 4) == "active"
+        if pending.done():
+            check_outcome(pending.result(), released=False)
+        evidence += trace.read()
+        assert time.monotonic() - started < 10
+        assert b"ordered commit resumed" not in evidence
+        response = pending.result(timeout=40)
+        deadline = time.monotonic() + 30
+        while b"ordered commit resumed" not in evidence:
+            assert time.monotonic() < deadline
+            evidence += trace.read()
+            time.sleep(0.01)
+        check_outcome(response, released=True)
+        for key, row in docs.items():
+            while True:
+                try:
+                    assert api.lookup_key(parked, key) == row
+                    break
+                except requests.HTTPError as exc:
+                    if exc.response is None or exc.response.status_code != 404:
+                        raise
+                assert time.monotonic() < deadline
+                time.sleep(0.02)

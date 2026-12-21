@@ -10460,7 +10460,10 @@ pub const DB = struct {
         // The data Raft driver holds its shared owner mutex here. Let
         // the existing ordered retry path redeliver this exact entry if
         // storage is busy. No receipt or frontier is written on contention.
-        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+        if (!self.core.tryLockApplyExclusive()) {
+            types.write_stall_trace.deferred("close_apply", self.core.apply_mutex.trace_id, identity.index);
+            return error.RaftApplyWriterUnavailable;
+        }
         defer self.core.unlockApply();
         // Correlate the probe, writer admission, WAL and flush phases
         // without logging a document key or changing receipt identity.
@@ -40116,7 +40119,10 @@ pub const DB = struct {
     pub fn acknowledgeTimelineDecision(self: *DB, id: transactions_mod.TxnId, version: u64, seal: bool, decision: transactions_mod.TimelineDecision) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         const route = decision.route orelse return error.InvalidTimelineDecision;
-        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+        if (!self.core.tryLockApplyExclusive()) {
+            types.write_stall_trace.deferred("completion_apply", self.core.apply_mutex.trace_id, decision.entry.index);
+            return error.RaftApplyWriterUnavailable;
+        }
         defer self.core.unlockApply();
         const binding = self.statementBinding();
         if (!std.meta.eql(decision.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))

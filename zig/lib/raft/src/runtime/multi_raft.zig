@@ -2134,9 +2134,9 @@ pub const MultiRaft = struct {
         // Legacy queues report only a completed prefix. Explicitly retryable
         // queues and direct state machines use a fair, per-group drain.
         if (self.hooks.apply_queue) |queue| {
-            if (queue.vtable.is_apply_retryable != null) return self.flushPendingApplyByGroup();
+            if (queue.vtable.is_apply_retryable != null) return self.flushPendingApplyByGroup(false);
         } else if (self.hooks.state_machine != null) {
-            return self.flushPendingApplyByGroup();
+            return self.flushPendingApplyByGroup(false);
         }
 
         var completed: usize = 0;
@@ -2205,7 +2205,17 @@ pub const MultiRaft = struct {
         return self.hooks.state_machine.?.isApplyRetryable(group_id, err);
     }
 
-    fn flushPendingApplyByGroup(self: *MultiRaft) !void {
+    /// Called under the same ownership as a normal driver turn. Shutdown
+    /// may outlive the progress loop. Re-enter only heads with completed
+    /// storage work and retain their normal retry and acknowledgment rules.
+    pub fn collectCompletedApply(self: *MultiRaft) !void {
+        // An external queue owns its own completion protocol. Its heads
+        // cannot be certified by a separate state machine's progress hook.
+        if (self.hooks.apply_queue != null or self.pending_apply.items.len == 0 or self.hooks.state_machine == null) return;
+        try self.flushPendingApplyByGroup(true);
+    }
+
+    fn flushPendingApplyByGroup(self: *MultiRaft, comptime collecting: bool) !void {
         const tasks = self.pending_apply.items;
         self.apply_group_heads.clearRetainingCapacity();
         // Allocate before the first mutation; an allocation failure cannot lose
@@ -2233,7 +2243,8 @@ pub const MultiRaft = struct {
             // ReadState from the same group, even across a cursor wrap.
             if (self.apply_group_heads.get(task.group_id) != index) continue;
             if (self.hooks.state_machine) |machine| {
-                if (machine.applyProgress(task.group_id) == .running) continue;
+                const progress = machine.applyProgress(task.group_id);
+                if (progress == .running or (collecting and progress != .ready)) continue;
             }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
@@ -2274,7 +2285,7 @@ pub const MultiRaft = struct {
         if (failure) |err| return err;
         // Expected backpressure is a successful host turn: persisted outbound
         // traffic must be sent and healthy groups must keep their elections.
-        if (!applied_snapshot) self.runSnapshotMaintenance();
+        if (!collecting and !applied_snapshot) self.runSnapshotMaintenance();
     }
 
     fn scheduleAppliedLogCompaction(self: *MultiRaft, tasks: []const PendingApplyTask) bool {

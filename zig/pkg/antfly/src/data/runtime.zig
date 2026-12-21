@@ -1235,6 +1235,9 @@ const DataDescriptorFactory = struct {
 // Collect the most expensive entry inline. The driver reports it only
 // after releasing data_raft_mutex, with no row keys or transaction ids.
 const ApplyTiming = struct {
+    index: u64 = 0,
+    dispatch: u64 = 0,
+    collect: u64 = 0,
     group: u64 = 0,
     bytes: usize = 0,
     total: u64 = 0,
@@ -1259,14 +1262,30 @@ pub const RaftTableApplyStateMachine = struct {
         group: u64,
         term: u64,
         index: u64,
+        // Local qualification only. Park one commit before native mutation,
+        // after the driver handed off all inputs. Never delay another shard.
+        var parked: std.atomic.Value(bool) = .init(false);
+
         pub fn run(job: *@This()) !void {
+            if (DataServer.trace_statement_rounds and job.decoded.committed_participant and
+                @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_COMMIT") and
+                !parked.swap(true, .acq_rel))
+            {
+                std.log.warn("ordered commit parked group={d} index={d}", .{ job.group, job.index });
+                platform_time.sleepNs(10 * std.time.ns_per_s);
+                std.log.warn("ordered commit resumed group={d} index={d}", .{ job.group, job.index });
+            }
             const start = platform_time.monotonicNs();
+            var result: []const u8 = "ok";
             defer {
                 const elapsed = platform_time.monotonicNs() -| start;
                 if (DataServer.trace_statement_rounds and elapsed >= 100 * std.time.ns_per_ms)
-                    std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d}", .{ job.group, job.index, if (job.decoded.committed_participant) "commit" else job.decoded.operation_tag, elapsed / std.time.ns_per_ms });
+                    std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d} result={s} end_ns={d}", .{ job.group, job.index, if (job.decoded.committed_participant) "commit" else job.decoded.operation_tag, elapsed / std.time.ns_per_ms, result, start +| elapsed });
             }
-            try job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, job.record.value.target(), .{ .term = job.term, .index = job.index }, &job.decoded, terminalFailure);
+            job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, job.record.value.target(), .{ .term = job.term, .index = job.index }, &job.decoded, terminalFailure) catch |err| {
+                result = @errorName(err);
+                return err;
+            };
         }
 
         pub fn deinit(job: *@This()) void {
@@ -2279,6 +2298,10 @@ pub const RaftTableApplyStateMachine = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         if (can_dispatch) if (self.workers) |*workers| {
             if (workers.progress(group_id) != .idle) {
+                const start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
+                defer if (DataServer.trace_statement_rounds) {
+                    current_apply.collect = platform_time.monotonicNs() -| start;
+                };
                 var job = workers.take(group_id, entry.term, entry.index) catch |err| switch (err) {
                     error.ApplyWorkersBusy => return error.RaftApplyWriterUnavailable,
                     error.IntentConflict => {
@@ -2313,6 +2336,11 @@ pub const RaftTableApplyStateMachine = struct {
         defer if (owns_record) decoded.deinit(self.alloc);
         if (can_dispatch and !self.storage_closing and decoded.independentStorageApply()) {
             if (self.workers) |*workers| {
+                const start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
+                if (DataServer.trace_statement_rounds) current_apply.phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
+                defer if (DataServer.trace_statement_rounds) {
+                    current_apply.dispatch = platform_time.monotonicNs() -| start;
+                };
                 workers.submit(group_id, entry.term, entry.index, .{
                     .alloc = self.alloc,
                     .owner = owner,
@@ -3098,6 +3126,11 @@ pub const RaftTableApplyStateMachine = struct {
         for (committed_entries) |entry| {
             if (entry.index > last_index) last_index = entry.index;
             if (entry.index <= completed_index) continue;
+            // A single Ready may carry a suffix after the finished job.
+            // During shutdown collection retain that suffix for ordinary
+            // recovery rather than starting fresh work under the mutex.
+            if (driver == .raft and self.storage_closing and self.workers != null and applyProgress(self, group_id) != .ready)
+                return error.RaftApplyWriterUnavailable;
             if (entry.entry_type == .normal) {
                 if (try @import("../replication/request_identity.zig").RaftRequest.decode(entry.data)) |request| {
                     if (!own_projection) return error.InvalidRequestIdentity;
@@ -3115,6 +3148,9 @@ pub const RaftTableApplyStateMachine = struct {
             defer if (trace) {
                 const elapsed = platform_time.monotonicNs() -| started;
                 if (elapsed > slowest_apply.total) slowest_apply = .{
+                    .index = entry.index,
+                    .dispatch = current_apply.dispatch,
+                    .collect = current_apply.collect,
                     .group = group_id,
                     .bytes = entry.data.len,
                     .total = elapsed,
@@ -13520,8 +13556,8 @@ pub const DataServer = struct {
             if (round) |r| {
                 const ready = r.slowest_ready_group;
                 const entry = slowest_apply;
-                if (entry.total >= 100 * ms) std.log.warn("slow data apply group={d} bytes={d} total_ms={d} projection_ms={d} statement_ms={d} phase={s} owner_ms={d} invalidation_ms={d}", .{
-                    entry.group, entry.bytes, entry.total / ms, entry.projection / ms, entry.statement / ms, entry.phase, entry.owner / ms, entry.invalidation / ms,
+                if (entry.total >= 100 * ms) std.log.warn("slow data apply group={d} bytes={d} total_ms={d} projection_ms={d} statement_ms={d} phase={s} owner_ms={d} invalidation_ms={d} index={d} dispatch_ms={d} collect_ms={d}", .{
+                    entry.group, entry.bytes, entry.total / ms, entry.projection / ms, entry.statement / ms, entry.phase, entry.owner / ms, entry.invalidation / ms, entry.index, entry.dispatch / ms, entry.collect / ms,
                 });
                 std.log.warn("slow data raft turn progress={} wait_ms={d} hold_ms={d} round_ms={d} steps={d} drain_ms={d} apply_ms={d} slow_group={d} group_ms={d} persist_ms={d} inline_apply_ms={d} batch_flush_ms={d} scan_ms={d} transport_ms={d} inbound_ms={d}", .{
                     progress_only,                            waited / ms,                            held / ms,                          r.elapsed_ns / ms,                 r.processed_ready_steps,
@@ -13964,10 +14000,13 @@ pub const DataServer = struct {
         const sm = self.data_raft_apply orelse return;
         while (true) {
             if (self.data_raft_mutex.tryLock()) {
+                defer self.data_raft_mutex.unlock();
+                const pool = if (sm.workers) |*value| value else return;
                 sm.storage_closing = true;
-                const drained = if (sm.workers) |*pool| pool.empty() else true;
-                self.data_raft_mutex.unlock();
-                if (drained) return;
+                if (pool.empty()) return;
+                const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
+                try raft.host.http_host.host.runtime_host.collectCompletedApply();
+                if (pool.empty()) return;
             }
             if (deadline.expired()) return error.Timeout;
             try self.sleepDataRaftRetry(std.time.ns_per_ms);
@@ -53119,10 +53158,10 @@ fn consumerTests() type {
             };
             // A native version tag is only a routing hint, not evidence that
             // the trusted compiled installer validated or published anything.
-            try std.testing.expectError(error.NativeSnapshotRequired, RaftTableApplyStateMachine.applyReady(&apply_sm, 7001, snapshot, &.{}, &.{}));
+            try std.testing.expectError(error.NativeSnapshotRequired, apply_sm.stateMachine().applyReady(7001, snapshot, &.{}, &.{}));
             try std.testing.expectEqual(@as(u64, 0), apply_sm.appliedIndex(7001));
             apply_sm.retry_apply_checkpoints.getPtr(7001).?.native_snapshot_installed = 6;
-            try std.testing.expectError(error.NativeSnapshotRequired, RaftTableApplyStateMachine.applyReady(&apply_sm, 7001, snapshot, &.{}, &.{}));
+            try std.testing.expectError(error.NativeSnapshotRequired, apply_sm.stateMachine().applyReady(7001, snapshot, &.{}, &.{}));
             try std.testing.expectEqual(@as(u64, 0), apply_sm.appliedIndex(7001));
 
             // Cold restart has no volatile completed-index entry. It reaches
@@ -53918,7 +53957,7 @@ fn consumerTests() type {
                 .{ .term = 1, .index = 3, .entry_type = .normal, .data = prepare_b },
             };
             try apply_sm.registerApplyOutcomeWaiter(group_id, 3, 1);
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &.{});
+            try apply_sm.stateMachine().applyReady(group_id, null, &entries, &.{});
             try std.testing.expectEqual(@as(u64, 3), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(error.IntentConflict, apply_sm.takeApplyOutcome(group_id, 3).?.failed.toError());
             const observed = try linked_owner.owner.raftIndexOwnerObservationAtRoot(alloc, group_id, "docs", identity, .{});
@@ -53990,7 +54029,7 @@ fn consumerTests() type {
                 error.StorageKernelOwnerUnavailable
             else
                 error.UnsupportedRaftBatchProtocolVersion;
-            try std.testing.expectError(expected, RaftTableApplyStateMachine.applyReady(&apply, 72, null, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = frame }}, &.{}));
+            try std.testing.expectError(expected, apply.stateMachine().applyReady(72, null, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = frame }}, &.{}));
             try std.testing.expectEqual(@as(u64, 0), apply.appliedIndex(72));
             try std.testing.expectEqual(@as(u64, 0), apply.retry_apply_checkpoints.get(72).?.completed_index);
         }
@@ -54166,7 +54205,7 @@ fn consumerTests() type {
 
             var native_index: u64 = 0;
             for (entries) |entry| {
-                try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &.{entry}, &.{});
+                try apply_sm.stateMachine().applyReady(group_id, null, &.{entry}, &.{});
                 try std.testing.expectEqual(entry.index, apply_sm.appliedIndex(group_id));
                 if (comptime linked_storage) {
                     // The snapshot separately names the applied prefix and
@@ -54245,7 +54284,7 @@ fn consumerTests() type {
                 .data = replacement_write,
             }};
             try apply_sm.registerApplyOutcomeWaiter(group_id, 9, 1);
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &replacement_entries, &.{});
+            try apply_sm.stateMachine().applyReady(group_id, null, &replacement_entries, &.{});
             try std.testing.expectEqual(@as(u64, 9), apply_sm.appliedIndex(group_id));
             const replacement_outcome = apply_sm.takeApplyOutcome(group_id, 9) orelse return error.TestExpectedEqual;
             try std.testing.expectEqual(.unknown, replacement_outcome);
@@ -54284,7 +54323,7 @@ fn consumerTests() type {
                 .{ .term = 2, .index = 12, .entry_type = .normal, .data = write_e },
             };
             for (10..13) |index| try apply_sm.registerApplyOutcomeWaiter(group_id, index, 2);
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &after_limit, &.{});
+            try apply_sm.stateMachine().applyReady(group_id, null, &after_limit, &.{});
             try std.testing.expectEqual(@as(u64, 12), apply_sm.appliedIndex(group_id));
             const rejected = apply_sm.takeApplyOutcome(group_id, 10).?;
             try std.testing.expectEqual(.failed, std.meta.activeTag(rejected));
@@ -54310,7 +54349,7 @@ fn consumerTests() type {
                 .{ .term = 2, .index = 15, .entry_type = .normal, .data = write_e },
             };
             for (13..16) |index| try apply_sm.registerApplyOutcomeWaiter(group_id, index, 2);
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &after_validation, &.{});
+            try apply_sm.stateMachine().applyReady(group_id, null, &after_validation, &.{});
             try std.testing.expectEqual(@as(u64, 15), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(error.InvalidBatchRequest, apply_sm.takeApplyOutcome(group_id, 13).?.failed.toError());
             try std.testing.expectEqual(.succeeded, apply_sm.takeApplyOutcome(group_id, 14).?);
@@ -54370,7 +54409,7 @@ fn consumerTests() type {
                 defer alloc.free(encoded);
                 const entry = [_]raft_engine.core.Entry{.{ .term = 2, .index = index, .entry_type = .normal, .data = encoded }};
                 try apply_sm.registerApplyOutcomeWaiter(group_id, index, 2);
-                try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entry, &.{});
+                try apply_sm.stateMachine().applyReady(group_id, null, &entry, &.{});
                 const outcome = apply_sm.takeApplyOutcome(group_id, index).?;
                 if (index == 18) try std.testing.expectEqual(error.RetainedEffectsFull, outcome.failed.toError()) else try std.testing.expectEqual(.succeeded, outcome);
             }
@@ -54384,7 +54423,7 @@ fn consumerTests() type {
             const committed_entry = [_]raft_engine.core.Entry{.{ .term = 2, .index = 22, .entry_type = .normal, .data = committed_payload }};
             apply_sm.test_faults.semantic_rejection_once = .{ .index = 22, .reason = error.RetainedEffectsFull };
             try apply_sm.registerApplyOutcomeWaiter(group_id, 22, 2);
-            try std.testing.expectError(error.RaftApplyWriterUnavailable, RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &committed_entry, &.{}));
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, apply_sm.stateMachine().applyReady(group_id, null, &committed_entry, &.{}));
             try std.testing.expectEqual(@as(u64, 21), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(.pending, apply_sm.takeApplyOutcome(group_id, 22).?);
         }
@@ -58596,7 +58635,7 @@ fn consumerTests() type {
                 defer delegate.deinit();
                 delegate.topology_apply_store = &raw;
                 try delegate.registerApplyOutcomeWaiter(77, 3, 1);
-                try RaftTableApplyStateMachine.applyReady(&delegate, 77, null, entries[2..], &.{});
+                try delegate.stateMachine().applyReady(77, null, entries[2..], &.{});
                 try std.testing.expectEqual(@as(?u64, 4), delegate.appliedIndex(77));
                 try std.testing.expectEqual(error.IntegrityTopologyBusy, delegate.apply_outcomes.get(.{ .group_id = 77, .index = 3 }).?.outcome.failed.toError());
                 try std.testing.expectEqual(@as(usize, 0), delegate.test_faults.document_apply_attempts);
@@ -69764,7 +69803,7 @@ fn implementationTests() type {
                 failure: ?anyerror = null,
 
                 fn run(self: *@This()) void {
-                    RaftTableApplyStateMachine.applyReady(self.sm, group_id, null, self.entries, self.read_states) catch |err| {
+                    self.sm.stateMachine().applyReady(group_id, null, self.entries, self.read_states) catch |err| {
                         self.failure = err;
                     };
                     self.done.store(true, .release);
@@ -69852,13 +69891,13 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(usize, 1), host.pending_apply.items.len);
                 try std.testing.expectEqual(@as(u64, 0), apply_sm.appliedIndex(group_id));
             }
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &read_states);
+            try apply_sm.stateMachine().applyReady(group_id, null, &entries, &read_states);
             try std.testing.expectEqual(@as(u64, 1), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(.succeeded, apply_sm.takeApplyOutcome(group_id, 1).?);
             try std.testing.expect(apply_sm.read_barriers.takeCompleted(barrier.token));
             try std.testing.expectEqual(@as(usize, 0), apply_sm.retry_apply_checkpoints.count());
             // Replaying the same committed entry must not repeat its increment.
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &.{});
+            try apply_sm.stateMachine().applyReady(group_id, null, &entries, &.{});
             var cached = (try apply_sm.write_source.leaseCachedGroupWriter(alloc, group_id, "docs")) orelse
                 return error.TestUnexpectedResult;
             defer cached.deinit(alloc);
@@ -69952,19 +69991,36 @@ fn implementationTests() type {
             apply_sm.test_faults.writer_unavailable_once_at_index = 2;
             try std.testing.expectError(
                 error.RaftApplyWriterUnavailable,
-                RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &.{}),
+                apply_sm.stateMachine().applyReady(group_id, null, &entries, &.{}),
             );
             try std.testing.expectEqual(@as(u64, 0), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(@as(usize, 1), apply_sm.retry_apply_checkpoints.count());
             try std.testing.expectEqual(@as(u64, 1), apply_sm.writer_unavailable_retries_total.load(.monotonic));
             try std.testing.expectEqual(@as(u64, 0), apply_sm.writer_unavailable_logs_suppressed_total.load(.monotonic));
 
+            // Shutdown may collect the first entry while a second entry
+            // shares its Ready. No ordinary driver turn may run the suffix
+            // inline after worker admission closes. Resume with the original
+            // checkpoint to model replay, and verify the increment only once.
+            {
+                const attempts = apply_sm.test_faults.document_apply_attempts;
+                apply_sm.workers = RaftTableApplyStateMachine.Workers.init(alloc);
+                defer apply_sm.drainStorage();
+                apply_sm.storage_closing = true;
+                defer apply_sm.storage_closing = false;
+                try std.testing.expectError(error.RaftApplyWriterUnavailable, apply_sm.stateMachine().applyReady(group_id, null, &entries, &.{}));
+                try std.testing.expectEqual(attempts, apply_sm.test_faults.document_apply_attempts);
+                try std.testing.expectEqual(@as(u64, 1), apply_sm.retry_apply_checkpoints.get(group_id).?.completed_index);
+                try std.testing.expectEqual(@as(u64, 0), apply_sm.appliedIndex(group_id));
+                try std.testing.expectEqual(.pending, apply_sm.apply_outcomes.get(.{ .group_id = group_id, .index = 2 }).?.outcome);
+            }
+
             // A busy writer can span many progress turns. Keep retrying for prompt
             // ownership handoff, but bound warning volume independently per group.
             apply_sm.test_faults.writer_unavailable_once_at_index = 2;
             try std.testing.expectError(
                 error.RaftApplyWriterUnavailable,
-                RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &.{}),
+                apply_sm.stateMachine().applyReady(group_id, null, &entries, &.{}),
             );
             try std.testing.expectEqual(@as(u64, 2), apply_sm.writer_unavailable_retries_total.load(.monotonic));
             try std.testing.expectEqual(@as(u64, 1), apply_sm.writer_unavailable_logs_suppressed_total.load(.monotonic));
@@ -69974,7 +70030,7 @@ fn implementationTests() type {
             apply_sm.test_faults.resource_budget_exceeded_once_at_index = 2;
             try std.testing.expectError(
                 error.RaftApplyWriterUnavailable,
-                RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &.{}),
+                apply_sm.stateMachine().applyReady(group_id, null, &entries, &.{}),
             );
             try std.testing.expectEqual(@as(u64, 3), apply_sm.writer_unavailable_retries_total.load(.monotonic));
             try std.testing.expectEqual(@as(u64, 2), apply_sm.writer_unavailable_logs_suppressed_total.load(.monotonic));
@@ -69982,7 +70038,7 @@ fn implementationTests() type {
                 apply_sm.test_faults.storage_admission_once = .{ .index = 2, .err = admission_error };
                 try std.testing.expectError(
                     error.RaftApplyWriterUnavailable,
-                    RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &.{}),
+                    apply_sm.stateMachine().applyReady(group_id, null, &entries, &.{}),
                 );
                 try std.testing.expectEqual(@as(u64, 0), apply_sm.appliedIndex(group_id));
                 try std.testing.expectEqual(@as(u64, 1), apply_sm.retry_apply_checkpoints.get(group_id).?.completed_index);
@@ -69994,7 +70050,7 @@ fn implementationTests() type {
             try DataServer.handleRaftProgressError(error.StorageOwnerAdmissionPending);
             try std.testing.expectError(error.OutOfMemory, DataServer.handleRaftProgressError(error.OutOfMemory));
 
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &extended_entries, &.{});
+            try apply_sm.stateMachine().applyReady(group_id, null, &extended_entries, &.{});
             try std.testing.expectEqual(@as(u64, 3), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(@as(usize, 0), apply_sm.retry_apply_checkpoints.count());
             try std.testing.expectEqual(@as(usize, 10), apply_sm.test_faults.document_apply_attempts);
@@ -70021,7 +70077,7 @@ fn implementationTests() type {
             apply_sm.test_faults.applied_index_publication_failure_once = true;
             try std.testing.expectError(
                 error.TestAppliedIndexPublicationFailure,
-                RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &publication_entries, &.{}),
+                apply_sm.stateMachine().applyReady(group_id, null, &publication_entries, &.{}),
             );
             try std.testing.expectEqual(@as(u64, 3), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(@as(usize, 1), apply_sm.retry_apply_checkpoints.count());
@@ -70030,7 +70086,7 @@ fn implementationTests() type {
                 .{ .term = 1, .index = 5, .entry_type = .normal, .data = trailing_write },
             };
             try apply_sm.registerApplyOutcomeWaiter(group_id, 5, 1);
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &shifted_entries, &.{});
+            try apply_sm.stateMachine().applyReady(group_id, null, &shifted_entries, &.{});
             try std.testing.expectEqual(@as(u64, 5), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(@as(usize, 0), apply_sm.retry_apply_checkpoints.count());
             try std.testing.expectEqual(@as(usize, 12), apply_sm.test_faults.document_apply_attempts);
@@ -70057,7 +70113,7 @@ fn implementationTests() type {
                 "{s}{x:0>32}:{d}",
                 .{ RaftTableApplyStateMachine.read_barrier_context_prefix, apply_sm.read_barriers.incarnation, completed_barrier },
             );
-            try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &.{}, &.{.{
+            try apply_sm.stateMachine().applyReady(group_id, null, &.{}, &.{.{
                 .index = 5,
                 .request_ctx = completed_context,
             }});

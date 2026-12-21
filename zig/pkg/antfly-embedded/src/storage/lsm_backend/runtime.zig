@@ -640,7 +640,10 @@ pub fn lockBackend(comptime BackendType: type, backend: *BackendType) bool {
 fn lockForBatchOpen(comptime BackendType: type, backend: *BackendType, options: backend_types.BatchOptions) error{WriterLocked}!bool {
     if (!options.try_write_gate) return lockBackend(BackendType, backend);
     if (!@hasField(BackendType, "mu")) return false;
-    if (!backend.mu.tryLock()) return error.WriterLocked;
+    if (!backend.mu.tryLock()) {
+        @import("../db/write_stall_trace.zig").deferred("lsm_batch_open", 0, 0);
+        return error.WriterLocked;
+    }
     return true;
 }
 

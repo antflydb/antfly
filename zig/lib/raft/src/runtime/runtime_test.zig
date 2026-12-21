@@ -3934,6 +3934,19 @@ test "multi raft blocked storage head isolates healthy reads writes and ticks fo
         try std.testing.expectEqual(@as(usize, 0), fixture.writes[0]);
     }
     fixture.gate.store(true, .release);
+    // No tick or ordinary drain is available after the driver stops. Only
+    // the completed head may be collected, never the next write or read.
+    for (0..2000) |_| {
+        try host.collectCompletedApply();
+        if (!host.applyBusy(1)) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expect(!host.applyBusy(1));
+    try std.testing.expectEqual(@as(u64, 2), host.group(1).?.status().applied_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.reads[0]);
+    try std.testing.expectEqual(@as(usize, 1), fixture.writes[0]);
+    try host.collectCompletedApply();
+    try std.testing.expect(!host.applyBusy(1));
     for (0..2000) |_| {
         _ = try host.drainReady(8);
         if (fixture.reads[0] == 1 and fixture.writes[0] == 2) break;

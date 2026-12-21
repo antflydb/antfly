@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 869 had 1,597 exact reads across 600 rotations. | Repeat under sustained replacement and verify provider revocation. |
-| No avoidable search failures | Both rechecks of the failed join passed. Run 869 had no public errors and nine internal timeouts. | Recheck activation and displaced admission. Resolve internal ReadIndex stalls. |
-| Bounded readers with writer progress | Run 869 retired 624 decisions. QuePaxa and Raft isolation fixtures passed. | Verify real Raft host isolation and explain peak RSS variation. |
+| No mixed revisions | Run 873 had 2,567 exact reads across 600 rotations. | Repeat under sustained replacement and verify provider revocation. |
+| No avoidable search failures | Both rechecks of the failed join passed. Run 873 had no public errors, 12 internal timeouts and one uncertain outcome. | Recheck activation and displaced admission. Resolve internal ReadIndex stalls. |
+| Bounded readers with writer progress | Run 873 retired 624 decisions. QuePaxa and Raft isolation fixtures passed. | Verify real Raft host isolation and explain peak RSS variation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -126,7 +126,83 @@ closed frontier on an idle peer. Repeat across split and handoff
 with the predecessor sealed. Reject stale incarnation and prefix
 proofs even when the successor reuses a numeric slot.
 
+#### Failed sustained gate after wake delivery
+
+Run 873 used the stripped serial migration server built at c9f3e25fb0
+with terminal tracing and ordered storage enabled. Use the distributed
+120000-16-20 case with 600 rotations, four readers, forced scans,
+resource sampling and decision retirement. All 2,567 reads were exact
+in 593.678 s (4.32/s). Materialized p99 was 1,647 ms for 2,463 reads,
+90 forced scans reached 10,925 ms and 14 natural fallbacks reached
+4,090 ms. Read p99 overall was 6,923 ms and batch p99 was 1,897 ms.
+Up to ten commits overlapped a scan. All 624 decisions retired. Combined
+RSS peaked at 2,013,744 KiB and finished at 1,245,216 KiB. Allocated
+disk peaked at 518,952 KiB and metadata WAL size fell four times.
+
+The test failed on 12 internal read-index timeouts during seeding.
+Every sample had one committed entry awaiting application, three
+queued read states, free worker capacity and no pending Raft persistence.
+At index 235 one commit took 6,713 ms and the apply waiter reported an
+uncertain outcome. At index 108 a retained head reached 6,696 driver
+attempts in 12,291 ms. On another group an idle close at index 374
+reached 5,780 attempts in 11,130 ms. Driver attempts include dispatch
+and collection. These are not counts of actual storage mutations.
+The longest observed driver hold was 1,270 ms. A wake alone did not
+resolve storage contention. Correlate per-stage admission refusals and
+apply lock holds using `ANTFLY_BENCH_WRITE_STALL_TRACE=1` on a diagnostic
+run. Repeat without that logging for performance comparisons.
+
+#### Ordered shutdown and managed-host checks
+
+Shutdown owns the same driver mutex as a regular turn. Once closing
+starts, collect only completed heads through the existing checkpoint
+and acknowledgment path. Keep an unfinished suffix unacknowledged for
+recovery, including a second entry in the same Ready. A timed-out
+shutdown must keep the native owners alive. A separate apply queue
+owns its own completion protocol.
+
+Run `e2e/antfly/test_hourly_statement.py::test_ordered_storage_managed_isolation`
+against a local traced migration build with the standard isolated Raft
+fixture, ordered apply enabled and `ANTFLY_TEST_PARK_ORDERED_COMMIT=1`.
+The worker parks the first participant commit in the isolated process.
+Verify its group against the four physical shard IDs observed for
+`hourly_parked` and require disjoint sibling placements. Public table
+names are unavailable at apply time. Require three sibling writes,
+point reads and profiled four-shard statements before its release and exact primary
+values after delivery. The library fixture additionally checks that the
+stalled shard cannot acknowledge its read or retire early. These tests
+do not substitute for #2164. Qualified 600-rotation tests now enforce
+zero internal read-index timeouts and zero unknown proposal outcomes
+through retirement. Run 874 passed 434 Raft library tests, including
+collection with no further driver turns. A pending suffix within a
+single Ready still needs dedicated coverage.
+
+Run 883 passed on the stripped migration build from run 880. During a
+ten-second hold the sibling completed three full-index writes, read
+barriers and profiled statements. After release all ten input rows
+were readable without resubmitting the batch. Runs 881 and 882 exposed
+a distinction in the fault fixture. Holding the coordinator past its
+decision probe deadline can produce HTTP 409 with non-retryable
+`transaction_outcome_unknown`. Only the deliberate hold allows that
+specific response and requires recovery. A successful applied response
+before release still fails. The ordinary workload retains the zero
+unknown-outcome requirement.
+
 ### December 20 QuePaxa isolation on main
+
+Qualify each consensus protocol independently on main. The release
+requires the following evidence for each protocol.
+
+- [ ] Stall one shard for ten seconds during native delivery. A sibling
+  must advance consensus, commit and serve a barrier read during the
+  hold. The blocked shard must never report an unapplied write as applied.
+- [ ] Replace the submitting process after a lost acknowledgment.
+  Resolve the same decision exactly once from durable state and reject
+  stale admissions after a placement change.
+- [ ] Run #2164 on activated tables through coordinator replacement.
+  Require exact hourly buckets, zero mixed versions, zero avoidable
+  failures and complete decision retirement. Record protocol and
+  activation evidence alongside results.
 
 QuePaxa owns one application cursor per peer. The checkpoint, native
 effects and completion receipt advance together under the peer mutex.
@@ -153,7 +229,7 @@ capability. The current v0.3.x tree has no QuePaxa implementation.
 For timeline support, use the existing peer operations. Capture the
 configuration, application identity, incarnation, prefix hash, completed
 slot and native visibility probe together via `Peer.readSnapshot`.
-Submit the stamped command via `submitResultAfter` at that prefix. A
+Submit the stamped command via `submitAtPrefix` at that prefix. A
 competing slot invalidates the admission and requires fresh validation.
 After uncertain delivery, look up the exact request and completion
 receipt before proposing any successor. Derive the closed frontier
@@ -162,6 +238,34 @@ number nor a quorum probe alone proves transaction visibility.
 `quepaxa/apply.zig` maps the configuration to the entry term solely
 for ordered replay. It cannot prove exclusive leadership. Require a
 verified handoff cut and compatible native roots for each successor.
+
+The QuePaxa admission implementation captures the complete WAL
+configuration and applied prefix in `readSnapshot`. Only the receiving
+voter's local node may differ. Validate history and start the proposal
+under one peer mutex, release it for network rounds and check the
+durable semantic result under the mutex again. A lagging replacement
+must catch up through a new quorum read before resolving an uncertain
+outcome. Missing history, a changed configuration and a different
+winner have distinct consequences. A stale authorization never moves
+to a later slot. The claim and recovery paths exercise this interface.
+Distributed statement installation and transaction delivery remain
+gated until they consume the same proof and validate their native roots.
+
+Run 874 passed all 25 QuePaxa shard HTTP tests with
+`zig build lib-raft-test quepaxa-shard-http-test -Dstrip=true -j1`.
+A new voter recovered the original success and conflict after the
+submitter stopped, with no extra log entry or duplicate effect.
+Stale application, incarnation and prefix checks rejected proposals
+before dispatch. These checks exercise the peer, independently of
+the mounted work claim and distributed statement activation.
+
+Run 884 included the prefix changes in `8984bb0253`. The command
+`zig build quepaxa-mounted-table-test antfly-data-runtime-test -Dstrip=true -j1`
+completed 112 build steps. The mounted suite passed 14 tests, including
+reopen after a lost claim response and rejection after reassignment.
+The data runtime suites passed 3, 53 and 262 tests respectively.
+All four suites reported zero skips and zero leaks. Distributed
+transaction activation for QuePaxa remains unqualified.
 
 Run 856 on the candidate through 653f610150 with the working-tree span
 validation change passed all 14 tests with zero skips or leaks using

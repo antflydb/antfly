@@ -74,3 +74,20 @@ pub fn phase(id: ?u64, comptime name: []const u8) void {
 pub fn sourcePhase(comptime name: []const u8) void {
     phase(current, name);
 }
+
+/// Distinguish contention before a batch exists from a slow admitted write.
+/// Rate limit each site independently so a hot redelivery loop cannot turn
+/// the tracing sink into a second bottleneck.
+pub fn deferred(comptime stage: []const u8, lock: u64, index: u64) void {
+    if (!enabled()) return;
+    const Site = struct {
+        var next = std.atomic.Value(u64).init(0);
+        const label = stage;
+    };
+    const now = platform.time.monotonicNs();
+    const due = Site.next.load(.monotonic);
+    if (now < due or Site.next.cmpxchgStrong(due, now +| std.time.ns_per_s, .monotonic, .monotonic) != null) return;
+    std.log.info("antfly_stall_deferred stage={s} lock={d} index={d} batch={?d} at_ns={d}", .{
+        Site.label, lock, index, currentBatch(), now,
+    });
+}

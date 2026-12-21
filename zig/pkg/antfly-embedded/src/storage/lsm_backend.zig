@@ -4646,6 +4646,7 @@ pub const Backend = struct {
 
     fn enforceInMemoryWriteAdmission(self: *Backend, incoming_bytes: u64) !void {
         const manager = self.options.resource_manager orelse return;
+        const trace = @import("db/write_stall_trace.zig");
         while (true) {
             // Drain against the incoming batch first. The final serialized
             // WAL boundary admits the successor's actual unique allocations,
@@ -4659,6 +4660,7 @@ pub const Backend = struct {
                     // caches and locally owned durable state a chance to make
                     // this request fit before surfacing a retry to the public
                     // API. Never wait on another owner from this boundary.
+                    trace.sourcePhase("lsm_admit_reclaim");
                     _ = manager.reclaimForAllocation(.lsm_in_memory_state, incoming_bytes);
                 },
                 .throttle_writes => {},
@@ -4670,22 +4672,28 @@ pub const Backend = struct {
             // usage. Publish at most one complete window, or one ordinary
             // mutable generation when windowing is disabled, then admit.
             if (decision.pressure == .soft) {
+                trace.sourcePhase("lsm_admit_defer_soft");
                 if (try self.deferSoftFlush()) return;
                 if (self.activeImmutableMemtableCount() > 0) {
+                    trace.sourcePhase("lsm_admit_soft_window");
                     _ = try self.flushImmutableMemtableWindow(false);
                 } else if (self.mutable.entryCount() > 0 and
                     self.options.immutable_flush_window_bytes == 0)
                 {
+                    trace.sourcePhase("lsm_admit_soft_mutable");
                     try self.flushMutable();
                 }
                 return;
             }
 
             if (self.activeImmutableMemtableCount() > 0) {
+                trace.sourcePhase("lsm_admit_hard_immutable");
                 if (try self.flushOldestImmutableMemtable()) continue;
                 self.scheduleImmutableFlushJob();
+                trace.sourcePhase("lsm_admit_hard_wait");
                 if (self.waitForImmutableFlushBuildLocked()) continue;
             } else if (self.mutable.entryCount() > 0) {
+                trace.sourcePhase("lsm_admit_hard_mutable");
                 try self.flushMutable();
                 continue;
             }
