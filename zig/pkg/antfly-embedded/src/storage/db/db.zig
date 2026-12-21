@@ -63403,9 +63403,11 @@ pub const DB = struct {
                 alloc: Allocator,
                 scratch: std.heap.ArenaAllocator,
 
-                // A hydration opens a native child read and captures the
-                // current privacy policy. Amortize that work across a small
-                // page while retaining the original transaction and schema.
+                // A cursor entry is borrowed until its next advance. Retain
+                // at most one bounded page until identity and scope checks.
+                // A noncanonical row forces the whole page through hydration.
+                bodies: [64]?[]u8 = undefined,
+                canonical: bool = true,
                 pending: std.heap.ArenaAllocator,
                 keys: [64][]const u8 = undefined,
                 ordinals: [64]doc_identity.DocOrdinal = undefined,
@@ -63448,11 +63450,19 @@ pub const DB = struct {
                             continue;
                         }
                         collector.keys[included] = collector.keys[i];
+                        if (collector.canonical) collector.bodies[included] = collector.bodies[i];
                         collector.ordinals[included] = ordinal;
                         included += 1;
                     }
                     const keys = collector.keys[0..included];
-                    const docs: []const ?[]u8 = if (included == 0) &.{} else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, null, .{ .txn = &view.txn, .schema = view.schema });
+                    const docs: []const ?[]u8 = if (included == 0) &.{} else if (collector.canonical) blk: {
+                        // Preserve the delivery-time policy check from the
+                        // pinned loader even when no point reads are needed.
+                        if (try @import("privacy_read.zig").capture(view.db, page_alloc)) |policy| {
+                            if (policy.prepared.policy.mode != .monitor) return error.DenseSnapshotNeedsPrimary;
+                        }
+                        break :blk collector.bodies[0..included];
+                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, null, .{ .txn = &view.txn, .schema = view.schema });
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
                         const temp = collector.scratch.allocator();
@@ -63462,6 +63472,7 @@ pub const DB = struct {
                         try collector.accept(id, ordinal, doc);
                     }
                     collector.used = 0;
+                    collector.canonical = true;
                     collector.input_bytes = 0;
                     if (!collector.pending.reset(.{ .retain_with_limit = 256 * 1024 })) _ = collector.pending.reset(.free_all);
                 }
@@ -63475,6 +63486,17 @@ pub const DB = struct {
                     const collector: *@This() = @ptrCast(@alignCast(raw.?));
                     if (collector.input_bytes +| key.len +| physical.len > 256 * 1024) try collector.flush();
                     const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(collector.pending.allocator(), key)) orelse return .@"continue";
+                    const view = &collector.pin.reader;
+                    const needs_body = !collector.membership or view.request.include_stored or collector.predicates.positive != null or collector.predicates.negative != null;
+                    if (needs_body and collector.canonical) {
+                        // DocStore has resolved heap locations. Only an exact
+                        // primary key represents the logical document itself.
+                        // Artifact references and typed rows require the loader.
+                        const page = collector.pending.allocator();
+                        collector.canonical = internal_keys.isPrimaryDocumentKey(key) and
+                            std.mem.eql(u8, key, try encodeStoreLookupKeyWithPinnedSchemaAlloc(view.db, page, id, view.schema));
+                        if (collector.canonical) collector.bodies[collector.used] = try page.dupe(u8, physical);
+                    }
                     collector.keys[collector.used] = id;
                     collector.used += 1;
                     collector.input_bytes +|= id.len +| physical.len;
@@ -194804,4 +194826,34 @@ test "time series inline algebraic commit cannot skip a paused worker's pending 
     try std.testing.expectEqual(2, rows.len);
     try std.testing.expectEqualStrings("1", rows[1].values[0].?);
     try std.testing.expectEqualStrings("2", rows[0].values[0].?);
+}
+
+test "storage.db snapshot admission keeps canonical cursor rows across page boundaries and replacement" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("primary-cursor-scan");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var writes: [131]types.BatchWrite = undefined;
+    for (&writes, 0..) |*write, i| {
+        write.* = .{ .key = try std.fmt.allocPrint(mem, "row-{d:0>3}", .{i}), .value = try std.fmt.allocPrint(mem, "{{\"n\":{d}}}", .{i}) };
+    }
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    var pin = blk: {
+        var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+        defer fence.release();
+        break :blk try db.captureRankedStatementAtFence(a, .{ .full_text = .{ .match_all = {} }, .include_stored = true, .include_all_fields = true, .limit = writes.len }, &fence);
+    };
+    defer pin.deinit();
+    try db.batch(.{ .writes = &.{.{ .key = writes[64].key, .value = "{\"n\":888}" }}, .deletes = &.{writes[127].key}, .sync_level = .full_index });
+    var page = try pin.searchShard(a, &.{});
+    defer page.result.deinit();
+    try std.testing.expectEqual(writes.len, page.result.hits.len);
+    for (page.result.hits, &writes) |hit, original| {
+        try std.testing.expectEqualStrings(original.key, hit.id);
+        try std.testing.expectEqualStrings(original.value, hit.stored_data.?);
+    }
 }
