@@ -2311,6 +2311,9 @@ def _start_captured_standby(cluster: HACluster, capture, generation, binding):
     # The startup gate validates the receipt. Route the standalone process to
     # the activated catalog and replica data rather than an empty directory.
     live = target / activated["generation_path"]
+    # A transferred public enrollment does not grant signing authority.
+    for root in (Path(capture["content_root"]), cluster.root / "standby-staging", live):
+        assert not list(root.rglob("root_signing_identity*.checkpoint*"))
     if os.name == "posix":
         assert (live / "metadata/local-metadata.json").stat().st_mode & 0o077 == 0
         staged = cluster.root / "standby-staging"
@@ -2406,7 +2409,24 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
     return api
 
 
-def _enroll_standby_verifier(primary, api):
+def _assert_standby_verifier(api, identity):
+    path = "/store-roots/enrollment-status"
+    _as(api, "both_tables", "both_tables")
+    denied = api.request_raw("POST", path, json=identity, timeout=15)
+    assert denied.status_code == 403, denied.text
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    blocked = api.request_raw("POST", "/store-roots/enroll", json={}, timeout=15)
+    assert blocked.status_code == 503, blocked.text
+    assert blocked.json()["code"] == "ha_mutation_not_replicated"
+    assert api.post(path, identity) == identity
+    other = dict(identity)
+    other["pq_key_id"] = f"{int(identity['pq_key_id'], 16) ^ 1:064x}"
+    rejected = api.request_raw("POST", path, json=other, timeout=15)
+    assert rejected.status_code == 409, rejected.text
+    assert "StoreRootEnrollmentChanged" in rejected.text
+
+
+def _standby_verifier(primary):
     # Standalone has no separate metadata listener. Obtain the public
     # incarnation from this stopped single-root test fixture.
     assert primary.proc is None
@@ -2419,6 +2439,14 @@ def _enroll_standby_verifier(primary, api):
         )
     }
     (incarnation,) = incarnations
+    # The CLI may create a missing key during explicit enrollment. Require
+    # first boot to have already created both keys before using this helper.
+    replicas = primary.node_root / "replicas"
+    for checkpoint in (
+        "root_signing_identity.checkpoint",
+        "root_signing_identity.v2.checkpoint",
+    ):
+        assert (replicas / checkpoint).is_file()
     proof = json.loads(
         subprocess.check_output(
             [
@@ -2439,13 +2467,10 @@ def _enroll_standby_verifier(primary, api):
         )
     )
     assert proof["identity"]["pq_key_id"]
-    primary.start(standalone_setup=True)
-    assert _wait_for_admin_auth(api.auth_url)
-    assert api.post("/store-roots/enroll", proof) == proof["identity"]
-    primary.stop()
+    return proof["identity"]
 
 
-def _recover_captured_verifiers(cluster, capture, hybrid):
+def _recover_captured_verifiers(cluster, capture):
     """Reassemble a seed using only the original manifest and public archive."""
     root = Path(capture["content_root"])
     artifact = json.loads((root / "TOPOLOGY.json").read_text())["standalone_metadata"]
@@ -2467,7 +2492,7 @@ def _recover_captured_verifiers(cluster, capture, hybrid):
 
     saved = invoke("archive-checkpoint-verifiers", checkpoint, archive)
     assert saved["enrollments"] > 0
-    assert saved["pq_verifiers"] == int(hybrid)
+    assert saved["pq_verifiers"] == 1
     # Drop only the enrollment and public key frames, leaving policy and
     # application rows untouched. Never edit the authoritative capture.
     data = checkpoint.read_bytes()
@@ -2503,7 +2528,7 @@ def _recover_captured_verifiers(cluster, capture, hybrid):
     return {**capture, "content_root": str(destination)}
 
 
-def _seed_context_standby(cluster, monkeypatch, api, projection, *, hybrid=False):
+def _seed_context_standby(cluster, monkeypatch, api, projection):
     # Revoke after a successful read. Both the seed and subsequent replay
     # must respect this user's remaining output-only permission.
     _create_user(api, "revoked", [("inputs", "read"), ("outputs", "read")])
@@ -2520,8 +2545,7 @@ def _seed_context_standby(cluster, monkeypatch, api, projection, *, hybrid=False
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     cluster.primary.stop()
     monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
-    if hybrid:
-        _enroll_standby_verifier(cluster.primary, api)
+    identity = _standby_verifier(cluster.primary)
     cluster.configure_table_identity(shard_id=0, table_id=0)
     cluster.primary.start()
     assert _wait_for_admin_auth(api.auth_url)
@@ -2537,11 +2561,13 @@ def _seed_context_standby(cluster, monkeypatch, api, projection, *, hybrid=False
         "/base-backups/capture",
         {"slot_name": "standby-a", "generation": generation, **binding},
     )
-    capture = _recover_captured_verifiers(cluster, capture, hybrid)
+    _assert_standby_verifier(api, identity)
+    capture = _recover_captured_verifiers(cluster, capture)
     _start_captured_standby(cluster, capture, generation, binding)
+    return identity
 
 
-def _promote_context_standby(cluster, lsn):
+def _promote_context_standby(cluster, lsn, identity):
     cluster.standby.restart()
     _wait_for_standby_applied(cluster, lsn, require_live_replication=True)
     fence = _promotion_fence_request(cluster, lsn)
@@ -2551,6 +2577,7 @@ def _promote_context_standby(cluster, lsn):
     assert promotion["promotion"]["data_loss_possible"] is False
     promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
     assert _wait_for_admin_auth(promoted.auth_url)
+    _assert_standby_verifier(promoted, identity)
     return promoted
 
 
@@ -2667,7 +2694,7 @@ def test_standby_promotion_preserves_context_vectors(
 
     publish("seeded", False)
     assert _wait_until(lambda: ready(api, ["seeded"]))
-    _seed_context_standby(cluster, monkeypatch, api, projection)
+    identity = _seed_context_standby(cluster, monkeypatch, api, projection)
     publish("streamed", True)
     keys = ("seeded", "streamed")
     assert _wait_until(lambda: ready(api, keys))
@@ -2724,7 +2751,7 @@ def test_standby_promotion_preserves_context_vectors(
     lsn = _primary_lsn(cluster)
     _wait_for_standby_applied(cluster, lsn)
     _check_promoted_source_revocation(
-        _promote_context_standby(cluster, lsn), verify, denied
+        _promote_context_standby(cluster, lsn, identity), verify, denied
     )
 
 
@@ -3004,7 +3031,7 @@ def test_standby_promotion_preserves_artifact_source_access(
             assert projection(client, key) == {"body": key}
 
     publish(documents[:1], replicated=False)
-    _seed_context_standby(cluster, monkeypatch, api, projection, hybrid=True)
+    identity = _seed_context_standby(cluster, monkeypatch, api, projection)
     publish(documents[1:], replicated=True)
     accepted = {key: projection(api, key) for key in documents}
     _as(api, "filtered", "filtered")
@@ -3061,7 +3088,7 @@ def test_standby_promotion_preserves_artifact_source_access(
     verify(api)
     _as(api, "revoked", "revoked")
     denied(api)
-    promoted = _promote_context_standby(cluster, lsn)
+    promoted = _promote_context_standby(cluster, lsn, identity)
     # Wait for failed regeneration to settle before checking retained
     # results. Replay must work without producing the missing data anew.
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)

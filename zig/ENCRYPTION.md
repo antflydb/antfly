@@ -13370,12 +13370,20 @@ capture's `content/TOPOLOGY.json`. They reconstruct
 `content/standalone-metadata.bin` in a separate copy after removing
 public enrollments. They publish with the original manifest and capture
 receipt, restore, repeat activation, start live replication and promote.
-The vector case uses classical enrollment. The artifact case enrolls an
-ML-DSA-87 verifier before capture. Both exercise source authorization
-after promotion. Both drills and the four offline archive tests passed on
-stripped Debug CLI `131592575cc9` on macOS arm64. Both drills checked
-that captured content, restored staging files and the activated catalog
-had no group or other access bits. Never obtain the trusted digest from
+Both the vector and artifact drills check the original primary's automatically
+enrolled ML-DSA-87 fingerprint before transfer and on the promoted standby.
+Only the exact `POST /store-roots/enrollment-status` observation is read-only
+among these store-root operations. A table reader receives HTTP 403. An
+administrator observing a different fingerprint receives HTTP 409. HA
+continues to reject enrollment writes. The retained pin identifies the
+source verifier and does not authorize the standby to sign as the source.
+
+Both drills and the four offline archive cases passed on stripped Debug
+CLI `1c96193302d6` on macOS arm64. The drills checked source authorization
+after promotion, restrictive permissions on captured and staged files and
+the activated catalog, and the absence of signing checkpoint filenames in
+the seed copy, staging tree and activated generation before startup.
+Never obtain the trusted digest from
 the damaged copy.
 
 For fleet retirement, pin all retained checkpoint and archive pairs in
@@ -13544,6 +13552,14 @@ all ten cases, including cold reopening between enrollment and registration.
 The 15 cases in `antfly-standalone-initial-fk-test` passed, including
 interrupted predecessor recovery, missing pinned seed rejection, private
 child cancellation, TRUNCATE, CASCADE and prepared transactions.
+
+The [packaged SQL boot drills](e2e/antfly/test_sql_boot_enrollment.py)
+on stripped Debug CLI `1c96193302d6` observed the automatically enrolled
+verifier after two clean restarts without submitting an enrollment write.
+They checked unlogged row recovery across clean and crash restarts and
+rejected substitution of a different physical root. Withholding the pinned
+ML-DSA-87 checkpoint stopped startup with `StoreRootEnrollmentChanged`.
+The failure observer checked that no replacement appeared before cleanup.
 
 Upgrade native data owners to restore capability 6 before activating
 decoder 343. When an owner with an enrolled ML-DSA-87 key publishes

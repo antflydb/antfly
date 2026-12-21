@@ -162,14 +162,33 @@ def _proof(server, incarnation, node, action):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_standalone_boot_refuses_missing_enrolled_signer():
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    try:
+        _close_cleanly(server)
+        signer = server.replica_root / "root_signing_identity.v2.checkpoint"
+        signer.rename(server.root / "withheld-signer")
+        # Startup failure tears down this disposable root. Observe the path
+        # before cleanup so a replacement key cannot go unnoticed.
+        observations = []
+        server.on_startup_failed = lambda _: observations.append(signer.exists())
+        with pytest.raises(RuntimeError, match="StoreRootEnrollmentChanged"):
+            server.resume()
+        assert observations == [False]
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     server = StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
     try:
-        _sql(server, "CREATE UNLOGGED TABLE legacy_image (id BIGINT PRIMARY KEY)")
-        _sql(server, "INSERT INTO legacy_image VALUES (5)")
+        _sql(server, "CREATE UNLOGGED TABLE first_image (id BIGINT PRIMARY KEY)")
+        _sql(server, "INSERT INTO first_image VALUES (5)")
         _close_cleanly(server)
         incarnations = {
             match.decode()
@@ -180,12 +199,17 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
             )
         }
         (incarnation,) = incarnations
+        assert (server.replica_root / "root_signing_identity.v2.checkpoint").is_file()
         proof = _proof(server, incarnation, 1, "prepare-pq-enrollment")
         assert proof["identity"]["pq_key_id"]
         server.resume()
-        assert _sql(server, "SELECT id FROM legacy_image")["rows"] == [["5"]]
+        assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]]
+        # Observe first-boot enrollment without letting the test install it.
         enrolled = requests.post(
-            server.api_url + "/store-roots/enroll", json=proof, auth=auth, timeout=15
+            server.api_url + "/store-roots/enrollment-status",
+            json=proof["identity"],
+            auth=auth,
+            timeout=15,
         )
         enrolled.raise_for_status()
         assert enrolled.json() == proof["identity"]
@@ -203,11 +227,11 @@ def test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash():
         )
         status.raise_for_status()
         assert status.json() == proof["identity"]
-        assert _sql(server, "SELECT id FROM legacy_image")["rows"] == [["5"]]
+        assert _sql(server, "SELECT id FROM first_image")["rows"] == [["5"]]
         assert _sql(server, "SELECT id FROM hybrid_image")["rows"] == [["6"]]
         server.pause(crash=True)
         server.resume()
-        assert _sql(server, "SELECT id FROM legacy_image")["rows"] == []
+        assert _sql(server, "SELECT id FROM first_image")["rows"] == []
         assert _sql(server, "SELECT id FROM hybrid_image")["rows"] == []
 
         # A new physical root must not inherit the retained enrollment.
