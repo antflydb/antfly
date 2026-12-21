@@ -332,6 +332,14 @@ The public API reports leaderless ranges as `unknown` and omits the
 private backend and fingerprint. Never infer QuePaxa from leader loss.
 One successful observation cannot promise future node health.
 
+For a pool with both tenant-keyed spans and complete SQL relations, fetch
+one `TenantPlacementTopology` and pass it to `CheckTenantFamily`. Include
+the private grants table in the span inventory when moving knowledge
+pages. Include all tables with the matching `exclusive_tenant` binding in
+the whole-table inventory. The [controller design](tenant-placement-controller.md#moving-sql-relations-and-immutable-indexes)
+describes which layouts preserve table identity. The live pool tests
+exercise the SDK observation against both consensus backends.
+
 For `partition.isolate`, the deployment controller must use separate
 data processes, equal positive CPU and memory requests and limits,
 whole CPUs, hard host separation between data pods and enough shared

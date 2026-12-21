@@ -1334,7 +1334,7 @@ def test_tenant_partition_pool(tenant_cluster):
             pool[pool.index(ingress)] = 4
     shared = sorted(set(range(4, 10)) - set(pool))
     rule = {"tenant_id": "t0", "consensus_groups": "partition", "node_ids": pool}
-    _activate_tenant_tables(c, tables, placement={"overrides": [rule]})
+    endpoints = _activate_tenant_tables(c, tables, placement={"overrides": [rule]})
 
     def converged():
         return c.fully_replicated_topology(
@@ -1350,6 +1350,32 @@ def test_tenant_partition_pool(tenant_cluster):
         if snapshot
         for intent in snapshot["placement_intents"]
     ]
+    leader = 1 if c.backend == "quepaxa" else c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    subprocess.run(
+        [
+            "go",
+            "test",
+            ".",
+            "-run",
+            "^TestTenantPoolNative$",
+            "-count=1",
+            "-args",
+            "tenant-pool",
+            endpoints[leader - 1],
+            json.dumps(
+                {
+                    "Whole": {child["table_id"]: 3},
+                    "Pool": pool,
+                    "QuePaxa": c.backend == "quepaxa",
+                }
+            ),
+        ],
+        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
+        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
+        check=True,
+        timeout=150,
+    )
     grant, sql, command = _tenant_worker(c, base, ["tenant_docs", "tenant_copy"])
     grant()
     assert sql("SELECT label FROM tenant_copy")["rows"] == []

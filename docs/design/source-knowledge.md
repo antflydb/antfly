@@ -345,6 +345,26 @@ Use a full index write barrier before relying on the issuer's batch
 queries. The server checks committed primary rows even if the issuer
 worker is offline.
 
+### Moving a projection between storage layouts
+
+The default layout stores immutable manifests, directories and vector
+blocks at `p1/<digest>` in the private grants table. An operator can stage
+the same projection with `StagePartitionedTenantKnowledge` to put those
+objects below the tenant's key prefix. This makes the objects eligible
+for [range placement](tenant-placement-controller.md#moving-sql-relations-and-immutable-indexes).
+The source catalog, live permissions and visibility pages keep their
+original identities and locations.
+
+For existing readers, call `MoveTenantIndex` once per grant with its
+observed row version. The SDK verifies the visibility binding and copies
+children in batches of at most 64 pages and 1 MiB of payload, with a
+separate readback of each page. The manifest follows all child batches.
+Only the conditional grant write changes the selected layout. On conflict,
+read the latest decision. Never republish a cached allowlist to force
+the move. A watcher may continue to remove contributions from the same
+immutable snapshot after relocation. A new generation needs its own
+approval. Retain the old layout while another grant or reader can use it.
+
 ### Large shared deployments
 
 A standalone profile accepts up to 10,000 sources, 64 MiB each for the

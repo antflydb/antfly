@@ -28,7 +28,40 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 )
+
+// Exercise the same bounded topology observation a controller uses.
+func TestTenantPoolNative(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 3 || args[0] != "tenant-pool" {
+		t.Skip("requires the native reserved pool fixture")
+	}
+	admin := tenantFixtureClient(t, args[1], "admin", os.Getenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"))
+	var plan struct {
+		Whole   map[uint64]uint32
+		Spans   map[uint64]uint32
+		Pool    []uint64
+		QuePaxa bool
+	}
+	if err := json.Unmarshal([]byte(args[2]), &plan); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		view, err := admin.TenantPlacementTopology(t.Context())
+		if err == nil {
+			err = CheckTenantFamily(view, "t0", plan.Spans, plan.Whole, plan.Pool, plan.QuePaxa)
+		}
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
 
 // The native cutover fixture consumes these requests after the SDK returns.
 func TestTenantPlacementNative(t *testing.T) {
