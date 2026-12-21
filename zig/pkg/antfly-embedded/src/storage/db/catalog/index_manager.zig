@@ -32936,11 +32936,8 @@ pub const IndexManager = struct {
         durable: u64,
     ) !void {
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
-        const attach = through != 0 and durable >= through and entry.external and
-            entry.index.leann == null and batch_options.mode == .bulk_ingest and
-            // A coalesced replay window can itself contain the entire
-            // backlog. Its last sequence then equals the durable target.
-            ((try entry.run_policy.decide(durable, through, 0)) == .seal or writes.len >= 4096);
+        const attach = entry.external and entry.index.leann == null and batch_options.mode == .bulk_ingest and
+            entry.run_policy.attachReplay(durable, through, writes.len, entry.index.config.leaf_size);
         if (writes.len != 0) try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, attach);
     }
 

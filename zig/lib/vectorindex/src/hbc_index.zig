@@ -10859,14 +10859,22 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
         self.config.branching_factor < 2 or self.config.leaf_size == 0 or
         self.metadata.active_count <= self.config.leaf_size or items.len < @as(usize, self.config.leaf_size) * 2) return false;
     const dims: usize = self.config.dims;
-    if (dims == 0 or items.len > 16 * 1024 or items.len > 32 * 1024 * 1024 / @sizeOf(f32) / dims) return false;
+    if (dims == 0) return false;
+    const max_rows = @min(16 * 1024, 32 * 1024 * 1024 / @sizeOf(f32) / dims);
+    const leaf: usize = self.config.leaf_size;
+    if (max_rows < 2 * leaf) return false;
+    const capacity = @min(items.len, max_rows - max_rows % leaf);
     try self.bindTxnLike(txn);
     {
         var root = try loadNode(self, txn, self.metadata.root_node);
         defer root.deinit(self.alloc);
         if (root.is_leaf) return false;
     }
-    const workspace: u64 = items.len * (dims * @sizeOf(f32) + @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert) + @sizeOf(usize));
+    // Only the permutation spans the full transaction. The directory
+    // routing pass needs three temporary row indices and a measure per row.
+    const workspace: u64 = items.len * @sizeOf(usize) + capacity * (dims * @sizeOf(f32) +
+        @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert) +
+        3 * @sizeOf(usize) + @sizeOf(f32));
     addApplyWorkspaceBytes(self, workspace);
     defer releaseApplyWorkspaceBytes(self, workspace);
     const start = now_fn();
@@ -10877,10 +10885,42 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
     std.mem.sort(usize, order, items, lessBatchInsertItemVectorId);
     // Preserve the ordinary duplicate/update path, including its ordering.
     for (order[1..], order[0 .. order.len - 1]) |i, j| if (items[i].vector_id == items[j].vector_id) return false;
-    const inputs = try a.alloc(bulk_build.PreparedBulkBuildInput, items.len);
+    const inputs = try a.alloc(bulk_build.PreparedBulkBuildInput, capacity);
     defer a.free(inputs);
-    const matrix = try a.alloc(f32, dims * items.len);
+    const matrix = try a.alloc(f32, dims * capacity);
     defer a.free(matrix);
+    const prepared = try a.alloc(PreparedBatchInsert, capacity);
+    defer a.free(prepared);
+    // Source replay coalesces up to 25k items. Never revert a large,
+    // backlogged window to per-leaf splits solely because it spans more
+    // than one matrix. Keep all pieces inside the same publication fence.
+    var offset: usize = 0;
+    while (offset < order.len) {
+        const left = order.len - offset;
+        const count = if (left > capacity and left - capacity < leaf)
+            ((left + 1) / 2)
+        else
+            @min(left, capacity);
+        try appendReplayWindow(self, txn, items, order[offset..][0..count], inputs[0..count], matrix[0 .. count * dims], prepared[0..count]);
+        offset += count;
+    }
+    self.metadata.active_count = try std.math.add(u64, self.metadata.active_count, items.len);
+    self.write_profile.bulk_build_tree_ns += elapsed_fn(start);
+    return true;
+}
+
+/// The slice of the ID permutation belongs to this window alone. After
+/// transformation reuse it for the depth-first permutation of local rows.
+fn appendReplayWindow(
+    self: anytype,
+    txn: anytype,
+    items: []const hbc_runtime.BatchInsertItem,
+    order: []usize,
+    inputs: []bulk_build.PreparedBulkBuildInput,
+    matrix: []f32,
+    prepared: []PreparedBatchInsert,
+) !void {
+    const dims: usize = self.config.dims;
     for (order, 0..) |slot, i| {
         if (i % 256 == 0) try self.checkConstruction();
         const item = items[slot];
@@ -10904,8 +10944,6 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
     // each child. IDs are unrelated to the geometry. Route against
     // exact centroids so quantization errors do not compound across
     // successive generations. Historical leaf vectors stay on disk.
-    const prepared = try a.alloc(PreparedBatchInsert, inputs.len);
-    defer a.free(prepared);
     {
         var routing = try self.acquireRoutingScratch();
         defer self.releaseRoutingScratch(&routing);
@@ -10922,9 +10960,6 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
         try attachReplayCluster(self, txn, inputs, order[cursor..end]);
         cursor = end;
     }
-    self.metadata.active_count = try std.math.add(u64, self.metadata.active_count, items.len);
-    self.write_profile.bulk_build_tree_ns += elapsed_fn(start);
-    return true;
 }
 
 /// A window can cover many unrelated parts of the tree. Resolve the

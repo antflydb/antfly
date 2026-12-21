@@ -156,7 +156,34 @@ pub const Policy = struct {
         if (!self.streaming) return .ordinary;
         return if (runs == limit) .backpressure else .seal;
     }
+
+    /// through is the end of a window that has not yet been applied. A
+    /// coalesced window can consume all outstanding source sequences and
+    /// still contain many leaves. Stay in catch-up through its final window.
+    pub fn attachReplay(self: *Policy, durable: u64, through: u64, rows: usize, leaf_size: usize) bool {
+        if (through == 0 or durable < through or leaf_size == 0 or self.target == 0) return false;
+        const full_leaves = rows / leaf_size;
+        const attach = self.streaming or durable - through >= self.target *| 2 or full_leaves >= 8;
+        self.streaming = attach and durable > through;
+        return attach and full_leaves >= 2;
+    }
 };
+
+test "coalesced replay window counts as work even at the durable frontier" {
+    var policy = Policy{ .target = 16 };
+    try std.testing.expect(!policy.attachReplay(1, 1, 128, 128));
+    try std.testing.expect(!policy.attachReplay(5, 4, 512, 128));
+    try std.testing.expect(policy.attachReplay(13, 12, 1024, 128));
+    try std.testing.expect(policy.attachReplay(13, 13, 256, 128));
+    try std.testing.expect(!policy.streaming);
+    try std.testing.expect(!policy.attachReplay(14, 14, 256, 128));
+    try std.testing.expect(policy.attachReplay(43, 43, 3712, 128));
+    try std.testing.expect(!policy.attachReplay(43, 44, 4096, 128));
+    try std.testing.expect(!policy.attachReplay(76, 44, 128, 128));
+    try std.testing.expect(policy.streaming);
+    try std.testing.expect(policy.attachReplay(76, 76, 512, 128));
+    try std.testing.expect(!policy.streaming);
+}
 
 /// Single observer. React to sustained service pressure, and let an
 /// occasional slow probe age out without stopping consolidation.
