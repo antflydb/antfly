@@ -9789,13 +9789,16 @@ fn materializeClusterDecision(
     const destination = try clusterMetadataPath(alloc, "", backup_id);
     defer alloc.free(destination);
     const path = trimLeftSlash(destination);
-    store.writeBytesIfAbsentWithCancellation(alloc, path, encoded, "application/json", cancellation) catch |err| switch (err) {
-        error.BackupAlreadyExists => {
-            const current = try store.readBytesAllocLimitedWithCancellation(alloc, path, max_backup_manifest_bytes, cancellation);
-            defer alloc.free(current);
-            if (!std.mem.eql(u8, encoded, current)) return error.BackupOutcomeAmbiguous;
-        },
-        else => return err,
+    store.writeBytesIfAbsentWithCancellation(alloc, path, encoded, "application/json", cancellation) catch |err| {
+        // A lost create reply can surface as a transport error or a failed
+        // precondition on retry. Only the exact immutable aggregate proves it.
+        try cancellation.check();
+        const current = store.readBytesAllocLimitedWithCancellation(alloc, path, max_backup_manifest_bytes, cancellation) catch |read_err| switch (read_err) {
+            error.FileNotFound => return if (err == error.BackupAlreadyExists) error.BackupOutcomeAmbiguous else err,
+            else => return error.BackupOutcomeAmbiguous,
+        };
+        defer alloc.free(current);
+        if (!std.mem.eql(u8, encoded, current)) return error.BackupOutcomeAmbiguous;
     };
 }
 
@@ -9866,8 +9869,22 @@ pub fn publishOwnedClusterManifest(
             const decision = try std.fmt.allocPrint(alloc, cluster_publication_prefix ++ "{s}\n{s}\n{s}", .{ attempt_id, manifest.backup_id, encoded });
             defer alloc.free(decision);
             if (decision.len > max_cluster_publication_bytes) return error.BackupManifestTooLarge;
-            if (!try store.replaceBytesIfOwnedWithCancellation(alloc, reservation, attempt_id, decision, "application/octet-stream", cancellation))
-                return error.BackupAttemptLeaseLost;
+            var replace_failure: anyerror = error.BackupAttemptLeaseLost;
+            const replaced = store.replaceBytesIfOwnedWithCancellation(alloc, reservation, attempt_id, decision, "application/octet-stream", cancellation) catch |err| blk: {
+                replace_failure = err;
+                break :blk false;
+            };
+            if (!replaced) {
+                // Retrying a successful If-Match after a lost reply sees the
+                // decision's new ETag. Resume only our exact authorization.
+                try cancellation.check();
+                const current = store.readBytesAllocLimitedWithCancellation(alloc, reservation, max_cluster_publication_bytes, cancellation) catch |err| switch (err) {
+                    error.FileNotFound => return replace_failure,
+                    else => return error.BackupOutcomeAmbiguous,
+                };
+                defer alloc.free(current);
+                if (!std.mem.eql(u8, current, decision)) return replace_failure;
+            }
             try materializeClusterDecision(alloc, store, manifest.backup_id, encoded, cancellation);
             // Retain the original owner for normal head update and cleanup.
             // A helper may have already finished and released this decision.
