@@ -449,6 +449,7 @@ pub const FileStore = struct {
     content_hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0)),
     source_generation: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
     last_reload_failed: bool = false,
+    destination_policy: @import("destination_policy.zig").Cache = .{},
     reload_success_count: u64 = 0,
     reload_failure_count: u64 = 0,
     last_success_ns: u64 = 0,
@@ -556,6 +557,7 @@ pub const FileStore = struct {
     }
 
     pub fn deinit(self: *FileStore) void {
+        self.destination_policy.deinit();
         if (self.native_config) |*cfg| cfg.deinit();
         for (self.fallbacks) |*fallback| fallback.deinit();
         if (self.fallbacks.len > 0) self.alloc.free(self.fallbacks);
@@ -785,6 +787,30 @@ pub const FileStore = struct {
 
     pub fn getOwned(self: *FileStore, alloc: std.mem.Allocator, key: []const u8) !?[]u8 {
         return Boundary.call("get_owned", self.dispatch, self.operations.get_owned, .{ self, alloc, key });
+    }
+
+    /// Delegated writes require a current projected file. Ordinary secrets
+    /// can keep using a last-known-good value after a failed refresh.
+    pub fn destinationAllowed(self: *FileStore, secret: []const u8, issuer: []const u8, principal: []const u8, destinations: []const []const u8) !bool {
+        return (try self.projectedDestination(secret, issuer, principal, destinations)) orelse false;
+    }
+
+    // Follow file priority exactly. Only a healthy layer with no policy can
+    // fall through. A stale or invalid higher-priority policy is a denial.
+    fn projectedDestination(self: *FileStore, secret: []const u8, issuer: []const u8, principal: []const u8, destinations: []const []const u8) anyerror!?bool {
+        self.lock();
+        defer self.unlock();
+        _ = try self.refreshIfChangedLocked();
+        if (self.last_reload_failed) return false;
+        if (self.entries.get(@import("destination_policy.zig").key)) |entry| {
+            const now = @divFloor(std.Io.Timestamp.now(self.io, .real).nanoseconds, std.time.ns_per_s);
+            return try self.destination_policy.allowed(self.alloc, self.generation_value, entry.value, secret, issuer, principal, destinations, @intCast(now));
+        }
+        self.destination_policy.deinit();
+        for (self.fallbacks) |*fallback| {
+            if (try fallback.projectedDestination(secret, issuer, principal, destinations)) |permission| return permission;
+        }
+        return null;
     }
 
     fn getOwnedLocal(self: *FileStore, alloc: std.mem.Allocator, key: []const u8) !?[]u8 {

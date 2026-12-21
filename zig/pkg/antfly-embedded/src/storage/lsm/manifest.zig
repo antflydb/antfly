@@ -39,6 +39,13 @@ pub const RunMeta = struct {
     oldest_tombstone_unix_ns: u64 = 0,
     visibility_id: u64 = 0,
     gc_requested: bool = false,
+
+    /// Both checkpoint and edit writers must enforce the record invariants
+    /// checked by streaming replay before publishing a checksummed frame.
+    pub fn validateForJournal(run: RunMeta, next_run_id: u64) !void {
+        if (run.id == 0 or run.path.len == 0 or run.visibility_id >= next_run_id or
+            (run.tombstone_count orelse 0) > run.entry_count) return error.InvalidManifest;
+    }
 };
 
 pub const ObsoletePathMeta = struct {
@@ -428,6 +435,8 @@ pub fn borrowedRunMeta(run: BorrowedRunMeta) RunMeta {
 /// an incomplete final append from corruption of a complete record.
 pub fn encodeJournalFrameAlloc(allocator: std.mem.Allocator, sequence: u64, checkpoint: bool, removed_runs: []const u64, removed_paths: []const []const u8, manifest: Manifest) ![]u8 {
     if (checkpoint and (removed_runs.len != 0 or removed_paths.len != 0)) return error.InvalidManifest;
+    for (manifest.runs) |run| try run.validateForJournal(manifest.next_run_id);
+    for (manifest.obsolete_paths) |entry| if (entry.path.len == 0) return error.InvalidManifest;
     const encoded = try encodeAlloc(allocator, manifest);
     defer allocator.free(encoded);
     var body: std.ArrayListUnmanaged(u8) = .empty;
