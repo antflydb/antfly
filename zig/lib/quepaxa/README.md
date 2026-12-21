@@ -574,7 +574,11 @@ The streamed application snapshot package is capped at 16 GiB. Inline handoff
 images are capped at 256 MiB. The server logs the time from drain to reopen
 as `cutover_ms`. The linked transfer tests stream and authenticate a native
 package just above 1 GiB and verify that the receiver can negotiate both
-earlier transfer limits before writing the first chunk. [Snapshot transfer tests](../../pkg/antfly/src/quepaxa/handoff_client.zig)
+earlier transfer limits before writing the first chunk. The learner test
+also resumes a sparse file halfway through its final tag at 16 GiB,
+discards a torn tail and checks the durable offset and file length. This
+exercises 64-bit offsets. It leaves full payload authentication at the
+16 GiB limit for a larger storage fixture. [Snapshot transfer tests](../../pkg/antfly/src/quepaxa/handoff_client.zig)
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores
 delayed probes, deferral, unmount, and reopen on fixed three- and five-voter

@@ -682,13 +682,16 @@ test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
         const plan: [32]u8 = @splat(4);
         const image: [32]u8 = @splat(5);
         calls: usize = 0,
+        total: u64 = image.len,
 
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const transport_key = Wire.learnerKey(key, plan);
             const frame = try Wire.decode(&transport_key, frame_limit, request.body);
             const chunk = frame.message.learner_snapshot_chunk;
-            try std.testing.expectEqual(@as(u64, if (self.calls == 0) 0 else 16), chunk.offset);
+            const tail = self.total - 16;
+            try std.testing.expectEqual(@as(u64, if (self.calls == 0) 0 else tail), chunk.offset);
+            if (self.calls >= 2) try std.testing.expectEqual(self.total, chunk.max_total);
             if (self.calls != 0) try std.testing.expectEqual(image, chunk.image_id.?);
             self.calls += 1;
             if (self.calls == 2) return .{ .status = 503, .body = try a.dupe(u8, "") };
@@ -699,9 +702,9 @@ test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
                 .correlation = try Wire.tag(request.body),
                 .message = .{ .handoff_snapshot_piece = .{
                     .image_id = image,
-                    .total = image.len,
+                    .total = self.total,
                     .offset = chunk.offset,
-                    .bytes = image[chunk.offset..][0..16],
+                    .bytes = if (chunk.offset == 0) image[0..16] else image[16..],
                 } },
             }) };
         }
@@ -736,6 +739,18 @@ test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
     try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
     try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
     try std.testing.expectEqual(@as(usize, 3), donor.calls);
+
+    // Resume halfway through the tag at the package ceiling. A sparse
+    // prefix exercises 64-bit spool offsets without copying the payload.
+    donor.total = Wire.max_handoff_snapshot_bytes;
+    const offset = donor.total - 16;
+    try file.writePositionalAll(io, Donor.image[0..16], offset - 16);
+    try progress.save(io, file, .{ .image_id = Donor.image, .total = donor.total, .offset = offset });
+    try file.writePositionalAll(io, "torn", offset);
+    try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
+    try std.testing.expectEqual(donor.total, try file.length(io));
+    try std.testing.expectEqual(donor.total, (try progress.load(io)).?.offset);
+    try std.testing.expectEqual(@as(usize, 4), donor.calls);
 }
 
 test "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes" {
