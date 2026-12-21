@@ -119,6 +119,13 @@ pub fn isSupportedDateTimeNs(ns: i128) bool {
         ns < @as(i128, daysFromCivil(10000, 1, 1)) * std.time.ns_per_day;
 }
 
+pub fn formatRfc3339Bucket(alloc: Allocator, ns: i128) ![]const u8 {
+    const formatted = try formatDateTimeSignedNsAlloc(alloc, ns);
+    if (@mod(ns, std.time.ns_per_s) != 0) return formatted;
+    defer alloc.free(formatted);
+    return std.fmt.allocPrint(alloc, "{s}Z", .{formatted[0..19]});
+}
+
 pub fn formatDateTimeSignedNsAlloc(alloc: Allocator, ns: i128) ![]u8 {
     if (!isSupportedDateTimeNs(ns)) return error.InvalidDateTime;
     const seconds = @divFloor(ns, std.time.ns_per_s);

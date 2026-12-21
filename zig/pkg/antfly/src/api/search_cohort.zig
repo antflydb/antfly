@@ -403,7 +403,20 @@ pub const CaptureQueue = struct {
         interval_repins: usize = 0,
         last_busy_group: u64 = 0,
 
+        phase_start: ?u64 = null,
+        phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
+
+        pub fn stopPhase(self: *Turn) void {
+            if (self.phase_start) |start| self.phase_ns[@backingInt(self.phase)] +|= time.monotonicNs() -| start;
+            self.phase_start = null;
+        }
+
         pub fn enter(self: *Turn, phase: Phase, group: u64) void {
+            if (self.phase_start) |start| {
+                const now = time.monotonicNs();
+                self.phase_ns[@backingInt(self.phase)] +|= now -| start;
+                self.phase_start = now;
+            }
             self.phase = phase;
             self.group = group;
         }

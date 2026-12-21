@@ -3904,6 +3904,11 @@ pub const ProvisionedTableReadSource = struct {
         defer prepared.capture_turn = null;
         var queued_polls: usize = 0;
         var attempts: usize = 0;
+        const profile = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") != null;
+        defer if (profile) {
+            const ns = turn.phase_ns;
+            std.debug.print("statement_acquire attempts={d} total_us={d} route={d} admit={d} fence={d} pin={d} validate={d} visibility={d} replay={d}\n", .{ attempts, (platform_time.monotonicNs() -| start) / 1000, ns[0] / 1000, ns[1] / 1000, ns[2] / 1000, ns[3] / 1000, ns[4] / 1000, ns[5] / 1000, ns[6] / 1000 });
+        };
         var last_retry: ?anyerror = null;
         // Backpressure alone omits proof displacement and partial installation.
         // Count each failed acquisition once, before releasing its turn.
@@ -3935,7 +3940,9 @@ pub const ProvisionedTableReadSource = struct {
             const attempt_start = platform_time.monotonicNs();
             turn.enter(.route, 0);
             attempts += 1;
+            if (profile) turn.phase_start = attempt_start;
             var candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges) catch |err| {
+                turn.stopPhase();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
                 // An idle close or the very first migration entry can displace
@@ -3993,6 +4000,7 @@ pub const ProvisionedTableReadSource = struct {
                 if (err != error.Backpressured) delay = @min(delay * 2, 25 * std.time.ns_per_ms);
                 continue;
             };
+            turn.stopPhase();
             const cohort = if (local) &candidate.pins else &candidate;
             const now = platform_time.monotonicNs();
             if (now >= deadline) {
@@ -6567,7 +6575,7 @@ pub const ProvisionedTableReadSource = struct {
         const ranked = try statementWindow(statementProjectionInput(req));
         const runtime = self.managedReadRuntimeConfig().forTable(table);
         const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
-        var merged = try executeRankedStatement(alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation);
+        var merged = try executeRankedStatement(self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation);
         defer merged.deinit();
         if (relation == null) try applyQueryPostProcessing(alloc, req, &merged, &meta, runtime);
         const Handoff = struct {
@@ -12182,9 +12190,81 @@ fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
     };
 }
 
+// Workers borrow disjoint owners. Drain the window before inspecting any
+// payload or releasing any lease, including on cancellation.
+fn pinnedTemporalPayloads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, input: ?[]const u8, io_impl: ?FanoutIo) ![][]const u8 {
+    const Slot = struct {
+        arena: std.heap.ArenaAllocator,
+        data: []const u8 = "",
+        failure: ?anyerror = null,
+        fn run(slot: *@This(), pin: *@TypeOf(readers[0].value), body: ?[]const u8) void {
+            slot.data = pin.temporalReduce(slot.arena.allocator(), body) catch |err| {
+                slot.failure = err;
+                return;
+            };
+        }
+    };
+    const plan = planFanout(.query, io_impl, readers.len);
+    const payloads = try a.alloc([]const u8, readers.len);
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(a);
+    var start: usize = 0;
+    while (start < readers.len) : (start += plan.width) {
+        try checkQueryDeadline(req);
+        const end = @min(start + plan.width, readers.len);
+        const slots = try a.alloc(Slot, end - start);
+        defer a.free(slots);
+        for (slots) |*slot| slot.* = .{ .arena = .init(scratch.allocator()) };
+        defer for (slots) |*slot| slot.arena.deinit();
+        var group: std.Io.Group = .init;
+        for (slots, readers[start..end]) |*slot, *entry| {
+            if (plan.parallel) group.async(io_impl.?.io(), Slot.run, .{ slot, &entry.value, input }) else slot.run(&entry.value, input);
+        }
+        if (plan.parallel) try group.await(io_impl.?.io());
+        try checkQueryDeadline(req);
+        for (slots) |slot| if (slot.failure) |err| return err;
+        for (slots) |slot| if (!transfer.acceptBytes(slot.data.len)) return error.StatementTransferLimit;
+        for (slots, payloads[start..end]) |slot, *dest| {
+            try checkPinnedTemporalPayload(a, slot.data);
+            dest.* = try a.dupe(u8, slot.data);
+        }
+    }
+    return payloads;
+}
+
+const PinnedHistogram = struct {
+    total: u32,
+    first_hex: []const u8,
+    last_hex: []const u8,
+    projection: ?[]const u8,
+    histograms: []const []const struct { instant: i128, count: u64 },
+};
+
+fn pinnedExactHistograms(a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo) ![]PinnedHistogram {
+    const body = try std.json.Stringify.valueAlloc(a, .{ .exact_histograms = req.aggregations_json }, .{});
+    const data = try pinnedTemporalPayloads(a, req, readers, transfer, body, io_impl);
+    const parts = try a.alloc(PinnedHistogram, readers.len);
+    var last: []const u8 = "";
+    for (parts, data) |*part, bytes| {
+        try checkQueryDeadline(req);
+        part.* = try std.json.parseFromSliceLeaky(PinnedHistogram, a, bytes, .{});
+        for ([_][]const u8{ part.first_hex, part.last_hex }) |key| {
+            if ((key.len == 0) != (part.total == 0) or key.len % 2 != 0) return error.InvalidRemoteResponse;
+            for (key) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidRemoteResponse;
+        }
+        if (part.total != 0) {
+            if (std.mem.order(u8, part.first_hex, part.last_hex) != (if (part.total == 1) std.math.Order.eq else std.math.Order.lt)) return error.InvalidRemoteResponse;
+            // Overlap needs the full duplicate guard on these same pins.
+            if (std.mem.order(u8, last, part.first_hex) != .lt) return error.StatementScanRequired;
+            last = part.last_hex;
+        }
+        for (part.histograms) |bins| if (!transfer.acceptCells(bins.len)) return error.StatementTransferLimit;
+    }
+    return parts;
+}
+
 /// Both passes borrow the same cohort. Never re-open an owner to fold
 /// partials against a possibly different catalog or policy generation.
-fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
+fn reducePinnedTemporal(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -12192,13 +12272,11 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
     const identities = try a.alloc(?u64, ids.len);
     const observations = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, ids.len);
     errdefer alloc.free(observations);
+    const payloads = try pinnedTemporalPayloads(a, req, readers, transfer, null, io_impl);
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
         const pin = &entry.value;
-        const data = try pin.temporalReduce(a, null);
-        try checkQueryDeadline(req);
-        if (!transfer.acceptBytes(data.len)) return error.StatementTransferLimit;
-        try checkPinnedTemporalPayload(a, data);
+        const data = payloads[i];
         shards[i] = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
         try checkQueryDeadline(req);
         // Signatures cover the accelerator name and config only.
@@ -12245,7 +12323,7 @@ fn reducePinnedTemporal(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
 /// supplies an exact bounded page on its original transaction. Release that
 /// page before reading the next one. The coordinator retains only bin counts
 /// and duplicate-key guards, never a second copy of the whole corpus.
-fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, transfer: *local_query_contract.TemporalTransferBudget, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+fn scanPinnedHistograms(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, transfer: *local_query_contract.TemporalTransferBudget, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
     // Additivity depends on output shape, independently of whether the
@@ -12285,9 +12363,58 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
     var have_scan = false;
     var allow_covered = partitioned and (std.mem.eql(u8, reason orelse "", "scan_stale_temporal_index") or
         std.mem.eql(u8, reason orelse "", "scan_temporal_index_not_ready"));
+    var reduction = std.heap.ArenaAllocator.init(scratch);
+    defer reduction.deinit();
+    const pushed: ?[]PinnedHistogram = if (!allow_covered and (@TypeOf(readers[0].value) == RoutedRankedPin or @hasDecl(@TypeOf(readers[0].value), "exactHistograms"))) blk: {
+        const start = if (comptime trace_statement_phases) platform_time.monotonicNs() else 0;
+        const parts = pinnedExactHistograms(reduction.allocator(), req, readers, transfer, io_impl) catch |err| switch (err) {
+            error.StatementScanRequired, error.StatementTransferLimit => break :blk null,
+            else => return err,
+        };
+        statementPhase(platform_time, start, "pushed", planFanout(.query, io_impl, readers.len).width);
+        const labels = try alloc.alloc(aggregation_contract.SearchAggregationResult, requests.len);
+        @memset(labels, .{ .name = "", .type = "", .field = "" });
+        meta.aggregation_results = labels;
+        for (labels, requests) |*label, h| {
+            label.* = .{ .name = h.name, .field = h.field, .type = h.type };
+            try db_mod.aggregations.cloneSearchAggregationResultLabelsDeep(alloc, label);
+        }
+        break :blk parts;
+    } else null;
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
         const pin = &entry.value;
+        if (pushed) |parts| {
+            const part = parts[i];
+            if (part.total > requested_limit - result.total_hits) return error.QueryCandidateBudgetExceeded;
+            result.total_hits += part.total;
+            if (i == 0) {
+                if (part.projection) |projection| result.read_projection = try alloc.dupe(u8, projection);
+            } else if (!std.mem.eql(u8, part.projection orelse "", result.read_projection orelse "")) return error.CatalogGenerationChanged;
+            identities[i] = pin.identity();
+            observations[i] = .{ .group_id = id, .read_revision = pin.revision(), .target_revision = entry.proof.target_revision };
+            if (part.histograms.len != maps.len) return error.InvalidRemoteResponse;
+            for (part.histograms, maps) |bins, *map| {
+                var mass: u64 = 0;
+                for (bins, 0..) |bin, j| {
+                    try checkQueryDeadline(req);
+                    if (bin.count == 0 or bin.count > part.total - mass or (j > 0 and bins[j - 1].instant >= bin.instant)) return error.InvalidRemoteResponse;
+                    mass += bin.count;
+                    if (map.getPtr(bin.instant)) |existing| {
+                        existing.count += @intCast(bin.count);
+                    } else {
+                        try cells.charge(1, 0);
+                        const date = try @import("antfly_local_sources").datetime.formatRfc3339Bucket(scratch, bin.instant);
+                        defer scratch.free(date);
+                        const key = try std.json.Stringify.valueAlloc(alloc, date, .{});
+                        errdefer alloc.free(key);
+                        try map.put(alloc, bin.instant, .{ .key_json = key, .count = @intCast(bin.count) });
+                    }
+                }
+                if (partitioned and mass != part.total) return error.InvalidRemoteResponse;
+            }
+            continue;
+        }
         var partial = query_api.QueryResponseMeta{};
         defer partial.deinit(alloc);
         // A clipped or nested histogram never reaches this loop. For an
@@ -12296,7 +12423,7 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
         // If it declines, read its original rows and keep the same cut.
         const count: usize = scan: {
             if (allow_covered and entry.proof.projection_ready == true and entry.proof.range_digest != null) {
-                if (reducePinnedTemporal(alloc, req, ids[i .. i + 1], readers[i .. i + 1], transfer, &partial)) |accelerated| {
+                if (reducePinnedTemporal(io_impl, alloc, req, ids[i .. i + 1], readers[i .. i + 1], transfer, &partial)) |accelerated| {
                     var reduced = accelerated;
                     defer reduced.deinit();
                     break :scan reduced.total_hits;
@@ -12394,10 +12521,10 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
 /// A coordinator may admit fewer candidates than the combined shard
 /// windows. Charge every owner before merging or reducing any rows.
 pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
-    return executeRankedStatement(alloc, group_ids, req, ranked, out, requested_limit, null);
+    return executeRankedStatement(null, alloc, group_ids, req, ranked, out, requested_limit, null);
 }
 
-fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
+fn executeRankedStatement(io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
     // Winner expansion, projection and cancellation can still fail after
     // reduction. Publish the owned metadata only with a complete page.
     var meta = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
@@ -12412,7 +12539,7 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
     const temporal = try temporalReduction(alloc, req);
     var transfer = local_query_contract.TemporalTransferBudget{};
     if (temporal) {
-        if (reducePinnedTemporal(alloc, req, group_ids, readers, &transfer, out)) |result| {
+        if (reducePinnedTemporal(io_impl, alloc, req, group_ids, readers, &transfer, out)) |result| {
             return result;
         } else |err| switch (err) {
             error.StatementIndexMissing => meta.aggregation_execution = "scan_missing_temporal_index",
@@ -12427,7 +12554,7 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
     if (temporal or primaryReduction(req)) {
         // Discard the failed global fold. Recompute complete histograms
         // on the same readers and combine only finalized, additive bins.
-        if (try scanPinnedHistograms(alloc, req, group_ids, readers, requested_limit, temporal, &transfer, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
+        if (try scanPinnedHistograms(io_impl, alloc, req, group_ids, readers, requested_limit, temporal, &transfer, if (temporal) meta.aggregation_execution else "scan", out)) |result| return result;
     }
     const routed_pins = @TypeOf(readers[0].value) == RoutedRankedPin;
     if (routed_pins and req.hierarchy_group_level == .unit)

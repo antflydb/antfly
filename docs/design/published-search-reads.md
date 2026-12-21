@@ -917,6 +917,52 @@ Implementation and qualification are tracked separately.
   KiB and disk 500,800 KiB. At retirement RSS was 1,420,048 KiB.
   Scan p99 decreased from 1066–1067 but remains above 1052. Peak RSS
   exceeded 1052. Neither trend proves causation. Repeat under saturation.
+- [x] Run 1090 caught trailing fractional zeros on whole-second
+  timestamps in the two-owner comparison. Share the RFC3339 bucket
+  formatter. Run 1091 passed all 146 build steps and 144 tests with
+  strip enabled and one compiler job, including pinned replay corrections,
+  cancellation, budget limits, negative dates and missing fields.
+- [x] Run 1092 used the same 120,000 rows, 16 shards, four readers and
+  600 rotations as 1084. All 2,132 reads passed, with no internal wait
+  diagnostics. All 624 decisions retired. Up to eight commits completed
+  during one forced scan. Pushdown used width four across 127 traced
+  reductions including control requests. Throughput reached 4.63 reads/s
+  over 460.886 s. Peak combined RSS was 1,610,752 KiB and combined disk
+  455,092 KiB. One paired comparison cannot establish a latency bound.
+
+  | p99 in ms | 1084 | 1092 |
+  |---|---:|---:|
+  | Acquisition | 1410 | 1334 |
+  | Materialized histogram (2017 reads in 1092) | 1685 | 1520 |
+  | Forced exact scan (115 reads in 1092) | 6899 | 5592 |
+  | Batch | 1838 | 1308 |
+
+  The 2148 traced acquisitions include controls. Phase p99 in ms was
+  route 1, admission 149, fence 896, pin 53, validation 206, visibility
+  324 and replay 1. The slowest single acquisition took 1747 ms in one
+  attempt, including 1095 ms fencing, 251 ms validating and 323 ms in
+  visibility. Fencing includes routing checks, read preparation, owner
+  acquisition and proof capture. This measurement cannot isolate quorum
+  waits or storage cost. Keep those substeps separate in follow-up
+  profiling. The tail remains measured in seconds.
+- [x] Reuse the statement's retained temporal operation for exact
+  additive histograms. Each owner checks scoped predicates on pinned
+  primary rows and streams matching timestamps into signed buckets.
+  Retain only aggregate cells, total hits and ordered boundary keys.
+  A bounded window drains before any pin can be released. Merge partials
+  only after validating disjoint key intervals. Overlap, unsupported
+  ordering or exhausted transfer credit use the original same-pin
+  duplicate-checked reduction. Mixed coverage keeps its per-owner
+  acceleration path. Journal corrections resolve up to 32 changed
+  keys per primary lookup on the same native transaction.
+- [x] Run 1093 with ANTFLY_HOURLY_PENDING=1 and write stall tracing
+  observed two nonempty corrections of up to ten keys. All 169 reads
+  across 60 rotations passed with no internal waits. All 84 decisions
+  retired. Of these reads, 161 were materialized and eight forced exact.
+  Keep the seed and final rotation fully indexed. Require observed
+  nonempty journal corrections during intermediate primary writes,
+  identical histogram semantics and replay convergence. Incomplete
+  journals or exhausted budgets must decline to the exact pinned path.
 - [x] Run 1085 reproduced three flushes during ordered WAL relief
   under a one-byte I/O budget. Run 1086 fixed projected admission
   overflow. Run 1087 reproduced one unauthorized flush during soft

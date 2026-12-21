@@ -116,8 +116,10 @@ def pending_primary_rows(api, name, docs, deadline):
     return remaining
 
 
-def confirm_batch(api, name, docs, *, indexed):
-    result = api.batch_write(name, inserts=docs, sync_level="full_index")
+def confirm_batch(api, name, docs, *, indexed, wait_for_index=True):
+    result = api.batch_write(
+        name, inserts=docs, sync_level="full_index" if wait_for_index else "write"
+    )
     assert result["status"] in ("committed", "committed_pending"), result
     assert result["inserted"] == len(docs) and not result.get("failure"), result
     if result["status"] == "committed":
@@ -137,7 +139,7 @@ def confirm_batch(api, name, docs, *, indexed):
             if row == expected:
                 break
             time.sleep(0.02)
-    if indexed:
+    if indexed and wait_for_index:
         while True:
             status = api.get_index(name, "counts")["status"]
             assert time.monotonic() < deadline and not status["repair_degraded"], status
@@ -550,6 +552,47 @@ def test_hourly_admission_timeout_accounting():
     }
 
 
+def acquisition_profile(lines, *, trace_duration_ms):
+    fields = (
+        "attempts total_us route admit fence pin validate visibility replay".split()
+    )
+    pattern = re.compile(
+        "statement_acquire " + " ".join(rf"{key}=(\d+)" for key in fields)
+    )
+    bins = {key: Counter() for key in [*fields[2:], "outside"]}
+    worst = {}
+    for line in lines:
+        match = pattern.fullmatch(line.rstrip("\r\n"))
+        if not match:
+            continue
+        sample = dict(zip(fields, map(int, match.groups()), strict=True))
+        total = sample["total_us"]
+        outside = total - sum(sample[key] for key in fields[2:])
+        if outside < 0 or total > trace_duration_ms * 1000:
+            continue
+        sample["outside"] = outside
+        for key in bins:
+            bins[key][(sample[key] + 999) // 1000] += 1
+        if not worst or total > worst["total_us"]:
+            worst = sample
+    return bins, worst
+
+
+def test_acquisition_profile_keeps_worst_request_together():
+    tail = " route=0 admit=17 fence=1000 pin=50 validate=1 visibility=0 replay=60"
+    bins, worst = acquisition_profile(
+        [
+            "statement_acquire attempts=2 total_us=2000" + tail,
+            "statement_acquire attempts=1 total_us=1200" + tail,
+            "statement_acquire attempts=1 total_us=90000" + tail,
+            "statement_acquire attempts=1 total_us=12" + tail,
+        ],
+        trace_duration_ms=50,
+    )
+    assert worst["outside"] == 872 and worst["attempts"] == 2
+    assert bins["fence"] == {1: 2}
+
+
 def statement_phase_bins(lines, *, trace_duration_ms):
     # Pair events by statement and ordinal. A scan uses its own start
     # clock per shard. Ignore truncated captures and abandoned attempts.
@@ -577,6 +620,9 @@ def statement_phase_bins(lines, *, trace_duration_ms):
         if elapsed > trace_duration_ms:
             for end in starts.values():
                 pending.pop((ident, end, shard), None)
+            continue
+        if phase == "pushed":
+            bins.setdefault(f"pushdown_width_{shard}", Counter())[elapsed] += 1
             continue
         if phase in starts:
             pending[ident, starts[phase], shard] = phase, elapsed
@@ -872,12 +918,21 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             for i in ids
         }
 
+    # Keep the benchmark comparable. Only the separate coverage run lets
+    # primary commits outrun projection replay, after a fully indexed seed.
+    lag_run = os.getenv("ANTFLY_HOURLY_PENDING") == "1"
+    if lag_run:
+        assert (
+            distributed_indexed and os.getenv("ANTFLY_BENCH_WRITE_STALL_TRACE") == "1"
+        )
+
     def write(ids, shift):
         nonlocal committed
         confirm_batch(
             api,
             name,
             documents(ids, shift),
+            wait_for_index=not lag_run or shift == 0 or shift == rounds,
             indexed=distributed_indexed or mode in ("indexed", "empty_ranges"),
         )
 
@@ -1358,12 +1413,30 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 stream.seek(0)
                 duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
                 phases = statement_phase_bins(stream, trace_duration_ms=duration)
+                stream.seek(0)
+                breakdown, worst = acquisition_profile(
+                    stream, trace_duration_ms=duration
+                )
+                if worst:
+                    print(f"hourly acquisition_worst_us={worst}")
+                    phases.update({f"acquire_{k}": v for k, v in breakdown.items()})
                 for phase, samples in phases.items():
                     if samples:
                         print(
                             f"hourly phase={phase} samples={sum(samples.values())} "
                             f"p99_ms={percentile_99_ms(samples)} max_ms={max(samples)}"
                         )
+    if lag_run:
+        with api._server.data_log_path.open(errors="replace") as stream:
+            deltas = Counter()
+            for line in stream:
+                match = re.search(
+                    r"antfly_temporal_delta keys=([1-9]\d*) cells=\d+$", line
+                )
+                if match:
+                    deltas[int(match[1])] += 1
+        assert deltas, "No nonempty pinned replay delta observed"
+        print(f"hourly delta_folds={sum(deltas.values())} max_keys={max(deltas)}")
     for (route, forced), bins in sorted(by_route.items()):
         print(
             f"hourly route={route} forced_scan={forced} reads={sum(bins.values())} "

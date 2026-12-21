@@ -7965,6 +7965,111 @@ fn computeHistogramAggregation(
     };
 }
 
+/// An arena-owned, additive reduction over visible primary rows. Only the
+/// boundary keys and occupied cells survive a row. Use the ordinary histogram
+/// extractor and interval code so replay coverage never changes the answer.
+pub const ExactDateHistograms = struct {
+    const Cell = struct { instant: i128, count: u64 };
+    const Control = @import("../../search/query.zig").ExecutionControl;
+
+    arena: Allocator,
+    requests: []const SearchAggregationRequest,
+    bins: []search_agg_mod.SignedDateHistogramAgg,
+    control: Control,
+    budget: contract.HistogramOutputBudget = .{},
+    first: []const u8 = "",
+    last: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn init(arena: Allocator, requests: []const SearchAggregationRequest, control: Control) !@This() {
+        if (requests.len == 0) return error.StatementScanRequired;
+        for (requests) |h| {
+            if (!std.mem.eql(u8, h.type, "date_histogram") or h.field.len == 0 or
+                h.min_doc_count != 1 or h.sort_order.len != 0 or h.size != 0 or h.from != 0 or
+                h.date_bounds_start.len != 0 or h.date_bounds_end.len != 0 or
+                h.algebraic_join != null or h.aggregations.len != 0) return error.StatementScanRequired;
+        }
+        try contract.validateTemporalRequests(requests);
+        const bins = try arena.alloc(search_agg_mod.SignedDateHistogramAgg, requests.len);
+        for (bins, requests) |*bin, h| bin.* = .init(arena, try parseDateInterval(h));
+        return .{ .arena = arena, .requests = requests, .bins = bins, .control = control };
+    }
+
+    pub fn collect(self: *@This(), scratch: Allocator, id: []const u8, stored: []const u8) !void {
+        // The coordinator can prove disjointness from two keys only when
+        // every owner observes strictly increasing logical document IDs.
+        if (id.len == 0 or std.mem.order(u8, self.last.items, id) != .lt) return error.StatementScanRequired;
+        if (self.first.len == 0) self.first = try self.arena.dupe(u8, id);
+        self.last.clearRetainingCapacity();
+        try self.last.appendSlice(self.arena, id);
+        for (self.requests, self.bins) |h, *bin| {
+            try self.control.check();
+            const ns = try extractTimestampFieldFromStoredJson(scratch, stored, h.field) orelse continue;
+            const before = bin.buckets.count();
+            try bin.collect(ns);
+            if (bin.buckets.count() != before) try self.budget.charge(1, 0);
+        }
+    }
+
+    pub fn finish(self: *@This()) ![]const []const Cell {
+        const histograms = try self.arena.alloc([]const Cell, self.bins.len);
+        for (self.bins, histograms) |*bin, *histogram| {
+            try self.control.check();
+            const keys = try bin.sortedKeys(self.arena);
+            const cells = try self.arena.alloc(Cell, keys.len);
+            for (cells, keys) |*cell, instant| {
+                try self.control.check();
+                cell.* = .{ .instant = instant, .count = bin.getCount(instant) };
+            }
+            histogram.* = cells;
+        }
+        return histograms;
+    }
+};
+
+test "time series primary histogram reduction keeps ordered boundaries even for missing dates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const requests = [_]SearchAggregationRequest{.{ .name = "hours", .type = "date_histogram", .field = "when", .fixed_interval = "1h", .min_doc_count = 1 }};
+    var fold = try ExactDateHistograms.init(a, &requests, .{});
+    try fold.collect(a, "a", "{}");
+    try fold.collect(a, "b", "{\"when\":0}");
+    try fold.collect(a, "c", "{\"when\":1}");
+    try fold.collect(a, "d", "{\"when\":-1}");
+    try fold.collect(a, "e", "{}");
+    try std.testing.expectError(error.StatementScanRequired, fold.collect(a, "e", "{}"));
+    try std.testing.expectError(error.StatementScanRequired, fold.collect(a, "b", "{}"));
+    try std.testing.expectEqualStrings("a", fold.first);
+    try std.testing.expectEqualStrings("e", fold.last.items);
+    const cells = (try fold.finish())[0];
+    try std.testing.expectEqual(2, cells.len);
+    try std.testing.expectEqual(-@as(i128, std.time.ns_per_hour), cells[0].instant);
+    try std.testing.expectEqual(1, cells[0].count);
+    try std.testing.expectEqual(0, cells[1].instant);
+    try std.testing.expectEqual(2, cells[1].count);
+}
+
+test "time series primary histogram reduction respects cancellation, shape and shared output bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hour = SearchAggregationRequest{ .name = "by_hour", .type = "date_histogram", .field = "ts", .fixed_interval = "1h" };
+    try std.testing.expectError(error.StatementScanRequired, ExactDateHistograms.init(a, &.{hour}, .{}));
+    hour.min_doc_count = 1;
+    const stopped = std.atomic.Value(bool).init(true);
+    var cancelled = try ExactDateHistograms.init(a, &.{hour}, .{ .worker_stop = &stopped });
+    try std.testing.expectError(error.Cancelled, cancelled.collect(a, "a", "{\"ts\":0}"));
+    try std.testing.expectError(error.Cancelled, cancelled.finish());
+    var day = hour;
+    day.name = "by_day";
+    day.fixed_interval = "24h";
+    var limited = try ExactDateHistograms.init(a, &.{ hour, day }, .{});
+    limited.budget.remaining_cells = 2;
+    try limited.collect(a, "a", "{\"ts\":0}");
+    try limited.collect(a, "b", "{\"ts\":1}");
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, limited.collect(a, "c", "{\"ts\":3600000000000}"));
+}
+
 fn computeDateHistogramAggregation(
     alloc: Allocator,
     request: SearchAggregationRequest,
@@ -16549,12 +16654,7 @@ fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
     return era * 146_097 + doe - 719_468;
 }
 
-fn formatRfc3339Bucket(alloc: Allocator, ns: i128) ![]const u8 {
-    const formatted = try @import("../../datetime.zig").formatDateTimeSignedNsAlloc(alloc, ns);
-    if (@mod(ns, std.time.ns_per_s) != 0) return formatted;
-    defer alloc.free(formatted);
-    return std.fmt.allocPrint(alloc, "{s}Z", .{formatted[0..19]});
-}
+const formatRfc3339Bucket = @import("../../datetime.zig").formatRfc3339Bucket;
 
 const CivilDate = struct { year: i64, month: i64, day: i64 };
 

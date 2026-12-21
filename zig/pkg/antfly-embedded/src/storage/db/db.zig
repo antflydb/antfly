@@ -62775,19 +62775,48 @@ pub const DB = struct {
             var gap = (try @import("temporal_delta.zig").collect(a, &view.txn, after, view.revision, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) orelse return null;
             const changes = try a.alloc(algebraic_mod.index.TemporalChange, gap.touched.count());
             var iter = gap.touched.iterator();
-            for (changes) |*change| {
+            // Both lookups fork the pinned transaction and restore input
+            // order after sorted reads. Bound borrowed Lite pages even for
+            // a journal containing many small updates. Probe deletions too,
+            // since stale primary bodies must invalidate the optimization.
+            var budget = TextStatement.aggregationBudget(view.db, a);
+            defer if (budget) |*owner| owner.deinit();
+            const working = if (budget) |*owner| owner.allocator() else a;
+            var ids: [32][]const u8 = undefined;
+            var deleted: [ids.len]bool = undefined;
+            var offset: usize = 0;
+            while (offset < changes.len) {
                 try statement.validateCurrent();
-                const item = iter.next().?;
-                const id = item.key_ptr.*;
-                const live = try doc_identity.lookupLiveOrdinalTxn(a, &view.txn, id) != null;
-                if (live == item.value_ptr.deleted) return null;
-                const docs = try loadStoredSearchDocumentsManyAt(view.db, a, &.{id}, null, .{ .txn = &view.txn, .schema = view.schema });
-                if ((docs[0] != null) != live) return null;
-                if (docs[0]) |doc| {
-                    if (doc.len > gap.remaining) return null;
-                    gap.remaining -= doc.len;
+                const page = changes[offset..][0..@min(ids.len, changes.len - offset)];
+                const keys = ids[0..page.len];
+                for (page, keys, 0..) |*change, *key, i| {
+                    const item = iter.next().?;
+                    key.* = item.key_ptr.*;
+                    deleted[i] = item.value_ptr.deleted;
+                    change.* = .{ .key = key.*, .document = null, .allow_missing_base = item.value_ptr.inserted };
                 }
-                change.* = .{ .key = id, .document = docs[0], .allow_missing_base = item.value_ptr.inserted };
+                const ordinals = doc_identity.lookupLiveOrdinalPage(working, &view.txn, keys) catch |err| {
+                    if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return null;
+                    return err;
+                };
+                for (ordinals, 0..) |ordinal, i| {
+                    if ((ordinal != null) == deleted[i]) return null;
+                }
+                try statement.validateCurrent();
+                const docs = loadStoredSearchDocumentsManyAt(view.db, working, keys, null, .{ .txn = &view.txn, .schema = view.schema }) catch |err| {
+                    if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return null;
+                    return err;
+                };
+                for (page, docs, ordinals) |*change, doc, ordinal| {
+                    try statement.validateCurrent();
+                    if ((doc != null) != (ordinal != null)) return null;
+                    if (doc) |body| {
+                        if (body.len > gap.remaining) return null;
+                        gap.remaining -= body.len;
+                    }
+                    change.document = doc;
+                }
+                offset += page.len;
             }
             return changes;
         }
@@ -62796,6 +62825,19 @@ pub const DB = struct {
             try statement.beginScopeUse();
             statement.discardReservations();
             try statement.validateCurrent();
+            // Arrays fold materialized shards. Objects describe an exact
+            // reduction over the original pinned predicate and permissions.
+            if (shards) |body| {
+                if (body.len != 0 and body[0] == '{') {
+                    const input = try std.json.parseFromSlice(struct { exact_histograms: []const u8 }, a, body, .{});
+                    defer input.deinit();
+                    return statement.exactHistograms(a, input.value.exact_histograms) catch |err| {
+                        if (err != error.StatementScanRequired) return err;
+                        try statement.validateCurrent();
+                        return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined, .{});
+                    };
+                }
+            }
             var projection = statement.temporal orelse {
                 if (statement.constraints.len == 0 or shards != null) return error.UnsupportedQueryRequest;
                 return std.json.Stringify.valueAlloc(a, statement.temporal_decline, .{});
@@ -63358,11 +63400,49 @@ pub const DB = struct {
         /// Reduce only primary rows. Physical artifact tails are skipped,
         /// and the same transaction resolves identity, scope and afterimages.
         fn primaryRows(statement: *@This(), a: Allocator) !SearchWithCapturedRequestResult {
+            return statement.collectPrimaryRows(a, null);
+        }
+
+        /// Execute an additive exact scan inside this pin. The same scanner
+        /// handles key ownership, policy, afterimages and predicate checks
+        /// for materialized hits and for streamed histogram inputs.
+        pub fn exactHistograms(statement: *@This(), a: Allocator, aggregations_json: []const u8) ![]u8 {
+            return TextStatement.withAggregationBudget([]u8, statement.reader.db, a, foldPrimaryHistograms, .{ statement, aggregations_json });
+        }
+
+        fn foldPrimaryHistograms(a: Allocator, statement: *@This(), aggregations_json: []const u8) ![]u8 {
+            try statement.validateCurrent();
+            const reader = &statement.reader;
+            if (reader.source != null or reader.peers.len != 0 or statement.vector_only or statement.vectors.len != 0)
+                return error.StatementScanRequired;
+            const req = reader.request;
+            var work = std.heap.ArenaAllocator.init(a);
+            defer work.deinit();
+            const arena = work.allocator();
+            const requests = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena, aggregations_json);
+            var fold = try aggregations_mod.ExactDateHistograms.init(arena, requests, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
+            var page = try statement.collectPrimaryRows(a, &fold);
+            defer page.result.deinit();
+            const encoded = try std.json.Stringify.valueAlloc(a, .{
+                .total = page.result.total_hits,
+                .first_hex = try bytesToHexAlloc(arena, fold.first),
+                .last_hex = try bytesToHexAlloc(arena, fold.last.items),
+                .projection = page.result.read_projection,
+                .histograms = try fold.finish(),
+            }, .{});
+            errdefer a.free(encoded);
+            try statement.validateCurrent();
+            return encoded;
+        }
+
+        fn collectPrimaryRows(statement: *@This(), a: Allocator, histograms: ?*aggregations_mod.ExactDateHistograms) !SearchWithCapturedRequestResult {
             try statement.validateCurrent();
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
             const temporal = statement.constraints.len != 0;
             const req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
+            if (histograms != null and (req.index_name != null or req.order_by.len != 0 or !req.include_stored or
+                !req.include_all_fields or req.fields.len != 0 or req.offset != 0 or req.limit == 0)) return error.StatementScanRequired;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
             const membership = @import("../../api/query_execution_contract.zig").primaryMembershipPage(req);
             if (!membership and (req.order_by.len != 0 or !req.include_stored or !req.include_all_fields or req.fields.len != 0))
@@ -63403,6 +63483,7 @@ pub const DB = struct {
                 filter: doc_set.ResolvedDocFilter,
                 predicates: Matcher.RowFilters,
                 membership: bool,
+                fold: ?*aggregations_mod.ExactDateHistograms,
                 total: u32 = 0,
                 limit: usize,
                 hits: std.ArrayListUnmanaged(types.SearchHit) = .empty,
@@ -63422,6 +63503,10 @@ pub const DB = struct {
 
                 fn accept(collector: *@This(), id: []const u8, ordinal: doc_identity.DocOrdinal, doc: ?[]const u8) !void {
                     collector.total = std.math.add(u32, collector.total, 1) catch return error.QueryCandidateBudgetExceeded;
+                    if (collector.fold) |reduction| {
+                        if (collector.total > collector.limit) return error.QueryCandidateBudgetExceeded;
+                        return reduction.collect(collector.scratch.allocator(), id, doc orelse return error.CatalogGenerationChanged);
+                    }
                     // Primary keys arrive in ascending ID order. Continue
                     // counting after the page fills, but never truncate a fold.
                     if (collector.hits.items.len >= collector.limit) {
@@ -63472,7 +63557,9 @@ pub const DB = struct {
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
                         const temp = collector.scratch.allocator();
-                        defer _ = collector.scratch.reset(.retain_capacity);
+                        defer {
+                            if (!collector.scratch.reset(.{ .retain_with_limit = 256 * 1024 })) _ = collector.scratch.reset(.free_all);
+                        }
                         const doc = value orelse return error.CatalogGenerationChanged;
                         if (!try collector.predicates.matchesStored(temp, id, doc)) continue;
                         try collector.accept(id, ordinal, doc);
@@ -63516,6 +63603,7 @@ pub const DB = struct {
                 .filter = scope,
                 .predicates = try Matcher.RowFilters.init(arena, if (include) |*plan| plan else null, if (exclude) |*plan| plan else null),
                 .membership = membership,
+                .fold = histograms,
                 .alloc = a,
                 .scratch = .init(a),
                 .pending = .init(a),
