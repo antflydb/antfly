@@ -29,6 +29,8 @@ const qwen4_session = @import("architectures/qwen4_session.zig");
 const qwen4_vision = @import("architectures/qwen4_vision.zig");
 const generation = @import("pipelines/generation.zig");
 const gguf_meta = @import("gguf/root.zig").metadata;
+const platform = @import("antfly_platform");
+const metal_runtime_mod = @import("backends/metal_runtime.zig");
 const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
 const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
 
@@ -369,6 +371,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     const started = now();
     var next: u32 = 0;
+    // ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY: same two-line telemetry snapshot
+    // `pipelines/generation.zig`'s prefill takes, around this op's own
+    // `qwen4.prefill` call (this CLI bypasses the generation pipeline, so
+    // that trace point never fires for it otherwise).
+    const trace_prefill_gpu_busy = comptime build_options.enable_metal;
+    var prefill_gpu_busy_snapshot_before: [if (trace_prefill_gpu_busy) metal_runtime_mod.metal_telemetry_count else 0]u64 = undefined;
+    const trace_prefill_gpu_busy_on = trace_prefill_gpu_busy and platform.env.getenvBool("ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY");
+    if (trace_prefill_gpu_busy_on) metal_runtime_mod.antfly_metal_telemetry_snapshot(&prefill_gpu_busy_snapshot_before);
     if (prefill_chunk > 1 and prompt_ids.len > 0) {
         const wide_ids = try allocator.alloc(i64, prompt_ids.len);
         defer allocator.free(wide_ids);
@@ -385,6 +395,20 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     if (one_step != 0) return;
     const prefilled = now();
+    if (trace_prefill_gpu_busy_on) {
+        var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
+        metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
+        std.debug.print(
+            "metal_prefill_gpu_busy: wall_ms={d} gpu_busy_ms={d} command_buffers_completed={d} command_buffers_failed={d} gpu_timestamp_missing={d}\n",
+            .{
+                @divTrunc(prefilled - started, std.time.ns_per_ms),
+                @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_ms),
+                after[metal_runtime_mod.metal_telemetry_command_completed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_completed_index],
+                after[metal_runtime_mod.metal_telemetry_command_failed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_failed_index],
+                after[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index],
+            },
+        );
+    }
     const prefill_ns = prefilled - started;
     var out: std.ArrayList(u32) = .empty;
     defer out.deinit(allocator);
