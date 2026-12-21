@@ -2838,6 +2838,14 @@ const JoinScanBounds = struct {
     }
 };
 
+pub const TemporalChange = struct {
+    key: []const u8,
+    /// The final canonical document in the statement, or null on deletion.
+    document: ?[]const u8,
+    /// Only when the caller can prove absence means no prior contribution.
+    allow_missing_base: bool = false,
+};
+
 /// Request-owned budget shared by temporal scans across all aggregation roots.
 pub const TemporalScanBudget = struct {
     remaining_cells: usize = 1_000_000,
@@ -17872,6 +17880,147 @@ pub const Index = struct {
         }
     }
 
+    fn directBucketStartAlloc(self: *Index, facts: []const fact_mod.Fact, mat: MaterializationConfig) !?[]u8 {
+        const bucket = cylinder.Bucket.parse(mat.bucket orelse return null) orelse return null;
+        const text = (try self.factTimeTextAlloc(facts, mat.time orelse return null)) orelse return null;
+        defer self.alloc.free(text);
+        return try cylinder.bucketStartAlloc(self.alloc, bucket, text);
+    }
+
+    fn temporalCountAxisAlloc(self: *Index, facts: []const fact_mod.Fact, mat: MaterializationConfig) !?[]u8 {
+        const group = fact_mod.axisTupleAlloc(self.alloc, facts, mat.group_by) catch |err| switch (err) {
+            error.MissingField => return null,
+            else => return err,
+        };
+        defer self.alloc.free(group);
+        const start = (try self.directBucketStartAlloc(facts, mat)) orelse return null;
+        defer self.alloc.free(start);
+        return try self.supportGroupKeyAlloc(.cylinder, group, start);
+    }
+
+    /// The caller proves complete replay coverage, owner range and visibility.
+    /// Read old contributions from the same transaction as the base cells.
+    /// Never assume an overwrite's old timestamp matches its current row.
+    /// Base cells are borrowed and already selected. The result owns all bytes.
+    pub fn temporalCountDeltaAlloc(
+        self: *Index,
+        a: Allocator,
+        txn: anytype,
+        metric: []const u8,
+        base: []const distributed_mod.Partial,
+        changes: []const TemporalChange,
+        budget: *TemporalScanBudget,
+        selection: anytype,
+    ) !?[]distributed_mod.Partial {
+        try budget.control.check();
+        const cfg = self.config();
+        const mat = cfg.materializations[self.materializationIndex(metric) orelse return null];
+        if (self.hasErrors() or !self.plannerLifecycleReady() or cfg.dynamic_field_rules.len != 0 or
+            mat.join != null or mat.measure != null or mat.time == null or mat.bucket == null or
+            mat.axes.len != 0 or !std.mem.eql(u8, mat.op, "count") or self.materializationLawId(mat, .count) != .count)
+            return null;
+        // Both passes and each input cell count against the statement's
+        // existing allowance, including changes rejected by the predicate.
+        if (base.len > budget.remaining_cells or changes.len > (budget.remaining_cells - base.len) / 2) return null;
+        budget.remaining_cells -= base.len + changes.len * 2;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const work = arena.allocator();
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const specs = try self.factSpecsAlloc();
+        defer self.alloc.free(specs);
+        var counts = std.StringHashMapUnmanaged(i64).empty;
+        var seen = std.StringHashMapUnmanaged(void).empty;
+        for (base) |cell| {
+            try budget.control.check();
+            if (!std.mem.eql(u8, cell.metric, metric) or cell.law_id != .count) return null;
+            const count = algebra.parseI64(cell.value) catch return null;
+            const slot = try counts.getOrPut(work, cell.canonical_axis);
+            if (slot.found_existing or count < 0) return null;
+            slot.value_ptr.* = count;
+        }
+        // Remove every old contribution before adding any new ones. A new
+        // row must never conceal an underflow in a different row's removal.
+        for ([_]bool{ true, false }) |remove| {
+            for (changes) |change| {
+                try budget.control.check();
+                defer _ = scratch.reset(.retain_capacity);
+                const tmp = scratch.allocator();
+                const facts = if (remove) blk: {
+                    if (change.key.len > budget.remaining_bytes) return null;
+                    budget.remaining_bytes -= change.key.len;
+                    if ((try seen.getOrPut(work, change.key)).found_existing) return null;
+                    const key = try self.docFactKey(change.key);
+                    defer self.alloc.free(key);
+                    const raw = txn.get(key) catch |err| switch (err) {
+                        error.NotFound => {
+                            if (change.allow_missing_base) continue;
+                            return null;
+                        },
+                        else => return err,
+                    };
+                    if (raw.len > budget.remaining_bytes) return null;
+                    budget.remaining_bytes -= raw.len;
+                    break :blk fact_mod.decodeListAlloc(tmp, raw) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return null,
+                    };
+                } else blk: {
+                    const doc = change.document orelse continue;
+                    if (doc.len > budget.remaining_bytes) return null;
+                    budget.remaining_bytes -= doc.len;
+                    const root = std.json.parseFromSliceLeaky(std.json.Value, tmp, doc, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return null,
+                    };
+                    if (root != .object) return null;
+                    break :blk fact_mod.projectDocumentAlloc(tmp, specs, root) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return null,
+                    };
+                };
+                const axis = (self.temporalCountAxisAlloc(facts.facts, mat) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return null,
+                }) orelse return null;
+                defer self.alloc.free(axis);
+                if (axis.len > budget.remaining_bytes) return null;
+                budget.remaining_bytes -= axis.len;
+                if (!try selection.accept(tmp, axis)) continue;
+                if (counts.getPtr(axis)) |count| {
+                    if (remove and count.* == 0) return null;
+                    count.* = std.math.add(i64, count.*, if (remove) -1 else 1) catch return null;
+                } else {
+                    if (remove) return null;
+                    try counts.put(work, try work.dupe(u8, axis), 1);
+                }
+            }
+        }
+
+        var out = std.ArrayList(distributed_mod.Partial).empty;
+        var it = counts.iterator();
+        defer {
+            for (out.items) |cell| cell.deinit(a);
+            out.deinit(a);
+        }
+        while (it.next()) |entry| {
+            try budget.control.check();
+            if (entry.value_ptr.* == 0) continue;
+            const bytes = entry.key_ptr.*.len +| metric.len +| 20;
+            if (bytes > budget.remaining_bytes) return null;
+            budget.remaining_bytes -= bytes;
+            const key = try a.dupe(u8, entry.key_ptr.*);
+            errdefer a.free(key);
+            const name = try a.dupe(u8, metric);
+            errdefer a.free(name);
+            const value = try algebra.encodeI64Alloc(a, entry.value_ptr.*);
+            errdefer a.free(value);
+            try out.append(a, .{ .canonical_axis = key, .metric = name, .law_id = .count, .value = value });
+        }
+        return try out.toOwnedSlice(a);
+    }
+
     fn applyDirectMaterializationFromFacts(
         self: *Index,
         txn: anytype,
@@ -17894,15 +18043,9 @@ pub const Index = struct {
 
         if (mat.time == null) try self.applyConfiguredExpressionMutationTxn(txn, mat, op, group_key, measure_value, sign, .direct, null);
 
-        if (mat.time) |time_name| {
-            if (mat.bucket) |bucket_name| {
-                const bucket = cylinder.Bucket.parse(bucket_name) orelse return;
-                const time_value = (try self.factTimeTextAlloc(facts, time_name)) orelse return;
-                defer self.alloc.free(time_value);
-                const bucket_start = try cylinder.bucketStartAlloc(self.alloc, bucket, time_value);
-                defer self.alloc.free(bucket_start);
-                try self.applyConfiguredExpressionMutationTxn(txn, mat, op, group_key, measure_value, sign, .cylinder, bucket_start);
-            }
+        if (try self.directBucketStartAlloc(facts, mat)) |bucket_start| {
+            defer self.alloc.free(bucket_start);
+            try self.applyConfiguredExpressionMutationTxn(txn, mat, op, group_key, measure_value, sign, .cylinder, bucket_start);
         }
     }
 
@@ -30820,6 +30963,71 @@ test "algebraic adaptive backfill supports configured join tensors" {
     var expr_after_delete = (try idx.adaptiveMaterializedExpressionRawValueForRecommendationAlloc(&store, recommendation, axes, null)).?;
     defer expr_after_delete.deinit(idx.alloc);
     try std.testing.expectEqual(@as(f64, 32), try algebra.parseF64(expr_after_delete.raw.?));
+}
+
+test "time series pinned count delta removes old contributions before adding final documents" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"},{"name":"global","op":"count"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .action = .upsert, .cleaned_value = early },
+        .{ .key = "b", .action = .upsert, .cleaned_value = early },
+    } });
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    var budget = TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&read, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const base = [_]distributed_mod.Partial{
+        .{ .canonical_axis = rows[0].group_key, .metric = "rows", .law_id = .count, .value = rows[0].values[0].? },
+    };
+    const changes = [_]TemporalChange{
+        .{ .key = "a", .document = late },
+        .{ .key = "b", .document = null },
+        .{ .key = "c", .document = late, .allow_missing_base = true },
+    };
+    const Select = struct {
+        reject: ?[]const u8 = null,
+        pub fn accept(self: @This(), _: Allocator, axis: []const u8) !bool {
+            return if (self.reject) |excluded| !std.mem.eql(u8, axis, excluded) else true;
+        }
+    };
+    const result = (try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &changes, &budget, Select{})).?;
+    defer distributed_mod.freePartials(a, result);
+    try std.testing.expectEqual(@as(usize, 1), result.len);
+    try std.testing.expectEqualStrings("2", result[0].value);
+    try std.testing.expect(!std.mem.eql(u8, base[0].canonical_axis, result[0].canonical_axis));
+    // Both prior contributions are outside the query. No matching base cell
+    // exists, but both final contributions enter the selected hour.
+    const selected = (try index.temporalCountDeltaAlloc(a, &read, "rows", &.{}, &changes, &budget, Select{ .reject = base[0].canonical_axis })).?;
+    defer distributed_mod.freePartials(a, selected);
+    try std.testing.expectEqual(@as(usize, 1), selected.len);
+    try std.testing.expectEqualStrings("2", selected[0].value);
+    try std.testing.expectEqualStrings(result[0].canonical_axis, selected[0].canonical_axis);
+
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &.{ changes[0], changes[0] }, &budget, Select{}) == null);
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &.{.{ .key = "missing", .document = null }}, &budget, Select{}) == null);
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "global", &base, &changes, &budget, Select{}) == null);
+    var wrong = base;
+    wrong[0].value = "1";
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &wrong, &changes, &budget, Select{}) == null);
+    wrong[0].value = "9223372036854775807";
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &wrong, &.{.{ .key = "c", .document = early, .allow_missing_base = true }}, &budget, Select{}) == null);
+    budget.remaining_cells = 1;
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &changes, &budget, Select{}) == null);
+    try std.testing.expectEqualStrings("2", base[0].value);
 }
 
 test "time series prepared materialized scans release metadata on every allocation failure" {
