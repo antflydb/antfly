@@ -36049,6 +36049,9 @@ pub const RaftApplyStore = struct {
                 intent.placement_epoch != prior.placement_epoch + 1 or
                 !std.meta.eql(intent.previous orelse return, try prior.digest(a))) return;
         } else if (intent.placement_epoch != 0) return;
+        // Until the configuration-aware placement validator is selected,
+        // never admit a QuePaxa preparation through the Raft-only key path.
+        if (intent.usesQuePaxa()) return;
         const base = try self.statementRouteAtFenceTxn(txn, group, intent.incarnation, intent.table, intent.ranges, &.{}, .{}, pending != null) orelse return;
         if (base.generation != intent.generation + @as(u64, @intFromBool(pending != null)) or !std.meta.eql(base.definition, intent.definition)) return;
         for (intent.ranges, 0..) |route, i| {

@@ -320,6 +320,7 @@ pub const Installation = struct {
         const selected = for (intent.ranges) |r| {
             if (r.group == lease.group) break r;
         } else return error.InvalidTimelineOwner;
+        if (selected.quepaxa != null) return error.InvalidTimelineOwner;
         const ns = lease.binding.namespace;
         if (lease.group != self.record.fence.route.group_id or ns.table_id != intent.table or
             ns.range_id != selected.range or ns.shard_id != selected.shard or !std.mem.eql(u8, lease.table, self.record.table) or

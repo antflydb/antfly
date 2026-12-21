@@ -3568,32 +3568,49 @@ const QuePaxaWorkHandoff = struct {
                 .deadline_ns = std.math.maxInt(u64),
             };
             const cut = try original.ensureBaselineProtocol(request, try original.observeBaseline(request));
-            const drain = @import("data/statement_route.zig").Drain{
+            const activation = @import("metadata/storage/statement_activation.zig");
+            const route = activation.Range{
                 .group = group,
-                .table_id = binding.table_id,
-                .logical = @splat(41),
-                .preparation = @splat(42),
+                .shard = identity.shard_id,
+                .range = identity.range_id,
+                .bounds = @splat(8),
+                .primary_root = cut.primary_root,
+                .placement = cut.placement,
+                .quepaxa = cut.config,
             };
-            const bytes = try std.json.Stringify.valueAlloc(a, drain, .{});
-            defer a.free(bytes);
-            const entropy: std.Random.IoSource = .{ .io = io };
-            const replica = voters[0].replica;
-            const committed = try replica.peer.submitAtPrefix(.{
-                .config = replica.log.config,
-                .cut = .{ .index = cut.index, .hash = cut.hash },
-            }, 754, bytes, entropy.interface(), 128, &replica.checkpoint, 128);
+            const plan = activation.Intent{
+                .metadata_group = binding.metadata_group,
+                .incarnation = binding.metadata_incarnation,
+                .table = binding.table_id,
+                .generation = 2,
+                .definition = @splat(9),
+                .baseline = 1,
+                .ranges = &.{route},
+            };
+            const digest = try plan.digest(a);
+            try std.testing.expectError(error.InvalidTableTransitionFence, original.drainBaseline(request, cut, plan, @splat(42)));
+            var wrong = cut;
+            wrong.config.epoch += 1;
+            try std.testing.expectError(error.InvalidTimelineOwner, original.drainBaseline(request, wrong, plan, digest));
+            wrong = cut;
+            wrong.hash[0] ^= 1;
+            try std.testing.expectError(error.PrefixChanged, original.drainBaseline(request, wrong, plan, digest));
+            try std.testing.expectEqual(cut.index, try voters[0].replica.appliedIndex());
+            const committed = try original.drainBaseline(request, cut, plan, digest);
+            try std.testing.expectEqual(cut.index + 1, committed.index);
+            try std.testing.expectEqualDeep(plan.logicalDigest(), committed.authority.drain);
             network.isolated.store(members[0].node_id, .release);
             var local_descriptor = try voters[1].bound.owner.loadDescriptorWithDeadline(a, group, binding.table, null);
             defer local_descriptor.deinit(a);
             request.owner = voters[1].bound.owner;
             request.descriptor = local_descriptor;
             try std.testing.expectError(error.ApplicationDecoderUnavailable, successor.observeBaseline(request));
-            const recovered = try successor.observeDrainedBaseline(request, drain.logical);
-            try std.testing.expectEqual(committed.cut.index, recovered.index);
-            try std.testing.expectEqualDeep(committed.cut.hash, recovered.hash);
+            const recovered = try successor.observeDrainedBaseline(request, plan.logicalDigest());
+            try std.testing.expectEqual(committed.index, recovered.index);
+            try std.testing.expectEqualDeep(committed.hash, recovered.hash);
             try std.testing.expectEqual(members[1].node_id, recovered.placement.node);
             try std.testing.expectError(error.PrefixChanged, successor.ensureBaselineProtocol(request, recovered));
-            try std.testing.expectEqual(committed.cut.index, try voters[1].replica.appliedIndex());
+            try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
             return;
         }
 

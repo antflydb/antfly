@@ -178,6 +178,9 @@ pub const SplitBinding = struct {
 /// Provision this binding independently on each voter, including on restart.
 /// The manifest and authenticated peer frames use its application ID. Slot one
 /// also binds the complete activation payload in the ordered history.
+const Activation = @import("../metadata/storage/statement_activation.zig");
+const StatementDrain = @import("statement_route.zig").Drain;
+
 pub const Binding = struct {
     table: []const u8,
     table_id: u64,
@@ -304,6 +307,7 @@ pub const TableHost = struct {
         // After a durable drain there is no live legacy writer. Recovery
         // verifies the logical migration instead of borrowing a dead claim.
         authority: union(enum) { work: WorkToken, drain: [32]u8 },
+        config: Activation.QuePaxaConfig,
         enrollment: [32]u8,
         index: u64,
         hash: [32]u8,
@@ -337,12 +341,40 @@ pub const TableHost = struct {
     /// Advance only the decoder floor. This does not drain writes or install
     /// a timeline. A caller recovering a lost reply must observe a fresh cut.
     pub fn ensureBaselineProtocol(self: *TableHost, read: StatementRead, expected: BaselineCut) !BaselineCut {
+        return self.advanceBaseline(read, expected, null);
+    }
+
+    /// The control owner must reload the accepted preparation under the
+    /// metadata leadership fence. Never submit caller-supplied drain bytes.
+    pub fn drainBaseline(self: *TableHost, read: StatementRead, expected: BaselineCut, plan: Activation.Intent, accepted: [32]u8) !BaselineCut {
+        const fence = read.fence;
+        if (plan.metadata_group != fence.metadata_group_id or plan.table != fence.table_id or
+            !std.meta.eql(plan.incarnation, fence.metadata_incarnation orelse return error.InvalidTimelineOwner) or
+            !std.meta.eql(accepted, try plan.digest(self.alloc))) return error.InvalidTableTransitionFence;
+        const group = fence.route.group_id;
+        const ns = fence.route.identity_namespace;
+        const route = for (plan.ranges) |r| {
+            if (r.group == group) break r;
+        } else return error.InvalidTimelineOwner;
+        if (route.shard != ns.shard_id or route.range != ns.range_id or
+            route.primary_root != expected.primary_root or !std.meta.eql(route.placement, expected.placement) or
+            !std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, expected.config))
+            return error.InvalidTimelineOwner;
+        return self.advanceBaseline(read, expected, .{
+            .group = group,
+            .table_id = plan.table,
+            .logical = plan.logicalDigest(),
+            .preparation = accepted,
+        });
+    }
+
+    fn advanceBaseline(self: *TableHost, read: StatementRead, expected: BaselineCut, drain: ?StatementDrain) !BaselineCut {
         if (read.fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         if (expected.authority != .work or entry.generation != expected.mount_generation) return error.PrefixChanged;
         const ensure = entry.work.ensure_baseline_protocol orelse return error.ReadUnavailable;
-        var cut = try ensure(entry.work.ptr, self.alloc, &read, expected);
+        var cut = try ensure(entry.work.ptr, self.alloc, &read, expected, drain);
         cut.mount_generation = entry.generation;
         return cut;
     }
@@ -363,7 +395,7 @@ pub const TableHost = struct {
     }
 
     const Work = struct {
-        ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut) anyerror!BaselineCut = null,
+        ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
         observe_baseline: ?*const fn (*anyopaque, *const StatementRead, ?[32]u8) anyerror!BaselineCut = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
@@ -1009,7 +1041,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.captureBaseline(read, null, drain);
         }
 
-        fn ensureMountedBaselineProtocol(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut) !TableHost.BaselineCut {
+        fn ensureMountedBaselineProtocol(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut, drain: ?StatementDrain) !TableHost.BaselineCut {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             var prefix: Peer.AppliedPrefix = undefined;
@@ -1017,9 +1049,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             current.mount_generation = expected.mount_generation;
             if (!std.meta.eql(current, expected)) return error.PrefixChanged;
             const floor = protocol.statement_v1_batch_floor;
-            if (current.batch_protocol >= floor) return current;
+            if (drain == null and current.batch_protocol >= floor) return current;
+            if (drain != null and current.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
 
-            const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(alloc, read.table, floor);
+            const barrier = if (drain) |sealed|
+                try std.json.Stringify.valueAlloc(alloc, sealed, .{})
+            else
+                try @import("raft_batch.zig").encodeProtocolBarrier(alloc, read.table, floor);
             defer alloc.free(barrier);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
@@ -1027,9 +1063,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
                 self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds, self.sink, self.max_entries,
             });
-            const after = try self.captureBaseline(read, null, null);
+            const after = try self.captureBaseline(read, null, if (drain) |sealed| sealed.logical else null);
             if (after.index != applied.cut.index or !std.meta.eql(after.hash, applied.cut.hash) or
-                !std.meta.eql(current.authority, after.authority) or current.primary_root != after.primary_root or
+                (drain == null and !std.meta.eql(current.authority, after.authority)) or current.primary_root != after.primary_root or
                 current.predecessor != after.predecessor or !std.meta.eql(current.placement, after.placement) or
                 !std.meta.eql(current.enrollment, after.enrollment)) return error.PrefixChanged;
             if (after.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
@@ -1106,6 +1142,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{
                 .placement = member,
                 .authority = if (work) |token| .{ .work = token } else .{ .drain = drain.? },
+                .config = try Activation.QuePaxaConfig.init(config.epoch, config.application, &config.members),
                 .enrollment = try config.enrollmentIdentity(),
                 .index = index,
                 .hash = initial.prefix.cut.hash,

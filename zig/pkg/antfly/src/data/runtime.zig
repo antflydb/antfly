@@ -15831,6 +15831,7 @@ pub const DataServer = struct {
         const range = for (intent.ranges) |r| {
             if (r.group == group) break r;
         } else return error.InvalidTimelineOwner;
+        if (range.quepaxa != null) return error.InvalidTimelineOwner;
         phase = .route;
         const fence = try self.projectStatementGroupFence(alloc, table, group, deadline, try intent.timeline());
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
