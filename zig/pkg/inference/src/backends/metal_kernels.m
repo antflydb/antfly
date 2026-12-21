@@ -11894,11 +11894,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;\n"
            "    antfly_qmm_tile<antfly_qmm_q6_k, float, true>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, 0u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);\n"
            "}\n"
-           "struct antfly_route_group_params { uint routes, experts, max_tiles; };\n"
+           "struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x; };\n"
            "kernel void antfly_route_group_count(device const uint *ids [[buffer(0)]], device atomic_uint *counts [[buffer(1)]], constant antfly_route_group_params &p [[buffer(2)]], uint r [[thread_position_in_grid]]) {\n"
            "    if (r < p.routes && ids[r] < p.experts) atomic_fetch_add_explicit(&counts[ids[r]], 1u, memory_order_relaxed);\n"
            "}\n"
-           "// One thread: offsets, cursors and the tile list (expert, start, rows).\n"
+           "// One thread: offsets, cursors, the tile list (expert, start, rows) and\n"
+           "// the indirect dispatch triple for the product kernel's real tile count.\n"
            "kernel void antfly_route_group_layout(device uint *counts [[buffer(0)]], device uint *cursors [[buffer(1)]], device uint4 *tiles [[buffer(2)]], device uint *tile_count [[buffer(3)]], constant antfly_route_group_params &p [[buffer(4)]], uint t [[thread_position_in_grid]]) {\n"
            "    if (t != 0u) return;\n"
            "    uint offset = 0u, n = 0u;\n"
@@ -11910,6 +11911,9 @@ static NSString *antfly_metal_shader_source(void) {
            "        counts[e] = 0u;\n"
            "    }\n"
            "    tile_count[0] = n;\n"
+           "    tile_count[1] = p.grid_x;\n"
+           "    tile_count[2] = n;\n"
+           "    tile_count[3] = 1u;\n"
            "}\n"
            "kernel void antfly_route_group_scatter(device const uint *ids [[buffer(0)]], device atomic_uint *cursors [[buffer(1)]], device uint *routes [[buffer(2)]], constant antfly_route_group_params &p [[buffer(3)]], uint r [[thread_position_in_grid]]) {\n"
            "    if (r < p.routes && ids[r] < p.experts) routes[atomic_fetch_add_explicit(&cursors[ids[r]], 1u, memory_order_relaxed)] = r;\n"
@@ -55550,7 +55554,7 @@ int antfly_metal_decode_runtime_route_select_device(
     }
 }
 
-typedef struct { uint32_t routes, experts, max_tiles; } antfly_metal_route_group_params;
+typedef struct { uint32_t routes, experts, max_tiles, grid_x; } antfly_metal_route_group_params;
 typedef struct { uint32_t in_dim, out_dim, source_out_dim, row_offset, routes_per_input, max_tiles; } antfly_metal_grouped_mm_params;
 
 // Routed projection for many routes (`lib/tile` `quant_matmul` grouped
@@ -55616,7 +55620,7 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
             antfly_metal_planned_range_make(weight, weight_offset, weight_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -10) != 0 ||
             antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[3], -10) != 0 ||
             antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, -10) != 0) return -10;
-        const antfly_metal_route_group_params gp = { (uint32_t)routes, (uint32_t)expert_count, (uint32_t)max_tiles };
+        const antfly_metal_route_group_params gp = { (uint32_t)routes, (uint32_t)expert_count, (uint32_t)max_tiles, (uint32_t)((out_dim + 63u) / 64u) };
         const antfly_metal_grouped_mm_params mp = { (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)source_out_dim, (uint32_t)row_offset, (uint32_t)routes_per_input, (uint32_t)max_tiles };
         antfly_metal_set_compute_pipeline(encoder, count);
         [encoder setBuffer:ids offset:ids_offset atIndex:0];
@@ -55647,7 +55651,12 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
         [encoder setBuffer:tiles offset:16 atIndex:4];
         [encoder setBytes:&mp length:sizeof(mp) atIndex:5];
         [encoder setBuffer:tiles offset:0 atIndex:6];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 63u) / 64u, max_tiles, 1), MTLSizeMake(128, 1, 1));
+        // tile_count[1..3] (bytes 4..15 of the same header the layout kernel
+        // wrote) hold the indirect dispatch triple (grid_x, real tile count,
+        // 1) sized to the tiles layout actually built, not max_tiles' worst
+        // case. The direct-dispatch timing hooks do not see indirect grids.
+        antfly_metal_encoder_timing_note_dispatch(encoder);
+        [encoder dispatchThreadgroupsWithIndirectBuffer:tiles indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (planned_encoder) return 0;
         [encoder endEncoding];
         return antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -11);

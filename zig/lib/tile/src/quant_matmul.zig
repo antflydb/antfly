@@ -431,13 +431,21 @@ pub fn renderCudaPlaneSource(comptime descs: []const Plane) []const u8 {
 
 /// Expert grouping for the grouped form (`route_group` kernels rendered with
 /// it): count routes per expert, lay out each expert's tiles of up to 64
-/// rows, and scatter route indices into expert order.
+/// rows, and scatter route indices into expert order. The layout kernel also
+/// writes an indirect-dispatch triple (`tile_count[1..3]`, contiguous so it
+/// can be bound directly as `dispatchThreadgroupsWithIndirectBuffer`'s
+/// argument) sized to the tiles it actually built, `grid_x` by `n` by one,
+/// so the grouped product kernel's grid need not cover `max_tiles`' worst
+/// case: real routing is usually far sparser than one route per expert per
+/// tile, so most of that worst case would otherwise dispatch threadgroups
+/// that do no work beyond an immediate bounds-check return.
 pub const grouping =
-    \\struct antfly_route_group_params { uint routes, experts, max_tiles; };
+    \\struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x; };
     \\kernel void antfly_route_group_count(device const uint *ids [[buffer(0)]], device atomic_uint *counts [[buffer(1)]], constant antfly_route_group_params &p [[buffer(2)]], uint r [[thread_position_in_grid]]) {
     \\    if (r < p.routes && ids[r] < p.experts) atomic_fetch_add_explicit(&counts[ids[r]], 1u, memory_order_relaxed);
     \\}
-    \\// One thread: offsets, cursors and the tile list (expert, start, rows).
+    \\// One thread: offsets, cursors, the tile list (expert, start, rows) and
+    \\// the indirect dispatch triple for the product kernel's real tile count.
     \\kernel void antfly_route_group_layout(device uint *counts [[buffer(0)]], device uint *cursors [[buffer(1)]], device uint4 *tiles [[buffer(2)]], device uint *tile_count [[buffer(3)]], constant antfly_route_group_params &p [[buffer(4)]], uint t [[thread_position_in_grid]]) {
     \\    if (t != 0u) return;
     \\    uint offset = 0u, n = 0u;
@@ -449,6 +457,9 @@ pub const grouping =
     \\        counts[e] = 0u;
     \\    }
     \\    tile_count[0] = n;
+    \\    tile_count[1] = p.grid_x;
+    \\    tile_count[2] = n;
+    \\    tile_count[3] = 1u;
     \\}
     \\kernel void antfly_route_group_scatter(device const uint *ids [[buffer(0)]], device atomic_uint *cursors [[buffer(1)]], device uint *routes [[buffer(2)]], constant antfly_route_group_params &p [[buffer(3)]], uint r [[thread_position_in_grid]]) {
     \\    if (r < p.routes && ids[r] < p.experts) routes[atomic_fetch_add_explicit(&cursors[ids[r]], 1u, memory_order_relaxed)] = r;
