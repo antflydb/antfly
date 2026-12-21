@@ -1882,56 +1882,61 @@ What changed to get here:
   the backend can relaunch; on native and Metal it gives the host step
   loop's text, tokens and steps (Parakeet TDT 0.6B v3). The joint network
   and the token walk are still one readback per window.
-- **Plan-safe architectures.** None yet on the shared path; each needs its
-  region fast paths moved into rewrite rules and its speed checked. Plan-safe
-  architectures see no regions (`RegionPolicy.hidden`) and get
-  `rewrites.forConverted`, which sends multi-row linears through the
-  backend's resident slots. BERT is correct under it (native bit-identical,
-  Metal within 4e-5 of eager) but slower: each request's Metal backend
-  rebuilds its slots' F16 mirrors, where eager BERT keeps them in the
-  provider. Mirrored slots of immutable model weights now stay on the
-  shared provider, keyed by the weight's model-value identity, as session
-  projector slots already did. BERT is still slower planned. On a warm
-  Metal server, all-MiniLM-L6-v2 takes 14.9–15.1 ms a request of 32 texts
-  planned (`ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert`) against
-  5.9–7.8 eager. Eager BERT runs preplanned fused kernels (Q/K/V,
-  linear with layer norm, the FFN pair), and the plan runs 66 generic
-  nodes, so the remaining gap is those fusions as rewrite rules.
-  The fused attention-output and FFN rewrites (`linear-add-layer-norm`,
-  `ffn-layer-norm-*`) now apply (48 nodes rewritten, within 4e-5 of
-  eager), and the latency did not move (15.8 against 7.3 ms). A frame
-  trace shows why: a planned request's single frame encodes for about 13 ms
-  on the host against about 1 ms on the GPU. `ANTFLY_METAL_TRACE_SLOT_CACHE=1`
-  shows the attention-output and FFN slots (mirrored) hit the provider
-  cache from the second request on, but the 18 Q/K/V slots a request asks
-  for through `linearTriple` are unmirrored, so they are prepared again
-  every request. Admitting unmirrored model weights to the provider cache
-  broke slot reuse across weight handles in a unit test, and mirroring
-  `linearTriple`'s slots would change CLIP, DeBERTa, CLAP and Florence's
-  numerics, so neither is done at the shared `ensureDynamicLinearSlot`
-  default.
-  Mirroring `linearTriple` itself is now a rewrite
-  (`resident-linear-triple`, `rewrites.zig`), reached only through
-  `forConverted`'s rule set (plan-safe architectures; today just BERT), so
-  CLIP/DeBERTa/CLAP/Florence's eager `linearTriple` calls, and every
-  backend without `applyLinearQkv` (native), are untouched. The rewrite
-  engine previously declined any pattern whose output node carries further
-  results (`Node.extra`); it now allows that for the pattern's last node,
-  and a rewrite's `apply` fills the extra results in directly (K and V)
-  alongside the one it returns (Q). On an M4 Max Metal server, the same
-  32-text all-MiniLM-L6-v2 request now takes 10.4–10.6 ms planned against
-  7.6–7.9 ms eager (about 1.35x, down from 19.0–19.4 ms / 2.45x before this
-  rewrite, both measured on the same host). `ANTFLY_METAL_TRACE_SLOT_CACHE=1`
-  confirms all 36 per-layer slot preparations (Q, K, V, attention-output,
-  both FFN linears, across BERT's 6 layers) hit the provider cache from the
-  second request on. The remaining 1.35x is not a caching gap: with every
-  slot mirrored, `ANTFLY_INFERENCE_PLAN_STATS=1` still reports the same 66
-  nodes a forward always had (54 rewritten into slot calls, 12 generic:
-  the embedding lookups/add/layer-norm and one `segmentAttention` a layer),
-  so the rest is the plan interpreter's per-node overhead on those 12 nodes
-  plus the segment/rewrite bookkeeping itself, present whether or not a
-  node's weights are mirrored. Closing it further would mean covering the
-  embedding and attention nodes too, not more slot caching.
+- **Plan-safe architectures.** BERT, on the shared path since
+  `plan_safe_architectures` in `architecture_session.zig` lists it; every
+  other architecture still needs its region fast paths moved into rewrite
+  rules and its speed checked. Plan-safe architectures see no regions
+  (`RegionPolicy.hidden`) and get `rewrites.forConverted`, which sends
+  multi-row linears through the backend's resident slots. Getting BERT here
+  took three rewrites, each closing a gap the last one exposed: slot
+  mirroring of immutable model weights (keyed by the weight's model-value
+  identity, as session projector slots already did), `resident-linear-triple`
+  for `linearTriple`'s Q/K/V slots (reached only through `forConverted`'s
+  rule set, so CLIP/DeBERTa/CLAP/Florence's eager `linearTriple` calls and
+  every backend without `applyLinearQkv` (native) are untouched), and most
+  recently `resident-layer-norm` for the one layer norm with no preceding
+  linear in its own chain: BERT's embedding
+  `layerNorm(word + position + token_type)`. Before that last rewrite,
+  on an M4 Max Metal server, the 32-text all-MiniLM-L6-v2 request took
+  10.4–10.6 ms planned against 7.6–7.9 ms eager (about 1.35x).
+  `ANTFLY_METAL_TRACE_SLOT_CACHE=1` confirmed every mirrorable slot (Q, K,
+  V, attention-output, both FFN linears, across BERT's 6 layers) hit the
+  provider cache from the second request on, so the gap was not a caching
+  gap, but `ANTFLY_INFERENCE_PLAN_STATS=1`'s per-op profile (`plan: op
+  <name> xN <ns>`, from `PlanCompute.profile`, printed whenever plan stats
+  are requested) put the 11 other generic nodes a forward still has
+  (`embeddingLookup` x3, `add` x2, `scaledDotProductAttention{,Full}` x6) at
+  only 70-110 microseconds combined when warm — far too small to explain a
+  2.5-3 ms gap. The embedding block's layer norm was the actual cause: it
+  has no preceding linear in its own chain, so none of the existing
+  layer-norm rewrites (which all match a linear first) claimed it, and it
+  fell back to a plain, unmirrored `layerNorm` call with a fresh
+  weight-store (`getWeight`) round trip for gamma/beta on every request,
+  where eager BERT always resolves it through the resident slot
+  (`embeddingLayerNormWithSlot`). `resident-layer-norm` (`rewrites.zig`)
+  matches a bare `.layerNorm` node and routes it through the same
+  `decoderRuntimeEnsureLayerNormSlot`/`decoderRuntimeApplyLayerNorm`
+  mechanism `linear-add-layer-norm` and `ffn-layer-norm-*` already use for
+  their own norm half; it is declared after `layer_norm_rules` so a longer
+  chain still claims a `.layerNorm` root first, and like the other
+  `forConverted` rules it only fires under `RegionPolicy.hidden`
+  (plan-safe; today just BERT), so CLIP/DeBERTa/CLAP/Florence/ModernBERT/
+  NomicBERT/EmbeddingGemma 2 are unaffected, and it is structurally inert on
+  native (`native_compute.zig` implements none of the decoder slot
+  functions the `norms` capability flag gates on). Norm slots use F32
+  storage (`prepareLayerNormWithF32Storage`), not the F16 mirrors linear
+  slots use, so the rewrite's output is bit-identical to eager, not merely
+  within tolerance. On an M4 Max Metal server, interleaved pairs over
+  several runs (10-20 pairs a run, alternating eager and planned requests
+  against warm servers) now put the same 32-text all-MiniLM-L6-v2 request
+  at parity, both planned and eager landing around 12.0-12.3 ms, with
+  `/ai/v1/embed` responses bit-identical between the two (`max_abs_diff=0`),
+  not just within the 4e-5 tolerance. `ANTFLY_INFERENCE_PLAN_STATS=1` now
+  reports 66 nodes, 55 rewritten (up from 54), 0 fused, and the per-op
+  profile over the remaining 11 generic nodes is unchanged (70-80
+  microseconds combined warm) — consistent with the layer norm having been
+  the whole remaining gap, not generic-node interpreter overhead spread
+  across all 12 of the previously-generic nodes.
 - **Regions.** Entries inside `VTable.regions` are not deferred. A forward
   that calls one under a plan reruns eagerly (`fallback`), or does not see
   it (`hidden`). The entries that only attribute work or pick a reduction
