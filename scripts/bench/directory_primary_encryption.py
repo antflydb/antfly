@@ -176,48 +176,68 @@ def read(db_path, options, probes, repeat_reads, search_probes, *, profile_rows=
     return result
 
 
-def finish_trial(root, managed, binary, probes, result):
-    import antfly_embedded as af
-
+def rewrap(root, binary):
     db_path = root / "db"
-    options = storage_options(root, managed, create=False)
-    if binary and managed:
-        before = inventory(db_path)
-        recovery = write_keyring(root / "recovery.json", "recovery")
-        rotation_start = time.monotonic_ns()
-        subprocess.run(
-            [
-                binary,
-                "storage",
-                "rewrap-directory-primary",
-                db_path,
-                options["directory_owner"],
-                options["directory_keyring"],
-                recovery,
-            ],
-            check=True,
-            stdout=sys.stderr,
-        )
-        result["rewrap_ms"] = (time.monotonic_ns() - rotation_start) / 1e6
-        after = inventory(db_path)
-        changed = {
-            p for p in before.keys() | after.keys() if before.get(p) != after.get(p)
-        }
-        if changed != {Path("directory.key")}:
-            raise ValueError(f"unexpected rotation inventory changes: {changed}")
-        options["directory_keyring"].unlink()
-        options["directory_keyring"] = recovery
-        with af.open(db_path, mode=af.OpenMode.READONLY, **options) as db:
-            verify_lookups(db, probes)
-    return result
+    options = storage_options(root, True, create=False)
+    before = inventory(db_path)
+    recovery = write_keyring(root / "recovery.json", "recovery")
+    rotation_start = time.monotonic_ns()
+    subprocess.run(
+        [
+            binary,
+            "storage",
+            "rewrap-directory-primary",
+            db_path,
+            options["directory_owner"],
+            options["directory_keyring"],
+            recovery,
+        ],
+        check=True,
+        stdout=sys.stderr,
+    )
+    elapsed_ms = (time.monotonic_ns() - rotation_start) / 1e6
+    after = inventory(db_path)
+    changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
+    if changed != {Path("directory.key")}:
+        raise ValueError(f"unexpected rotation inventory changes: {changed}")
+    options["directory_keyring"].unlink()
+    return elapsed_ms
+
+
+def recovery_options(root):
+    if (root / "writer.json").exists():
+        raise ValueError("writer key still available during recovery")
+    options = storage_options(root, True, create=False)
+    options["directory_keyring"] = root / "recovery.json"
+    return options
+
+
+def recovery_metrics(before, after):
+    if before.get("reopened_segments") != after.get("reopened_segments"):
+        raise ValueError("text segment count changed after envelope rotation")
+    return {"recovery_" + key: value for key, value in after.items()}
 
 
 def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
     options = storage_options(root, managed, create=True)
     db_path = root / "db"
     result = build(db_path, options, batches, bool(search_probes))
-    result.update(read(db_path, options, probes, repeat_reads, search_probes))
-    return finish_trial(root, managed, binary, probes, result)
+    rows = sum(map(len, batches)) if binary and managed else None
+    result.update(
+        read(db_path, options, probes, repeat_reads, search_probes, profile_rows=rows)
+    )
+    if binary and managed:
+        result["rewrap_ms"] = rewrap(root, binary)
+        after = read(
+            db_path,
+            recovery_options(root),
+            probes,
+            repeat_reads,
+            search_probes,
+            profile_rows=rows,
+        )
+        result.update(recovery_metrics(result, after))
+    return result
 
 
 def isolated_worker(root, managed, args, phase):
@@ -225,7 +245,11 @@ def isolated_worker(root, managed, args, phase):
     # reconstruct sampled values in the reader.
     import resource
 
-    options = storage_options(root, managed, create=phase == "build")
+    options = (
+        recovery_options(root)
+        if phase == "recovery"
+        else storage_options(root, managed, create=phase == "build")
+    )
     if phase == "build":
         result = build(root / "db", options, stream_batches(args), bool(args.searches))
     else:
@@ -274,15 +298,21 @@ def sample_probes(args):
 
 def isolated_trial(root, managed, args):
     result = {}
-    for phase in ("build", "read"):
+    phases = ["build", "read"]
+    if args.binary and managed:
+        phases.append("recovery")
+    for phase in phases:
+        if phase == "recovery":
+            result["rewrap_ms"] = rewrap(root, args.binary)
         with ProcessPoolExecutor(
             max_workers=1, mp_context=multiprocessing.get_context("spawn")
         ) as pool:
-            result.update(
-                pool.submit(isolated_worker, root, managed, args, phase).result()
-            )
-    probes = sample_probes(args)[0] if args.binary and managed else []
-    return finish_trial(root, managed, args.binary, probes, result)
+            metrics = pool.submit(isolated_worker, root, managed, args, phase).result()
+        if phase == "recovery":
+            result["recovery_peak_rss_bytes"] = metrics.pop("recovery_peak_rss_bytes")
+            metrics = recovery_metrics(result, metrics)
+        result.update(metrics)
+    return result
 
 
 def main():
@@ -309,7 +339,9 @@ def main():
         help="additional passes over the same keys after reopen",
     )
     parser.add_argument(
-        "--binary", type=Path, help="also time and verify a CLI wrapping-key rotation"
+        "--binary",
+        type=Path,
+        help="rotate the managed wrapping key with the CLI and repeat all reads with only its successor",
     )
     parser.add_argument(
         "--work-dir", type=Path, help="parent filesystem for disposable databases"

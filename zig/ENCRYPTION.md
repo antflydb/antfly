@@ -12493,6 +12493,36 @@ python3 scripts/bench/directory_primary_encryption.py --isolate \
   --lookups 256 --searches 512 --trials 4
 ```
 
+### Full-text readback after directory key rotation
+
+Add `--binary "$ANTFLY_BINARY"` to the isolated directory benchmark to
+rewrap each managed directory after the reader exits. The benchmark
+checks that only `directory.key` changed, removes the writer keyring
+and spawns a new read-only process with only the recovery keyring.
+It checks the document count, replay progress, repair state and active
+segment count before repeating the same primary lookups and both
+search passes. The JSON output reports these measurements separately
+under the `recovery_` prefix.
+
+Two alternating pairs on encrypted APFS used stripped ReleaseFast SDK
+`ca60734ee436` and CLI `825e11933b23`, with `--isolate --rows 65536
+--value-bytes 512 --lookups 512 --searches 1024 --trials 2`. Each cell
+shows the two observations in run order. Build time includes generating
+inputs, writing rows, indexing and closing the database.
+
+| Measurement | Volume only | Managed before rotation | Managed after rotation |
+| --- | ---: | ---: | ---: |
+| Build time, s | 35.44 / 79.08 | 36.93 / 85.69 | No rebuild |
+| Reader peak RSS, MiB | 72.8 / 73.0 | 122.7 / 123.3 | 123.0 / 123.2 |
+| Active text segments | 10 / 10 | 8 / 7 | 8 / 7 |
+| First 1,024 searches, ms | 404 / 418 | 1,305 / 1,352 | 629 / 649 |
+| Repeat 1,024 searches, ms | 66 / 66 | 377 / 505 | 375 / 389 |
+
+The rewrap commands took 36.15 and 38.50 ms, excluding both directory
+hash scans. Those scans warm the filesystem cache before recovery.
+The different first-pass times do not establish a speedup. Both runs
+used a shared macOS arm64 host and locally generated wrapping keys.
+
 A full-text query that returns a document first checks that its primary row
 is visible, then loads the row for the response. On encrypted directory runs,
 the first point read can now admit its authenticated block into the existing
