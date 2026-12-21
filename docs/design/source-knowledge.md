@@ -404,6 +404,14 @@ Corrections update native projections. To preserve independently queryable histo
 
 ## Bounded query, readiness and lifecycle
 
+The [tenant placement profile](tenant-placement.md) can further limit the
+number of locally admitted evidence rows and the bytes fetched for an
+immutable publication. Charge the manifest and ACL payload before reading
+the directory. Charge lazily loaded blocks against the remaining budget.
+Reject exhausted requests before releasing results. A larger physical
+partition or dedicated group never changes eligibility or allows reuse of
+a different reader's resolved entities.
+
 `BuildKnowledgeQuery` emits ordinary native traversal. `QueryKnowledge` verifies installed graph/resolver compatibility and complete/queryable readiness around execution. It pins native configuration/readiness, checks source freshness and preserves opaque native response JSON, including exact numeric evidence. An incompatible generation or expired access fails instead of returning apparently current results. Standalone publications carry an opaque acquisition identity covering source selection, permissions, connection configuration and row-key namespace. Query admission compares it against a consistent live source/connection snapshot before and after native execution, and pins the catalog endpoint. Processing-only edits can republish discovery without extending access; selector, credential-reference or keying changes require a matching publication. Legacy publications without this witness fail closed until a successful run or verified processing-only discovery refresh.
 
 The source companion/Colony route is:

@@ -60,8 +60,29 @@ pub const StoreObservation = struct {
 };
 
 pub const RepairQuery = struct {
+    pub const Pool = struct { tenant_id: []const u8, node_ids: []const u64 };
     after: ?[]const u8 = null,
     failures: []const StoreObservation = &.{},
+    // Local planning input. Never included in a committed plan or
+    // interpreted at replica apply. Only reserved pools need to cross
+    // the storage ABI. Keep credentials and request limits out of it.
+    pools: []const Pool = &.{},
+    keyed_tables: []const u64 = &.{},
+
+    pub fn attach(self: *RepairQuery, a: std.mem.Allocator, profile: @import("antfly_local_sources").common_config.TenantProfile) !void {
+        var pools: std.ArrayList(Pool) = .empty;
+        var tables: std.ArrayList(u64) = .empty;
+        for (profile.placement.overrides) |rule| {
+            if (rule.node_ids.len != 0) try pools.append(a, .{ .tenant_id = rule.tenant_id, .node_ids = rule.node_ids });
+        }
+        if (pools.items.len == 0) return;
+        try tables.appendSlice(a, profile.placement.staging_table_ids);
+        for (profile.tables) |table| if (table.tenant_keys) {
+            try tables.append(a, table.table_id);
+        };
+        self.pools = pools.items;
+        self.keyed_tables = tables.items;
+    }
 };
 
 pub const ProbePage = struct {

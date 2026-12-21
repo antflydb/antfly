@@ -259,3 +259,12 @@ func TestQueryTenantDocumentsIndexStats(t *testing.T) {
 		t.Fatal("invalid recall audit reached server")
 	}
 }
+
+func TestTenantDocumentNativeText(t *testing.T) {
+	var client AntflyClient
+	for _, q := range []TenantDocumentQuery{{FullText: "red", Text: "blue"}, {FullText: "red", Vector: []float32{1}}, {FullText: "red", Indexed: true}} {
+		if _, err := client.QueryTenantDocuments(context.Background(), "docs", q); err == nil {
+			t.Fatal("accepted ambiguous native query")
+		}
+	}
+}

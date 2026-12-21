@@ -102,6 +102,10 @@ pub const Access = struct {
     grant: grants.Cut,
     filter: ?S,
 
+    pub fn rule(self: Access) profile.placement_types.Rule {
+        return self.server.tenantProfile().?.placement.forTenant(self.tenant);
+    }
+
     pub fn key(self: Access, id: S) !void {
         if (!std.mem.startsWith(u8, id, self.bounds.from) or id.len <= self.bounds.from.len or id.len > 1024) return error.Forbidden;
         for (id[self.bounds.from.len..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.Forbidden;
@@ -184,9 +188,25 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     if (caller.tenant_session.len == 0 or !try http.tablePermissionCurrentlyAllowed(caller.*, name, .read)) return error.Forbidden;
     const tenant = try scope.selected(a, caller.metadata_json) orelse return error.Forbidden;
     const bounds = try scope.Range.init(a, tenant, null);
-    const lease = if (req.attempt == null and (req.sqlWrite() or req.maintenance() or req.op == .reindex or req.op == .search or req.op == .changes)) null else try server.tenant_admission.acquire(server.owner_alloc, tenant, config.max_concurrent_requests);
+    // Reuse only an actual ingress lease. The operation name alone
+    // cannot distinguish a nested SQL dispatch from a worker or tool.
+    var lease = if (req.admission != null and req.admission.?.* != null) null else try server.tenant_admission.acquireRequest(server.owner_alloc, tenant, config);
     defer if (lease) |slot| slot.release();
     var active = try context.platformDeadline();
+    const limits = config.placement.forTenant(tenant).limits;
+    if (limits.timeout_ms) |ms| {
+        const deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, ms) * std.time.ns_per_ms;
+        active.deadline_ns = @min(active.deadline_ns orelse deadline, deadline);
+    }
+    const background = switch (req.op) {
+        .job_status, .cancel_job => false,
+        else => req.maintenance() or req.op == .reindex or req.attempt != null,
+    };
+    var maintenance = if (limits.maintenance_concurrency != null and background)
+        try server.tenant_maintenance.acquire(server.owner_alloc, tenant, limits.maintenance_concurrency.?)
+    else
+        null;
+    defer if (maintenance) |slot| slot.release();
     const before = try grants.capture(a, server, caller.*, active);
     if (req.tool_grant) |cut| {
         try cut.recheck(before);
@@ -212,8 +232,9 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
             const input = try engine.Input.parse(a, body, req.op == .search, name);
             if (input == .query) {
                 const q = input.query;
+                if (q.full_text != null and access.entry.native_text_index == null) return error.Forbidden;
                 if (q.index_stats and (!access.entry.adaptive_search or req.tool_grant != null or !try wholeTenant(access, &cuts))) return error.Forbidden;
-                if (access.entry.adaptive_search and (q.indexed or q.index_stats or
+                if (access.entry.adaptive_search and (q.indexed or q.index_stats or q.full_text != null or
                     (q.text != null and q.vector == null and q.query == null and q.filter_query == null)))
                     break :blk .{ .body = try adaptive.query(access, input, name, try wholeTenant(access, &cuts)) };
             }
@@ -228,6 +249,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
         .export_page, .raw_changes => try delivery.read(access, &cuts, req.op, body),
         .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => try mutate(access, &cuts, &adapter, req, body),
     };
+    if (limits.result_bytes != null and response.body.len > limits.result_bytes.? and (req.op == .query or req.op == .search or req.op == .scan or req.op == .lookup)) return error.SqlProgramLimitExceeded;
     if (held) |q| {
         held = null;
         try q.release();
@@ -239,6 +261,10 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     if (response.pending_job) |id| {
         // The worker takes its own leases. Let it run even with a per-tenant
         // concurrency limit of one, including on a synchronous runtime.
+        if (maintenance) |slot| slot.release();
+        maintenance = null;
+        if (lease) |slot| slot.release();
+        lease = null;
         if (req.admission) |held_slot| {
             if (held_slot.*) |slot| slot.release();
             held_slot.* = null;

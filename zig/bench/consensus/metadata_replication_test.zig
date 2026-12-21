@@ -959,6 +959,11 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         if (probe.observed.store_id == roots[2].store_id) break probe.observed;
     } else return error.MissingProbeTarget;
     const suspected = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{ .failures = &.{observation} }), .{});
+    const migrate = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{
+        .pools = &.{.{ .tenant_id = "a", .node_ids = &.{roots[2].node_id} }},
+        .keyed_tables = &.{plan.table_id},
+    }), .{});
+    try std.testing.expectEqual(try plan.digest(), try (migrate.plan orelse return error.MissingSuccessorPlan).digest());
     try std.testing.expectEqual(try plan.digest(), try (suspected.plan orelse return error.MissingSuccessorPlan).digest());
     var replaced_reporter = observation;
     replaced_reporter.status_generation -= 1;

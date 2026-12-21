@@ -61,7 +61,8 @@ pub const State = struct {
         var limits = transport;
         limits.mutation_rows = docs.sql_mutation_limit;
         limits.result_rows = docs.sql_mutation_limit;
-        limits.scan_rows = 65536;
+        limits.scan_rows = @min(limits.scan_rows, 65536);
+        self.access.rule().limits.tighten(&limits);
         var result = try local.sql_runtime.execute(a, bound, self.route.program.?, self.route.params, limits);
         errdefer result.deinit();
         if ((if (self.committed) |c| c.affected else 0) != result.output.rows_affected) return error.InvalidSqlBackendResponse;

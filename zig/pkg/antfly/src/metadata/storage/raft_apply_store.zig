@@ -11911,7 +11911,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         const peer: Driver.Peer = .{ .alloc = alloc, .io = std.testing.io, .log = .{ .config = .{ .group = group_id } } };
         var driver: Driver = .{ .peer = &peer, .store = &store };
         for (0..16) |_| {
-            _ = try @import("../quepaxa_initial_placement.zig").run(&driver, null, .quepaxa);
+            _ = try @import("../quepaxa_initial_placement.zig").run(&driver, null, .quepaxa, null);
             if (try store.quepaxaPlacementGenesis(alloc, group_id, shard)) |found| {
                 var placed = found;
                 placed.deinit();
@@ -55424,11 +55424,14 @@ pub const RaftApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &.{});
+        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, .{}, .{});
         return std.json.Stringify.valueAlloc(alloc, plan, .{});
     }
 
-    fn quepaxaReplacementCandidateTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, failures: []const successor_plan.StoreObservation) !?successor_plan.Plan {
+    const TenantPlacement = @import("antfly_local_sources").common_config.TenantProfile.placement_types;
+
+    fn quepaxaReplacementCandidateTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, query: successor_plan.RepairQuery, placement: TenantPlacement.Plan) !?successor_plan.Plan {
+        const failures = query.failures;
         var key: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null) return null;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, metadata_group, group)) orelse return null;
@@ -55464,10 +55467,15 @@ pub const RaftApplyStore = struct {
         } else genesis.value;
         if (current.members.len != 3) return null;
 
+        const pool = if (std.mem.indexOfScalar(u64, query.keyed_tables, range.table_id) != null)
+            placement.pool(range.start_key, range.end_key orelse "")
+        else
+            &.{};
         var retired: ?usize = null;
+        var move: ?usize = null;
         const planner = @import("../placement_planner.zig");
-        var survivor_domains: [2]planner.CandidateDomain = undefined;
-        var survivor_nodes: [2]u64 = undefined;
+        var survivor_domains: [3]planner.CandidateDomain = undefined;
+        var survivor_nodes: [3]u64 = undefined;
         var survivors: usize = 0;
         for (current.members, 0..) |member, index| {
             const node = try self.loadNodeRecordTxn(txn, metadata_group, member.node_id);
@@ -55485,7 +55493,7 @@ pub const RaftApplyStore = struct {
             if (record.node_id != member.node_id or record.replica_root_incarnation != member.root_incarnation or
                 !std.meta.eql(record.replica_root_public_key, member.root_public_key) or
                 record.api_url.len == 0 or record.raft_url.len == 0) return null;
-            if (survivors == survivor_domains.len) return null;
+            if (!placement.allows(pool, member.node_id)) move = index;
             survivor_nodes[survivors] = member.node_id;
             survivor_domains[survivors] = .{
                 .node_id = member.node_id,
@@ -55494,8 +55502,16 @@ pub const RaftApplyStore = struct {
             };
             survivors += 1;
         }
-        const retire_index = retired orelse return null;
-        if (survivors != survivor_domains.len) return null;
+        // Failed voters take precedence. Only relocate a healthy voter
+        // when all three roots are current, one successor epoch at a time.
+        const retire_index = retired orelse move orelse return null;
+        if (retired == null) {
+            if (survivors != 3) return null;
+            survivors -= 1;
+            survivor_nodes[retire_index] = survivor_nodes[survivors];
+            survivor_domains[retire_index] = survivor_domains[survivors];
+        }
+        if (survivors != 2) return null;
 
         // A removed root can register under another node or store ID.
         // Its existing shard projection still belongs to its old epoch.
@@ -55529,6 +55545,7 @@ pub const RaftApplyStore = struct {
             if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle)) continue;
             if (root_incarnations.contains(store.replica_root_incarnation) or root_keys.contains(store.replica_root_public_key) or
                 successor_plan.StoreObservation.matchesAny(store, failures)) continue;
+            if (!placement.allows(pool, store.node_id)) continue;
             if (try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, store.node_id) == 0)
                 try available.append(a, store);
         }
@@ -55540,8 +55557,8 @@ pub const RaftApplyStore = struct {
             node_id.* = candidate.node_id;
             domain.* = candidate.placementDomain(false);
         }
-        @memcpy(domains[candidates.len..], &survivor_domains);
-        const selected = planner.chooseNextRepairCandidate(ordered, &survivor_nodes, domains, table.placement_role) orelse return null;
+        @memcpy(domains[candidates.len..], survivor_domains[0..survivors]);
+        const selected = planner.chooseNextRepairCandidate(ordered, survivor_nodes[0..survivors], domains, table.placement_role) orelse return null;
         const store_id = for (candidates) |candidate| {
             if (candidate.node_id == selected) break candidate.store_id;
         } else unreachable;
@@ -55585,12 +55602,21 @@ pub const RaftApplyStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const rows = try self.store.scanPrefixPage(a, prefix, query.after, 64);
+        if (query.pools.len > 4096 or query.keyed_tables.len > 4096) return error.InvalidSuccessorPlan;
+        const rules = try a.alloc(TenantPlacement.Rule, query.pools.len);
+        for (rules, query.pools) |*rule, pool| {
+            rule.* = .{ .tenant_id = pool.tenant_id, .node_ids = pool.node_ids, .consensus_groups = .dedicated };
+        }
+        const policy = TenantPlacement.Policy{ .overrides = rules };
+        try policy.validate(query.keyed_tables.len != 0);
+        var placement = try TenantPlacement.Plan.init(a, policy);
+        defer placement.deinit(a);
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var page: successor_plan.PlanPage = .{};
         for (rows) |row| {
             const group = std.fmt.parseInt(u64, row.key[prefix.len..], 10) catch return error.InvalidInitialPlacement;
-            const plan = (try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, true, query.failures)) orelse continue;
+            const plan = (try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, true, query, placement)) orelse continue;
             page = .{ .after = row.key, .plan = plan };
             break;
         }

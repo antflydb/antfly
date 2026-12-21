@@ -4575,6 +4575,7 @@ pub const ApiHttpServer = struct {
     connections_cache: connections_api.Cache = .{ .alloc = undefined },
     local_resource_manager: resource_manager_mod.ResourceManager,
     tenant_admission: common_config.TenantAdmission = .{},
+    tenant_maintenance: common_config.TenantAdmission = .{},
     tenant_search_activity: @import("sql/execution/tenant_search_activity.zig").Activity = .{},
     tenant_jobs: @import("sql/execution/tenant_jobs.zig").Recovery = .{},
     shared_resource_manager: ?*resource_manager_mod.ResourceManager,
@@ -5595,6 +5596,7 @@ pub const ApiHttpServer = struct {
         self.embedding_provider_runtime.deinit();
         self.incoming_graph_routes.deinit();
         self.tenant_admission.deinit(self.owner_alloc);
+        self.tenant_maintenance.deinit(self.owner_alloc);
         self.local_resource_manager.deinit(self.owner_alloc);
         self.table_definition_cache.deinit();
         self.* = undefined;
@@ -10036,6 +10038,8 @@ pub const ApiHttpServer = struct {
     }
 
     pub const TenantLease = common_config.TenantAdmission.Lease;
+
+    pub const TenantLimits = common_config.TenantProfile.placement_types.Limits;
 
     pub fn tenantProfile(self: *const ApiHttpServer) ?common_config.TenantProfile {
         const config = self.cfg.node_config orelse return null;

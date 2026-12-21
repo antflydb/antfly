@@ -54154,21 +54154,22 @@ pub const DB = struct {
         if (statement == null) try self.checkNativeRestoreServing();
         if (statement) |cut| if (!cut.document) return error.PreparedGenerationChanged;
         if (opts.relational_query_json.len > 1024 * 1024) return error.InvalidRelationalRowsRequest;
-        if (opts.relational_query) |input| {
+        var parsed_query: ?std.json.Parsed(types.RelationalRowQuery) = null;
+        defer if (parsed_query) |*value| value.deinit();
+        const request = opts.relational_query orelse if (opts.relational_query_json.len != 0) parsed: {
+            parsed_query = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{});
+            break :parsed parsed_query.?.value;
+        } else null;
+        const vector = if (request) |input| input.tenant_vector else null;
+        if (request) |input| {
             if (input.text_filter) |text| {
-                if (opts.required_sql_indexes.len != 0) return error.UnsupportedSqlExecution;
-                if (statement != null) return error.SqlStatementSnapshotRequired;
-                return self.openDocumentTextReadSession(alloc, from_key, to_key, opts, text);
-            }
-        } else if (opts.relational_query_json.len != 0) {
-            var parsed = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{});
-            defer parsed.deinit();
-            if (parsed.value.text_filter) |text| {
-                if (opts.required_sql_indexes.len != 0) return error.UnsupportedSqlExecution;
+                if (opts.required_sql_indexes.len != 0 or vector != null) return error.UnsupportedSqlExecution;
                 if (statement != null) return error.SqlStatementSnapshotRequired;
                 return self.openDocumentTextReadSession(alloc, from_key, to_key, opts, text);
             }
         }
+        if (vector != null and (statement != null or opts.row_policy_principal_proof.len == 0 or
+            opts.include_range_proofs or opts.sql_document_preimage or !opts.exclusive_to)) return error.UnsupportedSqlExecution;
         try self.maybeFinalizePendingRowPolicyPublication();
         var verified_principal: ?std.json.Parsed(row_policy_authority_mod.Payload) = null;
         defer if (verified_principal) |*proof| proof.deinit();
@@ -54207,6 +54208,27 @@ pub const DB = struct {
             for (opts.required_sql_indexes) |guard| try self.failIfIndexQuarantined(guard.name);
             required = try @import("required_sql_indexes.zig").capture(self.core, alloc, &txn, opts.required_sql_indexes);
         }
+        // Capture the full native vector bundle at the same apply fence
+        // as the primary transaction. No append-lag or raw-read fallback.
+        var dense_catalog = false;
+        defer if (dense_catalog) self.endPublishedDenseSearch();
+        var captured: ?index_manager_mod.IndexManager.DenseReadSnapshot = null;
+        defer if (captured) |*pinned_vector| pinned_vector.deinit();
+        if (vector) |v| {
+            if (v.index.len == 0 or v.index.len > 256 or v.k == 0 or v.k > 4095 or
+                v.vector.len == 0 or v.vector.len > 1024) return error.InvalidRelationalRowsRequest;
+            for (v.vector) |value| if (!std.math.isFinite(value)) return error.InvalidRelationalRowsRequest;
+            if (!self.beginPublishedDenseSearch()) return error.IndexRebuilding;
+            dense_catalog = true;
+            const entry = (try denseIndexCallback(self, v.index)) orelse return error.IndexNotFound;
+            if (!entry.managed_direct_field or entry.metric != .cosine or entry.memberBacked() or entry.embedding_names.len != 0 or entry.index.leann != null or
+                entry.dims != v.vector.len or !std.mem.eql(u8, entry.field_name, "embedding")) return error.UnsupportedSqlExecution;
+            const summary = self.core.identity_visibility.summary orelse return error.IndexRebuilding;
+            if (!doc_identity.allVisibleFromSummary(summary, try self.currentIdentityReadGeneration())) return error.IndexRebuilding;
+            const sequence = self.core.nextDerivedSequence();
+            if (try self.core.loadAppliedSequence(alloc, v.index) < sequence) return error.IndexRebuilding;
+            captured = (try self.core.index_manager.captureDenseReadSnapshotForSearch(entry, sequence, true, .exact)) orelse return error.IndexRebuilding;
+        }
         const now = if (statement) |cut| cut.read_at_ns else currentTimeNs();
         self.core.unlockApplyShared();
         locked = false;
@@ -54216,6 +54238,39 @@ pub const DB = struct {
         if (verified_principal) |*proof| {
             const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             session.policy = try bundle.captureReadEvaluationAtSchemaView(alloc, schema orelse return error.RowPolicyCatalogChanged, &proof.value);
+        }
+        if (vector) |v| {
+            const tenant = verified_principal.?.value.tenant_id orelse return error.Forbidden;
+            const owner = session.arena.allocator();
+            const bounds = try row_policy_authority_mod.tenant_scope.Range.init(owner, tenant, null);
+            if (std.mem.order(u8, from_key, bounds.from) == .lt or to_key.len == 0 or
+                std.mem.order(u8, to_key, bounds.to) == .gt) return error.Forbidden;
+            const pinned_vector = &captured.?;
+            pinned_vector.activate();
+            defer pinned_vector.deactivate();
+            var results = try self.core.index_manager.searchDenseEntryWithRequest(pinned_vector.entry, .{
+                .query = v.vector,
+                .k = v.k,
+                .filter_prefix = bounds.from,
+                .cancellation = if (opts.cancellation) |token| if (token.ptr != null and token.is_cancelled_fn != null)
+                    .{ .ptr = token.ptr.?, .is_cancelled_fn = token.is_cancelled_fn.? }
+                else
+                    null else null,
+                .deadline_ns = opts.execution_deadline_ns,
+            });
+            defer results.deinit();
+            const hits = results.getHits();
+            if (hits.len > v.k) return error.InvalidSqlBackendResponse;
+            const keys = try owner.alloc([]const u8, hits.len);
+            for (keys, hits) |*key, hit| {
+                const doc = (try pinned_vector.lookupScopedDocKey(hit.vector_id)) orelse return error.IndexRebuilding;
+                defer self.core.index_manager.alloc.free(doc);
+                if (!std.mem.startsWith(u8, doc, bounds.from) or
+                    (try pinned_vector.lookupScopedVectorId(doc)) != hit.vector_id) return error.IndexRebuilding;
+                key.* = try owner.dupe(u8, doc);
+            }
+            session.vector_keys = keys;
+            session.vector_digest = v.digest();
         }
         session.required_indexes = required;
         required = null;
@@ -54233,14 +54288,26 @@ pub const DB = struct {
             // This optimization owns primary-document postings only. Protected
             // artifact candidates need a genuine mapping to the owning primary;
             // redacting hydrated rows cannot authorize private postings matches.
-            if (session.text != null) return error.UnsupportedSqlExecution;
+            if (session.text != null or session.vector_keys != null) return error.UnsupportedSqlExecution;
         };
     }
 
     fn openDocumentTextReadSession(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, text: types.RelationalRowQuery.TextFilter) !*DocumentReadSession {
         const Owner = @import("text_rows.zig").Owner;
         try self.maybeFinalizePendingRowPolicyPublication();
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        var verified: ?std.json.Parsed(row_policy_authority_mod.Payload) = null;
+        defer if (verified) |*proof| proof.deinit();
+        var row_policy_lease = if (opts.row_policy_principal_proof.len != 0) scoped: {
+            const now_seconds: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            verified = try self.verifyRowPolicyPrincipal(alloc, opts.row_policy_principal_proof, opts.row_policy_database, .read, now_seconds);
+            const tenant = verified.?.value.tenant_id orelse return error.RowPolicyAuthenticationRequired;
+            var bounds_arena = std.heap.ArenaAllocator.init(alloc);
+            defer bounds_arena.deinit();
+            const bounds = try row_policy_authority_mod.tenant_scope.Range.init(bounds_arena.allocator(), tenant, null);
+            if (!opts.exclusive_to or std.mem.order(u8, from_key, bounds.from) == .lt or to_key.len == 0 or
+                std.mem.order(u8, to_key, bounds.to) == .gt) return error.Forbidden;
+            break :scoped try self.local_execution.row_policy_gate.enterVerifiedPrincipal(&verified.?.value, now_seconds);
+        } else try self.local_execution.row_policy_gate.enterRawRead();
         errdefer row_policy_lease.release();
         const owner = try Owner.init(alloc, text);
         var owns_owner = true;
@@ -54310,6 +54377,10 @@ pub const DB = struct {
             const session = try DocumentReadSession.openTextSnapshot(alloc, self.core.store, txn, schema, .{ .start = start_key, .end = end_key }, from_key, to_key, opts, now, owner);
             owns_owner = false;
             errdefer session.deinit();
+            if (verified) |*proof| {
+                const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+                session.policy = try bundle.captureReadEvaluationAtSchemaView(alloc, schema orelse return error.RowPolicyCatalogChanged, &proof.value);
+            }
             try self.initializeDocumentReadSessionPrivacy(session, opts);
             session.row_policy_lease = row_policy_lease;
             session.preparation_runtime = if (self.backend_runtime.io()) |io| .{ .io = io } else null;
@@ -179117,6 +179188,107 @@ test "privacy protected hit hydration bounds row scratch and retains only select
             try std.testing.expect(budget.peak_live_bytes < single_peak + 4 * 1024 * 1024);
         }
         std.debug.print("\nPrivacy projected hydration rows={d} peak_bytes={d}\n", .{ count, budget.peak_live_bytes });
+    }
+}
+
+test "db tenant native candidates bind both primary visibility and the signed tenant range" {
+    const a = std.testing.allocator;
+    const policies = @import("../../system_catalog/policies.zig");
+    var tmp = try TestDirectory.init("tenant-native-read");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    resources.dense_query_snapshot = true;
+    var db = try DB.open(a, tmp.path(), .{
+        .resource_manager = &resources,
+        .identity_namespace = .{ .table_id = 100, .shard_id = 101, .range_id = 101 },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"label":{"type":"string"},"embedding":{"type":"array","items":{"type":"number"}}}}}}}
+    );
+    try db.addIndex(.{ .name = "words", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":2,"metric":"cosine"}
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "t/YQ/QQ", .value =
+        \\{"tenant_id":"a","label":"apple","embedding":[0,1]}
+        },
+        .{ .key = "t/Yg/Qg", .value =
+        \\{"tenant_id":"b","label":"apple","embedding":[1,0]}
+        },
+    }, .sync_level = .full_index });
+    var view = db.core.acquireSchemaView().?;
+    defer view.release();
+    const schema = view.tableSchema().*;
+    const schema_json = try schema_mod.serializeSchema(a, schema);
+    defer a.free(schema_json);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(schema_json, &digest, .{});
+    const guard: policies.Predicate = .{ .instructions = &.{
+        .{ .type = .{ .kind = .string }, .operation = .{ .column = 1 } },
+        .{ .type = .{ .kind = .string }, .operation = .{ .call = .{ .function = .auth_attribute, .args = &.{} } } },
+        .{ .type = .{ .kind = .boolean }, .operation = .{ .binary = .{ .op = .eq, .left = 0, .right = 1 } } },
+    }, .root = 2 };
+    const allow: policies.Predicate = .{ .instructions = &.{.{ .type = .{ .kind = .boolean }, .operation = .{ .literal = .{ .bool = true } } }}, .root = 0 };
+    const record: policies.Record = .{ .id = 1, .generation = 1, .table_id = 100, .schema_version = 1, .schema_digest = digest, .name = "allowed_role", .commands = .{ .select = true, .insert = true, .update = true, .delete = true }, .roles = &.{"allowed"}, .using = allow, .with_check = allow, .document_fields = &.{ "", "tenant_id" } };
+    var boundary = record;
+    boundary.id = 2;
+    boundary.name = "tenant";
+    boundary.permissive = false;
+    boundary.roles = &.{"PUBLIC"};
+    boundary.using = guard;
+    boundary.with_check = guard;
+    const bundle = try std.json.Stringify.valueAlloc(a, policies.InstallSnapshot{ .table_id = 100, .schema_version = 1, .schema_digest = digest, .policy_generation = 1, .catalog_epoch = 1, .phase = .active, .records = &.{ record, boundary }, .settings = &.{} }, .{});
+    defer a.free(bundle);
+    var catalog = (try table_catalog_mod.load(a, db.core.store)).?;
+    catalog.row_policy_phase = .active;
+    catalog.row_policy_generation = 1;
+    catalog.row_policy_catalog_epoch = 1;
+    const catalog_bytes = try catalog.encodeDurable();
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(table_catalog_mod.key, catalog_bytes.slice());
+        try txn.put(row_policy_bundle_mod.key, bundle);
+        try txn.commit();
+    }
+    db.core.table_catalog = catalog;
+    db.local_execution.row_policy_gate = row_policy_gate_mod.Gate.init(catalog);
+    db.local_execution.row_policy_bundle = try row_policy_bundle_mod.Installed.init(a, bundle, 100, schema);
+    const secret = "0123456789abcdef0123456789abcdef";
+    db.local_execution.row_policy_authority_secret = secret;
+    db.local_execution.row_policy_authority_issuer = "native-probe";
+    db.local_execution.row_policy_table_name = "native:100";
+    const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+    const scope: row_policy_authority_mod.Scope = .{ .table_id = 100, .table = "native:100", .database = "main", .policy_generation = 1, .catalog_epoch = 1, .access = .read };
+    const allowed = try row_policy_authority_mod.sign(a, secret, "native-probe", .{ .principal = "alice", .roles = &.{"allowed"}, .tenant_id = "a", .auth_revision = 1 }, scope, now);
+    defer a.free(allowed);
+    const denied = try row_policy_authority_mod.sign(a, secret, "native-probe", .{ .principal = "bob", .roles = &.{}, .tenant_id = "a", .auth_revision = 1 }, scope, now);
+    defer a.free(denied);
+    for ([_]types.RelationalRowQuery{
+        .{ .fields = &.{"label"}, .auto_index = true, .text_filter = .{ .query = "label:apple", .index = "words" } },
+        .{ .fields = &.{"label"}, .auto_index = true, .tenant_vector = .{ .vector = &.{ 1, 0 }, .index = "vec", .k = 1 } },
+    }) |query| {
+        errdefer std.debug.print("tenant native candidate failure vector={}\n", .{query.tenant_vector != null});
+        var opts: types.ScanOptions = .{ .limit = 2, .inclusive_from = true, .exclusive_to = true, .row_policy_database = "main", .row_policy_principal_proof = allowed, .relational_query = query };
+        const session = try db.openDocumentReadSession(a, "t/YQ/", "t/YQ0", opts);
+        defer session.deinit();
+        try std.testing.expect(session.textFilterDigest() != null);
+        var page = try session.next(a, 2);
+        defer page.deinit();
+        try std.testing.expectEqual(1, page.rows.len);
+        try std.testing.expectEqualStrings("t/YQ/QQ", page.rows[0].id);
+        try std.testing.expectError(error.Forbidden, db.openDocumentReadSession(a, "t/Yg/", "t/Yg0", opts));
+        opts.row_policy_principal_proof = denied;
+        const restricted = try db.openDocumentReadSession(a, "t/YQ/", "t/YQ0", opts);
+        defer restricted.deinit();
+        var empty = try restricted.next(a, 2);
+        defer empty.deinit();
+        try std.testing.expectEqual(0, empty.rows.len);
     }
 }
 

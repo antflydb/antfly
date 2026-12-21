@@ -4089,6 +4089,7 @@ const Job = struct {
         var context = try authority.context();
         var tenant_policies: execution.Adapter.TenantPolicies = .{ .allocator = self.alloc };
         var local_slot: ?http.ApiHttpServer.TenantLease = null;
+        var tenant_limits: http.ApiHttpServer.TenantLimits = .{};
         defer if (local_slot) |slot| slot.release();
         var cluster_slot: ?tenant_quota.Lease = null;
         defer if (cluster_slot) |slot| slot.release() catch {};
@@ -4098,7 +4099,12 @@ const Job = struct {
             // possible after withdrawal or exhaustion of a tenant quota.
             if (compiled.statement == .rollback) break :blk null;
             const tenant = try usermgr.row_policy_authority.tenant_scope.selected(self.alloc, identity.?.metadata_json) orelse return error.Forbidden;
-            local_slot = try server.tenant_admission.acquire(server.owner_alloc, tenant, config.max_concurrent_requests);
+            local_slot = try server.tenant_admission.acquireRequest(server.owner_alloc, tenant, config);
+            tenant_limits = config.placement.forTenant(tenant).limits;
+            if (tenant_limits.timeout_ms) |ms| {
+                const deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, ms) * std.time.ns_per_ms;
+                context.deadline_ns = @min(context.deadline_ns orelse deadline, deadline);
+            }
             const before = try tenant_grants.capture(self.alloc, server, identity.?, context);
             if ((writable_begin or block != null) and !before.sql_transactions) return error.Forbidden;
             if (self.request.session_id != null) {
@@ -4335,13 +4341,14 @@ const Job = struct {
         execution_backend.parameter_descriptor_hints = self.request.parameter_descriptors;
         execution_backend.setting_capture = setting_capture;
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
-        const limits: @import("antfly_local_sources").sql_runtime.Limits = .{ .result_rows = self.request.limit, .native_result = true, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner };
+        var limits: @import("antfly_local_sources").sql_runtime.Limits = .{ .result_rows = self.request.limit, .native_result = true, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner };
+        tenant_limits.tighten(&limits);
         var result = (if (write_state) |*state| guarded_write: {
             state.route.params = parameters;
             if (block != null) {
                 var bounded = limits;
                 bounded.mutation_rows = @import("../execution/tenant_documents.zig").sql_mutation_limit;
-                bounded.scan_rows = 65536;
+                bounded.scan_rows = @min(bounded.scan_rows, 65536);
                 break :guarded_write native_adapter.execute(result_allocator, compiled, parameters, bounded, execution_backend);
             }
             break :guarded_write state.run(result_allocator, execution_backend, limits);

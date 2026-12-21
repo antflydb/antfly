@@ -183,7 +183,9 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     }
     const table = try grants.controlTable(a, server, ctx, server.tenantProfile().?.grants_table_id.?);
     const root = try fetch(a, server, table, pub1.digest, ctx);
+    const limits = server.tenantProfile().?.placement.forTenant(tenant).limits;
     var bytes: usize = root.len;
+    if (bytes > limits.evidence_bytes) return error.SqlProgramLimitExceeded;
     const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
     const restricted = manifest.version >= 3 and manifest.version <= 7;
     if ((manifest.version >= 4) != (manifest.authority != null)) return error.Forbidden;
@@ -200,7 +202,13 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     if (manifest.membership_table_id != (if (restricted) pub1.table_id else @as(u64, 0))) return error.Forbidden;
     if (manifest.rows > engine.index_limit or manifest.pages.len > 512) return error.SqlProgramLimitExceeded;
     if (manifest.dimensions != req.vector.len) return error.InvalidSqlParameters;
-    const access = if (restricted) try Visibility.read(a, try fetch(a, server, table, cut.access_digest, ctx), cut, manifest.rows) else null;
+    const access = if (restricted) acl: {
+        const payload = try fetch(a, server, table, cut.access_digest, ctx);
+        bytes += payload.len;
+        if (bytes > limits.evidence_bytes) return error.SqlProgramLimitExceeded;
+        break :acl try Visibility.read(a, payload, cut, manifest.rows);
+    } else null;
+    if ((if (access) |v| v.count else manifest.rows) > limits.evidence_rows) return error.SqlProgramLimitExceeded;
     if (manifest.authority) |policy| {
         try fence.init(a, server, ctx, policy, principal);
         if (policy.authority_id != 0) fence.external = try @import("tenant_external.zig").Check.init(server, policy.authority_id, tenant, cut.audience_id, principal, pub1.collection, pub1.digest);
@@ -240,7 +248,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
         const tmp = arena.allocator();
         const body = try fetch(tmp, server, table, digest, ctx);
         bytes += body.len;
-        if (body.len > 512 << 10 or bytes > 24 << 20) return error.SqlProgramLimitExceeded;
+        if (body.len > 512 << 10 or bytes > limits.evidence_bytes) return error.SqlProgramLimitExceeded;
         const page = std.json.parseFromSliceLeaky(Page, tmp, body, .{}) catch return error.Forbidden;
         if (page.generation != pub1.generation or !std.mem.eql(u8, page.collection, pub1.collection) or
             !std.mem.eql(u8, page.tenant_id, tenant) or !std.mem.eql(u8, page.audience_id, cut.audience_id)) return error.Forbidden;
@@ -311,7 +319,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     }
     if (at != manifest.rows or (edges == null and visible != rows.len)) return error.Forbidden;
     if (!paged) return engine.run(a, req, tenant, cut.audience_id, cut.withdrawn, rows, mask, ctx);
-    var reader = BlockReader{ .positions = positions, .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .ctx = ctx, .remaining = (24 << 20) - bytes };
+    var reader = BlockReader{ .positions = positions, .arena = .init(scratch), .blocks = blocks.items, .manifest = &manifest, .table_id = pub1.table_id, .server = server, .table = table, .ctx = ctx, .remaining = limits.evidence_bytes - bytes };
     defer reader.arena.deinit();
     var query = req;
     // Compact all parallel arrays together. External approval is only a

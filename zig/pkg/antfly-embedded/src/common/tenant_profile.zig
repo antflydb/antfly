@@ -19,6 +19,25 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Profile = struct {
+    pub const placement_types = @import("tenant_placement.zig");
+    pub fn concurrency(self: Profile, tenant: []const u8) u16 {
+        return self.placement.forTenant(tenant).limits.concurrency orelse self.max_concurrent_requests;
+    }
+
+    pub fn clusterQuota(self: Profile, tenant: []const u8) ?Quota {
+        var quota = self.cluster_quota orelse return null;
+        const limits = self.placement.forTenant(tenant).limits;
+        if (limits.cluster_concurrency) |n| quota.concurrent = @min(quota.concurrent, n);
+        if (limits.requests_per_minute) |n| quota.requests_per_minute = if (quota.requests_per_minute == 0) n else @min(quota.requests_per_minute, n);
+        return quota;
+    }
+
+    pub fn tenantKeys(self: Profile, table: u64) bool {
+        if (std.mem.indexOfScalar(u64, self.placement.staging_table_ids, table) != null) return true;
+        return (self.lookup(table) catch return false).tenant_keys;
+    }
+
+    placement: placement_types.Policy = .{},
     max_concurrent_requests: u16 = 8,
     /// Per-request admission, independent of grants and table capabilities.
     transaction_limits: TransactionLimits = .{},
@@ -159,6 +178,8 @@ pub const Profile = struct {
         /// Opt into the checkpointed, partitioned posting format after all
         /// serving nodes understand the extended change stream head.
         adaptive_search: bool = false,
+        native_text_index: ?[]const u8 = null,
+        native_vector_index: ?[]const u8 = null,
         /// Only the fixed, grant-bound retrieval projection can read this
         /// relation. Ordinary SQL must never expose another audience's rows.
         audience_scoped: bool = false,
@@ -176,10 +197,23 @@ pub const Profile = struct {
 
     pub fn validate(self: Profile) !void {
         try self.transaction_limits.validate();
+        const staging = self.placement.staging_table_ids;
+        if (staging.len +| self.tables.len > 4096) return error.InvalidConfig;
+        for (staging, 0..) |id, i| {
+            if (id == 0 or id == self.grants_table_id or std.mem.indexOfScalar(u64, staging[0..i], id) != null) return error.InvalidConfig;
+            for (self.tables) |entry| if (entry.table_id == id) return error.InvalidConfig;
+        }
+        try self.placement.validate(staging.len != 0 or for (self.tables) |t| {
+            if (t.tenant_keys) break true;
+        } else false);
+        for (self.placement.overrides) |r| {
+            if (r.limits.reserved_slots != 0 and (self.placement.shared_slots == null or
+                r.limits.reserved_slots > (r.limits.concurrency orelse self.max_concurrent_requests))) return error.InvalidConfig;
+        }
         if (self.pgwire_transactions and (!self.pgwire_sessions or !self.pgwire_writes)) return error.InvalidConfig;
         if ((self.pgwire_sessions or self.pgwire_writes) and !self.pgwire_reads) return error.InvalidConfig;
         if ((self.tenant_tools or self.pgwire_reads or self.gateway_sql_writes or self.grant_epoch != 0) and self.grants_table_id == null) return error.InvalidConfig;
-        if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
+        if (self.max_concurrent_requests == 0 or self.grants_table_id == 0) return error.InvalidConfig;
         if (self.external_acl) |acl| {
             if (self.grants_table_id == null or acl.authority_id == 0 or acl.port == 0 or acl.timeout_ms == 0 or acl.timeout_ms > 30000)
                 return error.InvalidConfig;
@@ -187,6 +221,10 @@ pub const Profile = struct {
         if (self.cluster_quota) |quota| {
             if (self.grants_table_id == null or quota.concurrent == 0 or quota.concurrent > 256 or quota.lease_ms < 1000 or quota.lease_ms > 300000)
                 return error.InvalidConfig;
+        } else {
+            for (self.placement.overrides) |r| {
+                if (r.limits.cluster_concurrency != null or r.limits.requests_per_minute != null) return error.InvalidConfig;
+            }
         }
         for (self.tables, 0..) |entry, i| {
             if (entry.table_id == 0 or entry.table_id == self.grants_table_id) return error.InvalidConfig;
@@ -216,6 +254,10 @@ pub const Profile = struct {
             }
             if ((entry.sql_writes or entry.durable_changes or entry.search_index) and !entry.document_writes) return error.InvalidConfig;
             if (entry.adaptive_search and !entry.search_index) return error.InvalidConfig;
+            inline for (.{ entry.native_text_index, entry.native_vector_index }) |name| {
+                if (name) |index| if (!entry.adaptive_search or index.len == 0 or index.len > 256 or
+                    std.mem.indexOfScalar(u8, index, 0) != null) return error.InvalidConfig;
+            }
             if (entry.document_writes and (!entry.document_api or self.grants_table_id == null)) return error.InvalidConfig;
             if (entry.audience_scoped and (entry.shared_reference or self.grants_table_id == null)) return error.InvalidConfig;
             for (self.tables[0..i]) |other| if (other.table_id == entry.table_id) return error.InvalidConfig;
@@ -234,8 +276,13 @@ pub const Profile = struct {
             item.tenant_column = try a.dupe(u8, item.tenant_column);
             errdefer a.free(item.tenant_column);
             if (item.replica_principal) |principal| item.replica_principal = try a.dupe(u8, principal);
+            errdefer if (item.replica_principal) |principal| a.free(principal);
+            if (item.native_text_index) |index| item.native_text_index = try a.dupe(u8, index);
+            errdefer if (item.native_text_index) |index| a.free(index);
+            if (item.native_vector_index) |index| item.native_vector_index = try a.dupe(u8, index);
             copied += 1;
         }
+        self.placement = try self.placement.clone(a);
         self.tables = owned;
     }
 
@@ -243,9 +290,12 @@ pub const Profile = struct {
         for (tables) |item| {
             a.free(item.tenant_column);
             if (item.replica_principal) |principal| a.free(principal);
+            if (item.native_text_index) |index| a.free(index);
+            if (item.native_vector_index) |index| a.free(index);
         }
     }
     pub fn freeTables(self: Profile, a: Allocator) void {
+        self.placement.deinit(a);
         freeStrings(self.tables, a);
         a.free(self.tables);
     }
@@ -254,8 +304,7 @@ pub const Profile = struct {
     /// move the cut to the first byte of its prefix. A range already inside
     /// a large tenant still has to split at the storage-selected median.
     pub fn splitKey(self: Profile, id: u64, lower: []const u8, median: []const u8) []const u8 {
-        const entry = self.lookup(id) catch return median;
-        if (!entry.tenant_keys or !std.mem.startsWith(u8, median, "t/")) return median;
+        if (!self.tenantKeys(id) or !std.mem.startsWith(u8, median, "t/")) return median;
         const end = std.mem.indexOfScalarPos(u8, median, 2, '/') orelse return median;
         if (end + 1 >= median.len or end == 2) return median;
         const prefix = median[0 .. end + 1];
@@ -281,8 +330,10 @@ pub const Profile = struct {
 /// Track only in-flight tenants. The slot is held across all statement work,
 /// including forwarding, publication checks, and error paths.
 pub const Admission = struct {
+    const Counts = struct { total: u16 = 0, shared: u16 = 0 };
     mutex: std.Io.Mutex = .init,
-    active: std.AutoHashMapUnmanaged([32]u8, u16) = .empty,
+    active: std.AutoHashMapUnmanaged([32]u8, Counts) = .empty,
+    shared_active: usize = 0,
 
     pub const Lease = struct {
         owner: *Admission,
@@ -291,26 +342,54 @@ pub const Admission = struct {
             self.owner.mutex.lockUncancelable(std.Options.debug_io);
             defer self.owner.mutex.unlock(std.Options.debug_io);
             const count = self.owner.active.getPtr(self.key).?;
-            count.* -= 1;
-            if (count.* == 0) _ = self.owner.active.remove(self.key);
+            // Slots within a tenant are interchangeable. Return borrowed
+            // capacity first, independent of request completion order.
+            if (count.shared != 0) {
+                self.owner.shared_active -= 1;
+                count.shared -= 1;
+            }
+            count.total -= 1;
+            if (count.total == 0) _ = self.owner.active.remove(self.key);
         }
     };
 
     pub fn acquire(self: *Admission, a: Allocator, tenant: []const u8, limit: u16) !Lease {
+        return self.admit(a, tenant, limit, null, 0);
+    }
+
+    pub fn acquireRequest(self: *Admission, a: Allocator, tenant: []const u8, profile: Profile) !Lease {
+        const limits = profile.placement.forTenant(tenant).limits;
+        return self.admit(a, tenant, limits.concurrency orelse profile.max_concurrent_requests, profile.placement.shared_slots, limits.reserved_slots);
+    }
+
+    fn admit(self: *Admission, a: Allocator, tenant: []const u8, limit: u16, shared: ?u32, reserved: u16) !Lease {
         if (tenant.len == 0 or limit == 0) return error.Forbidden;
         var key: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(tenant, &key, .{});
         self.mutex.lockUncancelable(std.Options.debug_io);
         defer self.mutex.unlock(std.Options.debug_io);
-        const slot = try self.active.getOrPut(a, key);
-        if (!slot.found_existing) slot.value_ptr.* = 0;
-        if (slot.value_ptr.* >= limit) return error.TenantOverloaded;
-        slot.value_ptr.* += 1;
+        // Check capacity before inserting. A stream of rejected, previously
+        // unseen tenant IDs must not grow the live request map.
+        const existing = self.active.getPtr(key);
+        const current: Counts = if (existing) |counts| counts.* else .{};
+        if (current.total >= limit) return error.TenantOverloaded;
+        const borrow = current.total >= reserved;
+        if (borrow and self.shared_active >= (shared orelse std.math.maxInt(u32))) return error.TenantOverloaded;
+        const slot = existing orelse blk: {
+            const entry = try self.active.getOrPut(a, key);
+            entry.value_ptr.* = .{};
+            break :blk entry.value_ptr;
+        };
+        slot.total += 1;
+        if (borrow) {
+            slot.shared += 1;
+            self.shared_active += 1;
+        }
         return .{ .owner = self, .key = key };
     }
 
     pub fn deinit(self: *Admission, a: Allocator) void {
-        std.debug.assert(self.active.count() == 0);
+        std.debug.assert(self.active.count() == 0 and self.shared_active == 0);
         self.active.deinit(a);
     }
 };
@@ -329,6 +408,24 @@ test "profile refuses ambiguous, missing, stale and deactivated table generation
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{ shared, shared } }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 1 }} }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 2, .shared_reference = true, .tenant_keys = true }} }).validate());
+}
+
+test "reserved tenant slots survive shared saturation and return borrowed slots first" {
+    const a = std.testing.allocator;
+    const profile: Profile = .{ .tables = &.{}, .placement = .{ .shared_slots = 1, .overrides = &.{.{ .tenant_id = "a", .limits = .{ .reserved_slots = 1 } }} } };
+    try profile.validate();
+    var gate: Admission = .{};
+    defer gate.deinit(a);
+    const other = try gate.acquireRequest(a, "b", profile);
+    const first = try gate.acquireRequest(a, "a", profile);
+    try std.testing.expectError(error.TenantOverloaded, gate.acquireRequest(a, "new", profile));
+    try std.testing.expectEqual(2, gate.active.count());
+    other.release();
+    const next = try gate.acquireRequest(a, "a", profile);
+    defer next.release();
+    first.release();
+    const available = try gate.acquireRequest(a, "c", profile);
+    available.release();
 }
 
 test "a saturated tenant cannot consume another tenant's concurrency budget" {
@@ -539,4 +636,59 @@ test "tenant transaction admission preserves defaults and bounds custom fanout" 
         profile.transaction_limits = bad;
         try std.testing.expectError(error.InvalidConfig, profile.validate());
     }
+}
+
+test "tenant placement copies every owned field and preserves existing execution ceilings" {
+    const Runner = struct {
+        fn run(a: Allocator) !void {
+            var profile = Profile{
+                .tables = &.{.{ .table_id = 1, .native_vector_index = "dense", .native_text_index = "words", .replica_principal = "reader" }},
+                .placement = .{ .staging_table_ids = &.{55}, .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .overrides = &.{
+                    .{ .tenant_id = "z", .limits = .{ .concurrency = 2 } },
+                    .{ .tenant_id = "a", .consensus_groups = .dedicated, .node_ids = &.{ 1, 2, 3 } },
+                } },
+            };
+            try profile.cloneTables(a);
+            defer profile.freeTables(a);
+            try std.testing.expectEqual(2, profile.concurrency("z"));
+            try std.testing.expectEqual(8, profile.concurrency("x"));
+            try std.testing.expect(profile.tenantKeys(55));
+            try std.testing.expectError(error.Forbidden, profile.lookup(55));
+            var plan = try Profile.placement_types.Plan.init(a, profile.placement);
+            defer plan.deinit(a);
+            try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, plan.pool("t/YQ/", "t/YQ0"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    var defaults: struct { scan_rows: usize, spill_bytes: u64, retained_bytes: usize } = .{ .scan_rows = 100, .spill_bytes = 13, .retained_bytes = 80 };
+    const limits: Profile.placement_types.Limits = .{ .memory_bytes = 200, .scan_rows = 15, .spill_bytes = 0 };
+    limits.tighten(&defaults);
+    try std.testing.expectEqual(80, defaults.retained_bytes);
+    try std.testing.expectEqual(15, defaults.scan_rows);
+    try std.testing.expectEqual(0, defaults.spill_bytes);
+    for ([_]Profile.placement_types.Limits{ .{ .candidates = 0 }, .{ .evidence_rows = 65537 }, .{ .memory_bytes = 0 }, .{ .timeout_ms = 0 } }) |bad| {
+        const placement: Profile.placement_types.Policy = .{ .overrides = &.{.{ .tenant_id = "a", .limits = bad }} };
+        try std.testing.expectError(error.InvalidConfig, placement.validate(true));
+    }
+    const conflicting: Profile.placement_types.Policy = .{ .overrides = &.{
+        .{ .tenant_id = "x", .consensus_groups = .dedicated, .node_ids = &.{1} },
+        .{ .tenant_id = "y", .consensus_groups = .dedicated, .node_ids = &.{1} },
+    } };
+    try std.testing.expectError(error.InvalidConfig, conflicting.validate(true));
+    var quotas = Profile{ .grants_table_id = 1, .tables = &.{}, .placement = .{ .overrides = &.{.{ .tenant_id = "a", .limits = .{ .cluster_concurrency = 4, .requests_per_minute = 25 } }} } };
+    try std.testing.expectError(error.InvalidConfig, quotas.validate());
+    quotas.cluster_quota = .{ .concurrent = 8 };
+    try quotas.validate();
+    try std.testing.expectEqual(4, quotas.clusterQuota("a").?.concurrent);
+    try std.testing.expectEqual(25, quotas.clusterQuota("a").?.requests_per_minute);
+    try std.testing.expectEqual(8, quotas.clusterQuota("b").?.concurrent);
+    quotas.cluster_quota = .{ .concurrent = 2, .requests_per_minute = 10 };
+    try std.testing.expectEqual(quotas.cluster_quota.?, quotas.clusterQuota("a").?);
+    quotas.tables = &.{.{ .table_id = 2, .shared_reference = true }};
+    for ([_][]const u64{ &.{0}, &.{1}, &.{2}, &.{ 3, 3 } }) |invalid| {
+        quotas.placement.staging_table_ids = invalid;
+        try std.testing.expectError(error.InvalidConfig, quotas.validate());
+    }
+    quotas.placement.staging_table_ids = &.{3};
+    try quotas.validate();
 }

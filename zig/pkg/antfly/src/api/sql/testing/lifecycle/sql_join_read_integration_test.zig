@@ -47,6 +47,7 @@ const Campaign = struct {
     tenant_authorization: []const u8 = "",
     approved: ?local.common_config.TenantProfile.Table = null,
     tenant_keys: bool = false,
+    native_text: bool = false,
 
     pub fn configureAuth(manager: *@import("../../../../usermgr/mod.zig").UserManager) !void {
         const users = @import("../../../../usermgr/mod.zig");
@@ -217,6 +218,13 @@ const Campaign = struct {
             rows[1].key = "t/YmV0YQ/Yg";
         }
         try seed(ctx, "tenant_docs", schema, rows);
+        if (self.native_text) {
+            var index = try fixture.request(ctx.alloc, ctx.transport, ctx.admin_headers, ctx.base, "/db/v1/tables/tenant_docs/indexes/tenant_text", .POST,
+                \\{"name":"tenant_text","type":"full_text"}
+            );
+            defer index.deinit(ctx.alloc);
+            try std.testing.expect(index.status >= 200 and index.status < 300);
+        }
         if (self.tenant_keys and runBenchmark()) try seedBenchmark(ctx);
         try self.activatePolicy(ctx, a);
     }
@@ -1055,6 +1063,7 @@ const DocumentsCampaign = struct {
             try std.testing.expect(result.status >= 400 and result.status < 500);
         }
         try check(&admin, "/db/v1/tables/legacy_docs/documents/one", null, 200, "red");
+        self.base.native_text = self.adaptive;
         try self.base.publishTenantPolicy(ctx);
     }
     pub fn afterCatalogDrain(self: *@This()) !void {
@@ -1068,8 +1077,16 @@ const DocumentsCampaign = struct {
         table.server_jobs = true;
         table.search_index = true;
         table.adaptive_search = self.adaptive;
+        if (self.adaptive) {
+            table.native_text_index = "tenant_text";
+            table.native_vector_index = "unavailable_vector";
+        }
         const a = std.testing.allocator;
-        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .pgwire_reads = true, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
+        const placement: local.common_config.TenantProfile.placement_types.Policy = if (self.adaptive)
+            .{ .overrides = &.{.{ .tenant_id = "alpha", .limits = .{ .maintenance_concurrency = 1 } }} }
+        else
+            .{};
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .placement = placement, .pgwire_reads = true, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
         defer a.free(raw);
         const config = try local.common_config.Config.parseFromSlice(a, raw);
         self.config.deinit();
@@ -1192,6 +1209,8 @@ const DocumentsCampaign = struct {
         try check(&writer, sql, backfill, 200, "\"rows_affected\":1");
         if (self.adaptive) {
             try check(&reader, search, stats, 200, "\"plan\":\"inverted\"");
+            try check(&reader, search, "{\"full_text\":\"label:visible\",\"index_stats\":true}", 200, "visible");
+            try check(&reader, search, "{\"full_text\":\"label:hidden\",\"index_stats\":true}", 200, "\"candidates\":0");
             try check(&reader, search, "{\"indexed\":true,\"index_stats\":true,\"vector\":[0,1]}", 200, "\"plan\":\"scan\"");
         }
         try check(&reader, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "visible");
@@ -1228,7 +1247,10 @@ const DocumentsCampaign = struct {
             \\{"statement":"DELETE FROM tenant_docs WHERE label='changed' RETURNING _id"}
         , 200, "\"rows_affected\":129");
         if (self.adaptive) {
-            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"candidates\":0");
+            // After shrink the adaptive planner may switch to exact scan.
+            // Check both the visible result and the retired posting pages.
+            try check(&reader, search, "{\"text\":\"many\",\"index_stats\":true}", 200, "\"hits\":[]");
+            try check(&reader, search, "{\"text\":\"many\",\"indexed\":true,\"index_stats\":true}", 200, "\"candidates\":0");
             try check(&reader, search, stats, 200, "\"documents\":1");
             try check(&reader, search, stats, 200, "\"partitioned_lists\":0");
         }

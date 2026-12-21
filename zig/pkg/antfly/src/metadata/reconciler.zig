@@ -84,7 +84,35 @@ pub const MedianKeyLookup = struct {
     }
 };
 
+/// Consult the same owner fence used by proposal admission. Only probe a
+/// candidate once it qualifies, before consuming a transition slot. Apply
+/// still validates the committed cut independently of this planning hint.
+pub const TopologyGuard = struct {
+    ptr: *anyopaque,
+    group: u64,
+    check: *const fn (*anyopaque, u64, u64) anyerror!void,
+
+    pub fn init(store: anytype, group: u64) TopologyGuard {
+        const StorePtr = @TypeOf(store);
+        return .{ .ptr = store, .group = group, .check = struct {
+            fn check(ptr: *anyopaque, g: u64, table: u64) !void {
+                const source: StorePtr = @ptrCast(@alignCast(ptr));
+                try source.requirePolicyTopologyMutationAllowed(g, table);
+            }
+        }.check };
+    }
+
+    fn allows(self: TopologyGuard, table: u64) !bool {
+        self.check(self.ptr, self.group, table) catch |err| switch (err) {
+            error.RowPolicyUnsupported, error.TableTransitionActive => return false,
+            else => return err,
+        };
+        return true;
+    }
+};
+
 pub const CurrentMetadataState = struct {
+    topology_guard: ?TopologyGuard = null,
     placement_intents: []const raft_reconciler.PlacementIntent = &.{},
     /// Durable per-placement generations, including keys whose current intent
     /// is absent. This is control-loop-only CAS state and is never serialized
@@ -323,6 +351,15 @@ pub const Reconciler = struct {
         /// Cooldowns use elapsed time independently of wall-clock corrections.
         /// Borrow the deployment clock when running on an injected runtime.
         monotonic_clock: ?platform_clock.Clock = null,
+
+        /// Skip the admin snapshot and evidence scan for deployments
+        /// configured only for request budgets or posting preferences.
+        pub fn hasRangeWork(self: Config) bool {
+            if (self.max_shard_size_bytes != 0) return true;
+            const profile = self.tenant_isolation orelse return false;
+            for (profile.placement.overrides) |rule| if (rule.consensus_groups == .dedicated) return true;
+            return false;
+        }
     };
 
     pub fn init(alloc: std.mem.Allocator) Reconciler {
@@ -362,6 +399,7 @@ pub const Reconciler = struct {
         self.cleanupExpiredShardCooldowns(now_monotonic_ms);
         try self.recordCompletedTransitionCooldowns(current, now_monotonic_ms);
         var planner = placement_planner.PlacementPlanner.init(self.alloc);
+        planner.tenant_profile = self.config.tenant_isolation;
         const desired_tables = try manager.listTables(self.alloc);
         defer manager.freeTables(self.alloc, desired_tables);
         var evidence = try StoreEvidenceIndex.init(self.alloc, current);
@@ -985,10 +1023,13 @@ pub const Reconciler = struct {
         now_monotonic_ms: u64,
         now_realtime_ms: u64,
     ) !AutomaticTransitions {
-        if ((self.config.disable_shard_alloc and current.reallocation_request == null) or self.config.max_shard_size_bytes == 0) {
+        if ((self.config.disable_shard_alloc and current.reallocation_request == null) or !self.config.hasRangeWork()) {
             return .{ .splits = &.{}, .merges = &.{} };
         }
 
+        const Placement = @import("antfly_local_sources").common_config.TenantProfile.placement_types;
+        var tenant_plan = try Placement.Plan.init(self.alloc, if (self.config.tenant_isolation) |p| p.placement else .{});
+        defer tenant_plan.deinit(self.alloc);
         const min_shard_size_bytes = self.effectiveMinShardSizeBytes();
         const min_shards_per_table = @max(self.config.min_shards_per_table, 1);
         const max_shards_per_table = if (self.config.max_shards_per_table == 0)
@@ -1036,22 +1077,24 @@ pub const Reconciler = struct {
         const require_conclusive_scan = current.reallocation_request != null;
         var planning_conclusive = true;
 
-        for (current.tables) |table| {
+        table_loop: for (current.tables) |table| {
             if (table.sql_persistence != null) continue;
             if (remaining_cluster_budget == 0) break;
+            var guard = current.topology_guard;
 
             var table_budget = per_table_limit;
             const active_table = planning_index.activeTransitionCount(table.table_id);
             if (active_table >= table_budget) continue;
             table_budget -= active_table;
 
+            const partitioned = if (self.config.tenant_isolation) |p| p.tenantKeys(table.table_id) else false;
             const table_ranges = planning_index.rangesForTable(table.table_id);
             var planned_shards = std.math.cast(u32, table_ranges.len) orelse {
                 if (require_conclusive_scan) planning_conclusive = false;
                 continue;
             };
 
-            if (self.config.automatic_split_backend == .raft and
+            if ((self.config.automatic_split_backend == .raft or partitioned) and
                 planned_shards > min_shards_per_table and table_budget > 0 and remaining_cluster_budget > 0)
             {
                 var i: usize = 0;
@@ -1059,6 +1102,10 @@ pub const Reconciler = struct {
                     const left = table_ranges[i];
                     const right = table_ranges[i + 1];
                     if (!rangesAdjacent(left, right)) continue;
+                    const demote = partitioned and tenant_plan.coalesce(right.start_key);
+                    if (self.config.automatic_split_backend == .quepaxa and !demote) continue;
+                    // A merge may not erase either edge of a dedicated span.
+                    if (partitioned and tenant_plan.cut(left.start_key, right.end_key orelse "") != null) continue;
                     if (planning_index.groupBusy(left.group_id) or planning_index.groupBusy(right.group_id)) {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
@@ -1075,9 +1122,12 @@ pub const Reconciler = struct {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     };
-                    if (!evidence.hasFullHealthyPlacement(left.group_id, left_status) or
-                        !evidence.hasFullHealthyPlacement(right.group_id, right_status))
-                    {
+                    const healthy = switch (self.config.automatic_split_backend) {
+                        .raft => evidence.hasFullHealthyPlacement(left.group_id, left_status) and evidence.hasFullHealthyPlacement(right.group_id, right_status),
+                        .quepaxa => evidence.hasFreshQuePaxaPlacement(left.group_id, self.config, now_realtime_ms) and
+                            evidence.hasFreshQuePaxaPlacement(right.group_id, self.config, now_realtime_ms),
+                    };
+                    if (!healthy) {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     }
@@ -1092,7 +1142,11 @@ pub const Reconciler = struct {
                         planning_conclusive = false;
                         continue;
                     }
-                    if (!groupStatusReadyForAutomaticPlanning(left_status) or !groupStatusReadyForAutomaticPlanning(right_status)) {
+                    const stable = switch (self.config.automatic_split_backend) {
+                        .raft => groupStatusReadyForAutomaticPlanning(left_status) and groupStatusReadyForAutomaticPlanning(right_status),
+                        .quepaxa => groupStatusStableForAutomaticPlanning(left_status) and groupStatusStableForAutomaticPlanning(right_status),
+                    };
+                    if (!stable) {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     }
@@ -1108,10 +1162,14 @@ pub const Reconciler = struct {
 
                     const left_size = left_status.disk_bytes;
                     const right_size = right_status.disk_bytes;
-                    if (!(left_size < min_shard_size_bytes or right_size < min_shard_size_bytes)) continue;
+                    if (!demote and !(left_size < min_shard_size_bytes or right_size < min_shard_size_bytes)) continue;
                     const combined = std.math.add(u64, left_size, right_size) catch
                         continue;
                     if (combined >= self.config.max_shard_size_bytes) continue;
+                    if (guard) |g| {
+                        if (!try g.allows(table.table_id)) continue :table_loop;
+                        guard = null;
+                    }
 
                     const transition_id = deriveAutomaticTransitionId("merge", left.group_id, right.group_id, null);
                     const intent: table_manager.MergeIntent = .{
@@ -1187,27 +1245,36 @@ pub const Reconciler = struct {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
-                if (status.disk_bytes <= self.config.max_shard_size_bytes) continue;
-                const lookup = self.config.median_key_lookup orelse {
-                    if (require_conclusive_scan) planning_conclusive = false;
-                    continue;
-                };
-                var owned_split_key = (lookup.fetchMedianKey(
-                    self.alloc,
-                    range.group_id,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => {
+                // Placement boundaries are independent of size. Both protocols
+                // still need fresh placement evidence, admission and cooldown.
+                const boundary = if (partitioned) tenant_plan.cut(range.start_key, range.end_key orelse "") else null;
+                if (boundary == null and (self.config.max_shard_size_bytes == 0 or status.disk_bytes <= self.config.max_shard_size_bytes)) continue;
+                if (guard) |g| {
+                    if (!try g.allows(table.table_id)) continue :table_loop;
+                    guard = null;
+                }
+                var owned_split_key = if (boundary) |key| try self.alloc.dupe(u8, key) else median: {
+                    const lookup = self.config.median_key_lookup orelse {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
-                    },
-                }) orelse {
-                    if (require_conclusive_scan) planning_conclusive = false;
-                    continue;
+                    };
+                    break :median (lookup.fetchMedianKey(
+                        self.alloc,
+                        range.group_id,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {
+                            if (require_conclusive_scan) planning_conclusive = false;
+                            continue;
+                        },
+                    }) orelse {
+                        if (require_conclusive_scan) planning_conclusive = false;
+                        continue;
+                    };
                 };
                 var split_key_consumed = false;
                 defer if (!split_key_consumed) self.alloc.free(owned_split_key);
-                if (status.doc_count > 0 and status.doc_count < 2) continue;
+                if (boundary == null and status.doc_count > 0 and status.doc_count < 2) continue;
                 if (owned_split_key.len == 0) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
@@ -1219,14 +1286,14 @@ pub const Reconciler = struct {
 
                 // Choose the cut before deriving durable transition and
                 // destination IDs. Both planners must use the same bytes.
-                if (self.config.tenant_isolation) |profile| {
+                if (boundary == null) if (self.config.tenant_isolation) |profile| {
                     const preferred = profile.splitKey(table.table_id, range.start_key, owned_split_key);
                     if (preferred.len < owned_split_key.len and keyStrictlyInsideRange(preferred, range.start_key, range.end_key)) {
                         const replacement = try self.alloc.dupe(u8, preferred);
                         self.alloc.free(owned_split_key);
                         owned_split_key = replacement;
                     }
-                }
+                };
                 const destination_group_id = deriveAutomaticSplitDestinationId(
                     &planning_index,
                     range.group_id,
@@ -7015,6 +7082,28 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     defer placed.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), placed.split_admissions.len);
     try std.testing.expectEqualStrings("t/YmV0YQ/", placed.split_admissions[0].record.split_key.?);
+    var small = table_manager.TableManager.init(std.testing.allocator);
+    defer small.deinit();
+    try small.upsertTable(tables[0]);
+    try small.upsertRange(ranges[0]);
+    reconciler.config.max_shard_size_bytes = 0;
+    reconciler.config.median_key_lookup = null;
+    reconciler.config.tenant_isolation.?.placement = .{ .overrides = &.{.{ .tenant_id = "delta", .consensus_groups = .dedicated }} };
+    var pinned = struct {
+        pub fn requirePolicyTopologyMutationAllowed(_: *@This(), _: u64, table: u64) !void {
+            try std.testing.expectEqual(40, table);
+            return error.RowPolicyUnsupported;
+        }
+    }{};
+    var deferred = try reconciler.computePlan(&small, &.{}, &.{}, .{ .tables = tables, .ranges = ranges, .placement_intents = &placements, .stores = &stores, .topology_guard = .init(&pinned, 1) });
+    defer deferred.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, deferred.split_admissions.len);
+    reconciler.config.tenant_isolation.?.tables = &.{};
+    reconciler.config.tenant_isolation.?.placement.staging_table_ids = &.{40};
+    var isolated = try reconciler.computePlan(&small, &.{}, &.{}, .{ .tables = tables, .ranges = ranges, .placement_intents = &placements, .stores = &stores });
+    defer isolated.deinit(std.testing.allocator);
+    try std.testing.expectEqual(1, isolated.split_admissions.len);
+    try std.testing.expectEqualStrings("t/ZGVsdGE/", isolated.split_admissions[0].record.split_key.?);
 }
 
 test "metadata reconciler requires fresh matching QuePaxa voters for automatic splits" {
@@ -7092,6 +7181,65 @@ test "metadata reconciler requires fresh matching QuePaxa voters for automatic s
         const expected = case == .original or case == .replacement;
         try std.testing.expectEqual(@as(usize, if (expected) 1 else 0), plan.split_admissions.len);
         if (expected) try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+    }
+}
+
+test "metadata reconciler requires fresh matching QuePaxa voters and explicit tenant demotion for merges" {
+    const a = std.testing.allocator;
+    const tables = [_]table_manager.TableRecord{.{ .table_id = 40, .name = "docs" }};
+    const ranges = [_]table_manager.RangeRecord{
+        .{ .table_id = 40, .group_id = 401, .start_key = "", .end_key = "t/YQ/", .doc_identity_shard_id = 401, .doc_identity_range_id = 401 },
+        .{ .table_id = 40, .group_id = 402, .start_key = "t/YQ/", .end_key = "t/YQ0", .doc_identity_shard_id = 401, .doc_identity_range_id = 401 },
+    };
+    const nodes = [_]u64{ 1, 2, 3 };
+    const now = platform_clock.Clock.real().nowRealtimeMs();
+    var placements: [6]raft_reconciler.PlacementIntent = undefined;
+    var reports: [3][2]table_manager.GroupStatusReport = undefined;
+    var voters: [3]table_manager.StoreRecord = undefined;
+    for (nodes, 0..) |node, i| {
+        for (ranges, 0..) |r, j| {
+            placements[2 * i + j] = .{
+                .record = .{ .group_id = r.group_id, .replica_id = node, .local_node_id = node, .bootstrap_mode = .quepaxa_genesis, .metadata_version = 1 },
+                .store_id = node,
+                .peer_node_ids = &nodes,
+            };
+            reports[i][j] = .{
+                .group_id = r.group_id,
+                .doc_count = 2,
+                .disk_bytes = 30,
+                .disk_bytes_known = true,
+                .updated_at_millis = now,
+                .local_voter = true,
+                .voter_count = nodes.len,
+                .voter_set_known = true,
+                .voter_set_fingerprint = table_manager.voterSetFingerprint(&nodes, null),
+            };
+        }
+        voters[i] = .{ .store_id = node, .node_id = node, .role = "data", .health_class = "healthy", .live = true, .group_statuses = &reports[i] };
+    }
+    const Case = enum { shared, stale, dedicated, coalesce };
+    for ([_]Case{ .shared, .stale, .dedicated, .coalesce }) |case| {
+        reports[2][1].updated_at_millis = if (case == .stale) 1 else now;
+        var manager = table_manager.TableManager.init(a);
+        defer manager.deinit();
+        try manager.replaceTopology(&tables, &ranges);
+        var planner = Reconciler.initWithConfig(a, .{
+            .max_shard_size_bytes = 100,
+            .min_shard_size_bytes = 10,
+            .automatic_split_backend = .quepaxa,
+            .tenant_isolation = .{
+                .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 1, .catalog_epoch = 1 }},
+                .placement = .{ .overrides = &.{.{ .tenant_id = "a", .consensus_groups = switch (case) {
+                    .dedicated => .dedicated,
+                    .shared => .shared,
+                    else => .coalesce,
+                } }} },
+            },
+        });
+        defer planner.deinit();
+        var plan = try planner.computePlan(&manager, &.{}, &.{}, .{ .tables = &tables, .ranges = &ranges, .placement_intents = &placements, .stores = &voters });
+        defer plan.deinit(a);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case == .coalesce)), plan.merge_upserts.len);
     }
 }
 

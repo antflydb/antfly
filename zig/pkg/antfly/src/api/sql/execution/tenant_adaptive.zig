@@ -53,21 +53,21 @@ const Store = struct {
         scoped.a = self.a;
         const row = try Stream.read(scoped, self.stream.name, key) orelse return null;
         self.budget.bytes_read += row.json.len;
-        if (row.json.len > layout.max_record or self.budget.bytes_read > layout.max_bytes) return error.SqlProgramLimitExceeded;
+        if (row.json.len > layout.max_record or self.budget.bytes_read > self.x.rule().limits.index_read_bytes) return error.SqlProgramLimitExceeded;
         return row.json;
     }
 
     pub fn write(self: Store, key: S, value: S) !void {
         self.budget.bytes_written += key.len + value.len;
         self.budget.writes += 1;
-        if (self.budget.writes > 4096 or value.len > layout.max_record or self.budget.bytes_written > layout.max_bytes) return error.SqlProgramLimitExceeded;
+        if (self.budget.writes > 4096 or value.len > layout.max_record or self.budget.bytes_written > self.x.rule().limits.index_write_bytes) return error.SqlProgramLimitExceeded;
         try self.writes.?.append(self.x.a, .{ .key = try self.x.a.dupe(u8, key), .value = try self.x.a.dupe(u8, value) });
     }
 
     pub fn remove(self: Store, key: S) !void {
         self.budget.bytes_written += key.len;
         self.budget.writes += 1;
-        if (self.budget.writes > 4096 or self.budget.bytes_written > layout.max_bytes) return error.SqlProgramLimitExceeded;
+        if (self.budget.writes > 4096 or self.budget.bytes_written > self.x.rule().limits.index_write_bytes) return error.SqlProgramLimitExceeded;
         try self.deletes.?.append(self.x.a, try self.x.a.dupe(u8, key));
     }
 
@@ -182,11 +182,23 @@ pub fn prepare(x: Access, stream: Stream, tx: *docs.Control, data: docs.Batch, s
         try update(store, &state, &changes, id, null);
         _ = scratch.reset(.{ .retain_with_limit = 64 << 10 });
     }
-    state.promote(x.server.tenant_search_activity.busy(stream.prefix, started, false));
+    const rule = x.rule();
+    if (rule.limits.posting_bytes) |quota| {
+        const previous = if (stream.state.search) |old| old.posting_bytes else 0;
+        if (state.posting_bytes > quota and state.posting_bytes > previous) return error.TenantOverloaded;
+    }
+    const prefer_pages = switch (rule.indexes) {
+        .shared => false,
+        .adaptive => state.documents > layout.exact_limit or x.server.tenant_search_activity.busy(stream.prefix, started, false) or
+            (state.partitioned and state.documents > layout.exact_limit / 2),
+        .dedicated => true,
+    };
+    const promote_above: usize = if (rule.indexes == .dedicated) 0 else if (prefer_pages) 31 else layout.inline_limit;
     for (changes.keys(), changes.values()) |term, edits| {
-        try layout.apply(store, try store.address("p", term), &state, edits.items);
+        try layout.applyWithLimits(store, try store.address("p", term), &state, edits.items, promote_above, if (prefer_pages) 0 else layout.inline_limit / 2);
         _ = scratch.reset(.{ .retain_with_limit = 64 << 10 });
     }
+    state.partitioned = prefer_pages or state.partitioned_lists != 0;
     if (whole and !state.complete) try advance(store, &state, data);
     if (deletes.items.len != 0) tx.deletes = try std.mem.concat(x.a, S, &.{ tx.deletes, deletes.items });
     state.maintenance_bytes +|= budget.bytes_written;
@@ -203,11 +215,70 @@ const Sink = struct {
         try self.x.key(id);
         const item = try self.ids.getOrPut(self.x.a, id);
         if (!item.found_existing) {
-            if (self.ids.count() > layout.max_candidates) return error.SqlProgramLimitExceeded;
+            if (self.ids.count() > self.x.rule().limits.candidates) return error.SqlProgramLimitExceeded;
             item.key_ptr.* = try self.x.a.dupe(u8, id);
         }
     }
 };
+
+// Native predicates travel over the retained, typed owner-read path.
+// Each owner pins a primary cut and returns the same predicate digest.
+// Reject an older owner that ignored the field, including on empty pages.
+fn native(x: Access, q: engine.Query) !engine.Terms {
+    const R = local.storage_db_types.RelationalRowQuery;
+    var req = @import("../../http_route_helpers.zig").OwnedScanKeysRequest{
+        .from = x.bounds.from,
+        .to = x.bounds.to,
+        .opts = .{
+            .inclusive_from = true,
+            .exclusive_to = true,
+            .include_documents = true,
+            .limit = 256,
+            .row_policy_database = "default",
+            .row_policy_principal_proof = x.proof,
+            .execution_deadline_ns = x.context.deadline_ns,
+            .cancellation = x.context.cancellation,
+            .relational_query = .{ .fields = &.{}, .auto_index = true, .page_bytes = 256 << 10, .schema_version = x.table.schema_version },
+        },
+    };
+    var digest: [32]u8 = undefined;
+    if (q.full_text) |query_text| {
+        const name = x.entry.native_text_index orelse return error.Forbidden;
+        req.opts.relational_query.?.text_filter = .{ .query = query_text, .index = name, .memory_bytes = x.rule().limits.index_read_bytes };
+        std.crypto.hash.sha2.Sha256.hash(query_text, &digest, .{});
+    } else {
+        const vector = q.vector.?.array.items;
+        const values = try x.a.alloc(f32, vector.len);
+        for (values, vector) |*v, n| v.* = @floatCast(try engine.scoring.component(n));
+        const filter: R.TenantVector = .{
+            .index = x.entry.native_vector_index orelse return error.Forbidden,
+            .vector = values,
+            .k = @intCast(@min(x.rule().limits.candidates, 4095, @max(@as(usize, 64), 4 * (q.offset + q.limit)))),
+        };
+        req.opts.relational_query.?.tenant_vector = filter;
+        digest = filter.digest();
+    }
+    if (x.filter) |f| try @import("../../http_server.zig").injectRowFilterIntoScanRequest(x.a, &req, f);
+    const source = x.server.table_reads orelse return error.ReadUnavailable;
+    const view = (try source.openRelationalRead(x.a, x.table.physical_name, req.from, req.to, req.opts, .read_index)) orelse return error.SqlStatementReadUnavailable;
+    defer view.deinit();
+    if (!std.meta.eql(view.text_filter_digest, @as(?[32]u8, digest))) return error.UnsupportedSqlExecution;
+    var sink = Sink{ .x = x };
+    var work: usize = 0;
+    while (true) {
+        try x.context.ensureActive();
+        var page = try view.next(x.server.owner_alloc, 256);
+        defer page.deinit();
+        work += 1;
+        if (work > 4096 or page.rows.len > 256) return error.SqlProgramLimitExceeded;
+        for (page.rows) |row| {
+            if (row.schema_version != x.table.schema_version) return error.PreparedGenerationChanged;
+            try sink.add(row.id);
+        }
+        if (page.after == null) break;
+    }
+    return sink.ids;
+}
 
 fn candidates(x: Access, stream: Stream, q: engine.Query, budget: *Budget) !engine.Terms {
     var sink = Sink{ .x = x };
@@ -275,12 +346,36 @@ pub fn query(x: Access, input: engine.Input, name: S, whole: bool) !S {
     const stream = try Stream.open(x);
     const state = stream.state.search orelse layout.State{ .generation = 0, .schema = x.table.schema_version };
     _ = x.server.tenant_search_activity.busy(stream.prefix, start, true);
-    const plan = if (q.query == null and q.filter_query == null)
+    var plan = if (q.query == null and q.filter_query == null)
         state.plan(x.table.schema_version, q.text != null, q.vector != null, q.indexed)
     else
         layout.Plan.scan;
     var budget: Budget = .{};
-    const ids: engine.Terms = if (plan != .scan) try candidates(x, stream, q, &budget) else .empty;
+    var ids: engine.Terms = .empty;
+    if (q.full_text != null) {
+        if (!state.complete or state.schema != x.table.schema_version) return error.VersionConflict;
+        ids = try native(x, q);
+        plan = .full_text;
+    } else if (plan != .scan) {
+        // A scoped HBC top K is sound only for a whole-tenant reader.
+        // Never fill K with forbidden rows and filter the shortlist later.
+        const hbc: ?engine.Terms = if (whole and q.vector != null and x.entry.native_vector_index != null)
+            native(x, q) catch |err| switch (err) {
+                error.IndexNotFound, error.IndexRebuilding, error.DenseSnapshotNeedsPrimary, error.UnsupportedSqlExecution, error.SqlStatementReadUnavailable, error.IncompletePublishedSnapshot => null,
+                else => return err,
+            }
+        else
+            null;
+        if (hbc) |hits| {
+            var unioned = Sink{ .x = x, .ids = hits };
+            if (q.text) |text| {
+                const lexical = try candidates(x, stream, .{ .text = text }, &budget);
+                for (lexical.keys()) |id| try unioned.add(id);
+            }
+            ids = unioned.ids;
+            plan = if (q.text != null) .hbc_hybrid else .hbc;
+        } else ids = try candidates(x, stream, q, &budget);
+    }
     const dense = if (whole and ids.count() >= 64 and state.documents <= 512 and ids.count() * 2 >= state.documents)
         try denseRows(x, ids)
     else

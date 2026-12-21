@@ -21014,6 +21014,11 @@ pub const IndexManager = struct {
             if (self.source.snapshot_native_only) return error.DenseSnapshotNeedsPrimary;
             return self.source.context.manager.lookupDenseDocKeyByVectorIdTxn(&self.source.read_txn.?, self.entry.config.name, vector_id);
         }
+        /// Document ownership proof only. Scoring still uses the exact
+        /// vector generation even in snapshot-native-only mode.
+        pub fn lookupScopedDocKey(self: *@This(), vector_id: u64) !?[]u8 {
+            return self.source.context.manager.lookupDenseDocKeyByVectorIdTxn(try self.documentReadTxn(), self.entry.config.name, vector_id);
+        }
     };
 
     /// One synchronous repair wave, not a corpus-sized cache. The caller owns

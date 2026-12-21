@@ -94,7 +94,7 @@ pub fn candidates(x: Access, query: engine.Query) !S {
         for (try list(x, stream, try posting(x, stream, term))) |key| {
             try x.key(key);
             try ids.put(x.a, key, {});
-            if (ids.count() > 16384) return error.SqlProgramLimitExceeded;
+            if (ids.count() > x.rule().limits.candidates) return error.SqlProgramLimitExceeded;
         }
     }
     const rows = try hydrate(x, ids.keys());

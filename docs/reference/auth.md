@@ -611,6 +611,19 @@ Omit `indexed` for exhaustive scoring within the scan limit.
 
 #### Adaptive tenant search
 
+An adaptive table may name `native_text_index` and `native_vector_index`.
+For example, with a primary-document full-text index configured, send
+`{"full_text":"label:apple","fields":["label"]}` to the table query
+route. The native text filter is unranked and cannot be combined with
+`text`, `vector`, `indexed`, `query` or `filter_query`. Complete the
+backfill first. A missing or lagging text index cannot answer this query.
+
+For approximate vector requests above the small-tenant threshold the
+planner can use a direct cosine HBC index on `embedding`. It requires a
+whole-tenant reader, an exact generation match and a verifiable key
+mapping. Plans are `hbc` or `hbc_hybrid`. Unavailable native capabilities
+can fall back to angular postings. Leave `indexed` off for exact scoring.
+
 After upgrading all serving nodes, set both `"search_index":true` and
 `"adaptive_search":true` on the document table. The first indexed write
 activates the new format for that tenant. Keep both options enabled from
@@ -626,7 +639,7 @@ exhaustive path and can fail at the scan limit.
 | --- | --- |
 | Text only, `indexed:true` | Use the tenant's normalized label postings. |
 | Text only, default | Use postings for a promoted tenant when all documents have labels. Otherwise scan. |
-| Vector or hybrid, `indexed:true` | Score exhaustively through 128 documents. Above that, rerank angular candidates and any text matches. |
+| Vector or hybrid, `indexed:true` | Score exhaustively through 128 documents. Above that, rerank HBC or angular candidates and any text matches. |
 | Vector or hybrid, default | Score exhaustively. |
 | Additional query or filter | Use the authorized scan. Omit `indexed`. |
 
@@ -820,6 +833,87 @@ grant. The first poll begins at the first durable sequence. Seed any
 earlier state separately. Returning an error leaves the page unacknowledged.
 Make processing idempotent, supervise the worker, and handle invalidations
 by refreshing your local view. Grant replacement starts a new checkpoint.
+
+### Tenant placement and limits
+
+Set this optional `placement` object inside `tenant_isolation`. Deploy it
+to metadata, data and ingress nodes. IDs are the tenant claim values
+before key encoding. Omitted tenants retain the normal defaults.
+
+```json
+{
+  "shared_slots": 32,
+  "overrides": [
+    {
+      "tenant_id": "store-7",
+      "indexes": "dedicated",
+      "limits": {
+        "concurrency": 6,
+        "reserved_slots": 2,
+        "maintenance_concurrency": 1,
+        "timeout_ms": 8000,
+        "scan_rows": 500000,
+        "memory_bytes": 67108864,
+        "spill_bytes": 0
+      }
+    },
+    {
+      "tenant_id": "archive",
+      "consensus_groups": "dedicated",
+      "node_ids": [11, 12, 13, 14]
+    }
+  ]
+}
+```
+
+* `shared_slots` sets an optional per-ingress shared request budget.
+  A tenant first uses its own `reserved_slots` and then borrows shared
+  capacity up to its concurrency cap. In this example the node admits up
+  to 32 shared requests plus two reserved for store-7. Unused reservations
+  stay available for their owner. Leave both options unset to retain the
+  existing per-tenant concurrency limits without an additional shared cap.
+* `indexes` controls posting lists on adaptive tables. The default
+  `adaptive` responds to size and search activity. `shared` keeps small
+  lists inline. `dedicated` segments each touched list, even if small.
+  Oversize lists always split. Changes are applied lazily on writes.
+* `consensus_groups` defaults to `shared`. Choose `dedicated` to protect
+  the two edges of this tenant's primary span on each table with
+  `tenant_keys`. A large tenant may span several groups. Choose
+  `coalesce` without node IDs to request size-safe merging at those edges.
+  Enable allocation, and enable online merges for QuePaxa demotion.
+  An active or pending row policy pins the owner set. If a requested
+  boundary is missing, the planner defers the change on that table.
+* `staging_table_ids` is an optional list beside `overrides`. Use it
+  to prepare unserved tenant-keyed destinations before installing policy.
+  Each physical ID must be unique and distinct from the grants table and
+  every entry in `tables`. The combined table limit is 4,096. A staging ID
+  grants no access. Verify the ranges, then publish policy and replace
+  the staging ID with a serving pin. Keep existing policies active
+  throughout a migration. See the [range transition design](../design/tenant-placement.md#range-transitions).
+* `node_ids` reserves an exclusive set of eligible data nodes for a
+  dedicated tenant. Each node can be reserved once. Keep sufficient
+  eligible nodes in both the shared and reserved pools. Transitions are
+  asynchronous. A configured target alone cannot guarantee exclusivity.
+* `limits` overrides local request concurrency and can cap maintenance,
+  request time, SQL scanned rows, working memory and spill. Zero disables
+  spill. Other limits must be positive. `result_bytes` caps document read
+  and retrieval payloads. `posting_bytes` caps logical posting growth per
+  table and tenant. Deletes and non-growing updates remain possible.
+* With `cluster_quota` configured, `cluster_concurrency` and
+  `requests_per_minute` can tighten its replicated ledger limits for
+  this tenant across all ingress nodes. Changes preserve active slots
+  and the current minute's count.
+* `candidates` caps unique posting candidates at up to 16,384.
+  `index_read_bytes` and `index_write_bytes` each allow up to 16 MiB of
+  adaptive index work per operation. `evidence_rows` and `evidence_bytes`
+  cap knowledge retrieval at up to 65,536 rows and 24 MiB of immutable
+  payloads. Exceeding a budget fails the operation without truncation.
+
+Up to 4,096 tenant overrides and 256 nodes per pool are supported.
+The optional `revision` is a 64-character lowercase hexadecimal string
+for rollout acknowledgement. See the
+[placement design](../design/tenant-placement.md) for transition checks
+and the limits of physical isolation.
 
 ### Exporting a tenant snapshot
 

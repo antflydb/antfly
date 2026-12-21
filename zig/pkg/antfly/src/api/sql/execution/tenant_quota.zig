@@ -37,8 +37,9 @@ pub const Lease = struct {
 
     pub fn acquire(a: A, server: *http.ApiHttpServer, identity: http.AuthenticatedIdentity, context: Context) !?Lease {
         const profile = server.tenantProfile() orelse return null;
-        const quota = profile.cluster_quota orelse return null;
+        if (profile.cluster_quota == null) return null;
         const tenant = try @import("../../../usermgr/mod.zig").row_policy_authority.tenantFromMetadata(a, identity.metadata_json) orelse return error.Forbidden;
+        const quota = profile.clusterQuota(tenant).?;
         return try reserve(a, server, profile.grants_table_id orelse return error.Forbidden, quota, tenant, context);
     }
 

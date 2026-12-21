@@ -150,6 +150,7 @@ pub fn Group(comptime Peer: type) type {
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
+        tenant_profile: ?@import("antfly_local_sources").common_config.TenantProfile = null,
         catalog_mutation_mutex: std.Io.Mutex = .init,
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
@@ -231,7 +232,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
-            return @import("quepaxa_initial_placement.zig").run(self, previous, backend);
+            return @import("quepaxa_initial_placement.zig").run(self, previous, backend, self.tenant_profile);
         }
 
         /// Reserve one plan per predecessor epoch. The receipt of a catalog

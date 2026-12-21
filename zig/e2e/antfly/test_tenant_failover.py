@@ -375,6 +375,7 @@ def _install_document_cluster(
     rows_per_tenant=1,
     storage_mode="document",
     shards=1,
+    staging_rule=None,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
@@ -403,6 +404,15 @@ def _install_document_cluster(
         _create_cluster_table_when_admitted(
             c, admin, "tenant_docs", {"num_shards": shards, "schema": schema}
         )
+        placement = None
+        if staging_rule is not None:
+            _create_cluster_table_when_admitted(
+                c, admin, "tenant_stage", {"num_shards": 1, "schema": schema}
+            )
+            placement = {
+                "staging_table_ids": [c.table_ids["tenant_stage"]],
+                "overrides": [staging_rule],
+            }
         if indexed_writes:
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_copy", {"num_shards": 1, "schema": schema}
@@ -429,6 +439,8 @@ def _install_document_cluster(
                 }
             for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
                 _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
+            if placement is not None:
+                _seed_cluster_docs_when_writable(c, admin, "tenant_stage", docs)
         pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"], column)
         if storage_mode == "relational":
             pin["native_sql_writes"] = True
@@ -536,11 +548,12 @@ def _install_document_cluster(
         tables,
         transaction_limits,
         max_concurrent_requests=1 if indexed_writes else 8,
+        placement=placement,
     )
 
 
 def _activate_tenant_tables(
-    c, tables, transaction_limits=None, *, max_concurrent_requests=8
+    c, tables, transaction_limits=None, *, max_concurrent_requests=8, placement=None
 ):
     config = json.loads(c.config_path.read_text())
     if isinstance(c, PgwireBackupCluster):
@@ -571,6 +584,8 @@ def _activate_tenant_tables(
                 table["sql_transactions"] = True
     if transaction_limits:
         config["tenant_isolation"]["transaction_limits"] = transaction_limits
+    if placement is not None:
+        config["tenant_isolation"]["placement"] = placement
     c.config_path.write_text(json.dumps(config))
     if isinstance(c, PgwireBackupCluster):
         for path in c.data_configs:
@@ -583,6 +598,82 @@ def _activate_tenant_tables(
             assert c.metadata_stable_leader_id(timeout_s=30)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
+
+
+def test_tenant_dedicated_range_round_trip(tenant_cluster):
+    """Split and merge a staging copy while the active policy pins its owners."""
+    cluster = tenant_cluster
+    config = json.loads(cluster.config_path.read_text())
+    config.update(
+        disable_shard_alloc=False,
+        max_shard_size_bytes=128 << 20,
+        min_shard_size_bytes=1,
+        max_shards_per_table=4,
+        shard_cooldown_millis=1000,
+        min_shard_merge_age_millis=0,
+    )
+    cluster.config_path.write_text(json.dumps(config))
+    rule = {"tenant_id": "t1", "consensus_groups": "dedicated"}
+    endpoints = _install_document_cluster(cluster, 3, documents=True, staging_rule=rule)
+
+    def converged(shards):
+        topology = cluster.fully_replicated_topology("tenant_stage", shard_count=shards)
+        if not topology:
+            return False
+        if shards == 3:
+            prefix = "t/" + _encode(b"t1")
+            for snapshot in cluster.last_metadata_snapshots:
+                assert any(
+                    int(r["table_id"]) == topology[0]
+                    and r["start_key"] == prefix + "/"
+                    and r["end_key"] == prefix + "0"
+                    for r in snapshot["ranges"]
+                )
+        return cluster.fully_replicated_topology("tenant_docs", shard_count=1)
+
+    def verify_rows(table):
+        for number, base in enumerate(endpoints):
+            tenant = f"t{number}"
+            response = requests.post(
+                base + f"/tables/{table}/query",
+                headers=_headers(tenant, table),
+                json={"fields": ["label"]},
+                timeout=20,
+            )
+            assert response.ok, response.status_code
+            hits = response.json()["responses"][0]["hits"]["hits"]
+            assert [r["_id"] for r in hits] == [_native_key(tenant, "a")]
+            assert hits[0]["_source"]["label"] == row_label(tenant, 0)
+
+    def verify(shards):
+        assert wait_until(lambda: converged(shards), timeout_s=180, interval_s=0.5)
+        verify_rows("tenant_docs")
+        for number, base in enumerate(endpoints):
+            tenant = f"t{number}"
+            denied = requests.post(
+                base + "/tables/tenant_stage/query",
+                headers=_headers(tenant, "tenant_stage"),
+                json={"fields": ["label"]},
+                timeout=20,
+            )
+            assert denied.status_code in (403, 404)
+
+    verify(3)
+    profile = json.loads(cluster.config_path.read_text())["tenant_isolation"]
+    profile["placement"]["overrides"][0]["consensus_groups"] = "coalesce"
+    _activate_tenant_tables(cluster, profile["tables"], placement=profile["placement"])
+    verify(1)
+
+    # Activate the prepared destination through ordinary owner publication.
+    # Check all three images after both splits and merges.
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        target = _install_tenant_policy(
+            cluster, admin, cluster.table_ids["tenant_stage"], "account", "tenant_stage"
+        )
+    target.update(tenant_column="account", document_api=True)
+    _activate_tenant_tables(cluster, [*profile["tables"], target])
+    verify_rows("tenant_stage")
 
 
 @pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)

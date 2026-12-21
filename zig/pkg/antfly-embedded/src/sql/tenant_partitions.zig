@@ -24,7 +24,7 @@ pub const exact_limit = 128;
 pub const max_candidates = 16384;
 pub const max_bytes = 16 << 20;
 pub const max_record = 2 << 20;
-pub const Plan = enum { scan, inverted, angular, hybrid };
+pub const Plan = enum { scan, inverted, angular, hybrid, full_text, hbc, hbc_hybrid };
 
 pub const State = struct {
     generation: u64,
@@ -190,14 +190,35 @@ fn pageKey(a: std.mem.Allocator, key: S, slot: usize) !S {
 // Promotion reads a single small inline list. Subsequent updates rewrite
 // only the changed buckets and their directory, never the entire posting.
 pub fn apply(io: anytype, key: S, state: *State, edits: []const Change) !void {
+    return applyWithLimits(io, key, state, edits, if (state.partitioned) 31 else inline_limit, 0);
+}
+
+// The lower watermark keeps a list at the promotion threshold from
+// oscillating. Fold only a bounded directory, before staging any writes.
+pub fn applyWithLimits(io: anytype, key: S, state: *State, edits: []const Change, promote_above: usize, fold_at: usize) !void {
     var dir = try loadDirectory(io, key, state.generation);
+    if (fold_at != 0) if (dir.pages) |pages| {
+        var count: usize = 0;
+        for (pages) |page| count += page.count;
+        if (count <= fold_at and count + edits.len <= promote_above) {
+            if (state.partitioned_lists == 0) return error.VersionConflict;
+            var entries: std.ArrayList(S) = .empty;
+            for (pages) |page| {
+                const address = try pageKey(io.a, key, page.bucket);
+                try entries.appendSlice(io.a, try loadPage(io, address, page));
+                try io.remove(address);
+            }
+            state.partitioned_lists -= 1;
+            dir = .{ .generation = state.generation, .entries = entries.items };
+        }
+    };
     var by_slot: [buckets]std.ArrayList(Change) = @splat(.empty);
     if (dir.pages == null) {
         var ids: Set = .empty;
         for (dir.entries) |id| try change(io.a, &ids, .{ .id = id, .insert = true });
         for (edits) |edit| try change(io.a, &ids, edit);
         if (ids.count() == 0) return io.remove(key);
-        if (ids.count() <= inline_limit and (!state.partitioned or ids.count() < 32)) {
+        if (ids.count() <= @min(inline_limit, promote_above)) {
             dir.entries = ids.keys();
             return io.write(key, try std.json.Stringify.valueAlloc(io.a, dir, .{}));
         }
@@ -305,4 +326,14 @@ test "tenant partition promotion touches a single bucket after splitting and det
     try apply(&io, "p", &state, edits[1..]);
     try std.testing.expectEqual(0, state.partitioned_lists);
     try std.testing.expectEqual(0, io.values.count());
+    edits[0].insert = true;
+    try applyWithLimits(&io, "p", &state, edits[0..1], 0, 0);
+    try std.testing.expectEqual(1, state.partitioned_lists);
+    edits[1].insert = true;
+    try applyWithLimits(&io, "p", &state, edits[1..2], inline_limit, 64);
+    try std.testing.expectEqual(0, state.partitioned_lists);
+    try std.testing.expectEqual(1, io.values.count());
+    io.ids.clearRetainingCapacity();
+    try collect(&io, "p", 1, &io);
+    try std.testing.expectEqual(2, io.ids.count());
 }

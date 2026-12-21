@@ -16,7 +16,7 @@
 //! Build a bounded, request-local projection from the owner-filtered range.
 //! This module has no storage handle and cannot hydrate an invisible ID.
 const std = @import("std");
-const scoring = @import("exact_search.zig");
+pub const scoring = @import("exact_search.zig");
 const retrieval = @import("tenant_retrieval.zig");
 const A = std.mem.Allocator;
 const Json = std.json.Value;
@@ -34,6 +34,7 @@ pub const Query = struct {
     indexed: bool = false,
     index_stats: bool = false,
     audit_recall: bool = false,
+    full_text: ?S = null,
     table: ?S = null,
     query: ?Json = null,
     filter_query: ?Json = null,
@@ -58,6 +59,10 @@ pub const Input = union(enum) {
             return .{ .search = req };
         }
         const q = std.json.parseFromSliceLeaky(Query, a, raw, .{}) catch return error.InvalidQueryRequest;
+        if (q.full_text) |native| {
+            if (native.len == 0 or native.len > 4096 or q.vector != null or q.text != null or q.indexed or
+                q.query != null or q.filter_query != null) return error.InvalidQueryRequest;
+        }
         if (q.indexed and (q.query != null or q.filter_query != null or (q.text == null and q.vector == null))) return error.InvalidQueryRequest;
         if (q.audit_recall and (!q.index_stats or !q.indexed or q.vector == null or q.offset != 0 or q.count or q.limit == 0)) return error.InvalidQueryRequest;
         if (q.table) |name| if (!eq(table, name)) return error.Forbidden;

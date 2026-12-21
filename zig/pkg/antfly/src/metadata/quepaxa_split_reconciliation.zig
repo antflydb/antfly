@@ -152,7 +152,7 @@ pub const Reconciler = struct {
 };
 
 pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler) !void {
-    if (planner.config.disable_shard_alloc or planner.config.max_shard_size_bytes == 0) return;
+    if (planner.config.disable_shard_alloc or !planner.config.hasRangeWork()) return;
     var cut: ?ReadCut = null;
     var snapshot = try catalog_http.captureAdminSnapshot(group, .{}, &cut);
     defer catalog_http.catalogSource(group).freeAdminSnapshot(&snapshot);
@@ -165,6 +165,7 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
     planner.setMedianKeyLookup(.{ .ptr = &lookup, .vtable = &.{ .fetch_median_key = @TypeOf(lookup).fetch } });
     defer planner.setMedianKeyLookup(null);
     var plan = try planner.computePlan(&manager, &.{}, &.{}, .{
+        .topology_guard = .init(group.store, cut.?.group),
         .tables = snapshot.tables,
         .ranges = snapshot.ranges,
         .placement_intents = snapshot.placement_intents,
@@ -175,7 +176,33 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
         .merge_transitions = snapshot.merge_transitions,
     });
     defer plan.deinit(planner.alloc);
-    if (plan.split_admissions.len == 0) return;
+    if (plan.split_admissions.len == 0) {
+        if (!group.allow_online_merge_admissions) return;
+        // Only admit a new demotion at this observed catalog cut. The
+        // online merge controller owns retries and all later phases.
+        for (plan.merge_upserts) |record| {
+            if (record.phase != .prepare or record.online != null) continue;
+            if ((try group.store.getTableTransitionFence(cut.?.group, record.table_contract.table_id)).active()) continue;
+            var arena = std.heap.ArenaAllocator.init(planner.alloc);
+            defer arena.deinit();
+            for ([_]u64{ record.donor_group_id, record.receiver_group_id }) |id| {
+                for (snapshot.placement_intents) |intent| {
+                    if (intent.record.group_id == id and intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving) break;
+                } else return;
+                const current = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, id, null, snapshot.placement_intents)) orelse return;
+                if (try group.store.getQuePaxaSuccessorPlan(planner.alloc, cut.?.group, id, current.source_epoch orelse 1)) |reserved| {
+                    reserved.deinit();
+                    return;
+                }
+            }
+            try group.ensureOnlineMergeReady();
+            const random: std.Random.IoSource = .{ .io = group.peer.io };
+            const committed = try group.publishWorkAfter(work, cut.?, random.interface().int(u128) | 1, .{ .upsert_merge_transition = record });
+            _ = try group.waitForApplied(committed);
+            return;
+        }
+        return;
+    }
     const admission = plan.split_admissions[0];
     var arena = std.heap.ArenaAllocator.init(planner.alloc);
     defer arena.deinit();

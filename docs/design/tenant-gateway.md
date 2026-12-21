@@ -7,6 +7,23 @@ grant. Route selection and the billing account remain separate from this
 tenant. The gateway strips inbound principal and service headers. Keep the
 assertion signing authority private to the intended deployment.
 
+## Placement
+
+The service translates its tier and pool inventory into the native
+[placement profile](tenant-placement.md). Use a stable ordering and exact
+integer IDs. Keep placement changes out of membership fingerprints. Include
+them in the rollout fence. The ingress and proxy must never accept a tier,
+node list, policy override or physical index name from a client.
+
+An operator can set `tenant_isolation.placement.revision` to a 64-character
+lowercase hex deployment revision. Each API server echoes its loaded value
+in `X-Antfly-Tenant-Placement` on operator status. The Go SDK exposes it as
+`TenantGatewayCapabilities.PlacementRevision`. A controller expecting a
+revision must reject missing, repeated or mismatched acknowledgements on
+any serving pod. Unconfigured deployments omit the header. This confirms
+intent only. Report physical convergence separately after inspecting the
+range map, replica rosters and pending transitions.
+
 ## Rollout
 
 1. Bootstrap the local operator on a private listener. Create the private

@@ -20,6 +20,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -33,11 +34,14 @@ import (
 )
 
 const TenantGatewayHeader = "X-Antfly-Tenant-Gateway"
+const TenantPlacementHeader = "X-Antfly-Tenant-Placement"
 const TenantPrincipalHeader = "X-Antfly-Trusted-Principal"
 
 // TenantGatewayCapabilities describes the active profile on a single ingress.
 // A controller must check every serving ingress after a rollout.
 type TenantGatewayCapabilities struct {
+	// PlacementRevision acknowledges loaded intent. Moving replicas may still be in progress.
+	PlacementRevision  string `json:"-"`
 	Version            int    `json:"version"`
 	GrantsTableID      uint64 `json:"grants_table_id"`
 	GrantEpoch         uint64 `json:"grant_epoch"`
@@ -58,6 +62,15 @@ func ParseTenantGatewayCapabilities(h http.Header) (TenantGatewayCapabilities, e
 		return TenantGatewayCapabilities{}, errors.New("unsupported tenant gateway contract")
 	}
 	var fields map[string]json.RawMessage
+	if revisions := h.Values(TenantPlacementHeader); len(revisions) != 0 {
+		if len(revisions) != 1 || len(revisions[0]) != 64 || strings.ToLower(revisions[0]) != revisions[0] {
+			return TenantGatewayCapabilities{}, errors.New("invalid tenant placement revision")
+		}
+		if _, err := hex.DecodeString(revisions[0]); err != nil {
+			return TenantGatewayCapabilities{}, errors.New("invalid tenant placement revision")
+		}
+		result.PlacementRevision = revisions[0]
+	}
 	if err := json.Unmarshal([]byte(values[0]), &fields); err != nil {
 		return TenantGatewayCapabilities{}, err
 	}

@@ -677,6 +677,13 @@ The server accepts no tenant-supplied executable or file path.
 
 ### Retrieval and indexes
 
+See [tenant placement](tenant-placement.md) for the coverage contract,
+work budgets, independent index preferences and optional primary range
+transitions. Tenant keys do not require a consensus group per customer.
+The published policy pins all physical owner descriptors. To introduce
+new group boundaries, prepare the layout on an unserved destination
+before publication. Moving replicas within a group preserves its identity.
+
 #### Shared relational storage
 
 SQL can use a shared relational index such as `(account, status, created_at)`
@@ -731,7 +738,9 @@ A bounded exact baseline is important for comparing candidate recall. A
 general persistent HBC or full-text index needs a matching generation of
 owner-visible postings at every shard, including after a split or rebuild.
 A stale index may omit an eligible row even when final hydration is correct.
-Keep general index routes closed until they can prove coverage at that cut.
+The typed document route can use an operator-selected native text filter
+or cosine HBC index when the owner can prove coverage at that cut. Every
+owner acknowledges the predicate. Keep general raw index routes closed.
 
 #### Checkpointed tenant postings
 
@@ -760,8 +769,10 @@ directory. The directory commits to the count, serialized length and
 SHA-256 digest of each nonempty bucket. Missing or inconsistent pages
 fail the query. The reader compares the stream version, sequence and
 digest again before delivery. A promotion is durable and lazy. Other lists
-move as they receive changes, without a stop-the-world copy. The physical
-units are private records in the shared store, with no new Raft groups.
+move as they receive changes, without a stop-the-world copy. Cold lists
+can fold back into inline storage under a lower watermark. The physical
+units are private records in the shared store. Primary range placement is
+an independent opt-in for Raft and QuePaxa.
 Removing the last entry deletes the page and any empty directory under
 the same head predicate. Deleting a document also removes its reverse
 record, including in a multi-table transaction.

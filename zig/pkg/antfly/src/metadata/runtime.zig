@@ -1370,6 +1370,7 @@ pub fn runFromIterator(
         const host = try catalog_runtime.Server.Host.open(alloc, catalog_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
         defer host.deinit();
         host.voter.catalog.allow_online_merge_admissions = cli.online_merge_enabled and profile.value.initial_placement_backend == .quepaxa;
+        host.voter.catalog.tenant_profile = if (cfg) |loaded| loaded.tenant_isolation else null;
         const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
         const restore = try Restore.open(alloc, &host.voter.catalog, resolved.replica_root_dir, api_cfg);
         defer restore.close();

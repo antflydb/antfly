@@ -1626,13 +1626,18 @@ pub const AntflyApiHandler = struct {
     fn serveTenantDocuments(self: *AntflyApiHandler, ctx: *httpx.Context, identity: *?AuthenticatedIdentity, route: tenant_docs.Route, body: []const u8) !httpx.Response {
         if (ctx.application_deadline_invalid or ctx.header("Idempotency-Key") != null) return jsonErrorResponse(ctx, 400, "invalid deadline or unsupported replay key");
         var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        if (identity.*) |caller| if (self.api_server.tenantProfile()) |profile| {
+            const tenant = try usermgr.row_policy_authority.tenantFromMetadata(ctx.allocator, caller.metadata_json) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
+            defer ctx.allocator.free(tenant);
+            if (profile.placement.forTenant(tenant).limits.memory_bytes) |n| budget.limit = @min(budget.limit, n);
+        };
         var region = std.heap.ArenaAllocator.init(budget.allocator());
         defer region.deinit();
         const context = if (route.maintenance() or route.op == .batch or route.op == .reindex or route.op == .changes or route.sqlWrite()) tableMutationContext(ctx, identity) else tableReadContext(ctx, identity);
         const result = tenant_docs.execute(region.allocator(), self.api_server, identity, context, route, ctx.request.uri.query orelse "", body) catch |err| {
             if (budget.exhausted) return jsonErrorResponse(ctx, 413, "tenant request exceeds memory budget");
             return switch (err) {
-                error.TenantOverloaded => jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
+                error.TenantOverloaded => jsonErrorResponse(ctx, 429, "tenant capacity unavailable"),
                 error.TransactionPrepareAbortedRowPolicyDenied, error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.InvalidTenantClaim, error.InvalidTenantPolicy, error.TableNotFound, error.UndefinedTable => jsonErrorResponse(ctx, 403, "tenant operation unavailable"),
                 error.CursorExpired, error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict, error.RowPolicyCatalogChanged, error.CatalogGenerationChanged => jsonErrorResponse(ctx, 409, "tenant state changed"),
                 error.InvalidQueryRequest, error.InvalidSqlParameters, error.SqlTypeMismatch, error.UnsupportedSqlExecution, error.UnsupportedSqlShape, error.UndefinedColumn, error.SqlStatementSnapshotRequired => jsonErrorResponse(ctx, 400, "invalid tenant operation"),
@@ -6640,6 +6645,7 @@ pub const AntflyApiHandler = struct {
                 .tenant_tools = profile.tenant_tools,
             }, .{});
             try ctx.setHeader("X-Antfly-Tenant-Gateway", capabilities);
+            if (profile.placement.revision) |revision| try ctx.setHeader("X-Antfly-Tenant-Placement", revision);
             try ctx.setHeader("Cache-Control", "no-store");
         }
         return ctx.openApiJson(public_status);
@@ -9510,6 +9516,9 @@ pub const AntflyApiHandler = struct {
                 const caller = self.adapter.identity.* orelse return error.Forbidden;
                 const tenant = try usermgr.row_policy_authority.tenantFromMetadata(a, caller.metadata_json) orelse return error.Forbidden;
                 if (self.result.?.output.native_rows != null) return error.InvalidSqlBackendResponse;
+                const limits = self.adapter.server.tenantProfile().?.placement.forTenant(tenant).limits;
+                if (limits.memory_bytes) |n| index_budget.limit = @min(index_budget.limit, n);
+                if (!self.indexed and self.result.?.output.rows.len > limits.evidence_rows) return error.SqlProgramLimitExceeded;
                 const response = if (self.indexed)
                     @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows, &knowledge, caller.credential_principal) catch |err| {
                         if (index_budget.exhausted) return error.SqlProgramLimitExceeded;
@@ -9518,6 +9527,7 @@ pub const AntflyApiHandler = struct {
                 else
                     try tenant_retrieval.searchActive(a, request, tenant, grant.?.audience_id, grant.?.withdrawn, self.result.?.output.rows, self.adapter.context);
                 const encoded = try std.json.Stringify.valueAlloc(a, response, .{ .emit_null_optional_fields = false });
+                if (limits.result_bytes) |n| if (encoded.len > n) return error.SqlProgramLimitExceeded;
                 const processed = try sql_runtime.Result.singleText(std.heap.page_allocator, "SELECT", "retrieval", encoded);
                 self.result.?.deinit();
                 self.result = processed;
@@ -10128,6 +10138,7 @@ pub const AntflyApiHandler = struct {
             if (!identity.?.is_internal_service) return ctx.status(403).text("internal service authority required");
         } else if (try self.authorizeRequest(ctx, &identity)) |response| return response;
         var tenant_lease: ?ApiHttpServer.TenantLease = null;
+        var tenant_limits: ApiHttpServer.TenantLimits = .{};
         defer if (tenant_lease) |lease| lease.release();
         if (!owner_mode and self.api_server.tenantTraffic(identity)) {
             const caller = identity orelse return unauthorizedResponse(ctx);
@@ -10136,7 +10147,10 @@ pub const AntflyApiHandler = struct {
             if ((caller.live_user_manager == null and caller.gateway_policy == null) or caller.tenant_session.len == 0 or
                 mode != .statement or ctx.header("X-Antfly-SQL-Settlement") != null)
                 return jsonErrorResponse(ctx, 403, "tenant operation unavailable");
-            tenant_lease = self.api_server.tenant_admission.acquire(self.api_server.owner_alloc, tenant, self.api_server.tenantProfile().?.max_concurrent_requests) catch |err| switch (err) {
+            const profile = self.api_server.tenantProfile().?;
+            tenant_limits = profile.placement.forTenant(tenant).limits;
+            if (tenant_limits.timeout_ms) |ms| @import("../request_deadline.zig").tighten(ctx, ms);
+            tenant_lease = self.api_server.tenant_admission.acquireRequest(self.api_server.owner_alloc, tenant, profile) catch |err| switch (err) {
                 error.TenantOverloaded => return jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
                 else => return err,
             };
@@ -10296,7 +10310,9 @@ pub const AntflyApiHandler = struct {
             var compiled = sql_compiler.compile(preparation_alloc, request.statement.?, .{}) catch return jsonErrorResponse(ctx, 400, "invalid tenant statement");
             defer compiled.deinit();
             const plan = dml.plan(parsed.arena.allocator(), &compiled, request.parameters orelse &.{}) catch |err| return jsonErrorResponse(ctx, if (err == error.Forbidden) 403 else 400, "unsupported tenant mutation");
-            return self.serveTenantDocuments(ctx, &identity, plan.route, plan.body);
+            var route = plan.route;
+            route.admission = &tenant_lease;
+            return self.serveTenantDocuments(ctx, &identity, route, plan.body);
         }
         const docs = tenant_retrieval.document_search;
         const reindex = std.mem.eql(u8, request.statement orelse "", "INDEX TENANT DOCUMENTS $1 ON $2");
@@ -10371,7 +10387,8 @@ pub const AntflyApiHandler = struct {
             } else if (try self.admitCompletion(ctx)) |response| return response;
         }
 
-        const execution_limits = sqlExecutionLimits(ctx) catch return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL execution budget" });
+        var execution_limits = sqlExecutionLimits(ctx) catch return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL execution budget" });
+        tenant_limits.tighten(&execution_limits);
         const read_requirements = request.read_requirements orelse @import("antfly_local_sources").sql_read_requirements.Requirements{};
         read_requirements.validate(.sql) catch |err| return ctx.status(if (err == error.UnsupportedReadVisibility) @as(u16, 501) else @as(u16, 400)).json(sql_wire.SQLDiagnostic{ .code = if (err == error.UnsupportedReadVisibility) "0A000" else "22023", .message = "invalid or unsupported SQL read requirements" });
         if (mode == .prepare and request.read_requirements != null) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "read requirements belong to execution, not preparation" });

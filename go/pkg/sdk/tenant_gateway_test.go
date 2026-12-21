@@ -89,10 +89,16 @@ func TestTenantGatewayDiscovery(t *testing.T) {
 	}
 	raw, _ := json.Marshal(TenantGatewayCapabilities{Version: 1, GrantsTableID: math.MaxUint64, GrantEpoch: 42})
 	h.Set(TenantGatewayHeader, string(raw))
+	h.Set(TenantPlacementHeader, strings.Repeat("a", 64))
 	got, err := ParseTenantGatewayCapabilities(h)
-	if err != nil || got.GrantsTableID != math.MaxUint64 || got.GrantEpoch != 42 {
+	if err != nil || got.GrantsTableID != math.MaxUint64 || got.GrantEpoch != 42 || got.PlacementRevision != strings.Repeat("a", 64) {
 		t.Fatal(got, err)
 	}
+	h.Add(TenantPlacementHeader, strings.Repeat("b", 64))
+	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
+		t.Fatal("accepted ambiguous placement revision")
+	}
+	h.Del(TenantPlacementHeader)
 	h.Add(TenantGatewayHeader, string(raw))
 	if _, err := ParseTenantGatewayCapabilities(h); err == nil {
 		t.Fatal("accepted ambiguous profile")

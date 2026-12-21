@@ -1,0 +1,70 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
+	"testing"
+)
+
+func TestCheckTenantPlacement(t *testing.T) {
+	fixture := func() oapi.ClusterDataStatus {
+		d := oapi.ClusterDataStatus{}
+		for _, r := range []oapi.ClusterDataRangeStatus{
+			{GroupId: 2, TableId: 7, StartKey: "t/YQ/key", EndKey: "t/YQ0"},
+			{GroupId: 1, TableId: 7, StartKey: "t/YQ/", EndKey: "t/YQ/key"},
+		} {
+			r.State = "healthy"
+			r.VoterCount = 2
+			r.LeaderDataId = 10
+			d.Ranges = append(d.Ranges, r)
+			d.Groups = append(d.Groups, oapi.ClusterDataGroupStatus{GroupId: r.GroupId, LeaderKnown: true, LeaderDataId: 10, VoterCount: 2, VoterCountKnown: true, HealthyVoterReports: 2})
+			for _, id := range []uint64{1, 2} {
+				d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: r.GroupId, NodeId: id, DataId: id * 10, PeerNodeIds: []uint64{1, 2}})
+			}
+		}
+		return d
+	}
+	check := func(d oapi.ClusterDataStatus) error {
+		return CheckTenantPlacement(d, "a", map[uint64]uint32{7: 2}, []uint64{1, 2, 3})
+	}
+	if err := check(fixture()); err != nil {
+		t.Fatal(err)
+	}
+	for name, edit := range map[string]func(*oapi.ClusterDataStatus){
+		"gap":             func(d *oapi.ClusterDataStatus) { d.Ranges[0].StartKey += "z" },
+		"overlap":         func(d *oapi.ClusterDataStatus) { d.Ranges[1].EndKey += "z" },
+		"unbounded":       func(d *oapi.ClusterDataStatus) { d.Ranges[0].EndKey = "" },
+		"missing proof":   func(d *oapi.ClusterDataStatus) { d.Groups = d.Groups[:1] },
+		"repair":          func(d *oapi.ClusterDataStatus) { d.Groups[0].JointConsensus = true },
+		"move":            func(d *oapi.ClusterDataStatus) { d.Groups[0].TransitionPending = true },
+		"stale roster":    func(d *oapi.ClusterDataStatus) { d.Replicas[0].PeerNodeIds[1] = 3 },
+		"duplicate store": func(d *oapi.ClusterDataStatus) { d.Replicas[1].DataId = 10 },
+		"missing voter":   func(d *oapi.ClusterDataStatus) { d.Replicas = d.Replicas[1:] },
+		"foreign pool":    func(d *oapi.ClusterDataStatus) { d.Replicas[0].NodeId = 4 },
+		"reserved node in use": func(d *oapi.ClusterDataStatus) {
+			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 99, NodeId: 3})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := fixture()
+			edit(&d)
+			if check(d) == nil {
+				t.Fatal("accepted partial placement")
+			}
+		})
+	}
+}

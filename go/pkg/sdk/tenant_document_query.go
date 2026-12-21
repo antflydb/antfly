@@ -29,6 +29,8 @@ import (
 // approximate vector or hybrid candidates. IndexStats requires full tenant
 // visibility. AuditRecall compares the returned page with exhaustive top K.
 type TenantDocumentQuery struct {
+	// FullText runs the configured native text predicate, without ranking.
+	FullText    string    `json:"full_text,omitempty"`
 	Text        string    `json:"text,omitempty"`
 	Vector      []float32 `json:"vector,omitempty"`
 	Indexed     bool      `json:"indexed,omitempty"`
@@ -77,6 +79,8 @@ type TenantDocumentResult struct {
 // An incomplete index can select an exhaustive scan within the server limits.
 func (c *AntflyClient) QueryTenantDocuments(ctx context.Context, table string, q TenantDocumentQuery) (*TenantDocumentResult, error) {
 	if !tenantIdentifier.MatchString(table) || !utf8.ValidString(q.Text) || len(q.Text) > 4096 ||
+		!utf8.ValidString(q.FullText) || len(q.FullText) > 4096 ||
+		q.FullText != "" && (q.Text != "" || len(q.Vector) != 0 || q.Indexed) ||
 		len(q.Fields) > 128 || q.Limit < 0 || q.Limit > 1000 || q.Offset < 0 || q.Offset > 4096 ||
 		len(q.Vector) > 16384 || (q.Indexed && (q.Text == "" && len(q.Vector) == 0 || len(q.Vector) > 1024)) {
 		return nil, errors.New("invalid tenant document query")
