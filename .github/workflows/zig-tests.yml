@@ -435,6 +435,8 @@ jobs:
             scripts/bench/test_embedded_volume_recovery.py \
             scripts/bench/directory_primary_encryption.py \
             scripts/test_key_dependency.py \
+            scripts/collect_raft_snapshot_inventory.py \
+            scripts/test_collect_raft_snapshot_inventory.py \
             scripts/verify_retained_backup_keys.py \
             scripts/test_verify_retained_backup_keys.py \
             scripts/verify_key_retirement_evidence.py \
@@ -2327,6 +2329,7 @@ jobs:
           scripts/test_sdk_packages.py
           scripts/test_transport.py
           scripts/test_verify_artifact_recovery.py
+          scripts/test_collect_raft_snapshot_inventory.py
           scripts/test_verify_retained_backup_keys.py
           scripts/test_verify_key_retirement_evidence.py
           scripts/test_verify_gcs_retirement.py

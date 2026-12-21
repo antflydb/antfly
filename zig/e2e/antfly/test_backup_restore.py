@@ -5498,6 +5498,59 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
     audit()
 
 
+def _raft_roster_applied(snapshot, expected):
+    """Serving placements can precede removal of the old voter from Raft."""
+    reports = {
+        (store["store_id"], status["group_id"]): status
+        for store in snapshot["stores"]
+        for status in store.get("group_statuses", ())
+    }
+    for group, voters in expected.items():
+        fingerprint = hashlib.sha256(
+            b"antfly-raft-voter-set-v1\0"
+            + struct.pack(f">{len(voters) + 1}Q", len(voters), *sorted(voters))
+        ).digest()
+        for voter in voters:
+            report = reports.get((voter, group))
+            if (
+                not report
+                or not report.get("local_voter")
+                or not report.get("voter_set_known")
+            ):
+                return False
+            value = report["voter_set_fingerprint"]
+            if (
+                report["joint_consensus"]
+                or report["transition_pending"]
+                or report["voter_count"] != len(voters)
+                or report["raft_applied_index"] < report["raft_membership_index"]
+                or (value.encode() if isinstance(value, str) else bytes(value))
+                != fingerprint
+            ):
+                return False
+    return True
+
+
+def _rotate_transfer_ring(work, transfer):
+    """Publish a dual-read ring for live donors and a successor-only ring for recipients."""
+    ring = json.loads(transfer.read_text())
+    replacement = {"id": "next-transfer", "key": secrets.token_hex(32)}
+    assert all(key["id"] != replacement["id"] for key in ring["keys"])
+    ring["keys"].append(replacement)
+    ring["active"] = replacement["id"]
+
+    def publish(path, contents):
+        staged = path.with_suffix(".pending")
+        staged.touch(mode=0o600, exist_ok=False)
+        staged.write_text(json.dumps(contents))
+        staged.replace(path)
+
+    recipient = work / "recipient-transfer.json"
+    publish(recipient, {"active": replacement["id"], "keys": [replacement]})
+    publish(transfer, ring)
+    return recipient
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
 @pytest.mark.parametrize("shards", [1, 2])
@@ -5524,6 +5577,8 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
         ids = {}
         for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"):
             ids[role] = f"old-{role}" if rotate else "test"
+            if transfer and role == "DATA_SNAPSHOT":
+                ids[role] = "initial-transfer"
             ring = work / f"{role}.json"
             ring.touch(mode=0o600)
             ring.write_text(
@@ -5639,6 +5694,14 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                 cluster, table, initial | fresh, consistency="read_index"
             )
             check_local(after, initial | fresh)
+
+            def replacement_applied():
+                snapshots = _all_metadata_snapshots(cluster)
+                return snapshots and all(
+                    _raft_roster_applied(snap, expected) for snap in snapshots
+                )
+
+            assert wait_until(replacement_applied, timeout_s=60), cluster.debug_logs()
             # Force the replacement to participate in quorum. One survivor
             # alone cannot recover the new roster or admit a fresh append.
             for node in after:
@@ -5700,7 +5763,38 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     majority = after - {recipient}
                 cluster.stop_data_node(recipient)
                 previous_payloads = snapshots_for(recipient)
-                missed_cut = published()
+
+                # Preserve a pre-rotation cut independently of live compaction.
+                # The donor ring changes atomically while the quorum is online.
+                def pin_published_cut():
+                    paths = {
+                        (node, path.name): path
+                        for node in majority
+                        for path in snapshots_for(node)
+                    }
+                    if not paths:
+                        return None
+                    source_id = max(paths, key=lambda pair: int(pair[1].split("-")[1]))
+                    source = paths[source_id]
+                    retained_dir = source.parent / "retained"
+                    retained_dir.mkdir(exist_ok=True)
+                    retained = retained_dir / f"{secrets.token_hex(32)}.snap"
+                    try:
+                        retained.hardlink_to(source)
+                    except FileNotFoundError:
+                        # Live compaction published a newer cut between listing
+                        # and linking. Re-enumerate instead of guessing its name.
+                        return None
+                    return set(paths), source_id[0], retained
+
+                pinned = wait_until(pin_published_cut, timeout_s=30, interval_s=0.2)
+                assert pinned, cluster.debug_logs()
+                missed_cut, donor, retained = pinned
+                original_transfer = work / "original-transfer.json"
+                original_transfer.hardlink_to(rings["DATA_SNAPSHOT"])
+                successor = _rotate_transfer_ring(work, rings["DATA_SNAPSHOT"])
+                transfer_setting = "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING"
+                scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
                 for i in range(28):
                     batch = documents(f"missed-{i}")
                     _insert_docs(cluster, table, batch)
@@ -5754,6 +5848,9 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                 # Reconcile old local voter status only after the incoming
                 # majority has committed independently of the failed process.
                 for node in after - majority:
+                    if transfer:
+                        assert node == recipient
+                        cluster.process_env[transfer_setting] = str(successor)
                     cluster._start_data_node(nodes[node])
                 check_local(after, initial | fresh | tail)
                 if transfer:
@@ -5772,13 +5869,88 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                             payload,
                             owner,
                             rings["WAL"],
-                            transfer=rings["DATA_SNAPSHOT"],
-                            scope=cluster.process_env[
-                                "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"
-                            ],
+                            transfer=successor,
+                            scope=scope,
+                        )
+                        _raft_snapshot_command(
+                            binary,
+                            payload,
+                            owner,
+                            rings["WAL"],
+                            transfer=original_transfer,
+                            scope=scope,
+                            reject=True,
                         )
                     cluster._start_data_node(nodes[recipient])
                     check_local(after, initial | fresh | tail)
+                    # Finalizing shutdown can reclaim the outgoing group.
+                    # Pin every voter disk while that voter is still offline.
+                    for node in after:
+                        cluster.stop_data_node(node)
+                    replica = cluster.root / f"data-{donor}-replicas"
+                    identity = (replica / "root_identity.checkpoint").read_bytes()
+                    ((_, owner),) = _raft_wal_directories(
+                        replica, donor, groups, identity
+                    )
+                    _raft_snapshot_command(
+                        binary,
+                        retained,
+                        owner,
+                        rings["WAL"],
+                        transfer=original_transfer,
+                        scope=scope,
+                    )
+                    _raft_snapshot_command(
+                        binary,
+                        retained,
+                        owner,
+                        rings["WAL"],
+                        transfer=successor,
+                        scope=scope,
+                        reject=True,
+                    )
+                    # One fleet decision must include the removed voter too.
+                    voters = []
+                    historical = {retained}
+                    wal_dependencies = set()
+                    for node in sorted(nodes):
+                        replica = cluster.root / f"data-{node}-replicas"
+                        identity = (replica / "root_identity.checkpoint").read_bytes()
+                        ((wal, owner),) = _raft_wal_directories(
+                            replica, node, groups, identity
+                        )
+                        voters.append((wal, owner))
+                        cuts = set((wal.parent.parent / "snapshots").rglob("*.snap"))
+                        wal_dependencies.update(cuts | {wal / "directory.key"})
+                        if node == outgoing:
+                            historical.update(cuts)
+                        elif node == recipient:
+                            assert cuts - previous_payloads
+                            historical.update(cuts & previous_payloads)
+                        else:
+                            historical.update(
+                                p for p in cuts if (node, p.name) in missed_cut
+                            )
+                    _audit_snapshot_keys(
+                        binary,
+                        voters,
+                        rings["WAL"],
+                        rings["WAL"],
+                        retained,
+                        rings["DATA_SNAPSHOT"],
+                        scope,
+                        old_paths=wal_dependencies,
+                        historical_paths=historical,
+                    )
+                    # No active process retains the historical ring in memory.
+                    cluster.process_env[transfer_setting] = str(successor)
+                    for node in after:
+                        cluster._start_data_node(nodes[node])
+                    check_local(after, initial | fresh | tail)
+                    post = documents("successor")
+                    _insert_docs(cluster, table, post)
+                    check_local(after, initial | fresh | tail | post)
+                    tail.update(post)
                 if rotate:
                     # Keep the old disk offline throughout rollover and audit.
                     monkeypatch.syspath_prepend(str(REPO_ROOT / "bench" / "consensus"))
@@ -5905,6 +6077,9 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     for node in after:
                         cluster._start_data_node(nodes[node])
                     check_local(after, rows)
+                if transfer:
+                    # The retired voter still owns historical material.
+                    cluster.process_env[transfer_setting] = str(rings["DATA_SNAPSHOT"])
                 cluster._start_data_node(nodes[outgoing])
                 finalize_shutdown()
                 assert wait_until(lambda: roster() == expected, timeout_s=60), (
@@ -6004,8 +6179,7 @@ def _raft_snapshot_frames(path):
 
 def _audit_snapshot_keys(
     binary,
-    wal,
-    owner,
+    voters,
     old,
     new,
     reference,
@@ -6013,32 +6187,29 @@ def _audit_snapshot_keys(
     scope,
     *,
     old_paths,
-    rotated=False,
+    historical_paths=None,
 ):
-    root = wal.parent.parent
-    copies = []
-    paths = [wal / "directory.key", *sorted((root / "snapshots").rglob("*.snap"))]
-    for path in paths:
-        with path.open("rb") as payload:
-            sha256 = hashlib.file_digest(payload, "sha256").hexdigest()
-        copy = {
-            "ref": str(path.relative_to(root)),
-            "path": str(path),
-            "owner": owner,
-            "sha256": sha256,
-            "recovery_profile": "old" if path in old_paths else "new",
-            "format": "directory_key",
-        }
-        if path.suffix == ".snap":
-            with path.open("rb") as payload:
-                payload.seek(16)
-                copy.update(
-                    format="raft_snapshot",
-                    transfer_scope=scope,
-                    index=int.from_bytes(payload.read(8), "little"),
-                    term=int.from_bytes(payload.read(8), "little"),
-                )
-        copies.append(copy)
+    roots = [wal.parent.parent for wal, _ in voters]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/collect_raft_snapshot_inventory.py",
+            *(
+                arg
+                for wal, owner in voters
+                for arg in ("--voter", wal.parent.parent, owner, scope)
+            ),
+        ],
+        capture_output=True,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+    copies = json.loads(result.stdout)["copies"]
+    refs = {Path(row["path"]): row["ref"] for row in copies}
+    assert len(refs) == len(copies)
+    for row in copies:
+        row["recovery_profile"] = "old" if Path(row["path"]) in old_paths else "new"
     inventory = new.parent / "snapshot-inventory.json"
     profiles = new.parent / "snapshot-profiles.json"
     profiles.write_text(
@@ -6057,8 +6228,7 @@ def _audit_snapshot_keys(
                 binary,
                 "--keyring-profiles",
                 profiles,
-                "--directory-envelope-root",
-                root,
+                *(arg for root in roots for arg in ("--directory-envelope-root", root)),
                 "--require-key-descriptors",
                 "--snapshot-transfer-keyring",
                 transfer,
@@ -6076,38 +6246,52 @@ def _audit_snapshot_keys(
         assert result.returncode == expected, (result.stderr, result.stdout)
         return json.loads(result.stdout)
 
-    if len(old_paths) == 1:
+    if reference is not None and reference in old_paths:
         incomplete = audit([c for c in copies if c["path"] != str(reference)], 2)
-        assert incomplete["directory_envelope_coverage"][0]["status"] == "unverified"
+        assert any(
+            row["status"] == "unverified"
+            for row in incomplete["directory_envelope_coverage"]
+        )
     expected = 1 if old_paths else 0
     report = audit(copies, expected)
-    assert report["directory_envelope_coverage"][0]["status"] == "verified"
+    assert {
+        Path(row["path"]): row["status"]
+        for row in report["directory_envelope_coverage"]
+    } == dict.fromkeys(roots, "verified")
     required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
-    assert required == {str(path.relative_to(root)) for path in old_paths}
+    assert required == {refs[path] for path in old_paths}
 
-    _check_snapshot_fleet(inventory, root, report, scope, "test", expected)
+    _check_snapshot_fleet(inventory, roots, report, scope, "test", expected)
 
     # Audit the WAL and snapshot frames independently after rewrapping.
     algorithms = ("aes256-gcm",)
-    envelope = copies[0]
     segments = []
-    for path in sorted((wal / "wal").glob("*.log")):
-        with path.open("rb") as payload:
-            digest = hashlib.file_digest(payload, "sha256").hexdigest()
-        segments.append(
-            {
-                **envelope,
-                "format": "directory_wal_segment",
-                "ref": str(path.relative_to(root)),
-                "path": str(path),
-                "sha256": digest,
-                "lane": "main",
-                "segment": int(path.stem),
-                "envelope": envelope["path"],
-                "envelope_sha256": envelope["sha256"],
-            }
-        )
-    assert segments, wal
+    for envelope in copies:
+        if envelope["format"] != "directory_key":
+            continue
+        wal = Path(envelope["path"]).parent
+        logs = sorted((wal / "wal").glob("*.log"))
+        assert logs, wal
+        for path in logs:
+            with path.open("rb") as payload:
+                digest = hashlib.file_digest(payload, "sha256").hexdigest()
+            segments.append(
+                {
+                    **envelope,
+                    "format": "directory_wal_segment",
+                    "ref": f"{envelope['ref']}/wal/{path.name}",
+                    "path": str(path),
+                    "sha256": digest,
+                    "lane": "main",
+                    "segment": int(path.stem),
+                    "envelope": envelope["path"],
+                    "envelope_sha256": envelope["sha256"],
+                }
+            )
+    segment_envelopes = {
+        segment["ref"]: segment["envelope_sha256"] for segment in segments
+    }
+    assert len(segment_envelopes) == len(segments)
     cipher_report = audit(copies + segments, 1, None, ciphers=algorithms)
     for row in cipher_report["copies"]:
         assert row["status"] == "uses_retiring_archive_cipher", row
@@ -6118,7 +6302,7 @@ def _audit_snapshot_keys(
             assert row["cipher_scope_complete"] is False
         elif row["format"] == "directory_wal_segment":
             assert "cipher_scope_complete" not in row
-            assert row["envelope_sha256"] == envelope["sha256"]
+            assert row["envelope_sha256"] == segment_envelopes[row["ref"]]
             counts = row["wal_cipher_counts"]
             required_suites.update(suite for suite, count in counts.items() if count)
         else:
@@ -6137,13 +6321,16 @@ def _audit_snapshot_keys(
         assert required_suites == {"aes256-gcm"}
         assert row["matched_archive_ciphers"] == sorted(required_suites)
 
-    # After rollover only the retained cut should depend on the old
-    # transfer key. Both cuts now use the replacement WAL key.
+    # The WAL wrapper and transfer keys can rotate independently.
+    # Use the cuts observed before rollover to predict the exact dependencies.
     snapshots = {c["ref"] for c in copies if c["format"] == "raft_snapshot"}
     assert snapshots
-    historical = {str(reference.relative_to(root))} if reference is not None else set()
-    if not rotated:
-        historical = snapshots
+    historical = (
+        snapshots
+        if historical_paths is None
+        else {refs[path] for path in historical_paths}
+    )
+    assert historical <= snapshots
     for key_id, dependencies in (
         ("initial-transfer", historical),
         ("next-transfer", snapshots - historical),
@@ -6152,10 +6339,10 @@ def _audit_snapshot_keys(
         report = audit(copies, expected, key_id)
         required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
         assert required == dependencies
-        _check_snapshot_fleet(inventory, root, report, scope, key_id, expected)
+        _check_snapshot_fleet(inventory, roots, report, scope, key_id, expected)
 
 
-def _check_snapshot_fleet(inventory, root, report, scope, retiring, expected):
+def _check_snapshot_fleet(inventory, roots, report, scope, retiring, expected):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
     audit_file = inventory.parent / "snapshot-audit.json"
@@ -6178,7 +6365,7 @@ def _check_snapshot_fleet(inventory, root, report, scope, retiring, expected):
                         "raft_snapshot_transfer_scopes": [scope],
                         "scope": {
                             "repository_roots": [],
-                            "directory_envelope_roots": [str(root)],
+                            "directory_envelope_roots": list(map(str, roots)),
                         },
                         "inventory": inventory.name,
                         "inventory_sha256": hashlib.sha256(
@@ -6498,8 +6685,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 audit = partial(
                     _audit_snapshot_keys,
                     binary,
-                    wal,
-                    owner,
+                    [(wal, owner)],
                     old,
                     new,
                     reference,
@@ -6542,22 +6728,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
 
             # Keep historical keys on donors for older cuts. Returning voters
             # receive only the replacement, so an old transfer cannot pass.
-            ring = json.loads(transfer.read_text())
-            replacement = {"id": "next-transfer", "key": secrets.token_hex(32)}
-            ring["keys"].append(replacement)
-            ring["active"] = replacement["id"]
-
-            def publish_ring(path, contents):
-                staged = path.with_suffix(".pending")
-                staged.touch(mode=0o600, exist_ok=False)
-                staged.write_text(json.dumps(contents))
-                staged.replace(path)
-
-            publish_ring(transfer, ring)
-            recipient = work / "recipient-transfer.json"
-            publish_ring(
-                recipient, {"active": replacement["id"], "keys": [replacement]}
-            )
+            recipient = _rotate_transfer_ring(work, transfer)
             with monkeypatch.context() as keys:
                 keys.setitem(cluster.process_env, setting, str(new))
                 keys.setitem(cluster.process_env, transfer_setting, str(recipient))
@@ -6585,30 +6756,28 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     )
                     _audit_snapshot_keys(
                         binary,
-                        wal,
-                        owner,
+                        [(wal, owner)],
                         old,
                         new,
                         references[i],
                         transfer,
                         scope,
                         old_paths=set(),
-                        rotated=True,
+                        historical_paths={references[i]},
                     )
                     # Expire only the hard link created by this drill. Recheck
                     # every remaining copy with the replacement key alone.
                     references[i].unlink()
                     _audit_snapshot_keys(
                         binary,
-                        wal,
-                        owner,
+                        [(wal, owner)],
                         old,
                         new,
                         None,
                         recipient,
                         scope,
                         old_paths=set(),
-                        rotated=True,
+                        historical_paths=set(),
                     )
                 cluster.restart_crashed_nodes(metadata=False, indices=laggards)
                 _assert_group_local_rows(cluster, topology, docs, voters=laggards)

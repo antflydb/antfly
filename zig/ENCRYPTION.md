@@ -10467,6 +10467,24 @@ transfer. The drill verifies the new snapshot with both the WAL and
 transfer keys, reopens the recipient and checks its rows before allowing
 the outgoing node to reconcile.
 
+Stripped ReleaseFast CLI `825e11933b23` passed the expanded one-shard
+outage drill on encrypted APFS. Serving placement intents can appear
+while Raft still requires four voters. The drill now waits for every
+surviving voter to report the three-member fingerprint, applied membership
+index and completed transition before restarting a two-voter majority.
+
+With the outgoing voter offline, the test pinned a checkpoint under
+`snapshots/retained` and changed the active transfer key on the running
+majority. The lagging voter received only the successor key. The new
+snapshot authenticated with the successor and rejected the predecessor.
+The retained link required the predecessor. Before finalizing removal,
+the test stopped the other voters and reconciled all four WAL roots and
+their snapshot paths in one fleet audit. Omitting the retained link
+failed coverage. The three active voters then reopened with only the
+successor transfer key and accepted a write. The historical key was
+still needed for the retained copy and remained available for recovery
+of the outgoing voter.
+
 Local inventory and mounted snapshot verification share the enrollment
 rules in [recovery evidence](../scripts/recovery/evidence.py). A
 `wal.protection` marker in an independently wrapped session, projection,
@@ -10547,6 +10565,31 @@ Pass the voter directory or a covering ancestor to
 `--directory-envelope-root`. Include the WAL's `directory.key` in the
 same inventory. The audit checks each filename separately, including
 retained links. The default check covers the outer envelope alone.
+
+Use [collect_raft_snapshot_inventory.py](../scripts/collect_raft_snapshot_inventory.py)
+with Python 3.11 or later on a stopped voter or immutable volume copy.
+Supply the physical `group-<group>/node-<node>` directory, independently
+recorded WAL owner and deployment transfer scope. Repeat `--voter` and
+`--directory-envelope-root` for each disk, including a removed voter
+before its group is reclaimed. Keep the inventory outside these roots.
+
+```sh
+python3.12 scripts/collect_raft_snapshot_inventory.py \
+  --voter "$node_root" "$owner" "$scope" > "$inventory" &&
+python3.12 scripts/verify_retained_backup_keys.py "$inventory" \
+  --antfly "$ANTFLY_BINARY" --require-key-descriptors \
+  --directory-envelope-root "$node_root" --directory-keyring "$wal_ring" \
+  --snapshot-transfer-keyring "$transfer_ring" --retiring-key "$old_transfer_id"
+```
+
+The collector hashes a hard-linked generation once and lists every path.
+It checks the snapshot header against the active filename, reads the cut
+from the header for retained links and rechecks all roots after collection.
+The resulting inventory is a candidate. Compare it with the intended roster
+and retained cuts, then pin it independently for fleet reconciliation. Only
+the verifier authenticates each envelope and nested transfer. This covers
+the supplied WAL envelopes and snapshots. It cannot discover an omitted
+volume, prove WAL segment cipher coverage or authorize key deletion alone.
 
 For transfer-key retirement, pin the original deployment scope and
 supply a recovery keyring containing the historical transfer keys.

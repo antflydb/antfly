@@ -1000,6 +1000,44 @@ def test_cluster_delete_waits_for_visibility_after_committed_response(
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"local_voter": False},
+        {"voter_set_known": False},
+        {"joint_consensus": True},
+        {"transition_pending": True},
+        {"raft_applied_index": 6},
+        {"voter_count": 4},
+        {"voter_set_fingerprint": [0] * 32},
+    ],
+)
+def test_cold_restart_requires_applied_replacement_membership(change):
+    expected = {17: {101, 102, 104}}
+    report = dict(
+        group_id=17,
+        local_voter=True,
+        voter_set_known=True,
+        joint_consensus=False,
+        transition_pending=False,
+        raft_applied_index=8,
+        raft_membership_index=7,
+        voter_count=3,
+        voter_set_fingerprint=list(
+            bytes.fromhex(
+                "c95ccb1ae75c96f28e30de53be8cf686c644067e6b8e476edba56c8a2089420b"
+            )
+        ),
+    )
+    stores = [
+        {"store_id": node, "group_statuses": [dict(report)]} for node in (101, 102, 104)
+    ]
+    assert backups._raft_roster_applied({"stores": stores}, expected)
+    assert not backups._raft_roster_applied({"stores": stores[:2]}, expected)
+    stores[-1]["group_statuses"][0].update(change)
+    assert not backups._raft_roster_applied({"stores": stores}, expected)
+
+
 def _replicated_cluster_snapshot(table_id=7, groups=(71, 72, 73)):
     return {
         "tables": [{"table_id": table_id, "name": "docs"}],
