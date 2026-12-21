@@ -829,65 +829,10 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
             opts.frozen_directory_key = keys.frozen;
         }
     }
-    const population = local.storage_db_relational_population_contract;
     const stage = local.storage_db_restore_staging_contract;
     const adapter = @import("../../storage/server_db_adapter.zig");
-    var input: population.Binding = .{
-        .transaction_rows = .{ .image = .frozen, .transaction = @splat(1), .generation_nonce = @splat(2), .source_rows = 0, .rows = 0, .content = population.contentStart() },
-        .capture_id = @splat(3),
-        .definition = @splat(4),
-        .source_definition = @splat(4),
-        .target_schema = @splat(5),
-        .principal_instance = @splat(6),
-        .catalog_revision = 1,
-        .write_version = ns.table_id,
-        .partition = ns.shard_id,
-    };
-    var scope: stage.Scope = .{
-        .plan_id = @splat(7),
-        .plan_digest = @splat(8),
-        .source_artifact_digest = try input.digest(),
-        .source_namespace = .{ .table_id = 0 },
-        .target_namespace = ns,
-        .target_schema_digest = input.target_schema,
-        .population = input,
-        .catalog_intent_digest = @splat(17),
-    };
-    const initial = try population.Cursor.init(input);
-    const historical_cursor = try initial.seal(initial.completion());
-    const historical: stage.Progress = .{
-        .scope = scope,
-        .phase = .validated,
-        .source_generation_proofs_complete = true,
-        .population = historical_cursor,
-        .logical_digest = historical_cursor.chain,
-        .artifacts_complete = true,
-        .rows_complete = true,
-    };
-    const binding = try frozen.Binding.fromProgress(historical);
-    const archive_path = try frozen.importPathAlloc(scratch, primary_path, binding.scope);
-    {
-        var archive_options = opts;
-        if (mode == .managed or mode == .portable) archive_options.primary_backend.lsm.directory_key = transfer.source.?.frozen;
-        var archive = try DB.open(a, archive_path, archive_options);
-        defer archive.close();
-        try archive.core.store.put(stage.key, try historical.encode(scratch));
-        try archive.core.store.put("snapshot-transfer-fixture", "historical");
-        var flushed = try archive.pinTransferablePrimarySnapshot();
-        flushed.primary.deinit();
-        @import("antfly_local_sources").storage_db_range_state.freeRange(flushed.alloc, flushed.byte_range);
-    }
-    input.transaction_rows.?.image = .current;
-    scope.source_artifact_digest = try input.digest();
-    scope.population = input;
-    scope.frozen_base = binding;
-    const live_initial = try population.Cursor.init(input);
-    const live_cursor = try live_initial.seal(live_initial.completion());
-    var live = historical;
-    live.scope = scope;
-    live.phase = .published;
-    live.population = live_cursor;
-    live.logical_digest = live_cursor.chain;
+    const live = try @import("../../storage/frozen_transfer_fixture.zig").prepare(scratch, primary_path, ns, opts);
+    const binding = live.scope.frozen_base.?;
 
     var source = try DB.open(a, primary_path, opts);
     defer source.close();

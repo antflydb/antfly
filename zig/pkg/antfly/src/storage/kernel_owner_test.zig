@@ -4378,56 +4378,11 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     defer donor.deinit();
     var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
     write.deinit();
-    var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_projection, .context = donor_context.handle }, null, transfer);
-    defer source.deinit();
-    const barrier = try @import("../data/raft_batch.zig").encodeProtocolBarrier(a, "docs", @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version);
-    defer a.free(barrier);
-    const log = try @import("../replication/application.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = barrier }});
-    defer a.free(log);
-    try source.applyBatch(8181, 7, log);
-    var pinned = (try source.prepareSnapshot(8181, 7)) orelse return error.TestExpectedEqual;
-    defer pinned.deinit();
-    var capture = try donor.captureNativeRaftSnapshot(8181, 7);
-    defer capture.deinit();
-    try pinned.attachNative(capture.handle.?);
-    capture.handle = null;
-    var artifact = try pinned.materializeFile(a);
-    defer artifact.deinit(a);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, artifact.path, a, .limited(artifact.size + 1));
-    defer a.free(bytes);
-
+    try @import("quepaxa_enrollment_fixture.zig").install(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring);
     var target_context: client.Context = .{};
     try target_context.ensure();
     defer target_context.deinit();
     try client.Context.configureTableDirectoryKeys(target_context.handle, destination, disk_keyring);
-    var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle, .native_source_delegate = true }, disk_keyring, transfer);
-    defer target.deinit();
-    var request: abi.QuePaxaEnrollmentPrepareRequest = .{
-        .snapshot = .{ .path = .fromSlice(target_path), .table_name = .fromSlice("docs"), .group_id = 8181, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181, .encoded_snapshot = .fromSlice(bytes), .projection_store = target.handle, .expected_applied_index = 7 },
-        .context = target_context.handle,
-        .witness = .fromSlice(artifact.application_manifest),
-        .committed_term = 1,
-    };
-    var rejected: ?*anyopaque = null;
-    try std.testing.expect(abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &rejected) != .ok);
-    try std.testing.expect(rejected == null);
-    try std.testing.expect((try target.latestBatch(8181)) == null);
-    request.committed_term = 2;
-    request.range_end = .fromSlice("stale-bound");
-    try std.testing.expect(abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &rejected) != .ok);
-    try std.testing.expect(rejected == null);
-    try std.testing.expect((try target.latestBatch(8181)) == null);
-    request.range_end = .{};
-    {
-        var snapshot = try client.Snapshot.prepareQuePaxaEnrollment(request);
-        defer snapshot.deinit();
-        try snapshot.promote();
-        try std.testing.expect(!(try snapshot.publishPrepared()));
-        try snapshot.commit();
-    }
-    const journal_key = try std.fs.path.join(scratch, &.{ target_path, "change_journal", "directory.key" });
-    try std.Io.Dir.cwd().access(io, journal_key, .{});
-    try tmp.dir.access(io, "destination/group-8181/table-directory-key.enrolled", .{});
     var recipient = table;
     recipient.context = target_context.handle;
     recipient.path = .fromSlice(target_path);
@@ -4436,7 +4391,6 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "protected fixture") != null);
-    try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
 }
 
 test "opaque data raft apply owner preserves batch snapshot and placement lifecycle" {

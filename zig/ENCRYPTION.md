@@ -11301,8 +11301,20 @@ reaches its replay target, the refresh worker can sample the installed
 root through the storage owner within its DB open budget. Promotion still
 requires the document watermark. The test checks the new roster across
 metadata replicas, verifies the encrypted archive and restarts a quorum
-including the incoming voter. QuePaxa recovery of frozen rows remains
-unqualified.
+including the incoming voter.
+
+The [QuePaxa enrollment test](pkg/antfly/src/storage/kernel_owner_handoff_reopen_test.zig)
+starts with a native checkpoint containing paired current and historical
+values. It checks the committed term and range before publication, opens
+the installed pair after closing the donor and recipient contexts, and
+checks that the primary, historical image and journal each reject the
+other two directory owners. The compiled storage interface distinguishes
+an invalid snapshot from a range mismatch. Rebuild providers and consumers
+together for runtime failure ABI 96.
+
+This fixture exercises physical enrollment. Creating frozen rows with
+QuePaxa pgwire transactions and recovering them across a live QuePaxa
+membership change remain unqualified.
 
 The first test opens two serializable transactions before the import.
 Both read the original frozen values after publication. The read-only

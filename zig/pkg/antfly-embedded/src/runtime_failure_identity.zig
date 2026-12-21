@@ -1165,6 +1165,8 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_managed_apply_identity, .err = error.InvalidManagedApplyIdentity },
     .{ .status = .lsm_directory_key_missing, .err = error.LsmDirectoryKeyMissing },
     .{ .status = .invalid_standalone_native_owner, .err = error.InvalidStandaloneNativeOwner },
+    .{ .status = .invalid_snapshot, .err = error.InvalidSnapshot },
+    .{ .status = .snapshot_range_mismatch, .err = error.SnapshotRangeMismatch },
     .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
@@ -1707,7 +1709,7 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 95), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 96), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
@@ -1731,8 +1733,18 @@ test "storage owner lease admission retains its independent stable identity" {
 test "encrypted restore cancellation survives the metadata owner boundary" {
     const err = error.RestoreJobFenced;
     const value = statusFromError(err);
-    try std.testing.expectEqual(@as(u32, 1166), @backingInt(value));
+    try std.testing.expectEqual(@as(u32, 1170), @backingInt(value));
     try std.testing.expectError(err, statusToError(value));
+}
+
+test "snapshot rejection identities survive the storage owner boundary" {
+    inline for (.{ error.InvalidSnapshot, error.SnapshotRangeMismatch }, 1182..) |err, code| {
+        const value = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, code), @backingInt(value));
+        try std.testing.expectError(err, statusToError(value));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
+        try validateFailureEnvelope(value, &failure, abi.abi_version);
+    }
 }
 
 test "unsupported graph node filter survives the storage boundary" {
