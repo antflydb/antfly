@@ -1,10 +1,16 @@
 # Background publication and stale ownership
 
-Source review of the Zig distributed server at `cc8dd214be`, after the main merge. Line references below refer to that revision. Paths without a prefix start in [zig/pkg/antfly/src](../../pkg/antfly/src). This inventory follows the normal server dispatchers down to the mutation boundary. It describes code paths and existing tests. No tests were run for this review.
+Source review of the Zig distributed server at `cc8dd214be`, after the main merge. Line references below refer to that revision. Paths without a prefix start in [zig/pkg/antfly/src](../../pkg/antfly/src). This inventory follows the normal server dispatchers down to the mutation boundary. It describes code paths and existing tests. The original review used source inspection. The tables below record that baseline, including gaps addressed in the subsequent fixes.
 
 **The release gate is open.** A worker can pass a leadership check, pause, and resume after A → B → A. Even the original node must lose permission to publish the old result. Compare the original group, incarnation, owner and term or assignment generation at acceptance. A new token acquired for an old result doesn't prove continuous ownership.
 
 For some protocols any helper may finish a durable intent. In those cases a conditional transition can be safe if the intent and all its inputs remain valid, retries are harmless and no separate external effect escapes. This requires a different test. Replaying the same step must converge, while a replaced intent must reject it. A successful comparison of a table revision alone does not establish worker ownership.
+
+## Status through `41bea2df42`
+
+The follow-up sections track fixes for logical publication and subscription recovery, privacy, CDC, changefeed pressure and expiry, and relational page preparation. For each producer, distinguish the local publication check from any effect accepted by another group or an external service.
+
+Ten distributed server cases passed in a stripped Debug build. Both Raft and QuePaxa rejected an unconfirmed pressure report at the current revision, released real history pressure and preserved feed expiry across metadata owner loss in the [changefeed suite](../../e2e/antfly/test_changefeed_cluster.py). Both also recovered private temporary relations after an owner crash and completed a single close across catalog owner loss in the [catalog suite](../../e2e/antfly/test_system_catalog.py). These cases cover failover and observation validation. They do not exercise every delayed worker after a second transfer back to the original owner.
 
 ## Enforcement shared by multiple workers
 
