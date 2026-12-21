@@ -1679,6 +1679,7 @@ pub const PlanCompute = struct {
 
     fn requirePredicted(self: *PlanCompute, comptime op: Op, stored: *const Wrapper(op).Arguments, result: ?CT) !CT {
         return result orelse {
+            std.debug.print("DEBUG-DIVERGE requirePredicted op={s}\n", .{@tagName(op)});
             self.outcomes.put(self.allocator, Wrapper(op).shapeKey(stored), .mixed) catch {};
             return error.PlanDiverged;
         };
@@ -3067,13 +3068,17 @@ fn Wrapper(comptime op: Op) type {
             // answered `true` when it deferred, so a backend decline here
             // would be a lost write: the forward diverges instead.
             if (comptime class == .effect and Payload(R) == bool) {
-                if (!result) return error.PlanDiverged;
+                if (!result) {
+                    std.debug.print("DEBUG-DIVERGE exec-effect-bool op={s}\n", .{name});
+                    return error.PlanDiverged;
+                }
                 return;
             }
             if (comptime Payload(R) == void or class == .effect) return;
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
+                std.debug.print("DEBUG-DIVERGE exec-optional-null op={s}\n", .{name});
                 self.outcomes.put(self.allocator, shapeKey(stored), .mixed) catch {};
                 return error.PlanDiverged;
             } else result;
