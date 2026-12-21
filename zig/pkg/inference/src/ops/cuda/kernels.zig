@@ -11475,10 +11475,19 @@ pub const KernelModule = struct {
             }
         }
         try ctx.makeCurrent();
+        // The `lib/tile` paged-causal description already covers head_dim 256
+        // (the `.d256` entry) with a broader eligibility window than the
+        // Triton-generated `paged_causal_prefill_f16_d256` kernel below (no
+        // chunk-alignment or kv_seq_len<=4096 restriction). Try it first for
+        // the automatic m32 route too (LightOnOCR-3 vision and Qwen3VL
+        // prefill); fall back to the Triton kernel only when the tile
+        // description declines. An explicit `.mma` profile keeps pinning the
+        // hand-written MMA/Triton families it names, unchanged.
+        if ((launch_kind == .prefill_mma_m32 or launch_kind == .prefill_mma) and prefill_profile == .automatic and
+            try self.launchPagedCausalTiles(ctx, r))
+            return .{ .kind = .prefill_paged_tiles, .splitk_online_fallback = splitk_online_fallback };
         if (launch_kind == .prefill_mma_m32 and try self.launchTiledCausalPrefill(ctx, r, &arguments))
             return .{ .kind = .prefill_paged_f16_d256, .splitk_online_fallback = splitk_online_fallback };
-        if (launch_kind == .prefill_mma and prefill_profile == .automatic and try self.launchPagedCausalTiles(ctx, r))
-            return .{ .kind = .prefill_paged_tiles, .splitk_online_fallback = splitk_online_fallback };
         if ((r.format == 0 or r.format == 2) and
             r.base_key_row_bytes == r.key_row_bytes and
             fastGqaDecodeEligible(r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim, r.mask_len, r.bias_mode))
