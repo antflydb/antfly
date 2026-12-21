@@ -14750,12 +14750,23 @@ fn splitVectorSetKmeansImpl(self: anytype, vectors: *const vec.Set, ids: []const
     for (assignments) |a| {
         if (a == 0) g1_count += 1;
     }
-    const g2_count = count - g1_count;
+    return finishPartition(self.alloc, ids, assignments, g1_count, left_centroid, right_centroid);
+}
 
-    const out_g1 = try self.alloc.alloc(u64, g1_count);
-    errdefer self.alloc.free(out_g1);
-    const out_g2 = try self.alloc.alloc(u64, g2_count);
-    errdefer self.alloc.free(out_g2);
+// Both splitters know the exact sizes. Keep centroid ownership with
+// the caller until both result buffers have been allocated.
+fn finishPartition(
+    alloc: Allocator,
+    ids: []const u64,
+    assignments: []const u64,
+    left_count: usize,
+    left_centroid: []f32,
+    right_centroid: []f32,
+) !SplitResult {
+    const out_g1 = try alloc.alloc(u64, left_count);
+    errdefer alloc.free(out_g1);
+    const out_g2 = try alloc.alloc(u64, ids.len - left_count);
+    errdefer alloc.free(out_g2);
 
     var left_pos: usize = 0;
     var right_pos: usize = 0;
@@ -14775,6 +14786,33 @@ fn splitVectorSetKmeansImpl(self: anytype, vectors: *const vec.Set, ids: []const
         .c2 = right_centroid,
         .g2 = out_g2,
     };
+}
+
+test "Hilbert directory split releases both groups on allocation failure" {
+    const Check = struct {
+        alloc: Allocator,
+        config: struct { dims: u32 = 2, metric: vec.DistanceMetric = .cosine } = .{},
+        hilbert: vec.Hilbert,
+
+        fn getHilbert(self: *@This()) !*vec.Hilbert {
+            return &self.hilbert;
+        }
+
+        fn run(a: Allocator) !void {
+            var index = @This(){ .alloc = a, .hilbert = try vec.Hilbert.init(a, 2) };
+            defer index.hilbert.deinit();
+            var matrix = [_]f32{ 1, 0, 0, 0, -1, 0 };
+            const split = try splitVectorSetHilbert(&index, &.{ .dims = 2, .count = 3, .data = &matrix }, &.{ 1, 2, 3 });
+            defer a.free(split.c1);
+            defer a.free(split.c2);
+            defer a.free(split.g1);
+            defer a.free(split.g2);
+            try std.testing.expectEqual(@as(usize, 1), split.g1.len);
+            try std.testing.expectEqual(@as(usize, 2), split.g2.len);
+            try std.testing.expectEqual(@as(u64, 6), split.g1[0] + split.g2[0] + split.g2[1]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn splitVectorSetHilbert(
@@ -14832,22 +14870,7 @@ fn splitVectorSetHilbert(
         _ = vec.normalize(right_centroid);
     }
 
-    var g1 = std.ArrayListUnmanaged(u64).empty;
-    var g2 = std.ArrayListUnmanaged(u64).empty;
-    for (assignments, 0..) |a, i| {
-        if (a == 0) {
-            try g1.append(self.alloc, ids[i]);
-        } else {
-            try g2.append(self.alloc, ids[i]);
-        }
-    }
-
-    return .{
-        .c1 = left_centroid,
-        .g1 = try g1.toOwnedSlice(self.alloc),
-        .c2 = right_centroid,
-        .g2 = try g2.toOwnedSlice(self.alloc),
-    };
+    return finishPartition(self.alloc, ids, assignments, split_point, left_centroid, right_centroid);
 }
 
 fn assignPartitions(
