@@ -234,6 +234,7 @@ func TestTenantLargeRestore(t *testing.T) {
 			t.Fatal("lost restore progress", progress.Rows, tenantProbeOutcome(err))
 		}
 		if args[0] == "large-checkpoint" {
+			t.Logf("phase=%s committed_rows=%d log_head=%d", args[0], progress.Rows, progress.Head)
 			return
 		}
 		start := time.Now()
@@ -262,6 +263,8 @@ func TestTenantLargeRestore(t *testing.T) {
 		if err != nil || rows != total || !bytes.Equal(expected.Sum(nil), actual.Sum(nil)) {
 			t.Fatal("restored row mismatch", rows, tenantProbeOutcome(err))
 		}
+		t.Logf("phase=%s committed_rows=%d log_head=%d", args[0], progress.Rows, progress.Head)
+		t.Logf("phase=%s readback_rows=%d", args[0], rows)
 		t.Logf("verified %d destination rows elapsed=%s", rows, time.Since(start))
 		return
 	}

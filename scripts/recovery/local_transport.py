@@ -288,6 +288,15 @@ TENANT_PHASES = (
     "resume",
     "verify",
 )
+# This drill writes 64 rows per frame. Its final frame contains one row.
+# Require the observed durable position after each separate voter restart,
+# then a matching readback count from the destination export.
+TENANT_EXPECTED = {
+    phase: {"verified_source_pin": 1} for phase in TENANT_PHASES if phase != "export"
+}
+for _voter in range(1, 4):
+    TENANT_EXPECTED[f"checkpoint_{_voter}"].update(committed_rows=4096, log_head=64)
+TENANT_EXPECTED["verify"].update(committed_rows=8193, log_head=129, readback_rows=8193)
 TENANT_METRICS = {
     f"tenant_{phase}_{field}": (phase, field)
     for phase in TENANT_PHASES
@@ -296,9 +305,8 @@ TENANT_METRICS = {
         "peak_rss_bytes",
         "allocated_bytes",
         "gc_cycles",
-        "verified_source_pin",
+        *TENANT_EXPECTED.get(phase, {}),
     )
-    if phase != "export" or field != "verified_source_pin"
 }
 
 
@@ -314,13 +322,15 @@ def recovery_timings(case, name):
                 or key in measurements
             ):
                 raise ValueError(f"misplaced or repeated tenant measurement: {key}")
+            phase, field = TENANT_METRICS[key]
+            expected = TENANT_EXPECTED.get(phase, {}).get(field)
             raw = prop.get("value", "")
             if (
                 not raw.isascii()
                 or not raw.isdecimal()
                 or len(raw) > 20
                 or (int(raw) == 0 and not key.endswith("_gc_cycles"))
-                or (key.endswith("_verified_source_pin") and raw != "1")
+                or (expected is not None and raw != str(expected))
             ):
                 raise ValueError(f"invalid tenant measurement: {key}")
             measurements[key] = int(raw)

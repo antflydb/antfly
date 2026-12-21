@@ -53,16 +53,16 @@ def results(path, names, *, volume=False):
             properties = case.find("properties")
             if properties is None:
                 properties = ET.SubElement(case, "properties")
-            for key in local.TENANT_METRICS:
+            for key, (phase, field) in local.TENANT_METRICS.items():
                 ET.SubElement(
                     properties,
                     "property",
                     name=key,
-                    value="0"
-                    if key.endswith("gc_cycles")
-                    else "1"
-                    if key.endswith("verified_source_pin")
-                    else "1234",
+                    value=str(
+                        local.TENANT_EXPECTED.get(phase, {}).get(
+                            field, 0 if field == "gc_cycles" else 1234
+                        )
+                    ),
                 )
         if name == local.CUTOVER_CASE:
             properties = ET.SubElement(case, "properties")
@@ -408,6 +408,20 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 allocated_bytes=1234,
                 gc_cycles=0,
                 **({} if phase == "export" else {"verified_source_pin": 1}),
+                **(
+                    {"committed_rows": 4096, "log_head": 64}
+                    if phase.startswith("checkpoint_")
+                    else {}
+                ),
+                **(
+                    {
+                        "committed_rows": 8193,
+                        "log_head": 129,
+                        "readback_rows": 8193,
+                    }
+                    if phase == "verify"
+                    else {}
+                ),
             )
             for phase in (
                 "export",
@@ -543,6 +557,32 @@ def test_tenant_checkpoint_requires_pin(tmp_path, bad):
         node.set("name", "unrelated")
     else:
         node.set("value", bad)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize(
+    "field,wrong",
+    [
+        ("checkpoint_1_committed_rows", "4032"),
+        ("checkpoint_2_log_head", "63"),
+        ("checkpoint_3_committed_rows", "8193"),
+        ("verify_committed_rows", "8192"),
+        ("verify_log_head", "128"),
+        ("verify_readback_rows", "8192"),
+        ("verify_readback_rows", None),
+    ],
+)
+def test_tenant_restore_requires_complete_readback(tmp_path, field, wrong):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.TENANT_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    node = suite.find(f".//property[@name='tenant_{field}']")
+    if wrong is None:
+        node.set("name", "unrelated")
+    else:
+        node.set("value", wrong)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="tenant measurement"):
         local.verify_results(path, matrix, require_volume=True)

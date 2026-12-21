@@ -11341,9 +11341,8 @@ the tenant unavailable response after the cluster acknowledged both the
 first page and the first checkpoint read. Four requests reached the
 injected file interruption at 128 confirmed rows (initial read, one
 write, two reads). Resume and repeat each confirmed 138 rows.
-The 8,193-row timings below predate this bounded read retry. They do not
-measure a speedup from it. A checkpoint that remains unchanged cannot
-establish whether a coordinator will commit or abort.
+A checkpoint that remains unchanged cannot establish whether a
+coordinator will commit or abort.
 
 Only an explicit tenant operation unavailable response allows another
 restore attempt. The probe checks durable progress first and stops after
@@ -11384,6 +11383,36 @@ A 64-row run restored all 8,193 rows but exhausted the shared deadline
 during readback. Separate verification now checks the final checkpoint and
 row digest without sharing the restore process or its time budget.
 
+With bounded checkpoint reads, the installed stripped ReleaseFast CLI
+`825e11933b23` and Go probe `edce4ffa1263` completed the large APFS drill
+in 2,247.49 s including setup. The source exported 34,359,815 bytes.
+The [report verifier](../scripts/recovery/local_transport.py) accepted
+all six source pin checks and required the observed row count and log
+head after each restart. The final readback count comes from an independent
+destination export whose ordered digest matched the original documents.
+
+| Phase | Elapsed including process startup | Peak SDK RSS | Committed rows / log head |
+|---|---:|---:|---:|
+| Export and sync | 87.26 s | 27.08 MiB | — |
+| Interrupt at 4,096 rows | 222.34 s | 32.23 MiB | — |
+| After voter 1 restart | 9.26 s | 25.02 MiB | 4,096 / 64 |
+| After voter 2 restart | 4.80 s | 29.45 MiB | 4,096 / 64 |
+| After voter 3 restart | 0.16 s | 29.55 MiB | 4,096 / 64 |
+| Resume | 1,464.38 s | 29.08 MiB | — |
+| Read back 8,193 rows | 58.13 s | 31.19 MiB | 8,193 / 129 |
+
+One interruption attempt and three resume attempts returned unavailable.
+An earlier run passed all three checkpoint checks but timed out during
+resume at 6,080 rows. Three setup attempts could not confirm a source
+batch and another stopped at policy creation on a temporary SQL read
+failure. The fixture now confirms visibility through all three data
+endpoints and checks the final source row through SQL before submitting
+policy DDL. Each destination phase checks the elected metadata leader
+and the original table and shard identities with three healthy voter
+reports. These changes and variable transaction availability prevent
+attributing the timing difference to SDK retries alone.
+
+The following measurements predate bounded checkpoint reads.
 The installed stripped ReleaseFast CLI `825e11933b23` with Go probe
 `b1fd9280247b` passed both pinned APFS cases on arm64 macOS. The
 incremental case took 78.28 s. The large case took 3,870.29 s including
@@ -11431,7 +11460,7 @@ The stripped Debug CLI `9b2a7ea5beb7` passed the incremental case.
 Two large Debug runs stopped without progress at 1,216 and 1,344 rows.
 Earlier packaged attempts failed to confirm source setup or encountered
 intent conflicts during preparation with shorter observation windows.
-The final fixture uses 64-row source batches, refreshes the reported
+The current fixture uses 32-row source batches, refreshes the reported
 leader for each batch and emits counts of selected transaction errors.
 The pinned Debug drill with CLI `d3207fca2848` and probe `52dd0336c1d7`
 verified the source digest but timed out during the first write phase.

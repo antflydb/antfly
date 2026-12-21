@@ -1726,6 +1726,8 @@ _TENANT_MEASUREMENT = re.compile(
     r"\s*tenant_large_restore_test\.go:\d+: (?:"
     r"phase=large-(?:export|interrupt|resume|checkpoint|verify) "
     r"(?:peak_rss_bytes=(?:\d+|unavailable)|allocated_bytes=\d+ gc_cycles=\d+|verified_source_pin=1)"
+    r"|phase=large-(?:checkpoint|verify) committed_rows=[0-9]+ log_head=[0-9]+"
+    r"|phase=large-verify readback_rows=[0-9]+"
     r"|(?:export including sync bytes=\d+|verify and restore first \d+ rows"
     r"|reverify and restore remaining \d+ rows|verified \d+ destination rows) elapsed=[\d.hmsµun]+"
     r"|destination unavailable after \d+ rows, restarting readback"
@@ -1834,8 +1836,15 @@ def test_tenant_restore_progress_redaction(monkeypatch, capsys):
     public.append(
         "tenant_large_restore_test.go:170: phase=large-resume verified_source_pin=1"
     )
+    public.extend(
+        [
+            "tenant_large_restore_test.go:234: phase=large-checkpoint committed_rows=4096 log_head=64",
+            "tenant_large_restore_test.go:266: phase=large-verify readback_rows=8193",
+        ]
+    )
     private = [
         "private",
+        "tenant_large_restore_test.go:234: phase=large-checkpoint committed_rows=4096 log_head=64 last=private",
         prefix + "write attempt=2 rows=4160 outcome=private",
         prefix + events[0] + " private",
         prefix + "observed attempt=2 stalls=private confirmed=4160",
@@ -2895,10 +2904,21 @@ def _check_large_tenant_restore(cluster, archive, properties):
         )
         assert topology, c.debug_logs()
         (group,) = topology[1]
-        # Match the archive page size and refresh the reported leader for
-        # each new batch. Never redirect or replay an uncertain write.
-        batch_size = 64
+        # Keep source Raft proposals near 128 KiB. Archive frames and
+        # restore transactions still contain up to 64 rows. Refresh the
+        # reported leader before each batch and never replay an uncertain write.
+        batch_size = 32
         for start in range(0, 8192, batch_size):
+            if start and start % 1024 == 0:
+                assert (
+                    wait_until(
+                        lambda: c.fully_replicated_topology(
+                            "tenant_docs", shard_count=1
+                        ),
+                        timeout_s=90,
+                    )
+                    == topology
+                )
             leader = int(c.wait_for_group_leader(group)["leader_store_id"])
             endpoint = c.data_api_urls[c.data_node_ids.index(leader)]
             if start % 1024 == 0:
@@ -2931,6 +2951,40 @@ def _check_large_tenant_restore(cluster, archive, properties):
                 api_url=endpoint,
             )
 
+            # Confirm each batch is visible before scheduling another.
+            # Only the read is repeated, including after a leadership change.
+            last = next(reversed(docs))
+            for ingress in c.data_api_urls:
+                assert wait_until(
+                    lambda url=ingress, key=last, expected=docs[last]: (
+                        _lookup_doc_from_url(admin, url, "tenant_docs", key) == expected
+                    ),
+                    timeout_s=30,
+                ), f"source batch at {start} did not become visible"
+
+        # The metadata SQL read path may still be catching up to the data
+        # API. Check the final row before submitting any policy DDL.
+        def sql_visible():
+            index = c.metadata_leader_id_once(request_timeout_s=1)
+            if index is None:
+                return False
+            response = admin.post(
+                c.metadata_admin_urls[index - 1] + ANTFLY_PUBLIC_API_ROOT + "/sql",
+                json={
+                    "statement": "SELECT label FROM tenant_docs WHERE _id=$1",
+                    "parameters": [last],
+                },
+                timeout=10,
+            )
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, response.status_code
+            return response.json()["rows"] == [[docs[last]["label"]]]
+
+        assert wait_until(sql_visible, timeout_s=60), (
+            "last source row unavailable to SQL"
+        )
+
     source_sha256 = ""
 
     def run(phase, base, password, *, voter=None):
@@ -2952,6 +3006,11 @@ def _check_large_tenant_restore(cluster, archive, properties):
         )
         if phase != "large-export":
             assert metrics.count(f"phase={phase} verified_source_pin=1") == 1
+        if phase == "large-checkpoint":
+            assert metrics.count(f"phase={phase} committed_rows=4096 log_head=64") == 1
+        if phase == "large-verify":
+            assert metrics.count(f"phase={phase} committed_rows=8193 log_head=129") == 1
+            assert metrics.count(f"phase={phase} readback_rows=8193") == 1
         label = phase.removeprefix("large-")
         if voter is not None:
             label += f"_{voter}"
@@ -2996,15 +3055,30 @@ def _check_large_tenant_restore(cluster, archive, properties):
         )
         grant(restore_rows=True, export_rows=True)
         sql("SELECT label FROM tenant_docs", expected=403)
+
+        def ready():
+            # Registration alone does not confirm this table has a leader
+            # and three healthy voters in every metadata replica's view.
+            return target.fully_replicated_topology("tenant_restore", shard_count=1)
+
+        installed = wait_until(ready, timeout_s=90)
+        assert installed and installed[0] == target.table_ids["tenant_restore"]
+
+        def current_endpoint():
+            current = target.metadata_stable_leader_id(timeout_s=45)
+            assert current is not None
+            assert wait_until(ready, timeout_s=90) == installed
+            return bases[current - 1]
+
         try:
-            run("large-interrupt", base, password)
+            run("large-interrupt", current_endpoint(), password)
             for index in range(3):
                 _stop(target, False, index)
                 target.restart_crashed_node(metadata=False, index=index)
                 assert wait_until(target.all_data_nodes_registered, timeout_s=60)
-                run("large-checkpoint", base, password, voter=index + 1)
-            run("large-resume", base, password)
-            run("large-verify", base, password)
+                run("large-checkpoint", current_endpoint(), password, voter=index + 1)
+            run("large-resume", current_endpoint(), password)
+            run("large-verify", current_endpoint(), password)
         finally:
             counts = _restore_diagnostics(
                 _restore_log_lines([*target.metadata_log_paths, *target.data_log_paths])
