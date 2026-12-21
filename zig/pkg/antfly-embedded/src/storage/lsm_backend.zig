@@ -4632,6 +4632,23 @@ pub const Backend = struct {
         return store;
     }
 
+    fn workerOwnsOrderedFlush(self: *const Backend) bool {
+        return self.root_dir != null and self.options.wal_enabled and !self.options.foreground_soft_compaction and
+            (self.options.maintenance_waker != null or self.background_executor.canRunDetached());
+    }
+
+    pub fn finishOrderedMutable(self: *Backend) !void {
+        // Count-based stores without a deferred window used to build
+        // an SST in the consensus driver. Keep exactly one full mutable
+        // generation visible and let the owner rotate it on its own turn.
+        if (!self.workerOwnsOrderedFlush() or self.shouldDeferCommitFlush()) return self.maybeFlushMutable();
+        try takeTestCommitFault(.after_publish);
+        if (self.shouldFlushMutable()) {
+            self.mutable_relief_requested = true;
+            self.notePotentialMaintenanceDebtLocked();
+        }
+    }
+
     pub fn maybeFlushMutable(self: *Backend) !void {
         try takeTestCommitFault(.after_publish);
         if (self.shouldFlushMutable()) {
@@ -4698,7 +4715,24 @@ pub const Backend = struct {
                 }
             }
         }
-        if (!self.shouldDeferCommitFlush()) return;
+        if (!self.workerOwnsOrderedFlush()) return;
+        if (!self.shouldDeferCommitFlush()) {
+            // A worker may have rotated the previous generation and
+            // released mu for file I/O. Do not refill that same slot.
+            if (self.activeImmutableMemtableCount() != 0) {
+                const budget = self.options.background_io_budget_bytes;
+                if (budget != 0 and !self.options.background_io_allow_oversized_single_job and
+                    estimatedFlushIoBytes(self.activeImmutableMemtables()[0]) > budget) return error.ResourceBudgetExceeded;
+                self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
+                self.scheduleImmutableFlushJob();
+                return error.WriterLocked;
+            }
+            if (self.shouldFlushMutable()) {
+                self.mutable_relief_requested = true;
+                self.notePotentialMaintenanceDebtLocked();
+                return error.WriterLocked;
+            }
+        }
         const count_limit = self.options.max_deferred_immutable_memtables;
         const byte_limit = self.options.max_deferred_immutable_bytes;
         const incoming_bytes = estimateStateBytes(incoming) +| estimateStateBytes(bulk);
@@ -10917,6 +10951,42 @@ fn implementationTests() type {
             try std.testing.expect(!backend.immutable_flush_job_in_flight);
             try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
             try std.testing.expectEqual(@as(usize, 1), backend.runs.count());
+        }
+
+        test "lsm ordered count threshold delegates rotation without a deferred window" {
+            const a = std.testing.allocator;
+            var lane = WindowFlushLane{};
+            const executor = BackgroundExecutor.initLane(lane.lane(), 792);
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/ordered-count-threshold", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = false,
+            });
+            defer backend.close();
+            const opts = backend_types.BatchOptions{ .try_write_gate = true };
+            const ns = backend_types.Namespace{ .name = "docs" };
+            var first = try backend.beginBatchWithOptions(opts);
+            try first.put(ns, "key", "first");
+            try first.commit();
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqualStrings("first", try backend.getMergedWithMutable(&backend.mutable, ns, "key"));
+            const before = backend.write_stats.wal_append_records;
+            {
+                var blocked = try backend.beginBatchWithOptions(opts);
+                defer blocked.abort();
+                try blocked.put(ns, "key", "second");
+                try std.testing.expectError(error.WriterLocked, blocked.commit());
+            }
+            try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+            const job = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer job.deinit(job.ptr);
+            try job.run(job.ptr);
+            try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqualStrings("first", try backend.getMergedWithMutable(&backend.mutable, ns, "key"));
         }
 
         test "lsm ordered admission sends a full mutable generation to a worker before WAL" {

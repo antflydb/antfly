@@ -4969,7 +4969,10 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
-                    try self.backend.maybeFlushMutable();
+                    if (@hasDecl(BackendType, "finishOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.finishOrderedMutable()
+                    else
+                        try self.backend.maybeFlushMutable();
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
                 }
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -9572,7 +9575,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
-                    try self.backend.maybeFlushMutable();
+                    if (@hasDecl(BackendType, "finishOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.finishOrderedMutable()
+                    else
+                        try self.backend.maybeFlushMutable();
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
                 }
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
