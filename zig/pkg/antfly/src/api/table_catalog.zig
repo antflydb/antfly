@@ -1571,6 +1571,26 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
         };
     }
 
+    /// Validate the exact group capability against the same cut used to
+    /// authorize row effects. A matching epoch alone cannot prove membership.
+    pub fn validateGroupFence(self: *const @This(), fence: metadata_api.CatalogRouteFence, budget: RoutingBudget) !void {
+        try budget.checkpoint();
+        const current = self.fenceForRoute(fence.route);
+        if (current.metadata_group_id != fence.metadata_group_id or
+            !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or
+            current.table_id != fence.table_id or current.topology_epoch != fence.topology_epoch)
+            return error.TopologyChanged;
+        var found = false;
+        for (self.ranges, 0..) |range, i| {
+            try budget.checkpointIndex(i);
+            if (range.group_id != fence.route.group_id) continue;
+            if (found or !std.meta.eql(self.routeForRange(range), fence.route)) return error.TopologyChanged;
+            found = true;
+        }
+        if (!found) return error.TopologyChanged;
+        try budget.checkpoint();
+    }
+
     pub fn coversKeyspace(self: *const @This()) bool {
         return rangesCoverKeyspace(self.ranges);
     }
@@ -3931,6 +3951,22 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(u64, 71), left.identity_namespace.range_id);
                 try std.testing.expectEqual(@as(u64, 7002), right.group_id);
                 try std.testing.expectEqual(@as(u64, 72), right.identity_namespace.range_id);
+                const budget = state.source().budget(null);
+                var fence = routing.fenceForRoute(left);
+                fence.catalog_revision -= 1;
+                try routing.validateGroupFence(fence, budget);
+                fence.route.identity_namespace.range_id += 1;
+                try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(fence, budget));
+                fence = routing.fenceForRoute(right);
+                fence.topology_epoch ^= 1;
+                try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(fence, budget));
+                fence = routing.fenceForRoute(left);
+                fence.route.group_id = 7003;
+                try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(fence, budget));
+                const duplicate = [_]*const metadata_table_manager.RangeRecord{ routing.ranges[0], routing.ranges[0] };
+                var ambiguous = routing;
+                ambiguous.ranges = &duplicate;
+                try std.testing.expectError(error.TopologyChanged, ambiguous.validateGroupFence(routing.fenceForRoute(left), budget));
             }
             try std.testing.expectEqual(@as(usize, 1), state.linearizable_calls);
             try std.testing.expectEqual(@as(usize, 1), state.free_calls);

@@ -646,6 +646,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
         store: *CatalogStore = undefined,
         snapshot: *app.metadata_api.AdminSnapshot,
         reject_publication: std.atomic.Value(bool) = .init(false),
+        observed_calls: std.atomic.Value(usize) = .init(0),
+        authoritative_calls: std.atomic.Value(usize) = .init(0),
         stale_catalog_incarnation: std.atomic.Value(bool) = .init(false),
         catalog_leader_lost: std.atomic.Value(bool) = .init(false),
         pause_next_capture: std.atomic.Value(bool) = .init(false),
@@ -688,6 +690,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const Routing = app.public_api.table_catalog.TestAdminRoutingAdapter(admin, free);
         fn point(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.authoritative_calls.fetchAdd(1, .monotonic);
             if (self.pause_next_capture.swap(false, .acq_rel)) {
                 self.entered.set(std.testing.io);
                 try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
@@ -700,6 +703,11 @@ test "QuePaxa routed rows survive a linked owner restart" {
             }
             return result;
         }
+        fn observed(ptr: *anyopaque, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.observed_calls.fetchAdd(1, .monotonic);
+            return Routing.routingSnapshot(ptr, deadline);
+        }
         fn observedPoint(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
             return Routing.routingSnapshot(ptr, deadline);
         }
@@ -711,7 +719,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
     const catalog = app.public_api.table_catalog.CatalogSource{ .ptr = &fixture, .vtable = &.{
         .admin_snapshot = Catalog.admin,
         .free_admin_snapshot = Catalog.free,
-        .routing_snapshot = Catalog.Routing.routingSnapshot,
+        .routing_snapshot = Catalog.observed,
         .linearizable_routing_snapshot = Catalog.Routing.routingSnapshot,
         .table_routing_snapshot = Catalog.observedPoint,
         .linearizable_table_routing_snapshot = Catalog.point,
@@ -1279,9 +1287,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const right_fence = routing.fenceForRoute(routing.resolveRouteForKey("zulu").?);
         try std.testing.expectEqual(second_cfg.group, right_fence.route.group_id);
         try std.testing.expectError(error.TopologyChanged, table_host.batcher().batchGroupRoutedWithCancellation(a, right_fence, "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
+        // The rejected write reaches the proposal gate, but no apply work.
+        // It must use one authoritative capture without a full catalog lookup.
+        const observed_before = fixture.observed_calls.load(.monotonic);
+        const authoritative_before = fixture.authoritative_calls.load(.monotonic);
         fixture.stale_catalog_incarnation.store(true, .release);
         try std.testing.expectError(error.TopologyChanged, mount.batcher().batchGroupRoutedWithCancellation(a, routing.fenceForRoute(routing.resolveRouteForKey("abc").?), "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
         fixture.stale_catalog_incarnation.store(false, .release);
+        try std.testing.expectEqual(observed_before, fixture.observed_calls.load(.monotonic));
+        try std.testing.expectEqual(authoritative_before + 1, fixture.authoritative_calls.load(.monotonic));
         try std.testing.expectError(error.UnknownGroup, mount.readSafetyBarrier().waitReadSafe(cfg.group + 1, "misrouted"));
         try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 6), try sink.appliedIndex(cfg.group));
         fixture.catalog_leader_lost.store(true, .release);

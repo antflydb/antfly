@@ -2235,9 +2235,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     else => return replicaStorageAvailabilityError(err),
                 };
                 const chosen = proposed: {
-                    var admission = try source.acquireProposalAdmission(a, table, fence, deadline, cancellation, false);
+                    var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
+                    var admission = try source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, false, &routing);
                     defer admission.deinit();
-                    var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
                     try checkRouteScope(fence, &routing);
                     try checkRowKeys(&routing, fence, req);
@@ -2750,11 +2750,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var encoded: []u8 = undefined;
                 const index = blk: {
                     const decision = fence.protocol == metadata.CatalogRouteFence.decision_protocol;
-                    var admission = source.acquireProposalAdmission(a, table, fence, deadline, cancellation, decision) catch |err|
+                    var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
+                    var admission = source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, decision, &routing) catch |err|
                         return rowPreDispatchError(err, work);
                     defer admission.deinit();
-                    var routing = (catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline) catch |err|
-                        return rowPreDispatchError(err, work)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
                     if (work.identity) |identity| {
                         if (try self.identifiedReceipt(a, identity.key)) |original| {

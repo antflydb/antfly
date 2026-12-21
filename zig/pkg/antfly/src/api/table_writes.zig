@@ -11962,6 +11962,21 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
         decision: bool,
     ) !RoutedWriteAdmission {
+        return self.acquireProposalWithRouting(alloc, table_name, fence, deadline_ns, cancellation, decision, null);
+    }
+
+    /// When requested, return the authoritative cut under the same structural
+    /// gate. The caller releases it before dropping admission.
+    pub fn acquireProposalWithRouting(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        fence: metadata_api.CatalogRouteFence,
+        deadline_ns: u64,
+        cancellation: db_mod.types.CancellationToken,
+        decision: bool,
+        routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
+    ) !RoutedWriteAdmission {
         try fence.validate();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
             @min(deadline_ns, fence_deadline)
@@ -12007,7 +12022,7 @@ pub const ProvisionedTableWriteSource = struct {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,
             };
-        } else try table_catalog.validateCatalogRouteFenceUntil(
+        } else if (routing_out == null or self.catalog.vtable.validate_route != null) try table_catalog.validateCatalogRouteFenceUntil(
             alloc,
             self.catalog,
             table_name,
@@ -12016,6 +12031,15 @@ pub const ProvisionedTableWriteSource = struct {
         );
         try cancellation.check();
         try fence.admission_cancellation.check();
+        if (routing_out) |out| {
+            const budget = self.catalog.budget(admission_deadline_ns);
+            var routing = (try table_catalog.captureTableRouting(alloc, self.catalog, table_name, budget, true)) orelse return error.TopologyChanged;
+            errdefer routing.deinit(alloc);
+            if (!decision) try routing.validateGroupFence(fence, budget);
+            try cancellation.check();
+            try fence.admission_cancellation.check();
+            out.* = routing;
+        }
         return admission;
     }
 
