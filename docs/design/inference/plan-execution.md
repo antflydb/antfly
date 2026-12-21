@@ -1672,13 +1672,25 @@ What changed to get here:
   non-streaming output is unchanged.
 - **Load-time hashing.** A Linux build targets the baseline CPU, so the
   standard library's SHA-256 ran in software (about 0.4 GB/s on the
-  GB10). Model files are hashed twice at load: the receipt check of a
+  GB10). Model files were hashed twice at load: the receipt check of a
   managed installation and, for EmbeddingGemma 2, the identity digest.
   `util/sha256.zig` checks the running CPU for the SHA instructions, and
   the identity digest of the weights is remembered beside the file under
   the file's identity and change times. An EmbeddingGemma 2 cold start
   went from 9.8 s to 3.0 s with the same model identity. The A4B
   prepared-pack check uses the same hash.
+- **Verification at pull only.** A managed installation's receipt lists
+  each file's SHA-256. The pull checks every file against it as the file
+  lands, and until now every load hashed every file again. A load now
+  checks that each file exists, is a regular file and has the receipt's
+  size, as llama.cpp and the Hugging Face cache do, and keeps the checks
+  that a file did not change or get retargeted while the model was being
+  built. Small files that are read into memory anyway (configuration and
+  tokenizer files) are still compared with their digest. A file that is
+  damaged after the pull without changing size is no longer detected at
+  load; pulling again repairs it. On the GB10 the receipt hash of an
+  11 GB E4B installation was about 4.5 s of every start with the SHA
+  instructions in use.
 - **Cold file reads.** A load drops its weight file from the OS file
   cache when it finishes, so that a unified-memory host does not hold the
   weights twice, and the next start reads the file back from storage.
