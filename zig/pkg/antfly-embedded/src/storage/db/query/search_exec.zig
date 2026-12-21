@@ -15681,10 +15681,12 @@ fn deriveNativeDenseConstraintsAlloc(
     index_name: []const u8,
     apply_live_all_docs: bool,
     member_backed: bool,
+    profile: ?*DenseSearchProfile,
 ) !NativeDenseConstraints {
     const control: QueryExecutionControl = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     const bench_profile = getenv("ANTFLY_BENCH_QUERY_PROFILE") != null;
-    const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    const measure = bench_profile or profile != null;
+    const total_start_ns = if (measure) platform_time.monotonicNs() else 0;
     var doc_constraints_ns: u64 = 0;
     var filter_doc_nums_ns: u64 = 0;
     var filter_doc_ids_ns: u64 = 0;
@@ -15701,7 +15703,7 @@ fn deriveNativeDenseConstraintsAlloc(
 
     const apply_broad_live_docs = apply_live_all_docs and
         !(try canSkipBroadLiveDenseConstraint(req, executor));
-    const doc_constraints_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    const doc_constraints_start_ns = if (measure) platform_time.monotonicNs() else 0;
     var doc_constraints = try deriveNativeDocIdConstraintsAlloc(alloc, req, .{
         .ctx = executor.ctx,
         .text_index_entry = executor.text_index_entry,
@@ -15717,7 +15719,7 @@ fn deriveNativeDenseConstraintsAlloc(
         .retain_legacy_union = executor.lookup_vector_ids_for_ordinals != null,
         .apply_live_all_docs = apply_broad_live_docs,
     });
-    if (bench_profile) doc_constraints_ns = platform_time.monotonicNs() - doc_constraints_start_ns;
+    if (measure) doc_constraints_ns = platform_time.monotonicNs() - doc_constraints_start_ns;
     defer doc_constraints.deinit(alloc);
 
     if (doc_constraints.positive_filter) {
@@ -15725,17 +15727,17 @@ fn deriveNativeDenseConstraintsAlloc(
         var mapped_owned = false;
         errdefer if (mapped_owned) alloc.free(mapped);
         if (doc_constraints.filter_doc_nums.len > 0) {
-            const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+            const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
             mapped = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.filter_doc_nums, executor, index_name);
             if (!member_backed and doc_constraints.filter_doc_nums_owned and doc_constraints.filter_doc_nums.len <= 65536) {
                 out.ordinal_hint.ordinals = doc_constraints.filter_doc_nums;
                 doc_constraints.filter_doc_nums_owned = false;
             }
-            if (bench_profile) filter_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
+            if (measure) filter_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
             mapped_owned = true;
         }
         if (doc_constraints.filter_doc_ids.len > 0) {
-            const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+            const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
             // Source keys can own several vectors in a member-backed index.
             // Expand those keys even when supplied directly by grouped search.
             const mapped_doc_ids = if (member_backed or doc_constraints.filter_query_json_resolved)
@@ -15743,11 +15745,11 @@ fn deriveNativeDenseConstraintsAlloc(
             else
                 try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.filter_doc_ids, executor, index_name);
             errdefer alloc.free(mapped_doc_ids);
-            if (bench_profile) filter_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
+            if (measure) filter_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
             if (mapped_owned) {
-                const intersect_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+                const intersect_start_ns = if (measure) platform_time.monotonicNs() else 0;
                 const intersected = try intersectVectorIdsAlloc(alloc, mapped, mapped_doc_ids);
-                if (bench_profile) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
+                if (measure) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
                 alloc.free(mapped);
                 alloc.free(mapped_doc_ids);
                 mapped = intersected;
@@ -15757,7 +15759,9 @@ fn deriveNativeDenseConstraintsAlloc(
             mapped_owned = true;
         }
         if (doc_constraints.legacy_filter == .doc_keys) {
+            const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
             const legacy = try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.legacy_filter.doc_keys, executor, index_name, control);
+            if (measure) filter_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
             defer alloc.free(legacy);
             const merged = try unionVectorIdsAlloc(alloc, mapped, legacy);
             if (mapped_owned) alloc.free(mapped);
@@ -15765,9 +15769,9 @@ fn deriveNativeDenseConstraintsAlloc(
             mapped_owned = true;
         }
         if (out.positive_filter) {
-            const intersect_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+            const intersect_start_ns = if (measure) platform_time.monotonicNs() else 0;
             const intersected = try intersectVectorIdsAlloc(alloc, out.filter_ids, mapped);
-            if (bench_profile) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
+            if (measure) filter_intersect_ns += platform_time.monotonicNs() - intersect_start_ns;
             if (mapped_owned) alloc.free(mapped);
             if (out.filter_ids_owned and out.filter_ids.len > 0) alloc.free(@constCast(out.filter_ids));
             out.filter_ids = intersected;
@@ -15780,31 +15784,35 @@ fn deriveNativeDenseConstraintsAlloc(
     }
 
     if (doc_constraints.exclude_doc_nums.len > 0) {
-        const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         const mapped_excludes = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.exclude_doc_nums, executor, index_name);
-        if (bench_profile) exclude_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
+        if (measure) exclude_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
         try mergeNativeExcludeIds(alloc, &out, mapped_excludes, req.exclude_ids);
     }
     if (doc_constraints.broad_live_exclude_doc_nums.len > 0) {
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         out.broad_live_exclude_ids = try denseVectorIdsForDocNumsAlloc(
             alloc,
             doc_constraints.broad_live_exclude_doc_nums,
             executor,
             index_name,
         );
+        if (measure) exclude_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
         out.broad_live_exclude_ids_owned = true;
     }
     if (doc_constraints.exclude_doc_ids.len > 0) {
-        const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         const mapped_excludes = if (member_backed or doc_constraints.exclusion_query_json_resolved)
             try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name, control)
         else
             try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name);
-        if (bench_profile) exclude_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
+        if (measure) exclude_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
         try mergeNativeExcludeIds(alloc, &out, mapped_excludes, req.exclude_ids);
     }
     if (doc_constraints.legacy_exclude == .doc_keys) {
+        const phase_start_ns = if (measure) platform_time.monotonicNs() else 0;
         const legacy = try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.legacy_exclude.doc_keys, executor, index_name, control);
+        if (measure) exclude_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
         try mergeNativeExcludeIds(alloc, &out, legacy, req.exclude_ids);
     }
     if (out.exclude_ids.len == 0 and req.exclude_ids.len > 0) {
@@ -15813,6 +15821,12 @@ fn deriveNativeDenseConstraintsAlloc(
     out.resolved_stored_filters = doc_constraints.resolved_stored_filters;
     out.filter_query_json_resolved = doc_constraints.filter_query_json_resolved;
     out.exclusion_query_json_resolved = doc_constraints.exclusion_query_json_resolved;
+    if (profile) |timing| {
+        timing.constraint_docs_ns = doc_constraints_ns;
+        timing.constraint_ordinals_ns = filter_doc_nums_ns + exclude_doc_nums_ns;
+        timing.constraint_keys_ns = filter_doc_ids_ns + exclude_doc_ids_ns;
+        timing.constraint_intersect_ns = filter_intersect_ns;
+    }
     if (bench_profile) {
         std.log.info(
             "antfly_bench_dense_constraints total_us={d} doc_constraints_us={d} filter_doc_nums_us={d} filter_doc_ids_us={d} filter_intersect_us={d} exclude_doc_nums_us={d} exclude_doc_ids_us={d} positive_filter={} filter_doc_nums={d} filter_doc_ids={d} out_filter_ids={d} exclude_doc_nums={d} exclude_doc_ids={d} out_exclude_ids={d}",
@@ -19448,7 +19462,7 @@ fn searchDenseInternalScoped(
     const prepared: ?*PassageFilter = if (builtin.is_test) passage_filter else null;
     if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
     const cover_predicate = if (prepared) |sel| try sel.effectivePredicate(req) else req.filter_query_json;
-    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
+    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed, if (include_hbc_profile or req.profile) profile else null);
     defer native_constraints.deinit(alloc);
     native_constraints.ordinal_hint.revision = mapping_revision;
     if (prepared) |snapshot| {
@@ -29277,6 +29291,7 @@ test "sparse score search fetches offset plus limit candidates" {
 
 test "native dense constraints derive safe doc-id filter and exclusion ids" {
     const alloc = std.testing.allocator;
+    var timing = DenseSearchProfile{};
     var constraints = try deriveNativeDenseConstraintsAlloc(alloc, .{
         .filter_doc_ids = &.{ "doc:a", "doc:b", "doc:missing" },
         .filter_doc_ids_positive = true,
@@ -29286,9 +29301,11 @@ test "native dense constraints derive safe doc-id filter and exclusion ids" {
         .filter_query_json =
         \\{"bool":{"must":[{"doc_id":["doc:a","doc:b"]},{"term":{"category":"keep"}}],"must_not":[{"doc_id":["doc:c"]}]}}
         ,
-    }, testDenseConstraintExecutor(), "dv_v1", false, false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, &timing);
     defer constraints.deinit(alloc);
 
+    try std.testing.expectEqual(0, timing.constraint_ordinals_ns);
+    try std.testing.expect(timing.constraint_docs_ns + timing.constraint_keys_ns + timing.constraint_intersect_ns > 0);
     try std.testing.expect(constraints.positive_filter);
     try std.testing.expectEqual(@as(usize, 1), constraints.filter_ids.len);
     try std.testing.expectEqual(@as(u64, 22), constraints.filter_ids[0]);
@@ -29302,7 +29319,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
     var constraints = try deriveNativeDenseConstraintsAlloc(alloc, .{
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
-    }, testDenseConstraintExecutor(), "dv_v1", false, false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, null);
     defer constraints.deinit(alloc);
 
     try std.testing.expect(constraints.positive_filter);
@@ -29312,7 +29329,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
         .filter_ids = &.{ 11, 22 },
-    }, testDenseConstraintExecutor(), "dv_v1", false, false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, null);
     defer intersected.deinit(alloc);
 
     try std.testing.expect(intersected.positive_filter);
@@ -29328,7 +29345,7 @@ test "native dense constraints fail closed without ordinal vector mapping" {
 
     try std.testing.expectError(error.UnsupportedQueryRequest, deriveNativeDenseConstraintsAlloc(alloc, .{
         .resolved_doc_filter = &filter,
-    }, testDenseConstraintExecutor(), "dv_v1", false, false));
+    }, testDenseConstraintExecutor(), "dv_v1", false, false, null));
 }
 
 test "native sparse constraints accept algebraic doc id candidate sets" {

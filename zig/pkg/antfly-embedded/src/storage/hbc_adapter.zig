@@ -65,6 +65,70 @@ const native_catalog_backend = @import("native_catalog_backend.zig");
 // the vectorindex library itself, which this file is the only antfly-
 // embedded-side caller of.
 const wal_trace = @import("write_amplification_trace.zig");
+var bench_memory_attribution_cache: std.atomic.Value(u8) = .init(0);
+pub fn memoryAttributionEnabled() bool {
+    const cached = bench_memory_attribution_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    if (comptime builtin.os.tag == .freestanding) {
+        bench_memory_attribution_cache.store(1, .monotonic);
+        return false;
+    }
+    const raw_z = platform.env.getenvZ("ANTFLY_BENCH_MEMORY_ATTRIBUTION") orelse {
+        bench_memory_attribution_cache.store(1, .monotonic);
+        return false;
+    };
+    const raw = std.mem.span(raw_z);
+    const enabled = !(std.mem.eql(u8, raw, "0") or
+        std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "no"));
+    bench_memory_attribution_cache.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+// Count actual allocations once, regardless of how many readers and overlay
+// maps share them. No lock, allocation, or generation traversal at sample time.
+// These are process counters. The manager and shared cache may span indexes.
+const PostingLifetime = struct {
+    var bytes: AtomicU64 = .init(0);
+    var roots: AtomicU64 = .init(0);
+    var overlays: AtomicU64 = .init(0);
+
+    inline fn track() bool {
+        return builtin.is_test or memoryAttributionEnabled();
+    }
+};
+
+pub fn logBenchMemory(cache: ?*Cache, manager: ?*resource_manager_mod.ResourceManager) void {
+    if (!memoryAttributionEnabled()) return;
+    std.log.info("antfly_bench_posting_memory roots={} overlays={} value_blob_bytes={} hot_leaf_bytes={}", .{
+        PostingLifetime.roots.load(.monotonic),
+        PostingLifetime.overlays.load(.monotonic),
+        PostingLifetime.bytes.load(.monotonic),
+        vectorindex_quantized_directory.hotLeafBytes(),
+    });
+    if (cache) |c| {
+        if (c.mutex.tryLockShared()) {
+            const stats = snapshotHbcCacheStats(&c.global_stats);
+            c.mutex.unlockShared();
+            std.log.info("antfly_bench_hbc_memory nodes={} quantized={} vectors={} metadata={} pinned={} accounted={}", .{
+                stats.node.used_bytes,                               stats.quantized.used_bytes,      stats.vector.used_bytes, stats.metadata.used_bytes,
+                c.physical_accounting.pinned_bytes.load(.monotonic), c.physical_accounting.current(),
+            });
+        }
+    }
+    if (manager) |m| {
+        const stats = m.snapshot();
+        std.log.info("antfly_bench_dense_memory apply={} search={} repair={} vector_build={} host={} reclaimed={}", .{
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_apply_working_set)].used_bytes,
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_search_working_set)].used_bytes,
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_repair_working_set)].used_bytes,
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_vector_block_build_working_set)].used_bytes,
+            stats.memory.used_bytes,
+            stats.reclaimed_bytes,
+        });
+    }
+}
+
 fn hotPostingLimit() usize {
     if (builtin.os.tag != .linux or !builtin.link_libc) return 0;
     const value = std.c.getenv("ANTFLY_EXPERIMENT_HOT_POSTING_MIB") orelse return 0;
@@ -4539,6 +4603,7 @@ const ExperimentalPostingValueBlob = struct {
         const blob: *@This() = @ptrCast(allocation.ptr);
         blob.* = .{ .alloc = alloc, .payload_len = source.len };
         @memcpy(blob.mutableBytes(), source);
+        if (PostingLifetime.track()) _ = PostingLifetime.bytes.fetchAdd(total_len, .monotonic);
         return blob;
     }
 
@@ -4562,6 +4627,7 @@ const ExperimentalPostingValueBlob = struct {
         if (previous != 1) return;
         const alloc = self.alloc;
         const total_len = @sizeOf(@This()) + self.payload_len;
+        if (PostingLifetime.track()) _ = PostingLifetime.bytes.fetchSub(total_len, .monotonic);
         const allocation: []align(@alignOf(@This())) u8 = @alignCast(@as([*]u8, @ptrCast(self))[0..total_len]);
         alloc.free(allocation);
     }
@@ -5356,6 +5422,7 @@ const ExperimentalPostingReadGeneration = struct {
         };
         if (state.patch_cache_manager) |manager|
             generation.row_budget = resource_manager_mod.BudgetedAllocator.init(manager, .hbc_node_metadata_cache, alloc, 1);
+        if (PostingLifetime.track()) _ = PostingLifetime.roots.fetchAdd(1, .monotonic);
         return generation;
     }
 
@@ -5388,6 +5455,7 @@ const ExperimentalPostingReadGeneration = struct {
             }
         }
         parent.retain();
+        if (PostingLifetime.track()) _ = PostingLifetime.overlays.fetchAdd(1, .monotonic);
         return generation;
     }
 
@@ -5569,6 +5637,10 @@ const ExperimentalPostingReadGeneration = struct {
             if (generation.root) |state| {
                 state.deinit();
                 generation.alloc.destroy(state);
+            }
+            if (PostingLifetime.track()) {
+                const live = if (parent == null) &PostingLifetime.roots else &PostingLifetime.overlays;
+                _ = live.fetchSub(1, .monotonic);
             }
             const alloc = generation.alloc;
             alloc.destroy(generation);
@@ -25929,7 +26001,8 @@ pub const HBCIndex = struct {
         const root = experimentalPostingRootState(generation) orelse return;
         const dir = if (root.quantized_directory) |*q| q else return;
         const count = dir.pending.len;
-        if (count == 0 or probes.len < 2 or count > probes.len *| 8 or root.retained_segments.len == 0) return;
+        if (root.retained_segments.len == 0 or
+            !vectorindex_quantized_directory.VerifiedReader.acceptsFlatPlan(count, probes.len, dir.refill_evicted)) return;
         var selected: ?std.DynamicBitSetUnmanaged = null;
         defer if (selected) |*bits| bits.deinit(self.alloc);
         for (probes) |probe| {
@@ -33554,6 +33627,32 @@ test "checkpoint patch window admission plans node chains up to the newest repla
     try state.materialized.put(alloc, experimentalPostingValueKey(7, .base), .{ .bytes = null, .owned = false });
     try plan.collectAdmission(state);
     try std.testing.expectEqual(0, plan.ranges.items.len);
+}
+
+test "checkpoint patch window posting memory tracks final ownership across readers" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
+    defer alloc.free(base);
+    const bytes = PostingLifetime.bytes.load(.monotonic);
+    const roots = PostingLifetime.roots.load(.monotonic);
+    const overlays = PostingLifetime.overlays.load(.monotonic);
+    {
+        const state = try createTestExperimentalPostingReadState(alloc, &.{base});
+        const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+        defer root.release();
+        const overlay = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, state.covered_source_sequence, 1, 0);
+        defer overlay.release();
+        const blob = try ExperimentalPostingValueBlob.createCopy(alloc, &.{ 1, 2, 3 });
+        try overlay.values.put(alloc, experimentalPostingValueKey(1, .base), blob);
+        blob.retain();
+        defer blob.release();
+        try std.testing.expectEqual(bytes + @sizeOf(ExperimentalPostingValueBlob) + 3, PostingLifetime.bytes.load(.monotonic));
+        try std.testing.expectEqual(roots + 1, PostingLifetime.roots.load(.monotonic));
+        try std.testing.expectEqual(overlays + 1, PostingLifetime.overlays.load(.monotonic));
+    }
+    try std.testing.expectEqual(bytes, PostingLifetime.bytes.load(.monotonic));
+    try std.testing.expectEqual(roots, PostingLifetime.roots.load(.monotonic));
+    try std.testing.expectEqual(overlays, PostingLifetime.overlays.load(.monotonic));
 }
 
 test "checkpoint patch window capture only hints unshadowed immutable values" {

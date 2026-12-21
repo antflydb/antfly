@@ -8164,3 +8164,48 @@ lost recall at matched effort. Both seven-copy cases tied their controls
 (1,483 hits for repeated vectors and 1,814 with mirrored mutations).
 Exact routing requested all reconstructed prefix rows in those cases.
 Keep row split reuse experimental pending broader quality measurements.
+
+## Post-ingestion dense search
+
+Use a fresh process and the same immutable input for each arm. Keep the
+deployment's read cap, hot posting budget, filter set, query order and
+search effort fixed. Measure the first pass in the ingesting process
+before collecting any restart measurements.
+
+* `ANTFLY_BENCH_MEMORY_ATTRIBUTION=1` adds sampled posting and dense memory
+  counters to the text indexing diagnostics. Set
+  `ANTFLY_BENCH_MEMORY_ATTRIBUTION_EVERY` to adjust the batch interval.
+  Posting roots, overlays, live value blob allocations and hot leaves
+  span the process. Cache counters span one shared cache. Pinned bytes
+  are included in accounted bytes. The manager's host total can include
+  these caches, so adding the columns double-counts memory. Compare with
+  process anonymous RSS and cgroup file residency separately. A gap can
+  include other allocations or allocator retention.
+* `ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=1` lets maintenance request up to
+  16 MiB of idle scratch or cache relief per turn after two seconds without
+  writes. Only configured soft-limit excess is targeted. A single object
+  may exceed the request. Callbacks may decline, and releasing a charge
+  does not guarantee an immediate RSS drop.
+* On Linux, compare `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS` and
+  `ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY` with both values set
+  independently to 0 and 1. Sampling only acts when refill is on.
+  The larger directory case requires at least 16 probes and caps the
+  additional bitmap at 64 KiB. Only selected entries can be combined.
+  Verified and resident data remains eligible for mapped access.
+* The dense profile's `constraint_ns` includes the document filter,
+  mapping and set operations. Its nested counters are
+  `constraint_docs_ns`, `constraint_ordinals_ns`, `constraint_keys_ns`
+  and `constraint_intersect_ns`. Other operations, such as exclusion
+  unions and cleanup, contribute to the total.
+
+From `zig/`, run `zig build resource-budget-test`,
+`zig build lib-vectorindex-test -Dtest-filter="ordered posting"`,
+`zig build antfly-filtered-passage-test` and
+`zig build antfly-checkpoint-layout-test` for the local checks.
+Build `zig build install-posting-pressure -Doptimize=ReleaseFast` for
+Linux. In a writable directory set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the
+cgroup device's major and minor numbers separated by a colon and run
+`posting-pressure` once per `ANTFLY_BENCH_PRESSURE_MODE` of `mapped` and
+`refill`. The fixture verifies identical scores, order and scan charges
+after evicting its own synced file. Planned read calls and device reads
+are separate measurements.
