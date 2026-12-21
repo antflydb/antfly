@@ -245,22 +245,24 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
             index: u64,
             job: Job,
             wake: ?storage_iface.PersistenceWake,
-            future: std.Io.Future(void) = undefined,
             done: std.atomic.Value(bool) = .init(false),
             failure: ?anyerror = null,
 
-            fn run(slot: *Slot) void {
+            fn run(slot: *Slot) std.Io.Cancelable!void {
                 slot.job.run() catch |err| {
                     slot.failure = err;
                 };
+                // The driver may destroy the slot immediately after publication.
+                // Only use the copied host proxy beyond this point. The pool
+                // joins all notifications before the host is destroyed.
+                const completion = slot.wake;
                 slot.done.store(true, .release);
-                // take() joins this future. The host proxy fences notification
-                // lifetime and must never acquire the driver lock.
-                if (slot.wake) |wake| wake.notify(wake.ptr);
+                if (completion) |wake| wake.notify(wake.ptr);
             }
         };
 
         io_impl: std.Io.Threaded,
+        tasks: std.Io.Group = .init,
         completion_wake: ?storage_iface.PersistenceWake = null,
         slots: [width]?*Slot = @splat(null),
         alloc: std.mem.Allocator,
@@ -299,7 +301,7 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
                 const slot = try self.alloc.create(Slot);
                 errdefer self.alloc.destroy(slot);
                 slot.* = .{ .group = group, .term = term, .index = index, .job = job, .wake = self.completion_wake };
-                slot.future = self.io_impl.io().concurrent(Slot.run, .{slot}) catch return error.ApplyWorkersBusy;
+                self.tasks.concurrent(self.io_impl.io(), Slot.run, .{slot}) catch return error.ApplyWorkersBusy;
                 item.* = slot;
                 return;
             }
@@ -324,7 +326,6 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
                 if (slot.group != group) continue;
                 if (slot.term != term or slot.index != index) return error.ApplyIdentityMismatch;
                 if (!slot.done.load(.acquire)) return error.ApplyWorkersBusy;
-                slot.future.await(self.io_impl.io());
                 item.* = null;
                 defer self.alloc.destroy(slot);
                 if (slot.failure) |err| {
@@ -339,9 +340,9 @@ pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
         /// Stop the driver before shutdown. Never join outstanding storage
         /// operations under the driver lock or after releasing the owners.
         pub fn deinit(self: *Self) void {
+            self.tasks.await(self.io_impl.io()) catch {};
             for (self.slots) |item| {
                 const slot = item orelse continue;
-                slot.future.await(self.io_impl.io());
                 slot.job.deinit();
                 self.alloc.destroy(slot);
             }

@@ -4003,3 +4003,47 @@ test "ordered storage saturation and failed completion do not release a newer he
     try std.testing.expectEqual(@as(usize, 2), releases);
     try std.testing.expect(pool.empty());
 }
+
+test "ordered storage collection never waits for a parked completion wake" {
+    const Job = struct {
+        pub fn run(_: *@This()) !void {}
+        pub fn deinit(_: *@This()) void {}
+    };
+    const Gate = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        expired: std.atomic.Value(bool) = .init(false),
+        fn notify(ptr: *anyopaque) void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            gate.entered.store(true, .release);
+            for (0..2000) |_| {
+                if (gate.release.load(.acquire)) return;
+                sleepOneMillisecond();
+            }
+            gate.expired.store(true, .release);
+        }
+    };
+    var gate = Gate{};
+    var pool = runtime.apply_worker.OrderedStorage(Job, 2).init(std.testing.allocator);
+    defer pool.deinit();
+    defer gate.release.store(true, .release);
+    pool.completion_wake = .{ .ptr = &gate, .notify = Gate.notify };
+    try pool.submit(1, 1, 1, .{});
+    for (0..2000) |_| {
+        if (gate.entered.load(.acquire)) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expect(gate.entered.load(.acquire));
+    var first = (try pool.take(1, 1, 1)).?;
+    defer first.deinit();
+    try std.testing.expect(!gate.expired.load(.acquire));
+    pool.completion_wake = null;
+    try pool.submit(2, 1, 1, .{});
+    for (0..2000) |_| {
+        if (pool.progress(2) == .ready) break;
+        sleepOneMillisecond();
+    }
+    var second = (try pool.take(2, 1, 1)).?;
+    defer second.deinit();
+    try std.testing.expect(!gate.expired.load(.acquire));
+}
