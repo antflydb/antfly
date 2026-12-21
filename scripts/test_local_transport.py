@@ -89,7 +89,7 @@ def test_exact_inventory(tmp_path):
         (local.SERVER, 31),
         (local.SIGNED_SERVER, 33),
         (local.ARCHIVE, 1),
-        (local.SDK_RECOVERY, 15),
+        (local.SDK_RECOVERY, 18),
     ):
         names = sorted(local.expected_cases(matrix))
         assert len(names) == size

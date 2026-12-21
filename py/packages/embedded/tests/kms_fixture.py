@@ -127,13 +127,15 @@ def _start_kms_tls_proxy(stack, tmp_path, upstream, identity, *, mode="hybrid"):
 @contextmanager
 def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
     strict_pq = mode == "strict_pq"
+    default_hybrid = mode in ("default_mlkem768", "default_mlkem1024")
+    proxy_mode = "mlkem768" if mode == "default_mlkem768" else "hybrid"
     # Trust a per-run loopback certificate and provision only synthetic credentials.
     cert, private = tmp_path / "cert.pem", tmp_path / "server.key"
     if not strict_pq:
         config = tmp_path / "tls.conf"
         config.write_text(
             "[req]\ndistinguished_name=dn\nx509_extensions=server\n[dn]\n[server]\n"
-            "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n"
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:TRUE\n"
         )
         subprocess.run(
             [
@@ -225,10 +227,16 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, ExitStack() as proxies:
         endpoint = f"https://127.0.0.1:{server.server_port}"
-        if strict_pq:
+        if strict_pq or default_hybrid:
             upstream = f"http://127.0.0.1:{server.server_port}"
-            identity = _kms_tls_identity(proxies, tmp_path)
-            endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream, identity)
+            if default_hybrid:
+                proxy = os.environ.get("ANTFLY_KMS_TEST_TLS_PROXY")
+                if not proxy:
+                    pytest.skip("set ANTFLY_KMS_TEST_TLS_PROXY to the Go TLS fixture")
+                identity = proxy, cert, private, cert
+            else:
+                identity = _kms_tls_identity(proxies, tmp_path)
+            endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream, identity, mode=proxy_mode)
             controls = {}
         else:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -244,7 +252,9 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
         def ring(name, arn, *, cipher=None, tls_control=None):
             path = tmp_path / f"{name}.json"
             if tls_control is not None:
-                assert strict_pq and tls_control in ("classical", "mlkem768", "classical-auth")
+                assert (default_hybrid and tls_control == "classical") or (
+                    strict_pq and tls_control in ("classical", "mlkem768", "classical-auth")
+                )
                 if tls_control not in controls:
                     controls[tls_control], _ = _start_kms_tls_proxy(
                         proxies, tmp_path, upstream, identity, mode=tls_control
@@ -253,8 +263,10 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
                 "endpoint": controls[tls_control] if tls_control else endpoint,
                 "ca_file": str(cert),
             }
-            if strict_pq:
-                options["tls_key_exchange"] = "require_mlkem1024_mldsa87"
+            # The Python TLS control is classical. Opt in only on this
+            # loopback fixture. The default policy is exercised separately.
+            if not default_hybrid:
+                options["tls_key_exchange"] = "require_mlkem1024_mldsa87" if strict_pq else "compatible"
             entry = {"id": arn, "aws_kms": options}
             if cipher is not None:
                 entry["cipher"] = cipher
@@ -267,13 +279,14 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
             server.shutdown()
             thread.join()
         assert not failures
-    if strict_pq:
+    if strict_pq or default_hybrid:
         # Check every request after the proxies exit, including retries and
         # denied operations. A rejected control must reach TLS but never KMS.
         assert calls
-        lines = (tmp_path / "hybrid-tls.log").read_text().splitlines()
+        lines = (tmp_path / f"{proxy_mode}-tls.log").read_text().splitlines()
         groups = [line.partition("POST ")[2] for line in lines if "POST " in line]
-        assert groups == ["SecP384r1MLKEM1024"] * len(calls)
+        expected = "X25519MLKEM768" if proxy_mode == "mlkem768" else "SecP384r1MLKEM1024"
+        assert groups == [expected] * len(calls)
         for control in controls:
             log = (tmp_path / f"{control}-tls.log").read_text()
             assert "ClientHello for " in log

@@ -229,6 +229,11 @@ ARCHIVE = {
 SDK_RECOVERY = {
     "test_kms_encryption": {
         **ARCHIVE["test_kms_encryption"],
+        "test_sdk_default_kms_hybrid_transport": (
+            "default_mlkem768",
+            "default_mlkem1024",
+        ),
+        "test_kms_requires_hybrid_before_sending_keys": ("tls12",),
         "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
         "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
         "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),

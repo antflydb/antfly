@@ -2743,9 +2743,8 @@ origin. Set `aws_kms.ca_file` to an absolute PEM trust-bundle path if the
 endpoint uses a private CA. Protect the integrity of the mounted keyring
 and trust bundle. The configured service receives plaintext envelope keys.
 
-Set `"tls_key_exchange": "require_hybrid"` inside each `aws_kms` entry
-to require a hybrid TLS 1.3 handshake before a wrapping or unwrapping
-request. Use `require_mlkem1024` only where the endpoint negotiates
+Each `aws_kms` entry defaults to `"tls_key_exchange": "require_hybrid"`.
+Wrapping and unwrapping require hybrid TLS 1.3 by default. Use `require_mlkem1024` only where the endpoint negotiates
 SecP384r1MLKEM1024. For a private endpoint whose server certificate is
 issued directly by a trusted ML-DSA-87 CA, use
 `require_mlkem1024_mldsa87`. Check real KMS calls in CloudTrail under
@@ -9047,10 +9046,10 @@ key. Cold reopen recovered the cancellation record, and reclamation
 rejected a replacement with matching key identifiers before accepting
 the original staged file once KMS access was restored. This build refused
 selected-table archive publication during a pending rewrap and exported
-successfully after retry or cancellation. A separate process running the
-pre-reservation library with SHA-256 prefix `ae7eede7ab59` wrote before
-the reservation and after it cleared. It could not write while the staged
-successor was pending. [Mixed-version rewrap test](../py/packages/embedded/tests/test_kms_encryption.py)
+successfully after retry or cancellation.
+[Independent writer checks](../py/packages/embedded/tests/test_kms_encryption.py)
+cover the current descriptor at all four failure points. The test no
+longer needs an intermediate encrypted writer from this PR.
 
 An independent process using library `623f1e0d07c1` verified the write
 fence at all four failure points. The writer reused a proof
@@ -15228,6 +15227,25 @@ verified a nested document and two binary columns through local and
 simulated S3 and GCS recovery. A second valid decrypt-capable grant passed
 as a version 1 reader and failed as the version 2 public reader for both
 table types. This checks the supplied grants at restore time only.
+
+The local SDK recovery gate passed 18 cases with stripped ReleaseFast
+CLI `825e11933b23` and SDK `ca60734ee436`. Three checks exercise the
+default policy. With an RSA test identity and no key-exchange override,
+the proxy observed X25519MLKEM768 and SecP384r1MLKEM1024 on separate
+runs. Classical key exchange and TLS 1.2 were refused before a KMS
+request. The private ML-DSA-87 test identity requires the explicit
+`require_mlkem1024_mldsa87` profile. The other seven SDK KMS tests
+use an explicit `compatible` policy on a classical loopback control.
+
+Directory rotation preserved the hashes of the encrypted text segments.
+The recovery identity opened the directory with the writer denied.
+The read-write and read-only mounts each used one KMS decrypt request.
+No additional KMS calls were observed for text queries or updating
+the indexed row. One initial control run returned the old term after
+immediate close and reopen. The assertion remains in the suite. The
+result did not recur in 25 paired KMS reruns or 1,400 local-key cycles.
+The local-key stress logs included cancelled background index appends
+and WAL tail repairs. The cause of the stale result remains unresolved.
 
 The [strict loopback KMS suite](../py/packages/embedded/tests/test_kms_encryption.py)
 passed all fifteen cases with CLI `341c4bc308bb` and embedded library
