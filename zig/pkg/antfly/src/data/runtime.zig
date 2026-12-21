@@ -8143,7 +8143,14 @@ pub const DataServer = struct {
         defer working.deinit();
         var arena = std.heap.ArenaAllocator.init(working.allocator());
         defer arena.deinit();
-        const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) };
+        // Native binding lookups consume absolute deadlines on the catalog clock.
+        const budget = server.write_source.catalog.budget(null);
+        const context: antfly.public_api.operation.RequestContext = .{
+            .setting_admin = true,
+            .deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s,
+            .deadline_io = budget.io,
+            .cancellation = .fromAtomic(&server.background_jobs_shutdown),
+        };
         const continue_sweep = server.recoverNativeRelationSlice(arena.allocator(), context) catch |err| {
             diagnoseNativeRelationRecovery(err, @errorReturnTrace());
             // No error advances the durable cursor. In particular, a scope
@@ -8164,7 +8171,7 @@ pub const DataServer = struct {
             self.native_initial_fk_discovery_after = 0;
         }
         const after = self.native_initial_fk_discovery_after orelse return;
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = boot.node_id, .initial_fk_after = after }, context.deadline_ns);
+        const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = boot.node_id, .initial_fk_after = after }, context);
         if (!std.meta.eql(boot, try observed.requireReady())) return error.SqlRelationOwnerChanged;
         const page = observed.initial_fk_discovery orelse return error.InvalidSqlBackendResponse;
         if (page.after) |next| if (next <= after) return error.InvalidSqlBackendResponse;
@@ -8254,7 +8261,7 @@ pub const DataServer = struct {
                     .alloc = a,
                     .marker = marker,
                     .owner = owner,
-                    .deadline_ns = context.deadline_ns,
+                    .deadline_ns = self.write_source.catalog.requestBudget(context).deadline_ns,
                     .initialized_root = if (state.value.native_child_binding) |receipt| receipt.binding.physical_root_incarnation else null,
                 };
                 try self.liveRuntimeWriteSource().retireMarkedNativeFkReplica(a, marker.group_id, state.value.plan.child.name, .{ .ptr = &authorization, .run = Authorization.verify });
@@ -8354,7 +8361,7 @@ pub const DataServer = struct {
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
         const instance = try source.nativeExecutionInstance();
-        const observation = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = registration.node_id }, context.deadline_ns);
+        const observation = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = registration.node_id }, context);
         if (observation.record == null or !std.mem.eql(u8, &observation.record.?.instance, &instance)) {
             const previous = observation.record;
             const request: wire.Request = .{
@@ -8554,7 +8561,7 @@ pub const DataServer = struct {
     fn recoverHiddenNativeEmptyImage(self: *DataServer, a: std.mem.Allocator, metadata_group: u64, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, target: @import("../metadata/restore_staging.zig").Target, job: @import("../metadata/restore_staging.zig").Job, descriptor: @import("../storage/kernel_owner_descriptor.zig").Descriptor, path: []const u8, context: antfly.public_api.operation.RequestContext) !void {
         const source = try self.ensureKernelOwnerSource();
         const creation: @import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope = .{ .plan_id = job.plan.id, .plan_digest = job.plan_digest };
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = boot.node_id, .binding_table = target.table.table_id, .creation_scope = creation }, context.deadline_ns);
+        const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = boot.node_id, .binding_table = target.table.table_id, .creation_scope = creation }, context);
         if (!observed.registration_current or observed.record == null or !std.meta.eql(observed.record.?, boot)) return error.SqlRelationOwnerChanged;
         if (observed.initialized) |proof| {
             if (proof.boot_generation == boot.generation and std.mem.eql(u8, &proof.binding.native_instance, &boot.instance)) return;
@@ -8586,7 +8593,7 @@ pub const DataServer = struct {
         } else return error.RestoreStagingScopeChanged;
         var publication = try source.snapshotSource().beginPublication(.{ .group_id = ref.group, .table_name = target.table.name, .io = io, .cancellation = context.cancellation });
         defer publication.deinit();
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = boot.node_id, .unpublished_retirement = .{ .scope = ref.plan, .table_id = ref.table } }, context.deadline_ns);
+        const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = boot.node_id, .unpublished_retirement = .{ .scope = ref.plan, .table_id = ref.table } }, context);
         const proof = observed.unpublished_retirement orelse return error.SqlRelationRecoveryIncomplete;
         if (proof.metadata_group != metadata_group or proof.group != ref.group or !proof.descriptor.eql(candidate.table.descriptor) or !std.meta.eql(proof.plan, ref.plan)) return error.SqlRelationOwnerChanged;
         const physical = try source.inspectUnpublishedNativeImage(a, ref.group, proof.descriptor);
@@ -8605,7 +8612,7 @@ pub const DataServer = struct {
         defer prepared.deinit();
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
         _ = self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .retire_unpublished = .{ .expected = boot, .scope = ref.plan, .table_id = ref.table, .proof_digest = try proof.digest() } } }, root, context) catch |submit_error| {
-            const canonical = try self.write_source.catalog.sqlRelationBinding(a, .{ .unpublished_retirement = .{ .scope = ref.plan, .table_id = ref.table } }, context.deadline_ns);
+            const canonical = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .unpublished_retirement = .{ .scope = ref.plan, .table_id = ref.table } }, context);
             if (!canonical.unpublished_retirement_committed or canonical.unpublished_retirement == null or !std.mem.eql(u8, &try canonical.unpublished_retirement.?.digest(), &try proof.digest())) return submit_error;
             // The durable exact proof, rather than transport success, binds
             // this prepared retirement to the committed cancellation.
@@ -8626,7 +8633,7 @@ pub const DataServer = struct {
         const runtime = self.backend_runtime orelse return null;
         const io = runtime.apiIo() orelse return null;
         const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| deadline.remainingMilliseconds() *| std.time.ns_per_ms };
-        const observation = self.write_source.catalog.sqlRelationBinding(a, .{ .node = registration.node_id }, context.deadline_ns) catch return null;
+        const observation = self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = registration.node_id }, context) catch return null;
         const boot = observation.requireReady() catch return null;
         if (!std.mem.eql(u8, &boot.instance, &native)) return null;
         const root = @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir) catch return null;
@@ -9485,8 +9492,12 @@ pub const DataServer = struct {
         try context.ensureActive();
         if (local_decoder_version < required) return error.TableTopologyProtocolUpgradeRequired;
         if (generation == 0 or expected_term == 0) return error.SchemaValidationRuntimeRecoveryRequired;
-        const normalized = try context.platformDeadline();
-        const deadline = normalized.deadline_ns orelse return error.DeadlineExceeded;
+        // Protocol probes and apply waiters compare absolute awake timestamps.
+        // Keep the same request budget through both stages, including a
+        // caller that has normalized its deadline to platform monotonic.
+        const Budget = antfly.public_api.table_catalog.RoutingBudget;
+        const request: Budget = .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io };
+        const deadline = Budget.initIo(null, self.dataRaftIo()).deadlineFrom(request) orelse return error.DeadlineExceeded;
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         const apply_sm = self.data_raft_apply orelse return error.RaftBatchWriteOutcomeUnknown;
         const entry = try self.dataRaftProtocolActivationEntry(group);
@@ -9505,7 +9516,7 @@ pub const DataServer = struct {
             break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group, status.conf_state, raft.host.http_host.host.cfg.local_node_id);
         };
         defer plan.deinit(a);
-        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(normalized.cancellation);
+        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
         const preflight = self.dataRaftBatchProtocolPreflight(a, plan, required, deadline, &cancellation);
         const wire = try schema_log.encode(a, table, generation - 1, bytes);
         defer a.free(wire);
@@ -9542,7 +9553,8 @@ pub const DataServer = struct {
         }
         entry.activation_mutex.unlock();
         activation_locked = false;
-        self.waitForLocalRaftBatchApply(token.?, deadline) catch return error.RaftBatchWriteOutcomeUnknown;
+        const apply_deadline = Budget.initIo(null, apply_sm.apply_outcome_io).deadlineFrom(request).?;
+        self.waitForLocalRaftBatchApply(token.?, apply_deadline) catch return error.RaftBatchWriteOutcomeUnknown;
         const outcome = apply_sm.takeRegisteredApplyOutcome(token.?) orelse return error.RaftBatchWriteOutcomeUnknown;
         token = null;
         switch (outcome) {
@@ -17494,11 +17506,11 @@ pub const DataServer = struct {
         const descriptor = try self.nativeInitialFkDescriptor(scratch, decision.child, decision.range, bootstrap);
         const binding = switch (request.action) {
             .provision => provision: {
-                const scoped = try self.write_source.catalog.sqlRelationBinding(scratch, .{
+                const scoped = try self.write_source.catalog.sqlRelationBindingForRequest(scratch, .{
                     .node = native.owner_node_id,
                     .binding_table = request.child_table_id,
                     .creation_scope = .{ .plan_id = bootstrap.plan_id, .plan_digest = bootstrap.plan_digest },
-                }, context.deadline_ns);
+                }, context);
                 const boot = try scoped.requireReady();
                 if (!std.mem.eql(u8, &boot.identity.metadata_incarnation, &decision.metadata_incarnation))
                     return error.SqlRelationOwnerChanged;
@@ -19064,7 +19076,7 @@ pub const DataServer = struct {
             if (input.native_execution) |hint| if (!native.eql(hint)) return error.SqlRelationOwnerChanged;
             const identity = try self.schemaRecoveryIdentity();
             const creation: @import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope = .{ .plan_id = input.scope.plan_id, .plan_digest = input.scope.plan_digest };
-            const observed = try self.write_source.catalog.sqlRelationBinding(alloc, .{ .node = native.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation }, context.deadline_ns);
+            const observed = try self.write_source.catalog.sqlRelationBindingForRequest(alloc, .{ .node = native.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation }, context);
             const boot = try nativeInitializationBoot(observed, descriptor.native_reset_source != null);
             const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, group_id });
             defer alloc.free(path);
@@ -30579,7 +30591,7 @@ pub const DataServer = struct {
     fn initializeNativeOwnerGroupObserved(self: *DataServer, a: std.mem.Allocator, metadata_group: u64, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext, stage: *NativeOwnerInitStage, table_id: *u64) !void {
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         const source = try self.ensureKernelOwnerSource();
-        var descriptor = try source.loadDescriptorWithDeadline(a, group, table, context.deadline_ns);
+        var descriptor = try source.loadDescriptorForRequest(a, group, table, context);
         defer descriptor.deinit(a);
         table_id.* = descriptor.view().identity.table_id;
         stage.* = .actual_initializer;
@@ -30625,7 +30637,7 @@ pub const DataServer = struct {
         const persistence = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
         const source = try self.ensureKernelOwnerSource();
         try context.ensureActive();
-        const observed = observation orelse try self.write_source.catalog.sqlRelationBinding(a, .{ .node = persistence.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = scope }, context.deadline_ns);
+        const observed = observation orelse try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = persistence.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = scope }, context);
         diagnostic.initialized = observed.initialized != null;
         diagnostic.uninitialized = observed.uninitialized != null;
         diagnostic.stage = .boot_validation;
@@ -35082,7 +35094,7 @@ pub const DataServer = struct {
             if (owner.table.sql_persistence) |native| {
                 const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
                 const identity = try self.schemaRecoveryIdentity();
-                const observed = try self.write_source.catalog.sqlRelationBinding(self.alloc, .{ .node = native.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = .{ .plan_id = owner.scope.plan_id, .plan_digest = owner.scope.plan_digest } }, context.deadline_ns);
+                const observed = try self.write_source.catalog.sqlRelationBindingForRequest(self.alloc, .{ .node = native.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = .{ .plan_id = owner.scope.plan_id, .plan_digest = owner.scope.plan_digest } }, context);
                 const boot = try nativeInitializationBoot(observed, owner.native_reset != null);
                 if (!owner.cancel_recovery) {
                     const path = try std.fmt.allocPrint(self.alloc, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, owner.range.group_id });
@@ -35205,7 +35217,7 @@ pub const DataServer = struct {
         // reservations, then require the existing terminal journal's exact
         // group proof and compare it against the real cold primary stamp.
         if (comptime linked_storage and @import("../metadata/topology_protocol.zig").current_version >= @import("../metadata/topology_protocol.zig").sql_relation_persistence_version) {
-            const observed = try self.write_source.catalog.sqlRelationBinding(self.alloc, .{ .retired_group = group_id }, platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+            const observed = try self.write_source.catalog.sqlRelationBinding(self.alloc, .{ .retired_group = group_id }, self.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s);
             if (observed.native_group_active) return .retained;
             if (observed.retired_group != null or observed.native_retired_image != null or (observed.unpublished_retirement != null and observed.unpublished_retirement_committed)) {
                 const source = try self.ensureKernelOwnerSource();

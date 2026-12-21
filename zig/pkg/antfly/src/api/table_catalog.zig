@@ -78,6 +78,12 @@ pub const CatalogSource = struct {
         return self.budget(null).deadlineFrom(source);
     }
 
+    pub fn requestBudget(self: CatalogSource, context: @import("antfly_local_sources").api_operation.RequestContext) RoutingBudget {
+        var result = self.budget(self.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
+        result.cancellation = context.cancellation;
+        return result;
+    }
+
     pub fn routeFenceDeadline(self: CatalogSource, fence: metadata_api.CatalogRouteFence) ?u64 {
         return self.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
     }
@@ -170,6 +176,13 @@ pub const CatalogSource = struct {
         if (result.snapshot.metadata_group_id == 0 or result.snapshot.graph_intent_protocol < metadata_table_manager.graph_transaction_protocol_version) return error.TableTopologyProtocolUpgradeRequired;
         try request.requireSnapshot(alloc, result.snapshot);
         return result;
+    }
+
+    /// Translate at the catalog boundary, including when storage has already
+    /// normalized the request to the platform monotonic clock.
+    pub fn sqlRelationBindingForRequest(self: CatalogSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, context: @import("antfly_local_sources").api_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
+        try context.ensureActive();
+        return self.sqlRelationBinding(alloc, query, self.requestBudget(context).deadline_ns);
     }
 
     pub fn sqlRelationBinding(self: CatalogSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {

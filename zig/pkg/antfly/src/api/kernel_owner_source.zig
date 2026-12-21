@@ -1699,6 +1699,47 @@ test "source owner deadlines normalize executor clock epochs without extending b
     try std.testing.expectEqual(native_context.deadline_ns, (try platformDeadlineContext(native_context)).deadline_ns);
 }
 
+test "native relation bindings translate normalized deadlines back to the catalog clock" {
+    const Fixture = struct {
+        const boots = @import("../metadata/sql/relation_lifecycle/boots.zig");
+        calls: usize = 0,
+
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = 10 };
+        }
+        fn observe(raw: *anyopaque, _: std.mem.Allocator, _: boots.Query, deadline: ?u64) !boots.Observation {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(deadline.? > 10 and deadline.? <= 10 + std.time.ns_per_s);
+            self.calls += 1;
+            return .{ .record = null, .registration_current = false };
+        }
+        fn capture(_: *anyopaque, _: []const u8, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            try std.testing.expect(deadline.? > 10 and deadline.? <= 10 + std.time.ns_per_s);
+            return error.DescriptorCaptureReached;
+        }
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.UnexpectedSnapshot;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+    };
+    var fixture: Fixture = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Fixture.now;
+    const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+    const catalog: table_catalog.CatalogSource = .{
+        .ptr = &fixture,
+        .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+        .vtable = &.{ .sql_relation_boot = Fixture.observe, .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .free_routing_snapshot = Fixture.freeRouting },
+    };
+    const context: request_operation.RequestContext = .{ .deadline_ns = 10 + std.time.ns_per_s, .deadline_io = catalog.io };
+    var owner = ProvisionedKernelOwnerSource.init(std.testing.allocator, "unused", catalog, read_gate.alreadyReadSafeBarrier());
+    try std.testing.expectError(error.DescriptorCaptureReached, owner.loadDescriptorForRequest(std.testing.allocator, 1, "docs", try context.platformDeadline()));
+    _ = try catalog.sqlRelationBindingForRequest(std.testing.allocator, .{ .node = 1 }, try context.platformDeadline());
+    try std.testing.expectError(error.DeadlineExceeded, catalog.sqlRelationBindingForRequest(std.testing.allocator, .{ .node = 1 }, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
 test "source owner visibility wait bounds descriptor acquisition" {
     const Fixture = struct {
         deadline: u64,
@@ -3112,8 +3153,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     pub fn initializedRelationBindingAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, metadata_group: u64, group: u64, table_name: []const u8, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
         try context.ensureActive();
-        const normalized = try platformDeadlineContext(context);
-        var descriptor = try self.loadDescriptorWithDeadline(alloc, group, table_name, normalized.deadline_ns);
+        var descriptor = try self.loadDescriptorForRequest(alloc, group, table_name, context);
         defer descriptor.deinit(alloc);
         return self.initializedRelationBindingForDescriptorAtRoot(alloc, metadata_group, group, table_name, descriptor.path, descriptor.view(), null, boot, root, context);
     }
@@ -3223,7 +3263,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!std.mem.eql(u8, &schema_digest, &bootstrap.public_schema_json_digest)) return error.InitialChildPublicationChanged;
         const normalized = try platformDeadlineContext(context);
         const scope: attestation.CreationScope = .{ .plan_id = bootstrap.plan_id, .plan_digest = bootstrap.plan_digest };
-        const observed = try self.catalog.sqlRelationBinding(alloc, .{ .node = native.owner_node_id, .binding_table = bootstrap.namespace.table_id, .creation_scope = scope }, normalized.deadline_ns);
+        const observed = try self.catalog.sqlRelationBindingForRequest(alloc, .{ .node = native.owner_node_id, .binding_table = bootstrap.namespace.table_id, .creation_scope = scope }, normalized);
         const boot = try observed.requireReady();
         const proof = observed.initialized orelse return error.SqlRelationRecoveryIncomplete;
         try proof.verify();
@@ -3324,12 +3364,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                 previous.boot_generation >= boot.generation or !std.meta.eql(previous.creation_scope, creation_scope) or
                 descriptor.sql_persistence == null or !previous.binding.descriptor.eql(descriptor.sql_persistence.?)) return error.SqlRelationOwnerChanged;
         }
-        const no_ack_observed = try self.catalog.sqlRelationBinding(alloc, .{
+        const no_ack_observed = try self.catalog.sqlRelationBindingForRequest(alloc, .{
             .node = boot.identity.node_id,
             .binding_table = descriptor.identity.table_id,
             .creation_scope = creation_scope,
             .initial_fk_replacement = if (replacement) |previous| try previous.digest() else null,
-        }, normalized.deadline_ns);
+        }, normalized);
         if (!no_ack_observed.registration_current or no_ack_observed.record == null or
             no_ack_observed.record.?.generation != boot.generation or
             !std.mem.eql(u8, &no_ack_observed.record.?.instance, &boot.instance)) return error.SqlRelationOwnerChanged;
@@ -3442,7 +3482,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const scope: attestation.CreationScope = .{ .plan_id = bootstrap.value.plan_id, .plan_digest = bootstrap.value.plan_digest };
             if (!std.meta.eql(before.creation_scope, @as(?attestation.CreationScope, scope)))
                 return error.InitialChildPublicationChanged;
-            const observed = try self.catalog.sqlRelationBinding(alloc, .{ .node = boot.node_id, .binding_table = descriptor.identity.table_id, .creation_scope = scope }, normalized.deadline_ns);
+            const observed = try self.catalog.sqlRelationBindingForRequest(alloc, .{ .node = boot.node_id, .binding_table = descriptor.identity.table_id, .creation_scope = scope }, normalized);
             const current_boot = try observed.requireReady();
             if (!std.meta.eql(boot, current_boot)) return error.SqlRelationOwnerChanged;
             switch (origin) {
@@ -5106,7 +5146,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // the producer never waits for its own pin.
         try self.enrollReplacement(group, table);
         defer self.endNativeInitialization(group);
-        const observed = try self.catalog.sqlRelationBinding(a, .{ .node = expected_boot.node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation_scope }, normalized.deadline_ns);
+        const observed = try self.catalog.sqlRelationBindingForRequest(a, .{ .node = expected_boot.node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation_scope }, normalized);
         const boot = observed.record orelse return error.SqlRelationOwnerChanged;
         const attempt = observed.image_attempt orelse return error.SqlRelationRecoveryIncomplete;
         const admission = observed.empty_target orelse return error.SqlRelationRecoveryIncomplete;
@@ -7031,6 +7071,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
+    pub fn loadDescriptorForRequest(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, context: request_operation.RequestContext) !LoadedDescriptor {
+        try context.ensureActive();
+        return self.loadDescriptorWithBudget(alloc, group_id, table_name, self.catalog.requestBudget(context));
+    }
+
+    /// The deadline is already in the catalog clock domain.
     pub fn loadDescriptorWithDeadline(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -10070,7 +10116,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn requireNativeMaintenanceLease(self: *ProvisionedKernelOwnerSource, a: std.mem.Allocator, request: @import("native_relation_maintenance.zig").Request, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").MaintenanceLease {
         try @import("native_relation_maintenance.zig").requireAuthority(context);
-        const observed = try self.catalog.sqlRelationBinding(a, .{ .maintenance = request }, context.deadline_ns);
+        const observed = try self.catalog.sqlRelationBindingForRequest(a, .{ .maintenance = request }, context);
         const grant = observed.maintenance orelse return error.SqlTemporaryRelationNotOwned;
         try grant.requireFor(request, platform_time.realtimeNs() / std.time.ns_per_ms);
         const initialized = observed.initialized orelse return error.SqlRelationRecoveryIncomplete;
@@ -10100,7 +10146,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const lease_budget_ns = std.math.mul(u64, grant.expires_at_ms - now_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| lease_budget_ns);
         context.deadline_io = null;
-        var descriptor = try self.loadDescriptorWithDeadline(a, request.owner_group_id, table, context.deadline_ns);
+        var descriptor = try self.loadDescriptorForRequest(a, request.owner_group_id, table, context);
         defer descriptor.deinit(a);
         const view = descriptor.view();
         try request.requireTable(.{ .table_id = view.identity.table_id, .name = table, .sql_persistence = view.sql_persistence, .schema_json = view.schema_json, .indexes_json = view.indexes_json });
@@ -10302,7 +10348,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const supplied_group = if (comptime @hasField(@TypeOf(input), "parent_group_id")) input.parent_group_id else input.child_group_id;
         if (supplied_group != group) return error.IntegrityTopologyChanged;
         const normalized = try platformDeadlineContext(context);
-        var captured = try self.loadDescriptorWithDeadline(alloc, group, table, normalized.deadline_ns);
+        var captured = try self.loadDescriptorForRequest(alloc, group, table, normalized);
         defer captured.deinit(alloc);
         var lease = try self.acquireControlWithControls(group, table, .{ .allow_deferred_catalog = true, .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
         defer lease.deinit();
@@ -10440,7 +10486,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer captured.deinit(a);
         if (captured.sql_persistence == null or !captured.sql_persistence.?.eql(selected) or
             captured.identity.table_id != decision.fence.namespace.table_id or captured.identity.shard_id != decision.fence.namespace.shard_id or captured.identity.range_id != decision.fence.namespace.range_id) return error.SqlRelationOwnerChanged;
-        const observed = try self.catalog.sqlRelationBinding(a, .{ .node = selected.owner_node_id, .binding_table = captured.identity.table_id }, normalized.deadline_ns);
+        const observed = try self.catalog.sqlRelationBindingForRequest(a, .{ .node = selected.owner_node_id, .binding_table = captured.identity.table_id }, normalized);
         const boot = observed.record orelse return error.SqlRelationOwnerUnavailable;
         try boot.validate();
         if (!observed.registration_current or (boot.phase != .ready and boot.phase != .draining)) return error.SqlRelationOwnerChanged;
@@ -10965,7 +11011,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const scope = restore_scope orelse return error.RestoreStagingScopeChanged;
             if (scope.population == null or scope.native_empty_origin != null or publication_request != null) return error.RestoreStagingScopeChanged;
             break :captured value.*;
-        } else try self.catalog.sqlRelationBinding(self.alloc, .{ .node = native.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation_scope, .published_restore = publication_request }, controls.execution_deadline_ns);
+        } else try self.catalog.sqlRelationBinding(self.alloc, .{ .node = native.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation_scope, .published_restore = publication_request }, self.catalog.deadlineFrom(.{ .deadline_ns = controls.execution_deadline_ns, .io = controls.execution_io }));
         if (publication_request) |expected| try (observed.published_restore orelse return error.RestoreStagingScopeChanged).requireFor(expected);
         const current_boot = try self.requireCurrentNativeBoot(native, observed);
         const boot = if (published != null) published_boot: {
@@ -11029,7 +11075,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         self.mutex.unlock();
         if (local_node != native.owner_node_id or local_store != native.owner_store_id) return false;
         const actual_instance = try self.nativeExecutionInstance();
-        const observed = try self.catalog.sqlRelationBinding(alloc, .{ .node = native.owner_node_id, .binding_table = selection.table_id }, normalized.deadline_ns);
+        const observed = try self.catalog.sqlRelationBindingForRequest(alloc, .{ .node = native.owner_node_id, .binding_table = selection.table_id }, normalized);
         const current = observed.record orelse return false;
         try current.validate();
         if (!observed.registration_current or current.identity.node_id != local_node or current.identity.store_id != local_store or
@@ -11056,7 +11102,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub fn nativeGroupProofAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, context: request_operation.RequestContext) !?NativeGroupProof {
         try context.ensureActive();
         const normalized = try platformDeadlineContext(context);
-        var descriptor = try self.loadDescriptorWithDeadline(alloc, group, table, normalized.deadline_ns);
+        var descriptor = try self.loadDescriptorForRequest(alloc, group, table, normalized);
         defer descriptor.deinit(alloc);
         if (descriptor.sql_persistence == null) return null;
         return try self.nativeProofForDescriptor(descriptor.view(), .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
