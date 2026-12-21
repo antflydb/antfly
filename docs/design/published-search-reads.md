@@ -391,9 +391,21 @@ and incoming groups remain unavailable while the worker closes the old
 store and opens the new one. On return it looks up reservations by ID
 because other groups may have resized the map. Budget rejection permits
 at most one additional eviction before yielding to consensus. Ordered pressure relief closes at most one extra store outside the
-stripe per batch. Read-only cache misses, non-ordered pressure trimming
-and final retirement still perform work
-under the stripe. Measure those paths separately under cache churn.
+stripe per batch.
+
+Single-transaction control reads share the store lifetime pins used by
+snapshot export. Reserve a missing path and its slot before unlocking
+for open and eviction. Check placement again before taking the reader
+pin. Release the stripe before reading the committed prefix and drop
+the pin after the storage transaction ends. This lets an unrelated
+group commit during a cold observation. Replacement waits for pins on
+its own group. Multi-step transitions retain their stronger fence.
+Reserve retirement fences when admitting stores and preparations.
+The last reader and placement retirement can then close a store outside
+the stripe without allocating. Charge its slot and reject reopen until
+close completes. Pinned control lookups trim at most one unpinned
+victim per call. General cache misses outside these paths and ordinary
+non-ordered pressure trimming still require measurement under cache churn.
 
 For a WAL-backed ordered write with a maintenance owner, a foreground
 soft-compaction preference applies only to ordinary writers. Both
@@ -792,6 +804,21 @@ Implementation and qualification are tracked separately.
   maintenance cases passed, including a blocked rotation sharing a
   lane with another owner. This exercises injected allocation and I/O
   failures, without simulating full cluster saturation.
+- [x] Run 1061 omitted the cold observation regression. Run 1062 at
+  `1596f68ff9` added it to the explicit storage test selection and
+  passed 138 data tests plus four local tests. Ten additional serial
+  runs of each isolation case passed. With a cold protocol lookup
+  parked, the same path rejected a second open and a write. A sibling
+  in the same stripe committed and read its watermark. All reader,
+  preparation and opening reservations drained before the next write.
+- [x] Run 1063 at `1596f68ff9` passed all 98 steps including 16
+  QuePaxa, eight ordered apply and 30 statement admission tests.
+- [x] Run 1064 at `6afac8dfed` passed 138 storage and four local tests.
+  A reduced target evicted one store on a control read. A deliberately
+  parked last-reader close fenced a readmitted path while a sibling
+  committed and observed its next watermark. Ten repeats of all four
+  isolation and allocation-failure cases passed without leaks. This
+  revision still needs combined consensus and sustained qualification.
 - [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
