@@ -34101,6 +34101,26 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
         runtime->quant_row_gemv_calls += 1;
     } else {
         row_gemv_pipeline = nil;
+        // A small K-quant batch the row grid does not take (a vocabulary
+        // head) runs as one single-row launch a row: the multi-row kernel
+        // costs about twice that, and each row keeps the bits it gets alone.
+        if (descriptor->rows >= 2u && descriptor->rows <= ANTFLY_ROW_GEMV_BATCH_ROWS_MAX &&
+            (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_K || descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q6_K) &&
+            descriptor->input_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
+            descriptor->output_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
+            descriptor->sumsq_buffer == nil && descriptor->sumsq_partials == 0u &&
+            antfly_metal_parallel_row_kernels(runtime) &&
+            !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ROW_GEMV_BATCH"))) {
+            antfly_metal_quant_matmul_descriptor row = *descriptor;
+            row.rows = 1u;
+            for (size_t index = 0; index < descriptor->rows; ++index) {
+                row.input_offset = descriptor->input_offset + index * descriptor->in_dim * sizeof(float);
+                row.output_offset = descriptor->output_offset + index * descriptor->out_dim * sizeof(float);
+                const int status = antfly_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &row);
+                if (status != 0) return status;
+            }
+            return 0;
+        }
     }
     if (descriptor->sumsq_buffer != nil && !use_reduce_sumsq) return failure_code;
     antfly_metal_linear_params params = {
