@@ -42,16 +42,17 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     keyring = tmp_path / "file-keys.json"
     wrong_keyring = tmp_path / "wrong-file-keys.json"
-    for path in (keyring, wrong_keyring):
+
+    def new_keyring(path, name):
         path.write_text(
             json.dumps(
-                {
-                    "active": "disk",
-                    "keys": [{"id": "disk", "key": secrets.token_hex(32)}],
-                }
+                {"active": name, "keys": [{"id": name, "key": secrets.token_hex(32)}]}
             )
         )
         path.chmod(0o600)
+
+    new_keyring(keyring, "disk")
+    passphrase = secrets.token_hex(32)
     encrypted_file = tmp_path / "service.aflite"
     file = tmp_path / "legacy-service.aflite" if migrate else encrypted_file
     document, row, sample = (secrets.token_hex(32) for _ in range(3))
@@ -91,7 +92,7 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
         with psycopg.connect(**connection) as pg:
             pg.execute(
                 "CREATE TABLE visits(id BIGINT PRIMARY KEY, notes TEXT NOT NULL, "
-                "value256 TEXT NOT NULL, value512 TEXT NOT NULL)"
+                "value256 TEXT NOT NULL, value512 TEXT NOT NULL, secret BYTEA NOT NULL)"
             )
             values = pg.execute(
                 "SELECT crypt(%s,gen_salt('sha256crypt',1000)), "
@@ -100,7 +101,13 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
                 prepare=True,
             ).fetchone()
             assert values[0].startswith("$5$") and values[1].startswith("$6$")
-            pg.execute("INSERT INTO visits VALUES (1, %s, %s, %s)", (row, *values))
+            pg.execute(
+                "INSERT INTO visits VALUES (1, %s, %s, %s, "
+                "pgp_sym_encrypt(%s, %s, 'cipher-algo=aes256'))",
+                (row, *values, sample, passphrase),
+            )
+            sealed = pg.execute("SELECT secret FROM visits WHERE id=1").fetchone()[0]
+            assert sealed and sample.encode() not in sealed
             pg.execute("CREATE INDEX visits_notes ON visits(notes)")
         url = server.api_url + "/tables/patients"
         requests.post(
@@ -117,6 +124,7 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
             source_bytes = file.read_bytes()
             assert all(value.encode() in source_bytes for value in values)
             assert sample.encode() not in source_bytes
+            assert passphrase.encode() not in source_bytes
             assert row.encode() in source_bytes and document.encode() in source_bytes
             encrypt = [
                 binary,
@@ -150,42 +158,147 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, m
             ],
         )
         server.restart()
-        with psycopg.connect(**connection) as pg:
-            assert pg.execute(
-                "SELECT id FROM visits WHERE notes=%s", (row,)
-            ).fetchone() == (1,)
-            assert pg.execute("SELECT notes FROM visits WHERE id=1").fetchone() == (
-                row,
+
+        def search_hits(term):
+            search = requests.post(
+                url + "/query",
+                json={"full_text_search": {"query": term}, "limit": 1},
+                auth=auth,
+                timeout=30,
             )
-            assert pg.execute(
-                "SELECT value256, value512, crypt(%s,value256), crypt(%s,value512) "
-                "FROM visits WHERE id=1",
-                (sample, sample),
-                prepare=True,
-            ).fetchone() == (*values, *values)
-        response = requests.get(url + "/documents/p1", auth=auth, timeout=30)
-        response.raise_for_status()
-        assert response.json() == {"note": document}
-        search = requests.post(
-            url + "/query",
-            json={"full_text_search": {"query": document}, "limit": 1},
-            auth=auth,
-            timeout=30,
-        )
-        search.raise_for_status()
-        assert search.json()["responses"][0]["hits"]["hits"][0]["_id"] == "p1"
+            search.raise_for_status()
+            return search.json()["responses"][0]["hits"]["hits"]
+
+        def verify_reopen(previous=None):
+            with psycopg.connect(**connection) as pg:
+                assert pg.execute(
+                    "SELECT id FROM visits WHERE notes=%s", (row,)
+                ).fetchone() == (1,)
+                if previous:
+                    assert (
+                        pg.execute(
+                            "SELECT id FROM visits WHERE notes=%s", (previous[0],)
+                        ).fetchall()
+                        == []
+                    )
+                assert pg.execute("SELECT notes FROM visits WHERE id=1").fetchone() == (
+                    row,
+                )
+                assert pg.execute(
+                    "SELECT value256, value512, crypt(%s,value256), crypt(%s,value512) "
+                    "FROM visits WHERE id=1",
+                    (sample, sample),
+                    prepare=True,
+                ).fetchone() == (*values, *values)
+                assert pg.execute(
+                    "SELECT secret, pgp_sym_decrypt(secret, %s) FROM visits WHERE id=1",
+                    (passphrase,),
+                    prepare=True,
+                ).fetchone() == (sealed, sample)
+            response = requests.get(url + "/documents/p1", auth=auth, timeout=30)
+            response.raise_for_status()
+            assert response.json() == {"note": document}
+            assert search_hits(document)[0]["_id"] == "p1"
+            if previous:
+                assert not search_hits(previous[1])
+
+        def protected_bytes(target):
+            data = target.read_bytes()
+            assert data and sealed not in data
+            for marker in (*markers, sample, passphrase, *values):
+                assert marker.encode() not in data
+            return data
+
+        def inspect_protection(target, ring):
+            result = subprocess.run(
+                [
+                    binary,
+                    "backup",
+                    "inspect",
+                    "--input",
+                    target,
+                    "--file-keyring",
+                    ring,
+                    "--staging-dir",
+                    tmp_path,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=45,
+            )
+            report = json.loads(result.stdout)
+            assert report["completeness"]["scan_complete"], report
+            assert report["inventory"]["documents"] == 2
+            return report["source"]["file_protection"]
+
+        markers = [row, document]
+        verify_reopen()
+        # Only the successor keyring is present on each restart. The rotated
+        # copy contains both storage models and their derived indexes.
+        for action in ("rewrap", "rekey"):
+            server.pause(crash=True)
+            before = inspect_protection(file, keyring)
+            source_digest = hashlib.sha256(protected_bytes(file)).digest()
+            successor = tmp_path / f"{action}.json"
+            new_keyring(successor, action)
+            output = tmp_path / f"{action}.aflite"
+            subprocess.run(
+                [
+                    binary,
+                    "lite",
+                    "--file-keyring",
+                    keyring,
+                    action,
+                    file,
+                    "--out",
+                    output,
+                    "--new-keyring",
+                    successor,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=45,
+            )
+            protected_bytes(output)
+            after = inspect_protection(output, successor)
+            assert after["wrapping_key_id"] == action
+            assert after["cipher"] == "aes256-gcm"
+            assert (before["file_id"] == after["file_id"]) == (action == "rewrap")
+            assert hashlib.sha256(file.read_bytes()).digest() == source_digest
+            refused = subprocess.run(
+                [binary, "lite", "--file-keyring", keyring, "check", output],
+                capture_output=True,
+                timeout=45,
+            )
+            assert refused.returncode != 0
+            file.unlink()
+            keyring.unlink()
+            file, keyring = output, successor
+            server.resume()
+            verify_reopen()
+
+            # New durable writes must update both indexes under the successor.
+            previous = (row, document)
+            row, document = secrets.token_hex(32), secrets.token_hex(32)
+            markers.extend((row, document))
+            with psycopg.connect(**connection) as pg:
+                pg.execute("UPDATE visits SET notes=%s WHERE id=1", (row,))
+            requests.post(
+                url + "/batch",
+                json={"inserts": {"p1": {"note": document}}, "sync_level": "full_text"},
+                auth=auth,
+                timeout=30,
+            ).raise_for_status()
+            server.pause(crash=True)
+            server.resume()
+            verify_reopen(previous)
         failed = False
     finally:
         server.stop(test_failed=failed)
 
-    stored = file.read_bytes()
-    assert (
-        file.stat().st_size
-        and document.encode() not in stored
-        and row.encode() not in stored
-        and sample.encode() not in stored
-        and all(value.encode() not in stored for value in values)
-    )
+    stored = protected_bytes(file)
+    # The negative restart also uses the current key ID with different bytes.
+    new_keyring(wrong_keyring, "rekey")
     subprocess.run(
         [binary, "lite", "--file-keyring", keyring, "check", file],
         check=True,

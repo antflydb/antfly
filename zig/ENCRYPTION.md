@@ -9921,6 +9921,21 @@ checked the stopped file for plaintext. The migration case also verified
 the stored strings were visible before encryption. All 47 focused Zig
 tests passed, including work admission and cancellation within the rounds.
 
+Stripped Debug CLI `1c96193302d6` passed the 14 PostgreSQL 18.7
+interoperability cases. The extended [Lite Pgwire drill](e2e/antfly/test_lite_schema_handoff.py)
+passed on encrypted APFS for a fresh file and a file migrated from
+plaintext. Both cases stored a pgcrypto AES-256 ciphertext alongside the
+SHA-crypt results, a relational index and a full-text document index.
+Rewrapping preserved the file ID. Rekeying replaced it. Each successor
+refused its predecessor's keyring, and the drill removed the predecessor
+file and keyring before reopening. The pgcrypto ciphertext stayed
+byte-identical and decrypted with its separate passphrase. After each
+rotation the drill updated both indexes and killed the process. On restart
+the new values matched and the previous values no longer matched.
+The stopped encrypted files contained none of the tested plaintext
+markers or the raw pgcrypto ciphertext. These local fixtures used
+loopback Pgwire without transport encryption.
+
 For compatibility with existing PostgreSQL values, `encrypt`, `decrypt`,
 `encrypt_iv` and `decrypt_iv` accept binary inputs with AES-128, AES-192 or
 AES-256 and CBC, ECB or CFB mode. These raw operations provide no
