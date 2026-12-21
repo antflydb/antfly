@@ -11919,7 +11919,11 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             var item: readers_api.Result = .{ .text = try allocator.dupe(u8, result.text) };
             errdefer readers_api.deinitResult(allocator, &item);
-            item.completion = try imageCompletion(allocator, result.text, result.completion);
+            if (request.task == .detect) {
+                try validateDetections(result);
+            } else {
+                item.completion = try imageCompletion(allocator, result.text, result.completion);
+            }
             item.fields_json = try readerFieldsJsonAlloc(allocator, result.fields);
             item.regions = try readerRegionsAlloc(allocator, result.regions);
             out[i] = item;
@@ -12185,7 +12189,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
+                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
             }
         }
 
@@ -12202,7 +12206,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, broker_batch);
 
         // Direct batches acquire their full execution lease here. Singleton
         // native-batch candidates above are admitted once by the broker leader
@@ -12226,7 +12230,7 @@ pub const Node = struct {
             null,
             execution_control,
         );
-        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, request.task, batch);
     }
 
     fn tryReadEncodedImagesViaBroker(
@@ -12487,7 +12491,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, broker_batch);
 
         try self.reserveAdmissionUnits(required_units);
         defer self.releaseSlotUnits(required_units);
@@ -12507,7 +12511,7 @@ pub const Node = struct {
             if (cancellation.isCancelled()) return error.Canceled;
             try ensureDirectEmbeddingDeadline(deadline_ns);
         }
-        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, batch);
     }
 
     const BorrowedReadControl = struct {
@@ -13223,6 +13227,7 @@ pub const Node = struct {
         if (results.len != image_datas.len) return error.InvalidReadResultCount;
 
         for (results, 0..) |result, i| {
+            if (task == .detect) try validateDetections(result);
             const result_allocator = if (result_allocators) |allocators| allocators[i] else allocator;
             var item: readers_api.Result = .{
                 .text = try result_allocator.dupe(u8, result.text),
@@ -24789,13 +24794,13 @@ pub const Node = struct {
         return .{ .value = .{ .model = installed.model, .revision = revision, .revision_source = "verified_installation" } };
     }
 
-    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, supplied: readers_api.BatchResult) !readers_api.BatchResult {
+    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, task: readers_api.Task, supplied: readers_api.BatchResult) !readers_api.BatchResult {
         var batch = supplied;
         errdefer batch.deinit(allocator);
         try control.check();
         for (batch.items) |*item| {
             // Generative readers already validated their structured reports.
-            if (item.document_json == null) item.completion = try imageCompletion(allocator, item.text, item.completion);
+            if (task == .read and item.document_json == null) item.completion = try imageCompletion(allocator, item.text, item.completion);
         }
         if (selection.publication == null) return batch;
         for (batch.items) |item| {
@@ -25906,6 +25911,18 @@ pub const Node = struct {
         return out;
     }
 
+    // Detection succeeds with an empty transcript, including when no boxes
+    // were found. Never pass its result through transcript quality checks.
+    fn detectionObject(a: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
+        return .{
+            .object = "read",
+            .index = @intCast(index),
+            .status = "complete",
+            .text = "",
+            .regions = try copyDetections(a, result),
+        };
+    }
+
     pub fn readImages(self: *Node, ctx: *httpx.Context) !httpx.Response {
         var request_entropy: [16]u8 = undefined;
         ctx.io.random(&request_entropy);
@@ -26391,7 +26408,6 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
-                if (detecting and results_out[i].regions == null) results_out[i].regions = &.{};
                 if (body.detector) |name| {
                     results_out[i].detector = name;
                     results_out[i].detections = evidence[i];
@@ -26484,10 +26500,12 @@ pub const Node = struct {
 
         var completion_tokens: usize = 0;
         for (results, 0..) |result, i| {
-            if (detecting) validateDetections(result) catch |err| return inferenceFailureResponse(ctx, err);
-            completion_tokens += estimateTextTokens(result.text);
-            results_out[i] = try borrowApiReadObject(alloc, result, i);
-            if (detecting and results_out[i].regions == null) results_out[i].regions = &.{};
+            if (detecting) {
+                results_out[i] = detectionObject(alloc, result, i) catch |err| return inferenceFailureResponse(ctx, err);
+            } else {
+                completion_tokens += estimateTextTokens(result.text);
+                results_out[i] = try borrowApiReadObject(alloc, result, i);
+            }
             if (body.detector) |name| {
                 results_out[i].detector = name;
                 results_out[i].detections = evidence[i];
@@ -63993,6 +64011,30 @@ test "standalone OCR preserves truncation and rejects empty or ragged generative
             }
         }
     }
+}
+
+test "reader task detection accepts empty transcripts only for validated detections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var result = readers_mod.Result{ .allocator = a, .text = "" };
+    const empty = try Node.detectionObject(a, result, 0);
+    try std.testing.expectEqualStrings("complete", empty.status.?);
+    try std.testing.expectEqual(0, empty.regions.?.len);
+    try std.testing.expectEqual(.unresolved, try Node.imageCompletion(a, "", .complete));
+
+    var regions = [_]readers_mod.Region{.{ .text = "", .bbox = .{ 1, 2, 3, 4 }, .confidence = 0.9, .coordinate_space = .image_pixels_top_left }};
+    result.regions = &regions;
+    const item = try Node.detectionObject(a, result, 1);
+    try std.testing.expectEqualStrings("complete", item.status.?);
+    try std.testing.expectEqualStrings("", item.text);
+    try std.testing.expectEqual(1, item.regions.?.len);
+    try std.testing.expectEqual(1, item.index);
+    result.completion = .unresolved;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
+    result.completion = .complete;
+    regions[0].confidence = null;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
 }
 
 test "reader task detection isolates typed image evidence and rejects non-image inputs" {
