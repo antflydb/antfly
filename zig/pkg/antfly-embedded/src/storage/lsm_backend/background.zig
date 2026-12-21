@@ -29,7 +29,7 @@ pub const Executor = struct {
         return .{
             .jobs = runtime.durable_jobs,
             .owner_id = owner_id,
-            .detached = runtime.backend != .manual,
+            .detached = runtime.backend != .manual and !runtime.durable_jobs.executesInline(),
         };
     }
 
@@ -37,7 +37,7 @@ pub const Executor = struct {
         return .{
             .jobs = jobs,
             .owner_id = owner_id,
-            .detached = true,
+            .detached = !jobs.executesInline(),
         };
     }
 

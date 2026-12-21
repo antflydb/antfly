@@ -4927,6 +4927,9 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 releaseWriteReader(BackendType, self.backend, .write_txn);
                 self.closed = true;
             };
+            if (comptime @hasDecl(BackendType, "admitYieldableWrite")) {
+                if (self.batch_options.try_write_gate) try self.backend.admitYieldableWrite(&self.mutable, &self.bulk_appends);
+            }
             const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
             defer if (comptime @hasDecl(BackendType, "admitCommit")) {
                 if (comptime @hasDecl(BackendType, "admitPreparedCommit")) {
@@ -9527,6 +9530,9 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 releaseWriteReader(BackendType, self.backend, .write_txn);
                 self.closed = true;
             };
+            if (comptime @hasDecl(BackendType, "admitYieldableWrite")) {
+                if (self.batch_options.try_write_gate) try self.backend.admitYieldableWrite(&self.mutable, &self.bulk_appends);
+            }
             const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
             defer if (comptime @hasDecl(BackendType, "admitCommit")) {
                 if (comptime @hasDecl(BackendType, "admitPreparedCommit")) {
