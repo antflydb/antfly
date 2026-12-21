@@ -2083,6 +2083,15 @@ fn includeSplitRangeBounds(
 test "internal node split range loads child ranges in one sorted batch" {
     const TestIndex = struct {
         alloc: Allocator,
+        write_profile: hbc_runtime.WriteProfile = .{},
+
+        fn putNamespaced(_: *@This(), _: anytype, _: store.Namespace, _: []const u8, _: []const u8) !void {
+            return error.WriteFailed;
+        }
+
+        fn deleteNamespaced(_: *@This(), _: anytype, _: store.Namespace, _: []const u8) !void {
+            return error.UnexpectedDelete;
+        }
 
         fn getCachedMetadata(_: @This(), _: u64) ?[]const u8 {
             return null;
@@ -2138,14 +2147,17 @@ test "internal node split range loads child ranges in one sorted batch" {
         .children = &children,
         .members = &.{},
     };
-    const index = TestIndex{ .alloc = std.testing.allocator };
+    var index = TestIndex{ .alloc = std.testing.allocator };
     var txn = TestTxn{ .first = first, .second = second };
-    var range = (try computeNodeSplitRange(index, &txn, &node, isNotFoundGeneric)).?;
+    var range = (try computeNodeSplitRange(&index, &txn, &node, isNotFoundGeneric)).?;
     defer range.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), txn.calls);
     try std.testing.expectEqualStrings("a", range.min_key);
     try std.testing.expectEqualStrings("z", range.max_key);
+
+    // The computed bounds still belong to the caller if persistence fails.
+    try std.testing.expectError(error.WriteFailed, saveNodeSplitRange(&index, &txn, &node, isNotFoundGeneric));
 }
 
 test "leaf node split range loads member metadata in one sorted batch" {
@@ -2204,12 +2216,9 @@ test "leaf node split range loads member metadata in one sorted batch" {
 }
 
 pub fn saveNodeSplitRange(self: anytype, txn: anytype, node: *const types.Node, is_not_found: fn (anyerror) bool) !void {
-    const maybe_range = try computeNodeSplitRange(self, txn, node, is_not_found);
+    var maybe_range = try computeNodeSplitRange(self, txn, node, is_not_found);
+    defer if (maybe_range) |*range| range.deinit(self.alloc);
     try putNodeSplitRange(self, txn, node.id, if (maybe_range) |*range| range else null, is_not_found);
-    if (maybe_range) |range| {
-        var owned = range;
-        owned.deinit(self.alloc);
-    }
 }
 
 pub fn putNodeSplitRange(
@@ -11051,6 +11060,16 @@ pub fn batchInsertWithMetadataOptions(
             try self.beginRuntimeBatchTxn();
         errdefer batch.abort();
         errdefer abortVectorCacheMutationsIfSupported(self);
+        // A bulk session skips per-batch publication, so the normal
+        // publication abort cannot restore a partially split tree. Preserve
+        // earlier committed batches, which may be ahead of the public root.
+        const before = self.metadata;
+        errdefer if (comptime @hasDecl(Index, "crossBatchPublicationActive")) {
+            if (self.crossBatchPublicationActive()) {
+                self.metadata = before;
+                self.clearAllCaches();
+            }
+        };
         const appended = if (comptime @hasField(Index, "bulk_commit_rotation")) options.append_replay_subtree and
             self.bulk_commit_rotation.budget == 0 and try appendReplaySubtree(self, &batch, items, options, now_fn, elapsed_fn) else false;
         const grouped = if (appended) true else if (options.coalesce_leaf_writes)
