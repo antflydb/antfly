@@ -20,5 +20,7 @@ test {
     _ = @import("storage/db/runtime_callbacks.zig");
     _ = @import("storage/db/resolver_curation.zig");
     _ = @import("storage/db/resolution_runtime.zig");
+    _ = @import("storage/db/promotion_runtime.zig");
+    _ = @import("storage/db/catalog/resolver_catalog.zig");
     _ = @import("storage/db/db.zig");
 }
