@@ -136,7 +136,7 @@ pub fn configure(a: A, server: *api.ApiHttpServer, physical: []const u8, bound_i
     }
     const raw = try std.json.Stringify.valueAlloc(a, parsed.value.replication_sources, .{});
     defer a.free(raw);
-    const authorizer: authorization.Authorizer = .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled };
+    const authorizer: authorization.Authorizer = server.cfg.destinationAuthorizer();
     const sealed = try authorization.sealReplicationSourcesJsonForPrincipalAlloc(a, raw, physical, api.storedDestinationPrincipal(identity), authorizer);
     defer a.free(sealed);
     if (table.storage.engine == .object) @import("../metadata/replication_backfill.zig").validateLakeSourceDefinition(a, physical, sealed, source_count, authorizer) catch |err| switch (err) {

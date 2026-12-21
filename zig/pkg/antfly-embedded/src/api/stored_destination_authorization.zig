@@ -31,7 +31,85 @@ pub const auth_disabled_principal = "service:auth-disabled";
 const auth_disabled_signature = "auth-disabled";
 const grant_domain = "antfly.destination-authorization.v1";
 
+/// An issuer can opt in to durable writes by projecting a short-lived, signed
+/// policy into the reloadable secret store. Never persist a bearer token or
+/// use the request's permission snapshot as background authority.
+pub const External = struct {
+    store: *@import("../common/secrets.zig").FileStore,
+    issuer: []const u8,
+    secret: []const u8,
+
+    pub const policy_key = "antfly.trusted_principal.destinations";
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    const Policy = struct {
+        issuer: []const u8,
+        tenant: []const u8,
+        issued: i64,
+        expires: i64,
+        excluded: []const []const u8,
+        grants: []const struct {
+            subject: []const u8,
+            expires: i64,
+            tables: []const []const u8,
+        },
+    };
+
+    pub fn principalAlloc(self: External, alloc: std.mem.Allocator, tenant: []const u8, subject: []const u8) ![]u8 {
+        if (self.issuer.len == 0 or tenant.len == 0 or subject.len == 0 or
+            std.mem.indexOfScalar(u8, self.issuer, ':') != null or std.mem.indexOfScalar(u8, tenant, ':') != null)
+            return error.Unauthorized;
+        return std.fmt.allocPrint(alloc, "external:{s}:{s}:{s}", .{ self.issuer, tenant, subject });
+    }
+
+    fn mac(self: External, domain: []const u8, bytes: []const u8) [64]u8 {
+        var h = Hmac.init(self.secret);
+        h.update(domain);
+        h.update(bytes);
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    pub fn allowed(self: External, alloc: std.mem.Allocator, principal: []const u8, destinations: []const []const u8) bool {
+        const raw = (self.store.getOwned(alloc, policy_key) catch return false) orelse return false;
+        defer alloc.free(raw);
+        const now = @divFloor(std.Io.Timestamp.now(self.store.io, .real).nanoseconds, std.time.ns_per_s);
+        return self.verifyAt(alloc, raw, principal, destinations, @intCast(now)) catch false;
+    }
+
+    pub fn verifyAt(self: External, alloc: std.mem.Allocator, raw: []const u8, principal: []const u8, destinations: []const []const u8, now: i64) !bool {
+        if (raw.len <= 65 or raw[64] != '.') return false;
+        const body = raw[65..];
+        const expected = self.mac("antfly.destination-policy.v1\x00", body);
+        if (!constantTimeEql(&expected, raw[0..64])) return false;
+        var parsed = try std.json.parseFromSlice(Policy, alloc, body, .{});
+        defer parsed.deinit();
+        const policy = parsed.value;
+        if (!std.mem.eql(u8, policy.issuer, self.issuer) or policy.issued > now or policy.expires <= now or
+            policy.expires -| policy.issued > 600) return false;
+        var parts = std.mem.splitScalar(u8, principal, ':');
+        if (!std.mem.eql(u8, parts.next() orelse return false, "external") or
+            !std.mem.eql(u8, parts.next() orelse return false, self.issuer) or
+            !std.mem.eql(u8, parts.next() orelse return false, policy.tenant)) return false;
+        const subject = parts.rest();
+        if (subject.len == 0 or policy.tenant.len == 0) return false;
+        for (policy.grants) |grant| {
+            if (!std.mem.eql(u8, grant.subject, subject)) continue;
+            if (grant.expires <= now) return false;
+            for (destinations) |table| {
+                for (policy.excluded) |excluded| if (std.mem.eql(u8, table, excluded)) return false;
+                for (grant.tables) |name| {
+                    if (std.mem.eql(u8, name, "*") or std.mem.eql(u8, name, table)) break;
+                } else return false;
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
 pub const Authorizer = struct {
+    external: ?External = null,
     manager: ?*const usermgr.UserManager = null,
     auth_enabled: bool = false,
 
@@ -44,6 +122,10 @@ pub const Authorizer = struct {
         if (std.mem.eql(u8, principal, auth_disabled_principal)) {
             if (!self.auth_enabled) return try alloc.dupe(u8, auth_disabled_signature);
             return error.StoredDestinationAuthorizationRevoked;
+        }
+        if (std.mem.startsWith(u8, principal, "external:")) {
+            const provider = self.external orelse return error.StoredDestinationCredentialUnsupported;
+            return alloc.dupe(u8, &provider.mac("antfly.external-destination-grant.v1\x00", payload));
         }
         if (std.mem.eql(u8, principal, catalog_service_principal))
             return error.StoredDestinationCredentialUnsupported;
@@ -59,6 +141,12 @@ pub const Authorizer = struct {
         return try alloc.dupe(u8, &hex);
     }
 
+    fn checkExternal(self: Authorizer, alloc: std.mem.Allocator, principal: []const u8, destinations: []const []const u8) !void {
+        const provider = self.external orelse return error.StoredDestinationCredentialUnsupported;
+        if (destinations.len == 0 or !provider.allowed(alloc, principal, destinations))
+            return error.StoredDestinationAuthorizationRevoked;
+    }
+
     pub fn authorize(
         self: Authorizer,
         alloc: std.mem.Allocator,
@@ -72,6 +160,8 @@ pub const Authorizer = struct {
         if (!constantTimeEql(expected, signature))
             return error.StoredDestinationAuthorizationInvalid;
         if (std.mem.eql(u8, principal, auth_disabled_principal)) return;
+        if (std.mem.startsWith(u8, principal, "external:"))
+            return self.checkExternal(alloc, principal, destinations);
         const manager = self.manager orelse return error.StoredDestinationAuthorizationRevoked;
         const permissions = if (std.mem.startsWith(u8, principal, "basic:"))
             manager.getPermissionsForUser(principal["basic:".len..]) catch |err| switch (err) {
@@ -562,6 +652,8 @@ fn appendSealedObject(
         const live = authorizer orelse return error.StoredDestinationAuthorizationUnavailable;
         const payload = try grantSigningPayloadAlloc(alloc, source_table, principal, destinations, object);
         defer alloc.free(payload);
+        if (std.mem.startsWith(u8, principal, "external:"))
+            try live.checkExternal(alloc, principal, destinations);
         const signature = try live.signatureAlloc(alloc, principal, payload);
         defer alloc.free(signature);
         if (!first) try out.append(alloc, ',');
