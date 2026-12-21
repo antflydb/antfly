@@ -421,8 +421,8 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_httpx_json_test_step = b.step("lib-httpx-json-test", "Run standalone lib/httpx JSON helper tests");
     lib_httpx_json_test_step.dependOn(&run_httpx_json_tests.step);
 
+    // The HTTP protocol corpus uses std.testing.fuzz, which needs Zig's default runner.
     const httpx_tests = b.addTest(.{
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = httpx_mod,
         .filters = selectTestFilters(b, &.{}),
     });

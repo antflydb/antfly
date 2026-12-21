@@ -1635,7 +1635,7 @@ coverage of every operation variant.
 Both engines now replicate grouped-source acknowledgements and finishes
 against each receiver's storage sequence. The receiver checks the logical
 invalidation or the snapshot revision and input digest before clearing work.
-Raft requires batch protocol 101 before logging either local-cut command.
+Raft requires batch protocol 102 before logging either local-cut command.
 QuePaxa already supports these commands. Standalone and older log entries
 retain exact sequence comparisons. The [grouped-source scenario](../../e2e/antfly/test_grouped_sources.py)
 restarts a data majority and resubmits unchanged input. Both gateways passed

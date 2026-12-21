@@ -13084,7 +13084,7 @@ pub const DocumentArtifactReprocessFailure = struct {
 pub const DocumentArtifactReprocessJob = struct {
     /// Select pages matching any reason. Only valid for needs_review.
     reasons: ?[]const []const u8 = null,
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Server-assigned durable repair job identifier.
     job_id: u64,
@@ -13247,7 +13247,7 @@ pub const DocumentArtifactReprocessJob = struct {
 pub const DocumentArtifactReprocessJobStartRequest = struct {
     /// Select pages matching any reason. Only valid for needs_review.
     reasons: ?[]const []const u8 = null,
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Exclusive lower bound source document key.
     from_key: ?[]const u8 = null,
@@ -13608,7 +13608,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
     dry_run: ?bool = null,
     /// Select pages matching any reason. Only valid for needs_review.
     reasons: ?[]const []const u8 = null,
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
     selection: ?[]const u8 = null,
     /// Restrict this pass to one nonempty source key. Cannot be combined with range bounds or shard cursors. A missing key scans zero rows.
     exact_key: ?[]const u8 = null,
@@ -14018,6 +14018,9 @@ pub const DocumentExtractionOcrConfig = struct {
     recovery_model: ?[]const u8 = null,
     /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
     recovery_generator: ?AntflyGeneratorConfig = null,
+    detector: ?DocumentExtractionReaderConfig = null,
+    /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
+    content_aware: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14031,6 +14034,8 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "quality", "quality", true },
         .{ "recovery_model", "recovery_model", true },
         .{ "recovery_generator", "recovery_generator", true },
+        .{ "detector", "detector", true },
+        .{ "content_aware", "content_aware", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14081,6 +14086,14 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.recovery_generator) |value| {
             try jw.objectField("recovery_generator");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
+        if (self.content_aware) |value| {
+            try jw.objectField("content_aware");
             try jw.write(value);
         }
         try jw.endObject();
@@ -36396,6 +36409,10 @@ pub const InferenceProviderType = enum {
 };
 
 pub const InferenceReadObject = struct {
+    /// Image-space detector evidence separate from recognition regions.
+    detections: ?[]const InferenceTextRegion = null,
+    /// Model selected for independent detection.
+    detector: ?[]const u8 = null,
     audio: OpenApiOptionalNullable(InferenceAudioReadMetadata) = .absent,
     /// Original document source ID.
     source_id: ?[]const u8 = null,
@@ -36440,6 +36457,8 @@ pub const InferenceReadObject = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "detections", "detections", true },
+        .{ "detector", "detector", true },
         .{ "audio", "audio", false },
         .{ "source_id", "source_id", true },
         .{ "number", "number", true },
@@ -36476,6 +36495,14 @@ pub const InferenceReadObject = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.detections) |value| {
+            try jw.objectField("detections");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         switch (self.audio) {
             .absent => {},
             .null_value => {
@@ -36614,6 +36641,10 @@ pub const InferenceReadObject = struct {
 
 /// Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
 pub const InferenceReadRequest = struct {
+    /// Image task. Read transcribes the image. Detect returns text locations in regions without transcription and accepts no prompt, token budget or second detector. Omit to infer detection for detector-only models.
+    task: ?[]const u8 = null,
+    /// Independent detector model for an image read. Run it before full-frame recognition and return its evidence in detections.
+    detector: ?[]const u8 = null,
     /// Return document source fingerprints and page counts without processing pages.
     metadata_only: ?bool = null,
     /// Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
@@ -36636,6 +36667,8 @@ pub const InferenceReadRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "task", "task", true },
+        .{ "detector", "detector", true },
         .{ "metadata_only", "metadata_only", true },
         .{ "model", "model", false },
         .{ "audio_options", "audio_options", true },
@@ -36658,6 +36691,14 @@ pub const InferenceReadRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.task) |value| {
+            try jw.objectField("task");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         if (self.metadata_only) |value| {
             try jw.objectField("metadata_only");
             try jw.write(value);
@@ -36771,6 +36812,10 @@ pub const InferenceReadResponse = struct {
 };
 
 pub const InferenceReadResult = struct {
+    /// Image-space detector evidence separate from recognition regions.
+    detections: ?[]const InferenceTextRegion = null,
+    /// Model selected for independent detection.
+    detector: ?[]const u8 = null,
     audio: OpenApiOptionalNullable(InferenceAudioReadMetadata) = .absent,
     /// Original document source ID.
     source_id: ?[]const u8 = null,
@@ -36812,6 +36857,8 @@ pub const InferenceReadResult = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "detections", "detections", true },
+        .{ "detector", "detector", true },
         .{ "audio", "audio", false },
         .{ "source_id", "source_id", true },
         .{ "number", "number", true },
@@ -36846,6 +36893,14 @@ pub const InferenceReadResult = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.detections) |value| {
+            try jw.objectField("detections");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         switch (self.audio) {
             .absent => {},
             .null_value => {
@@ -37312,6 +37367,8 @@ pub const InferenceTextRegion = struct {
     fields: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Recognized text within the region
     text: []const u8,
+    /// Optional outline in the same coordinate space as bbox, in vertex order.
+    polygon: ?[]const []const f64 = null,
     /// Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing.
     bbox: ?[]const f64,
     /// Recognition confidence score (0-1)
@@ -37333,6 +37390,7 @@ pub const InferenceTextRegion = struct {
         .{ "tables", "tables", true },
         .{ "fields", "fields", false },
         .{ "text", "text", false },
+        .{ "polygon", "polygon", true },
         .{ "bbox", "bbox", false },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
@@ -37415,6 +37473,10 @@ pub const InferenceTextRegion = struct {
         }
         try jw.objectField("text");
         try jw.write(self.text);
+        if (self.polygon) |value| {
+            try jw.objectField("polygon");
+            try jw.write(value);
+        }
         try jw.objectField("bbox");
         try jw.write(self.bbox);
         if (self.confidence) |value| {

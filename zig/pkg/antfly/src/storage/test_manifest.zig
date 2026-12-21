@@ -691,6 +691,7 @@ comptime {
 test {
     _ = @import("sql_population_cohort_test.zig");
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_region_recovery;
+    _ = @import("antfly_local_sources").storage_db_enrichment_ocr_routing;
     _ = @import("antfly_local_sources").storage_db_enrichment_pdf_page_review;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
     _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;

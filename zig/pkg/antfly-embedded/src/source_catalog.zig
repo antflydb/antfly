@@ -1103,6 +1103,7 @@ pub const storage_source_scope_rebind_test = @import("storage/source_scope_rebin
 pub const storage_source_transaction = @import("storage/source_transaction.zig");
 
 pub const storage_db_enrichment_ocr_region_recovery = @import("storage/db/enrichment/ocr_region_recovery.zig");
+pub const storage_db_enrichment_ocr_routing = @import("storage/db/enrichment/ocr_routing.zig");
 pub const storage_db_enrichment_pdf_page_review = @import("storage/db/enrichment/pdf_page_review.zig");
 pub const storage_db_enrichment_ocr_ruled_layout = @import("storage/db/enrichment/ocr_ruled_layout.zig");
 pub const storage_db_enrichment_execution_policy = @import("storage/db/enrichment/execution_policy.zig");

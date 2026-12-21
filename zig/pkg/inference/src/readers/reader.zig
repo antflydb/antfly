@@ -455,6 +455,7 @@ pub const LoadedReader = union(enum) {
 
     pub fn read(self: *LoadedReader, image_data: []const u8, options: ReadOptions) !Result {
         try validateReadOptions(options);
+        if (options.task == .detect and self.* != .multistage) return error.InvalidModelForReading;
         var result = try switch (self.*) {
             .vision => |*reader| reader.read(image_data, options),
             .moondream => |*reader| reader.read(image_data, options),
@@ -480,6 +481,7 @@ pub const LoadedReader = union(enum) {
     pub fn readBatchReported(self: *LoadedReader, image_datas: []const []const u8, options: ReadOptions) !BatchResult {
         if (options.execution_control) |control| try control.check();
         try validateReadOptions(options);
+        if (options.task == .detect and self.* != .multistage) return error.InvalidModelForReading;
         const allocator = self.resultAllocator();
         const batch = try switch (self.*) {
             .vision => |*reader| reader.readBatchReported(image_datas, options),
@@ -535,6 +537,7 @@ pub const LoadedReader = union(enum) {
         options: ReadOptions,
     ) !BatchResult {
         try validateReadOptions(options);
+        if (options.task == .detect and self.* != .multistage) return error.InvalidModelForReading;
         const allocator = self.resultAllocator();
         const batch = try switch (self.*) {
             .vision => |*reader| reader.readBorrowedRasterBatchReported(rasters, options),
@@ -577,6 +580,7 @@ pub const LoadedReader = union(enum) {
     /// the same prompt builder and tokenizer as execution.
     pub fn inputTokenCount(self: *LoadedReader, options: ReadOptions) !usize {
         try validateReadOptions(options);
+        if (options.task == .detect and self.* != .multistage) return error.InvalidModelForReading;
         return switch (self.*) {
             .vision => |*reader| reader.inputTokenCount(options),
             .moondream => |*reader| reader.inputTokenCount(options),
@@ -1405,6 +1409,14 @@ test "reader execution workspace leaves metadata ownership and session teardown 
             .post_processor = .{ .db = .{ .threshold = 0.3, .box_threshold = 0.5, .unclip_ratio = 1.5, .min_box_area = 1, .max_candidates = 10 } },
         },
     } };
+    // An unavailable optional stage must never run for a detection pass.
+    reader.multistage.pipeline.layout = reader.multistage.pipeline.detector;
+    var detection = try reader.readBatchInWorkspace(a, &.{ @import("antfly_documents").fixtures.get("one-pixel.png"), @import("antfly_documents").fixtures.get("one-pixel.png") }, .{ .task = .detect }, null);
+    defer detection.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expect(reader.multistage.pipeline.layout != null);
+    reader.multistage.pipeline.layout = null;
+    fake.calls = 0;
     var batch = try reader.readBatchInWorkspace(a, &.{@import("antfly_documents").fixtures.get("one-pixel.png")}, .{}, null);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqual(@as(usize, 0), fake.closes);

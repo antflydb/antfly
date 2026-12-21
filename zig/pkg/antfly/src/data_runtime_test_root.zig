@@ -5910,7 +5910,8 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(@as(u16, 83), protocol.batch_ocr_recovery_protocol_version);
     try std.testing.expectEqual(@as(u16, 84), protocol.batch_visual_description_protocol_version);
     try std.testing.expectEqual(@as(u16, 85), protocol.batch_caption_selection_protocol_version);
-    try std.testing.expect(protocol.quepaxa_five_voter_merge_decoder_version > protocol.batch_caption_selection_protocol_version);
+    try std.testing.expectEqual(@as(u16, 86), protocol.batch_content_aware_ocr_protocol_version);
+    try std.testing.expect(protocol.quepaxa_five_voter_merge_decoder_version > protocol.batch_content_aware_ocr_protocol_version);
     try std.testing.expect(mounted.five_voter_successor_decoder_version > protocol.quepaxa_five_voter_merge_decoder_version);
     try std.testing.expect(mounted.decoder_version >= protocol.batch_online_merge_history_protocol_version);
     const sources = @import("antfly_local_sources");
@@ -5948,4 +5949,12 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, next, previous, 15);
     try std.testing.expectEqual(inventory.caption_selection_protocol, request.artifact_catalog.?.binding.effect_protocol);
     try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    const routed =
+        \\{"type":"document_extraction","config":{"ocr":{"content_aware":true}}}
+    ;
+    const both = try catalog.serializeCatalog(a, &.{ .{ .name = "pictures", .kind = .asset, .source_field = "pdf", .producer_json = selected }, .{ .name = "literal", .kind = .asset, .source_field = "pdf", .producer_json = routed } });
+    defer a.free(both);
+    request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, .{ .enrichments = both }, previous, 15);
+    try std.testing.expectEqual(inventory.content_aware_ocr_protocol, request.artifact_catalog.?.binding.effect_protocol);
+    try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }

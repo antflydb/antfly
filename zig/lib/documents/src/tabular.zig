@@ -379,13 +379,17 @@ fn scanMarkup(a: A, bytes: []const u8, markdown_cell_limit: usize, strict: bool,
     var malformed = false;
     var grounding: ?Grounding = null;
     while (pos < bytes.len) {
-        const start = pos;
+        var start = pos;
         pos = lineEnd(bytes, pos);
-        const line = trim(u8, bytes[start..pos], ws);
+        var line = trim(u8, bytes[start..pos], ws);
         if (line.len == 0) continue;
+        // LightOn emits both standalone headers and inline content. Keep
+        // offsets in the original response even when stripping the marker.
         if (Grounding.parse(line)) |marker| {
             grounding = marker;
-            continue;
+            line = line[marker.content_offset..];
+            if (line.len == 0) continue;
+            start = @intFromPtr(line.ptr) - @intFromPtr(bytes.ptr);
         }
         var block: Block = .{ .start = start, .end = pos, .kind = .paragraph };
         const label = if (grounding) |g| std.mem.trimEnd(u8, g.label, "+") else "";
@@ -655,4 +659,16 @@ test "OCR validation bounds span work and does not materialize Markdown cells" {
     try std.testing.expect(!try hasInvalidTable(std.testing.failing_allocator, "x|y\n---|---\n" ++ "1|2\n3|4\n"));
     try std.testing.expect(try unresolvedOcr(a, "\u{feff}\u{00a0}\u{3000}\u{200b}"));
     try std.testing.expect(!try unresolvedOcr(a, "\u{3000}文"));
+}
+
+test "inline grounding preserves content offsets and continuation labels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw = "  ![title](1,2,300,40)  Inventory\n![footer+](100,900,990,980) A0001\n";
+    const result = try transcription(arena.allocator(), raw);
+    try std.testing.expectEqual(2, result.blocks.len);
+    try std.testing.expectEqual(.heading, result.blocks[0].kind);
+    try std.testing.expectEqualStrings("Inventory\n", raw[result.blocks[0].start..result.blocks[0].end]);
+    try std.testing.expectEqualStrings("footer+", result.blocks[1].grounding_label.?);
+    try std.testing.expectEqual([4]u16{ 100, 900, 990, 980 }, result.blocks[1].bbox_1000.?);
 }

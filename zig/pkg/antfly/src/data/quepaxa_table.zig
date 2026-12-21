@@ -3724,6 +3724,8 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.caption_selection_protocol;
         try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.content_aware_ocr_protocol;
+        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
     }
 
     test "QuePaxa coalesces document writes with uncustomized full-text indexes" {

@@ -62,6 +62,13 @@ pub fn request(token: *Token) !publication.Command {
     return command;
 }
 
+pub fn digestRequest(token: *Token) !publication.Command {
+    var command = try request(token);
+    command.extraction_digest_only = true;
+    command.publication_digest = command.digest();
+    return command;
+}
+
 pub fn reviewRequest(token: *Token, mask: u8) !publication.Command {
     var command = try request(token);
     command.extraction_review_mask = mask;
@@ -87,7 +94,7 @@ pub fn observe(a: Allocator, txn: anytype, document: []const u8, producer: []con
     const target_key = try intent.keyAlloc(a, document, producer);
     defer a.free(target_key);
     const target = (try optional(txn, target_key)) orelse return error.ArtifactCatalogCorrupt;
-    _ = try intent.generation(target);
+    _ = try intent.extractionGeneration(target);
     return intent.receiptSequence(raw, target) orelse error.ArtifactCatalogCorrupt;
 }
 
@@ -130,7 +137,7 @@ pub const Prepared = struct {
         const generation = if (manifest) |raw| (try @import("enrichment/document_extraction_completion.zig").snapshot(a, raw)).generation else 0;
         const next = std.math.add(u64, generation, 1) catch return error.InvalidBatchRequest;
         const key = try intent.keyAlloc(owned, document, config.name);
-        return .{ .arena = arena, .command = command, .root_guard = root_guard, .target_key = key, .target = intent.encode(config.producer_json, next) };
+        return .{ .arena = arena, .command = command, .root_guard = root_guard, .target_key = key, .target = intent.encodeExtraction(config.producer_json, next, command.extraction_digest_only) };
     }
 
     pub fn stage(self: *const @This(), a: Allocator, txn: anytype, index: u64) !void {

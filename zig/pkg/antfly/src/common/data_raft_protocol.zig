@@ -88,29 +88,30 @@ pub const batch_split_destination_protocol_version: u16 = 82;
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
 pub const batch_visual_description_protocol_version: u16 = 84;
 pub const batch_caption_selection_protocol_version: u16 = batch_visual_description_protocol_version + 1;
+pub const batch_content_aware_ocr_protocol_version: u16 = batch_caption_selection_protocol_version + 1;
 /// QuePaxa peers can serve immutable artifacts from a five-voter donor.
-pub const quepaxa_five_voter_merge_decoder_version: u16 = 86;
-/// Version 87 requires native verification of the receiver's adopted witness
+pub const quepaxa_five_voter_merge_decoder_version: u16 = 87;
+/// Version 88 requires native verification of the receiver's adopted witness
 /// set before applying an online merge's certified final page.
-pub const batch_merge_proof_completion_protocol_version: u16 = 87;
-/// Version 88 rebinds graph artifact generations when adopting source proofs.
-pub const batch_merge_graph_proof_protocol_version: u16 = 88;
-/// Version 89 admits active ordinary graph catalogs and retains their afterimages.
-pub const batch_active_graph_merge_protocol_version: u16 = 89;
-pub const batch_dag_merge_enrollment_protocol_version: u16 = 90;
-pub const batch_dag_merge_external_authority_protocol_version: u16 = 91;
-pub const batch_dag_authority_publication_protocol_version: u16 = 92;
-pub const batch_dag_authority_seal_protocol_version: u16 = 93;
-pub const batch_dag_authority_import_protocol_version: u16 = 94;
-pub const batch_dag_producer_fence_protocol_version: u16 = 95;
-pub const batch_dag_manifest_scan_protocol_version: u16 = 96;
-pub const batch_dag_donor_merge_protocol_version: u16 = 97;
-pub const batch_subscription_ordered_image_protocol_version: u16 = 98;
+pub const batch_merge_proof_completion_protocol_version: u16 = 88;
+/// Version 89 rebinds graph artifact generations when adopting source proofs.
+pub const batch_merge_graph_proof_protocol_version: u16 = 89;
+/// Version 90 admits active ordinary graph catalogs and retains their afterimages.
+pub const batch_active_graph_merge_protocol_version: u16 = 90;
+pub const batch_dag_merge_enrollment_protocol_version: u16 = 91;
+pub const batch_dag_merge_external_authority_protocol_version: u16 = 92;
+pub const batch_dag_authority_publication_protocol_version: u16 = 93;
+pub const batch_dag_authority_seal_protocol_version: u16 = 94;
+pub const batch_dag_authority_import_protocol_version: u16 = 95;
+pub const batch_dag_producer_fence_protocol_version: u16 = 96;
+pub const batch_dag_manifest_scan_protocol_version: u16 = 97;
+pub const batch_dag_donor_merge_protocol_version: u16 = 98;
+pub const batch_subscription_ordered_image_protocol_version: u16 = 99;
 /// DAG votes and source resolutions can carry a retained-history owner.
-pub const batch_dag_history_completion_protocol_version: u16 = 99;
-pub const batch_online_merge_history_protocol_version: u16 = 100;
+pub const batch_dag_history_completion_protocol_version: u16 = 100;
+pub const batch_online_merge_history_protocol_version: u16 = 101;
 /// Older Raft replicas only understand exact sender-local grouped source cuts.
-pub const batch_group_receiver_cut_protocol_version: u16 = 101;
+pub const batch_group_receiver_cut_protocol_version: u16 = 102;
 pub const batch_protocol_version: u16 = batch_group_receiver_cut_protocol_version;
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {

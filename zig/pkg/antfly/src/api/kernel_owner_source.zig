@@ -14236,7 +14236,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         artifact_name: []const u8,
     ) !?db_types.DocumentArtifactReprocessAcceptance {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        return try self.replayArtifactDocument(alloc, group_id, table_name, doc_key, artifact_name, false, null);
+        return try self.replayArtifactDocument(alloc, group_id, table_name, doc_key, artifact_name, false, null, false);
     }
 
     fn replayArtifactDocument(
@@ -14248,12 +14248,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         artifact_name: []const u8,
         only_incomplete: bool,
         review_mask: ?u8,
+        digest_only: bool,
     ) !db_types.DocumentArtifactReprocessAcceptance {
         const request_json = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactDocumentRequest{
             .doc_key = doc_key,
             .artifact_name = artifact_name,
             .only_incomplete = only_incomplete,
             .review_mask = review_mask,
+            .digest_only = digest_only,
         }, .{});
         defer alloc.free(request_json);
         const Result = struct {
@@ -14338,7 +14340,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         for (page.failures) |failure| try appendReplayFailure(alloc, &failures, failure.key, failure.error_code);
         for (envelope.value.extraction_keys) |key| {
-            const accepted = self.replayArtifactDocument(alloc, group_id, table_name, key, artifact_name, request.selection == .incomplete, if (request.selection == .needs_review) db_types.ReviewReason.mask(request.reasons) else null) catch |err| {
+            const accepted = self.replayArtifactDocument(alloc, group_id, table_name, key, artifact_name, request.selection == .incomplete, if (request.selection == .needs_review) db_types.ReviewReason.mask(request.reasons) else null, request.selection == .page_digests) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 try appendReplayFailure(alloc, &failures, key, if (err == error.ArtifactReplayNotSubmitted) "ArtifactPublicationPending" else @errorName(err));
                 continue;

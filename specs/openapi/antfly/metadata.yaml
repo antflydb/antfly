@@ -4652,9 +4652,9 @@ components:
             enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
         selection:
           type: string
-          enum: [all, incomplete, needs_review]
+          enum: [all, incomplete, needs_review, page_digests]
           default: all
-          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         exact_key:
           type: string
           minLength: 1
@@ -4811,9 +4811,9 @@ components:
             enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
         selection:
           type: string
-          enum: [all, incomplete, needs_review]
+          enum: [all, incomplete, needs_review, page_digests]
           default: all
-          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         from_key:
           type: string
           description: Exclusive lower bound source document key.
@@ -4863,9 +4863,9 @@ components:
             enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
         selection:
           type: string
-          enum: [all, incomplete, needs_review]
+          enum: [all, incomplete, needs_review, page_digests]
           default: all
-          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         job_id:
           type: integer
           format: uint64

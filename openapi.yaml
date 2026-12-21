@@ -30720,13 +30720,16 @@ components:
             - all
             - incomplete
             - needs_review
+            - page_digests
           default: all
           description: all explicitly regenerates selected source records, including accepted artifacts.
             incomplete selects only missing or incomplete document_extraction artifacts, including converged
             manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects
-            compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds
-            reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does
-            not certify inference completion.
+            compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes
+            completed PDF pages without inference after verifying the original PDF digest and all stored
+            page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject
+            selective repair. Selection and cursors are retained by durable jobs. Acceptance does not
+            certify inference completion.
         exact_key:
           type: string
           minLength: 1
@@ -30903,13 +30906,16 @@ components:
             - all
             - incomplete
             - needs_review
+            - page_digests
           default: all
           description: all explicitly regenerates selected source records, including accepted artifacts.
             incomplete selects only missing or incomplete document_extraction artifacts, including converged
             manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects
-            compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds
-            reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does
-            not certify inference completion.
+            compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes
+            completed PDF pages without inference after verifying the original PDF digest and all stored
+            page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject
+            selective repair. Selection and cursors are retained by durable jobs. Acceptance does not
+            certify inference completion.
         from_key:
           type: string
           description: Exclusive lower bound source document key.
@@ -30971,13 +30977,16 @@ components:
             - all
             - incomplete
             - needs_review
+            - page_digests
           default: all
           description: all explicitly regenerates selected source records, including accepted artifacts.
             incomplete selects only missing or incomplete document_extraction artifacts, including converged
             manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects
-            compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds
-            reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does
-            not certify inference completion.
+            compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes
+            completed PDF pages without inference after verifying the original PDF digest and all stored
+            page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject
+            selective repair. Selection and cursors are retained by durable jobs. Acceptance does not
+            certify inference completion.
         job_id:
           type: integer
           format: uint64
@@ -46254,6 +46263,13 @@ components:
           description: Optional revision-pinned vision generator for bounded crop transcription after
             the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
             corroborate the source before publication.
+        detector:
+          $ref: '#/components/schemas/DocumentExtractionReaderConfig'
+        content_aware:
+          type: boolean
+          description: Opt in to conservative PDF text detection before automatic OCR. Skip verified blank
+            or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled
+            by default.
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
@@ -60109,6 +60125,19 @@ components:
         - documents
         - audio
       properties:
+        task:
+          type: string
+          enum:
+            - read
+            - detect
+          description: Image task. Read transcribes the image. Detect returns text locations in regions
+            without transcription and accepts no prompt, token budget or second detector. Omit to infer
+            detection for detector-only models.
+        detector:
+          type: string
+          minLength: 1
+          description: Independent detector model for an image read. Run it before full-frame recognition
+            and return its evidence in detections.
         metadata_only:
           type: boolean
           description: Return document source fingerprints and page counts without processing pages.
@@ -60257,6 +60286,17 @@ components:
         text:
           type: string
           description: Recognized text within the region
+        polygon:
+          type: array
+          description: Optional outline in the same coordinate space as bbox, in vertex order.
+          minItems: 3
+          maxItems: 64
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: number
         bbox:
           type: array
           nullable: true
@@ -60447,6 +60487,14 @@ components:
       required:
         - text
       properties:
+        detections:
+          type: array
+          description: Image-space detector evidence separate from recognition regions.
+          items:
+            $ref: '#/components/schemas/InferenceTextRegion'
+        detector:
+          type: string
+          description: Model selected for independent detection.
         audio:
           allOf:
             - $ref: '#/components/schemas/InferenceAudioReadMetadata'

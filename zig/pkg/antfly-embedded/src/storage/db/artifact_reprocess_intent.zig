@@ -38,6 +38,10 @@ pub fn newOrderedReceipt(target: *const [encoded_len]u8, index: u64, digest: [32
     @memcpy(result[0..4], "ARR3");
     @memcpy(result[4..36], target[44..76]);
     if (guarded) result[receipt_len] = incomplete_bit;
+    if (requiresDigestReceipt(target)) {
+        if (!guarded or review_mask != null) return error.InvalidArtifactPayload;
+        result[receipt_len] |= digest_bit;
+    }
     if (review_mask) |mask| {
         result[receipt_len] |= incomplete_bit | quality_bit;
         result[diagnostic_receipt_len - 1] = mask;
@@ -85,6 +89,20 @@ pub fn newReceipt(intent: *const [encoded_len]u8) [receipt_len]u8 {
 // a full reprocess when they don't recognize the selection.
 const incomplete_bit: u8 = 0x80;
 const quality_bit: u8 = 0x40;
+// A page digest repair is accepted only after the same reader floor as
+// content-aware OCR. It cannot fall through to a full extraction.
+const digest_bit: u8 = 0x20;
+const selection_bits: u8 = incomplete_bit | quality_bit | digest_bit;
+
+pub fn digestReceipt(intent: *const [encoded_len]u8) [diagnostic_receipt_len]u8 {
+    var receipt = incompleteReceipt(intent);
+    receipt[receipt_len] |= digest_bit;
+    return receipt;
+}
+
+pub fn digestOnly(raw: []const u8) bool {
+    return incompleteOnly(raw) and raw[receipt_len] & digest_bit != 0;
+}
 // Review receipts reserve the final byte of the fixed diagnostic area.
 pub fn reviewMask(raw: []const u8) u8 {
     return if (reviewOnly(raw)) raw[diagnostic_receipt_len - 1] else 0;
@@ -119,12 +137,22 @@ pub fn stampReceipt(raw: []u8, sequence: u64) !void {
 pub fn receiptSequence(raw: []const u8, checked_intent: []const u8) ?u64 {
     if (!isReceipt(raw) or checked_intent.len != encoded_len or
         !std.mem.eql(u8, raw[4..36], checked_intent[44..76])) return null;
+    if (requiresDigestReceipt(checked_intent) != digestOnly(raw) or (digestOnly(raw) and reviewOnly(raw))) return null;
     return stampedSequence(raw);
 }
 
 pub fn receiptIdentity(raw: []const u8) ![]const u8 {
     _ = stampedSequence(raw) orelse return error.ArtifactCatalogCorrupt;
     return raw[4..44];
+}
+
+pub fn extractionSequence(checked_intent: []const u8, receipt: ?[]const u8) !?u64 {
+    if (receipt) |raw| {
+        if (receiptSequence(raw, checked_intent)) |seq| return seq;
+        if (digestOnly(raw)) return error.InvalidArtifactPayload;
+    }
+    if (requiresDigestReceipt(checked_intent)) return error.InvalidArtifactPayload;
+    return null;
 }
 
 fn stampedSequence(raw: []const u8) ?u64 {
@@ -148,7 +176,7 @@ pub fn observeRetry(raw: []const u8) ?RetryObservation {
     if (retry_at_ms == 0) return null;
     var observation: RetryObservation = .{ .reason = reason, .retry_at_ms = retry_at_ms };
     if (raw.len >= diagnostic_receipt_len) {
-        observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len] & ~(incomplete_bit | quality_bit));
+        observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len] & ~selection_bits);
         const code = std.mem.sliceTo(raw[receipt_len + 1 .. diagnostic_receipt_len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
         if (code.len != 0 and std.unicode.utf8ValidateSlice(code)) observation.error_code = RetryErrorCode.init(code);
     }
@@ -171,7 +199,7 @@ pub fn withRetry(raw: []const u8, accepted_sequence: u64, retry: RetryObservatio
     std.mem.writeInt(u64, revised[44..52], retry.retry_at_ms, .little);
     revised[52] = @backingInt(retry.reason);
     if (retry.stage) |stage| revised[receipt_len] = @backingInt(stage);
-    if (incompleteOnly(raw)) revised[receipt_len] |= raw[receipt_len] & (incomplete_bit | quality_bit);
+    if (incompleteOnly(raw)) revised[receipt_len] |= raw[receipt_len] & selection_bits;
     if (retry.error_code) |code| @memcpy(revised[receipt_len + 1 ..][0..code.len], code.slice());
     if (reviewOnly(raw)) {
         revised[diagnostic_receipt_len - 2] = 0;
@@ -218,8 +246,15 @@ fn keyForKindAlloc(alloc: std.mem.Allocator, document: []const u8, producer: []c
 }
 
 pub fn encode(config: []const u8, target: u64) [encoded_len]u8 {
+    return encodeExtraction(config, target, false);
+}
+
+// Bind the no-inference requirement into the checksummed intent itself.
+// A missing or stale companion must never turn repair into legacy replay.
+// An older reader also rejects ARD1 instead of interpreting the selection.
+pub fn encodeExtraction(config: []const u8, target: u64, digest_only: bool) [encoded_len]u8 {
     var raw: [encoded_len]u8 = undefined;
-    @memcpy(raw[0..4], "ARP1");
+    @memcpy(raw[0..4], if (digest_only) "ARD1" else "ARP1");
     std.crypto.hash.Blake3.hash(config, raw[4..36], .{});
     std.mem.writeInt(u64, raw[36..44], target, .little);
     std.crypto.hash.Blake3.hash(raw[0..44], raw[44..76], .{});
@@ -234,7 +269,16 @@ pub fn pending(raw: []const u8, config: []const u8, completed_generation: u64) !
 /// representation compatible with existing stores; assets still use the
 /// config-scoped accessor below.
 pub fn generation(raw: []const u8) !u64 {
-    if (raw.len != encoded_len or !std.mem.eql(u8, raw[0..4], "ARP1")) return error.InvalidArtifactPayload;
+    if (requiresDigestReceipt(raw)) return error.InvalidArtifactPayload;
+    return extractionGeneration(raw);
+}
+
+fn requiresDigestReceipt(raw: []const u8) bool {
+    return raw.len == encoded_len and std.mem.eql(u8, raw[0..4], "ARD1");
+}
+
+pub fn extractionGeneration(raw: []const u8) !u64 {
+    if (raw.len != encoded_len or !(requiresDigestReceipt(raw) or std.mem.eql(u8, raw[0..4], "ARP1"))) return error.InvalidArtifactPayload;
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(raw[0..44], &checksum, .{});
     if (!std.mem.eql(u8, &checksum, raw[44..76])) return error.InvalidArtifactPayload;
@@ -242,7 +286,7 @@ pub fn generation(raw: []const u8) !u64 {
 }
 
 pub fn generationForConfig(raw: []const u8, config: []const u8) !u64 {
-    const target = try generation(raw);
+    const target = try extractionGeneration(raw);
     var config_hash: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(config, &config_hash, .{});
     return if (std.mem.eql(u8, &config_hash, raw[4..36])) target else 0;
@@ -358,4 +402,25 @@ test "extraction receipt requires its own publication witness and incomplete sel
     try std.testing.expect(incompleteOnly(&retry));
     try std.testing.expectEqual(RetryStage.pdf_render, observeRetry(&retry).?.stage.?);
     try std.testing.expectEqual(@as(u64, 90), receiptSequence(&retry, &target).?);
+}
+
+test "content aware OCR page digest receipt keeps its selection across durable backoff" {
+    const target = encodeExtraction("ocr", 2, true);
+    try std.testing.expectEqual(@as(u64, 2), try generationForConfig(&target, "ocr"));
+    try std.testing.expectError(error.InvalidArtifactPayload, generation(&target));
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, null));
+    var stale = incompleteReceipt(&target);
+    try stampReceipt(&stale, 32);
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, &stale));
+    stale[receipt_len] |= digest_bit | quality_bit;
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, &stale));
+    var receipt = digestReceipt(&target);
+    try stampReceipt(&receipt, 33);
+    const next = withRetry(&receipt, 33, .{ .reason = .transient, .stage = .source_fetch, .retry_at_ms = 500 }).?;
+    try std.testing.expect(digestOnly(&next) and !reviewOnly(&next));
+    try std.testing.expectEqual(@as(u64, 33), (try extractionSequence(&target, &next)).?);
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&encode("ocr", 2), &next));
+    try std.testing.expect(observeRetry(&next).?.stage == .source_fetch);
+    try std.testing.expect(!digestOnly(&incompleteReceipt(&target)));
+    try std.testing.expect(!digestOnly(&reviewReceipt(&target, 1)));
 }

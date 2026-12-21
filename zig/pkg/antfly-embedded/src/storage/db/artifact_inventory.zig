@@ -63,7 +63,8 @@ pub const ocr_recovery_protocol: u16 = 23;
 pub const visual_description_protocol: u16 = 24;
 /// Earlier readers reject the additional page and region selection fields.
 pub const caption_selection_protocol: u16 = 25;
-pub const max_effect_protocol: u16 = caption_selection_protocol;
+pub const content_aware_ocr_protocol: u16 = 26;
+pub const max_effect_protocol: u16 = content_aware_ocr_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -108,6 +109,7 @@ pub const Catalogs = struct {
         if (config != .object) return 0;
         const ocr = config.object.get("ocr") orelse return 0;
         if (ocr != .object) return 0;
+        if (ocr.object.contains("content_aware") or ocr.object.contains("detector")) return content_aware_ocr_protocol;
         const mode = ocr.object.get("mode") orelse return 0;
         if (mode != .string or !std.mem.eql(u8, mode.string, "visual_descriptions")) return 0;
         if (ocr.object.contains("caption_selection") or ocr.object.contains("caption_regions") or ocr.object.contains("caption_pages")) return caption_selection_protocol;
@@ -131,7 +133,7 @@ pub const Catalogs = struct {
         var visual_floor: u16 = 0;
         for (producers) |cfg| if (cfg.kind == .asset) {
             visual_floor = @max(visual_floor, try visualProtocol(alloc, cfg.producer_json));
-            if (visual_floor == caption_selection_protocol) return visual_floor;
+            if (visual_floor == max_effect_protocol) return visual_floor;
         };
         if (visual_floor != 0) return visual_floor;
         for (producers) |cfg| if (cfg.seed_json.len != 0 or enrichments.externallyMaintained(cfg)) return artifact_seed_protocol;
@@ -1527,4 +1529,10 @@ test "context-source asset enrichments require the execution identity protocol" 
     const with_context = try producer_catalog.serializeCatalog(alloc, &.{.{ .name = "brief", .kind = .asset, .source_field = "body", .content_type = "text/plain", .producer_json = generator, .context_sources_json = "{\"sources\":{}}" }});
     defer alloc.free(with_context);
     try std.testing.expectEqual(@as(u16, 17), try (Catalogs{ .enrichments = with_context }).requiredEffectProtocol(alloc));
+}
+
+test "content aware OCR requires a compatible catalog reader even for explicit false" {
+    try std.testing.expectEqual(content_aware_ocr_protocol, try Catalogs.visualProtocol(std.testing.allocator,
+        \\{"type":"document_extraction","config":{"ocr":{"content_aware":false}}}
+    ));
 }
