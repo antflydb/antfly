@@ -6120,23 +6120,32 @@ def assert_initial_placement(
             if (batch + 1) % 32 == 0:
                 print(f"Committed {batch + 1} MiB on the surviving voters.", flush=True)
 
-        if retries:
-            print(f"Snapshot seed retries by cause: {dict(retries)}", flush=True)
-        headers = {"Idempotency-Key": f"{group}:snapshot-repair-increment"}
         increment = increment_cutover_counter("first")
-        status, body = json_request(writer, "POST", increment, headers=headers)
-        assert status == 201 and json.loads(body)["transformed"] == 1, (
-            status,
-            body,
+        headers = {"Idempotency-Key": f"{group}:snapshot-repair-increment-0"}
+        receipt = write_identified_batch(
+            writer,
+            group,
+            "snapshot-repair-increment",
+            0,
+            increment,
+            [],
+            retries,
         )
+        assert receipt["transformed"] == 1, receipt
         # Compaction retains the command at the checkpoint boundary. Advance
         # past the missed increment so the follower needs the snapshot.
-        status, body = json_request(
+        receipt = write_identified_batch(
             writer,
-            "POST",
+            group,
+            "checkpoint-boundary",
+            0,
             {"inserts": {"checkpoint-boundary": {"count": 0}}, "sync_level": "write"},
+            [],
+            retries,
         )
-        assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
+        assert receipt["inserted"] == 1, receipt
+        if retries:
+            print(f"Snapshot seed retries by cause: {dict(retries)}", flush=True)
         processes[donor].kill()
         processes[donor].wait(timeout=15)
         start_data(donor, compact_group=group)
@@ -9695,10 +9704,15 @@ def assert_initial_placement(
                     # Raft can elect before all metadata decoders report.
                     time.sleep(0.2)
                     continue
-                assert status == 201 or (
-                    (voter_replacement == "cross-shard" or data_voters == 5)
-                    and status == 200
-                ), (status, body)
+                # A committed creation can still need placement repair. Wait
+                # for all five placements below without resubmitting the DDL.
+                if voter_replacement == "live-snapshot-repair" and status == 202:
+                    assert json.loads(body) == {"status": "committed_repair_required"}
+                else:
+                    assert status == 201 or (
+                        (voter_replacement == "cross-shard" or data_voters == 5)
+                        and status == 200
+                    ), (status, body)
                 table_created = True
                 continue
             intents = last["placement_intents"]
