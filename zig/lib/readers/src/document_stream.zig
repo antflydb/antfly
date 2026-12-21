@@ -101,11 +101,16 @@ pub const Parser = struct {
     header_used: usize = 0,
     payload: ?[]u8 = null,
     used: usize = 0,
+    /// Set when a frame could not be started. The caller cannot tell how much
+    /// of its input was consumed, so the stream has no position to resume at.
+    failed: bool = false,
     pub fn deinit(self: *Parser) void {
         if (self.payload) |bytes| self.a.free(bytes);
     }
     /// Dispatch takes ownership of a complete frame, including on error.
+    /// After a header or allocation failure every later call fails too.
     pub fn feed(self: *Parser, input: []const u8, context: anytype, comptime dispatch: anytype) !void {
+        if (self.failed) return error.InvalidDocumentCheckpoint;
         var bytes = input;
         while (bytes.len > 0) {
             if (self.header_used < header_bytes) {
@@ -114,10 +119,11 @@ pub const Parser = struct {
                 self.header_used += count;
                 bytes = bytes[count..];
                 if (self.header_used < header_bytes) continue;
+                errdefer self.failed = true;
                 const header = try Header.decode(&self.header);
                 self.payload = try self.a.alloc(u8, @as(usize, header.metadata_len) + header.body_len);
             }
-            const payload = self.payload.?;
+            const payload = self.payload orelse return error.InvalidDocumentCheckpoint;
             const count = @min(payload.len - self.used, bytes.len);
             @memcpy(payload[self.used..][0..count], bytes[0..count]);
             self.used += count;
@@ -132,7 +138,7 @@ pub const Parser = struct {
         }
     }
     pub fn complete(self: *const Parser) bool {
-        return self.header_used == 0 and self.payload == null;
+        return !self.failed and self.header_used == 0 and self.payload == null;
     }
 };
 
@@ -438,6 +444,41 @@ test "document duplex framing preserves raw payloads across arbitrary fragmentat
     try std.testing.expectError(error.InvalidDocumentCheckpoint, Header.decode(&corrupt));
     corrupt[4] = 2;
     try std.testing.expectError(error.InvalidDocumentCheckpoint, Header.decode(&corrupt));
+}
+
+test "document duplex parser stays failed after a frame cannot be started" {
+    const Capture = struct {
+        a: A,
+        count: usize = 0,
+        fn frame(self: *@This(), value: Frame) !void {
+            value.deinit(self.a);
+            self.count += 1;
+        }
+    };
+    const bytes = try encoded(std.testing.allocator, .{ .kind = .rpc, .id = 1 }, "{}", "body");
+    defer std.testing.allocator.free(bytes);
+
+    // The payload allocation fails once the header is complete. The header
+    // stays buffered with no payload behind it; a later call must not treat
+    // the stream as positioned inside that frame.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var starved = Parser{ .a = failing.allocator() };
+    defer starved.deinit();
+    var capture = Capture{ .a = failing.allocator() };
+    try std.testing.expectError(error.OutOfMemory, starved.feed(bytes[0..header_bytes], &capture, Capture.frame));
+    try std.testing.expect(!starved.complete());
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, starved.feed(bytes[header_bytes..], &capture, Capture.frame));
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, starved.feed(bytes, &capture, Capture.frame));
+
+    var corrupt = bytes[0..header_bytes].*;
+    corrupt[4] = 2;
+    var rejected = Parser{ .a = std.testing.allocator };
+    defer rejected.deinit();
+    capture = .{ .a = std.testing.allocator };
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, rejected.feed(&corrupt, &capture, Capture.frame));
+    try std.testing.expect(!rejected.complete());
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, rejected.feed(bytes, &capture, Capture.frame));
+    try std.testing.expectEqual(@as(usize, 0), capture.count);
 }
 
 test "document duplex remote persistence calls retain independent response ownership and drain on close" {

@@ -1847,6 +1847,7 @@ pub const Backend = struct {
     manifest_directory: ?*RunDirectory = null,
     manifest_journal: repository_mod.ManifestJournal = .{},
     run_directory_dirty: bool = true,
+    stale_compaction_plans: u64 = 0,
     run_directory_generation: u64 = 0,
     retired_run_directories: ?*RunDirectory = null,
     // Includes the active continuation. Publication must repay retirement
@@ -3058,21 +3059,46 @@ pub const Backend = struct {
         if (l0_count > limit) return 0;
         var scratch: [compaction_mod.max_exact_l0_overlap_runs]Run = undefined;
         const l0_runs = scratch[0..l0_count];
-        for (l0_runs, 0..) |*run, rank| run.* = self.runs.at(rank).*;
+        // The count and the records must come from the same root. A clean
+        // directory supplies both from its own immutable payloads; otherwise
+        // the count was measured on the writer store itself.
+        if (self.cleanRunDirectory()) |directory| {
+            for (l0_runs, 0..) |*run, rank| run.* = directory.at(rank).run.*;
+        } else {
+            for (l0_runs, 0..) |*run, rank| run.* = self.runs.at(rank).*;
+        }
         if (self.l0_overlap_cache.lookup(l0_runs, threshold)) |cached| return cached;
         const result = compaction_mod.largestL0OverlapRunCount(l0_runs, threshold);
         self.l0_overlap_cache.store(l0_runs, threshold, result);
         return result;
     }
 
+    fn cleanRunDirectory(self: *const Backend) ?*const RunDirectory {
+        return if (self.run_directory_dirty) null else self.run_directory;
+    }
+
     // Do not walk an overloaded L0 merely to decide not to score it. Ordinary
     // publications maintain the aggregate; cold/test roots need at most
     // limit + 1 probes, independent of the size of the backlog.
     fn overlapScoringL0Count(self: *const Backend, limit: usize) usize {
-        if (!self.run_directory_dirty) if (self.run_directory) |directory| return directory.levelStats(0).count;
+        if (self.cleanRunDirectory()) |directory| return directory.levelStats(0).count;
         var count: usize = 0;
         while (count < self.runs.count() and count <= limit and self.runs.at(count).level == 0) : (count += 1) {}
         return count;
+    }
+
+    /// The writer store and the reader directory are separate roots. A plan
+    /// certified against the directory whose input the store does not hold
+    /// means they disagree; the store owns the records, so rebuild the
+    /// directory from it before the next selection.
+    pub fn noteStaleCompactionPlan(self: *Backend) void {
+        self.stale_compaction_plans +|= 1;
+        const directory_runs = if (self.run_directory) |directory| directory.count() else 0;
+        if (self.stale_compaction_plans == 1 or self.stale_compaction_plans % 1024 == 0) std.log.warn(
+            "lsm compaction plan input missing from writer run set root={?s} occurrences={d} store_runs={d} directory_runs={d} directory_dirty={} generation={d}",
+            .{ self.root_dir, self.stale_compaction_plans, self.runs.count(), directory_runs, self.run_directory_dirty, self.run_directory_generation },
+        );
+        self.invalidateReadVersion();
     }
 
     fn maintenanceScoreLocked(self: *Backend) u64 {
@@ -6009,7 +6035,7 @@ pub const Backend = struct {
         for (outputs) |run| wire +|= 192 +| (if (run.path) |path| path.len else 0) +| run.smallest_key.len +| run.largest_key.len +|
             (if (run.smallest_namespace_name) |name| name.len else 0) +| (if (run.largest_namespace_name) |name| name.len else 0);
         for (0..plan.source_len + plan.target_len) |i| {
-            wire +|= 20 +| (if (run_store_mod.planAt(self, plan, i).path) |path| path.len else 0);
+            wire +|= 20 +| (if ((try run_store_mod.planAt(self, plan, i)).path) |path| path.len else 0);
         }
         return self.admitCompactionMetadataBytes(wire);
     }
@@ -6704,7 +6730,7 @@ pub const Backend = struct {
             return null;
         errdefer prepared.destroy(self.allocator);
         if (removed) |plan| {
-            for (0..plan.source_len + plan.target_len) |i| try prepared.remove(self.allocator, run_store_mod.planAt(self, plan, i));
+            for (0..plan.source_len + plan.target_len) |i| try prepared.remove(self.allocator, try run_store_mod.planAt(self, plan, i));
         }
         for (added) |run| try prepared.put(self, run);
         return prepared;
@@ -22987,6 +23013,97 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 1024), backend.overlapScoringL0Count(8));
             try std.testing.expectEqual(@as(usize, 0), backend.largestL0OverlapRunCountLocked());
             try std.testing.expect(!backend.l0_overlap_cache.valid);
+        }
+
+        test "lsm stale plan input and a directory ahead of the writer store fail closed" {
+            const allocator = std.testing.allocator;
+            var backend = Backend.init(allocator, .{ .l0_overlap_compact_threshold_runs = 2, .l0_hard_limit_runs = 16 });
+            defer backend.close();
+            try appendStateLevelRunsForTest(&backend, 0, 4);
+            const locked = runtime_mod.lockBackend(Backend, &backend);
+            defer runtime_mod.unlockBackend(Backend, &backend, locked);
+            const directory = try backend.planningDirectory();
+            var handles: [4]RunDirectory.Handle = undefined;
+            for (&handles, 0..) |*handle, i| handle.* = directory.at(i).retain();
+            defer for (handles) |handle| handle.release(allocator);
+            const plan = compaction_mod.CompactionPlan{ .source_level = 0, .source_start = 0, .source_len = handles.len, .target_start = handles.len, .target_len = 0, .output_level = 1, .input_handles = &handles };
+            for (handles, 0..) |handle, i| {
+                try std.testing.expectEqual(handle.run.id, (try run_store_mod.planAt(&backend, plan, i)).id);
+                try std.testing.expectEqual(handle.run.id, (try run_store_mod.planGet(&backend.runs, plan, i)).id);
+            }
+
+            // The writer store drops a run while the published directory, and
+            // so every plan certified against it, still names that run.
+            const removed_id = backend.runs.at(0).id;
+            {
+                const retired = try allocator.create(RunStore);
+                errdefer allocator.destroy(retired);
+                var candidate = backend.runs.fork();
+                errdefer candidate.deinit(allocator);
+                try candidate.remove(allocator, backend.runs.at(0));
+                retired.* = backend.runs;
+                backend.runs = candidate;
+                backend.retireRunStore(retired);
+            }
+            try std.testing.expect(!backend.run_directory_dirty);
+            try std.testing.expectEqual(@as(usize, 4), backend.run_directory.?.count());
+            try std.testing.expectEqual(@as(usize, 3), backend.runs.count());
+
+            var stale: usize = 0;
+            for (handles, 0..) |handle, i| {
+                if (run_store_mod.planAt(&backend, plan, i)) |run| {
+                    try std.testing.expectEqual(handle.run.id, run.id);
+                    try std.testing.expectEqual(handle.run.id, (try run_store_mod.planGet(&backend.runs, plan, i)).id);
+                } else |err| {
+                    try std.testing.expectEqual(error.CompactionPlanningStale, err);
+                    try std.testing.expectEqual(removed_id, handle.run.id);
+                    try std.testing.expectError(error.CompactionPlanningStale, run_store_mod.planGet(&backend.runs, plan, i));
+                    stale += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), stale);
+            var positional = plan;
+            positional.input_handles = null;
+            try std.testing.expectError(error.CompactionPlanningStale, run_store_mod.planAt(&backend, positional, 3));
+            try std.testing.expectError(error.CompactionPlanningStale, run_store_mod.planGet(&backend.runs, positional, 3));
+
+            // Scoring sizes its scan from the directory, so it must read the
+            // directory's records, not that many writer ranks.
+            _ = backend.largestL0OverlapRunCountLocked();
+            try std.testing.expect(backend.l0_overlap_cache.valid);
+            try std.testing.expectEqual(@as(usize, 4), backend.l0_overlap_cache.run_count);
+            _ = backend.maintenanceScoreLocked();
+
+            // A count mismatch is repaired when the directory is next asked
+            // for. A same-sized disagreement is not: move every run to another
+            // level in the writer store only, as level moves whose directory
+            // publications were lost would leave it.
+            const repaired = try backend.planningDirectory();
+            try std.testing.expectEqual(@as(usize, 3), repaired.count());
+            try std.testing.expect(repaired.byId(removed_id) == null);
+            while (backend.runs.l0Files() != 0) {
+                const retired = try allocator.create(RunStore);
+                errdefer allocator.destroy(retired);
+                const source = backend.runs.at(0);
+                var moved = source.*;
+                moved.level = 1;
+                const candidate = try backend.runs.prepareReplace(allocator, source, moved);
+                retired.* = backend.runs;
+                backend.runs = candidate;
+                backend.retireRunStore(retired);
+            }
+            try std.testing.expect(!backend.run_directory_dirty);
+            try std.testing.expectEqual(@as(usize, 3), backend.run_directory.?.levelStats(0).count);
+
+            // Foreground compaction selects from the directory, finds the
+            // input missing, discards the plan and rebuilds the directory.
+            try compaction_mod.compactOldestPair(Backend, &backend);
+            try std.testing.expectEqual(@as(u64, 1), backend.stale_compaction_plans);
+            const rebuilt = try backend.planningDirectory();
+            try std.testing.expectEqual(backend.runs.count(), rebuilt.count());
+            try std.testing.expectEqual(@as(usize, 0), rebuilt.levelStats(0).count);
+            try compaction_mod.compactOldestPair(Backend, &backend);
+            try std.testing.expectEqual(@as(u64, 1), backend.stale_compaction_plans);
         }
 
         test "lsm overlap scoring aggregate scaling benchmark" {
