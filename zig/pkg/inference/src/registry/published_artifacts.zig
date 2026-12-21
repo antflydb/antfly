@@ -15,99 +15,17 @@
 
 //! Filesystem authority for managed model construction and readers. A receipt
 //! authenticates its listed files, never arbitrary siblings in the directory.
+//!
+//! Pull verifies declared checksums (see `registry/download.zig`). During load,
+//! path and handle checks verify file kind and size without reading weights.
+//! Metadata read through readSelected still has its bytes checked.
+//! Stamp (inode/size/mtime/ctime) consistency is still enforced for the
+//! lifetime of one acquisition, so a file replaced mid-construction is still
+//! caught even though its new bytes are never hashed.
 const std = @import("std");
 const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
 const managed = @import("managed_receipt.zig");
 pub const Expected = struct { publication: ?[32]u8 };
-/// Process-owned successful checksum proofs. Keys own no pathname memory;
-/// publication, canonical member, declared digest and the complete file stamp
-/// must all match. No on-disk memo can authenticate a receipt member.
-pub const VerificationCache = struct {
-    pub const capacity = 4096;
-    const Entry = struct { stamp: managed.ArtifactStamp, used: u64 };
-    /// Manager-owned caches outlive the allocators of borrowed acquisitions.
-    owner_allocator: ?std.mem.Allocator = null,
-    mutex: std.atomic.Mutex = .unlocked,
-    builders: [16]std.Io.Mutex = @splat(.init),
-    entries: std.AutoHashMapUnmanaged([32]u8, Entry) = .empty,
-    clock: u64 = 0,
-
-    fn lock(self: *VerificationCache) void {
-        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-    }
-    fn keyFor(publication: [32]u8, artifact: *const managed.ValidatedArtifact) [32]u8 {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(&publication);
-        hash.update(artifact.canonical_path);
-        hash.update(&.{0});
-        hash.update(std.mem.asBytes(&artifact.size));
-        for (artifact.sha256.?) |byte| hash.update(&.{std.ascii.toLower(byte)});
-        return hash.finalResult();
-    }
-    fn hit(self: *VerificationCache, key: [32]u8, stamp: managed.ArtifactStamp) bool {
-        self.lock();
-        defer self.mutex.unlock();
-        const entry = self.entries.getPtr(key) orelse return false;
-        if (!std.meta.eql(entry.stamp, stamp)) return false;
-        self.clock +|= 1;
-        entry.used = self.clock;
-        return true;
-    }
-    fn remember(self: *VerificationCache, a: std.mem.Allocator, key: [32]u8, stamp: managed.ArtifactStamp) !void {
-        self.lock();
-        defer self.mutex.unlock();
-        self.clock +|= 1;
-        if (!self.entries.contains(key) and self.entries.count() == capacity) {
-            var oldest: ?[32]u8 = null;
-            var age: u64 = std.math.maxInt(u64);
-            var it = self.entries.iterator();
-            while (it.next()) |entry| if (entry.value_ptr.used <= age) {
-                oldest = entry.key_ptr.*;
-                age = entry.value_ptr.used;
-            };
-            _ = self.entries.remove(oldest.?);
-        }
-        try self.entries.put(self.owner_allocator orelse a, key, .{ .stamp = stamp, .used = self.clock });
-    }
-    fn verify(self: *VerificationCache, a: std.mem.Allocator, io: std.Io, publication: [32]u8, artifact: *const managed.ValidatedArtifact, initial: managed.ArtifactStamp, control: ExecutionControl) !managed.ArtifactStamp {
-        try control.check();
-        const key = keyFor(publication, artifact);
-        if (self.hit(key, initial)) return initial;
-        const builder = &self.builders[key[0] % self.builders.len];
-        if (control.deadline_ns != null or control.cancellation != null or control.check_fn != null) {
-            while (!builder.tryLock()) {
-                try control.check();
-                try io.sleep(.fromMilliseconds(1), .awake);
-            }
-        } else try builder.lock(io);
-        defer builder.unlock(io);
-        try control.check();
-        // Another acquisition may have verified or replaced the file while
-        // this request waited. Never reuse the pre-wait filesystem stamp.
-        const stamp = managed.ArtifactStamp.fromStat(try std.Io.Dir.cwd().statFile(io, artifact.canonical_path, .{ .follow_symlinks = false }));
-        if (stamp.kind != .file or stamp.size != artifact.size) return error.InvalidManagedDownload;
-        if (self.hit(key, stamp)) return stamp;
-        const verified = try managed.verifyValidatedArtifactSha256AndStampWithControl(io, artifact, artifact.sha256.?, control);
-        self.remember(a, key, verified) catch {}; // Cache pressure cannot deny a valid construction.
-        return verified;
-    }
-    fn verifyOpened(self: *VerificationCache, a: std.mem.Allocator, io: std.Io, publication: [32]u8, artifact: *const managed.ValidatedArtifact, file: std.Io.File, initial: managed.ArtifactStamp) !managed.ArtifactStamp {
-        const key = keyFor(publication, artifact);
-        if (self.hit(key, initial)) return initial;
-        const builder = &self.builders[key[0] % self.builders.len];
-        try builder.lock(io);
-        defer builder.unlock(io);
-        const stamp = managed.ArtifactStamp.fromStat(try file.stat(io));
-        if (stamp.kind != .file or stamp.size != artifact.size) return error.InvalidManagedDownload;
-        if (self.hit(key, stamp)) return stamp;
-        const verified = try managed.verifyOpenedArtifactSha256AndStamp(io, file, artifact, artifact.sha256.?);
-        self.remember(a, key, verified) catch {};
-        return verified;
-    }
-    pub fn deinit(self: *VerificationCache, a: std.mem.Allocator) void {
-        self.entries.deinit(self.owner_allocator orelse a);
-    }
-};
 
 pub const PublishedArtifacts = struct {
     allocator: std.mem.Allocator,
@@ -124,7 +42,6 @@ pub const PublishedArtifacts = struct {
     directory_scope_inode: ?@FieldType(std.Io.File.Stat, "inode") = null,
     direct_path: ?[]u8 = null,
     direct_index: ?usize = null,
-    verification_cache: ?*VerificationCache = null,
     receipt: ?managed.ValidatedReceipt,
     publication: ?[32]u8,
     verified_stamps: []?managed.ArtifactStamp = &.{},
@@ -336,15 +253,23 @@ pub const PublishedArtifacts = struct {
         try control.check();
         const artifact = &self.receipt.?.artifacts[index];
         const stamp = managed.ArtifactStamp.fromStat(try std.Io.Dir.cwd().statFile(self.io, artifact.canonical_path, .{ .follow_symlinks = false }));
-        if (stamp.kind != .file or stamp.size != artifact.size) return error.InvalidManagedDownload;
-        if (self.verified_stamps[index]) |prior| if (std.meta.eql(prior, stamp)) return;
-        self.verified_stamps[index] = if (artifact.sha256) |expected|
-            if (self.verification_cache) |cache|
-                try cache.verify(self.allocator, self.io, self.publication.?, artifact, stamp, control)
-            else
-                try managed.verifyValidatedArtifactSha256AndStampWithControl(self.io, artifact, expected, control)
-        else
-            stamp;
+        try self.recordStamp(index, stamp);
+    }
+
+    // Path checks and retained handles must agree on the first version seen
+    // throughout construction, including across retries and handle eviction.
+    fn recordStamp(self: *PublishedArtifacts, index: usize, stamp: managed.ArtifactStamp) !void {
+        if (stamp.kind != .file or stamp.size != self.receipt.?.artifacts[index].size) return error.InvalidManagedDownload;
+        if (self.verified_stamps[index]) |prior| {
+            if (!std.meta.eql(prior, stamp)) return error.ModelArtifactsChanging;
+            return;
+        }
+        // Trust the declared digest for identity only if it is well formed.
+        if (self.receipt.?.artifacts[index].sha256) |digest| {
+            if (digest.len != 64) return error.ChecksumMismatch;
+            for (digest) |byte| if (!std.ascii.isHex(byte)) return error.ChecksumMismatch;
+        }
+        self.verified_stamps[index] = stamp;
     }
     pub fn verifyFile(self: *PublishedArtifacts, relative: []const u8) !void {
         return self.verifyFileWithControl(relative, .{});
@@ -422,15 +347,8 @@ pub const PublishedArtifacts = struct {
         const file = try std.Io.Dir.cwd().openFile(self.io, artifact.canonical_path, .{});
         errdefer file.close(self.io);
         const stamp = managed.ArtifactStamp.fromStat(try file.stat(self.io));
-        if (stamp.kind != .file or stamp.size != artifact.size) return error.InvalidManagedDownload;
-        const verified = if (self.verified_stamps[index]) |prior| blk: {
-            // Reopening must not adopt another inode/version mid-construction,
-            // even if it has the same declared digest or size.
-            if (!std.meta.eql(prior, stamp)) return error.ModelArtifactsChanging;
-            break :blk stamp;
-        } else try self.verifyOpened(artifact, file, stamp);
-        self.verified_stamps[index] = verified;
-        const opened = OpenedArtifact{ .file = file, .stamp = verified, .borrows = 1, .used = self.handle_clock };
+        try self.recordStamp(index, stamp);
+        const opened = OpenedArtifact{ .file = file, .stamp = stamp, .borrows = 1, .used = self.handle_clock };
         self.opened_files.putAssumeCapacity(index, opened);
         return self.borrowedOnnxFile(opened);
     }
@@ -461,11 +379,6 @@ pub const PublishedArtifacts = struct {
         unreachable;
     }
 
-    fn verifyOpened(self: *PublishedArtifacts, artifact: *const managed.ValidatedArtifact, file: std.Io.File, stamp: managed.ArtifactStamp) !managed.ArtifactStamp {
-        const digest = artifact.sha256 orelse return stamp;
-        if (self.verification_cache) |cache| return cache.verifyOpened(self.allocator, self.io, self.publication.?, artifact, file, stamp);
-        return managed.verifyOpenedArtifactSha256AndStamp(self.io, file, artifact, digest);
-    }
     /// Rebase metadata into the captured namespace without opening optional
     /// artifacts or granting execution permission. A backend must still call
     /// constructionPath/verifyPath for each dependency it actually consumes.
@@ -584,7 +497,7 @@ test "model selection published artifacts reject unlisted and escaping files" {
     try std.testing.expectError(error.ChecksumMismatch, published.read("model.onnx", 128));
 }
 
-test "model selection reader acquisition hashes each unchanged artifact once" {
+test "model selection load trusts a same-size receipt member without reopening it" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const Probe = struct {
@@ -597,10 +510,13 @@ test "model selection reader acquisition hashes each unchanged artifact once" {
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "weights" });
+    // Stand in for a large managed weight file: declared digest is for the
+    // original bytes, but a load must never read the file to check it.
+    const original = "weights-weights-weights-weights";
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = original });
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash("weights", &digest, .{});
-    const json = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 7), .sha256 = std.fmt.bytesToHex(digest, .lower) }} }, .{});
+    std.crypto.hash.sha2.Sha256.hash(original, &digest, .{});
+    const json = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, original.len), .sha256 = std.fmt.bytesToHex(digest, .lower) }} }, .{});
     defer a.free(json);
     try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = json });
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -611,19 +527,64 @@ test "model selection reader acquisition hashes each unchanged artifact once" {
     const counted_io = std.Io{ .userdata = io.userdata, .vtable = &table };
     var published = try PublishedArtifacts.init(a, counted_io, root, null);
     defer published.deinit();
+    // Same-size corruption: the declared digest no longer matches these
+    // bytes, but a load only authenticates size and kind, never content.
+    const tampered = "TAMPERED-TAMPERED-TAMPERED-xxxx";
+    try std.testing.expectEqual(original.len, tampered.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = tampered });
     Probe.opens = 0;
-    try published.verifyFile("model.onnx");
     try published.verifyFile("model.onnx");
     const path = (try published.resolve("model.onnx")).?;
     defer a.free(path);
-    try published.verifyPath(path); // Shared ONNX external tensors use the same proof.
+    try published.verifyPath(path);
     try published.verify();
-    try std.testing.expectEqual(@as(usize, 1), Probe.opens);
-    try io.sleep(std.Io.Duration.fromMilliseconds(2), .awake);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "changed" });
+    try std.testing.expectEqual(@as(usize, 0), Probe.opens);
+
+    // A replacement before the first check is allowed, but a retry cannot
+    // silently advance the stamp and hide a replacement from verify().
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = original });
+    try tmp.dir.rename("replacement", tmp.dir, "model.onnx", io);
+    try std.testing.expectError(error.ModelArtifactsChanging, published.verifyPath(path));
+    try std.testing.expectError(error.ModelArtifactsChanging, published.verifyFile("model.onnx"));
     try std.testing.expectError(error.ModelArtifactsChanging, published.verify());
-    try std.testing.expectError(error.ChecksumMismatch, published.verifyFile("model.onnx"));
-    try std.testing.expectEqual(@as(usize, 2), Probe.opens);
+}
+
+test "model selection metadata checks reject malformed receipt digests" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "weights" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const invalid: [64]u8 = @splat('z');
+    for ([_][]const u8{ "00", &invalid }) |digest| {
+        const json = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 7), .sha256 = digest }} }, .{});
+        defer a.free(json);
+        try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = json });
+        var published = try PublishedArtifacts.init(a, io, root, null);
+        defer published.deinit();
+        try std.testing.expectError(error.ChecksumMismatch, published.verifyFile("model.onnx"));
+    }
+}
+
+test "model selection load rejects a receipt member whose size no longer matches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "weights" });
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("weights", &digest, .{});
+    const json = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 7), .sha256 = std.fmt.bytesToHex(digest, .lower) }} }, .{});
+    defer a.free(json);
+    try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = json });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var published = try PublishedArtifacts.init(a, io, root, null);
+    defer published.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "short" });
+    try std.testing.expectError(error.InvalidManagedDownload, published.verifyFile("model.onnx"));
 }
 
 test "model selection canonical aliases retain the strongest checksum in either receipt order" {
@@ -785,220 +746,6 @@ test "model selection direct GGUF authority rejects unlisted aliases and foreign
     try tmp.dir.writeFile(io, .{ .sub_path = "owner/.antfly-download-in-progress", .data = "" });
     try std.testing.expectError(error.IncompleteManagedDownload, PublishedArtifacts.init(a, io, escape, null));
     try std.testing.expectError(error.IncompleteManagedDownload, managed.publicationGeneration(a, io, escape));
-}
-
-test "model selection shared checksum proofs reject changed digests publications and targets" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash("aaaa", &digest, .{});
-    const receipt = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 4), .sha256 = std.fmt.bytesToHex(digest, .lower) }} }, .{});
-    defer a.free(receipt);
-    for ([_][]const u8{ "first", "second" }) |dir| {
-        try tmp.dir.createDirPath(io, dir);
-        var opened = try tmp.dir.openDir(io, dir, .{});
-        defer opened.close(io);
-        try opened.writeFile(io, .{ .sub_path = "model.onnx", .data = if (std.mem.eql(u8, dir, "first")) "aaaa" else "bbbb" });
-        try opened.writeFile(io, .{ .sub_path = managed.complete_filename, .data = receipt });
-    }
-    try tmp.dir.symLink(io, "first", "current", .{ .is_directory = true });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root);
-    const current = try std.fs.path.join(a, &.{ root, "current" });
-    defer a.free(current);
-    var cache = VerificationCache{};
-    defer cache.deinit(a);
-    {
-        var source = try PublishedArtifacts.init(a, io, current, null);
-        defer source.deinit();
-        source.verification_cache = &cache;
-        try source.verifyFile("model.onnx");
-        try source.verify();
-    }
-    try tmp.dir.deleteFile(io, "current");
-    try tmp.dir.symLink(io, "second", "current", .{ .is_directory = true });
-    {
-        var source = try PublishedArtifacts.init(a, io, current, null);
-        defer source.deinit();
-        source.verification_cache = &cache;
-        try std.testing.expectError(error.ChecksumMismatch, source.verifyFile("model.onnx"));
-    }
-    try tmp.dir.deleteFile(io, "current");
-    try tmp.dir.symLink(io, "first", "current", .{ .is_directory = true });
-    // The original file/stamp still exists, but a receipt with a different
-    // declared digest must not reuse its successful proof.
-    const changed = try a.dupe(u8, receipt);
-    defer a.free(changed);
-    const marker = "\"sha256\":\"";
-    const offset = std.mem.indexOf(u8, changed, marker).? + marker.len;
-    @memset(changed[offset..][0..64], '0');
-    try tmp.dir.writeFile(io, .{ .sub_path = "first/.antfly-download-complete.json", .data = changed });
-    var invalid = try PublishedArtifacts.init(a, io, current, null);
-    defer invalid.deinit();
-    invalid.verification_cache = &cache;
-    try std.testing.expectError(error.ChecksumMismatch, invalid.verifyFile("model.onnx"));
-}
-
-test "model selection shared proof cache bounds residency and preserves recent entries" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "data" });
-    const stamp = managed.ArtifactStamp.fromStat(try tmp.dir.statFile(io, "model.onnx", .{}));
-    var cache = VerificationCache{};
-    defer cache.deinit(a);
-    const hot: [32]u8 = @splat(0);
-    try cache.remember(a, hot, stamp);
-    for (0..VerificationCache.capacity + 32) |i| {
-        var key: [32]u8 = @splat(1);
-        std.mem.writeInt(u64, key[0..8], @intCast(i), .little);
-        try cache.remember(a, key, stamp);
-        try std.testing.expect(cache.hit(hot, stamp));
-        try std.testing.expect(cache.entries.count() <= VerificationCache.capacity);
-    }
-    try std.testing.expectEqual(@as(usize, VerificationCache.capacity), cache.entries.count());
-    var changed = stamp;
-    changed.size += 1;
-    try std.testing.expect(!cache.hit(hot, changed));
-}
-
-test "model selection concurrent acquisitions coalesce one checkpoint checksum" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "data" });
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash("data", &digest, .{});
-    const receipt = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 4), .sha256 = std.fmt.bytesToHex(digest, .lower) }} }, .{});
-    defer a.free(receipt);
-    try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = receipt });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root);
-    const Probe = struct {
-        var opens: std.atomic.Value(usize) = .init(0);
-        var original: @FieldType(std.Io.VTable, "dirOpenFile") = undefined;
-        fn open(raw: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
-            if (std.mem.endsWith(u8, path, "/model.onnx")) {
-                _ = opens.fetchAdd(1, .monotonic);
-                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-            }
-            return original(raw, dir, path, options);
-        }
-    };
-    var table = io.vtable.*;
-    Probe.original = table.dirOpenFile;
-    table.dirOpenFile = Probe.open;
-    const counted = std.Io{ .userdata = io.userdata, .vtable = &table };
-    var cache = VerificationCache{};
-    defer cache.deinit(a);
-    var start: std.Io.Event = .unset;
-    const Worker = struct {
-        path: []const u8,
-        io: std.Io,
-        cache: *VerificationCache,
-        start: *std.Io.Event,
-        failure: ?anyerror = null,
-        fn verify(self: *@This()) !void {
-            var artifacts = try PublishedArtifacts.init(std.testing.allocator, self.io, self.path, null);
-            defer artifacts.deinit();
-            artifacts.verification_cache = self.cache;
-            try self.start.wait(self.io);
-            try artifacts.verifyFile("model.onnx");
-            try artifacts.verify();
-        }
-        fn run(self: *@This()) void {
-            self.verify() catch |err| {
-                self.failure = err;
-            };
-        }
-    };
-    var workers: [4]Worker = undefined;
-    var tasks: [workers.len]std.Io.Future(void) = undefined;
-    var launched: usize = 0;
-    defer {
-        start.set(io);
-        for (tasks[0..launched]) |*task| task.await(io);
-    }
-    for (&workers, 0..) |*worker, i| {
-        worker.* = .{ .path = root, .io = counted, .cache = &cache, .start = &start };
-        tasks[i] = try io.concurrent(Worker.run, .{worker});
-        launched += 1;
-    }
-    start.set(io);
-    for (&tasks) |*task| task.await(io);
-    for (workers) |worker| try std.testing.expect(worker.failure == null);
-    try std.testing.expectEqual(@as(usize, 1), Probe.opens.load(.acquire));
-}
-
-test "model selection canceled checksum wait releases no borrowed ownership" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "data" });
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash("data", &digest, .{});
-    const receipt = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 4), .sha256 = std.fmt.bytesToHex(digest, .lower) }} }, .{});
-    defer a.free(receipt);
-    try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = receipt });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root);
-    const Canceled = struct {
-        fn wait(_: ?*anyopaque, _: *const u32, _: u32, _: std.Io.Timeout) std.Io.Cancelable!void {
-            return error.Canceled;
-        }
-    };
-    var table = io.vtable.*;
-    table.futexWait = Canceled.wait;
-    const canceled = std.Io{ .userdata = io.userdata, .vtable = &table };
-    var cache = VerificationCache{};
-    defer cache.deinit(a);
-    var artifacts = try PublishedArtifacts.init(a, canceled, root, null);
-    defer artifacts.deinit();
-    artifacts.verification_cache = &cache;
-    const key = VerificationCache.keyFor(artifacts.publication.?, &artifacts.receipt.?.artifacts[0]);
-    const builder = &cache.builders[key[0] % cache.builders.len];
-    try builder.lock(io);
-    var held = true;
-    defer if (held) builder.unlock(io);
-    try std.testing.expectError(error.Canceled, artifacts.verifyFile("model.onnx"));
-    try std.testing.expectEqual(@as(usize, 0), cache.entries.count());
-    builder.unlock(io);
-    held = false;
-    artifacts.io = io;
-    try artifacts.verifyFile("model.onnx");
-    try artifacts.verify();
-}
-
-test "model selection proof cache allocation failure does not deny authenticated bytes" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "data" });
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash("data", &digest, .{});
-    const receipt = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 4), .sha256 = std.fmt.bytesToHex(digest, .lower) }} }, .{});
-    defer a.free(receipt);
-    try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = receipt });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(root);
-    var failing = std.testing.FailingAllocator.init(a, .{});
-    var cache = VerificationCache{};
-    defer cache.deinit(failing.allocator());
-    var artifacts = try PublishedArtifacts.init(failing.allocator(), io, root, null);
-    defer artifacts.deinit();
-    artifacts.verification_cache = &cache;
-    failing.fail_index = failing.alloc_index;
-    try artifacts.verifyFile("model.onnx");
-    try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expectEqual(@as(usize, 0), cache.entries.count());
-    failing.fail_index = std.math.maxInt(usize);
-    try artifacts.verify();
 }
 
 test "model selection construction keeps captured root and directory targets" {
@@ -1354,21 +1101,18 @@ test "model selection bounded ONNX cache pins active readers and authenticates e
     }
     const json = try std.json.Stringify.valueAlloc(scratch, .{ .version = @as(u32, 2), .artifacts = members }, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = json });
-    // Acquisitions share checksum proofs, never mutable handle/borrow state.
-    // Exercise overlapping many-file loads under the same descriptor budget.
+    // Each acquisition authenticates its own metadata independently, never
+    // mutable handle/borrow state. Exercise overlapping many-file loads
+    // under the same descriptor budget.
     {
-        var cache = VerificationCache{};
-        defer cache.deinit(a);
         const Worker = struct {
             root: []const u8,
             paths: []const []const u8,
-            cache: *VerificationCache,
             start: *std.Io.Event,
             failure: ?anyerror = null,
             fn acquire(self: *@This()) !void {
                 var catalog = try PublishedArtifacts.init(std.testing.allocator, std.testing.io, self.root, null);
                 defer catalog.deinit();
-                catalog.verification_cache = self.cache;
                 try self.start.wait(std.testing.io);
                 const source = catalog.onnxReader().?;
                 const graph = try source.open(self.paths[0]);
@@ -1397,7 +1141,7 @@ test "model selection bounded ONNX cache pins active readers and authenticates e
             for (tasks[0..launched]) |*task| task.await(io);
         }
         for (&workers, 0..) |*worker, i| {
-            worker.* = .{ .root = root, .paths = paths, .cache = &cache, .start = &start };
+            worker.* = .{ .root = root, .paths = paths, .start = &start };
             tasks[i] = try io.concurrent(Worker.run, .{worker});
             launched += 1;
         }

@@ -659,6 +659,16 @@ pub const TableWriteSource = struct {
             alloc: std.mem.Allocator,
             table_name: []const u8,
         ) anyerror!?runtime_status.LocalTableRuntimeStatuses = null,
+        /// An ordinary foreground document commit may join an in-progress
+        /// physical open. Internal commands must never wait on their own open.
+        foreground_document_batch: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            group_id: u64,
+            table_name: []const u8,
+            req: db_mod.types.BatchRequest,
+            cancellation: db_mod.types.CancellationToken,
+        ) anyerror!?void = null,
     };
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
@@ -1038,6 +1048,19 @@ pub const TableWriteSource = struct {
     ) !?void {
         const fn_ptr = self.vtable.batch_group_local orelse return null;
         return try BoundaryAbi.call("batch_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req });
+    }
+
+    pub fn foregroundDocumentBatch(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+    ) !?void {
+        const callback = self.vtable.foreground_document_batch orelse
+            return self.batchGroupLocal(alloc, group_id, table_name, req);
+        return BoundaryAbi.call("foreground_document_batch", self.boundary_dispatch, callback, .{ self.ptr, alloc, group_id, table_name, req, cancellation });
     }
 
     pub fn txnBeginGroupLocal(

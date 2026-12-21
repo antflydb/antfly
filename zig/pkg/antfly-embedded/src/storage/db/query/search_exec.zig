@@ -938,6 +938,13 @@ const TextDocNumSet = union(enum) {
 pub const ResolvedTextDocNumFilter = struct {
     include: TextDocNumSet = .all,
     exclude: TextDocNumSet = .none,
+    // These are physical document numbers. A merge can renumber them while
+    // preserving every logical row and the primary read generation. Retain
+    // one writer snapshot for both predicates and all local scoring arms.
+    source: ?struct {
+        entry: *index_manager_mod.IndexManager.TextIndex,
+        snapshot: *index_mod.IndexSnapshot,
+    } = null,
     /// Internal exact membership witness. It binds the prepared text program,
     /// leased snapshot and precise finite include selection; residual predicates,
     /// visibility, exclusions and winner scoring keep their normal ownership.
@@ -951,6 +958,7 @@ pub const ResolvedTextDocNumFilter = struct {
     pub fn deinit(self: *ResolvedTextDocNumFilter, alloc: Allocator) void {
         self.include.deinit(alloc);
         self.exclude.deinit(alloc);
+        if (self.source) |pin| pin.snapshot.release();
         self.* = undefined;
     }
 };
@@ -2373,20 +2381,23 @@ pub fn resolveStructuredTextDocNumFilterForComposedAlloc(
         false;
     if (!all_visible) return null;
 
-    var out = ResolvedTextDocNumFilter{};
+    filter_entry.lockAnalysisShared();
+    defer filter_entry.unlockAnalysisShared();
+    const snapshot = filter_entry.persistent.acquireSnapshot();
+    var out = ResolvedTextDocNumFilter{ .source = .{ .entry = filter_entry, .snapshot = snapshot } };
     var owns_out = true;
     defer if (owns_out) out.deinit(alloc);
     var changed = false;
 
     if (req.filter_query_json.len > 0) {
-        const include = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, active_executor, req.filter_query_json)) orelse return null;
+        const include = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, filter_entry, snapshot, req.filter_query_json)) orelse return null;
         out.include.deinit(alloc);
         out.include = include;
         changed = true;
     }
 
     if (req.exclusion_query_json.len > 0) {
-        const exclude = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, active_executor, req.exclusion_query_json)) orelse return null;
+        const exclude = (try collectStructuredFilterTextDocNumsAlloc(alloc, req, filter_entry, snapshot, req.exclusion_query_json)) orelse return null;
         out.exclude.deinit(alloc);
         out.exclude = exclude;
         changed = true;
@@ -7882,6 +7893,7 @@ const TextDocValueSortContext = struct {
 const TextDocValueSortPlanContext = struct {
     plan: SortExecutionPlan,
     ctx: TextDocValueSortContext,
+    pin: *index_mod.IndexSnapshot,
 };
 
 fn logNativeDocValueLoadFailure(field: []const u8, detail: []const u8) void {
@@ -13192,13 +13204,10 @@ fn collectSearchQueryResolvedDocSetAlloc(
 fn collectStructuredFilterTextDocNumsAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
-    executor: StructuredFilterResolverExecutor,
+    text_entry: *index_manager_mod.IndexManager.TextIndex,
+    snapshot: *index_mod.IndexSnapshot,
     filter_query_json: []const u8,
 ) !?TextDocNumSet {
-    const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
-    defer text_entry.unlockAnalysisShared();
-
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
@@ -13208,8 +13217,6 @@ fn collectStructuredFilterTextDocNumsAlloc(
 
     if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
 
-    const snapshot = text_entry.persistent.acquireSnapshot();
-    defer snapshot.release();
     if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
         search_query,
@@ -17074,12 +17081,22 @@ fn searchTextQueryScoped(
     const collect_score_profile = collect_sort_profile and textQueryIsScoreBearing(text_query);
     const collect_score_timing = bench_query_profile or collect_score_profile;
     const total_start_ns = if (bench_query_profile or collect_score_profile) platform_time.monotonicNs() else 0;
+    const filter_source = if (resolvedTextDocNumFilterFromRequest(effective_req)) |filter| filter.source else null;
     var text_source = (if (executor.acquire_text_source) |acquire|
         try acquire(executor.ctx, effective_req.index_name)
     else local_source: {
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
+        if (filter_source) |pin| if (pin.entry != entry) return error.InvalidQueryRequest;
         entry.lockAnalysisShared();
-        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
+        break :local_source @as(?PinnedTextSource, .{
+            .snapshot = if (filter_source) |pin| pin.snapshot.retain() else entry.persistent.acquireSnapshot(),
+            .name = entry.config.name,
+            .text_analysis = entry.text_analysis,
+            .runtime_schema = entry.runtime_schema,
+            .value_projection_scope = entry.valueProjectionScope(),
+            .owner = entry,
+            .release_owner = PinnedTextSource.releaseLocal,
+        });
     }) orelse return switch (text_query) {
         .match_all => executor.search_match_all(executor.ctx, alloc, effective_req),
         // Match-none is an index-independent empty relation. Requiring a text
@@ -17089,6 +17106,7 @@ fn searchTextQueryScoped(
         else => error.IndexNotFound,
     };
     defer text_source.deinit();
+    if (filter_source) |pin| if (pin.snapshot != text_source.snapshot) return error.InvalidQueryRequest;
     if (effective_req.index_name == null) effective_req.index_name = text_source.name;
     const chunk_backed = try executor.text_index_is_chunk_backed(executor.ctx, alloc, effective_req.index_name);
     if (returnModeRequiresUnitGrouping(effective_req.return_mode)) {
@@ -23731,7 +23749,9 @@ fn planMatchAllSortBeforeCandidatesAlloc(
     };
     text_entry.lockAnalysisShared();
     defer text_entry.unlockAnalysisShared();
-    const plan = try planTextNativeSortFields(effective_req, text_entry.persistent.snapshot(), text_entry.runtime_schema);
+    const snapshot = text_entry.persistent.acquireSnapshot();
+    defer snapshot.release();
+    const plan = try planTextNativeSortFields(effective_req, snapshot, text_entry.runtime_schema);
     if (plan.sorted_segment_executor_available) {
         return .{
             .kind = .sorted_segment_seek,
@@ -23806,7 +23826,11 @@ fn buildMatchAllNativeSortContextAlloc(
     const text_entry = (try executor.text_index_entry(executor.ctx, req.index_name)) orelse return null;
     text_entry.lockAnalysisShared();
     defer text_entry.unlockAnalysisShared();
-    const snapshot = text_entry.persistent.snapshot();
+    // The lazy value loader and the ordinal map share physical row numbers.
+    // Keep their snapshot alive through postprocessing, even across a merge.
+    const snapshot = text_entry.persistent.acquireSnapshot();
+    var transferred = false;
+    defer if (!transferred) snapshot.release();
     const plan = try planTextNativeSortFields(req, snapshot, text_entry.runtime_schema);
     if (plan.kind != .native_doc_values_top_n) return null;
     if (candidates.len > 0 and !(try buildOrdinalTextDocIdMapAlloc(alloc, snapshot, candidates, ordinal_to_text_doc_id))) {
@@ -23817,8 +23841,10 @@ fn buildMatchAllNativeSortContextAlloc(
         );
         return error.UnsupportedQueryRequest;
     }
+    transferred = true;
     return .{
         .plan = plan,
+        .pin = snapshot,
         .ctx = .{
             .snapshot = snapshot,
             .ordinal_to_text_doc_id = ordinal_to_text_doc_id,
@@ -24191,19 +24217,21 @@ pub fn searchMatchAll(
 
     var ordinal_to_text_doc_id = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32).empty;
     defer ordinal_to_text_doc_id.deinit(alloc);
-    var native_sort_ctx: TextDocValueSortContext = undefined;
+    var native_sort = try buildMatchAllNativeSortContextAlloc(alloc, postprocess_req, executor, candidates.items, &ordinal_to_text_doc_id);
+    defer if (native_sort) |*planned| {
+        planned.ctx.deinit();
+        planned.pin.release();
+    };
     var native_sort_loader: ?NativeSortValueLoader = null;
-    defer if (native_sort_loader != null) native_sort_ctx.deinit();
     var sort_plan = planned_sort;
-    if (try buildMatchAllNativeSortContextAlloc(alloc, postprocess_req, executor, candidates.items, &ordinal_to_text_doc_id)) |planned| {
+    if (native_sort) |*planned| {
         const preserve_bounded_exact = sortExecutionPlanExactness(sort_plan) == .bounded_exact;
-        native_sort_ctx = planned.ctx;
         sort_plan = planned.plan;
         if (preserve_bounded_exact and sort_plan.kind == .native_doc_values_top_n) {
             sort_plan.exactness = .bounded_exact;
         }
         native_sort_loader = .{
-            .ctx = &native_sort_ctx,
+            .ctx = &planned.ctx,
             .require_native = planned.plan.require_native,
             .load = loadTextDocValueSortValue,
         };
