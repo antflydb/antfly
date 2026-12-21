@@ -276,6 +276,9 @@ publish native authority, reopen it, verify tree links and member count, and
 run the held-out recall sweep. Logs include construction, training, routing,
 publication, and peak admitted allocation measurements.
 
+See the [streamed segment experiment](streamed-segments.md) for the four-bit
+cosine comparison against incremental and coalesced insertion.
+
 These local corpus benchmarks cover native posting construction and reopen.
 Parquet normalization, exact-vector LSM construction, remote reads, and artifact
 upload are separate stages. The lake integration regression exercises the

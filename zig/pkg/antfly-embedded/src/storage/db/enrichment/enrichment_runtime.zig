@@ -8232,7 +8232,7 @@ fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allo
                 probe;
             const chunks = if (source.input) |input|
                 if (model_chunk_client.supportsPagedCalls(chunk_config, provider))
-                    try prepareModelPassChunksWithProbe(runtime, request, chunk_config, input, doc_store_key, source_digest.?, pass_scope, observed, false)
+                    try prepareModelPassChunksWithProbe(runtime, alloc, request, chunk_config, input, doc_store_key, source_digest.?, pass_scope, observed, false)
                 else
                     try chunkMediaWithProviderForEnrichment(runtime, alloc, chunk_config, input, provider)
             else
@@ -9059,7 +9059,7 @@ fn dispatchModelPageWithMode(runtime: *EnrichmentRuntime, a: Allocator, config: 
 }
 
 fn prepareModelPassChunks(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, supplied_config: chunking_types_mod.Config, input: @import("inference_chunker").Input, source_key: []const u8, source_digest: [32]u8, prefix: []const u8) ![]chunker_mod.Chunk {
-    return prepareModelPassChunksWithProbe(runtime, request, supplied_config, input, source_key, source_digest, prefix, null, true);
+    return prepareModelPassChunksWithProbe(runtime, runtime.alloc, request, supplied_config, input, source_key, source_digest, prefix, null, true);
 }
 fn settleInitialIndexReceipts(a: Allocator, page: *@import("inference_chunker").types.ChunkPage, attempts: u32) !bool {
     var pending = false;
@@ -9090,7 +9090,9 @@ fn settleInitialIndexReceipts(a: Allocator, page: *@import("inference_chunker").
     return pending;
 }
 
-fn prepareModelPassChunksWithProbe(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, supplied_config: chunking_types_mod.Config, input: @import("inference_chunker").Input, source_key: []const u8, source_digest: [32]u8, prefix: []const u8, supplied_probe: ?*const @import("inference_chunker").types.ChunkPage, retain_payloads: bool) ![]chunker_mod.Chunk {
+// The runtime owns transient pages and checkpoints. The caller owns the
+// returned chunks, including their nested metadata and output receipts.
+fn prepareModelPassChunksWithProbe(runtime: *EnrichmentRuntime, result_alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, supplied_config: chunking_types_mod.Config, input: @import("inference_chunker").Input, source_key: []const u8, source_digest: [32]u8, prefix: []const u8, supplied_probe: ?*const @import("inference_chunker").types.ChunkPage, retain_payloads: bool) ![]chunker_mod.Chunk {
     const a = runtime.alloc;
     const needs_index_receipts = for (runtime.index_manager.enrichments.items) |candidate| {
         if (candidate.kind == .embedding and std.mem.eql(u8, candidate.source_artifact_name, requestArtifactName(request))) break true;
@@ -9128,8 +9130,8 @@ fn prepareModelPassChunksWithProbe(runtime: *EnrichmentRuntime, request: enrichm
     }
     var chunks: std.ArrayListUnmanaged(chunker_mod.Chunk) = .empty;
     errdefer {
-        for (chunks.items) |*chunk| chunk.deinit(a);
-        chunks.deinit(a);
+        for (chunks.items) |*chunk| chunk.deinit(result_alloc);
+        chunks.deinit(result_alloc);
     }
     var position: ?@import("../../../chunking/types.zig").Replay = null;
     defer if (position) |value| {
@@ -9240,18 +9242,18 @@ fn prepareModelPassChunksWithProbe(runtime: *EnrichmentRuntime, request: enrichm
             position = null;
         }
         position = try media_pass.position(a, page);
-        const prepared = try model_chunk_client.cloneMediaChunks(a, page.chunks);
-        defer a.free(prepared);
+        const prepared = try model_chunk_client.cloneMediaChunks(result_alloc, page.chunks);
+        defer result_alloc.free(prepared);
         // Reserve before ownership transfer, including allocation failure.
-        chunks.ensureUnusedCapacity(a, prepared.len) catch |err| {
-            for (prepared) |*chunk| chunk.deinit(a);
+        chunks.ensureUnusedCapacity(result_alloc, prepared.len) catch |err| {
+            for (prepared) |*chunk| chunk.deinit(result_alloc);
             return err;
         };
         chunks.appendSliceAssumeCapacity(prepared);
-        if (!retain_payloads) for (prepared) |chunk| if (chunk.metadata) |metadata| try media_pass.releaseResultPayloads(a, metadata);
+        if (!retain_payloads) for (prepared) |chunk| if (chunk.metadata) |metadata| try media_pass.releaseResultPayloads(result_alloc, metadata);
         if (page.complete and index + 1 < cursor.page_count) return error.InvalidEnrichmentState;
     }
-    return chunks.toOwnedSlice(a);
+    return chunks.toOwnedSlice(result_alloc);
 }
 
 fn inheritProcessTelemetryUnlocked(runtime: anytype, previous: types.EnrichmentStats) void {
@@ -17286,12 +17288,6 @@ const PreparedDocumentSourceCache = struct {
     media_digest: ?[32]u8 = null,
     media_chunks: std.ArrayListUnmanaged(WorkerChunkCacheEntry) = .empty,
     media_probes: std.ArrayListUnmanaged(MediaProbe) = .empty,
-    /// Owner of every media allocation above. Provider pages and prepared
-    /// chunks are created by the enrichment runtime outside this cache, with
-    /// the runtime's allocator. `backing_alloc` can be a different heap (the
-    /// worker's shared cache uses the concurrent fallback), and releasing one
-    /// heap's blocks through another corrupts both.
-    media_alloc: ?Allocator = null,
 
     backing_alloc: Allocator,
     budgeted: ?resource_manager_mod.BudgetedAllocator,
@@ -17324,18 +17320,8 @@ const PreparedDocumentSourceCache = struct {
         *const document_extraction_mod.PdfOperationDeadline,
     ) anyerror!document_extraction_mod.PdfRenderSession = @This().preparePdfSession,
 
-    /// Select the allocator that creates and releases media state. Anything
-    /// held for a previous owner is released through that owner first.
-    fn bindMedia(self: *@This(), alloc: Allocator) void {
-        if (self.media_alloc) |bound| if (bound.ptr == alloc.ptr and bound.vtable == alloc.vtable) return;
-        self.clearMedia();
-        self.media_alloc = alloc;
-    }
     fn clearMedia(self: *@This()) void {
-        const a = self.media_alloc orelse {
-            std.debug.assert(self.media_chunks.capacity == 0 and self.media_probes.capacity == 0 and self.media_document == null);
-            return;
-        };
+        const a = self.backing_alloc;
         freeWorkerChunkCache(a, &self.media_chunks);
         self.media_chunks = .empty;
         for (self.media_probes.items) |*probe| {
@@ -17360,22 +17346,22 @@ const PreparedDocumentSourceCache = struct {
     }
     fn mediaProbe(self: *@This(), runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, raw: []const u8, config: chunking_types_mod.Config, input: @import("inference_chunker").Input) !*const @import("inference_chunker").types.ChunkPage {
         const digest = sourceRecordDigest(raw);
-        self.bindMedia(runtime.alloc);
-        const a = runtime.alloc;
         if (self.media_document == null or !std.mem.eql(u8, self.media_document.?, request.doc_key) or !std.mem.eql(u8, &self.media_digest.?, &digest)) {
             self.clearMedia();
-            self.media_document = try a.dupe(u8, request.doc_key);
+            self.media_document = try self.backing_alloc.dupe(u8, request.doc_key);
             self.media_digest = digest;
         }
-        const key = try workerChunkCacheKey(a, request);
-        errdefer a.free(key);
+        const key = try workerChunkCacheKey(self.backing_alloc, request);
+        errdefer self.backing_alloc.free(key);
         for (self.media_probes.items) |*probe| if (std.mem.eql(u8, key, probe.key)) {
-            a.free(key);
+            self.backing_alloc.free(key);
             return &probe.page;
         };
-        var page = try probeModelPass(runtime, config, input);
-        errdefer page.deinit(a);
-        try self.media_probes.append(a, .{ .key = key, .page = page });
+        // The shared worker cache can outlive this request and use a
+        // different heap. clearMedia releases the entire page on that heap.
+        var page = try dispatchModelPageWithMode(runtime, self.backing_alloc, config, input, true);
+        errdefer page.deinit(self.backing_alloc);
+        try self.media_probes.append(self.backing_alloc, .{ .key = key, .page = page });
         return &self.media_probes.items[self.media_probes.items.len - 1].page;
     }
 
@@ -21182,9 +21168,6 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
 
     var source = try extractModelChunkEnrichmentSource(runtime, a, raw_doc, source_request, shared);
     defer source.deinit(a);
-    // The chunks prepared below are appended to the shared media cache with
-    // the runtime allocator, with or without a probe.
-    shared.bindMedia(runtime.alloc);
     const probe: ?*const @import("inference_chunker").types.ChunkPage = if (source.input) |input|
         try shared.mediaProbe(runtime, source_request, raw_doc, chunk_config, input)
     else empty: {
@@ -21194,7 +21177,7 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
         shared.clearMedia();
         break :empty null;
     };
-    const prepared = try getOrCreateRequestChunksWithProbe(runtime, source_request, &shared.media_chunks, probe, shared);
+    const prepared = try getOrCreateRequestChunksWithProvider(runtime, shared.backing_alloc, source_request, &shared.media_chunks, probe, shared, runtime.config.chunk_provider, .worker);
     var identity_arena = std.heap.ArenaAllocator.init(a);
     defer identity_arena.deinit();
     const identities: []const @import("inference_chunker").outputs.Result = if (probe != null and probe.?.observedMetadata() != null) try std.json.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, identity_arena.allocator(), probe.?.observedMetadata().?.outputs_json orelse return error.InvalidChunkOutput, .{}) else &.{};
@@ -54033,7 +54016,10 @@ test "model aware media output repairs retain healthy vectors and persist indepe
     try std.testing.expectEqual(before_alias + 1, fake.calls);
     // One planning probe is shared across output consumers for the same source.
     fake.revision_override = null;
-    var shared = PreparedDocumentSourceCache.init(&runtime);
+    // The worker's shared cache and runtime can use different heaps. Count
+    // cache traffic separately while keeping the same safe test backing.
+    var cache_heap = std.testing.FailingAllocator.init(alloc, .{});
+    var shared = PreparedDocumentSourceCache.initWithConfig(cache_heap.allocator(), runtime.config, index_manager.resource_manager);
     defer shared.deinit();
     var parsed_config = try chunking_types_mod.parseConfigFromSlice(alloc, config);
     defer parsed_config.deinit(alloc);
@@ -54045,53 +54031,6 @@ test "model aware media output repairs retain healthy vectors and persist indepe
     try std.testing.expectEqual(before_probe + 1, fake.calls);
     _ = try shared.mediaProbe(&runtime, sibling, "changed source", parsed_config, .{ .text = "changed" });
     try std.testing.expectEqual(before_probe + 2, fake.calls);
-    {
-        // The worker's shared cache lives on a different heap from the
-        // runtime. Media state is created by the runtime, so every block must
-        // go back to the runtime allocator and never to the cache's heap.
-        const OwnedOnly = struct {
-            parent: Allocator,
-            live: std.AutoHashMapUnmanaged(usize, void) = .empty,
-            foreign: usize = 0,
-            fn allocator(self: *@This()) Allocator {
-                return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .resize = resize, .remap = remap, .free = free } };
-            }
-            fn allocate(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                self.live.ensureUnusedCapacity(self.parent, 1) catch return null;
-                const bytes = self.parent.rawAlloc(len, alignment, ra) orelse return null;
-                self.live.putAssumeCapacity(@intFromPtr(bytes), {});
-                return bytes;
-            }
-            fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (!self.live.contains(@intFromPtr(memory.ptr))) self.foreign += 1;
-                return self.parent.rawResize(memory, alignment, len, ra);
-            }
-            fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (!self.live.contains(@intFromPtr(memory.ptr))) self.foreign += 1;
-                return if (self.parent.rawResize(memory, alignment, len, ra)) memory.ptr else null;
-            }
-            fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (!self.live.remove(@intFromPtr(memory.ptr))) self.foreign += 1;
-                self.parent.rawFree(memory, alignment, ra);
-            }
-        };
-        var cache_heap: OwnedOnly = .{ .parent = alloc };
-        defer cache_heap.live.deinit(alloc);
-        var separate = PreparedDocumentSourceCache.initWithConfig(cache_heap.allocator(), runtime.config, null);
-        defer separate.deinit();
-        _ = try separate.mediaProbe(&runtime, request, raw, parsed_config, .{ .text = "original" });
-        _ = try separate.mediaProbe(&runtime, sibling, raw, parsed_config, .{ .text = "original" });
-        separate.bindMedia(runtime.alloc);
-        _ = try getOrCreateRequestChunksWithProbe(&runtime, request, &separate.media_chunks, null, &separate);
-        _ = try separate.mediaProbe(&runtime, sibling, "changed source", parsed_config, .{ .text = "changed" });
-        separate.clearMedia();
-        try std.testing.expectEqual(@as(usize, 0), cache_heap.foreign);
-        try std.testing.expectEqual(@as(u32, 0), cache_heap.live.count());
-    }
 
     // Consecutive gaps share one provider page; every receipt is committed.
     var originals: [3]C.Chunk = undefined;
@@ -54178,6 +54117,9 @@ test "model aware media output repairs retain healthy vectors and persist indepe
     defer empty_output.deinit();
     try std.testing.expectEqualStrings("", empty_output.value.text);
     try std.testing.expectEqual(@as(usize, 0), empty_output.value.chunks.len);
+    shared.clearMedia();
+    try std.testing.expect(cache_heap.allocated_bytes > 0);
+    try std.testing.expectEqual(cache_heap.allocated_bytes, cache_heap.freed_bytes);
 }
 
 test "model aware media checkpoint rejects an old tenure and resumes under its successor" {

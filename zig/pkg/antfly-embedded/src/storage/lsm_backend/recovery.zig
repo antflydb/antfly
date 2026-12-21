@@ -216,6 +216,11 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
         const locked = runtime_mod.lockBackend(BackendType, backend);
         defer runtime_mod.unlockBackend(BackendType, backend, locked);
 
+        // Replay can flush and publish a journal edit. Its predecessor must
+        // be the recovered checkpoint and valid suffix, before any WAL runs
+        // enter the live directory. This also trims a torn tail before append.
+        if (loaded_manifest and @hasDecl(BackendType, "mountRunDirectory")) try backend.mountRunDirectory();
+
         if (@hasDecl(BackendType, "replayWalIntoMutable")) {
             if (debug_open) std.log.info("lsm backend open wal replay begin root={s}", .{backend.root_dir.?});
             const phase_start = beginOpenPhase(BackendType, backend, .replaying_wal);
@@ -240,9 +245,7 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
         defer finishOpenPhase(BackendType, backend, .mounting_runs, phase_start);
         if (comptime @TypeOf(backend.runs) != @import("run_store.zig").Store) compaction_mod.sortRuns(backend.runs.items);
         if (@hasDecl(BackendType, "registerOpenManifestRunRefs")) try backend.registerOpenManifestRunRefs();
-        // Build cold metadata before publishing the opened backend. Subsequent
-        // writes maintain this root incrementally, including before first read.
-        if (@hasDecl(BackendType, "mountRunDirectory")) try backend.mountRunDirectory();
+        if (!loaded_manifest and @hasDecl(BackendType, "mountRunDirectory")) try backend.mountRunDirectory();
         if (loaded_manifest and @hasDecl(BackendType, "cleanupOrphanedRunFilesForManifest")) {
             if (backend.cleanupOrphanedRunFilesForManifest()) |orphan_stats| {
                 if (orphan_stats.cleaned()) {

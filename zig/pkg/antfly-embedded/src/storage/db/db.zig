@@ -140009,9 +140009,19 @@ fn printDenseStreamingQualificationDiagnostics(db: *DB, docs_written: usize, mem
 
 test "db dense streaming replay qualification survives full ingest and reopen" {
     if (platform.env.getenv("ANTFLY_RUN_DENSE_STREAMING_QUALIFICATION") == null) return error.SkipZigTest;
-    const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
     const doc_count = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_DOCS", 100_000));
     const batch_docs = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_BATCH_DOCS", 1_000));
+    try qualifyDenseStreaming(doc_count, batch_docs, false);
+}
+
+test "db dense replay subtrees serve new vectors through catch-up and reopen" {
+    // Withhold executor notification while writing to make replay debt
+    // deterministic. This exercises the actual derived worker and capture.
+    try qualifyDenseStreaming(40 * 128, 128, true);
+}
+
+fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool) !void {
+    const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
     const max_rss_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
     const max_working_set_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_WORKING_SET_BYTES", 2 * 1024 * 1024 * 1024);
     var peak_rss_bytes: u64 = 0;
@@ -140021,6 +140031,12 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
+    var initial_ids: [10]u64 = undefined;
+    const request = types.SearchRequest{
+        .index_name = "dense_idx",
+        .query = .{ .dense_knn = .{ .vector = &.{ 3, 5, 7, 11, 13, 17, 19, 23 }, .k = 10 } },
+        .limit = 10,
+    };
     const started_ns = monotonicTimeNs();
     {
         var db = try DB.open(alloc, std.mem.span(path), .{
@@ -140030,11 +140046,23 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
         try db.addIndex(.{
             .name = "dense_idx",
             .kind = .dense_vector,
-            .config_json = "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"external\":true}",
+            .config_json = if (replay_case)
+                "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":32,\"branching_factor\":8}"
+            else
+                "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"external\":true}",
         });
 
+        var bulk_open = false;
+        errdefer if (bulk_open) db.abortDenseAutoBulkIngestSession();
         var first: usize = 0;
         while (first < doc_count) : (first += batch_docs) {
+            if (replay_case and first == batch_docs) {
+                // Seed the ordinary tree first. An empty tree legitimately
+                // uses the existing initial bulk builder, even under debt.
+                try db.executor.waitForAll(db.core.nextDerivedSequence());
+                try db.beginDenseAutoBulkIngestSession();
+                bulk_open = true;
+            }
             const count = @min(batch_docs, doc_count - first);
             const writes = try alloc.alloc(types.BatchWrite, count);
             var initialized: usize = 0;
@@ -140098,6 +140126,11 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
             }
         }
 
+        if (bulk_open) {
+            try db.finishDenseAutoBulkIngestSessionWithOptionsInternal(.{ .compact = false }, false);
+            bulk_open = false;
+            flushDeferredExternalBulkExecutorNotification(db.async_context, db.executor);
+        }
         const target_sequence = db.core.nextDerivedSequence();
         try db.executor.waitForAll(target_sequence);
         const replay_memory = process_memory_mod.pressureSnapshot();
@@ -140116,6 +140149,31 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
         defer types.freeDBStats(alloc, stats);
         try std.testing.expectEqual(@as(u64, @intCast(doc_count)), stats.indexes[0].doc_count);
         try std.testing.expectEqual(target_sequence, stats.indexes[0].replay_applied_sequence);
+        if (replay_case) {
+            const profile = db.core.index_manager.denseWriteProfileByName("dense_idx").?;
+            // Exercise the actual startup default and the operator opt-out.
+            // Neither changes visibility, update, delete or reopen semantics.
+            const enabled = @import("../dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES") orelse true;
+            try std.testing.expectEqual(enabled, db.owned_resource_manager.?.dense_replay_subtrees);
+            try std.testing.expectEqual(enabled, profile.appended_run_count > 0);
+            try std.testing.expectEqual(enabled, profile.appended_run_rows > 0);
+            try std.testing.expect(profile.appended_run_rows < doc_count);
+            // Mutate members of the last coalesced window and allow ordinary
+            // asynchronous replay to catch up before checking the same view.
+            try db.batch(.{
+                .writes = &.{.{ .key = "doc:5119", .value = "{\"_embeddings\":{\"dense_idx\":[-1,0,0,0,0,0,0,0]}}" }},
+                .deletes = &.{"doc:5118"},
+                .sync_level = .write,
+            });
+            try db.executor.waitForAll(db.core.nextDerivedSequence());
+            var current = try db.search(alloc, request);
+            defer current.deinit();
+            try std.testing.expectEqual(initial_ids.len, current.hits.len);
+            for (current.hits, &initial_ids) |hit, *id| {
+                id.* = try std.fmt.parseInt(u64, hit.id["doc:".len..], 10);
+                try std.testing.expect(id.* != 5118);
+            }
+        }
         try db.core.index_manager.syncAll(true);
     }
 
@@ -140128,8 +140186,38 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     try std.testing.expect(reopened.core.index_manager.loadFailure("dense_idx") == null);
     const reopened_stats = try reopened.stats(alloc);
     defer types.freeDBStats(alloc, reopened_stats);
-    try std.testing.expectEqual(@as(u64, @intCast(doc_count)), reopened_stats.indexes[0].doc_count);
+    try std.testing.expectEqual(@as(u64, @intCast(doc_count - @intFromBool(replay_case))), reopened_stats.indexes[0].doc_count);
+    if (replay_case) {
+        const entry = reopened.core.index_manager.denseIndex("dense_idx").?;
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        var restored = try reopened.search(alloc, request);
+        defer restored.deinit();
+        try std.testing.expectEqual(initial_ids.len, restored.hits.len);
+        for (restored.hits, initial_ids) |hit, id| {
+            try std.testing.expectEqual(id, try std.fmt.parseInt(u64, hit.id["doc:".len..], 10));
+        }
+        var updated = try reopened.search(alloc, .{
+            .index_name = "dense_idx",
+            .query = .{ .dense_knn = .{ .vector = &.{ -1, 0, 0, 0, 0, 0, 0, 0 }, .k = 1 } },
+            .filter_prefix = "doc:5119",
+            .limit = 1,
+        });
+        defer updated.deinit();
+        try std.testing.expectEqual(@as(usize, 1), updated.hits.len);
+        try std.testing.expectEqualStrings("doc:5119", updated.hits[0].id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0), updated.hits[0].distance orelse return error.TestUnexpectedResult, 0.00001);
+        var deleted = try reopened.search(alloc, .{
+            .index_name = "dense_idx",
+            .query = request.query,
+            .filter_prefix = "doc:5118",
+            .limit = 1,
+        });
+        defer deleted.deinit();
+        try std.testing.expectEqual(@as(usize, 0), deleted.hits.len);
+    }
+    // Check membership independently of the unfiltered ANN order above.
     var result = try reopened.search(alloc, .{
+        .filter_prefix = if (replay_case) "doc:0" else "",
         .index_name = "dense_idx",
         .query = .{ .dense_knn = .{
             .vector = &.{ 3, 5, 7, 11, 13, 17, 19, 23 },

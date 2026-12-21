@@ -327,9 +327,15 @@ pub const NodeSplitRange = struct {
     }
 
     pub fn clone(self: *const NodeSplitRange, alloc: Allocator) !NodeSplitRange {
+        return init(alloc, self.min_key, self.max_key);
+    }
+
+    pub fn init(alloc: Allocator, min: []const u8, max: []const u8) !NodeSplitRange {
+        const min_key = try alloc.dupe(u8, min);
+        errdefer alloc.free(min_key);
         return .{
-            .min_key = try alloc.dupe(u8, self.min_key),
-            .max_key = try alloc.dupe(u8, self.max_key),
+            .min_key = min_key,
+            .max_key = try alloc.dupe(u8, max),
         };
     }
 
