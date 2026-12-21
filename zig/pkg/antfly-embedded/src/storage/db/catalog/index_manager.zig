@@ -8356,6 +8356,22 @@ pub const IndexManager = struct {
         return self.failed_index_loads.count() > 0;
     }
 
+    /// An isolated restore cannot publish a partially loaded catalog. Only
+    /// capacity failures are safe to defer without operator intervention.
+    pub fn requireRestoreIndexLoads(self: *IndexManager) !void {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        if (self.failed_index_loads.count() == 0) return;
+        var failures = self.failed_index_loads.valueIterator();
+        while (failures.next()) |failure| {
+            if (!std.mem.eql(u8, failure.err_name, @errorName(error.CapacityUnavailable)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.CapacityObservationStale)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.NoSpaceLeft)))
+                return error.RestoreIndexAvailabilityIncomplete;
+        }
+        return error.ResourceBudgetExceeded;
+    }
+
     pub fn firstFailedIndexLoadName(self: *IndexManager, alloc: Allocator) !?[]u8 {
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
@@ -50675,6 +50691,22 @@ test "remove status-only malformed dense config drops catalog entry" {
     try std.testing.expect(manager.loadFailure("bad_dense") == null);
     try std.testing.expectEqual(@as(usize, 0), manager.status_only_index_configs.len);
     try std.testing.expectEqual(@as(usize, 0), manager.index_load_states.count());
+}
+
+test "restore index load admission defers only capacity failures" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "restore-capacity");
+    defer cleanupIndexManagerDir(path);
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    try manager.requireRestoreIndexLoads();
+    try manager.recordFailedIndexLoad(.{ .name = "full", .kind = .full_text, .config_json = "{}" }, error.CapacityUnavailable);
+    try manager.recordFailedIndexLoad(.{ .name = "stale", .kind = .full_text, .config_json = "{}" }, error.CapacityObservationStale);
+    try manager.recordFailedIndexLoad(.{ .name = "disk", .kind = .full_text, .config_json = "{}" }, error.NoSpaceLeft);
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.requireRestoreIndexLoads());
+    try manager.recordFailedIndexLoad(.{ .name = "invalid", .kind = .full_text, .config_json = "{}" }, error.InvalidIndexConfig);
+    try std.testing.expectError(error.RestoreIndexAvailabilityIncomplete, manager.requireRestoreIndexLoads());
 }
 
 test "failed index recovery queues partition actions and retain exact aggregates" {

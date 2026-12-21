@@ -32861,7 +32861,7 @@ pub const DataServer = struct {
             try host.remember(id.*);
             const observed = entry.value_ptr.*;
             const placement_version = observed.record.metadata_version;
-            const retry = host.walRecovery(id.*, placement_version);
+            const retry = host.openRetry(id.*, placement_version);
             if (retry) |pending| if (std.Io.Clock.now(.awake, host.io).nanoseconds < pending.retry_at) continue;
             if (host.snapshotRepairRunning(id.*)) continue;
             const finishing_snapshot = if (host.snapshotRepairTarget()) |repair| repair.group == id.* else false;
@@ -32914,7 +32914,7 @@ pub const DataServer = struct {
                 },
             };
             try placement_authority.requireLocalRoot(registration.node_id);
-            const recovering_wal = needs_wal_recovery or retry != null;
+            const recovering_wal = needs_wal_recovery or (retry != null and retry.?.wal_recovery);
             if (needs_wal_recovery) {
                 // Drain the poisoned owner before any new handle can replay
                 // its WAL. Keep the existing route identity reserved.
@@ -32922,7 +32922,7 @@ pub const DataServer = struct {
                 existing = null;
                 self.markStoreStatusDirtyImmediate();
             }
-            if (recovering_wal) host.deferWalRecovery(id.*, placement_version);
+            if (recovering_wal) host.deferOpen(id.*, placement_version, true);
             if (needs_compaction) {
                 const compacted = host.reconcileCompaction(id.*, placement_authority) catch |err| failed: {
                     std.log.warn("QuePaxa compaction deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
@@ -33070,6 +33070,18 @@ pub const DataServer = struct {
                 else => error.WrongReplicaPlacement,
             } else host.openInitialReplica(table_host, options);
             const opened = mount catch |err| switch (err) {
+                error.ResourceBudgetExceeded, error.NoSpaceLeft, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                    // The shared projection maps resource pressure to
+                    // RaftApplyWriterUnavailable during application.
+                    // The selected snapshot can be durable before its local
+                    // indexes fit. Leave this route unmounted and revalidate
+                    // placement on the next attempt. A capacity retry alone
+                    // must never mask an unrelated failure on reopen.
+                    host.deferOpen(id.*, placement_version, recovering_wal);
+                    if (host.reportMissingLog(id.*))
+                        std.log.warn("QuePaxa replica open deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
+                    continue;
+                },
                 error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
                     // A missing or incomplete local WAL cannot vote. Leave
                     // the route unavailable and retry on reconciliation.

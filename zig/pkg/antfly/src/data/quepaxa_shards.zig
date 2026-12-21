@@ -243,10 +243,11 @@ pub const Host = struct {
         missing_log_reported: bool = false,
         retained_merge: ?u64 = null,
         compaction_retry: CompactionRetry = .{},
-        wal_recovery: ?WalRecovery = null,
+        open_retry: ?OpenRetry = null,
     };
 
-    const WalRecovery = struct {
+    const OpenRetry = struct {
+        wal_recovery: bool,
         placement_version: u64,
         retry_at: i96,
     };
@@ -826,17 +827,18 @@ pub const Host = struct {
         return opened;
     }
 
-    pub fn walRecovery(self: *Host, group: u64, placement_version: u64) ?WalRecovery {
+    pub fn openRetry(self: *Host, group: u64, placement_version: u64) ?OpenRetry {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const recovery = (self.groups.get(group) orelse return null).wal_recovery orelse return null;
+        const recovery = (self.groups.get(group) orelse return null).open_retry orelse return null;
         return if (recovery.placement_version == placement_version) recovery else null;
     }
 
-    pub fn deferWalRecovery(self: *Host, group: u64, placement_version: u64) void {
+    pub fn deferOpen(self: *Host, group: u64, placement_version: u64, wal_recovery: bool) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.groups.getPtr(group).?.wal_recovery = .{
+        self.groups.getPtr(group).?.open_retry = .{
+            .wal_recovery = wal_recovery,
             .placement_version = placement_version,
             .retry_at = std.Io.Clock.now(.awake, self.io).nanoseconds + std.time.ns_per_s,
         };

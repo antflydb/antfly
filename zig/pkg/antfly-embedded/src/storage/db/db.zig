@@ -30274,7 +30274,8 @@ pub const DB = struct {
         var verify = try DB.open(alloc, staged.path(), options);
         defer verify.close();
         try verify.verifyTransferablePrimarySnapshot(namespace, receipt);
-        if (verify.core.index_manager.hasLoadFailures() or verify.core.index_manager.hasRepairUnavailableIndexes()) return error.RestoreIndexLoadIncomplete;
+        try verify.core.index_manager.requireRestoreIndexLoads();
+        if (verify.core.index_manager.hasRepairUnavailableIndexes()) return error.RestoreIndexAvailabilityIncomplete;
         try verify.core.index_manager.syncAll(true);
         try verify.core.syncStore(true);
     }
@@ -31357,7 +31358,7 @@ pub const DB = struct {
     /// can be sealed.
     pub fn prepareRestoreDurabilityRetryIfNeeded(self: *DB, alloc: Allocator) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("prepareRestoreDurabilityRetryIfNeeded", .{ self, alloc });
-        if (self.core.index_manager.hasLoadFailures()) return error.RestoreIndexLoadIncomplete;
+        try self.core.index_manager.requireRestoreIndexLoads();
         const retry_needed = try self.hasPendingDenseArtifactRebuild(alloc) or
             try self.denseArtifactWatermarkRepairNeeded(alloc) or
             self.core.index_manager.hasRepairUnavailableIndexes();
