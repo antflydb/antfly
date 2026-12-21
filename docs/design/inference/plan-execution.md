@@ -1650,6 +1650,39 @@ floating-point instruction sequence; `row_gemv` gained NVFP4 and MXFP8
 formats over repacked 32-value blocks, rendered only where an entry uses
 them.
 
+## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
+
+`diffusion_gemma_ops.zig` runs a text refinement pass with existing
+`ComputeBackend` ops; `diffusiongemma-ops` compares it with the hand-built
+`TextModel.refine` (ids for each canvas position, logits, interleaved
+timing, a per-layer bisect). No backend op was missing. Routing calls the
+hand-built `partitionTopEight`: BF16 router logits tie at the eighth place
+often enough that a lowest-index rule picked other experts on 246 of 2,048
+rows of layer 0. On the Q4_0 checkpoint on a GB10 the logits and all 256
+ids match exactly, and a pass takes the hand-built path's time (both
+dequantize expert slices on the host; 5.4 s in a release build). Experts
+on the device through `moeRoutedExperts` take 0.58 s a pass but differ by
+0.4 to 0.6% a layer, which moves 141 of 256 first-pass ids, so that path
+is not merged.
+
+`qwen4_ops.zig` loads the ModelOpt NVFP4 checkpoint
+(`qwen4_nvfp4_weights.zig`) and routes its experts through separate
+gate, up and down block-scaled projections. The CUDA weight upload
+widened every `.u8` tensor to F32, a float a packed byte, which gave
+near-zero expert output; plain `.u8` tensors now upload as they are. With
+that, routing matches the hand-built graph (same eight experts, weights
+within 0.2%) and each expert stage is within 0.3% of a float64 decode of
+the checkpoint bytes. Against the hand-built graph on a GB10:
+
+| Prompt | Ids | Hand-built | Ops |
+| --- | --- | --- | --- |
+| One-word answer | same | 31–33 tok/s | 49–52 tok/s |
+| 40 tokens | same for 11, then part | 43–45 tok/s | 26.5 tok/s |
+
+Fed the hand-built graph's tokens, ops predicts the same next token on 40
+of 41 steps. The hand-built graph stays: ops is slower on sustained decode
+and its routed projection is still a hand-written prototype kernel.
+
 ## CUDA results on the GB10, 2026-12-19
 
 Measured on one GB10 against llama.cpp with the same GGUF, prompt and
