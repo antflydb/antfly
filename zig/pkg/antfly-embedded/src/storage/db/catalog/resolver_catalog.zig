@@ -399,6 +399,8 @@ pub const ResolverConfig = struct {
     /// Inline declarations own execution, while retired definitions retain identity
     /// state for re-add/rename. These fields are catalog-owned, never public config.
     inline_managed: ?bool = null,
+    // Internal execution binding. Populated only from the sealed declaration.
+    external_principal: []const u8 = "",
     retired: bool = false,
     /// Unpublished execution contract owned by a durable graph replacement.
     /// Its internal name keeps the serving resolver addressable during replay.
@@ -482,6 +484,13 @@ pub const ResolverConfig = struct {
         const scratch = arena.allocator();
         var normalized = try std.json.parseFromSliceLeaky(std.json.Value, scratch, try std.json.Stringify.valueAlloc(scratch, value, .{}), .{});
         if (normalized != .object) return error.InvalidResolverConfig;
+        _ = normalized.object.swapRemove("external_principal");
+        if (normalized.object.get("_antfly_destination_authorization_v1")) |grant| {
+            if (grant == .object) if (grant.object.get("principal")) |principal| {
+                if (principal == .string and std.mem.startsWith(u8, principal.string, "external:"))
+                    try normalized.object.put(scratch, "external_principal", principal);
+            };
+        }
         if (normalized.object.fetchSwapRemove("suppress")) |entry| if (entry.value != .null) {
             if (normalized.object.contains("suppress_json")) return error.InvalidResolverConfig;
             try normalized.object.put(scratch, "suppress_json", .{ .string = try std.json.Stringify.valueAlloc(scratch, entry.value, .{}) });
@@ -507,6 +516,7 @@ pub const ResolverConfig = struct {
     /// Public identity inspection never exposes a frozen provider credential.
     pub fn publicValue(self: ResolverConfig, a: Allocator) !std.json.Value {
         var value = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, self, .{}), .{});
+        _ = value.object.swapRemove("external_principal");
         _ = value.object.swapRemove("curation_json");
         _ = value.object.swapRemove("namespace_curation_table_id");
         _ = value.object.swapRemove("namespace_curation_missing");
@@ -591,6 +601,7 @@ pub const ResolverConfig = struct {
                     .aliases, .admission_profile, .replacement_index, .replacement_resolver => @field(self, field).len == 0,
                     .promote => self.promote,
                     .inline_managed => self.inline_managed == null,
+                    .external_principal => self.external_principal.len == 0,
                     .retain_work => self.retain_work == .full,
                     .max_work_bytes => self.max_work_bytes == 1024 * 1024,
                     else => false,
@@ -719,6 +730,7 @@ pub const ResolverConfig = struct {
         alloc.free(@constCast(self.table));
         alloc.free(@constCast(self.source_artifact));
         alloc.free(@constCast(self.resolution_artifact));
+        alloc.free(@constCast(self.external_principal));
         alloc.free(@constCast(self.key_template));
         for (self.aliases) |alias| {
             alloc.free(alias.key);
@@ -845,7 +857,8 @@ pub fn catalogRows(value: std.json.Value) !std.json.Value {
     if (value != .object) return error.InvalidResolverConfig;
     const version = value.object.get("version") orelse return error.InvalidResolverConfig;
     if (version != .integer or (version.integer < 2 or version.integer > supported_reader_version)) return error.UnsupportedResolverCatalogVersion;
-    const rows = value.object.get("resolvers") orelse return error.InvalidResolverConfig;
+    if (value.object.contains("delegated_resolvers") and value.object.contains("resolvers")) return error.InvalidResolverConfig;
+    const rows = value.object.get("delegated_resolvers") orelse value.object.get("resolvers") orelse return error.InvalidResolverConfig;
     if (rows != .array) return error.InvalidResolverConfig;
     return rows;
 }
@@ -895,12 +908,20 @@ pub fn serializeCatalogWithEncoding(alloc: Allocator, resolvers: []const Resolve
         try rows.append(row);
     }
     const encoded_rows = try std.json.Stringify.valueAlloc(a, std.json.Value{ .array = rows }, .{});
-    const version = @max(minimum, try catalogReaderVersion(a, encoded_rows));
+    // Older readers ignore unknown row fields. Require a distinct envelope
+    // so they cannot silently promote delegated resolvers without a policy.
+    const delegated = for (resolvers) |cfg| {
+        if (cfg.external_principal.len != 0) break true;
+    } else false;
+    const version = @max(if (delegated) @as(u32, 2) else minimum, minimum, try catalogReaderVersion(a, encoded_rows));
     if (version == 1) return alloc.dupe(u8, encoded_rows);
-    if (projections.count() == 0 and !encoding.projection_dictionary)
+    if (projections.count() == 0 and !encoding.projection_dictionary) {
+        if (delegated) return std.json.Stringify.valueAlloc(alloc, .{ .version = version, .delegated_resolvers = std.json.Value{ .array = rows } }, .{});
         return std.json.Stringify.valueAlloc(alloc, .{ .version = version, .resolvers = std.json.Value{ .array = rows } }, .{});
+    }
     var dictionary: std.json.ObjectMap = .empty;
     for (projections.keys(), projections.values()) |id, encoded| try dictionary.put(a, id, try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+    if (delegated) return std.json.Stringify.valueAlloc(alloc, .{ .version = version, .delegated_resolvers = std.json.Value{ .array = rows }, .projections = std.json.Value{ .object = dictionary } }, .{});
     return std.json.Stringify.valueAlloc(alloc, .{ .version = version, .resolvers = std.json.Value{ .array = rows }, .projections = std.json.Value{ .object = dictionary } }, .{});
 }
 
@@ -1624,4 +1645,23 @@ test "resolver config persists and reader-fences candidate namespaces" {
     try std.testing.expectError(error.InvalidResolverConfig, bad.validate());
     bad.candidate_key_prefix = "source/ours";
     try std.testing.expectError(error.InvalidResolverConfig, bad.validate());
+}
+
+test "processRecordKeys catalog persists only sealed promotion principals" {
+    const a = std.testing.allocator;
+    const value = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"name":"r","table":"entities","source_artifact":"src","resolution_artifact":"dst","key_template":"{{ slug _entity.text }}","external_principal":"ignored","_antfly_destination_authorization_v1":{"principal":"external:cloudaf:instance:key"}}
+    , .{});
+    defer value.deinit();
+    const parsed = try ResolverConfig.parseValue(a, value.value);
+    defer parsed.deinit();
+    const raw = try serializeCatalog(a, &.{parsed.value});
+    defer a.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"delegated_resolvers\"") != null);
+    const configs = try deserializeCatalog(a, raw);
+    defer {
+        for (configs) |*cfg| cfg.deinit(a);
+        a.free(configs);
+    }
+    try std.testing.expectEqualStrings("external:cloudaf:instance:key", configs[0].external_principal);
 }

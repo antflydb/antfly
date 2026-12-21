@@ -8785,22 +8785,28 @@ pub const AntflyApiHandler = struct {
         if (!destinations_allowed) return jsonErrorResponse(ctx, 403, "forbidden");
         const destination_principal = http_server_mod.destinationGrantPrincipal(authenticated_identity);
         const destination_authorizer: stored_destination_authorization.Authorizer = self.api_server.cfg.destinationAuthorizer();
-        const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             alloc,
             create_req.replication_sources_json orelse "[]",
             decoded_table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return jsonErrorResponse(ctx, 403, "forbidden"),
+            else => return err,
+        };
         if (create_req.replication_sources_json) |old| alloc.free(old);
         create_req.replication_sources_json = sealed_replication_sources_json;
-        const sealed_indexes_json = try stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
+        const sealed_indexes_json = stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
             alloc,
             create_req.indexes_json orelse tables_api.default_indexes_json,
             decoded_table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return jsonErrorResponse(ctx, 403, "forbidden"),
+            else => return err,
+        };
         if (create_req.indexes_json) |old| alloc.free(old);
         create_req.indexes_json = sealed_indexes_json;
         @import("relational_witness_ddl.zig").validateArtifactNames(alloc, sealed_indexes_json) catch |err| return witnessDDLError(ctx, err);

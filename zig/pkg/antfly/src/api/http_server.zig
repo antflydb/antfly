@@ -9140,6 +9140,7 @@ pub const ApiHttpServer = struct {
         else
             try self.alloc.dupe(u8, "{}");
 
+        errdefer self.alloc.free(metadata_json);
         const destination: @FieldType(AuthenticatedIdentity, "destination") = destination: {
             if (is_internal_service or kid != null or payload.get("aud") != null) break :destination null;
             const scope = payload.get("destination_tables") orelse break :destination null;
@@ -9155,14 +9156,14 @@ pub const ApiHttpServer = struct {
             break :destination .{ .provider = provider, .principal = principal, .tables = try cloneOwnedStrings(self.alloc, tables.value) };
         };
         errdefer if (destination) |d| d.deinit(self.alloc);
+        const username = try self.alloc.dupe(u8, subject);
+        errdefer self.alloc.free(username);
+        const credential_principal = try std.fmt.allocPrint(self.alloc, "trusted:{s}:{s}", .{ jsonStringField(payload.get("iss")) orelse "", subject });
+        errdefer self.alloc.free(credential_principal);
         return .{
-            .username = try self.alloc.dupe(u8, subject),
+            .username = username,
             .destination = destination,
-            .credential_principal = try std.fmt.allocPrint(
-                self.alloc,
-                "trusted:{s}:{s}",
-                .{ jsonStringField(payload.get("iss")) orelse "", subject },
-            ),
+            .credential_principal = credential_principal,
             .is_internal_service = is_internal_service,
             .mcp_creation_discovery = jsonBoolField(payload.get("mcp_creation_discovery")),
             .permissions = permissions,
@@ -23735,22 +23736,28 @@ pub const ApiHttpServer = struct {
 
         const destination_principal = destinationGrantPrincipal(authenticated_identity);
         const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
-        const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
             self.alloc,
             request.replication_sources_json orelse "[]",
             table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => return err,
+        };
         if (request.replication_sources_json) |old| self.alloc.free(old);
         request.replication_sources_json = sealed_replication_sources_json;
-        const sealed_indexes_json = try stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
+        const sealed_indexes_json = stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
             self.alloc,
             request.indexes_json orelse tables_api.default_indexes_json,
             table_name,
             destination_principal,
             destination_authorizer,
-        );
+        ) catch |err| switch (err) {
+            error.StoredDestinationAuthorizationRevoked => return contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => return err,
+        };
         if (request.indexes_json) |old| self.alloc.free(old);
         request.indexes_json = sealed_indexes_json;
 
@@ -25705,7 +25712,10 @@ pub const ApiHttpServer = struct {
             table_name,
             principal,
             destination_authorizer,
-        ) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration");
+        ) catch |err| return switch (err) {
+            error.StoredDestinationAuthorizationRevoked => contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration"),
+        };
         defer self.alloc.free(sealed_replication_sources);
         const sealed_indexes = stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(
             self.alloc,
@@ -25713,7 +25723,10 @@ pub const ApiHttpServer = struct {
             table_name,
             principal,
             destination_authorizer,
-        ) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration");
+        ) catch |err| return switch (err) {
+            error.StoredDestinationAuthorizationRevoked => contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
+            else => contextualJsonErrorResponse(self.alloc, 400, "invalid graph resolver destination configuration"),
+        };
         defer self.alloc.free(sealed_indexes);
 
         if (!std.mem.eql(u8, current.replication_sources_json, sealed_replication_sources) or
@@ -30900,7 +30913,7 @@ pub fn storedDestinationAllowedForIdentity(
     return permissionsAllow(identity.permissions, .table, table_name, .write);
 }
 
-fn replicationDestinationsAllowedForIdentity(
+pub fn replicationDestinationsAllowedForIdentity(
     alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     replication_sources_json: []const u8,
@@ -30923,7 +30936,7 @@ fn replicationDestinationsAllowedForIdentity(
     return true;
 }
 
-fn graphResolverDestinationsAllowedForIdentity(
+pub fn graphResolverDestinationsAllowedForIdentity(
     alloc: std.mem.Allocator,
     authenticated_identity: ?AuthenticatedIdentity,
     indexes_json: []const u8,
@@ -65237,6 +65250,24 @@ test "durable external destinations intersect signed permissions with current po
     try grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer);
     try std.testing.expectError(error.StoredDestinationAuthorizationInvalid, grants.authorizeIndexesJson(a, sealed, "copy", authorizer));
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.sealIndexesJsonForPrincipalAlloc(a, indexes, "docs", "external:cloudaf:other:cloud_api_key:key", authorizer));
+    // Ordinary credentials retain the last good snapshot. A missing or
+    // malformed projection must stop delegated work until a healthy reload.
+    const overlay = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/overlay.json", .{tmp.sub_path});
+    defer a.free(overlay);
+    var layered = try common_secrets.FileStore.initLayeredWithIo(a, std.testing.io, &.{ overlay, path });
+    defer layered.deinit();
+    try std.testing.expect(try layered.destinationAllowed(secret, "cloudaf", principal, &.{"entities"}));
+    var deny = try layered.put(a, grants.External.policy_key, "invalid");
+    defer deny.deinit(a);
+    try std.testing.expect(!try layered.destinationAllowed(secret, "cloudaf", principal, &.{"entities"}));
+    try tmp.dir.deleteFile(std.testing.io, "secrets.json");
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeIndexesJson(a, sealed, "docs", authorizer));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "secrets.json", .data = "{" });
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer));
+    const healthy = try std.json.Stringify.valueAlloc(a, .{ .secrets = &.{.{ .key = grants.External.policy_key, .value = raw }} }, .{});
+    defer a.free(healthy);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "secrets.json", .data = healthy });
+    try grants.authorizeIndexesJson(a, sealed, "docs", authorizer);
     try std.testing.expect(try store.delete(grants.External.policy_key));
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeIndexesJson(a, sealed, "docs", authorizer));
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer));
