@@ -311,6 +311,39 @@ def test_tenant_quota_process_loss(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _policy_precommit_read_failure(diagnostic):
+    # Only the idle consistency-read rejection is safe to replay. A
+    # transaction ID or mutation outcome requires reconciliation instead.
+    message = "A consistent SQL statement read is temporarily unavailable."
+    return (
+        isinstance(diagnostic, dict)
+        and diagnostic.keys() == {"code", "message", "retryable", "transaction_status"}
+        and diagnostic["code"] == "53300"
+        and diagnostic["retryable"] is True
+        and diagnostic["transaction_status"] == "idle"
+        and diagnostic["message"]
+        in (message, message + " Retry the complete statement after a bounded delay.")
+    )
+
+
+def test_policy_precommit_read_failure():
+    idle = {
+        "code": "53300",
+        "message": "A consistent SQL statement read is temporarily unavailable. Retry the complete statement after a bounded delay.",
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    assert _policy_precommit_read_failure(idle)
+    for changed in (
+        {"transaction_id": "1"},
+        {"mutation_outcome": "unknown"},
+        {"transaction_status": "active"},
+        {"message": "tenant capacity unavailable"},
+        {"retryable": False},
+    ):
+        assert not _policy_precommit_read_failure({**idle, **changed})
+
+
 def _install_tenant_policy(
     c,
     admin,
@@ -333,11 +366,20 @@ def _install_tenant_policy(
         sql_base = base + ANTFLY_PUBLIC_API_ROOT
 
     def ddl(statement, *params):
-        response = admin.post(
-            sql_base + "/sql",
-            json={"statement": statement, "parameters": list(params)},
-            timeout=30,
-        )
+        deadline = time.monotonic() + 45
+        while True:
+            response = admin.post(
+                sql_base + "/sql",
+                json={"statement": statement, "parameters": list(params)},
+                timeout=30,
+            )
+            if (
+                response.status_code != 503
+                or time.monotonic() >= deadline
+                or not _policy_precommit_read_failure(response.json())
+            ):
+                break
+            time.sleep(1)
         assert response.status_code in (200, 202), (
             response.status_code,
             response.text[:500],
