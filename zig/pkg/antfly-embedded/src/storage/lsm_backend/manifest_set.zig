@@ -229,6 +229,7 @@ pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8,
     try writer.logical(&inner_header);
     var runs: usize = 0;
     while (source.nextRun()) |run| {
+        try run.validateForJournal(next_run_id);
         runs += 1;
         try writer.logical(&manifest.runHeader(run));
         try writer.logical(run.path);
@@ -239,6 +240,7 @@ pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8,
     }
     var paths: usize = 0;
     while (source.nextObsolete()) |obsolete| {
+        if (obsolete.path.len == 0) return error.InvalidManifest;
         paths += 1;
         var path_header: [12]u8 = undefined;
         std.mem.writeInt(u64, path_header[0..8], obsolete.delete_after_ns, .little);
@@ -328,6 +330,51 @@ pub fn load(allocator: Allocator, storage: Storage, root: []const u8, descriptor
         } else return .{ .bytes = try bytes.toOwnedSlice(allocator), .descriptor = descriptor, .active_segment = id, .segments = count };
     }
     return error.ManifestJournalBacklogExceeded;
+}
+
+test "lsm publication snapshot rejects unreplayable records before replacing a checkpoint or appending an edit" {
+    const allocator = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(allocator);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/publication";
+    try storage.createDirPath(root);
+    const path = try pathAlloc(allocator, root, 1, .checkpoint);
+    defer allocator.free(path);
+    const base = try manifest.encodeJournalFrameAlloc(allocator, 0, true, &.{}, &.{}, .{ .next_run_id = 3, .runs = &.{} });
+    defer allocator.free(base);
+    try replace(allocator, storage, path, base);
+    const Source = struct {
+        run: ?manifest.RunMeta,
+        pub fn runCount(_: *@This()) usize {
+            return 1;
+        }
+        pub fn obsoleteCount(_: *@This()) usize {
+            return 0;
+        }
+        pub fn nextRun(self: *@This()) ?manifest.RunMeta {
+            defer self.run = null;
+            return self.run;
+        }
+        pub fn nextObsolete(_: *@This()) ?manifest.ObsoletePathMeta {
+            return null;
+        }
+    };
+    for (0..4) |i| {
+        var run = manifest.RunMeta{ .id = 2, .level = 0, .size_bytes = 1, .path = "runs/2.tbl", .smallest_namespace_name = null, .smallest_key = "a", .largest_namespace_name = null, .largest_key = "z", .entry_count = 1 };
+        switch (i) {
+            0 => run.id = 0,
+            1 => run.visibility_id = 3,
+            2 => run.tombstone_count = 2,
+            else => run.path = "",
+        }
+        var source = Source{ .run = run };
+        try std.testing.expectError(error.InvalidManifest, writeCheckpoint(allocator, storage, root, 1, 0, 3, &source, 4096));
+        try std.testing.expectError(error.InvalidManifest, manifest.encodeJournalFrameAlloc(allocator, 1, false, &.{}, &.{}, .{ .next_run_id = 3, .runs = &.{run} }));
+    }
+    const intact = try storage.readFileAlloc(allocator, path, 4096);
+    defer allocator.free(intact);
+    try std.testing.expectEqualSlices(u8, base, intact);
 }
 
 test "manifest set checkpoint handoff preserves the advancing suffix from either descriptor" {
