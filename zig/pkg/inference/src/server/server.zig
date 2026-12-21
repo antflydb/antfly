@@ -50678,6 +50678,58 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
     try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
 }
 
+test "embeddinggemma2 audio reaches the real HTTP /embed handler and matches the direct pipeline call" {
+    // The CLI (native_embed.zig / grouped.embed) has always exercised audio
+    // for EmbeddingGemma 2. Nothing previously sent raw audio bytes through
+    // the actual HTTP handler (node.createEmbedding) against a real model:
+    // this pins that path end to end, rather than only the request parsing
+    // helpers exercised by "EmbeddingGemma2 ordered audio preserves MIME
+    // hints through HTTP native and broker admission".
+    const model = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
+    const audio_path = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_AUDIO_TEST_CLIP") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .models_dir = std.fs.path.dirname(model).?, .allow_unknown_models = true, .process_termination_available = true, .generation_budget_overrides = .{ .host_limit_bytes = 6 * 1024 * 1024 * 1024, .backend_limit_bytes = 12 * 1024 * 1024 * 1024, .combined_limit_bytes = 18 * 1024 * 1024 * 1024, .scratch_limit_bytes = 8 * 1024 * 1024 * 1024 } });
+    defer node.deinit();
+    try node.attachIo(std.testing.io);
+    node.model_manager.session_manager.required_backend = if (platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL")) .metal else .native;
+    var handle = try node.model_manager.acquireFromDirWithControl(model, node.extractionExecutionControl(null));
+    defer handle.release();
+    const loaded = handle.get();
+    const file = @import("../util/c_file.zig");
+    const audio_bytes = try file.readFile(a, audio_path);
+    defer a.free(audio_bytes);
+
+    // Reference: the same call the CLI makes, bypassing the HTTP layer.
+    const grouped = @import("../pipelines/embedding_gemma2.zig");
+    const reference = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &.{.{ .audio = .{ .bytes = audio_bytes } }} }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
+    defer a.free(reference.vector);
+    try std.testing.expect(reference.vector.len > 0);
+
+    // Candidate: a genuine HTTP POST through node.createEmbedding, encoding
+    // the clip as a base64 "media" content part, exactly as a real client
+    // would send it over the wire.
+    const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(audio_bytes.len));
+    defer a.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, audio_bytes);
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\",\"input\":{{\"content\":[{{\"type\":\"media\",\"mime_type\":\"audio/wav\",\"data\":\"{s}\"}}]}}}}", .{ std.fs.path.basename(model), encoded });
+    defer a.free(body);
+    var request = try httpx.Request.init(a, .POST, "/embed");
+    defer request.deinit();
+    request.body = body;
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.createEmbedding(&ctx);
+    defer response.deinit();
+    errdefer std.debug.print("embeddinggemma2 http_audio status={d} body={s}\n", .{ response.status.code, response.body orelse "" });
+    try std.testing.expectEqual(@as(u16, 200), response.status.code);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+    defer parsed.deinit();
+    const vector = parsed.value.object.get("data").?.array.items[0].object.get("embedding").?.array.items;
+    try std.testing.expectEqual(reference.vector.len, vector.len);
+    for (vector, reference.vector) |x, y| try std.testing.expectApproxEqAbs(@as(f64, y), x.float, 1e-5);
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+}
+
 test "embeddinggemma2 linked reduced dimensions match HTTP and preserve ownership on allocation failure" {
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
