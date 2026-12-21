@@ -81,6 +81,7 @@ pub const CreateContext = extern struct {
     location_len: usize,
     staging_dir_ptr: ?[*]const u8,
     staging_dir_len: usize,
+    source_sha256: ?*const [32]u8 = null,
     result: *Result,
 };
 
@@ -139,14 +140,14 @@ pub fn stageInputRestoreBackup(
     location: []const u8,
     staging_dir: ?[]const u8,
 ) !StagedRestore {
-    return stageInputRestoreBackupWithKey(allocator, input_path, table_name, backup_id, location, staging_dir, null);
+    return stageInputRestoreBackupWithKey(allocator, input_path, table_name, backup_id, location, staging_dir, null, null);
 }
 
-pub fn stageInputRestoreBackupWithKey(allocator: std.mem.Allocator, input_path: []const u8, table_name: []const u8, backup_id: []const u8, location: []const u8, staging_dir: ?[]const u8, archive_keyring: ?[]const u8) !StagedRestore {
+pub fn stageInputRestoreBackupWithKey(allocator: std.mem.Allocator, input_path: []const u8, table_name: []const u8, backup_id: []const u8, location: []const u8, staging_dir: ?[]const u8, archive_keyring: ?[]const u8, source_sha256: ?[32]u8) !StagedRestore {
     if (comptime use_direct_implementation) {
         const state = try allocator.create(DirectState);
         errdefer allocator.destroy(state);
-        state.* = .{ .staged = try direct_impl.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{ .staging_dir = staging_dir, .archive_keyring = archive_keyring }) };
+        state.* = .{ .staged = try direct_impl.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{ .staging_dir = staging_dir, .archive_keyring = archive_keyring, .source_sha256 = source_sha256 }) };
         return .{
             .handle = state,
             .backup_id = state.staged.backup_id,
@@ -168,6 +169,7 @@ pub fn stageInputRestoreBackupWithKey(allocator: std.mem.Allocator, input_path: 
         .location_len = location.len,
         .staging_dir_ptr = if (staging_dir) |path| path.ptr else null,
         .staging_dir_len = if (staging_dir) |path| path.len else 0,
+        .source_sha256 = if (source_sha256) |*pin| pin else null,
         .result = &result,
     };
     const status = if (archive_keyring) |key| antfly_restore_staging_create_archive(&context, key.ptr, key.len) else antfly_restore_staging_create(&context);

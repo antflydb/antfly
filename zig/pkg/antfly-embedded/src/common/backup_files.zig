@@ -813,7 +813,7 @@ pub const IndexedUse = union(enum) {
     /// Acquire and own the shared lock. Descriptor-only imports have no path.
     portable_import: ?[]const u8,
     /// The caller holds the shared lock through deinit.
-    restore_locked: []const u8,
+    restore_locked: struct { path: []const u8, expected: ?codec.IndexedFile.CiphertextIdentity },
     inspect_locked: struct { path: []const u8, cancellation: @import("antfly_cancellation").CancellationToken },
 };
 
@@ -824,13 +824,13 @@ pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path
     const key = keyring_path orelse return error.BackupKeyRequired;
     const binding = try @import("backup_generation.zig").Binding.capture(io, switch (use) {
         .portable_import => |path| path,
-        .restore_locked => |path| path,
+        .restore_locked => |options| options.path,
         .inspect_locked => |options| options.path,
     }, key);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key };
     var view = switch (use) {
         .portable_import => try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain),
-        .restore_locked => try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, .none),
+        .restore_locked => |options| try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, .none, options.expected),
         .inspect_locked => |options| try codec.IndexedFile.initForKeyInspection(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation),
     };
     errdefer view.deinit();

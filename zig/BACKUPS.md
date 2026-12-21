@@ -296,6 +296,20 @@ For a retained AFE, `antfly backup verify --input FILE.afe --keyring FILE`
 authenticates the complete ciphertext in one read without staging plaintext.
 Its JSON binds the wrapping key ID and stream ID to the ciphertext SHA-256.
 
+When recording an AFE generation, keep the verified `sha256` in trusted
+inventory. Supply it as `--source-sha256 HEX` to `antfly restore --input`,
+`antfly lite restore`, `antfly lite import`, `antfly backup rewrap` or
+`antfly backup rekey`. The digest includes the wrapping envelope. Update
+the inventory after either rotation. For `backup encrypt` and direct AFB
+restores, the pin covers the AFB file. Protect any adjacent companion
+separately. Physical Lite files and server job lookups reject this flag.
+
+Server input restore checks a supplied digest before uploading artifacts
+or submitting a job. AFE checks it during frame authentication. Clear
+portable input uses the digest computed while copying into encrypted
+scratch. Clear native and multi-shard bundles require an extra bounded
+read under the shared source lock when pinned.
+
 The Lite CLI's portable archive contains one table. `antfly lite backup` checks
 the embedded table catalog in the same snapshot it exports and rejects a
 database with named tables. The same check applies when preparing a Lite file

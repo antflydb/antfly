@@ -73,11 +73,17 @@ trusted recovery inventory at export time.
 antfly backup encrypt --input snapshot.afb --out snapshot.afe --keyring /run/keys/backup.json \
   --source-sha256 "$SOURCE_SHA256"
 antfly backup inspect --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work
-antfly restore --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work \
+antfly restore --input snapshot.afe --source-sha256 "$CIPHERTEXT_SHA256" \
+  --keyring /run/keys/backup.json --staging-dir /secure/work \
   --table recovered --connection backups --location file:///srv/backups
 ```
 
-The optional `--source-sha256` flag on `encrypt`, `rewrap` and `rekey`
+For restore, set `CIPHERTEXT_SHA256` from the trusted record of the
+selected AFE file. Capture it when publishing that file using the
+`sha256` field from `antfly backup verify`. A plaintext AFB digest cannot
+identify the encrypted generation.
+
+The optional `--source-sha256` flag on `encrypt`, `rewrap`, `rekey` and `restore --input`
 takes 64 hexadecimal characters. It covers the entire input file. For
 `encrypt`, separately protect the companion and its association with the
 archive. For either rotation command, use the ciphertext digest of the

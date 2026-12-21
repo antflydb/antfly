@@ -1832,7 +1832,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 (
                     retained,
                     {"after_verify": lambda path: path.write_bytes(substitute)},
-                    "archive or keyrings changed",
+                    "could not restore the retained archive to Lite",
                 ),
                 (
                     retained,

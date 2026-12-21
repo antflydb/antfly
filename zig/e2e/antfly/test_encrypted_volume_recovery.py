@@ -1620,6 +1620,108 @@ def test_native_afe_inspects_logical_shard_without_extracting_the_bundle(tmp_pat
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(_volume_skip is not None, reason=_volume_skip or "")
+@pytest.mark.parametrize(
+    "backup_format", ["portable", "native", "lite-afb", "lite-afe"]
+)
+def test_server_pins_archive_before_upload(monkeypatch, backup_format):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cli = recovery_cli(binary)
+    with (
+        encrypted_image("clear-archive") as volume,
+        node_on_volume(volume, recovery_server_binary(binary), monkeypatch) as (
+            node,
+            repo,
+        ),
+    ):
+        source = node.api_url + "/tables/patients"
+        target = node.api_url + "/tables/recovered"
+        original = repo / "source"
+        original.mkdir()
+        destination = repo / "destination"
+        archive = volume / "export.afb"
+        scratch = volume / "scratch"
+        scratch.mkdir()
+        common = ("--connection", "recovery", "--url", node.url)
+        row = {"value": secrets.token_hex(24)}
+        credentials = ()
+        if backup_format.startswith("lite-"):
+            if backup_format == "lite-afe":
+                archive = volume / "export.afe"
+                credentials = ("--keyring", keyring(volume / "archive.json", "lite"))
+            db = volume / "root.aflite"
+            batch = volume / "batch.json"
+            batch.write_text(json.dumps({"inserts": {"r1": row}}))
+            lite_cli(binary, volume, "init", db)
+            lite_cli(binary, volume, "batch", db, "--file", batch)
+            lite_cli(binary, volume, "backup", db, "--out", archive, *credentials)
+            db.unlink()
+            batch.unlink()
+        else:
+            requests.post(source, json={"indexes": {}}, timeout=30).raise_for_status()
+            requests.post(
+                source + "/batch",
+                json={"inserts": {"r1": row}, "sync_level": "full_index"},
+                timeout=30,
+            ).raise_for_status()
+            cli(
+                volume,
+                "backup",
+                "--table",
+                "patients",
+                "--format",
+                backup_format,
+                "--backup-id",
+                "export",
+                "--location",
+                original.as_uri(),
+                "--out",
+                archive,
+                *common,
+            )
+            requests.delete(source, timeout=10).raise_for_status()
+        with archive.open("rb") as stream:
+            pin = hashlib.file_digest(stream, "sha256").hexdigest()
+        shutil.rmtree(original)
+        restore = (
+            "restore",
+            "--table",
+            "recovered",
+            "--input",
+            archive,
+            "--staging-dir",
+            scratch,
+            "--location",
+            destination.as_uri(),
+            "--wait",
+            *credentials,
+            *common,
+        )
+        for flags in (
+            ("--source-sha256", "0" * 64),
+            ("--source-sha256", pin, "--source-sha256", pin),
+            ("--source-sha256", pin, "-i", archive),
+            ("--source-sha256", pin[:-1]),
+        ):
+            rejected = cli(volume, *restore, *flags, check=False)
+            assert rejected.returncode
+            if flags[1] == "0" * 64:
+                assert b"BackupArtifactIntegrityMismatch" in rejected.stderr, (
+                    rejected.stderr
+                )
+            assert not destination.exists()
+            assert not list(scratch.iterdir())
+            assert requests.get(target, timeout=10).status_code == 404
+        cli(volume, *restore, "--source-sha256", pin)
+        assert not list(scratch.iterdir())
+        archive.unlink()
+        node.restart()
+        recovered = requests.get(target + "/documents/r1", timeout=10)
+        recovered.raise_for_status()
+        assert recovered.json() == row
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_server_recovers_encrypted_portable_table_without_scratch(
     tmp_path, monkeypatch
 ):
@@ -1711,7 +1813,8 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
 
         assert not source_repo.exists()
         archive.write_bytes(original)
-        cli(tmp_path, *restore, "--keyring", key)
+        assert_unpublished("--keyring", key, "--source-sha256", "0" * 64)
+        cli(tmp_path, *restore, "--keyring", key, "--source-sha256", verified["sha256"])
         # The running table and its catalog must survive a cold server open
         # after the portable transport and its recovery key have been removed.
         key.unlink()
@@ -1873,7 +1976,26 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
             with damaged.open("r+b") as stream:
                 stream.truncate(stream.seek(-1, os.SEEK_END))
             assert_unpublished("--keyring", recovery_key, archive=damaged)
-            restore("--keyring", recovery_key)
+            # A rewrap retains the stream ID but changes the selected bytes.
+            rejected = restore(
+                "--keyring",
+                recovery_key,
+                "--source-sha256",
+                original_evidence["sha256"],
+                check=False,
+            )
+            assert (
+                rejected.returncode
+                and b"BackupArtifactIntegrityMismatch" in rejected.stderr
+            ), rejected.stderr
+            assert not (repo / "cold").exists()
+            assert requests.get(url, timeout=10).status_code == 404
+            restore(
+                "--keyring",
+                recovery_key,
+                "--source-sha256",
+                retained_evidence["sha256"],
+            )
             # Prove that the recovered table is durable independently of the
             # retained transport and the recovery key that opened it.
             retained.unlink()

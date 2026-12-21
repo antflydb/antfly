@@ -42,6 +42,7 @@ const full_text_index_defaults = @import("../../common/full_text_index_defaults.
 pub const max_afb_file_bytes: usize = 64 * 1024 * 1024 * 1024;
 
 pub const PreparationOptions = struct {
+    source_sha256: ?[32]u8 = null,
     archive_keyring: ?[]const u8 = null,
     file_key_provider: ?lite_backend.native.FileKeyProvider = null,
     staging_dir: ?[]const u8 = null,
@@ -826,8 +827,10 @@ pub fn stageInputRestoreBackupWithOptions(
     }
     if (options.archive_keyring != null or std.mem.endsWith(u8, input_path, ".afe")) return error.InvalidEncryptedBackup;
     if (count != magic.len) return error.InvalidMagic;
-    if (std.mem.startsWith(u8, &magic, "AFLITE") or lite_backend.native.isProtectedFile(&magic))
+    if (std.mem.startsWith(u8, &magic, "AFLITE") or lite_backend.native.isProtectedFile(&magic)) {
+        if (options.source_sha256 != null) return error.InvalidArguments;
         return stageAfliteRestoreBackupWithOptions(allocator, input_path, table_name, resolved_backup_id, location_uri, options);
+    }
     if (backup_codec.isAfbFormat(&magic))
         return stageAfbRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, resolved_backup_id, location_uri, options);
     return error.InvalidMagic;
@@ -1028,7 +1031,10 @@ fn stageAfbRestoreBackupWithOptions(
     const source_stat = try source.stat(io);
     const codec = @import("../encrypted_backup.zig");
     var encrypted: ?codec.IndexedFile = if (options.archive_keyring) |key_path|
-        try @import("../../common/backup_files.zig").openIndexed(allocator, io, source, key_path, options.max_input_bytes, @min(options.max_input_bytes, options.max_prepared_bytes), .{ .restore_locked = path })
+        try @import("../../common/backup_files.zig").openIndexed(allocator, io, source, key_path, options.max_input_bytes, @min(options.max_input_bytes, options.max_prepared_bytes), .{ .restore_locked = .{
+            .path = path,
+            .expected = if (options.source_sha256) |pin| .{ .size_bytes = source_stat.size, .sha256 = pin } else null,
+        } })
     else
         null;
     defer if (encrypted) |*opened| opened.deinit();
@@ -1040,13 +1046,22 @@ fn stageAfbRestoreBackupWithOptions(
         header.format_version != backup_codec.format_version)
         return error.BackupArtifactFormatMismatch;
     if (header.format_version == backup_codec.legacy_format_version)
-        return try stagePortableFile(allocator, io, archive, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes, options.staging_dir);
+        return try stagePortableFile(allocator, io, archive, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes, options.staging_dir, options.source_sha256);
     var root_manifest = try backup_bundle_io.readManifestFromReaderLimited(allocator, archive, backup_codec.max_block_payload_bytes);
     defer root_manifest.deinit();
     if (root_manifest.value.mode != .full) return error.BackupBaseRequired;
     try backup_bundle.validateReadablePayloadFeatures(root_manifest.value);
     try backup_bundle.validatePreparationSizeLimit(root_manifest.value, options.max_prepared_bytes);
     if (root_manifest.value.representation != .portable) {
+        // Native and multi-shard bundles are read in place. Verify the
+        // complete wire file before staging any individual object.
+        if (encrypted == null) {
+            if (options.source_sha256) |pin| {
+                var hash = std.crypto.hash.sha2.Sha256.init(.{});
+                try backups_api.hashFileContents(io, source, source_stat, &hash);
+                if (!std.mem.eql(u8, &hash.finalResult(), &pin)) return error.BackupArtifactIntegrityMismatch;
+            }
+        }
         return try stageFileBundleRestore(
             allocator,
             io,
@@ -1060,7 +1075,7 @@ fn stageAfbRestoreBackupWithOptions(
         );
     }
 
-    return try stagePortableFile(allocator, io, archive, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes, options.staging_dir);
+    return try stagePortableFile(allocator, io, archive, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes, options.staging_dir, options.source_sha256);
 }
 
 fn stagePortableFile(
@@ -1074,6 +1089,7 @@ fn stagePortableFile(
     max_input_bytes: u64,
     max_prepared_bytes: u64,
     scratch_dir: ?[]const u8,
+    source_sha256: ?[32]u8,
 ) !StagedRestore {
     try backups_api.validateBackupId(portable_backup_id);
     const size = archive.size;
@@ -1107,6 +1123,13 @@ fn stagePortableFile(
         pinned = try backup_codec.ArchiveScratch.create(allocator, io, preparationDirectory(scratch_dir));
         break :blk try pinPortableInput(archive, initial_stat, &pinned.?);
     };
+    // The encrypted reader checked the outer ciphertext during its scan.
+    // For AFB, compare the digest of the exact bytes in private scratch.
+    if (archive.encrypted == null) {
+        if (source_sha256) |pin| {
+            if (!std.mem.eql(u8, &generation.digest(), &pin)) return error.BackupArtifactIntegrityMismatch;
+        }
+    }
     const companion = detached;
     detached = null;
     return stagePinnedPortable(allocator, io, generation, companion, table_name, portable_backup_id, location_uri, max_input_bytes, max_prepared_bytes);

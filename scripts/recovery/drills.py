@@ -118,6 +118,7 @@ def restore_lite_document(
     file_keyring,
     document_key,
     document_sha256,
+    archive_sha256,
 ):
     lite = ("lite", "--file-keyring", file_keyring)
     restored = antfly(
@@ -128,6 +129,8 @@ def restore_lite_document(
         destination,
         "--keyring",
         archive_keyring,
+        "--source-sha256",
+        archive_sha256,
     )
     if restored.returncode:
         raise VerificationError("Antfly could not restore the retained archive to Lite")
@@ -203,6 +206,7 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
         file_keyring,
         args.document_key,
         args.document_sha256,
+        args.archive_sha256,
     )
     observed.append(recovery_generation(destination))
     return lite_restore_evidence(

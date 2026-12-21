@@ -4518,6 +4518,15 @@ antfly backup rekey --input old.afe --out rotated.afe \
 antfly backup verify --input rotated.afe --keyring recovery.json
 ```
 
+The stripped macOS arm64 Debug CLI `84423b061739` verified the supplied
+digest before server upload for Lite AFB and AFE exports, portable and
+native server exports, and both rotation modes on encrypted APFS. A
+wrong digest left the destination repository absent and the target
+table unpublished. Successful restores survived a server restart after
+removing the archive. The local GCS and S3 simulations passed the
+inventory digest to Lite restore and rejected substitution between
+verification and restore. These tests used simulated provider APIs.
+
 The [local recovery drills](e2e/antfly/test_encrypted_volume_recovery.py)
 passed with stripped macOS arm64 Debug CLI `0605d0959a23`. Portable
 and native restores used pinned input for both rotation modes on
@@ -11004,7 +11013,10 @@ access to the source repository, use `antfly backup --table` with
 archive for the recovery identity if it uses a separate key. Run
 `antfly restore --input` against the target's active metadata restore owner
 with the recovery keyring and a destination repository on encrypted
-storage. Antfly verifies a portable multi-shard archive before writing
+storage. Supply `--source-sha256` from the trusted inventory of the final
+AFE after any rewrap. The server restore client checks the ciphertext
+digest before writing to that repository. Antfly verifies a portable
+multi-shard archive before writing
 its shards to that repository. QuePaxa restores the independent table
 snapshot into a staged generation. The catalog publishes that generation
 after owner validation and rejects a cutover if the destination table

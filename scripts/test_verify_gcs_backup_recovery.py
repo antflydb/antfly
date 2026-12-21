@@ -568,6 +568,48 @@ def test_recover_pinned_generation_with_packaged_antfly(
     # the inventory opened the encrypted destination.
     restore = drills.restore_lite_document
 
+    # A separately valid wrapping of the same payload passes the same row
+    # checks. The restore process must reject it before creating a database.
+    def different_generation(run, archive, keys, destination, *args):
+        replacement = archive.with_name("replacement.afe")
+        assert (
+            run(
+                "backup",
+                "rewrap",
+                "--input",
+                archive,
+                "--out",
+                replacement,
+                "--keyring",
+                keys,
+                "--new-keyring",
+                keys,
+            ).returncode
+            == 0
+        )
+        replacement.replace(archive)
+        try:
+            restore(run, archive, keys, destination, *args)
+        finally:
+            assert not destination.exists()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(drills, "restore_lite_document", different_generation)
+        assert (
+            gcs.main(
+                arguments(
+                    tmp_path, provider.payload, archive_key, file_key, **overrides
+                )
+            )
+            == 2
+        )
+        failed = json.loads(capsys.readouterr().out)
+        assert (
+            failed["reason"] == "Antfly could not restore the retained archive to Lite"
+        )
+        assert "lite_restore" not in failed and "archive" not in failed
+        assert not list((tmp_path / "scratch").iterdir())
+
     def corrupt_after_read(cli, archive, keys, destination, *args):
         restore(cli, archive, keys, destination, *args)
         with destination.open("r+b") as recovered_file:

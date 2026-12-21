@@ -45,6 +45,7 @@ fn createWithKey(context: *const bridge.CreateContext, archive_keyring: ?[]const
         .allocator = allocator,
         .staged = restore_staging.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{
             .archive_keyring = archive_keyring,
+            .source_sha256 = if (context.source_sha256) |pin| pin.* else null,
             .staging_dir = if (context.staging_dir_ptr) |ptr| ptr[0..context.staging_dir_len] else null,
         }) catch |err| switch (err) {
             error.OutOfMemory => return bridge.Status.out_of_memory,

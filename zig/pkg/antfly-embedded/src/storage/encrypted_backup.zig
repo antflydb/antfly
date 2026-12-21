@@ -616,8 +616,9 @@ pub const IndexedFile = struct {
     }
 
     /// The caller keeps the shared descriptor lock through deinit.
-    pub fn initUnderSharedLock(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken) !IndexedFile {
-        return initWithCachePolicy(alloc, io, file, provider, max_wire, max_plain, cancellation, .sparse);
+    pub fn initUnderSharedLock(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken, expected: ?CiphertextIdentity) !IndexedFile {
+        // Restore also needs the plaintext digest for the staged manifest.
+        return scan(alloc, io, file, provider, max_wire, max_plain, cancellation, .{ .cache = .sparse, .expected_ciphertext = expected });
     }
 
     /// Bind the authenticated index to a repository's exact ciphertext in
