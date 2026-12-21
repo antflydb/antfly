@@ -134,6 +134,10 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             const id = try managed.mappingKey(a, x.table.id, x.bounds.from, row.id);
             try tx.observe(a, id, null);
             try tx.put(a, id, managed.Mapping{ .old = row.id, .new = key });
+            if (task.retention == null) task.retention = .{ .bytes = if (task.rows == 0) 0 else null };
+            if (task.retention.?.bytes) |n| {
+                task.retention.?.bytes = try std.math.add(u64, n, id.len + tx.writes.items[tx.writes.items.len - 1].value.len);
+            }
         }
         try mutations.append(a, .{ .key = row.id, .row = null, .expected_version = row.version, .expected_content_digest = row.expected_content_digest, .expected_mutation_revision = row.expected_mutation_revision, .row_policy_requirement = .delete_select });
         try mutations.append(a, image);

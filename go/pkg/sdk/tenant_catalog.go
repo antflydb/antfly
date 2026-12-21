@@ -256,17 +256,23 @@ func (c *AntflyClient) SetTenantPlacement(ctx context.Context, tenant, mode stri
 // TenantRekeyStatus describes one authenticated tenant's physical key conversion.
 // A canceled conversion leaves mixed reads available. Only ready enables pruning.
 type TenantRekeyStatus struct {
-	WriterVersion     uint8  `json:"writer_version"`
-	LogicalPrimaryKey bool   `json:"logical_primary_key"`
-	IDMapping         bool   `json:"id_mapping"`
-	RowsScanned       uint64 `json:"rows_scanned,string"`
-	LegacyRows        uint64 `json:"legacy_rows,string"`
-	TableID           uint64 `json:"table_id,string"`
-	Generation        uint64 `json:"generation,string"`
-	Phase             string `json:"phase"`
-	BlockedAt         string `json:"blocked_at,omitempty"`
-	BlockedReason     string `json:"blocked_reason"`
-	RowsMoved         uint64 `json:"rows_moved,string"`
+	MappingCount uint64 `json:"mapping_count,string"`
+	// MappingBytes counts logical keys and values. Older jobs may have no byte counter.
+	MappingBytes      *uint64 `json:"mapping_bytes,string"`
+	MappingsRemoved   uint64  `json:"mappings_removed,string"`
+	AcknowledgedAtMS  uint64  `json:"acknowledged_at_ms,string"`
+	RetainUntilMS     uint64  `json:"retain_until_ms,string"`
+	WriterVersion     uint8   `json:"writer_version"`
+	LogicalPrimaryKey bool    `json:"logical_primary_key"`
+	IDMapping         bool    `json:"id_mapping"`
+	RowsScanned       uint64  `json:"rows_scanned,string"`
+	LegacyRows        uint64  `json:"legacy_rows,string"`
+	TableID           uint64  `json:"table_id,string"`
+	Generation        uint64  `json:"generation,string"`
+	Phase             string  `json:"phase"`
+	BlockedAt         string  `json:"blocked_at,omitempty"`
+	BlockedReason     string  `json:"blocked_reason"`
+	RowsMoved         uint64  `json:"rows_moved,string"`
 }
 
 func rekeyRequest(tenant, table string) (SQLRequest, error) {
@@ -309,12 +315,16 @@ func (c *AntflyClient) ShowTenantWriter(ctx context.Context, table string) (Tena
 }
 
 func (c *AntflyClient) migrationResult(ctx context.Context, req SQLRequest, dest any) error {
+	return c.readMigration(ctx, req, dest, 2048)
+}
+
+func (c *AntflyClient) readMigration(ctx context.Context, req SQLRequest, dest any, maxBytes int) error {
 	result, err := c.ExecuteSQL(ctx, req)
 	if err != nil {
 		return err
 	}
 	var raw string
-	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || jsonv2.Unmarshal([]byte(raw), dest) != nil {
+	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > maxBytes || jsonv2.Unmarshal([]byte(raw), dest) != nil {
 		return errors.New("invalid tenant migration result")
 	}
 	return nil
@@ -372,6 +382,81 @@ func (c *AntflyClient) LookupTenantMigrationKey(ctx context.Context, tenant, tab
 	return m, nil
 }
 
+// TenantMappingPage is one bounded page of a completed migration. Persist Next
+// only after durably consuming the page. An empty Next terminates the export.
+type TenantMappingPage struct {
+	TableID    uint64                `json:"table_id,string"`
+	Generation uint64                `json:"generation,string"`
+	Mappings   []TenantIDTranslation `json:"mappings"`
+	PageBytes  uint64                `json:"page_bytes,string"`
+	Next       string                `json:"next"`
+}
+
+type TenantIDTranslation struct {
+	Old string `json:"old"`
+	New string `json:"new"`
+}
+
+// ExportTenantMappings reads a stable, generation-fenced page. Start with
+// an empty cursor. A change to retention or collection invalidates cursors.
+func (c *AntflyClient) ExportTenantMappings(ctx context.Context, tenant, table string, tableID, generation uint64, cursor string) (TenantMappingPage, error) {
+	var page TenantMappingPage
+	req, err := rekeyRequest(tenant, table)
+	if err != nil {
+		return page, err
+	}
+	invalid := errors.New("invalid tenant mapping page")
+	if tableID == 0 || generation == 0 || len(cursor) > 512 || !utf8.ValidString(cursor) {
+		return page, invalid
+	}
+	req.Statement += fmt.Sprintf(" MAPPINGS $2 AT %d IF GENERATION %d", tableID, generation)
+	after, _ := json.Marshal(cursor)
+	req.Parameters = append(req.Parameters, after)
+	if err = c.readMigration(ctx, req, &page, 1<<20); err != nil {
+		return TenantMappingPage{}, err
+	}
+	n := len(page.Mappings)
+	if page.TableID != tableID || page.Generation != generation || page.Mappings == nil || n > 32 || (n == 0) != (page.Next == "") || (n == 0) != (page.PageBytes == 0) || len(page.Next) > 512 || (n > 0 && page.Next <= cursor) {
+		return TenantMappingPage{}, invalid
+	}
+	part, _ := NewTenantPartition(tenant)
+	seen := make(map[string]bool, n)
+	for _, m := range page.Mappings {
+		if len(m.Old) == 0 || len(m.Old) > 4096 || seen[m.Old] || !validArchiveKey(part, m.New) {
+			return TenantMappingPage{}, invalid
+		}
+		seen[m.Old] = true
+	}
+	return page, nil
+}
+
+// AcknowledgeTenantMappings confirms external references have been translated.
+// The positive retention interval begins at the server's acknowledgement.
+func (c *AntflyClient) AcknowledgeTenantMappings(ctx context.Context, tenant, table string, tableID, generation, retentionSeconds uint64) error {
+	if retentionSeconds == 0 {
+		return errors.New("a positive retention interval is required")
+	}
+	return c.mappingDecision(ctx, tenant, table, tableID, generation, fmt.Sprintf("'acknowledged' RETAIN %d", retentionSeconds))
+}
+
+// CollectTenantMappings removes at most one page. Re-read status after every
+// request, including after timeouts, before deciding whether to collect more.
+func (c *AntflyClient) CollectTenantMappings(ctx context.Context, tenant, table string, tableID, generation uint64) error {
+	return c.mappingDecision(ctx, tenant, table, tableID, generation, "'collect'")
+}
+
+func (c *AntflyClient) mappingDecision(ctx context.Context, tenant, table string, tableID, generation uint64, action string) error {
+	req, err := rekeyRequest(tenant, table)
+	if err != nil {
+		return err
+	}
+	if tableID == 0 || generation == 0 {
+		return errors.New("mapping decisions require a table and generation")
+	}
+	req.Statement = fmt.Sprintf(`ALTER TENANT $1 SET MIGRATION ON "%s" = %s AT %d IF GENERATION %d`, table, action, tableID, generation)
+	return c.commitTenantMigration(ctx, req)
+}
+
 // SetTenantMigration starts or resumes a job using a separately authorized
 // worker. For cancellation pass "canceled" and an empty worker. An uncertain
 // result must be reconciled by reading the generation before retrying.
@@ -392,6 +477,10 @@ func (c *AntflyClient) SetTenantMigration(ctx context.Context, tenant, table, st
 		req.Statement += " USING '" + worker + "'"
 	}
 	req.Statement += fmt.Sprintf(" IF GENERATION %d", expected)
+	return c.commitTenantMigration(ctx, req)
+}
+
+func (c *AntflyClient) commitTenantMigration(ctx context.Context, req SQLRequest) error {
 	response, err := c.ExecuteSQL(ctx, req)
 	if err != nil {
 		return err

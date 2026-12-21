@@ -2638,7 +2638,61 @@ def test_tenant_exclusive_sql(tenant_cluster):
     assert sql("SELECT label FROM native_rows")["rows"] == [["visible"]]
 
 
-@pytest.mark.parametrize("tenant_cluster", [_quepaxa_case("quepaxa")], indirect=True)
+def _replace_migration_voter(c, query, parameters, expected):
+    """Observe the committed checkpoint on another ingress with a voter down."""
+    if c.backend == "raft":
+        leader = c.metadata_stable_leader_id(timeout_s=30)
+        assert leader
+        index = leader - 1
+    else:
+        # QuePaxa has no elected Raft leader. Remove the first catalog
+        # voter and require a fresh read through a second data process.
+        index = 0
+    _stop(c, True, index)
+    try:
+        if c.backend == "raft":
+            successor = c.metadata_leader_id(timeout_s=45)
+            assert successor and successor != leader
+            endpoint = c.metadata_admin_urls[successor - 1] + ANTFLY_PUBLIC_API_ROOT
+        else:
+            endpoint = c.data_api_urls[1]
+
+        def restored():
+            try:
+                response = requests.post(
+                    endpoint + "/sql",
+                    auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                    json={"statement": query, "parameters": list(parameters)},
+                    timeout=10,
+                )
+            except requests.RequestException:
+                return False
+            if response.status_code == 503:
+                return False
+            assert response.ok, response.text[:250]
+            value = json.loads(response.json()["rows"][0][0])
+            for field in (
+                "table_id",
+                "generation",
+                "phase",
+                "rows_moved",
+                "mapping_bytes",
+                "blocked_reason",
+            ):
+                assert value[field] == expected[field], value
+            return True
+
+        assert wait_until(restored, timeout_s=50)
+    finally:
+        c.restart_crashed_node(metadata=True, index=index)
+    if c.backend == "raft":
+        assert c.metadata_stable_leader_id(timeout_s=45)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
 def test_tenant_document_rekey(tenant_cluster):
     """Revocation fences the next data page. Resume retains the committed prefix."""
     c = tenant_cluster
@@ -2718,6 +2772,10 @@ def test_tenant_document_rekey(tenant_cluster):
     ), repr(state())
     moved = int(state()["rows_moved"])
     assert 0 < moved < 6
+    _replace_migration_voter(
+        c, "SHOW TENANT $1 MIGRATION ON tenant_docs", ("t0",), state()
+    )
+    assert int(state()["rows_moved"]) == moved
     assert len(sql("SELECT label FROM tenant_docs")["rows"]) == 7
     _placement_sql(
         base,
@@ -2742,9 +2800,79 @@ def test_tenant_document_rekey(tenant_cluster):
     assert rows[0][0] == taken
     assert len({r[0] for r in rows}) == 7
     assert all(r[0].startswith("t/dDA/") and len(r[0]) <= 1024 for r in rows)
+    before = state()
+    assert int(before["mapping_count"]) == 6 and int(before["mapping_bytes"]) > 800
+    table = int(before["table_id"])
+    generation = int(before["generation"])
+
+    def export(after, expected=200, tenant="t0"):
+        return _placement_sql(
+            base,
+            f"SHOW TENANT $1 MIGRATION ON tenant_docs MAPPINGS $2 AT {table} IF GENERATION {generation}",
+            (tenant, after),
+            expected,
+        )
+
+    def maintain(action, gen, code=200, physical=table):
+        _placement_sql(
+            base,
+            f"ALTER TENANT $1 SET MIGRATION ON tenant_docs = {action} AT {physical} IF GENERATION {gen}",
+            expected=code,
+        )
+
+    first = export("")
+    assert first["next"] and len(first["mappings"]) == 1
+    assert export("") == first
+    export(first["next"], 409, "t1")
+    export(first["next"][:-1] + "!", 400)
+    found = {}
+    charged = 0
+    page = first
+    while page["next"]:
+        for pair in page["mappings"]:
+            assert pair["old"] not in found
+            found[pair["old"]] = pair["new"]
+        charged += int(page["page_bytes"])
+        page = export(page["next"])
+    assert not page["mappings"]
+    assert found == {
+        old: key
+        for key, label in rows
+        for old, value in data.items()
+        if old != taken and value["label"] == label
+    }
+    assert charged == int(before["mapping_bytes"])
+    ack = "'acknowledged' RETAIN 2"
+    maintain("'collect'", generation, 409)
+    maintain(ack, generation, 409, table + 1)
+    maintain(ack, generation)
+    export(first["next"], 409)
+    maintain(ack, generation, 409)
+    gen = generation + 1
+    maintain("'collect'", gen, 409)
+    current = state()
+    assert int(current["retain_until_ms"]) - int(current["acknowledged_at_ms"]) == 2000
+    time.sleep(2.05)
+    for left in reversed(range(6)):
+        maintain("'collect'", gen)
+        maintain("'collect'", gen, 409)
+        gen += 1
+        after = state()
+        assert int(after["mapping_count"]) == left
+        assert int(after["mappings_removed"]) == 6 - left
+        assert int(after["mapping_bytes"]) < int(current["mapping_bytes"])
+        current = after
+    assert int(current["mapping_bytes"]) == 0 and current["phase"] == "ready"
+    maintain("'collect'", gen, 409)
+    for old in found:
+        assert _placement_sql(base, lookup, ("t0", old))["new_id"] is None
+    assert sql("SELECT _id,label FROM tenant_docs ORDER BY label")["rows"] == rows
     c.assert_processes_alive()
 
 
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
 def test_tenant_online_rekey(tenant_cluster):
     """Convert an existing SQL primary key without dropping uniqueness or tenant isolation."""
     c = tenant_cluster
@@ -2753,9 +2881,12 @@ def test_tenant_online_rekey(tenant_cluster):
         _create_cluster_table_when_admitted(
             c, admin, "tenant_grants", {"num_shards": 1}
         )
-        leader = c.metadata_stable_leader_id(timeout_s=30)
-        assert leader
-        endpoint = c.metadata_admin_urls[leader - 1] + ANTFLY_PUBLIC_API_ROOT
+        if c.backend == "quepaxa":
+            endpoint = c.data_api_urls[0]
+        else:
+            leader = c.metadata_stable_leader_id(timeout_s=30)
+            assert leader
+            endpoint = c.metadata_admin_urls[leader - 1] + ANTFLY_PUBLIC_API_ROOT
 
         def ddl(statement):
             response = admin.post(
@@ -2819,6 +2950,7 @@ def test_tenant_online_rekey(tenant_cluster):
     assert wait_until(
         lambda: state()["blocked_reason"] == "authorization", timeout_s=25
     ), state()
+    _replace_migration_voter(c, status, ("t0",), state())
     change("canceled", 1)
     assert state()["phase"] == "canceled"
     grant(rekey=True)

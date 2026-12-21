@@ -417,11 +417,22 @@ pub const TenantPlacement = struct {
     tenant: ast.Value,
     migration: ?[]const u8 = null,
     lookup_key: bool = false,
+    mappings: bool = false,
+    physical_id: ?u64 = null,
+    retention_seconds: ?u64 = null,
     writer_check: bool = false,
     worker: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     expected: ?u64 = null,
 };
+
+fn tenantNumber(p: *Parser) Error!u64 {
+    if (!p.peek(.number)) return error.InvalidSqlSyntax;
+    const digits = p.tokens[p.pos].text;
+    for (digits) |d| if (!std.ascii.isDigit(d)) return error.InvalidSqlSyntax;
+    p.pos += 1;
+    return std.fmt.parseInt(u64, digits, 10) catch return error.InvalidSqlSyntax;
+}
 
 pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlacement {
     var words = std.mem.tokenizeAny(u8, sql, " \t\r\n");
@@ -431,7 +442,7 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
     if (sql.len > 4096) return error.SqlLimitExceeded;
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    const lexed = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, 16, null) catch return error.InvalidSqlSyntax;
+    const lexed = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, 20, null) catch return error.InvalidSqlSyntax;
     const tokens = switch (lexed) {
         .tokens => |list| list.items,
         .diagnostic => return error.InvalidSqlSyntax,
@@ -453,9 +464,12 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
     if (p.ddlWord("MIGRATION")) {
         if (!p.ddlWord("ON")) return error.InvalidSqlSyntax;
         result.migration = try p.identifier();
-        if (!alter and p.ddlWord("KEY")) {
+        if (!alter and (p.ddlWord("KEY") or blk: {
+            result.mappings = p.ddlWord("MAPPINGS");
+            break :blk result.mappings;
+        })) {
             if (result.tenant != .parameter or !p.peek(.placeholder) or (try p.value()).parameter != 2) return error.InvalidSqlSyntax;
-            result.lookup_key = true;
+            result.lookup_key = !result.mappings;
         }
     } else if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
     if (alter) {
@@ -466,13 +480,23 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
             if (!p.peek(.string)) return error.InvalidSqlSyntax;
             result.worker = (try p.value()).string;
         }
-        if (p.ddlWord("IF")) {
-            if (!p.ddlWord("GENERATION") or !p.peek(.number)) return error.InvalidSqlSyntax;
-            const digits = p.tokens[p.pos].text;
-            for (digits) |d| if (!std.ascii.isDigit(d)) return error.InvalidSqlSyntax;
-            result.expected = std.fmt.parseInt(u64, digits, 10) catch return error.InvalidSqlSyntax;
-            p.pos += 1;
-        }
+    }
+    const ack = alter and result.migration != null and std.mem.eql(u8, result.mode.?, "acknowledged");
+    if (ack) {
+        if (!p.ddlWord("RETAIN")) return error.InvalidSqlSyntax;
+        result.retention_seconds = try tenantNumber(&p);
+        if (result.retention_seconds.? == 0) return error.InvalidSqlSyntax;
+    }
+    const lifecycle = ack or result.mappings or (alter and result.migration != null and std.mem.eql(u8, result.mode.?, "collect"));
+    if (lifecycle) {
+        if (result.worker != null or !p.ddlWord("AT")) return error.InvalidSqlSyntax;
+        result.physical_id = try tenantNumber(&p);
+    }
+    if ((alter or lifecycle) and p.ddlWord("IF")) {
+        if (!p.ddlWord("GENERATION")) return error.InvalidSqlSyntax;
+        result.expected = try tenantNumber(&p);
+    } else if (lifecycle) {
+        return error.InvalidSqlSyntax;
     }
     _ = p.take(.semicolon);
     if (p.pos != tokens.len) return error.InvalidSqlSyntax;
@@ -6321,6 +6345,12 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     try std.testing.expectEqualStrings("docs", migrate.migration.?);
     const lookup = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $2")).?;
     try std.testing.expect(lookup.lookup_key);
+    const page = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs MAPPINGS $2 AT 72 IF GENERATION 2;")).?;
+    try std.testing.expect(page.mappings and page.expected == 2 and page.physical_id == 72);
+    const ack = (try tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'acknowledged' RETAIN 3600 AT 72 IF GENERATION 2;")).?;
+    try std.testing.expectEqual(3600, ack.retention_seconds.?);
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'collect' AT 72"));
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'acknowledged' RETAIN 0 AT 72 IF GENERATION 1"));
     try std.testing.expect((try tenantPlacement(a, "SHOW TENANT WRITER ON docs")).?.writer_check);
     try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $1"));
     try std.testing.expectEqualStrings("basic:worker", migrate.worker.?);

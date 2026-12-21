@@ -161,6 +161,71 @@ func TestTenantPlacementSQL(t *testing.T) {
 	}
 }
 
+func TestTenantMappingLifecycle(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request SQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch request.Statement {
+		case `SHOW TENANT $1 MIGRATION ON "docs" MAPPINGS $2 AT 17 IF GENERATION 4`:
+			var cursor string
+			if len(request.Parameters) != 2 || json.Unmarshal(request.Parameters[1], &cursor) != nil {
+				t.Error("cursor must be bound")
+				return
+			}
+			page := TenantMappingPage{TableID: 17, Generation: 4, Mappings: []TenantIDTranslation{{Old: strings.Repeat("x", 4096), New: "t/YQ/new"}}, Next: "next", PageBytes: 4200}
+			switch cursor {
+			case "next":
+				page.Mappings = []TenantIDTranslation{}
+				page.Next = ""
+				page.PageBytes = 0
+			case "bad-id":
+				page.TableID++
+			case "bad-generation":
+				page.Generation++
+			case "bad-prefix":
+				page.Mappings[0].New = "t/Yg/new"
+			case "bad-progress":
+				page.Next = cursor
+			case "bad-duplicate":
+				page.Mappings = append(page.Mappings, page.Mappings[0])
+			}
+			wire, _ := json.Marshal(page)
+			raw, _ := json.Marshal(string(wire))
+			fmt.Fprintf(w, `{"command_tag":"SHOW","columns":[{"name":"migration","type":"string"}],"rows":[[%s]],"rows_affected":0}`, raw)
+		case `ALTER TENANT $1 SET MIGRATION ON "docs" = 'acknowledged' RETAIN 3600 AT 17 IF GENERATION 4`, `ALTER TENANT $1 SET MIGRATION ON "docs" = 'collect' AT 17 IF GENERATION 5`:
+			fmt.Fprint(w, `{"command_tag":"ALTER TENANT","mutation_outcome":"committed","columns":[],"rows":[],"rows_affected":0}`)
+		default:
+			t.Errorf("unexpected statement %q", request.Statement)
+		}
+	}))
+	defer server.Close()
+	client, err := NewAntflyClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx := t.Context()
+	for _, cursor := range []string{"", "next", "bad-id", "bad-generation", "bad-prefix", "bad-progress", "bad-duplicate"} {
+		page, err := client.ExportTenantMappings(ctx, "a", "docs", 17, 4, cursor)
+		if strings.HasPrefix(cursor, "bad") != (err != nil) || (cursor == "" && len(page.Mappings) != 1) {
+			t.Fatalf("%q: %v", cursor, err)
+		}
+	}
+	if err := client.AcknowledgeTenantMappings(ctx, "a", "docs", 17, 4, 3600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CollectTenantMappings(ctx, "a", "docs", 17, 5); err != nil {
+		t.Fatal(err)
+	}
+	if client.AcknowledgeTenantMappings(ctx, "a", "docs", 17, 4, 0) == nil || client.CollectTenantMappings(ctx, "a", "docs", 17, 0) == nil {
+		t.Fatal("invalid decision submitted")
+	}
+}
+
 func TestTenantRekeyMapping(t *testing.T) {
 	const old = "id' with spaces"
 	cases := []struct {

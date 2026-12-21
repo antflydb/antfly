@@ -170,6 +170,106 @@ fn activeWriter(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, ta
     return .{ .schema = snap.schema_version, .generation = snap.policy_generation, .epoch = snap.catalog_epoch, .logical_pk = logical_pk };
 }
 
+const max_mappings = 32;
+
+const MappingPage = struct {
+    ids: [max_mappings]S = undefined,
+    items: [max_mappings]managed.Mapping = undefined,
+    len: usize = 0,
+    bytes: u64 = 0,
+    next: S = "",
+};
+
+// Completed mappings are immutable. The ready ticket serializes all
+// changes to this range, including removal, independent of worker leases.
+fn mappingPage(a: A, catalog: Catalog, task: managed.Task, prefix: S, token: S) !MappingPage {
+    const lower = try std.fmt.allocPrint(a, "rm1/{d}/{s}", .{ task.root, prefix });
+    const upper = try a.dupe(u8, lower);
+    upper[upper.len - 1] = '0';
+    const tag = try std.fmt.allocPrint(a, "{d}:", .{task.generation});
+    var last: S = lower;
+    if (token.len != 0) {
+        if (!std.mem.startsWith(u8, token, tag)) return error.VersionConflict;
+        last = token[tag.len..];
+        if (last.len != lower.len + 64 or !std.mem.startsWith(u8, last, lower)) return error.InvalidSqlParameters;
+        for (last[lower.len..]) |digit| if (!std.ascii.isHex(digit) or std.ascii.isUpper(digit)) return error.InvalidSqlParameters;
+    }
+    try catalog.context.ensureActive();
+    const transfers = catalog.server.tenantProfile().?.placement.transfers;
+    const limit = if (transfers) |b| @min(max_mappings, b.page_rows) else max_mappings;
+    const source = catalog.server.table_reads orelse return error.ReadUnavailable;
+    const page = (try source.scan(a, catalog.name, last, upper, .{
+        .limit = limit,
+        .include_documents = true,
+        .inclusive_from = false,
+        .exclusive_to = true,
+        .execution_deadline_ns = catalog.context.deadline_ns,
+        .cancellation = catalog.context.cancellation,
+    }, .read_index)) orelse return error.ReadUnavailable;
+    var lines = std.mem.tokenizeScalar(u8, page.ndjson, '\n');
+    var out = MappingPage{};
+    while (lines.next()) |line| {
+        if (line.len > 32768 or out.len >= limit) return error.InvalidSqlBackendResponse;
+        const row = try std.json.parseFromSliceLeaky(struct { _id: S, old: S, new: S }, a, line, .{ .ignore_unknown_fields = true });
+        if (!std.mem.lessThan(u8, last, row._id) or !scope.Range.accepts(prefix, row.new) or
+            !std.mem.eql(u8, row._id, try managed.mappingKey(a, task.root, prefix, row.old))) return error.VersionConflict;
+        last = row._id;
+        out.ids[out.len] = last;
+        out.items[out.len] = .{ .old = row.old, .new = row.new };
+        out.bytes += last.len + (try std.json.Stringify.valueAlloc(a, out.items[out.len], .{})).len;
+        out.len += 1;
+    }
+    // A short page can be a shard boundary. Only an empty page is final.
+    if (out.len != 0) out.next = try std.mem.concat(a, u8, &.{ tag, last });
+    return out;
+}
+
+fn mappingLifecycle(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, command: local.sql_compiler.TenantPlacement, prefix: S, cursor: ?S, id: S, prior: local.api_table_read_source.LookupResponse, previous: managed.Task) !?S {
+    var task = previous;
+    if (command.physical_id != task.root or command.expected != task.generation or !task.mapped or task.writer_version != 1 or task.phase != .ready) return error.VersionConflict;
+    var r = task.retention orelse managed.Retention{ .bytes = if (task.rows == 0) 0 else null };
+    var tx = docs.Control{};
+    try tx.observe(a, id, prior);
+    if (command.mappings) {
+        if (r.removed != 0) return error.VersionConflict;
+        const page = try mappingPage(a, catalog, task, prefix, cursor orelse return error.InvalidSqlParameters);
+        try catalog.recheck(a, tx);
+        try authorize(catalog.server, identity);
+        return try std.json.Stringify.valueAlloc(a, .{
+            .table_id = try decimal(a, task.root),
+            .generation = try decimal(a, task.generation),
+            .mappings = page.items[0..page.len],
+            .page_bytes = try decimal(a, page.bytes),
+            .next = page.next,
+        }, .{});
+    }
+    const now: u64 = @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
+    if (command.retention_seconds) |seconds| {
+        if (r.acknowledged_at_ms != 0 or task.rows == 0) return error.VersionConflict;
+        const duration = std.math.mul(u64, seconds, 1000) catch return error.InvalidSqlParameters;
+        r.acknowledged_at_ms = now;
+        r.retain_until_ms = std.math.add(u64, now, duration) catch return error.InvalidSqlParameters;
+    } else {
+        if (!std.mem.eql(u8, command.mode orelse return error.InvalidSqlParameters, "collect")) return error.InvalidSqlParameters;
+        if (r.acknowledged_at_ms == 0 or now < r.retain_until_ms or r.removed == task.rows) return error.VersionConflict;
+        const page = try mappingPage(a, catalog, task, prefix, "");
+        if (page.len == 0 or page.len > task.rows - r.removed) return error.VersionConflict;
+        r.removed += page.len;
+        if (r.bytes) |bytes| {
+            if (page.bytes > bytes or (r.removed == task.rows) != (page.bytes == bytes)) return error.VersionConflict;
+            r.bytes = bytes - page.bytes;
+        } else if (r.removed == task.rows) r.bytes = 0;
+        tx.deletes = try a.dupe(S, page.ids[0..page.len]);
+    }
+    task.retention = r;
+    task.generation = std.math.add(u64, task.generation, 1) catch return error.VersionConflict;
+    // Retain the ready marker for prefix routing, even after the last page.
+    try task.persist(a, &tx, id);
+    try authorize(catalog.server, identity);
+    try tx.commitControl(a, catalog.server, catalog.context, catalog.name);
+    return null;
+}
+
 fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, command: local.sql_compiler.TenantPlacement, prefix: S, old: ?S) !?S {
     const name = @import("tenant_policy.zig").identifier(.{ .string = command.migration.? }) catch return error.InvalidSqlParameters;
     const domain = local.system_catalog_domain;
@@ -186,7 +286,8 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
         try authorize(catalog.server, identity);
         return try std.json.Stringify.valueAlloc(a, .{ .table_id = try decimal(a, table.table_id), .writer_version = @as(u8, 1), .policy_generation = try decimal(a, live.generation), .catalog_epoch = try decimal(a, live.epoch), .logical_primary_key = live.logical_pk }, .{});
     }
-    if (old) |key| {
+    if (command.lookup_key) {
+        const key = old orelse return error.InvalidSqlParameters;
         if (!entry.online_rekey and !entry.tenant_keys) return error.Forbidden;
         const location = try managed.mappingKey(a, table.table_id, prefix, key);
         const found = try catalog.read(a, location);
@@ -199,14 +300,17 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
         try authorize(catalog.server, identity);
         return try std.json.Stringify.valueAlloc(a, .{ .table_id = try decimal(a, table.table_id), .new_id = new }, .{});
     }
-    if (!entry.online_rekey) return error.Forbidden;
+    if (!entry.online_rekey and (!entry.tenant_keys or (command.mode != null and command.physical_id == null))) return error.Forbidden;
     const id = try managed.ticketKey(a, true, table.table_id, prefix);
     const prior = try catalog.read(a, id);
     const previous = if (prior) |r| try managed.parse(a, r) else null;
     if (previous) |p| if (!p.migration or p.root != table.table_id or p.target != table.table_id or !std.mem.eql(u8, p.source, name)) return error.VersionConflict;
+    if (command.physical_id != null) return mappingLifecycle(a, catalog, identity, command, prefix, old, id, prior orelse return error.VersionConflict, previous orelse return error.VersionConflict);
     const generation = if (previous) |p| p.generation else 0;
     if (command.expected) |expected| if (expected != generation) return error.VersionConflict;
     const goal = command.mode orelse {
+        const retained = if (previous) |p| p.retention orelse managed.Retention{} else managed.Retention{};
+        const count = if (previous) |p| if (p.mapped) p.rows - retained.removed else 0 else 0;
         try authorize(catalog.server, identity);
         return try std.json.Stringify.valueAlloc(a, .{
             .table_id = try decimal(a, table.table_id),
@@ -218,6 +322,11 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
             .rows_scanned = try decimal(a, if (previous) |p| p.scanned else 0),
             .legacy_rows = try decimal(a, if (previous) |p| p.legacy else 0),
             .logical_primary_key = if (previous) |p| p.logical_pk else false,
+            .mapping_count = try decimal(a, count),
+            .mapping_bytes = if (count == 0) @as(?S, "0") else if (retained.bytes) |v| try decimal(a, v) else null,
+            .acknowledged_at_ms = try decimal(a, retained.acknowledged_at_ms),
+            .retain_until_ms = try decimal(a, retained.retain_until_ms),
+            .mappings_removed = try decimal(a, retained.removed),
             .id_mapping = if (previous) |p| p.mapped else false,
             .writer_version = if (previous) |p| p.writer_version else 0,
         }, .{});
@@ -309,7 +418,7 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
         return migration(a, .{ .server = server, .context = context, .name = "" }, identity, command, "", null);
     }
     const tenant = switch (command.tenant) {
-        .parameter => if (params.len == @as(usize, if (command.lookup_key) 2 else 1) and params[0] == .string) params[0].string else return error.InvalidSqlParameters,
+        .parameter => if (params.len == @as(usize, if (command.lookup_key or command.mappings) 2 else 1) and params[0] == .string) params[0].string else return error.InvalidSqlParameters,
         .string => |id| if (params.len == 0) id else return error.InvalidSqlParameters,
         else => return error.InvalidSqlParameters,
     };
@@ -318,7 +427,7 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
     const table = try grants.controlTable(a, server, context, profile.grants_table_id orelse return error.Forbidden);
     const catalog = Catalog{ .server = server, .context = context, .name = table };
     var tx = docs.Control{};
-    if (command.migration != null) return migration(a, catalog, identity, command, prefix, if (command.lookup_key) if (params[1] == .string) params[1].string else return error.InvalidSqlParameters else null);
+    if (command.migration != null) return migration(a, catalog, identity, command, prefix, if (command.lookup_key or command.mappings) if (params[1] == .string) params[1].string else return error.InvalidSqlParameters else null);
     const mode = if (command.mode) |name| try Mode.parse(name) else null;
     var buffer: [8]Pair = undefined;
     var count: usize = 0;

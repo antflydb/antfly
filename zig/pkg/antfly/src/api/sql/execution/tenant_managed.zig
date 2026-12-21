@@ -31,7 +31,17 @@ const eq = std.mem.eql;
 pub const Phase = enum { queued, inspecting, checked, copying, validating, ready, canceled };
 pub const Reason = enum { none, authorization, capacity, conflict, unavailable, schema, incompatible };
 pub const Stage = enum { none, admission, binding, privilege, grant, policy, schema, scan, rewrite, checkpoint, prepare, publish, replica };
+/// Bytes are logical control keys plus canonical JSON, excluding engine overhead.
+/// A null byte count denotes a ticket that moved rows before accounting existed.
+pub const Retention = struct {
+    bytes: ?u64 = null,
+    acknowledged_at_ms: u64 = 0,
+    retain_until_ms: u64 = 0,
+    removed: u64 = 0,
+};
+
 pub const Task = struct {
+    retention: ?Retention = null,
     stage: Stage = .none,
     root: u64,
     target: u64,
@@ -64,8 +74,13 @@ pub const Task = struct {
         return self.phase != .checked and self.phase != .ready and self.phase != .canceled;
     }
 
+    pub fn persist(self: Task, a: A, tx: *docs.Control, id: S) !void {
+        // Keep ordinary job records readable by earlier workers.
+        try tx.writes.append(a, .{ .key = id, .value = try std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = false }) });
+    }
+
     pub fn store(self: Task, a: A, tx: *docs.Control, id: S, enqueue: bool) !void {
-        try tx.put(a, id, self);
+        try self.persist(a, tx, id);
         if (enqueue or !self.active()) {
             const marker = try std.fmt.allocPrint(a, "jq/{s}", .{id});
             if (self.active()) try tx.put(a, marker, .{ .pending = true }) else tx.deletes = try std.mem.concat(a, S, &.{ tx.deletes, &.{marker} });
@@ -117,6 +132,10 @@ pub fn parse(a: A, row: Row) !Task {
     if (row.json.len > 16384) return error.SqlProgramLimitExceeded;
     const task = try std.json.parseFromSliceLeaky(Task, a, row.json, .{});
     if (task.root == 0 or task.target == 0 or task.generation == 0 or task.worker.len > 256 or task.source.len > 63 or task.after.len > 4096) return error.InvalidConfig;
+    if (task.retention) |r| {
+        if (!task.mapped or r.removed > task.rows or (r.acknowledged_at_ms == 0 and (r.retain_until_ms != 0 or r.removed != 0)) or
+            (r.acknowledged_at_ms != 0 and (task.phase != .ready or r.retain_until_ms <= r.acknowledged_at_ms))) return error.InvalidConfig;
+    }
     return task;
 }
 
@@ -191,7 +210,7 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
             original.reason = reason;
             var tx = docs.Control{};
             try tx.observe(a, id, row);
-            try tx.put(a, id, original);
+            try original.persist(a, &tx, id);
             try tx.commitControl(a, server, ctx, control);
         }
         return;
