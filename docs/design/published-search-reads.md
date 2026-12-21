@@ -355,6 +355,67 @@ its batch. This spans pressure relief, which can temporarily drop the
 backend mutex after bulk ingest has inspected the mutable WAL range.
 The metadata still commits through the same atomic durable path.
 
+#### Foreground publication and maintenance isolation
+
+Raft and QuePaxa share the LSM owner. Consensus orders mutations. The
+storage owner admits the prepared successor against shared resident
+capacity before appending its WAL record. Reconcile the same charge on
+publication or failure. A post-append error still follows the existing
+durability and recovery rules. Never retry an ambiguous publication as
+an admission refusal.
+
+Each detached flush turn owns one contiguous WAL prefix within its I/O
+budget. Only the oldest indivisible generation can use the configured
+oversize exception. Retire debt in FIFO order, yield after progress and
+preserve unfinished work across turns. A strict denial must not create
+a self-resubmission loop. Primary and derived owners alternate priority.
+Within the catalog, alternate highest pressure with a rotating first
+choice. Skip unavailable owners without retaining catalog pointers.
+
+Implementation and qualification are tracked separately.
+
+- [x] Prove aggregate capacity cannot be spent twice by overlapping
+  writers and a failed WAL append returns the unpublished charge.
+- [x] Deny a flush turn, restore one generation of capacity and verify
+  exact visibility, charged bytes, eventual draining and no busy loop.
+- [x] Run 932, `zig build lsm-backend-test -Dstrip=true -j1`,
+  passed 646 cases with 24 skipped and no leaks. The FD link check
+  also passed. The parked worker test rejects 16 ordered attempts
+  before WAL append, then admits one retry. A second test forces
+  segment rollover and delegates the checkpoint to a maintenance
+  waker. The split test verifies both halves while the worker budget
+  is exhausted. Both split paths use the existing complete checkpoint cut.
+- [x] Run 935 passed 11 aggregate cases on `b6bc0451ba` including
+  projected WAL rollover at the current segment cap with both detached
+  and externally scheduled maintenance.
+- [x] Run 936e passed all 67 steps of
+  `zig build antfly-storage-db-test -Dstrip=true -j1 -- --allow-empty-test-filter --test-filter "lsm maintenance" --test-filter "foreign key validation"`.
+  Five maintenance tests ran, including shutdown during capture,
+  busy-index fallback and alternating simultaneous primary and text
+  cleanup. The dense LSM cleanup case skipped. Run 936c exposed a stale
+  shutdown assertion watching the logical lock instead of the physical
+  lock used by maintenance. The updated assertion requires cancellation
+  to finish while the physical capture is still held.
+- [ ] Exercise equivalent cleanup fairness on a real dense LSM owner.
+- [ ] Requalify participant replacement. Run 926 on build 923 passed
+  30/31 integration cases. The seed retried after a topology change.
+  Three owner logs contained a retired abort and a retired commit.
+  The test discarded abort records but counted both retirements.
+  The corrected predicate passed the three original logs and synthetic
+  cases including an orphan retirement and a contradictory decision.
+  Repeat the complete live local fault injection.
+- [ ] Reserve local headroom before WAL admission. Eliminate foreground
+  flush and compaction loops for worker-backed stores. Keep synchronous
+  durability for stores without a background owner.
+- [ ] Verify replay, flush and compaction progress with saturated
+  queues, idle owners, slow storage and delayed readers. Include owner
+  replacement, cancellation, shutdown and both consensus drivers.
+- [ ] Repeat the 600-rotation gate and compare public errors, internal
+  waits, writer progress, p99 by route, peak RSS and retirement.
+  Separate forced scans from stale-index fallback. Incremental temporal
+  coverage requires contiguous, versioned contributions for updates
+  and deletes. Otherwise scan the same pinned primary revision.
+
 #### Ordered shutdown and managed-host checks
 
 Shutdown owns the same driver mutex as a regular turn. Once closing

@@ -3534,6 +3534,7 @@ pub const DB = struct {
     entity_sink: ?promotion_runtime_mod.EntitySink = null,
     promotion_owner: ?promotion_runtime_mod.PromotionOwner = null,
     entity_sink_missing_policy: promotion_runtime_mod.MissingSinkPolicy = .wait,
+    lsm_maintenance_turn: std.atomic.Value(u32) = .init(0),
     source_pin_cleanup: @import("source_pin_cleanup_owner.zig").Owner = .{},
     ttl_cleanup_context: ?*TtlCleanupContext,
     ttl_runtime: ?*ttl_runtime_mod.TtlRuntime,
@@ -8316,7 +8317,7 @@ pub const DB = struct {
         const admission = self.core.snapshot_replay_admission;
         // Memory-backed native owners may have no filesystem lane. Use the
         // lock's native futex fallback for a cancellable wait in that case.
-        const io = self.backend_runtime.filesystemIo() orelse admission.lock.io orelse
+        const io = self.backend_runtime.filesystemIo() orelse admission.physical_lock.io orelse
             if (cancellation != null and builtin.os.tag != .freestanding)
                 std.Io.Threaded.global_single_threaded.io()
             else
@@ -8330,23 +8331,40 @@ pub const DB = struct {
     fn runLsmMaintenanceStepAdmitted(self: *DB, physical: *const snapshot_admission_mod.SnapshotAdmission.PhysicalMaintenanceLease) !bool {
         std.debug.assert(physical.admission == self.core.snapshot_replay_admission);
         if (self.source_pin_cleanup.takeTurn() and try self.runSourcePinCleanupStepWithAdmission(physical)) return true;
-        if (try self.core.index_manager.runLsmObsoleteReclaimDue()) return true;
-        const primary_reclaim_due = if (self.core.primary_store_owner.nextLsmMaintenanceWakeDelayNsBestEffort()) |delay_ns| delay_ns == 0 else false;
-        if (primary_reclaim_due) {
-            if (try self.core.primary_store_owner.runLsmMaintenanceStep()) return true;
-        }
+        if (try self.runStorageTurn(false)) return true;
+        self.core.primary_store_owner.refreshLsmMaintenanceDebtHint();
+        self.core.index_manager.refreshLsmMaintenanceDebtHint();
+        return self.runSourcePinCleanupStepWithAdmission(physical);
+    }
 
-        const primary_score = self.core.primary_store_owner.lsmMaintenanceScore();
-        const index_score = self.core.index_manager.lsmMaintenanceScore();
-        if (primary_score == 0 and index_score == 0) {
-            self.core.primary_store_owner.refreshLsmMaintenanceDebtHint();
-            self.core.index_manager.refreshLsmMaintenanceDebtHint();
-            return try self.runSourcePinCleanupStepWithAdmission(physical);
+    // Start with due secondary cleanup, then alternate primary turns
+    // with independent opportunities for ordinary index work and cleanup.
+    // No lane gets two attempts in a single scheduling turn.
+    fn runStorageTurn(self: *DB, comptime best_effort: bool) !bool {
+        const primary = &self.core.primary_store_owner;
+        const indexes = self.core.index_manager;
+        const Lane = enum { primary, cleanup, index };
+        const order = [4][3]Lane{
+            .{ .cleanup, .primary, .index },
+            .{ .primary, .index, .cleanup },
+            .{ .index, .primary, .cleanup },
+            .{ .primary, .cleanup, .index },
+        };
+        const turn = self.lsm_maintenance_turn.fetchAdd(1, .monotonic) % order.len;
+        for (order[turn]) |lane| {
+            const progress = switch (lane) {
+                .cleanup => if (best_effort) try indexes.runLsmObsoleteReclaimDueBestEffort() else try indexes.runLsmObsoleteReclaimDue(),
+                .index => if (best_effort) try indexes.runLsmMaintenanceStepBestEffort() else try indexes.runLsmMaintenanceStep(),
+                .primary => if (best_effort)
+                    try primary.runReadyLsmMaintenanceStepBestEffort()
+                else if (primary.nextLsmMaintenanceWakeDelayNsBestEffort() == @as(?u64, 0) or primary.lsmMaintenanceScore() > 0)
+                    try primary.runLsmMaintenanceStep()
+                else
+                    false,
+            };
+            if (progress) return true;
         }
-        if (primary_score >= index_score) {
-            return try self.core.primary_store_owner.runLsmMaintenanceStep();
-        }
-        return try self.core.index_manager.runLsmMaintenanceStep();
+        return false;
     }
 
     pub fn runLsmMaintenanceStepBestEffort(self: *DB) !bool {
@@ -8372,9 +8390,7 @@ pub const DB = struct {
         // The raw LSM runner preserves committed keys and values. Its read
         // views retain the versions and files they reference. Text segments,
         // dense topology and document mappings publish outside these steps.
-        if (try self.core.index_manager.runLsmObsoleteReclaimDueBestEffort()) return true;
-        if (try primary.runReadyLsmMaintenanceStepBestEffort()) return true;
-        if (try self.core.index_manager.runLsmMaintenanceStepBestEffort()) return true;
+        if (try self.runStorageTurn(true)) return true;
         return try self.runSourcePinCleanupStepWithAdmission(&physical);
     }
 
@@ -8510,9 +8526,9 @@ pub const DB = struct {
             return err;
         };
         const deadline = monotonicTimeNs() + 5 * std.time.ns_per_s;
-        while (admission.lock.shared_waiters.load(.acquire) == 0 and monotonicTimeNs() < deadline)
+        while (admission.physical_lock.shared_waiters.load(.acquire) == 0 and monotonicTimeNs() < deadline)
             std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-        const queued = admission.lock.shared_waiters.load(.acquire) != 0;
+        const queued = admission.physical_lock.shared_waiters.load(.acquire) != 0;
         manager.physical_maintenance_stopping.store(true, .release);
         while (!worker.done.load(.acquire) and monotonicTimeNs() < deadline)
             std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -8888,6 +8904,27 @@ pub const DB = struct {
         try std.testing.expectEqual(@as(u64, 1), index_backend.snapshotMaintenanceStats().obsolete_paths);
         const index_bytes = try index_backend.storage.?.readFileAlloc(alloc, index_obsolete_path, 1024);
         alloc.free(index_bytes);
+
+        // Both owners stay ready. The first general turn must service
+        // secondary cleanup, then primary must progress even if more
+        // secondary files have become eligible in the meantime.
+        for ([_]*lsm_backend_mod.Backend{ primary_backend, index_backend }, 0..) |owner, turn| {
+            const root = owner.root_dir orelse return error.TestUnexpectedResult;
+            const path_name = try lsm_backend_mod.repository.runPath(alloc, root, 777_777);
+            defer alloc.free(path_name);
+            try lsm_backend_mod.repository.writeFileAbsoluteWithStorage(owner.storage.?, path_name, "retired");
+            {
+                const locked = lsm_backend_mod.runtime.lockBackend(lsm_backend_mod.Backend, owner);
+                defer lsm_backend_mod.runtime.unlockBackend(lsm_backend_mod.Backend, owner, locked);
+                try owner.queueObsoleteFilePath(try alloc.dupe(u8, path_name));
+                owner.manifest_dirty = false;
+            }
+            try expectObsoletePathsReclaimable(primary_backend, 1);
+            try expectObsoletePathsReclaimable(index_backend, 1);
+            try std.testing.expect(try db.runLsmMaintenanceStepBestEffort());
+            try std.testing.expectEqual(@as(u64, if (turn == 0) 1 else 0), primary_backend.snapshotMaintenanceStats().obsolete_paths);
+            try std.testing.expectEqual(@as(u64, if (turn == 0) 0 else 1), index_backend.snapshotMaintenanceStats().obsolete_paths);
+        }
     }
 
     fn drainStandaloneGraphEndpointCleanup(self: *DB) !bool {

@@ -1628,6 +1628,8 @@ pub const IndexManager = struct {
     test_resolver_query_proof_builds: usize = 0,
     test_resolver_reservation_visits: usize = 0,
     catalog_mutex: apply_rw_lock_mod.ApplyRwLock = .{},
+    maintenance_cursor: std.atomic.Value(usize) = .init(0),
+    reclaim_cursor: std.atomic.Value(usize) = .init(0),
     cohort_mutex: std.atomic.Mutex = .unlocked,
     next_vector_group: u64 = 1,
     text_cut_sweep: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -12099,18 +12101,27 @@ pub const IndexManager = struct {
     }
 
     fn runLsmObsoleteReclaimDueUnlocked(self: *IndexManager, comptime best_effort: bool) !bool {
-        for (self.text_indexes.items) |*entry| {
-            if (best_effort) {
-                if (try entry.persistent.runLsmMaintenanceStepBestEffort(true)) return true;
-            } else if (entry.persistent.nextLsmMaintenanceWakeDelayNsBestEffort() == @as(?u64, 0)) {
-                if (try entry.persistent.runLsmMaintenanceStep()) return true;
-            }
-        }
-        for (self.dense_indexes.items) |*entry| {
-            if (best_effort) {
-                if (try entry.index.runLsmMaintenanceStepBestEffort(true)) return true;
-            } else if (entry.index.nextLsmMaintenanceWakeDelayNsBestEffort() == @as(?u64, 0)) {
-                if (try entry.index.runLsmMaintenanceStep()) return true;
+        const texts = self.text_indexes.items;
+        const dense = self.dense_indexes.items;
+        const n = texts.len + dense.len;
+        if (n == 0) return false;
+        const first = self.reclaim_cursor.fetchAdd(1, .monotonic) % n;
+        for (0..n) |offset| {
+            const i = (first + offset) % n;
+            if (i < texts.len) {
+                const entry = &texts[i];
+                if (best_effort) {
+                    if (try entry.persistent.runLsmMaintenanceStepBestEffort(true)) return true;
+                } else if (entry.persistent.nextLsmMaintenanceWakeDelayNsBestEffort() == @as(?u64, 0)) {
+                    if (try entry.persistent.runLsmMaintenanceStep()) return true;
+                }
+            } else {
+                const entry = &dense[i - texts.len];
+                if (best_effort) {
+                    if (try entry.index.runLsmMaintenanceStepBestEffort(true)) return true;
+                } else if (entry.index.nextLsmMaintenanceWakeDelayNsBestEffort() == @as(?u64, 0)) {
+                    if (try entry.index.runLsmMaintenanceStep()) return true;
+                }
             }
         }
         return false;
@@ -12132,66 +12143,53 @@ pub const IndexManager = struct {
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
 
-        var best_kind: enum { none, text, dense } = .none;
-        var best_index: usize = 0;
-        var best_score: u64 = 0;
-
-        for (self.text_indexes.items, 0..) |*entry, i| {
-            const score = entry.persistent.lsmMaintenanceScore();
-            if (score > best_score) {
-                best_score = score;
-                best_kind = .text;
-                best_index = i;
-            }
-        }
-        for (self.dense_indexes.items, 0..) |*entry, i| {
-            const score = entry.index.lsmMaintenanceScore();
-            if (score > best_score) {
-                best_score = score;
-                best_kind = .dense;
-                best_index = i;
-            }
-        }
-
-        if (best_score == 0) return false;
-        return switch (best_kind) {
-            .none => false,
-            .text => try self.text_indexes.items[best_index].persistent.runLsmMaintenanceStep(),
-            .dense => try self.dense_indexes.items[best_index].index.runLsmMaintenanceStep(),
-        };
+        return self.runIndexMaintenanceTurn(false);
     }
 
     pub fn runLsmMaintenanceStepBestEffort(self: *IndexManager) !bool {
         if (!self.catalog_mutex.tryLockShared()) return false;
         defer self.catalog_mutex.unlockShared();
+        return self.runIndexMaintenanceTurn(true);
+    }
 
-        var best_kind: enum { none, text, dense } = .none;
-        var best_index: usize = 0;
-        var best_score: u64 = 0;
-
-        for (self.text_indexes.items, 0..) |*entry, i| {
-            const score = entry.persistent.readyLsmMaintenanceScoreBestEffort(false);
-            if (score > best_score) {
-                best_score = score;
-                best_kind = .text;
-                best_index = i;
+    // Alternate a pressure-selected turn with a rotating first choice.
+    // A busy or budget-denied owner cannot veto every other ready index.
+    // Only ordinals survive catalog changes, never borrowed entry pointers.
+    fn runIndexMaintenanceTurn(self: *IndexManager, comptime best_effort: bool) !bool {
+        const texts = self.text_indexes.items;
+        const dense = self.dense_indexes.items;
+        const n = texts.len + dense.len;
+        if (n == 0) return false;
+        const turn = self.maintenance_cursor.fetchAdd(1, .monotonic);
+        const start = (turn / 2) % n;
+        var winner: ?usize = null;
+        var highest: u64 = 0;
+        for (0..n) |offset| {
+            const i = (start + offset) % n;
+            const score = if (i < texts.len)
+                (if (best_effort) texts[i].persistent.readyLsmMaintenanceScoreBestEffort(false) else texts[i].persistent.lsmMaintenanceScore())
+            else
+                (if (best_effort) dense[i - texts.len].index.readyLsmMaintenanceScoreBestEffort() else dense[i - texts.len].index.lsmMaintenanceScore());
+            if (score > highest) {
+                highest = score;
+                winner = i;
+                if (turn % 2 != 0) break;
             }
         }
-        for (self.dense_indexes.items, 0..) |*entry, i| {
-            const score = entry.index.readyLsmMaintenanceScoreBestEffort();
-            if (score > best_score) {
-                best_score = score;
-                best_kind = .dense;
-                best_index = i;
+        const first = winner orelse return false;
+        for (0..n) |offset| {
+            const i = (first + offset) % n;
+            if (i < texts.len) {
+                const owner = &texts[i].persistent;
+                if (offset > 0 and (if (best_effort) owner.readyLsmMaintenanceScoreBestEffort(false) else owner.lsmMaintenanceScore()) == 0) continue;
+                if (try (if (best_effort) owner.runLsmMaintenanceStepBestEffort(false) else owner.runLsmMaintenanceStep())) return true;
+            } else {
+                const owner = dense[i - texts.len].index;
+                if (offset > 0 and (if (best_effort) owner.readyLsmMaintenanceScoreBestEffort() else owner.lsmMaintenanceScore()) == 0) continue;
+                if (try (if (best_effort) owner.runLsmMaintenanceStepBestEffort(false) else owner.runLsmMaintenanceStep())) return true;
             }
         }
-
-        if (best_score == 0) return false;
-        return switch (best_kind) {
-            .none => false,
-            .text => try self.text_indexes.items[best_index].persistent.runLsmMaintenanceStepBestEffort(false),
-            .dense => try self.dense_indexes.items[best_index].index.runLsmMaintenanceStepBestEffort(false),
-        };
+        return false;
     }
 
     pub fn runDenseLsmMaintenanceByName(self: *IndexManager, name: []const u8, max_steps: usize) !usize {
