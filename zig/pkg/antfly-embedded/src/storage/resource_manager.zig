@@ -1462,6 +1462,9 @@ pub const ResourceManager = struct {
     hbc_cache_benefit: [@typeInfo(HbcCacheClass).@"enum".field_names.len]HbcCacheBenefitState = @splat(HbcCacheBenefitState{}),
     pressure_change: PressureChange = .{},
     memory: MutableMemory,
+    // A deterministic owner can supply its awake clock before admitting
+    // work. Keep the origin of each quiet deadline and its checks identical.
+    quiet_window_io: ?std.Io = null,
     latency_sensitive_derived_replay_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     latency_sensitive_derived_replay_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     /// Permanent owner teardown. Optional physical staging can abandon its
@@ -1554,6 +1557,7 @@ pub const ResourceManager = struct {
     hybrid_query_snapshot: bool = false,
     dense_scoped_query_snapshot: bool = true,
     dense_query_snapshot_native_only: bool = false,
+    dense_replay_subtrees: bool = true,
     dense_configured_bulk_build: bool = false,
     dense_unified_fetch: bool = false,
     dense_exact_mapped: bool = true,
@@ -1643,6 +1647,7 @@ pub const ResourceManager = struct {
             .dense_append_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_APPEND_SNAPSHOT"),
             .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
             .dense_query_snapshot_native_only = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY"),
+            .dense_replay_subtrees = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES", true),
             .dense_configured_bulk_build = dense_perf.enabled("ANTFLY_EXPERIMENT_CONFIGURED_BULK_BUILD"),
             .dense_unified_fetch = dense_perf.enabled("ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH"),
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
@@ -2073,11 +2078,16 @@ pub const ResourceManager = struct {
         _ = self.latency_sensitive_derived_replay_sessions.fetchAdd(1, .release);
     }
 
+    fn quietWindowNowNs(self: *const ResourceManager) u64 {
+        if (self.quiet_window_io) |io| return platform_time.awakeNs(io);
+        return platform_time.monotonicNs();
+    }
+
     pub fn finishLatencySensitiveDerivedReplay(self: *ResourceManager) void {
         const previous = self.latency_sensitive_derived_replay_sessions.fetchSub(1, .acq_rel);
         std.debug.assert(previous > 0);
         if (previous == 1) {
-            const now_ns = platform_time.monotonicNs();
+            const now_ns = self.quietWindowNowNs();
             self.latency_sensitive_derived_replay_quiet_until_ns.store(
                 now_ns +| dense_replay_soft_compaction_quiet_ns,
                 .release,
@@ -2087,7 +2097,7 @@ pub const ResourceManager = struct {
 
     pub fn shouldDeferSoftCompactionForDerivedReplay(self: *const ResourceManager) bool {
         if (self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.latency_sensitive_derived_replay_quiet_until_ns.load(.acquire);
+        return self.quietWindowNowNs() < self.latency_sensitive_derived_replay_quiet_until_ns.load(.acquire);
     }
 
     fn replayQueryActive(self: *const ResourceManager) bool {
@@ -2116,7 +2126,7 @@ pub const ResourceManager = struct {
         std.debug.assert(previous > 0);
         if (previous == 1) {
             self.foreground_query_quiet_until_ns.store(
-                platform_time.monotonicNs() +| foreground_query_maintenance_quiet_ns,
+                self.quietWindowNowNs() +| foreground_query_maintenance_quiet_ns,
                 .release,
             );
         }
@@ -2131,7 +2141,7 @@ pub const ResourceManager = struct {
             std.debug.assert(previous > 0);
             if (previous == 1) {
                 manager.foreground_write_quiet_until_ns.store(
-                    platform_time.monotonicNs() +| foreground_write_maintenance_quiet_ns,
+                    manager.quietWindowNowNs() +| foreground_write_maintenance_quiet_ns,
                     .release,
                 );
             }
@@ -2279,7 +2289,7 @@ pub const ResourceManager = struct {
     pub fn maintenancePressure(self: *const ResourceManager) MaintenancePressure {
         if (self.storage_io.readPressure()) return .read_queue;
         if (self.foreground_query_sessions.load(.acquire) != 0) return .query;
-        if (platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire)) return .query_quiet;
+        if (self.quietWindowNowNs() < self.foreground_query_quiet_until_ns.load(.acquire)) return .query_quiet;
         if (self.shouldDeferPostingRefreshForForegroundWrites()) return .write;
         return .idle;
     }
@@ -2289,7 +2299,7 @@ pub const ResourceManager = struct {
     /// interval that a steady serving workload might never provide.
     pub fn shouldDeferPostingRefreshForForegroundWrites(self: *const ResourceManager) bool {
         if (self.foreground_write_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.foreground_write_quiet_until_ns.load(.acquire);
+        return self.quietWindowNowNs() < self.foreground_write_quiet_until_ns.load(.acquire);
     }
 
     /// Soft compaction builders call this at bounded work intervals. Each
@@ -6090,6 +6100,41 @@ test "foreground traffic defers optional maintenance through bounded quiet windo
     try std.testing.expect(manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
     manager.foreground_write_quiet_until_ns.store(0, .release);
     try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+}
+
+test "resource manager quiet deadlines follow the supplied awake clock" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Clock = struct {
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            const ns: *const u64 = @ptrCast(@alignCast(context.?));
+            return .fromNanoseconds(ns.*);
+        }
+    };
+    var now_ns: u64 = 1;
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.quiet_window_io = .{ .vtable = &vtable, .userdata = &now_ns };
+
+    manager.beginForegroundQuery();
+    manager.beginLatencySensitiveDerivedReplay();
+    var write = manager.beginForegroundWrite();
+    write.release();
+    manager.finishForegroundQuery();
+    manager.finishLatencySensitiveDerivedReplay();
+    now_ns = foreground_write_maintenance_quiet_ns;
+    try std.testing.expect(manager.shouldDeferPostingRefreshForForegroundWrites());
+    now_ns += 1;
+    try std.testing.expect(!manager.shouldDeferPostingRefreshForForegroundWrites());
+    try std.testing.expect(manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+    try std.testing.expectEqual(ResourceManager.MaintenancePressure.query_quiet, manager.maintenancePressure());
+    now_ns = 1 + foreground_query_maintenance_quiet_ns;
+    try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+    try std.testing.expect(manager.shouldDeferSoftCompactionForDerivedReplay());
+    now_ns = 1 + dense_replay_soft_compaction_quiet_ns;
+    try std.testing.expect(!manager.shouldDeferSoftCompactionForDerivedReplay());
 }
 
 test "resource manager background deferral follows slice policy" {

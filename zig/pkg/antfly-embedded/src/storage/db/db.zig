@@ -3311,7 +3311,8 @@ test "db corrupt table catalog open releases native reclaimers" {
     const options: OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false };
     var db = try DB.open(std.testing.allocator, directory.path(), options);
     const invalid: table_catalog_mod.Catalog = .{ .mode_initialized = true, .storage_mode = .document, .row_policy_phase = .active, .row_policy_generation = 1, .row_policy_catalog_epoch = 1 };
-    const encoded = invalid.encode();
+    var encoded = invalid.encode();
+    encoded[49] = 0;
     db.core.table_catalog = invalid;
     try db.core.store.put(table_catalog_mod.key, &encoded);
     db.close();
@@ -10029,31 +10030,52 @@ pub const DB = struct {
     /// marker commit atomically on every replica. Receipt publication is a
     /// separate owner-local completion after old leases drain; no metadata ACK
     /// is available until that completion is durable.
-    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !row_policy_bundle_mod.Receipt {
+    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
         var key_buf: [128]u8 = undefined;
         const key = try expected.key(&key_buf);
-        const bytes = self.core.store.get(self.alloc, key) catch return error.InvalidRowPolicyReceipt;
+        const bytes = self.core.store.get(self.alloc, key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
         defer self.alloc.free(bytes);
         const stored = try row_policy_bundle_mod.Receipt.decode(bytes);
-        var publication = expected;
-        publication.applied_term = stored.applied_term;
-        publication.applied_index = stored.applied_index;
-        if (stored.applied_index < expected.applied_index or !std.meta.eql(publication, stored)) return error.InvalidRowPolicyReceipt;
+        if (!stored.covers(expected)) return error.InvalidRowPolicyReceipt;
         return stored;
     }
 
-    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
-        const receipt = self.readRowPolicyReceiptLocked(expected) catch |err| switch (err) {
-            error.InvalidRowPolicyReceipt => null,
-            else => return err,
-        };
-        if (receipt) |stored| return stored;
-        const pending = (try self.pendingRowPolicyReceipt()) orelse return error.InvalidRowPolicyReceipt;
-        var publication = expected;
-        publication.applied_term = pending.applied_term;
-        publication.applied_index = pending.applied_index;
-        if (pending.applied_index < expected.applied_index or !std.meta.eql(pending, publication)) return error.RowPolicyCatalogChanged;
-        return null;
+    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt, replay_snapshot: @import("../../system_catalog/policies.zig").InstallSnapshot) !?row_policy_bundle_mod.Receipt {
+        if (try self.readRowPolicyReceiptLocked(expected)) |stored| return stored;
+        const pending = try self.pendingRowPolicyReceipt();
+        if (pending) |intent| if (intent.covers(expected)) return null;
+
+        // A lagging replica can apply a later phase without ever issuing a
+        // local ACK for the earlier one. After restart the Raft replay can
+        // start before that transition. Require evidence of the identical
+        // publication at a strictly later index and return no earlier ACK.
+        // Never advance the gate, replace the current intent or infer an
+        // authorization from the ordered high-water mark alone.
+        var next = expected;
+        var bundle = replay_snapshot;
+        while (true) {
+            next.phase = switch (next.phase) {
+                .pending_install => .serving_install,
+                .serving_install => .active,
+                .pending_disable => .serving_disable,
+                .serving_disable => .disabled,
+                .active, .disabled => break,
+            };
+            bundle.phase = next.phase;
+            const bytes = try std.json.Stringify.valueAlloc(self.alloc, bundle, .{});
+            defer self.alloc.free(bytes);
+            std.crypto.hash.sha2.Sha256.hash(bytes, &next.bundle_digest, .{});
+            if (pending) |intent| if (intent.applied_index > expected.applied_index and intent.covers(next)) return null;
+            if (try self.readRowPolicyReceiptLocked(next)) |prior| {
+                if (prior.applied_index <= expected.applied_index) return error.InvalidRowPolicyReceipt;
+                return null;
+            }
+        }
+        if (pending != null) return error.RowPolicyCatalogChanged;
+        return error.InvalidRowPolicyReceipt;
     }
 
     pub const pendingRowPolicyReceipt = local_mutation.pendingRowPolicyReceipt;
@@ -10269,7 +10291,7 @@ pub const DB = struct {
         };
         if (already_applied) {
             lockApply(self);
-            const already = self.readRowPolicyApplyResultLocked(expected_receipt) catch |err| {
+            const already = self.readRowPolicyApplyResultLocked(expected_receipt, header) catch |err| {
                 self.core.unlockApply();
                 return err;
             };
@@ -10286,7 +10308,7 @@ pub const DB = struct {
             .already_applied => true,
             .apply => false,
         }) {
-            const already = try self.readRowPolicyApplyResultLocked(expected_receipt);
+            const already = try self.readRowPolicyApplyResultLocked(expected_receipt, header);
             self.core.unlockApply();
             apply_held = false;
             if (replication_lsn) |lsn| try self.recordReplicationApplied(lsn);
@@ -10379,6 +10401,17 @@ pub const DB = struct {
         diagnostic_stage = "descriptor";
         const previous = self.core.table_catalog;
         const publication = installed.parsed.value;
+        if (previous.restore_policy_required) {
+            const staging = @import("restore_staging.zig");
+            const raw = try self.core.store.get(self.alloc, staging.key);
+            defer self.alloc.free(raw);
+            var restored = try staging.Progress.decode(self.alloc, raw);
+            defer restored.deinit();
+            const required = restored.value.required_row_policy orelse return error.RowPolicyCatalogChanged;
+            if (restored.value.phase != .published or (phase != .pending_install and phase != .serving_install) or
+                !std.mem.eql(u8, &required, &try @import("../../system_catalog/policies.zig").restoreDigest(self.alloc, publication)))
+                return error.RowPolicyCatalogChanged;
+        }
         const current_range = self.core.byteRange();
         const actual_descriptor_digest = try (@import("../../system_catalog/policies.zig").OwnerDescriptor{
             .table_id = self.core.identity_namespace.table_id,
@@ -10393,7 +10426,7 @@ pub const DB = struct {
         if (!std.mem.eql(u8, &actual_descriptor_digest, &request.expected_descriptor_digest))
             return error.RowPolicyCatalogChanged;
         const expected_current_version = if (pair_schemas) |pair| pair.before.version else publication.schema_version;
-        if (previous.storage_mode != .relational or previous.active_schema_version != expected_current_version or
+        if (previous.storage_mode != current_schema.storage_mode or previous.active_schema_version != expected_current_version or
             publication.policy_generation < previous.row_policy_generation or
             (publication.policy_generation == previous.row_policy_generation and !stage_with_serving and
                 previous.row_policy_phase != .preparing))
@@ -10492,6 +10525,7 @@ pub const DB = struct {
         next.row_policy_generation = publication.policy_generation;
         next.row_policy_catalog_epoch = publication.catalog_epoch;
         next.row_policy_phase = .preparing;
+        if (phase == .serving_install) next.restore_policy_required = false;
         next.generation +|= 1;
         const catalog_bytes = try next.encodeDurable();
         const encoded_pending = expected_receipt.encode();
@@ -13591,6 +13625,11 @@ pub const DB = struct {
         try @import("../range_protection.zig").validateRequest(req);
         const graph_cleanup_maintenance = req.graph_endpoint_cleanup or req.activate_range_tracking;
         const sql_drop_control = if (req.relational_topology) |command| command.sql_drop_control else false;
+        // Only a replicated, effect-free freeze/release may cross the gate.
+        // The immutable image is exported separately under its exact seal.
+        const backup_control = (opts.ordered_apply_receipt != null or opts.replication_applied_lsn_marker != null) and
+            if (req.relational_topology) |command| command.fence.role == .backup_snapshot else false;
+        if (backup_control) try @import("relational/integrity/topology_contract.zig").validateBackupControlBatch(req);
         if (sql_drop_control) {
             try @import("relational/integrity/topology_contract.zig").validateSqlDropBatch(req);
             if (!trusted_replay and opts.native_fk_generation_entry == null and !opts.native_fk_generation_control) return error.InvalidControlReceiptPosition;
@@ -13642,7 +13681,7 @@ pub const DB = struct {
         // which deliberately bypasses ordinary user-row admission.
         if (self.local_execution.row_policy_gate.currentPhase() != .disabled and !graph_cleanup_maintenance and
             (req.online_source != null or req.restore_staging != null or
-                (req.relational_topology != null and !sql_drop_control) or req.split_transition != null or
+                (req.relational_topology != null and !sql_drop_control and !backup_control) or req.split_transition != null or
                 req.split_checkpoint != null or req.split_replication != null or
                 req.merge_source_transition != null or req.merge_checkpoint != null or
                 req.merge_replication != null or req.merge_page != null or
@@ -15824,7 +15863,7 @@ pub const DB = struct {
         defer alloc.free(key);
         const raw = (try self.core.getStoreValue(alloc, key)) orelse return null;
         defer alloc.free(raw);
-        const target = try intent.generation(raw);
+        const target = try intent.extractionGeneration(raw);
         const matches_config = blk: {
             self.core.index_manager.catalog_mutex.lockShared();
             defer self.core.index_manager.catalog_mutex.unlockShared();
@@ -16113,7 +16152,7 @@ pub const DB = struct {
         selection: execution_resources.ExtractionSelection,
         sequence_out: ?*u64,
     ) !bool {
-        const only_incomplete = selection == .incomplete or selection == .needs_review;
+        const only_incomplete = selection == .incomplete or selection == .needs_review or selection == .page_digests;
         const source_alias = try self.resolutionSourceAlloc(alloc, requested_name);
         defer if (source_alias) |source| alloc.free(source);
         const artifact_name = source_alias orelse requested_name;
@@ -23927,6 +23966,8 @@ pub const DB = struct {
         }
 
         var shadow_backends = self.index_backends;
+        // Private repair shares foreground pressure and buffer accounting.
+        if (cfg.kind == .full_text) shadow_backends.resource_manager = self.core.index_manager.resource_manager;
         // The parent catalog capability floor authorizes creation of this
         // private candidate. It must become independently authoritative before
         // the checksummed manifest and active pointer can publish it.
@@ -23964,6 +24005,9 @@ pub const DB = struct {
         // Individual row decodes pin the immutable epoch named by that row.
         shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.source_payload_store = self.core.index_manager.source_payload_store;
+        if (cfg.kind == .full_text) if (self.text_merge_runtime) |runtime| {
+            shadow_manager.text_repair_segment_limit = runtime.config.repairSegmentLimit();
+        };
         shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.setIo(self.backend_runtime.io());
         shadow_manager.registerReplacementIndex(self.core.store, cfg) catch |err| {
@@ -24173,7 +24217,9 @@ pub const DB = struct {
                                 .replace_last_error = true,
                             });
                             candidate_reopenable = durable_repair_id != null;
-                            return ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt -| persisted_build_reprocessed), durable_repair_id, build_resume_key, slice.resume_key.?);
+                            var result = ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt -| persisted_build_reprocessed), durable_repair_id, build_resume_key, cursor);
+                            if (durable_repair_id != null and slice.merge_progress) result.checkpoint_advanced = true;
+                            return result;
                         }
                         break :count_blk slice.rebuilt;
                     },
@@ -24295,7 +24341,8 @@ pub const DB = struct {
                 .replace_last_error = true,
             });
             candidate_reopenable = durable_repair_id != null;
-            return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
+            const advanced = yield_progress.checkpoint_advanced or initial_catch_up.merge_progress or converged_sequence > persisted_candidate_sequence;
+            return .{ .checkpoint_advanced = durable_repair_id != null and advanced, .reprocessed = reprocessed_this_pass, .yielded = true };
         }
         // A generation manifest is a promise that the candidate is
         // independently recoverable. Snapshot construction can legitimately
@@ -24385,7 +24432,8 @@ pub const DB = struct {
                     .replace_last_error = true,
                 });
                 candidate_reopenable = durable_repair_id != null;
-                return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
+                const advanced = yield_progress.checkpoint_advanced or convergence_catch_up.merge_progress or converged_sequence > persisted_candidate_sequence;
+                return .{ .checkpoint_advanced = durable_repair_id != null and advanced, .reprocessed = reprocessed_this_pass, .yielded = true };
             }
             try finalizeShadowNativePostingGeneration(
                 &shadow_manager,
@@ -24424,6 +24472,19 @@ pub const DB = struct {
         )) {
             return error.RepairActivationBudgetExhausted;
         }
+        // Never publish a private backlog to the live producer gate. Existing
+        // readers and writers can continue while the candidate pays it down.
+        if (cfg.kind == .full_text) switch (try shadow_manager.drainTextRepairSegments(cfg.name, effective_options, .handoff)) {
+            .ready => {},
+            .progressed => return .{ .checkpoint_advanced = true, .reprocessed = reprocessed_this_pass, .yielded = true },
+            .deferred => {
+                // A busy merge budget is neither a failed build nor evidence
+                // of progress. Retain the candidate without a hot retry loop.
+                if (durable_repair_id == null) return error.ResourceBudgetExceeded;
+                yield_progress.yielded = true;
+                return yield_progress.*;
+            },
+        };
         // Flatten outside the reader/apply pause. Final fenced replay below is
         // deliberately allowed to remain as a small committed WAL tail: a
         // whole-corpus rewrite inside the activation budget would make repair
@@ -24546,6 +24607,10 @@ pub const DB = struct {
         std.debug.assert(!activation_catch_up.yielded);
         const reached_target = activation_catch_up.applied_sequence;
         if (reached_target < final_target) return error.ShadowIndexCatchUpIncomplete;
+        // Final fenced replay may add segments. Re-enter preparation rather
+        // than merging under the activation barrier.
+        if (cfg.kind == .full_text and shadow_manager.textActiveSegmentCountSnapshot(cfg.name) > shadow_manager.text_repair_segment_limit)
+            return error.RepairActivationBudgetExhausted;
         // Catch-up cannot repair a write which never entered the replay log.
         // Recheck the original snapshot's persisted source guard under the
         // activation writer fence, before publishing any candidate pointer.
@@ -24766,6 +24831,7 @@ pub const DB = struct {
     const ShadowCatchUpResult = struct {
         applied_sequence: u64,
         yielded: bool = false,
+        merge_progress: bool = false,
     };
 
     fn catchUpShadowReplacementUntil(
@@ -24809,6 +24875,16 @@ pub const DB = struct {
         var applied = try apply_state.loadAppliedSequence(alloc, self.core.store, index_ref.name);
         while (applied < target_sequence) {
             try checkArtifactRepairCancelled(options);
+            // Replay defers ordinary compaction too. Bound the private
+            // backlog even when writes keep the target moving across turns.
+            // Fenced replay has its own deadline and post-replay check.
+            if (cooperative and index_ref.kind == .full_text) {
+                switch (try shadow_manager.drainTextRepairSegments(index_ref.name, options, .replay)) {
+                    .ready => {},
+                    .progressed => return .{ .applied_sequence = applied, .yielded = true, .merge_progress = true },
+                    .deferred => return .{ .applied_sequence = applied, .yielded = true },
+                }
+            }
             if (index_ref.kind == .algebraic) {
                 if (options.capacity_check) |check| {
                     try check.current(try shadow_manager.activeIndexStorageBytes(index_ref.name));
@@ -25287,6 +25363,23 @@ pub const DB = struct {
             defer producer.deinit(alloc);
             if (producer.type != .document_extraction) return error.InvalidArgument;
         }
+        // Older replicas interpret an unknown selective receipt as
+        // incomplete-only work. Fence the whole group before acceptance.
+        if (req.selection == .page_digests and try self.maintenanceRequiresOrderedApply()) {
+            const inventory = @import("artifact_inventory.zig");
+            const floor = inventory.content_aware_ocr_protocol;
+            var desired = try self.artifactInventoryDesired(alloc, floor);
+            defer desired.command.catalogs.deinit(alloc);
+            if (!desired.activatable or desired.command.binding.effect_protocol < floor) {
+                const dispatcher = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactPublicationPending;
+                if (desired.command.binding.effect_protocol >= floor) {
+                    const proposal = try @import("artifact_catalog_proposal.zig").encode(alloc, desired.command);
+                    defer alloc.free(proposal);
+                    try dispatcher.submit(desired.command.namespace, proposal);
+                }
+                return error.ArtifactPublicationPending;
+            }
+        }
         var effective_req = req;
         if (req.shard_cursors.len > 0) {
             if (req.shard_cursors.len != 1) return error.InvalidArgument;
@@ -25331,7 +25424,7 @@ pub const DB = struct {
         if (effective_req.selection == .preview_review) result.review_preview = .{};
         for (scanned.hashes[0..process_len]) |doc| {
             result.scanned += 1;
-            if (review) {
+            if (review or effective_req.selection == .page_digests) {
                 const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
                 defer alloc.free(key);
                 const manifest = (try self.core.getStoreValue(alloc, key)) orelse {
@@ -25348,19 +25441,27 @@ pub const DB = struct {
                         continue;
                     },
                 };
-                const selected = published.quality.selected(review_mask);
-                if (selected == 0 or !published.complete() or published.pdf_sha256 == null or published.review_pages == 0 or (published.retained_ocr orelse 0) < published.review_pages) {
-                    if (result.review_preview) |*preview| if (!published.quality_known) {
-                        preview.unknown_documents += 1;
-                    };
-                    result.skipped += 1;
-                    continue;
-                }
-                if (result.review_preview) |*preview| {
-                    preview.documents += 1;
-                    preview.pages += selected;
-                    preview.reused_ocr_pages += @intCast(published.retained_ocr.? - selected);
-                    continue;
+                if (effective_req.selection == .page_digests) {
+                    if (!published.canRepairDigests()) {
+                        result.failed += 1;
+                        try appendArtifactReprocessFailure(alloc, &failures, doc.id, error.OcrResumeRequiresFullReprocess);
+                        continue;
+                    }
+                } else {
+                    const selected = published.quality.selected(review_mask);
+                    if (selected == 0 or !published.complete() or published.pdf_sha256 == null or published.review_pages == 0 or (published.retained_ocr orelse 0) < published.review_pages) {
+                        if (result.review_preview) |*preview| if (!published.quality_known) {
+                            preview.unknown_documents += 1;
+                        };
+                        result.skipped += 1;
+                        continue;
+                    }
+                    if (result.review_preview) |*preview| {
+                        preview.documents += 1;
+                        preview.pages += selected;
+                        preview.reused_ocr_pages += @intCast(published.retained_ocr.? - selected);
+                        continue;
+                    }
                 }
             }
             if (effective_req.selection == .incomplete) {
@@ -25384,7 +25485,7 @@ pub const DB = struct {
                     }
                 }
             }
-            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else .all, null) catch |err| switch (err) {
+            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else if (effective_req.selection == .page_digests) .page_digests else .all, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     result.failed += 1;
@@ -25905,8 +26006,8 @@ pub const DB = struct {
     /// Called under the serialized apply lock, after transform coalescing and
     /// optimistic schema validation but before any primary/index side effect.
     /// A single read snapshot observes the old image for each affected key;
-    /// new images reuse the already prepared AROW bytes. Both sides are
-    /// evaluated on typed ordinals, not reconstructed JSON projections.
+    /// new images use the prepared AROW or normalized primary JSON.
+    /// Both sides are evaluated before projection or mutation.
     pub const enforceRowPolicyMutationLocked = local_mutation.enforceRowPolicyMutationLocked;
 
     fn enforceRowPolicyIntentsLocked(
@@ -25938,6 +26039,7 @@ pub const DB = struct {
         var probe = try self.core.store.beginProbeTxn();
         defer probe.abort();
         var primary_keys: std.StringHashMapUnmanaged(void) = .empty;
+        if (schema.storage_mode == .document and graph_sources.len != 0) return error.RowPolicyMutationUnsupported;
         if (graph_sources.len != 0) for (intents) |intent| {
             if (!isMetadataKey(intent.key)) try primary_keys.put(scratch, intent.key, {});
         };
@@ -25968,7 +26070,10 @@ pub const DB = struct {
             });
         }
         for (intents) |intent| {
-            if (@import("graph_transaction_effects.zig").isEffect(intent.key)) continue;
+            if (@import("graph_transaction_effects.zig").isEffect(intent.key)) {
+                if (schema.storage_mode == .document) return error.RowPolicyMutationUnsupported;
+                continue;
+            }
             if (isMetadataKey(intent.key)) return error.RowPolicyMutationUnsupported;
             const requirement = try requirements.forKey(intent.key);
             if ((intent.value == null and (requirement.isInsert() or requirement.isUpdate())) or
@@ -25979,6 +26084,11 @@ pub const DB = struct {
                 error.NotFound => null,
                 else => return err,
             };
+            if (schema.storage_mode == .document) {
+                if (old_bytes != null and requirement.isInsert() or old_bytes == null and requirement.isUpdate()) return error.RowPolicyDenied;
+                try row_policy_bundle_mod.requireDocumentMutation(old_bytes, intent.value, insert_check, update_old, update_new, delete_old, if (requirement.requiresSelect()) select_check else null);
+                continue;
+            }
             if (old_bytes) |bytes| {
                 if (requirement.isInsert()) return error.RowPolicyDenied;
                 var physical = try row_policy_bundle_mod.PhysicalRow.init(self.core, schema_view, bytes);
@@ -26355,14 +26465,18 @@ pub const DB = struct {
                 );
         } else null;
         if (verified_principal) |*principal| {
-            const row = ordinal_row orelse return error.RowPolicyCatalogChanged;
             const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             if (principal.value.purpose != .integrity) {
                 const logical = schema_view orelse return error.RowPolicyCatalogChanged;
                 var evaluation = try bundle.captureReadEvaluationAtSchemaView(alloc, logical, &principal.value);
                 defer evaluation.deinit();
-                if (!try evaluation.permits(row)) return null;
-            }
+                if (ordinal_row) |row| {
+                    if (!try evaluation.permits(row)) return null;
+                } else {
+                    if (internal_keys.isInternalUserKey(key) or page != null) return error.RowPolicyUnsupported;
+                    if (!try evaluation.permitsDocument(raw)) return null;
+                }
+            } else if (ordinal_row == null) return error.RowPolicyUnsupported;
             try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         }
         if (!internal_keys.isInternalUserKey(key)) {
@@ -26418,9 +26532,12 @@ pub const DB = struct {
             var primary_digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(raw, &primary_digest, .{});
             digest = primary_digest;
-            if (version == null) {
-                version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
-            }
+        }
+        // Return the version from the same authorized snapshot. Otherwise
+        // the public lookup adapter falls back to a second, raw getTimestamp
+        // request after releasing the policy lease.
+        if (version == null and (opts.include_primary_digest or verified_principal != null)) {
+            version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
         }
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         const json_null_fields = if (opts.include_json_null_fields)
@@ -27437,14 +27554,28 @@ pub const DB = struct {
         return try self.snapshotInternal(id, true, cancellation, null, expected, false, null);
     }
 
+    fn restorePolicyDigest(self: *const DB, alloc: Allocator) !?[32]u8 {
+        switch (self.core.table_catalog.row_policy_phase) {
+            .disabled => return null,
+            .preparing => return error.RowPolicyCatalogChanged,
+            .active => {
+                const bundle = &(self.local_execution.row_policy_bundle orelse return error.RowPolicyCatalogChanged);
+                if (!bundle.matchesCatalog(self.core.table_catalog)) return error.RowPolicyCatalogChanged;
+                return try @import("../../system_catalog/policies.zig").restoreDigest(alloc, bundle.parsed.value);
+            },
+        }
+    }
+
     /// Seal an exact common-cut owner generation durably. No corpus copy or
     /// hashing is performed while the write fence is held.
     pub fn sealBackupCohort(self: *DB, id: []const u8, expected: @import("relational/integrity/topology.zig").Fence, cancellation: types.CancellationToken) !@import("native_backup_seal.zig").Handle {
         if (comptime storage_engine.enabled) return storage_engine.call("sealBackupCohort", .{ self, id, expected, cancellation });
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRaw();
-        defer row_policy_lease.release();
-        try validateSnapshotId(id);
         if (expected.role != .backup_snapshot or !expected.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
+        defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
+        try validateSnapshotId(id);
         const seal = @import("native_backup_seal.zig");
         const name = try seal.nameAlloc(self.alloc, expected);
         defer self.alloc.free(name);
@@ -27457,11 +27588,13 @@ pub const DB = struct {
 
     pub fn exportBackupCohort(self: *DB, handle: @import("native_backup_seal.zig").Handle, id: []const u8, cancellation: types.CancellationToken) !u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("exportBackupCohort", .{ self, handle, id, cancellation });
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        if (handle.fence.role != .backup_snapshot or !handle.fence.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
         defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
         const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &row_policy_lease };
         const output_cancellation = checkpoint.token();
-        if (!handle.fence.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
         try validateSnapshotId(id);
         try lockAtomicWithCancellation(&self.snapshot_publication_mutex, cancellation);
         defer self.snapshot_publication_mutex.unlock();
@@ -27505,8 +27638,11 @@ pub const DB = struct {
             portable_backup.freeSourceGenerationAdmissionSummary(summary.alloc, entries);
             summary.output.* = null;
         };
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        if (handle.fence.role != .backup_snapshot or !handle.fence.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
         defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
         const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &row_policy_lease };
         const output_cancellation = checkpoint.token();
         if (options.source_certificate) |certificate| certificate.output.* = null;
@@ -27527,6 +27663,10 @@ pub const DB = struct {
         if (try snapshotPathExists(io, tombstone)) return error.BackupSealReleased;
         var opened = try seal.open(self.alloc, io, root, handle);
         defer opened.deinit();
+        const policy_digest = opened.parsed.value.primary.row_policy_digest;
+        if (policy_digest != null and (self.local_execution.row_policy_authority_secret == null or
+            options.capture != .full or options.source_copy != null or options.source_certificate != null))
+            return error.RowPolicyAuthenticationRequired;
         for (opened.parsed.value.files) |file| {
             try cancellation.check();
             const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, file.path });
@@ -27536,7 +27676,7 @@ pub const DB = struct {
         }
         var export_options = options;
         export_options.cancellation = output_cancellation;
-        export_options.cohort = .{ .seal = handle, .namespace = handle.fence.namespace };
+        export_options.cohort = .{ .seal = handle, .namespace = handle.fence.namespace, .row_policy_digest = policy_digest };
         if (std.mem.eql(u8, opened.parsed.value.primary.artifact_format, "antfly-lsm-checkpoint")) {
             const primary = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, db_core.primary_lsm_checkpoint_directory_name });
             defer self.alloc.free(primary);
@@ -28580,6 +28720,7 @@ pub const DB = struct {
         // fenced. Its corpus-sized serialization happens only after writers
         // resume and therefore does not extend write unavailability.
         const query_reuse_digest = if (query_cut != null and selected_indexes == null) try self.nativeQueryReuseDigestLocked(self.alloc) else null;
+        const backup_policy = if (backup_seal_only) try self.restorePolicyDigest(self.alloc) else null;
         const primary_origin: ?@import("native_backup_origin.zig").Origin = if (self.root_incarnation == 0) null else blk: {
             var origin_read = try self.core.store.beginProbeTxn();
             defer origin_read.abort();
@@ -28752,6 +28893,7 @@ pub const DB = struct {
                 .artifact_version = primary_snapshot.artifactVersion(),
                 .source_backend = @tagName(self.primary_backend),
                 .origin = primary_origin,
+                .row_policy_digest = backup_policy,
             }, projections[0..projection_count], cancellation);
             try publishSnapshotStaging(io, snapshot_parent, staging_root, snapshot_root);
             published = true;
@@ -29498,6 +29640,9 @@ pub const DB = struct {
         purpose: RestorePurpose,
     ) !void {
         try cancellation.check();
+        if (native_manifest) |manifest| {
+            if (manifest.primary.row_policy_digest != null and purpose == .historical_table) return error.RowPolicyAuthenticationRequired;
+        }
         const shared_io = restore_io orelse if (opts.backend_runtime) |runtime| runtime.filesystemIo() else null;
         const identity_io = if (restore_identity != null)
             shared_io orelse return error.BackendRuntimeIoUnavailable
@@ -29886,7 +30031,11 @@ pub const DB = struct {
         try restoreSnapshotStoreTo(alloc, snapshot_root, path, source_opts, null, io, cancellation, if (native_generation) |*manifest| manifest.value() else null, .{ .identity_preserving = expected_namespace });
         source_opts.open_mode = .query_readonly;
         source_opts.primary_only_readonly = true;
-        return try DB.open(alloc, path, source_opts);
+        var decoder = try DB.open(alloc, path, source_opts);
+        errdefer decoder.close();
+        const expected = if (native_generation) |*manifest| manifest.value().primary.row_policy_digest else null;
+        if (!std.meta.eql(expected, try decoder.restorePolicyDigest(alloc))) return error.RowPolicyCatalogChanged;
+        return decoder;
     }
 
     pub fn restoreSnapshotToDeferredRuntimeRepair(
@@ -39884,6 +40033,26 @@ pub const DB = struct {
         return self.local_execution.row_policy_gate.enterVerifiedPrincipal(&principal.value, now_seconds);
     }
 
+    /// Called with the admission lease held. A pinned graph snapshot cannot
+    /// confer its old authority to a new reader, even at the same schema.
+    pub fn captureDocumentPolicy(self: *DB, a: Allocator, schema: ?schema_registry_mod.SchemaView, opts: types.ScanOptions, cut: ?*CypherPinnedSnapshot) !?*row_policy_bundle_mod.ReadEvaluation {
+        if (cut) |pinned| {
+            const gate = &self.local_execution.row_policy_gate;
+            if (gate.currentPhase() != pinned.row_policy_phase or
+                gate.generation.load(.acquire) != pinned.row_policy_generation or
+                gate.catalog_epoch.load(.acquire) != pinned.row_policy_catalog_epoch) return error.RowPolicyCatalogChanged;
+        }
+        if (opts.row_policy_principal_proof.len == 0) return null;
+        const view = schema orelse return error.RowPolicyCatalogChanged;
+        if (view.storageMode() != .document or opts.privacy_status or opts.privacy_original) return error.RowPolicyUnsupported;
+        const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+        var principal = try self.verifyRowPolicyPrincipal(a, opts.row_policy_principal_proof, opts.row_policy_database, .read, now);
+        defer principal.deinit();
+        if (principal.value.purpose != .ordinary) return error.RowPolicyAuthenticationRequired;
+        const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+        return try bundle.captureReadEvaluationAtSchemaView(a, view, &principal.value);
+    }
+
     /// Apply the retained owner policy to a staged SQL postimage. The caller
     /// cannot use a storage lookup: this row may not exist in the captured cut.
     pub fn permitsCypherDocument(self: *DB, alloc: Allocator, document: std.json.Value, json_null_fields: []const []const u8, proof: []const u8, database: []const u8) !bool {
@@ -39901,6 +40070,7 @@ pub const DB = struct {
         const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
         var evaluation = try bundle.captureReadEvaluation(alloc, view.tableSchema().*, &principal.value);
         defer evaluation.deinit();
+        if (view.storageMode() == .document) return evaluation.permitsDocumentValue(alloc, document);
         const scalar = @import("../../sql/scalar.zig");
         const columns = view.tableSchema().relational_columns;
         const cells = try alloc.alloc(scalar.Datum, columns.len);
@@ -42622,6 +42792,7 @@ pub const DB = struct {
     ) !usize {
         if (std.mem.eql(u8, old_key, new_key)) return 0;
         if (new_key.len == 0) return error.InvalidGraphEdgeArtifact;
+        try @import("resolver_domain.zig").requireRedirect(old_key, new_key);
         var policy = try self.local_execution.row_policy_gate.enterRaw();
         defer policy.release();
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
@@ -51667,6 +51838,10 @@ pub const DB = struct {
         if (next.phase == .canceled) return error.RestoreStagingCanceled;
         if (next.phase == .reserved) return error.RestoreStagingInProgress;
         if (next.phase != .importing) return .{ .arena = arena, .phase = next.phase, .batch = null };
+        const required = try source.restorePolicyDigest(owned);
+        if (next.required_row_policy != null and !std.meta.eql(next.required_row_policy, required))
+            return error.RestoreStagingScopeChanged;
+        next.required_row_policy = required;
         if (!next.source_generation_proofs_complete) {
             const portable = @import("../portable_backup.zig");
             var bootstrap = (try self.readRestoreStagingBootstrap(alloc)) orelse return error.RestoreSourceProofMissing;
@@ -52075,10 +52250,36 @@ pub const DB = struct {
                 try @import("relational/integrity/activation.zig").requireReady(&txn, catalog);
             }
         }
+        // Bind the target watermark after all imported revisions have been
+        // installed. A restored grant must be reissued above this boundary.
+        if (phase == .validated and next.scope.rewrite == null and next.scope.population == null and
+            self.core.table_catalog.storage_mode == .document and next.rows != 0)
+        {
+            const floor_bytes = txn.get(ttl_mod.document_version_watermark_key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (floor_bytes) |bytes| {
+                if (bytes.len != 8) return error.InvalidTimestamp;
+                next.restored_document_version = std.mem.readInt(u64, bytes[0..8], .little);
+            }
+        }
         next.phase = phase;
         const encoded = try next.encode(alloc);
         defer alloc.free(encoded);
         try txn.put(staging.key, encoded);
+        // Publish the receipt and block raw access in the same durable step.
+        // No source authority or apply counters cross the identity boundary.
+        const quarantine = phase == .published and next.required_row_policy != null;
+        var catalog_after = self.core.table_catalog;
+        if (quarantine) {
+            if (catalog_after.row_policy_phase != .disabled) return error.RowPolicyCatalogChanged;
+            catalog_after.row_policy_phase = .preparing;
+            catalog_after.restore_policy_required = true;
+            catalog_after.generation +|= 1;
+            const bytes = try catalog_after.encodeDurable();
+            try txn.put(table_catalog_mod.key, bytes.slice());
+        }
         try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
         if (replication_lsn) |lsn| {
             var buffer: [replication_applied_lsn_value_len]u8 = undefined;
@@ -52092,6 +52293,10 @@ pub const DB = struct {
         }
         try txn.commit();
         txn_open = false;
+        if (quarantine) {
+            try self.local_execution.row_policy_gate.beginPreparing(.disabled);
+            self.core.table_catalog = catalog_after;
+        }
         self.local_execution.restore_staging_required.store(next.phase != .published, .release);
         self.local_execution.materialized_view_read_only.store(next.phase == .published and if (next.scope.population) |capture| capture.materialized_view_id != null else false, .release);
         try self.core.store.sync(true);
@@ -53993,7 +54198,16 @@ pub const DB = struct {
             }
         }
         try self.maybeFinalizePendingRowPolicyPublication();
-        var row_policy_lease = if (statement) |cut| blk: {
+        var verified_principal: ?std.json.Parsed(row_policy_authority_mod.Payload) = null;
+        defer if (verified_principal) |*proof| proof.deinit();
+        var row_policy_lease = if (opts.row_policy_principal_proof.len != 0) bound: {
+            const now_seconds: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            verified_principal = try self.verifyRowPolicyPrincipal(alloc, opts.row_policy_principal_proof, opts.row_policy_database, .read, now_seconds);
+            const proof = &verified_principal.?.value;
+            if (statement) |cut| if (cut.row_policy_phase != .active or cut.row_policy_generation != proof.policy_generation or
+                cut.row_policy_catalog_epoch != proof.catalog_epoch) return error.RowPolicyCatalogChanged;
+            break :bound try self.local_execution.row_policy_gate.enterVerifiedPrincipal(proof, now_seconds);
+        } else if (statement) |cut| blk: {
             if (cut.row_policy_phase != .disabled) return error.RowPolicyAuthenticationRequired;
             const lease = if (cut.row_policy_lease) |*active| active else return error.RowPolicyAuthenticationRequired;
             break :blk lease.clone();
@@ -54027,6 +54241,10 @@ pub const DB = struct {
         owns_txn = false;
         const session = try DocumentReadSession.openSnapshot(alloc, self.core.store, txn, schema, .{ .start = start, .end = end }, from_key, to_key, opts, now);
         errdefer session.deinit();
+        if (verified_principal) |*proof| {
+            const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+            session.policy = try bundle.captureReadEvaluationAtSchemaView(alloc, schema orelse return error.RowPolicyCatalogChanged, &proof.value);
+        }
         session.required_indexes = required;
         required = null;
         try self.initializeDocumentReadSessionPrivacy(session, opts);
@@ -54428,7 +54646,7 @@ pub const DB = struct {
             if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
         }
         if (cut == null and opts.isRelational()) return self.scanRelationalRowsVisit(alloc, from_key, to_key, opts, visitor);
-        var row_policy_lease = if (cut != null) try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database) else try self.local_execution.row_policy_gate.enterRaw();
+        var row_policy_lease = if (cut != null or opts.row_policy_principal_proof.len != 0) try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database) else try self.local_execution.row_policy_gate.enterRaw();
         defer row_policy_lease.release();
         const projection_plan = db_query_projection.buildLookupFieldSelectionPlan(.{
             .fields = opts.fields,
@@ -54455,6 +54673,8 @@ pub const DB = struct {
         const ttl_duration_ns = if (schema_view) |view| view.visibilityTtlDurationNs() else 0;
         const scan_now_ns = if (cut) |pinned| pinned.now else if (ttl_duration_ns == 0) 0 else currentTimeNs();
 
+        const evaluation = try self.captureDocumentPolicy(alloc, schema_view, opts, cut);
+        defer if (evaluation) |check| check.deinit();
         const borrowed_range = if (cut) |pinned| pinned.byte_range else self.core.byteRange();
         const range_start = try alloc.dupe(u8, borrowed_range.start);
         defer alloc.free(range_start);
@@ -54549,6 +54769,7 @@ pub const DB = struct {
             stream_plan: ?*const @import("document_query.zig").SpanProjectionPlan,
             read_txn: *docstore_mod.DocStore.Txn,
             projection_context: *TransactionProjectionContext,
+            document_policy: ?*row_policy_bundle_mod.ReadEvaluation,
             privacy_policy: ?privacy.PolicySnapshot,
             privacy_status_published: bool,
             // Reuse independently reclaimable row scratch even when the
@@ -54691,6 +54912,7 @@ pub const DB = struct {
                 }
                 // Optional owner progress precedes TTL and row-filter rejection.
                 // Ordinary scans have no callback and keep their page contract.
+                if (state.document_policy) |check| if (!try check.permitsDocument(stored_value)) return .@"continue";
                 try state.visitor.reportProgress(1);
                 if (state.opts.cypher_node_keys_only and !DB.cypherDocumentKeyAllowed(raw_key)) return .@"continue";
                 const privacy_row_arena = &state.privacy_row_arena;
@@ -54864,6 +55086,7 @@ pub const DB = struct {
             .stream_plan = if (stream_plan) |*plan| plan else null,
             .read_txn = &read_txn,
             .projection_context = &projection_context,
+            .document_policy = evaluation,
             .privacy_policy = policy,
             .privacy_status_published = privacy_status_published,
             .privacy_row_arena = .init(@import("antfly_platform").allocator.reclaimingScratch(alloc)),
@@ -134993,6 +135216,224 @@ test "index repair resumes promptly only for runnable material progress" {
     }
 }
 
+test "db cooperative text repair reserves a live segment at zero low watermark" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-config");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{ .start_index_workers = false });
+    defer db.close();
+    const resources = db.core.batchExecutionResources();
+    const Runtime = text_merge_runtime_mod.TextMergeRuntime;
+    try std.testing.expectError(error.InvalidTextMergeBackpressureConfig, Runtime.init(
+        alloc,
+        resources.index_manager,
+        resources.apply_mutex,
+        db.backend_runtime,
+        .{ .enabled = true, .max_pending_segments = 1 },
+    ));
+    for ([_]u64{ 0, 1, 4, 64, 99 }) |low| {
+        const cfg = text_merge_runtime_mod.Config{ .enabled = true, .max_pending_segments = 64, .resume_pending_segments = low };
+        var runtime = try Runtime.init(alloc, resources.index_manager, resources.apply_mutex, db.backend_runtime, cfg);
+        defer runtime.deinit();
+        try std.testing.expectEqual(@max(1, @min(63, low)), cfg.repairSegmentLimit());
+        try std.testing.expectEqual(@as(usize, 64), cfg.repairSegmentLimit() + runtime.producerSegmentReservationLimit());
+    }
+    const unlimited = text_merge_runtime_mod.Config{ .enabled = true, .max_pending_segments = 0 };
+    try std.testing.expectEqual(std.math.maxInt(usize), unlimited.repairSegmentLimit());
+}
+
+test "db cooperative text repair bounds publication debt before first full index update" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("cooperative-text-pressure");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = true,
+        .text_merge = .{ .enabled = true, .max_pending_segments = 16, .resume_pending_segments = 4 },
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    index_manager_mod.test_text_backfill_batch_size = 1;
+    defer index_manager_mod.test_text_backfill_batch_size = null;
+    var keys: [72][8]u8 = undefined;
+    var writes: [keys.len]types.BatchWrite = undefined;
+    for (&writes, &keys, 0..) |*w, *buf, i| {
+        w.* = .{ .key = try std.fmt.bufPrint(buf, "d{d:0>3}", .{i}), .value = "{\"body\":\"original\"}" };
+    }
+    try db.batch(.{ .writes = &writes, .sync_level = .write });
+    const cfg: types.IndexConfig = .{ .name = "full_text_index_v1", .kind = .full_text, .config_json = "{}" };
+    const repair_id = (try db.admitManagedFullTextIndex(cfg)).?;
+    const Yield = struct {
+        fn requested(ptr: *anyopaque) bool {
+            const pages: *usize = @ptrCast(@alignCast(ptr));
+            pages.* += 1;
+            return pages.* % 12 == 0;
+        }
+    };
+    var pages: usize = 0;
+    var opts = repair_completion_test_options;
+    opts.yield_check = .{ .ptr = &pages, .is_requested = Yield.requested };
+    for (0..32) |_| {
+        const step = try db.advanceIndexRepairIntent(alloc, repair_id, opts);
+        try std.testing.expect(!step.terminal);
+        if (step.repaired) break;
+    } else return error.TestUnexpectedResult;
+    // No worker can hide debt between activation and the first producer.
+    const runtime = db.text_merge_runtime orelse return error.TestUnexpectedResult;
+    const config = runtime.config;
+    const resources = db.core.batchExecutionResources();
+    const active = resources.index_manager.textActiveSegmentCountSnapshot(cfg.name);
+    try std.testing.expect(active > 0);
+    try std.testing.expectEqual(@as(u64, 0), active -| config.resume_pending_segments);
+    {
+        resources.apply_mutex.lockExclusive();
+        defer resources.apply_mutex.unlockExclusive();
+        var permit = try runtime.acquireProducerPermitAssumeApply(cfg.name, runtime.producerSegmentReservationLimit(), 1);
+        permit.release();
+    }
+    try db.batch(.{
+        .writes = &.{.{ .key = "d000", .value = "{\"body\":\"changed\"}" }},
+        .deletes = &.{"d001"},
+        .sync_level = .full_index,
+    });
+    var remaining = try db.search(alloc, .{ .index_name = cfg.name, .limit = keys.len, .full_text = .{ .match = .{ .field = "body", .text = "original" } } });
+    defer remaining.deinit();
+    try std.testing.expectEqual(@as(u32, 70), remaining.total_hits);
+    var hits = try db.search(alloc, .{ .index_name = cfg.name, .full_text = .{ .match = .{ .field = "body", .text = "changed" } } });
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(u32, 1), hits.total_hits);
+    try std.testing.expectEqual(@as(u64, 0), runtime.stats().backpressure_timeouts);
+}
+
+test "db cooperative text repair pauses replay at a durable window when merges cannot run" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-replay");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .open_mode = .writer_no_replay, .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const cfg: types.IndexConfig = .{ .name = "full_text_index_v1", .kind = .full_text, .config_json = "{}" };
+    _ = try db.admitManagedFullTextIndex(cfg);
+    const path = try std.fmt.allocPrint(alloc, "{s}/replacement", .{tmp.path()});
+    defer alloc.free(path);
+    var shadow = try index_manager_mod.IndexManager.initWithOptions(alloc, path, db.index_backends);
+    defer shadow.deinit();
+    shadow.setIo(db.backend_runtime.io());
+    shadow.updateRange(.{ .start = "", .end = "" });
+    try shadow.registerReplacementIndex(db.core.store, cfg);
+    shadow.text_repair_segment_limit = 4;
+    shadow.test_repair_max_inputs = 1;
+    test_index_repair_catch_up_max_records_per_window = 1;
+    defer test_index_repair_catch_up_max_records_per_window = null;
+    const ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = .full_text };
+    try db.saveShadowReplacementAppliedSequence(alloc, &shadow, ref, db.core.nextDerivedSequence());
+    for (0..16) |i| {
+        var buf: [16]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+        try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"body\":\"replayed\"}" }}, .sync_level = .write });
+    }
+    const target = db.core.nextDerivedSequence();
+    var options = repair_completion_test_options;
+    var token: u8 = 0;
+    options.yield_check = .{ .ptr = &token, .is_requested = struct {
+        fn requested(_: *anyopaque) bool {
+            return false;
+        }
+    }.requested };
+    const paused = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    try std.testing.expect(paused.yielded and paused.applied_sequence < target);
+    try std.testing.expect(shadow.test_repair_max_attempt >= 2);
+    const count = shadow.textActiveSegmentCountSnapshot(cfg.name);
+    // Each window creates one segment. Keep a tier while replaying even
+    // though handoff will require a smaller publication.
+    try std.testing.expectEqual(index_manager_mod.default_text_merge_max_segments_per_tier + 1, count);
+    const blocked = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    try std.testing.expect(blocked.yielded);
+    try std.testing.expectEqual(paused.applied_sequence, blocked.applied_sequence);
+    try std.testing.expectEqual(count, shadow.textActiveSegmentCountSnapshot(cfg.name));
+    shadow.test_repair_max_inputs = 2;
+    const resumed = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    try std.testing.expectEqual(target, resumed.applied_sequence);
+    try std.testing.expect(try shadow.drainTextRepairSegments(cfg.name, options, .handoff) == .ready);
+    try std.testing.expect(shadow.textActiveSegmentCountSnapshot(cfg.name) <= shadow.text_repair_segment_limit);
+    try std.testing.expectEqual(@as(u64, 16), shadow.textIndex(cfg.name).?.snapshot().liveDocCount());
+}
+
+test "db cooperative text repair drains a legacy candidate in cancellable steps across reopen" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-handoff");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const opts = OpenOptions{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const name = "ft_legacy";
+    const Stop = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var token: u8 = 0;
+    var denied_width: usize = 0;
+    var interrupted_count: u64 = 0;
+    {
+        // A worker-free owner with the same small segments an older build
+        // can leave at its durable snapshot boundary.
+        var db = try DB.open(alloc, std.mem.span(path), opts);
+        defer db.close();
+        try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+        const manager = db.core.index_manager;
+        for (0..64) |i| {
+            var buf: [16]u8 = undefined;
+            const id = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+            _ = try manager.indexTextKernelDocuments(name, &.{.{
+                .id = id,
+                .stored_data = "{\"body\":\"original\"}",
+                .text_fields = &.{.{ .field_name = "body", .text = "original" }},
+                .doc_ordinal = @intCast(i + 1),
+            }});
+        }
+        manager.text_repair_segment_limit = 4;
+        var repair = repair_completion_test_options;
+        repair.cancel_check = .{ .ptr = &token, .is_requested = Stop.requested };
+        try std.testing.expectError(error.Canceled, manager.drainTextRepairSegments(name, repair, .handoff));
+        try std.testing.expectEqual(@as(u64, 64), manager.textActiveSegmentCountSnapshot(name));
+        repair.cancel_check = null;
+        repair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
+        // Force a failure after reservation. The next owner has to pick
+        // up the reduced width even when this slice ends immediately.
+        manager.test_repair_max_inputs = 2;
+        try std.testing.expect(try manager.drainTextRepairSegments(name, repair, .handoff) == .progressed);
+        try std.testing.expect(manager.test_repair_max_attempt > 2);
+        denied_width = manager.test_repair_max_attempt;
+        interrupted_count = manager.textActiveSegmentCountSnapshot(name);
+        try std.testing.expectEqual(@as(u64, 64), interrupted_count);
+    }
+    var db = try DB.open(alloc, std.mem.span(path), opts);
+    defer db.close();
+    const manager = db.core.index_manager;
+    try std.testing.expectEqual(interrupted_count, manager.textActiveSegmentCountSnapshot(name));
+    // A yield request at the final merge must not send a ready candidate
+    // back through replay. A new write could consume the freed slot again.
+    manager.text_repair_segment_limit = @intCast(interrupted_count - 1);
+    var final_pair = repair_completion_test_options;
+    final_pair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
+    try std.testing.expect(try manager.drainTextRepairSegments(name, final_pair, .handoff) == .ready);
+    manager.text_repair_segment_limit = 4;
+    try std.testing.expect(try manager.drainTextRepairSegments(name, repair_completion_test_options, .handoff) == .ready);
+    try std.testing.expect(manager.test_repair_max_attempt >= 2 and manager.test_repair_max_attempt <= denied_width / 2);
+    try std.testing.expect(manager.textActiveSegmentCountSnapshot(name) <= 4);
+    try std.testing.expectEqual(@as(u64, 64), manager.textIndex(name).?.snapshot().liveDocCount());
+}
+
 test "db full text repair yields resumes after reopen and catches writes behind its cursor" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("full-text-repair-slices");
@@ -147859,6 +148300,63 @@ test "db full_text sync does not require draining scheduled text merges" {
     try std.testing.expect(after.pending_segments <= before.pending_segments);
 }
 
+test "db structured lexical filters retain physical document numbers across merge publication" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-field":{"type":"text"}},"tenant":{"type":"string","x-antfly-field":{"type":"keyword"}},"years":{"type":"integer","x-antfly-field":{"type":"number","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    for (0..16) |i| {
+        var buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "doc:{d:0>2}", .{i});
+        const value = switch (i % 3) {
+            1 => "{\"body\":\"harbor\",\"tenant\":\"archive\",\"years\":7}",
+            2 => "{\"body\":\"harbor\",\"tenant\":\"audit\",\"years\":7}",
+            else => "{\"body\":\"harbor\",\"tenant\":\"archive\",\"years\":8}",
+        };
+        try db.batch(.{ .writes = &.{.{ .key = key, .value = value }}, .sync_level = .full_index });
+    }
+    // Replacing the first row leaves a hole in the text index without
+    // introducing a primary tombstone that disables physical filtering.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:00", .value = "{\"body\":\"harbor buoy\",\"tenant\":\"archive\",\"years\":8}" }}, .sync_level = .full_index });
+    const text: types.TextQuery = .{ .match = .{ .field = "body", .text = "harbor" } };
+    var req: types.SearchRequest = .{
+        .index_name = "ft",
+        .limit = 32,
+        .full_text = text,
+        .filter_query_json =
+        \\{"conjuncts":[{"numeric_range":{"field":"years","min":7,"max":7,"inclusive_min":true,"inclusive_max":true}},{"term":{"tenant":"archive"}}]}
+        ,
+        .exclusion_query_json = "{\"term\":{\"tenant\":\"audit\"}}",
+    };
+    var prepared = (try DB.resolveStructuredTextDocFilterForComposedCallback(&db, a, req)) orelse return error.ExpectedNativeTextFilter;
+    defer prepared.deinit(a);
+    const before = (prepared.source orelse return error.ExpectedNativeTextFilter).snapshot;
+    // Stop between the filter and scoring phases. A merge can publish here
+    // without changing the logical contents or the primary read generation.
+    try db.forceCompactTextIndexes();
+    const after = db.core.index_manager.textIndex("ft").?.acquireSnapshot();
+    defer after.release();
+    try std.testing.expect(before != after);
+    req.resolved_text_doc_filter = &prepared;
+    req.filter_query_json = "";
+    req.exclusion_query_json = "";
+    var hits = try db.searchTextQuery(a, req, text);
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(usize, 5), hits.hits.len);
+    var found: u16 = 0;
+    for (hits.hits) |hit| {
+        const n = try std.fmt.parseInt(usize, hit.id["doc:".len..], 10);
+        try std.testing.expectEqual(@as(usize, 1), n % 3);
+        found |= @as(u16, 1) << @intCast(n);
+    }
+    try std.testing.expectEqual(@as(u16, 0b0010_0100_1001_0010), found);
+}
+
 test "db force compacts text index to searchable merge tier" {
     const alloc = std.testing.allocator;
 
@@ -153373,9 +153871,19 @@ fn printDenseStreamingQualificationDiagnostics(db: *DB, docs_written: usize, mem
 
 test "db dense streaming replay qualification survives full ingest and reopen" {
     if (platform.env.getenv("ANTFLY_RUN_DENSE_STREAMING_QUALIFICATION") == null) return error.SkipZigTest;
-    const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
     const doc_count = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_DOCS", 100_000));
     const batch_docs = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_BATCH_DOCS", 1_000));
+    try qualifyDenseStreaming(doc_count, batch_docs, false);
+}
+
+test "db dense replay subtrees serve new vectors through catch-up and reopen" {
+    // Withhold executor notification while writing to make replay debt
+    // deterministic. This exercises the actual derived worker and capture.
+    try qualifyDenseStreaming(40 * 128, 128, true);
+}
+
+fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool) !void {
+    const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
     const max_rss_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
     const max_working_set_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_WORKING_SET_BYTES", 2 * 1024 * 1024 * 1024);
     var peak_rss_bytes: u64 = 0;
@@ -153385,6 +153893,12 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
+    var initial_ids: [10]u64 = undefined;
+    const request = types.SearchRequest{
+        .index_name = "dense_idx",
+        .query = .{ .dense_knn = .{ .vector = &.{ 3, 5, 7, 11, 13, 17, 19, 23 }, .k = 10 } },
+        .limit = 10,
+    };
     const started_ns = monotonicTimeNs();
     {
         var db = try DB.open(alloc, std.mem.span(path), .{
@@ -153394,11 +153908,23 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
         try db.addIndex(.{
             .name = "dense_idx",
             .kind = .dense_vector,
-            .config_json = "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"external\":true}",
+            .config_json = if (replay_case)
+                "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":32,\"branching_factor\":8}"
+            else
+                "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"external\":true}",
         });
 
+        var bulk_open = false;
+        errdefer if (bulk_open) db.abortDenseAutoBulkIngestSession();
         var first: usize = 0;
         while (first < doc_count) : (first += batch_docs) {
+            if (replay_case and first == batch_docs) {
+                // Seed the ordinary tree first. An empty tree legitimately
+                // uses the existing initial bulk builder, even under debt.
+                try db.executor.waitForAll(db.core.nextDerivedSequence());
+                try db.beginDenseAutoBulkIngestSession();
+                bulk_open = true;
+            }
             const count = @min(batch_docs, doc_count - first);
             const writes = try alloc.alloc(types.BatchWrite, count);
             var initialized: usize = 0;
@@ -153462,6 +153988,11 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
             }
         }
 
+        if (bulk_open) {
+            try db.finishDenseAutoBulkIngestSessionWithOptionsInternal(.{ .compact = false }, false);
+            bulk_open = false;
+            flushDeferredExternalBulkExecutorNotification(db.async_context, db.executor);
+        }
         const target_sequence = db.core.nextDerivedSequence();
         try db.executor.waitForAll(target_sequence);
         const replay_memory = process_memory_mod.pressureSnapshot();
@@ -153480,6 +154011,31 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
         defer types.freeDBStats(alloc, stats);
         try std.testing.expectEqual(@as(u64, @intCast(doc_count)), stats.indexes[0].doc_count);
         try std.testing.expectEqual(target_sequence, stats.indexes[0].replay_applied_sequence);
+        if (replay_case) {
+            const profile = db.core.index_manager.denseWriteProfileByName("dense_idx").?;
+            // Exercise the actual startup default and the operator opt-out.
+            // Neither changes visibility, update, delete or reopen semantics.
+            const enabled = @import("../dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES") orelse true;
+            try std.testing.expectEqual(enabled, db.owned_resource_manager.?.dense_replay_subtrees);
+            try std.testing.expectEqual(enabled, profile.appended_run_count > 0);
+            try std.testing.expectEqual(enabled, profile.appended_run_rows > 0);
+            try std.testing.expect(profile.appended_run_rows < doc_count);
+            // Mutate members of the last coalesced window and allow ordinary
+            // asynchronous replay to catch up before checking the same view.
+            try db.batch(.{
+                .writes = &.{.{ .key = "doc:5119", .value = "{\"_embeddings\":{\"dense_idx\":[-1,0,0,0,0,0,0,0]}}" }},
+                .deletes = &.{"doc:5118"},
+                .sync_level = .write,
+            });
+            try db.executor.waitForAll(db.core.nextDerivedSequence());
+            var current = try db.search(alloc, request);
+            defer current.deinit();
+            try std.testing.expectEqual(initial_ids.len, current.hits.len);
+            for (current.hits, &initial_ids) |hit, *id| {
+                id.* = try std.fmt.parseInt(u64, hit.id["doc:".len..], 10);
+                try std.testing.expect(id.* != 5118);
+            }
+        }
         try db.core.index_manager.syncAll(true);
     }
 
@@ -153492,8 +154048,38 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     try std.testing.expect(reopened.core.index_manager.loadFailure("dense_idx") == null);
     const reopened_stats = try reopened.stats(alloc);
     defer types.freeDBStats(alloc, reopened_stats);
-    try std.testing.expectEqual(@as(u64, @intCast(doc_count)), reopened_stats.indexes[0].doc_count);
+    try std.testing.expectEqual(@as(u64, @intCast(doc_count - @intFromBool(replay_case))), reopened_stats.indexes[0].doc_count);
+    if (replay_case) {
+        const entry = reopened.core.index_manager.denseIndex("dense_idx").?;
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        var restored = try reopened.search(alloc, request);
+        defer restored.deinit();
+        try std.testing.expectEqual(initial_ids.len, restored.hits.len);
+        for (restored.hits, initial_ids) |hit, id| {
+            try std.testing.expectEqual(id, try std.fmt.parseInt(u64, hit.id["doc:".len..], 10));
+        }
+        var updated = try reopened.search(alloc, .{
+            .index_name = "dense_idx",
+            .query = .{ .dense_knn = .{ .vector = &.{ -1, 0, 0, 0, 0, 0, 0, 0 }, .k = 1 } },
+            .filter_prefix = "doc:5119",
+            .limit = 1,
+        });
+        defer updated.deinit();
+        try std.testing.expectEqual(@as(usize, 1), updated.hits.len);
+        try std.testing.expectEqualStrings("doc:5119", updated.hits[0].id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0), updated.hits[0].distance orelse return error.TestUnexpectedResult, 0.00001);
+        var deleted = try reopened.search(alloc, .{
+            .index_name = "dense_idx",
+            .query = request.query,
+            .filter_prefix = "doc:5118",
+            .limit = 1,
+        });
+        defer deleted.deinit();
+        try std.testing.expectEqual(@as(usize, 0), deleted.hits.len);
+    }
+    // Check membership independently of the unfiltered ANN order above.
     var result = try reopened.search(alloc, .{
+        .filter_prefix = if (replay_case) "doc:0" else "",
         .index_name = "dense_idx",
         .query = .{ .dense_knn = .{
             .vector = &.{ 3, 5, 7, 11, 13, 17, 19, 23 },
@@ -165328,7 +165914,15 @@ test "source vector checkpoint serves filtered dense reads and retries snapshot 
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("source-checkpoint-serving");
     defer tmp.cleanup();
+    // Exercise snapshot replacement independent of the build volume's
+    // free-space floor. The capacity-source test covers a denied reservation.
+    var capacity: u8 = 0;
     var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{
+        .capacity_source = .{ .ptr = &capacity, .domain_id = 71, .observe = struct {
+            fn observe(_: *anyopaque) !resource_manager_mod.CapacityObservation {
+                return .{ .available_bytes = 64 << 30, .capacity_bytes = 128 << 30 };
+            }
+        }.observe },
         .table_storage = .{ .dense_embeddings = .vector_store },
         .start_index_workers = false,
         .start_optional_runtimes = false,
@@ -165387,6 +165981,13 @@ test "source vector checkpoint serves filtered dense reads and retries snapshot 
     try store.vtable.prepare(store.ptr, &.{.{ .reference = try PayloadReference.forArtifact("before-refresh", value), .artifact = value }});
     source.requestConsolidation();
     const before = source.currentGeneration();
+    // The stage probe just ran a foreground query. End the quiet windows
+    // explicitly so the maintenance turn reaches the activation fence even
+    // on a fast machine. Active sessions would still defer consolidation.
+    const manager = db.owned_resource_manager.?;
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    manager.foreground_write_quiet_until_ns.store(0, .release);
+    try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
     db.async_context.portable_runtime_activation_pending.store(true, .release);
     defer db.async_context.portable_runtime_activation_pending.store(false, .release);
     try std.testing.expectError(error.PortableRuntimeActivationPending, db.runSourceVectorConsolidation());

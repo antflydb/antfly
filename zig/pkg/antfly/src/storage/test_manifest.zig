@@ -63,6 +63,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_group_sources;
     _ = @import("antfly_local_sources").storage_db_resolver_authority;
     _ = @import("antfly_local_sources").storage_db_resolver_curation;
+    _ = @import("antfly_local_sources").storage_db_resolver_domain;
     _ = @import("antfly_local_sources").storage_db_resolver_query_context;
     _ = @import("antfly_local_sources").storage_db_resolver_static_profiles;
     _ = @import("antfly_local_sources").storage_db_native_query_reuse;
@@ -551,8 +552,8 @@ comptime {
     _ = @import("antfly_local_sources").storage_benchmark_device_io;
     _ = @import("antfly_local_sources").storage_benchmark_payload_aliases;
     _ = @import("antfly_local_sources").storage_dense_perf_experiments;
-    _ = @import("antfly_local_sources").storage_posting_refresh_progress;
     _ = @import("antfly_local_sources").storage_posting_checkpoint_pause;
+    _ = @import("antfly_local_sources").storage_posting_refresh_progress;
     _ = @import("antfly_local_sources").storage_posting_rewrite_window;
     _ = @import("antfly_local_sources").storage_primary_ranges_bench;
     _ = @import("antfly_local_sources").storage_projection_ranges;
@@ -689,6 +690,7 @@ comptime {
 test {
     _ = @import("sql_population_cohort_test.zig");
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_region_recovery;
+    _ = @import("antfly_local_sources").storage_db_enrichment_ocr_routing;
     _ = @import("antfly_local_sources").storage_db_enrichment_pdf_page_review;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
     _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;

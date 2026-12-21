@@ -95,6 +95,7 @@ pub const Identity = struct {
     producer: []const u8,
     unit: []const u8,
     fingerprint: ?[]const u8 = null,
+    source_url: ?[]const u8 = null,
     repair_publication: ?RepairPublication = null,
 };
 pub const Owned = struct {
@@ -183,6 +184,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     const provenance_value = object.get("provenance") orelse return error.InvalidDocumentExtractionManifest;
     if (provenance_value != .object) return error.InvalidDocumentExtractionManifest;
     const provenance = provenance_value.object;
+    if (expected.source_url) |url| if (!std.mem.eql(u8, try string(provenance, "source_url"), url)) return error.InvalidDocumentExtractionManifest;
     if (version == .v5 and (object.contains("ocr_render_policy") or provenance.contains("ocr_render_policy"))) return error.InvalidDocumentExtractionManifest;
     var unit: extraction.Unit = .{ .unit_id = undefined, .unit_type = undefined, .text = undefined, .method = undefined };
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types, @typeInfo(extraction.Unit).@"struct".field_attrs) |reflected_name, field_type, field_attrs| {
@@ -250,6 +252,12 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             std.mem.eql(u8, reflected_name, "tables_json") or std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
+            if (comptime std.mem.eql(u8, reflected_name, "grounded_page_json")) {
+                if (format.get(reflected_name)) |item| {
+                    if (!matches(field_type, unit.grounded_page_json, item)) return error.InvalidDocumentExtractionManifest;
+                } else if (unit.grounded_page_json != null) return error.InvalidDocumentExtractionManifest;
+                continue;
+            }
             if (comptime std.mem.eql(u8, reflected_name, "ocr_recovery")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, unit.ocr_recovery, item)) return error.InvalidDocumentExtractionManifest;
@@ -263,11 +271,11 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             } else if (comptime std.mem.eql(u8, reflected_name, "reader_model") or std.mem.eql(u8, reflected_name, "reader_revision")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, @field(unit, reflected_name), item)) return error.InvalidDocumentExtractionManifest;
-                } else if (version == .v8 or version == .v9 or version == .v10 or (version == .v11 and @field(unit, reflected_name) != null)) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v8 or version == .v9 or version == .v10 or ((version == .v11 or version == .v12) and @field(unit, reflected_name) != null)) return error.InvalidDocumentExtractionManifest;
             } else if (comptime std.mem.eql(u8, reflected_name, "reader_provenance_json")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, unit.reader_provenance_json, item)) return error.InvalidDocumentExtractionManifest;
-                } else if (version == .v10 or (version == .v11 and unit.reader_provenance_json != null)) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v10 or ((version == .v11 or version == .v12) and unit.reader_provenance_json != null)) return error.InvalidDocumentExtractionManifest;
             } else if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
                 if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
@@ -373,6 +381,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
         .ocr_embedded_quality = unit.ocr_embedded_quality,
         .quality = quality,
         .ocr_output_quality = unit.ocr_output_quality,
+        .grounded_page_json = unit.grounded_page_json,
         .ocr_recovery = unit.ocr_recovery,
         .ocr_confidence = unit.ocr_confidence,
         .ocr_bbox = unit.ocr_bbox,
@@ -408,6 +417,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
             .quality = quality,
             .tasks = extraction.pageTasks(unit),
             .ocr_output_quality = unit.ocr_output_quality,
+            .grounded_page_json = unit.grounded_page_json,
             .ocr_recovery = unit.ocr_recovery,
             .ocr_confidence = unit.ocr_confidence,
             .ocr_bbox = unit.ocr_bbox,
@@ -453,6 +463,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
                 .ocr_trigger_reasons = unit.ocr_trigger_reasons,
                 .ocr_embedded_quality = unit.ocr_embedded_quality,
                 .ocr_output_quality = unit.ocr_output_quality,
+                .grounded_page_json = unit.grounded_page_json,
                 .ocr_recovery = unit.ocr_recovery,
                 .ocr_confidence = unit.ocr_confidence,
                 .ocr_bbox = unit.ocr_bbox,
@@ -623,6 +634,20 @@ test "ordered artifact inventory typed unit payload validates offsets before acc
         defer alloc.free(encoded);
         try std.testing.expectError(error.InvalidDocumentExtractionManifest, decodeAlloc(alloc, encoded, identity));
     }
+}
+
+test "content aware OCR fingerprints generated blocks separately from literal text" {
+    const a = std.testing.allocator;
+    var unit = extraction.Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .text = @constCast("literal"), .method = @constCast("ocr_text"), .grounded_page_json = @constCast("{}") };
+    const fp = try fingerprints.fingerprintAlloc(a, unit);
+    defer a.free(fp);
+    const raw = try encodeAlloc(a, "doc", "units", unit, fp, "input", "application/pdf", .{ .range_id = "range:0" });
+    defer a.free(raw);
+    var saved = try decodeAlloc(a, raw, .{ .document = "doc", .producer = "units", .unit = unit.unit_id });
+    defer saved.deinit();
+    try std.testing.expectEqualStrings("{}", saved.unit.grounded_page_json.?);
+    unit.grounded_page_json = null;
+    try std.testing.expect(!try fingerprints.matchesPersistedFingerprint(a, unit, fp));
 }
 
 test "OCR resume recovery diagnostics survive storage and detect tampering" {

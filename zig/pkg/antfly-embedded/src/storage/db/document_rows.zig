@@ -35,6 +35,7 @@ pub const Session = Implementation;
 pub const Implementation = struct {
     privacy: ?Source.privacy_read.PolicySnapshot = null,
     required_indexes: ?Source.required_sql_indexes.Lease = null,
+    policy: ?*Source.row_policy_bundle.ReadEvaluation = null,
     row_policy_lease: ?Source.row_policy_gate.Gate.Lease = null,
     range_proofs: ?[]const Types.range_protection.Proof = null,
     text: ?*Source.text_rows.Owner = null,
@@ -170,6 +171,7 @@ pub const Implementation = struct {
     pub fn deinit(self: *Implementation) void {
         if (self.required_indexes) |*lease| lease.deinit();
         if (self.text) |text| text.deinit();
+        if (self.policy) |evaluation| evaluation.deinit();
         if (self.row_policy_lease) |*lease| lease.release();
         self.txn.abort();
         if (self.schema) |*schema| schema.release();
@@ -339,6 +341,7 @@ pub const Implementation = struct {
                     }
                     break :version 0;
                 };
+                if (session.policy) |evaluation| if (!try evaluation.permitsDocument(bytes)) return .@"continue";
                 const visible = if (session.privacy) |policy| try Source.privacy_read.project(temporary, policy, key, bytes, &session.txn) else bytes;
                 const root = try std.json.parseFromSliceLeaky(std.json.Value, temporary, visible, .{ .parse_numbers = false });
                 if (session.filter) |*filter| if (!try filter.matchesJson(temporary, key, root)) return .@"continue";

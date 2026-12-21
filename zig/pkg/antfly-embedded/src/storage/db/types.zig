@@ -1736,6 +1736,10 @@ pub const LookupOptions = struct {
     row_policy_receipt: ?RowPolicyReceipt = null,
     /// Resolved credential filter; evaluated on the full visible document before field projection.
     credential_filter_json: []const u8 = "",
+    /// Permit another active voter to serve the same ReadIndex lookup when
+    /// the preferred remote is unavailable. Local coordinator option only.
+    /// Never set on mutation, lock or maintenance requests.
+    retry_remote_read_index: bool = false,
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,
@@ -2096,7 +2100,7 @@ pub const QualitySummary = struct {
         return n;
     }
 };
-pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review };
+pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so

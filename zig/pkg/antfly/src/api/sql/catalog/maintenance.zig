@@ -311,6 +311,8 @@ fn statistics(root: *execution.Adapter, a: A, table: catalog.Table) !?contract.A
 /// Missing advisory data must never force a second owner admission from a
 /// cursor that already retains the same physical owner's snapshot.
 pub fn prepareStatistics(root: *execution.Adapter, table: catalog.Table) !void {
+    // A table-wide cache key cannot contain samples from a scoped read.
+    if (root.identity.*) |identity| if (identity.tenant_session.len != 0) return;
     if (table.external_base_source != null or root.statistics_reads_started) return;
     try root.context.ensureActive();
     const cache = &root.server.sql_schema_cache.statistics;
@@ -332,6 +334,7 @@ pub fn prepareStatistics(root: *execution.Adapter, table: catalog.Table) !void {
 }
 
 pub fn attachStatistics(root: *execution.Adapter, backing: A, table: catalog.Table, cursor: *catalog.Cursor) !?std.heap.ArenaAllocator {
+    if (root.identity.*) |identity| if (identity.tenant_session.len != 0) return null;
     if (table.external_base_source != null) return null;
     var owner = std.heap.ArenaAllocator.init(backing);
     var retained = false;

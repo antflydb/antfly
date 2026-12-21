@@ -8935,6 +8935,7 @@ pub fn antfly_db_render_resolver_key_json(handle_ptr: ?*anyopaque, resolver_name
     const configs = admission.configs;
     for (configs) |cfg| {
         if (!std.mem.eql(u8, cfg.name, resolver_name.bytes())) continue;
+        if (@import("../storage/db/resolver_domain.zig").isShared(cfg.candidate_key_prefix)) return capi.mapErrorContext(error.InvalidArgument, "shared resolution requires a source record");
         const Mention = struct { text: []const u8, label: []const u8, local_id: []const u8 = "query" };
         var parsed = std.json.parseFromSlice(Mention, handle.alloc, mention_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver mention JSON");
         defer parsed.deinit();
@@ -9008,6 +9009,7 @@ pub fn antfly_db_resolve_query_json(handle_ptr: ?*anyopaque, resolver_name: capi
     const configs = admission.configs;
     for (configs) |*cfg| {
         if (!std.mem.eql(u8, cfg.name, resolver_name.bytes())) continue;
+        if (@import("../storage/db/resolver_domain.zig").isShared(cfg.candidate_key_prefix)) return capi.mapErrorContext(error.InvalidArgument, "shared resolution requires a source record");
         var query_arena = std.heap.ArenaAllocator.init(alloc);
         defer query_arena.deinit();
         var policy_session = @import("resolver_authority.zig").QuerySession.initAdmitted(query_arena.allocator(), handle, cfg.*, &admission) catch |err| return capi.mapError(err);
@@ -9664,7 +9666,10 @@ pub fn antfly_db_curate_entity_json(handle_ptr: ?*anyopaque, entity_table: capi.
         const configs = source.db.core.index_manager.listResolverIdentities(a) catch |err| return capi.mapError(err);
         for (configs) |cfg| {
             if (!std.mem.eql(u8, cfg.table, entity_table.bytes()) or !curation.keyInNamespace(cfg.key_template, entity_key.bytes())) continue;
-            if (input.into) |target| if (!curation.keyInNamespace(cfg.key_template, target)) return capi.mapError(error.InvalidResolverCurationRequest);
+            if (input.into) |target| {
+                curation.requireSameDomain(entity_key.bytes(), target) catch return capi.mapError(error.InvalidResolverCurationRequest);
+                if (!curation.keyInNamespace(cfg.key_template, target)) return capi.mapError(error.InvalidResolverCurationRequest);
+            }
             if (input.action == .redirects) {
                 const state = pure.curation.parseState(a, cfg.curation_json) catch |err| return capi.mapError(err);
                 const aliases = cfg.effectiveAliasesAlloc(a) catch |err| return capi.mapError(err);
@@ -9983,7 +9988,10 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
         const configs = source.db.core.index_manager.listResolverIdentities(a) catch |err| return capi.mapError(err);
         for (configs) |cfg| {
             if (!std.mem.eql(u8, cfg.table, table.bytes()) or !owner.keyInNamespace(cfg.key_template, proposal.key)) continue;
-            if (proposal.into) |into| if (!owner.keyInNamespace(cfg.key_template, into)) return capi.mapError(error.InvalidResolverCurationRequest);
+            if (proposal.into) |into| {
+                owner.requireSameDomain(proposal.key, into) catch return capi.mapError(error.InvalidResolverCurationRequest);
+                if (!owner.keyInNamespace(cfg.key_template, into)) return capi.mapError(error.InvalidResolverCurationRequest);
+            }
             if (operation_name == .create) {
                 pending.append(a, .{ .db = source.db, .source = source.name, .cfg = cfg, .edit = .{ .state = .{}, .merges = &.{}, .changed = false } }) catch |err| return capi.mapError(err);
                 continue;

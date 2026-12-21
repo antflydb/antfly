@@ -33,6 +33,28 @@ const internal_secret = "pk-rewrite-e2e-internal-service-secret-v1";
 const trusted_secret = "pk-rewrite-e2e-trusted-principal-secret-v1";
 const issuer = "pk-rewrite-e2e";
 
+pub fn tenantToken(a: std.mem.Allocator, selected: []const u8, members: []const []const u8) ![]u8 {
+    return tenantTokenAt(a, selected, members, 1);
+}
+
+pub fn tenantTokenAt(a: std.mem.Allocator, selected: []const u8, members: []const []const u8, revision: u64) ![]u8 {
+    const now: i64 = @intCast(@divFloor(platform.time.realtimeNs(), std.time.ns_per_s));
+    const claims = try std.json.Stringify.valueAlloc(a, .{
+        .iss = issuer,
+        .sub = "customer",
+        .principal_kind = "user",
+        .aud = "antfly:tenant",
+        .metadata = .{ .tenant_id = selected, .tenant_ids = members },
+        .auth_revision = revision,
+        .iat = now,
+        .exp = now + 300,
+        .operations = [_][]const u8{"read"},
+        .tables = [_][]const u8{"tenant_docs"},
+    }, .{});
+    defer a.free(claims);
+    return test_helpers.encodeTrustedPrincipalToken(a, trusted_secret, claims);
+}
+
 /// The fixture is the cluster administrator for this disposable deployment.
 /// Registration only advertises a key; it must not silently approve a root.
 /// Use the real signed enrollment and Raft apply path before campaigns need it.
@@ -91,7 +113,7 @@ pub fn waitRelationPublication(alloc: std.mem.Allocator, io: std.Io, metadata: *
     return error.CatalogPublicationNotReady;
 }
 
-fn basicAuthorization(alloc: std.mem.Allocator, username: []const u8, password: []const u8) ![]u8 {
+pub fn basicAuthorization(alloc: std.mem.Allocator, username: []const u8, password: []const u8) ![]u8 {
     const raw = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ username, password });
     defer alloc.free(raw);
     const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
@@ -250,6 +272,7 @@ pub fn waitForDonorRoute(alloc: std.mem.Allocator, io: std.Io, metadata: *metada
 }
 
 pub const Context = struct {
+    root: []const u8 = "",
     alloc: std.mem.Allocator,
     io: std.Io,
     metadata: *metadata_runtime.Server,
@@ -282,6 +305,11 @@ pub const Context = struct {
         client.alloc = alloc;
         const response = try client.readSystemCatalog(self.metadata_uri, input, remaining_ms, null);
         return response.body;
+    }
+
+    pub fn createDataVoter(self: *const Context, node: u64) !*@import("../../hosted_self_fk_integration_test.zig").DataPeer {
+        const peer = @import("../../hosted_self_fk_integration_test.zig").DataPeer;
+        return peer.create(self.alloc, platform.allocator.processAllocator(self.alloc), self.io, self.root, self.metadata_uri, node, trusted_secret, internal_secret, issuer);
     }
 
     pub fn checkDrivers(self: *const Context) !void {
@@ -525,7 +553,8 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         };
         break;
     } else return error.StoreRegistrationNotVisible;
-    var data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, std.time.ns_per_ms);
+    const data_tick = if (@hasDecl(Campaign, "three_voters")) raft.RuntimeCadence.default_raft_tick_ms * std.time.ns_per_ms else std.time.ns_per_ms;
+    var data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, data_tick);
     var data_raft_live = true;
     defer if (data_raft_live) data_raft.deinit();
     try data_raft.start();
@@ -547,6 +576,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     defer alloc.free(token);
     const headers = [_]http.RequestHeader{.{ .name = http_server.trusted_principal_header, .value = token }};
     var context: Context = .{
+        .root = root,
         .alloc = alloc,
         .io = io_impl.io(),
         .metadata = &metadata,
@@ -615,6 +645,9 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
             session_store = try session_backend.?.backend.runtimeStore(alloc, .{ .name = "system/api-transaction-sessions" });
             sessions = @import("../../transactions.zig").DurableSessionStore.initRuntime(alloc, &session_store.?);
         }
+        // A campaign may change deployment config only after all borrowers
+        // have drained and before either HTTP server reopens the catalog.
+        if (@hasDecl(Campaign, "afterCatalogDrain")) try campaign.afterCatalogDrain();
         metadata = try metadata_runtime.Server.init(process_alloc, metadata_cfg);
         metadata_live = true;
         holdScopeRetirement(Campaign, metadata.server.owned_public_http_server);
@@ -657,7 +690,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         };
         break;
     } else return error.StoreRegistrationNotVisible;
-    data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, std.time.ns_per_ms);
+    data_raft = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataRaft }, data_tick);
     data_raft_live = true;
     try data_raft.start();
     data_control = raft.ManagedProgressDriver.init(io_impl.io(), .{ .ptr = &data, .run_once = dataControl }, std.time.ns_per_ms);

@@ -421,8 +421,8 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_httpx_json_test_step = b.step("lib-httpx-json-test", "Run standalone lib/httpx JSON helper tests");
     lib_httpx_json_test_step.dependOn(&run_httpx_json_tests.step);
 
+    // The HTTP protocol corpus uses std.testing.fuzz, which needs Zig's default runner.
     const httpx_tests = b.addTest(.{
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = httpx_mod,
         .filters = selectTestFilters(b, &.{}),
     });
@@ -1493,8 +1493,9 @@ pub fn create(b: *std.Build) ?Artifacts {
     // release below must see their shared compiler/linker/runtime consumers.
     for ([_][]const u8{ "lib-test", "antfly-unit-test", "inference-test", "inference-finetune-test", "unit-test-inventory", "antfly-api-sql-extension-originals-test", "antfly-metadata-sql-extension-test", "sql-package-callable-test" }) |name|
         unit_gate.dependOn(&b.top_level_steps.get(name).?.step);
-    if (strip) @import("pkg/antfly/build/runtime.zig").stripBuildGraph(b);
+    // The macOS final link adds runtime archives that need the same strip policy.
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
+    @import("antfly_platform").strip_policy.apply(b, strip);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
     // Runs last so it sees every test step the build defines.
     const selections = @import("build_support/antfly/test_gate_coverage.zig").add(b, unit_ownership_baseline, &.{

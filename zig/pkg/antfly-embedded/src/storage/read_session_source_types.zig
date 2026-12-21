@@ -16,6 +16,7 @@
 //! Canonical physical dependencies, available only to source session backends.
 //! Keep private session implementation files out of this shared namespace.
 pub const mapper = @import("db/document_mapper.zig");
+pub const row_policy_bundle = @import("db/row_policy_bundle.zig");
 pub const row_policy_gate = @import("db/row_policy_gate.zig");
 pub const table_catalog = @import("db/table_catalog.zig");
 pub const store = @import("docstore.zig");

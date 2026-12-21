@@ -7458,6 +7458,10 @@ pub fn runFromIterator(
     defer if (trusted_principal_secret) |value| alloc.free(value);
     const trusted_principal_issuer = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.issuer");
     defer if (trusted_principal_issuer) |value| alloc.free(value);
+    if (loaded_config) |cfg| {
+        if (cfg.tenant_isolation != null and (!auth_enabled or trusted_principal_secret == null or trusted_principal_secret.?.len < 32 or
+            trusted_principal_issuer == null or trusted_principal_issuer.?.len == 0)) return error.InvalidConfig;
+    }
     if ((trusted_principal_secret == null) != (trusted_principal_issuer == null)) return error.InvalidConfig;
 
     var sql_preparation_authority = try antfly.common.sql_preparation_authority_config.loadRuntime(alloc, setup_io.io(), &secret_store, !hot_standby_role_requested and trusted_principal_secret == null and trusted_principal_issuer == null);
@@ -12227,9 +12231,16 @@ test "standalone encoded reader ABI round trips borrowed payloads" {
         ) ![]antfly.readers.Result {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
-            try std.testing.expectEqualStrings("florence2", model);
-            try std.testing.expectEqualStrings("<OCR>", encoded.prompt.?);
-            try std.testing.expectEqual(@as(i64, 128), encoded.max_tokens.?);
+            if (self.calls == 1) {
+                try std.testing.expectEqualStrings("florence2", model);
+                try std.testing.expectEqual(.read, encoded.task);
+                try std.testing.expectEqualStrings("<OCR>", encoded.prompt.?);
+                try std.testing.expectEqual(@as(i64, 128), encoded.max_tokens.?);
+            } else {
+                try std.testing.expectEqualStrings("detector", model);
+                try std.testing.expectEqual(.detect, encoded.task);
+                try std.testing.expect(encoded.prompt == null and encoded.max_tokens == null);
+            }
             try std.testing.expectEqualStrings("mixed-deadbeef", encoded.source_fingerprint.?);
             try std.testing.expectEqual(@as(usize, 2), encoded.images.len);
             try std.testing.expectEqualStrings("image/png", encoded.images[0].mime_type);
@@ -12299,6 +12310,17 @@ test "standalone encoded reader ABI round trips borrowed payloads" {
         inferenceProviderReadEncodedImages(&lifetime, alloc, "florence2", .{ .images = &invalid_mime_images }),
     );
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    var detection = request;
+    detection.task = .detect;
+    detection.prompt = null;
+    detection.max_tokens = null;
+    const boxes = try inferenceProviderReadEncodedImages(&lifetime, alloc, "detector", detection);
+    defer {
+        for (boxes) |*result| antfly.readers.deinitResult(alloc, result);
+        alloc.free(boxes);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 
     const empty_request = antfly.readers.EncodedRequest{ .images = &.{} };
     const empty_metadata = encodedImageProviderMetadata("florence2", empty_request);
