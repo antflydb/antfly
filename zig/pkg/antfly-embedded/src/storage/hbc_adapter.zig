@@ -18746,7 +18746,18 @@ pub const HBCIndex = struct {
         const generation: *ExperimentalPostingReadGeneration = if (read) blk: {
             const lease = txn.read_lease orelse return txn.getManySorted(namespace, keys, values);
             break :blk @ptrCast(@alignCast(lease.ptr));
-        } else self.experimental_posting_mutation_base_generation orelse return txn.getManySorted(namespace, keys, values);
+        } else self.experimental_posting_mutation_base_generation orelse {
+            try txn.getManySorted(namespace, keys, values);
+            // Bulk publication stages node writes outside the storage batch.
+            // Preserve the sorted read for unchanged children, then apply
+            // the same staged values and tombstones as getNamespaced.
+            if (namespace == .nodes and self.deferred_node_keys.count() != 0) {
+                for (keys, values) |key, *value| {
+                    if (self.stagedNodeKey(key)) |staged| value.* = staged.value;
+                }
+            }
+            return;
+        };
         // Standalone control keeps the historical point lookups while
         // retaining the same generation, workspace, and write scheduler.
         const scalar_control = builtin.is_test and !read and platform.env.getenvBool("ANTFLY_BENCH_SCALAR_MUTATION_METADATA");
