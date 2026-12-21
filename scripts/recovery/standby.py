@@ -22,6 +22,7 @@ import subprocess
 from pathlib import Path
 
 from .evidence import string_set, unique_fields
+from .snapshots import snapshot_identities
 
 
 def _digest(value):
@@ -31,6 +32,38 @@ def _digest(value):
 def validate_pin(pin):
     if not _digest(pin["antfly_sha256"]) or not string_set(pin["refs"]):
         raise ValueError("expected a pinned Antfly build and nonempty standby roster")
+
+    if "snapshot_scopes" in pin:
+        links = pin["snapshot_scopes"]
+        if not isinstance(links, dict) or links.keys() != set(pin["refs"]):
+            raise ValueError("standby snapshot scopes differ from seed roster")
+        for pair in links.values():
+            if not isinstance(pair, dict) or pair.keys() != {"checkpoint", "archive"}:
+                raise ValueError("expected checkpoint and archive snapshot scopes")
+            string_set(list(pair.values()))
+
+
+def _snapshot_sources(pair, paths, reports, mounts):
+    """Bind both verified files to distinct restored snapshots in this scan."""
+    sources = {}
+    identities = set()
+    for role, local in pair.items():
+        path = paths[role]
+        entry, _, scan = reports[local]
+        link = scan.restored_from
+        if not link or path not in mounts.observed:
+            raise ValueError("standby file missing from restored snapshot scan")
+        roots = entry["scope"]["directory_envelope_roots"]
+        root = next((Path(r) for r in roots if Path(r) in path.parents), None)
+        if root is None or mounts.observed[root][0] != mounts.observed[path][0]:
+            raise ValueError("standby file outside its restored snapshot")
+        _, audit, _ = reports[link["scope_id"]]
+        physical = set(snapshot_identities(audit, link["resource"]))
+        if identities.intersection(physical):
+            raise ValueError("standby archive shares its checkpoint snapshot")
+        identities.update(physical)
+        sources[role] = {"local_scope_id": local, **link}
+    return sources
 
 
 def _check_digest(path, expected):
@@ -84,7 +117,7 @@ def _copies(pin, raw):
     return copies
 
 
-def verify_standby(pin, raw, antfly, observe):
+def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
     """Run the operator-selected CLI on every retained pair, without repairing it."""
     copies = _copies(pin, raw)
     if antfly is None:
@@ -108,6 +141,16 @@ def verify_standby(pin, raw, antfly, observe):
         row = copies[ref]
         checkpoint = base / row["checkpoint"]
         archive = base / row["archive"]
+        links = {}
+        if "snapshot_scopes" in pin:
+            if reports is None or mounts is None:
+                raise ValueError("standby snapshot mounts not verified")
+            links["restored_from"] = _snapshot_sources(
+                pin["snapshot_scopes"][ref],
+                {"checkpoint": checkpoint, "archive": archive},
+                reports,
+                mounts,
+            )
         size = register(checkpoint)
         register(archive)
         _check_digest(archive, row["archive_sha256"])
@@ -148,6 +191,7 @@ def verify_standby(pin, raw, antfly, observe):
         verified.append(
             {k: v for k, v in row.items() if k not in ("checkpoint", "archive")}
             | {"size_bytes": size}
+            | links
         )
     return {
         "status": "verified",

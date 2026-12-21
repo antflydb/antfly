@@ -13391,8 +13391,18 @@ the [standby recovery inventory](../docs/reference/s3-storage.md#checking-retain
 The verifier requires an intact checkpoint. A successful repair preview
 that would add rows still blocks clearance. Run the actual restore into
 a new protected location and validate the seed before updating the
-inventory. Public verifier retention is independent of the lifetime of
-a signing key or storage wrapping key.
+inventory.
+
+For snapshot-backed seeds, version 9 requires both the
+checkpoint and its public archive on independently audited restored
+snapshots. Each file must appear under the designated local scope in
+the mounted scan. Use `dependency_manifest.standby_copies` to locate
+the source snapshot and the restored store for each file. The local
+drill used the packaged CLI with simulated Compute Engine and EBS audits.
+It showed that a historical Cloud KMS version on the checkpoint snapshot
+or an old wrapping key in its restored directory blocks retirement even
+after the live stores move to the replacement. Public verifier retention
+is independent of the lifetime of a signing key or storage wrapping key.
 
 The [PostgreSQL recovery tests](e2e/antfly/test_pgwire_replication.py)
 exercise a populated table through `ALTER COLUMN ... SET NOT NULL`.
@@ -14548,7 +14558,7 @@ to reject extra keys as well as missing keys. Include pending voters.
 Version 3 resume checkpoints bind retirement blockers to the evidence.
 Regenerate earlier PR checkpoints before resuming.
 
-For fleet retirement use a version 3 through 8 plan with independent inventory files
+For fleet retirement use a version 3 through 9 plan with independent inventory files
 for local, EBS, AWS Backup, S3 and GCS scopes. The verifier hashes each
 inventory and reconciles its retained resources against the report within
 the audit window. An omitted copy fails reconciliation even when the report
@@ -14567,7 +14577,7 @@ documents and temporary destination keys differ. S3 storage encryption is
 compared per bucket, object key and version, so separate copies can use
 different KMS settings.
 
-Set `fleet_retiring_archive_ciphers` on a version 3 through 8 plan to
+Set `fleet_retiring_archive_ciphers` on a version 3 through 9 plan to
 reconcile cipher dependencies across local artifacts, S3 versions and
 GCS archive recoveries. The [retirement verifier](../scripts/verify_key_retirement_evidence.py)
 rechecks the original scope verdict and independently evaluates each
@@ -14598,14 +14608,14 @@ blocks EBS snapshot verification. These checks use local provider fixtures.
 Hosted recovery still requires independent evidence.
 
 Rerun older S3 audits that lack the authenticated stream ID in `object_id` before
-using them in version 3 through 8 plans. Local native primary archives must
+using them in version 3 through 9 plans. Local native primary archives must
 also agree on each group's wrapping key. Identical retained Lite files must report the same file
 ID and wrapping key. New local audits also require a nonnegative integer
 document count from a complete scan. For matching file digests, the
 fleet verifier compares counts across local mirrors and restored Lite
 files from provider drills. Conflicts leave both scopes unverified and
 withhold the dependency manifest. Older audits without counts contribute
-no count evidence. In versions 3 through 8, AWS Backup inventories
+no count evidence. In versions 3 through 9, AWS Backup inventories
 must agree on the key for each shared recovery point ARN. For EC2 snapshots
 the primary key must also agree with the EBS inventory for the same region,
 account and snapshot ID. When the ARN omits the account, the verifier uses
@@ -14791,7 +14801,7 @@ catalog and shard stream IDs to both copies. The metadata case retained
 the old shard key dependency on the historical generation alone after
 rotation. A cold restore from the provider still requires its own drill.
 
-For dedicated portable AFE prefixes, version 3 through 8 fleet plans can
+For dedicated portable AFE prefixes, version 3 through 9 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated
 archive key against the fleet targets. Missing reports and soft-deleted

@@ -546,7 +546,7 @@ blocks retirement even if both individual audits were clear.
 
 For fleet-wide cipher retirement, add a top-level array such as
 `"fleet_retiring_archive_ciphers": ["aes256-gcm"]` to a version
-3 through 8 plan. List each target once. Include every suite selected
+3 through 9 plan. List each target once. Include every suite selected
 by any scope. The only supported target is `aes256-gcm`.
 Without this array each scope keeps its own
 cipher targets. Leave each scope's selection consistent with its audit.
@@ -615,14 +615,14 @@ ID, wrapping key and reported cipher. For managed archives this includes
 each table's reported file cipher. The verifier compares the cipher for
 each role in a standalone Raft artifact as well.
 
-Version 3 through 8 plans require local and S3 archive reports to include
+Version 3 through 9 plans require local and S3 archive reports to include
 the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
 digits. Rerun audits that predate this field and use the updated reports.
 Rewrapping can preserve the stream ID while changing the ciphertext.
 Keep both generations in the inventory as long as both are retained.
 
 For Compute Engine, add one `gcp-disk-retirement` scope per project to a
-version 3 through 8 plan. Use the
+version 3 through 9 plan. Use the
 [Compute Engine audit](backup-preflight.md#check-compute-engine-disks-and-snapshots-before-cloud-kms-retirement)
 and pin the SHA-256 digest of the exact report bytes as well as the independent
 inventory digest. The example shows the shape for a project with one region
@@ -657,7 +657,7 @@ or a missing snapshot scope also blocks clearance. This scope only verifies
 metadata. Versions 6 and 7 also require a separate restore receipt and
 mounted directory audit for every listed global and regional snapshot.
 
-For a version 3 through 8 local scope with destroyed copies, include
+For a version 3 through 9 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
 independently in `destruction_records_sha256`. The fleet verifier matches
 each destroyed copy and its confirmation time against the registry, then
@@ -695,7 +695,7 @@ The keys in `stores` are local inventory references. Each must identify
 a live `directory_key` under a verified `directory_envelope_roots` path.
 The values are expected replacement wrapping key IDs.
 
-For versions 4 through 8, account for every surviving `directory_key` in
+For versions 4 through 9, account for every surviving `directory_key` in
 every local inventory exactly once. Include live stores in the roster.
 Classify every other envelope in the trusted plan's `retained_directories`
 map, keyed by local scope ID. Each value is a nonempty list of inventory
@@ -1205,7 +1205,7 @@ under the same recovery identity and pin the digest of the complete report
 before fleet verification.
 
 The verifier reads operator evidence offline. For a rolling rotation
-with backup recovery (versions 5–8), pin a successful restore report for
+with backup recovery (versions 5–9), pin a successful restore report for
 every audited S3 version and GCS generation. Version 3 and later plans
 can also opt in per scope. The [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
 covers GCS generations. Soft-deleted generations block that check.
@@ -1336,7 +1336,7 @@ provider key dependency inventory.
 
 Audit each restored directory before rewrapping keys. When the same
 snapshot appears in multiple inventories, including both EBS and AWS
-Backup, versions 6 through 8 compare every surviving inventory entry by format,
+Backup, versions 6 through 9 compare every surviving inventory entry by format,
 payload SHA-256 and separate envelope SHA-256 when present. Each combination
 must appear the same number of times. Local references and inventory order
 can differ. Matching directory keys alone cannot establish that a WAL segment,
@@ -1688,6 +1688,45 @@ fresh evidence. The check cannot discover seeds omitted from the plan,
 prove independent storage failure domains, or replace a restore and
 promotion drill. Continue to audit the volumes and backup objects holding
 these files for their encryption key dependencies.
+
+#### Binding standby files to snapshot keys
+
+Use **version 9** when retaining both files on independently restored
+snapshots. It requires all version 8 evidence. Versions 6 through 8
+can opt into the same binding. Set `snapshot_recovery.verify_mounted_files`
+to `true` and add `snapshot_scopes` to the existing `standby_recovery`
+object. Map every seed reference to the two **local scope IDs** from
+its snapshot restore receipts.
+
+```json
+{
+  "snapshot_scopes": {
+    "orders-2026-12-14": {
+      "checkpoint": "restored-orders",
+      "archive": "restored-verifiers"
+    }
+  }
+}
+```
+
+Place the inventory above the mounted trees so its file paths can use
+`restored-orders/content/standalone-metadata.bin` and
+`restored-verifiers/orders.afver`. Use physical paths without symlinks
+or parent traversal. Each file must be present in the mounted scan
+under one of its scope's directory envelope roots and on the same
+filesystem as that root. Both restores must pass the snapshot checks.
+Two views of the same EBS snapshot through EC2 and AWS Backup do not
+count as independent restores.
+
+For each entry in `dependency_manifest.standby_copies`, follow
+`restored_from.checkpoint` and `restored_from.archive`. Use
+`local_scope_id` to check the recovered envelopes and match `scope_id`
+and `resource` to the immutable provider snapshot. A dependency in
+either scope blocks retirement. Missing or inconsistent evidence
+suppresses the manifest even when the CLI verifies the public archive.
+The plan and the recovery operator still establish which snapshot was
+mounted. The verifier does not contact the cloud provider or establish
+separate failure domains.
 
 #### Earlier plan versions
 

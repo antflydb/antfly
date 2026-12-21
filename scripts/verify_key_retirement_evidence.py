@@ -20,7 +20,7 @@ Version 1 checks each scope's selected keys. Version 2 adds fleet_retiring_keys,
 the exact union of those selections, and checks every listed key against every
 scope. Version 3 additionally requires an inventory path on each scope and
 replays coverage from those independent files before accepting a report.
-Optionally set fleet_retiring_archive_ciphers on versions 3 through 8 to
+Optionally set fleet_retiring_archive_ciphers on versions 3 through 9 to
 check all application inventories against the same cipher targets.
 For archive-only recovery, add backup_recovery and pin report_sha256 on
 each version 3 archive scope. Live voters require a version 5 or later
@@ -38,13 +38,15 @@ Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Rolling plans with retained local backups
 require version 2 recovery receipts. Use stable, unique key identifiers
-across the fleet for versions 2 through 8. Version 6 adds Compute Engine
+across the fleet for versions 2 through 9. Version 6 adds Compute Engine
 snapshot, EBS snapshot and AWS Backup recovery point drills with independent
 restored directory audits.
 Version 7 requires artifact_recovery for every retained filesystem artifact
 and replication spool root. Versions 3 through 6 can opt into this check.
 Version 8 adds standby_recovery, a pinned inventory and CLI build for
 retained standby verifier archives. Versions 3 through 7 can opt in.
+Version 9 binds both files of every standby pair to distinct restored
+snapshot scopes with mounted verification. Versions 6 through 8 can opt in.
 """
 
 import argparse
@@ -255,11 +257,11 @@ def read_archive_pins(entry, base):
 def read_plan(raw, base):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     fields = {"version", "not_before", "valid_until", "scopes"}
-    if isinstance(plan, dict) and plan.get("version") in range(2, 9):
+    if isinstance(plan, dict) and plan.get("version") in range(2, 10):
         fields.add("fleet_retiring_keys")
         if plan["version"] >= 3 and "fleet_retiring_archive_ciphers" in plan:
             fields.add("fleet_retiring_archive_ciphers")
-        if plan["version"] == 8 or (
+        if plan["version"] >= 8 or (
             plan["version"] >= 3 and "standby_recovery" in plan
         ):
             fields.add("standby_recovery")
@@ -277,12 +279,12 @@ def read_plan(raw, base):
         not isinstance(plan, dict)
         or plan.keys() != fields
         or type(plan["version"]) is not int
-        or plan["version"] not in range(1, 9)
+        or plan["version"] not in range(1, 10)
         or not isinstance(plan["scopes"], list)
         or not plan["scopes"]
     ):
         raise ValueError(
-            "expected a version 1, 2, 3, 4, 5, 6, 7 or 8 retirement plan with required scopes"
+            "expected a version 1, 2, 3, 4, 5, 6, 7, 8 or 9 retirement plan with required scopes"
         )
     start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
     if start >= end:
@@ -471,7 +473,7 @@ def read_plan(raw, base):
         scopes.add(unique_scope)
         entry["report"] = path
     fleet = set()
-    if plan["version"] in range(2, 9):
+    if plan["version"] in range(2, 10):
         fleet = string_set(plan["fleet_retiring_keys"])
         selected = {
             key
@@ -527,6 +529,16 @@ def read_plan(raw, base):
         fields = {"path", "sha256", extra}
         if name == "standby_recovery":
             fields.add("antfly_sha256")
+            if plan["version"] >= 9 or (
+                isinstance(recovery, dict) and "snapshot_scopes" in recovery
+            ):
+                fields.add("snapshot_scopes")
+                if not recoveries.get("snapshot_recovery", {}).get(
+                    "verify_mounted_files"
+                ):
+                    raise ValueError(
+                        "standby snapshot scopes require mounted snapshot verification"
+                    )
         if (
             name == mount_owner
             and isinstance(recovery, dict)
@@ -2317,16 +2329,14 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
             raise ValueError("incomplete retained snapshot envelope coverage")
         for provider_id in snapshot_identities(audit, row["source"]):
             restored_copies.setdefault(provider_id, []).append(local_audit["copies"])
-        if scan.resources is not None:
-            # The provider manifest resource and the local audit share this
-            # identity. Publish the link only after all recovery checks pass.
-            scan.restored_from = {
-                "scope_id": row["scope_id"],
-                "resource": row["source"],
-                "snapshot_recovery_sha256": recovery["sha256"],
-                "restored_at": row["restored_at"],
-                "recovered_at": row["recovered_at"],
-            }
+        # Standby recovery needs this provenance even without manifest export.
+        scan.restored_from = {
+            "scope_id": row["scope_id"],
+            "resource": row["source"],
+            "snapshot_recovery_sha256": recovery["sha256"],
+            "restored_at": row["restored_at"],
+            "recovered_at": row["recovered_at"],
+        }
         used.add(local)
         envelope_count += len(stores)
 
@@ -2866,7 +2876,19 @@ def reconcile(
             recovery_sources.append(source)
             evidence = source[0].read_bytes()
             if name == "standby_recovery":
-                outcome = verify_standby(recovery, evidence, antfly, observe_standby)
+                if (
+                    "snapshot_scopes" in recovery
+                    and fleet_result["snapshot_recovery"]["status"] != "verified"
+                ):
+                    raise ValueError("missing verified snapshot recovery for standby")
+                outcome = verify_standby(
+                    recovery,
+                    evidence,
+                    antfly,
+                    observe_standby,
+                    reports=reports,
+                    mounts=mounts,
+                )
             elif name in ("voter_recovery", "artifact_recovery"):
                 if any(
                     entry["audit"] == LOCAL
@@ -2980,6 +3002,8 @@ def reconcile(
                 for identity, (entry, _, scan) in reports.items()
             ],
         }
+        if "snapshot_scopes" in recoveries.get("standby_recovery", {}):
+            manifest["standby_copies"] = fleet_result["standby_recovery"]["copies"]
         manifest["key_index"] = key_reference_index(manifest["scopes"])
         if fleet_ciphers:
             manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])

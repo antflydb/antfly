@@ -9449,19 +9449,10 @@ def test_standby_recovery_rejects_replaced_binary(standby_plan, standby_cli):
     _assert_standby_blocks_retirement(result)
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
-)
-def test_standby_recovery_checks_hybrid_archive_before_clearance(
-    standby_plan, artifact_plan
-):
+def _hybrid_standby_pair(binary, document, checkpoint, archive):
     import struct
     import subprocess
-    from pathlib import Path
 
-    _, document, write, now, checkpoint, archive = standby_plan
-    _, report, _, _ = artifact_plan
-    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
     public = hashlib.shake_256(b"test ML-DSA verifier").digest(2592)
     identity = dict(
         metadata_incarnation="0123456789abcdef0123456789abcdef",
@@ -9507,6 +9498,20 @@ def test_standby_recovery_checks_hybrid_archive_before_clearance(
         archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
     )
 
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
+)
+def test_standby_recovery_checks_hybrid_archive_before_clearance(
+    standby_plan, artifact_plan
+):
+    from pathlib import Path
+
+    _, document, write, now, checkpoint, archive = standby_plan
+    _, report, _, _ = artifact_plan
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    _hybrid_standby_pair(binary, document, checkpoint, archive)
+
     # Eliminate the independent artifact blocker to isolate the seed decision.
     for row in report["copies"]:
         row["verification"]["wrapping_key_id"] = "current"
@@ -9535,6 +9540,185 @@ def test_standby_recovery_checks_hybrid_archive_before_clearance(
     assert blocked["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in blocked
     assert all(k["status"] == evidence.UNVERIFIED for k in blocked["fleet"]["keys"])
+
+
+@pytest.fixture
+def mounted_standby(mounted_plan, compute_plan, standby_files, tmp_path):
+    if not os.environ.get("ANTFLY_BIN"):
+        pytest.skip("requires the packaged CLI")
+    from pathlib import Path
+
+    plan, _ = mounted_plan
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    document, pin, checkpoint, archive = standby_files
+    _hybrid_standby_pair(binary, document, checkpoint, archive)
+    pair = {"checkpoint": "restored-compute-4", "archive": "restored-ebs"}
+    for role, path in (("checkpoint", checkpoint), ("archive", archive)):
+        target = path.rename(tmp_path / pair[role] / path.name)
+        document["copies"][0][role] = str(target)
+    plan["standby_recovery"] = dict(pin(binary), snapshot_scopes={"seed-a": pair})
+    compute_plan[4]()
+
+    return binary, pair
+
+
+def test_standby_snapshot_key_retirement(mounted_standby, snapshot_plan):
+    binary, pair = mounted_standby
+    _, reports, _, publish, now = snapshot_plan
+
+    def verify(manifest=True):
+        return evidence.reconcile(
+            publish(), lambda: now, antfly=binary, dependency_manifest=manifest
+        )
+
+    result = verify()
+    assert result["status"] == evidence.CLEAR, result
+    copies = result["dependency_manifest"]["standby_copies"]
+    assert copies == result["fleet"]["standby_recovery"]["copies"]
+    for role, scope in pair.items():
+        source = copies[0]["restored_from"][role]
+        assert source == {
+            "local_scope_id": scope,
+            **manifest_scopes(result)[scope]["restored_from"],
+        }
+
+    # The live stores are clear. A single retained envelope still prevents retirement.
+    audit = reports[pair["checkpoint"]]
+    audit["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    audit["status"] = evidence.DEPENDENCY
+    assert verify(False)["status"] == evidence.DEPENDENCY
+    result = verify()
+    assert result["status"] == evidence.DEPENDENCY
+    row = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+    assert [d["scope_id"] for d in row["dependencies"]] == [pair["checkpoint"]]
+    for scope in ("local", "missing", "restored-compute-3"):
+        pair["checkpoint"] = scope
+        for manifest in (False, True):
+            rejected = verify(manifest)
+            assert rejected["status"] == evidence.UNVERIFIED
+            assert (
+                rejected["fleet"]["standby_recovery"]["status"] == evidence.UNVERIFIED
+            )
+            assert "dependency_manifest" not in rejected
+
+    pair["checkpoint"] = pair["archive"]
+    with pytest.raises(ValueError, match="duplicate"):
+        verify()
+
+
+def test_standby_rejects_same_ebs_snapshot_in_two_services(tmp_path):
+    from types import SimpleNamespace
+    from recovery.standby import _snapshot_sources
+
+    scope = {"scope": {"directory_envelope_roots": [str(tmp_path)]}}
+    pair = {"checkpoint": "first", "archive": "second"}
+    paths = {role: tmp_path / role for role in pair}
+    mounts = SimpleNamespace(
+        observed={p: (1, i) for i, p in enumerate([tmp_path, *paths.values()])}
+    )
+    ebs = {"scope_id": "ebs", "resource": {"snapshot_id": "snap-123"}}
+    vault = {
+        "scope_id": "vault",
+        "resource": {
+            "vault_arn": "arn:aws:backup:us-west-2:111111111111:backup-vault:owner",
+            "recovery_point_arn": "arn:aws:ec2:us-west-2::snapshot/snap-123",
+        },
+    }
+    reports = {
+        "first": (scope, None, SimpleNamespace(restored_from=ebs)),
+        "second": (scope, None, SimpleNamespace(restored_from=vault)),
+        "ebs": (
+            None,
+            dict(audit=evidence.EBS, region="us-west-2", account_id="111111111111"),
+            None,
+        ),
+        "vault": (None, dict(audit=evidence.VAULTS, account_id="111111111111"), None),
+    }
+    with pytest.raises(ValueError, match="shares its checkpoint snapshot"):
+        _snapshot_sources(pair, paths, reports, mounts)
+
+
+def test_standby_provider_key_blocks_retirement(
+    mounted_standby, snapshot_plan, compute_plan
+):
+    binary, pair = mounted_standby
+    _, reports, drill, publish, now = snapshot_plan
+    target = reports["gcs"]["retiring_keys"][0]
+    checkpoint = reports["compute"]["copies"][-1]
+    checkpoint["kms_key_name"] = target + "/cryptoKeyVersions/1"
+    row = next(r for r in drill["copies"] if r["local_scope_id"] == pair["checkpoint"])
+    row["kms_key_name"] = checkpoint["kms_key_name"]
+    compute_plan[4]()
+    result = evidence.reconcile(
+        publish(), lambda: now, antfly=binary, dependency_manifest=True
+    )
+    assert result["status"] == evidence.DEPENDENCY, result
+    (copy,) = result["dependency_manifest"]["standby_copies"]
+    source = copy["restored_from"]["checkpoint"]
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == target)
+    assert key["dependencies"] == [
+        {"scope_id": source["scope_id"], **source["resource"]}
+    ]
+
+
+def test_standby_version_nine_reconciles_encrypted_artifacts(
+    mounted_standby, artifact_plan, snapshot_plan, packaged_artifact, tmp_path
+):
+    binary, _ = mounted_standby
+    plan, drill, publish, now = artifact_plan
+    _, reports, _, _, _ = snapshot_plan
+    _, _, item, proof, target = packaged_artifact
+    plan["version"] = 9
+    scope = next(s for s in plan["scopes"] if s["id"] == "roots")
+    inventory = tmp_path / scope["inventory"]
+    inventory.write_text(json.dumps({"version": 1, "copies": [item]}))
+    audit = reports["roots"]
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    scope["inventory_sha256"] = audit["inventory_sha256"] = digest
+    fields = {k: proof[k] for k in evidence.ROOT_EVIDENCE} | evidence.descriptor_fields(
+        proof
+    )
+    audit["copies"] = [
+        dict(
+            ref=item["ref"],
+            format=item["format"],
+            expected_sha256=item["sha256"],
+            status="verified_other_key",
+            **fields,
+        )
+    ]
+    drill["copies"] = [
+        dict(
+            scope_id="roots",
+            ref=item["ref"],
+            inventory_sha256=digest,
+            recovered_at=audit["completed_at"],
+            verification=dict(format=item["format"], sha256=item["sha256"], **fields),
+        )
+    ]
+    path = publish()
+    result = evidence.reconcile(
+        path, lambda: now, antfly=binary, dependency_manifest=True
+    )
+    assert result["status"] == evidence.CLEAR, result
+    assert result["dependency_manifest"]["standby_copies"][0]["ref"] == "seed-a"
+    target.write_bytes(bytes(target.stat().st_size))
+    rejected = evidence.reconcile(
+        path, lambda: now, antfly=binary, dependency_manifest=True
+    )
+    assert rejected["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in rejected
+
+
+def test_standby_snapshot_scopes_mandatory_in_version_nine(standby_plan, standby_cli):
+    plan, _, write, now, _, _ = standby_plan
+    binary, _ = standby_cli
+    plan["version"] = 9
+    with pytest.raises(ValueError, match="mounted snapshot verification"):
+        evidence.reconcile(write(binary), lambda: now, antfly=binary)
+    plan["snapshot_recovery"]["verify_mounted_files"] = True
+    with pytest.raises(ValueError, match="invalid standby_recovery"):
+        evidence.reconcile(write(binary), lambda: now, antfly=binary)
 
 
 def test_standby_recovery_rejects_hardlinked_archive(standby_plan, standby_cli):
