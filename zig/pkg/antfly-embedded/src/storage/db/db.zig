@@ -19255,7 +19255,9 @@ pub const DB = struct {
                                 .replace_last_error = true,
                             });
                             candidate_reopenable = durable_repair_id != null;
-                            return ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt -| persisted_build_reprocessed), durable_repair_id, build_resume_key, slice.resume_key.?);
+                            var result = ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt -| persisted_build_reprocessed), durable_repair_id, build_resume_key, cursor);
+                            if (durable_repair_id != null and slice.merge_progress) result.checkpoint_advanced = true;
+                            return result;
                         }
                         break :count_blk slice.rebuilt;
                     },
@@ -19378,7 +19380,8 @@ pub const DB = struct {
                 .replace_last_error = true,
             });
             candidate_reopenable = durable_repair_id != null;
-            return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
+            const advanced = yield_progress.checkpoint_advanced or initial_catch_up.merge_progress or converged_sequence > persisted_candidate_sequence;
+            return .{ .checkpoint_advanced = durable_repair_id != null and advanced, .reprocessed = reprocessed_this_pass, .yielded = true };
         }
         // A generation manifest is a promise that the candidate is
         // independently recoverable. Snapshot construction can legitimately
@@ -19469,7 +19472,8 @@ pub const DB = struct {
                     .replace_last_error = true,
                 });
                 candidate_reopenable = durable_repair_id != null;
-                return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
+                const advanced = yield_progress.checkpoint_advanced or convergence_catch_up.merge_progress or converged_sequence > persisted_candidate_sequence;
+                return .{ .checkpoint_advanced = durable_repair_id != null and advanced, .reprocessed = reprocessed_this_pass, .yielded = true };
             }
             try finalizeShadowNativePostingGeneration(
                 &shadow_manager,
@@ -19510,7 +19514,7 @@ pub const DB = struct {
         }
         // Never publish a private backlog to the live producer gate. Existing
         // readers and writers can continue while the candidate pays it down.
-        if (cfg.kind == .full_text) switch (try shadow_manager.prepareTextRepairHandoff(cfg.name, effective_options)) {
+        if (cfg.kind == .full_text) switch (try shadow_manager.drainTextRepairSegments(cfg.name, effective_options, .handoff)) {
             .ready => {},
             .progressed => return .{ .checkpoint_advanced = true, .reprocessed = reprocessed_this_pass, .yielded = true },
             .deferred => {
@@ -19868,6 +19872,7 @@ pub const DB = struct {
     const ShadowCatchUpResult = struct {
         applied_sequence: u64,
         yielded: bool = false,
+        merge_progress: bool = false,
     };
 
     fn catchUpShadowReplacementUntil(
@@ -19902,6 +19907,16 @@ pub const DB = struct {
         );
         while (applied < target_sequence) {
             try checkArtifactRepairCancelled(options);
+            // Replay defers ordinary compaction too. Bound the private
+            // backlog even when writes keep the target moving across turns.
+            // Fenced replay has its own deadline and post-replay check.
+            if (cooperative and index_ref.kind == .full_text) {
+                switch (try shadow_manager.drainTextRepairSegments(index_ref.name, options, .replay)) {
+                    .ready => {},
+                    .progressed => return .{ .applied_sequence = applied, .yielded = true, .merge_progress = true },
+                    .deferred => return .{ .applied_sequence = applied, .yielded = true },
+                }
+            }
             if (index_ref.kind == .algebraic) {
                 if (options.capacity_check) |check| {
                     try check.current(try shadow_manager.activeIndexStorageBytes(index_ref.name));
@@ -121298,6 +121313,62 @@ test "db cooperative text repair bounds publication debt before first full index
     try std.testing.expectEqual(@as(u64, 0), runtime.stats().backpressure_timeouts);
 }
 
+test "db cooperative text repair pauses replay at a durable window when merges cannot run" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-replay");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .open_mode = .writer_no_replay, .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const cfg: types.IndexConfig = .{ .name = "full_text_index_v1", .kind = .full_text, .config_json = "{}" };
+    _ = try db.admitManagedFullTextIndex(cfg);
+    const path = try std.fmt.allocPrint(alloc, "{s}/replacement", .{tmp.path()});
+    defer alloc.free(path);
+    const checkpoint = try std.fmt.allocPrint(alloc, "{s}/applied-sequences", .{path});
+    defer alloc.free(checkpoint);
+    var shadow = try index_manager_mod.IndexManager.initWithOptions(alloc, path, db.index_backends);
+    defer shadow.deinit();
+    shadow.setIo(db.backend_runtime.io());
+    shadow.setAppliedSequenceCheckpointPath(checkpoint);
+    shadow.updateRange(.{ .start = "", .end = "" });
+    try shadow.registerReplacementIndex(db.core.store, cfg);
+    shadow.text_repair_segment_limit = 4;
+    shadow.test_repair_max_inputs = 1;
+    test_index_repair_catch_up_max_records_per_window = 1;
+    defer test_index_repair_catch_up_max_records_per_window = null;
+    const ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = .full_text };
+    try db.saveShadowReplacementAppliedSequence(alloc, &shadow, checkpoint, ref, db.core.nextDerivedSequence());
+    for (0..16) |i| {
+        var buf: [16]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+        try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"body\":\"replayed\"}" }}, .sync_level = .write });
+    }
+    const target = db.core.nextDerivedSequence();
+    var options = repair_completion_test_options;
+    var token: u8 = 0;
+    options.yield_check = .{ .ptr = &token, .is_requested = struct {
+        fn requested(_: *anyopaque) bool {
+            return false;
+        }
+    }.requested };
+    const paused = try db.catchUpShadowReplacementUntil(alloc, &shadow, checkpoint, ref, target, options, null, 0);
+    try std.testing.expect(paused.yielded and paused.applied_sequence < target);
+    try std.testing.expect(shadow.test_repair_max_attempt >= 2);
+    const count = shadow.textActiveSegmentCountSnapshot(cfg.name);
+    // Each window creates one segment. Keep a tier while replaying even
+    // though handoff will require a smaller publication.
+    try std.testing.expectEqual(index_manager_mod.default_text_merge_max_segments_per_tier + 1, count);
+    const blocked = try db.catchUpShadowReplacementUntil(alloc, &shadow, checkpoint, ref, target, options, null, 0);
+    try std.testing.expect(blocked.yielded);
+    try std.testing.expectEqual(paused.applied_sequence, blocked.applied_sequence);
+    try std.testing.expectEqual(count, shadow.textActiveSegmentCountSnapshot(cfg.name));
+    shadow.test_repair_max_inputs = 2;
+    const resumed = try db.catchUpShadowReplacementUntil(alloc, &shadow, checkpoint, ref, target, options, null, 0);
+    try std.testing.expectEqual(target, resumed.applied_sequence);
+    try std.testing.expect(try shadow.drainTextRepairSegments(cfg.name, options, .handoff) == .ready);
+    try std.testing.expect(shadow.textActiveSegmentCountSnapshot(cfg.name) <= shadow.text_repair_segment_limit);
+    try std.testing.expectEqual(@as(u64, 16), shadow.textIndex(cfg.name).?.snapshot().liveDocCount());
+}
+
 test "db cooperative text repair drains a legacy candidate in cancellable steps across reopen" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("text-repair-handoff");
@@ -121339,14 +121410,14 @@ test "db cooperative text repair drains a legacy candidate in cancellable steps 
         manager.text_repair_segment_limit = 4;
         var repair = repair_completion_test_options;
         repair.cancel_check = .{ .ptr = &token, .is_requested = Stop.requested };
-        try std.testing.expectError(error.Canceled, manager.prepareTextRepairHandoff(name, repair));
+        try std.testing.expectError(error.Canceled, manager.drainTextRepairSegments(name, repair, .handoff));
         try std.testing.expectEqual(@as(u64, 64), manager.textActiveSegmentCountSnapshot(name));
         repair.cancel_check = null;
         repair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
         // Force a failure after reservation. The next owner has to pick
         // up the reduced width even when this slice ends immediately.
         manager.test_repair_max_inputs = 2;
-        try std.testing.expect(try manager.prepareTextRepairHandoff(name, repair) == .progressed);
+        try std.testing.expect(try manager.drainTextRepairSegments(name, repair, .handoff) == .progressed);
         try std.testing.expect(manager.test_repair_max_attempt > 2);
         denied_width = manager.test_repair_max_attempt;
         interrupted_count = manager.textActiveSegmentCountSnapshot(name);
@@ -121356,8 +121427,14 @@ test "db cooperative text repair drains a legacy candidate in cancellable steps 
     defer db.close();
     const manager = db.core.index_manager;
     try std.testing.expectEqual(interrupted_count, manager.textActiveSegmentCountSnapshot(name));
+    // A yield request at the final merge must not send a ready candidate
+    // back through replay. A new write could consume the freed slot again.
+    manager.text_repair_segment_limit = @intCast(interrupted_count - 1);
+    var final_pair = repair_completion_test_options;
+    final_pair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
+    try std.testing.expect(try manager.drainTextRepairSegments(name, final_pair, .handoff) == .ready);
     manager.text_repair_segment_limit = 4;
-    try std.testing.expect(try manager.prepareTextRepairHandoff(name, repair_completion_test_options) == .ready);
+    try std.testing.expect(try manager.drainTextRepairSegments(name, repair_completion_test_options, .handoff) == .ready);
     try std.testing.expect(manager.test_repair_max_attempt >= 2 and manager.test_repair_max_attempt <= denied_width / 2);
     try std.testing.expect(manager.textActiveSegmentCountSnapshot(name) <= 4);
     try std.testing.expectEqual(@as(u64, 64), manager.textIndex(name).?.snapshot().liveDocCount());
