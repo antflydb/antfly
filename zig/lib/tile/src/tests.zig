@@ -345,6 +345,8 @@ test {
     _ = @import("decode_attention_online.zig");
     _ = @import("block_scaled.zig");
     _ = @import("residual.zig");
+    _ = @import("row_rms_bf16.zig");
+    _ = @import("q4_0_tiled_projection.zig");
     _ = @import("rms_q8_1.zig");
 }
 
