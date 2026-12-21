@@ -100,6 +100,14 @@ The [scheduler](../../pkg/antfly/src/api/http_server.zig) passes its original sh
 
 The shard token does not authorize a separate catalog change. Witness cleanup, job failure and final definition replacement still rely on the catalog’s conditional transition. Test those transitions against replaced jobs and changed definitions separately. Temporary relations retain their native owner path.
 
+## Follow-up on competing TEMP cleanup
+
+The [connection](../../pkg/antfly/src/api/sql/catalog/temporary_lifecycle.zig) and [metadata cleanup worker](../../pkg/antfly/src/api/sql/recovery/abandoned_temporary.zig) can reserve the same ended session’s namespace under different nonces. The connection first asks for its own receipt. If none exists, the [catalog read](../../pkg/antfly/src/metadata/retirement/scope/wire.zig) can follow the active namespace lease to the winning admission in the same transaction. It checks the database, namespace, original owner, lease incarnation and retained head. The connection also checks its own registration incarnation.
+
+The losing caller may help the existing job. It keeps its original nonce and waits for a fresh observation. The [physical child](../../pkg/antfly/src/api/table_retirement_coordinator.zig) still requires the selected owner, and catalog publication still requires metadata authority. The [ledger tests](../../pkg/antfly/src/metadata/retirement/scope/test.zig) cover a second nonce, wrong owner generation, a sibling namespace, cold reopen of the abandoned-session job and loss of membership after publication.
+
+The stripped Debug server passed both TEMP cases on each engine after the change, including the repeat with the registration incarnation check. The fault injection kills the metadata owner at reservation. It does not control which cleanup caller wins the reservation. The ledger tests force that ordering separately. The earlier unknown outcome on a QuePaxa session compare remains open.
+
 ## Regression evidence and remaining release checks
 
 The following are existing scenarios located in source. Their names identify the scope of the assertions. They are not results of a test run.

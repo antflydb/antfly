@@ -1360,6 +1360,14 @@ test "SQL scope retirement temporary nonce recovers canonical ownership after na
         defer read.abort();
         const active = (try wire.temporaryObservation(&read, group, probe)).?;
         try std.testing.expectEqualDeep(head, active.work.?.head);
+        var concurrent = probe;
+        concurrent.nonce = @splat(94);
+        try std.testing.expect(try wire.temporaryObservation(&read, group, concurrent) == null);
+        concurrent.rejoin_active = true;
+        const joined = (try wire.temporaryObservation(&read, group, concurrent)).?;
+        try std.testing.expectEqualDeep(active, joined);
+        concurrent.owner.connection_generation += 1;
+        try std.testing.expectError(error.InvalidSqlTemporaryNamespace, wire.temporaryObservation(&read, group, concurrent));
         var mismatched = active;
         mismatched.work.?.head.sequence += 1;
         try std.testing.expectError(error.InvalidScopeRetirement, mismatched.requireFor(active.outcome.?.query));
@@ -1379,6 +1387,7 @@ test "SQL scope retirement temporary nonce recovers canonical ownership after na
     try std.testing.expectError(error.InvalidSqlTemporaryNamespace, wire.temporaryObservation(&read, group, wrong));
     wrong = probe;
     wrong.nonce = @splat(94);
+    wrong.rejoin_active = true;
     try std.testing.expect(try wire.temporaryObservation(&read, group, wrong) == null);
     const catalog = @import("../../../system_catalog/storage.zig");
     try std.testing.expect(try catalog.getById(a, &read, group, .namespace, 901) == null);
@@ -1459,6 +1468,21 @@ test "SQL scope retirement abandoned TEMP checkpoint aborts atomically and retai
         try std.testing.expectEqualDeep(retained_head, observed.current.?);
         try abandonment.verifyHead(scratch, &read, observed.current.?);
         try std.testing.expect(try ledger.member(&read, group, .namespace, 901) != null);
+        // A concurrent close kept its own admission across the restart.
+        // It may help the backstop without adopting its nonce as a receipt.
+        var closing: wire.TemporaryProbe = .{
+            .owner = TemporaryNamespaceFixture.owner,
+            .database_id = 1,
+            .namespace_id = 901,
+            .nonce = @splat(122),
+            .include_work = true,
+            .rejoin_active = true,
+        };
+        const rejoined = (try wire.temporaryObservation(&read, group, closing)).?;
+        try std.testing.expectEqualDeep(retained_query, rejoined.outcome.?.query);
+        try std.testing.expectEqualDeep(retained_head, rejoined.work.?.head);
+        closing.namespace_id = 902;
+        try std.testing.expect(try wire.temporaryObservation(&read, group, closing) == null);
         // The independent namespace/connection and its source remain intact.
         var sibling = (try catalog.getById(scratch, &read, group, .namespace, 902)).?;
         defer sibling.deinit();
