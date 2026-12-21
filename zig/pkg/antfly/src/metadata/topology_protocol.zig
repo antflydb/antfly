@@ -471,7 +471,9 @@ pub const quepaxa_logical_publication_version: u16 = 310;
 pub const replicated_subscription_version: u16 = 311;
 pub const subscription_credential_issuer_version: u16 = 312;
 pub const graph_history_completion_version: u16 = 313;
-pub const current_version: u16 = graph_history_completion_version;
+/// Retrying a relational retirement changes its catalog compare generation.
+pub const relational_retirement_retry_version: u16 = 314;
+pub const current_version: u16 = relational_retirement_retry_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

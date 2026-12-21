@@ -302,6 +302,8 @@ fn setFailure(alloc: Allocator, table: records.TableRecord, failure: []const u8)
     errdefer arena.deinit();
     var job = try metadata.parse(arena.allocator(), table.relational_retirement_json);
     if (failure.len == 0 and job.value.failure.len == 0) return error.InvalidConstraintRetirement;
+    if (failure.len == 0)
+        job.value.retry_generation = std.math.add(u64, job.value.retry_generation, 1) catch return error.InvalidConstraintRetirement;
     job.value.failure = failure;
     var replacement = table;
     replacement.relational_retirement_json = try std.json.Stringify.valueAlloc(arena.allocator(), job.value, .{});
@@ -646,9 +648,14 @@ fn testRetirementDrain(pressure: RetirementPressure) !void {
             const before = (try db.core.getStoreValue(alloc, native.key)).?;
             defer alloc.free(before);
             // A paused job does no storage work. Administrative retry only
-            // clears the diagnostic, retaining its exact owner continuation.
+            // changes the attempt, retaining its exact owner continuation.
             try std.testing.expect(try runPage(alloc, reader, writer, &tables, tables[0], "") == null);
             const update = try retry(alloc, tables[0]);
+            var resumed = try metadata.parse(alloc, update.table.relational_retirement_json);
+            defer resumed.deinit();
+            try std.testing.expectEqual(state.value.retry_generation + 1, resumed.value.retry_generation);
+            try std.testing.expectEqual(state.value.verified_owners, resumed.value.verified_owners);
+            try std.testing.expect(!try metadata.transitionAllowed(alloc, update.table, tables[0]));
             try std.testing.expect(try metadata.transitionAllowed(alloc, tables[0], update.table));
             tables[0] = update.table;
             try owned_updates.append(alloc, update);

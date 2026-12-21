@@ -30,6 +30,9 @@ pub const Job = struct {
     drop: bool = false,
     phase: Phase = .fencing,
     failure: []const u8 = "",
+    /// An administrative retry preserves the native owner proofs but must
+    /// invalidate every outstanding catalog compare from the failed attempt.
+    retry_generation: u64 = 0,
     /// Prefix of the immutable owner list whose linearizable phase proof was
     /// durably observed. Native fences cannot regress while this job pins the
     /// topology, so a successor need not rescan already-verified owners.
@@ -55,6 +58,10 @@ pub const Job = struct {
         try jw.write(@tagName(self.phase));
         try jw.objectField("failure");
         try jw.write(self.failure);
+        if (self.retry_generation != 0) {
+            try jw.objectField("retry_generation");
+            try jw.write(self.retry_generation);
+        }
         try jw.objectField("verified_owners");
         try jw.write(self.verified_owners);
         try jw.endObject();
@@ -102,7 +109,7 @@ pub fn transitionAllowed(alloc: std.mem.Allocator, before: topology.TableRecord,
         if (after.relational_retirement_json.len == 0) return true;
         var job = try parse(alloc, after.relational_retirement_json);
         defer job.deinit();
-        return job.value.phase == .fencing and job.value.failure.len == 0 and job.value.verified_owners == 0 and std.mem.eql(u8, &job.value.source_schema_digest, &digest(before.schema_json)) and
+        return job.value.phase == .fencing and job.value.retry_generation == 0 and job.value.failure.len == 0 and job.value.verified_owners == 0 and std.mem.eql(u8, &job.value.source_schema_digest, &digest(before.schema_json)) and
             std.mem.eql(u8, before.schema_json, after.schema_json) and std.mem.eql(u8, before.read_schema_json, after.read_schema_json);
     }
     var old = try parse(alloc, before.relational_retirement_json);
@@ -114,6 +121,15 @@ pub fn transitionAllowed(alloc: std.mem.Allocator, before: topology.TableRecord,
     const phase = next.value.phase;
     const verified_owners = next.value.verified_owners;
     const failure_changed = !std.mem.eql(u8, next.value.failure, old.value.failure);
+    const retry = old.value.failure.len != 0 and next.value.failure.len == 0;
+    if (retry) {
+        // Replay pre-generation commands only for an unversioned job.
+        if (next.value.retry_generation != 0 or old.value.retry_generation != 0) {
+            const successor = std.math.add(u64, old.value.retry_generation, 1) catch return false;
+            if (next.value.retry_generation != successor) return false;
+            next.value.retry_generation = old.value.retry_generation;
+        }
+    }
     next.value.phase = old.value.phase;
     next.value.failure = old.value.failure;
     next.value.verified_owners = old.value.verified_owners;
@@ -231,13 +247,27 @@ test "distributed txn retirement barrier cursor is monotonic and preserved by fa
     after.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
     try std.testing.expect(try transitionAllowed(alloc, before, after));
     before = after;
+    const failed = before;
     job.failure = "";
+    job.retry_generation = 2;
+    after.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+    try std.testing.expect(!try transitionAllowed(alloc, before, after));
+    job.retry_generation = 1;
     job.verified_owners = 0;
     after.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
     try std.testing.expect(!try transitionAllowed(alloc, before, after));
     job.verified_owners = 1;
     after.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
     try std.testing.expect(try transitionAllowed(alloc, before, after));
+    // A failure from generation zero cannot be applied after retry.
+    try std.testing.expect(!try transitionAllowed(alloc, after, failed));
+    const resumed = after;
+    job.failure = "TransactionTooLarge";
+    after.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+    try std.testing.expect(try transitionAllowed(alloc, resumed, after));
+    try std.testing.expect(!try transitionAllowed(alloc, after, resumed));
+    job.failure = "";
+    after = resumed;
     before = after;
     job.phase = .foreign_keys;
     job.verified_owners = 0;

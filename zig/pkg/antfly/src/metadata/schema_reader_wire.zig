@@ -503,6 +503,10 @@ pub fn requiresInitialCounterEffects(bytes: []const u8) bool {
     return requiresMarker(bytes, "counter_effects");
 }
 
+pub fn requiresRetirementRetry(bytes: []const u8) bool {
+    return bytes.len != 0 and requiresMarker(bytes, "retry_generation");
+}
+
 fn requiresMarker(bytes: []const u8, comptime marker: []const u8) bool {
     if (bytes.len > 64 * 1024 * 1024) return true;
     var buffer: [4096]u8 = undefined;

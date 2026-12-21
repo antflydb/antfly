@@ -83,6 +83,7 @@ fn retryUnapplied(
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const retry = retryUnapplied;
+    pub const retirement = @import("relational_retirement.zig");
     pub const sessionRecord = @import("transaction_session_record.zig");
     pub const sessionWire = transaction_sessions;
     pub const notifications = @import("../system_catalog/sql_notifications.zig");
@@ -510,6 +511,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
+                    required_version != topology_protocol.relational_retirement_retry_version and
                     required_version != topology_protocol.transaction_sessions_version and
                     required_version != topology_protocol.sql_catalog_progress_version and
                     required_version != topology_protocol.source_restore_guard_version and

@@ -1078,6 +1078,112 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     try std.testing.expectEqual(@as(usize, 0), intents.len);
 }
 
+test "QuePaxa HTTP retirement retry fences delayed failures and requires every decoder" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const version = antfly.metadata.topology_protocol.relational_retirement_retry_version;
+    const group = 56;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+
+    const Set = struct {
+        fn decoder(peer: *fixture.Group, value: u16) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = value;
+        }
+    };
+    for (cluster.peers[0..2]) |*peer| Set.decoder(peer, version);
+    Set.decoder(&cluster.peers[2], version - 1);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const lifecycle = adapter.TestDriver.retirement;
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "parents", .schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    };
+    const target =
+        \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    _ = try mounted.waitForApplied(try mounted.propose(40, .{ .upsert_table = table }));
+    _ = try mounted.waitForApplied(try mounted.propose(41, .{ .upsert_range = .{ .table_id = 7, .group_id = 71, .range_id = 71, .start_key = "" } }));
+    var job: lifecycle.Job = .{ .id = @splat(1), .source_schema_digest = lifecycle.digest(table.schema_json), .target_schema_digest = lifecycle.digest(target), .generation_set = @splat(3), .generations = &.{@splat(4)}, .target_schema_json = target, .owners = &.{.{ .group_id = 71, .range_id = 71, .start = "", .end = "" }} };
+    const admin = adapter.adminSource(&mounted);
+    const replace = admin.vtable.replace_table_definition_stamped_with_context.?;
+    _ = try mounted.waitForApplied(try mounted.propose(43, .{ .register_node = .{ .node_id = 7, .role = "data", .lifecycle = antfly.metadata.table_manager.node_lifecycle_active } }));
+    _ = try mounted.waitForApplied(try mounted.propose(44, .{ .upsert_replica_intent = .{
+        .expected_metadata_version = null,
+        .expected_version_fence = 0,
+        .expected_target_drain_requested = false,
+        .replacement = .{ .record = .{ .group_id = 71, .replica_id = 1, .local_node_id = 7 }, .store_id = 0, .peer_node_ids = &.{7} },
+    } }));
+    const original = (try store.getTable(tmp, group, table.table_id)).?;
+    var started = original;
+    started.relational_retirement_json = try std.json.Stringify.valueAlloc(tmp, job, .{});
+    _ = try replace(admin.ptr, .{}, original, started);
+    var failed = started;
+    job.failure = "TransactionTooLarge";
+    failed.relational_retirement_json = try std.json.Stringify.valueAlloc(tmp, job, .{});
+    _ = try replace(admin.ptr, .{}, started, failed);
+    job.failure = "";
+    job.retry_generation = 1;
+    var resumed = started;
+    resumed.relational_retirement_json = try std.json.Stringify.valueAlloc(tmp, job, .{});
+    const before = try mounted.readCut();
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, replace(admin.ptr, .{}, failed, resumed));
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    Set.decoder(&cluster.peers[2], version);
+    _ = try replace(admin.ptr, .{}, failed, resumed);
+    try std.testing.expectEqualDeep(mounted.topologyActivation(version), (try store.topologyActivation(group)).?);
+    const after = try mounted.readCut();
+    try std.testing.expectError(error.TableGenerationChanged, replace(admin.ptr, .{}, started, failed));
+    try std.testing.expectEqualDeep(after, try mounted.readCut());
+    // Even a delayed command that passed preflight before the retry must
+    // compare against the new generation inside the shared apply store.
+    _ = try mounted.waitForApplied(try mounted.proposeAfter(after, 42, .{ .compare_and_replace_table = .{ .expected = started, .replacement = failed } }));
+    try std.testing.expectEqualStrings(resumed.relational_retirement_json, (try store.getTable(tmp, group, table.table_id)).?.relational_retirement_json);
+    job.phase = .foreign_keys;
+    var progressed = resumed;
+    progressed.relational_retirement_json = try std.json.Stringify.valueAlloc(tmp, job, .{});
+    _ = try replace(admin.ptr, .{}, resumed, progressed);
+    for ([_]lifecycle.Phase{ .unique, .ready, .published }) |phase| {
+        job.phase = phase;
+        var next = progressed;
+        if (phase == .published) {
+            next.schema_json = target;
+            next.read_schema_json = table.schema_json;
+        }
+        next.relational_retirement_json = try std.json.Stringify.valueAlloc(tmp, job, .{});
+        _ = try replace(admin.ptr, .{}, progressed, next);
+        progressed = next;
+    }
+    const owner = try mounted.claimWork(0);
+    const awaiting_progress = try mounted.readCut();
+    try mounted.finalizeOneSchemaMigration(owner);
+    try std.testing.expectEqualDeep(awaiting_progress, try mounted.readCut());
+    _ = try mounted.waitForApplied(try mounted.propose(45, .{ .upsert_schema_progress = .{ .table_id = 7, .node_id = 7, .schema_version = 2 } }));
+    const successor = try mounted.claimWork(owner.generation);
+    try std.testing.expectError(error.NotLeader, mounted.finalizeOneSchemaMigration(owner));
+    try mounted.finalizeOneSchemaMigration(successor);
+    const migrated = (try store.getTable(tmp, group, table.table_id)).?;
+    try std.testing.expectEqualStrings("", migrated.read_schema_json);
+    try std.testing.expectEqualStrings(progressed.relational_retirement_json, migrated.relational_retirement_json);
+    var completed = migrated;
+    completed.relational_retirement_json = "";
+    _ = try replace(admin.ptr, .{}, migrated, completed);
+    try std.testing.expectEqualStrings("", (try store.getTable(tmp, group, table.table_id)).?.relational_retirement_json);
+}
+
 test "QuePaxa HTTP fenced FK decoder activation uses all voters and survives a voter outage" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

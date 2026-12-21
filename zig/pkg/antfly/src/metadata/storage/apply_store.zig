@@ -47672,6 +47672,15 @@ pub const ApplyStore = struct {
         if (replacement.relational_retirement_json.len != 0) {
             var retirement = try @import("../relational_retirement.zig").parse(self.alloc, replacement.relational_retirement_json);
             defer retirement.deinit();
+            if (retirement.value.retry_generation != 0) {
+                _ = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.relational_retirement_retry_version) catch |err| switch (err) {
+                    error.TableTopologyProtocolUpgradeRequired => {
+                        try self.recordTableDefinitionRejectionTxn(txn, group_id, current, replacement);
+                        return false;
+                    },
+                    else => return err,
+                };
+            }
             if (current.relational_retirement_json.len == 0) {
                 var target = current;
                 target.schema_json = retirement.value.target_schema_json;
@@ -60826,6 +60835,7 @@ fn decodeTableQueryProjection(alloc: std.mem.Allocator, encoded: []const u8, inc
 
 const TableProjectionMode = enum { identity, schema, query, admission };
 const BorrowedTableProjection = struct {
+    relational_retirement_json: []const u8 = "",
     sql_persistence: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     sql_materialized_view_id: ?u64 = null,
     restore_pending: bool = false,
@@ -60863,6 +60873,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     var materialized_view_id: ?u64 = null;
     var sql_persistence: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null;
     var object_storage_generation: u64 = 0;
+    var relational_retirement_json: []const u8 = "";
     var lake_index_catalog_json: []const u8 = "";
     var sql_native_indexes_json: []const u8 = "";
     while (pos < encoded.len and count < fields.len) : (count += 1) {
@@ -60876,6 +60887,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
             pos += 4;
             const length = try readInt(encoded, &pos, u32);
             if (length > encoded.len - pos) return error.InvalidMetadataTransitionEncoding;
+            relational_retirement_json = encoded[pos..][0..length];
             pos += length;
         }
         lake_index_catalog_json = try readLakeIndexCatalogExtension(encoded, &pos);
@@ -60893,7 +60905,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     // framed fields to validate the encoding, but copy only query-owned data.
     if (count != 5 and count != 6 and count != 8) return error.InvalidMetadataTransitionEncoding;
     if (materialized_view_id == table_id) return error.InvalidMetadataTransitionEncoding;
-    return .{ .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
+    return .{ .relational_retirement_json = relational_retirement_json, .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
         .sql_persistence = sql_persistence,
         .full_text_read_index = if (mode == .query) full_text_read_index else null,
         .table_id = table_id,
@@ -66312,6 +66324,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                 required_version = @max(required_version, topology_protocol.index_publication_release_version);
         } else if (std.mem.startsWith(u8, row.key, tables_prefix)) {
             const table_projection = try borrowTableProjection(row.value, .identity);
+            if (@import("../schema_reader_wire.zig").requiresRetirementRetry(table_projection.relational_retirement_json))
+                required_version = @max(required_version, topology_protocol.relational_retirement_retry_version);
             if (table_projection.full_text_read_index != null)
                 required_version = @max(required_version, topology_protocol.schema_validation_publication_version);
             if (table_projection.schema_reader_requirements) |readers| {
@@ -67426,6 +67440,33 @@ test "SQL scope retirement logical relation directory snapshots retain exact OID
         try damaged.put(foreign, &value);
         try std.testing.expectError(error.InvalidCatalogRecord, verifySqlSequenceCheckpointTxn(a, &damaged));
     }
+}
+
+test "relational topology admission requires the retirement retry decoder on snapshot recovery" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const group: u64 = 21;
+    const incarnation: [32]u8 = @splat('1');
+    var values: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var incarnation_buffer: [160]u8 = undefined;
+    var activation_buffer: [160]u8 = undefined;
+    var key_buffer: [160]u8 = undefined;
+    const activation_key = try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group);
+    try values.put(a, try metadataIncarnationKeyForGroup(&incarnation_buffer, group), &incarnation);
+    var activation: topology_protocol.Activation = .{ .version = topology_protocol.relational_retirement_retry_version - 1, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
+    try values.put(a, activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+    // Keep the table identity and schema fixed. Only the embedded job changes.
+    var table: metadata.TableRecord = .{ .table_id = 7, .name = "parent", .relational_retirement_json = "{\"failure\":\"TransactionTooLarge\"}" };
+    const key = try tableKeyForGroup(&key_buffer, group, table.table_id);
+    var rows = [_]docstore.OwnedKVPair{.{ .key = @constCast(key), .value = try encodeTableRecord(a, table) }};
+    try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
+    table.relational_retirement_json = "{\"retry_generation\":1}";
+    rows[0].value = try encodeTableRecord(a, table);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
+    activation.version = topology_protocol.relational_retirement_retry_version;
+    try values.put(a, activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
+    try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
 }
 
 test "relational index publication snapshot key registry requires the QuePaxa delivery decoder" {

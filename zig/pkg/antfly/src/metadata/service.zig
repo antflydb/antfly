@@ -740,6 +740,9 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     defer if (normalized_names) |bytes| service.alloc.free(bytes);
     if (normalized_names) |bytes| replacement.sql_native_indexes_json = bytes;
     if (comptime validate_projection) {
+        const wire = @import("schema_reader_wire.zig");
+        if (wire.requiresRetirementRetry(expected.relational_retirement_json) or wire.requiresRetirementRetry(replacement.relational_retirement_json))
+            try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.relational_retirement_retry_version);
         if (retained_names.len != 0 or expected.sql_native_indexes_json.len != 0) try ensureSqlNativeIndexNamespaceCapabilityWithContext(service, context);
     }
     try context.ensureActive();
@@ -4001,6 +4004,7 @@ test "system catalog schema validation inspects framed manifests for decoder cap
 // durable record; unrelated schema/placement payloads remain unmaterialized.
 // Both native table commands and catalog envelopes use tableDecoderVersion.
 const TableDecoderFeatures = struct {
+    relational_retirement_json: []const u8 = "",
     indexes_json: @FieldType(metadata_table_manager.TableRecord, "indexes_json") = "{}",
     storage: @FieldType(metadata_table_manager.TableRecord, "storage") = .{},
     lake_index_catalog_json: @FieldType(metadata_table_manager.TableRecord, "lake_index_catalog_json") = "",
@@ -4014,6 +4018,8 @@ const CatalogTopologyFeatures = struct {
 // higher decoder requirement, including the prior definition in a CAS.
 fn tableDecoderVersion(a: std.mem.Allocator, table: anytype) !u16 {
     var required: u16 = 0;
+    if (@import("schema_reader_wire.zig").requiresRetirementRetry(table.relational_retirement_json))
+        required = metadata_topology_protocol.relational_retirement_retry_version;
     required = @max(required, try metadata_topology_protocol.indexAliasDecoderVersion(a, table.indexes_json, false));
     if (table.storage.engine == .object) required = @max(required, metadata_topology_protocol.object_table_engine_version);
     if (table.lake_index_catalog_json.len != 0) required = @max(required, metadata_topology_protocol.lake_index_catalog_version);
@@ -4027,6 +4033,31 @@ fn tableDecoderVersion(a: std.mem.Allocator, table: anytype) !u16 {
     }
 
     return required;
+}
+
+test "relational topology admission gates retirement retries on both sides of the table compare" {
+    const a = std.testing.allocator;
+    const original: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "parents",
+        .relational_retirement_json =
+        \\{"failure":"TransactionTooLarge","target_schema_json":"retry_generation"}
+        ,
+    };
+    var resumed = original;
+    resumed.relational_retirement_json =
+        \\{"failure":"","retry_generation":1}
+    ;
+    const required = metadata_topology_protocol.relational_retirement_retry_version;
+    const legacy = try transitionRequiredCoordinatedDecoderVersion(a, .{ .compare_and_replace_table = .{ .expected = original, .replacement = original } });
+    try std.testing.expect(legacy < required);
+    for ([_]bool{ false, true }) |cleanup| {
+        const command: metadata_storage.TransitionCommand = .{ .compare_and_replace_table = .{
+            .expected = if (cleanup) resumed else original,
+            .replacement = if (cleanup) original else resumed,
+        } };
+        try std.testing.expectEqual(required, try transitionRequiredCoordinatedDecoderVersion(a, command));
+    }
 }
 
 test "relation mutation admission requires guarded plan decoders only for incarnation-bound plans" {

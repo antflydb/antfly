@@ -79,7 +79,13 @@ pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
             .create => |create| if (isGuardedDocumentViewTable(create.table)) document_views else null,
             else => null,
         },
-        .compare_and_replace_table => |change| if (isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement)) document_views else null,
+        .upsert_table => |table| if (@import("schema_reader_wire.zig").requiresRetirementRetry(table.relational_retirement_json)) topology_protocol.relational_retirement_retry_version else null,
+        .compare_and_replace_table => |change| blk: {
+            const wire = @import("schema_reader_wire.zig");
+            if (wire.requiresRetirementRetry(change.expected.relational_retirement_json) or wire.requiresRetirementRetry(change.replacement.relational_retirement_json))
+                break :blk topology_protocol.relational_retirement_retry_version;
+            break :blk if (isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement)) document_views else null;
+        },
         else => null,
     };
 }
@@ -92,6 +98,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
     else if (version <= restore_topology_version)
         restore_activation_decoder_version
     else switch (version) {
+        topology_protocol.relational_retirement_retry_version => version,
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
         graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.native_schema_migration_version, topology_protocol.native_fk_loss_version, topology_protocol.native_initial_fk_receipt_version, topology_protocol.native_initial_fk_cancel_version, topology_protocol.native_initial_fk_adoption_version, topology_protocol.native_initial_fk_provision_recovery_version, topology_protocol.native_initial_fk_forward_recovery_version, topology_protocol.native_initial_fk_image_replacement_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,
         else => null,
@@ -374,7 +381,15 @@ pub fn Group(comptime Peer: type) type {
                         if ((try capture.store.getTableTransitionFence(capture.group, table.table_id)).active()) continue;
                         var final = try @import("table_manager.zig").cloneTable(capture.a, table);
                         try @import("schema_migration_finalization.zig").apply(capture.a, &final);
-                        capture.pending = .{ .compare_and_replace_table = .{ .expected = table, .replacement = final } };
+                        // A published retirement keeps its job until the read
+                        // layout is gone. Use the same migration cleanup as
+                        // reconciliation, conditional on this exact catalog cut.
+                        capture.pending = if (table.relational_retirement_json.len == 0)
+                            .{ .compare_and_replace_table = .{ .expected = table, .replacement = final } }
+                        else if (try @import("relational_retirement.zig").permitsMigrationCleanup(capture.a, table, final))
+                            .{ .upsert_table = final }
+                        else
+                            continue;
                         return;
                     }
                 }

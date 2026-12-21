@@ -234,6 +234,34 @@ def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
         assert read_committed_document(api, f"{path}/documents/row") == {"id": 1}
         assert read_committed_document(api, f"{path}/documents/duplicate") == {"id": 1}
 
+        if cluster is not None:
+            # The quorum must accept writes before the offline voter returns.
+            # Removing the old layout requires every host's schema report.
+            cluster.restart_crashed_node(metadata=False, index=0)
+
+        # Schema publication precedes removal of the old read layout. After
+        # cold recovery the owner must finish both cleanup steps.
+        def finalized():
+            status = _constraint_status(api, "retiring", prefix)
+            return (
+                status is not None
+                and status.get("schema_version") == 1
+                and status.get("state") == "enforced"
+                and status.get("retirement") is None
+            )
+
+        assert wait_until(finalized, timeout_s=60), (
+            _constraint_status(api, "retiring", prefix),
+            [
+                snapshot.get("schema_progresses")
+                for snapshot in cluster.metadata_snapshots()
+                if snapshot is not None
+            ]
+            if cluster is not None
+            else None,
+            (cluster or api).debug_logs()[-5000:],
+        )
+
 
 @pytest.mark.parametrize(
     "original,replacement,accepted",
