@@ -55178,12 +55178,11 @@ test "model selection split reader ignores unlisted ONNX graphs" {
     var reader = try @import("../readers/vision_reader.zig").LoadedVisionReader.loadFromDirWithControl(a, root, &manager.session_manager, &manager, selected.bind(InferenceExecutionControl{ .io = io, .native_call_policy = .in_process }));
     defer reader.deinit();
     try std.testing.expect(reader.owns_sessions);
-    const invalid = try a.dupe(u8, listed);
-    defer a.free(invalid);
-    const hash_at = std.mem.indexOf(u8, invalid, &hex).?;
-    @memset(invalid[hash_at..][0..64], '0');
-    try tmp.dir.writeFile(io, .{ .sub_path = ".antfly-download-complete.json", .data = invalid });
-    try std.testing.expectError(error.ChecksumMismatch, @import("../pipelines/encoder_decoder.zig").findEncoderDecoderPaths(a, root));
+    // Metadata-only authentication trusts a correctly sized file regardless
+    // of its declared digest; shrink the encoder graph so a size change is
+    // still caught here.
+    try tmp.dir.writeFile(io, .{ .sub_path = "encoder_model.onnx", .data = bytes[0 .. bytes.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, @import("../pipelines/encoder_decoder.zig").findEncoderDecoderPaths(a, root));
 }
 
 test "model selection VAD cache bounds residency and streaming retains retired generations" {
