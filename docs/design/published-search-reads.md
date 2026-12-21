@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Runs 1043–1045 at `c443aaeb2c` returned 7,361 exact reads across 2,400 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Runs 1043–1045 passed both internal and public deadline gates after the committed membership read fix. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | All 2,472 decisions retired across runs 1043–1045. Up to ten commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1052 at `758cf950ee` returned 1,586 exact reads across 600 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Runs 1043–1045 and 1052 passed both internal and public deadline gates. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | All 624 decisions retired in 1052. Up to ten commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -395,6 +395,21 @@ stripe per batch. Read-only cache misses, non-ordered pressure trimming
 and final retirement still perform work
 under the stripe. Measure those paths separately under cache churn.
 
+For a WAL-backed ordered write with a maintenance owner, a foreground
+soft-compaction preference applies only to ordinary writers. Both
+preflight and the last serialized WAL check delegate hard pressure.
+Enforce the byte cap on the actual prepared root even when the store
+has only one count-triggered slot. An indivisible oversize candidate
+fails before publication. A full slot yields to the worker.
+
+Retain the request through rotation. If a file build fails, retain the
+immutable prefix and its WAL coverage. Use the owner registry for a
+delayed retry on detached runtimes and advertise the deadline to
+external schedulers. A transient failure must not require another write.
+An exhausted strict budget must wait for capacity instead of repeatedly
+submitting work. Custom lanes without a runtime probe need their host
+to drive maintenance.
+
 Implementation and qualification are tracked separately.
 
 - [x] Prove aggregate capacity cannot be spent twice by overlapping
@@ -527,8 +542,16 @@ Implementation and qualification are tracked separately.
 - [x] Run 975 passed 14 QuePaxa mounted-table tests. Checkpoint replay
   binds placement to the validated replica and rejects mismatched group,
   incarnation or configuration. This does not certify leadership.
-- [ ] Prove QuePaxa baseline discovery, exact prefix admission and
-  quorum-confirmed recovery before enabling automatic activation.
+- [x] Run 1046 passed 15 mounted QuePaxa cases. Rejected stale mounts
+  and prefix hashes did not append a barrier. Reobserving after a lost
+  response did not append a second one.
+- [x] Run 1048 at the QuePaxa changes in `306ab9f3be` passed all 98
+  build steps. The 15 mounted cases include sampling the projected
+  decoder floor between quorum reads and rejecting a mismatched
+  observation. Eight ordered apply and 30 admission tests also passed.
+- [ ] Obtain quorum-confirmed drain and install receipts across owner
+  replacement before enabling automatic QuePaxa activation. A decoder
+  barrier alone gives no authority to install or serve a timeline.
 - [x] Build 977 passed all 137 steps. Run 978 without verbose storage
   tracing passed all 3,289 reads (3,163 accelerated and 126 forced)
   over 600 batches. No internal waits, up to nine commits during a scan,
@@ -734,6 +757,22 @@ Implementation and qualification are tracked separately.
   Process RSS measures neither precise reader ownership nor leaked bytes.
   These are local Raft results. They do not qualify distributed QuePaxa,
   v0.3.x or production.
+- [x] Build 1051 at `758cf950ee` passed 155 steps with
+  `-Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1`.
+  Results were 660 LSM, one FD link, eight ordered apply, 30 admission
+  and 15 mounted QuePaxa tests, 24 skips, no reported leaks. Both
+  external and detached worker flushes yield before compaction.
+- [x] Run 1052 used that binary on the local Raft #2164 fixture.
+  Four readers checked 120,000 rows across 16 shards during 600
+  replacements. All 1,586 reads matched batch versions and buckets.
+  No public failures or internal waits. All 624 decisions retired.
+  The seed trace included three slow prepare refusals. The longest
+  traced native completion took 652 ms. Up to ten commits overlapped
+  a scan. Materialized p99 was 1,462 ms (1,490 reads), forced scan
+  p99 5,285 ms (96 reads), batch p99 1,060 ms. Throughput was 4.21
+  reads/s. Peak combined RSS was 1,957,536 KiB and peak combined disk
+  was 503,400 KiB. RSS at retirement was 1,795,280 KiB. This shorter
+  run did not measure idle reclamation or qualify distributed QuePaxa.
 - [ ] Qualify cache churn and multi-owner overload at cluster scale.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures
@@ -742,6 +781,20 @@ Implementation and qualification are tracked separately.
   and no reported leaks. Ordered rotation reserves the queue slots and
   one header before WAL append. Injected allocation failure leaves no
   WAL record, immutable generation or publication attempt.
+- [x] Run 1047 passed 659 LSM tests and the FD link check with 24
+  skips and no reported leaks. A forced rotation allocation failure
+  left one durable record readable. An idle owner retried the rotation
+  without another append.
+- [x] Runs 1049 and 1050 added a failed file build after failed
+  rotation. Eight additional writes during each delay were refused.
+  Exactly one WAL record and one flush survived both failures.
+  Both soft compaction policies enforce the byte cap. The last WAL
+  admission guard yielded without checkpointing. Run 1050 passed
+  660 LSM cases and the FD check with 24 skips and no reported leaks.
+  With one queue slot and one probe per pass, a second owner recovered
+  a refused submission within two passes while the first remained
+  delayed. Both values were readable. This deterministic test uses a
+  manual runtime and does not establish tail latency under overload.
 - [ ] Audit other local capacity reservations. Eliminate foreground
   flush and compaction loops for worker-backed stores. Keep synchronous
   durability for stores without a background owner.
