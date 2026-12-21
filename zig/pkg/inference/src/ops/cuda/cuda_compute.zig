@@ -30148,7 +30148,7 @@ const RouteGrouping = struct {
 
     fn build(compute: *CudaCompute, ids: buffer_mod.DeviceBuffer, routes: usize, experts: usize) !?RouteGrouping {
         if (compute.kernels.route_group_count == null or compute.kernels.q4_0_grouped_mm == null) return null;
-        const max_tiles = routes / 64 + @min(routes, experts);
+        const max_tiles = @import("antfly_tile").quant_matmul.maxTiles(routes, experts);
         if (max_tiles > 65535) return null;
         const counts_bytes = experts * 4;
         const total = counts_bytes * 2 + routes * 4 + max_tiles * 16 + 16;
