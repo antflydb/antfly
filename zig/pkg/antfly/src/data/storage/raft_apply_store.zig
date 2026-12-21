@@ -164,6 +164,7 @@ pub const RaftApplyStore = struct {
         group: u64,
         cold_open: bool = false,
         deny_open: bool = false,
+        park_close: bool = false,
         started: std.atomic.Value(bool) = .init(false),
         release: std.atomic.Value(bool) = .init(false),
     };
@@ -178,6 +179,13 @@ pub const RaftApplyStore = struct {
         opening_stores: u32 = 0,
         active_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
         placement_filter_enabled: bool = false,
+
+        // Reserve retirement fences when acquiring a slot, never during
+        // placement commit or last-reader release. Include in-flight opens
+        // because their stores return without another allocation.
+        fn reservePreparation(shard: *BatchShard, alloc: std.mem.Allocator) !void {
+            try shard.generation_preparations.ensureUnusedCapacity(alloc, shard.stores.count() + shard.opening_stores + 1);
+        }
 
         // Any in-flight generation may need one new summary on return.
         // Every insertion (including a cold load) preserves those slots so
@@ -583,10 +591,9 @@ pub const RaftApplyStore = struct {
     }
 
     fn closeRetiredGroupIfDrainedLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) void {
-        _ = self;
         if (!shard.placement_filter_enabled or shard.active_groups.contains(group_id) or groupStorePinnedLocked(shard, group_id)) return;
-        if (shard.stores.fetchRemove(group_id)) |removed| removed.value.close();
         _ = shard.batches.remove(group_id);
+        if (shard.stores.contains(group_id)) self.closeFencedStoreLocked(shard, group_id);
     }
 
     fn evictOldestGroupStoreLocked(self: *RaftApplyStore, shard: *BatchShard, exclude_group_id: ?u64) bool {
@@ -634,13 +641,22 @@ pub const RaftApplyStore = struct {
     fn trimOrderedStoreLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) void {
         if (shard.stores.count() <= self.groupStoreTarget()) return;
         const id = oldestEvictableGroupLocked(shard, group_id) orelse return;
-        // Optional relief must never fail a committed entry. Keep the slot
-        // charged and the path fenced until the backend has drained.
-        shard.generation_preparations.putNoClobber(self.alloc, id, .opening) catch return;
+        self.closeFencedStoreLocked(shard, id);
+    }
+
+    fn closeFencedStoreLocked(self: *RaftApplyStore, shard: *BatchShard, id: u64) void {
+        std.debug.assert(!groupStorePinnedLocked(shard, id));
+        shard.generation_preparations.putAssumeCapacity(id, .opening);
         const retiring = shard.stores.fetchRemove(id).?.value;
         shard.opening_stores += 1;
         const io = self.runtimeIo();
         shard.mutex.unlock(io);
+        if (builtin.is_test) if (self.test_park_projection) |park| {
+            if (park.group == id and park.park_close) {
+                park.started.store(true, .release);
+                while (!park.release.load(.acquire)) platform.time.yieldBriefly();
+            }
+        };
         retiring.close();
         shard.mutex.lockUncancelable(io);
         shard.opening_stores -= 1;
@@ -664,6 +680,7 @@ pub const RaftApplyStore = struct {
         if (self.read_only and !self.pathExists(path)) return null;
         // A sibling can resize the cache while an ordered open is away.
         // Reserve both the physical slot and the map insertion before I/O.
+        try shard.reservePreparation(self.alloc);
         try shard.stores.ensureUnusedCapacity(self.alloc, shard.opening_stores + 1);
         var relieve = false;
         while (true) {
@@ -705,7 +722,8 @@ pub const RaftApplyStore = struct {
                 const id = oldestEvictableGroupLocked(shard, null) orelse return error.RaftApplyWriterUnavailable;
                 // Block reopening this path until close has drained all
                 // workers. The replacement inherits the victim's slot.
-                try shard.generation_preparations.putNoClobber(self.alloc, id, .opening);
+                try shard.reservePreparation(self.alloc);
+                shard.generation_preparations.putAssumeCapacity(id, .opening);
                 victim = id;
                 retiring = shard.stores.fetchRemove(id).?.value;
             }
@@ -754,7 +772,8 @@ pub const RaftApplyStore = struct {
         const cached = shard.stores.get(group_id);
         if (cached == null) {
             if (shard.generation_preparations.contains(group_id)) return error.RaftApplyWriterUnavailable;
-            try shard.generation_preparations.putNoClobber(self.alloc, group_id, .append);
+            try shard.reservePreparation(self.alloc);
+            shard.generation_preparations.putAssumeCapacity(group_id, .append);
         }
         defer if (cached == null) self.finishGenerationPreparationLocked(shard, group_id);
         const store = cached orelse (try self.acquireGroupStoreLocked(shard, group_id, !self.read_only, true)) orelse return null;
@@ -762,6 +781,7 @@ pub const RaftApplyStore = struct {
         try self.requirePublishedStoreLocked(shard, group_id);
         store.last_access = self.nextGroupStoreAccess();
         try self.retainSnapshotReaderLocked(shard, group_id);
+        self.trimOrderedStoreLocked(shard, group_id);
         return store;
     }
 
@@ -823,7 +843,7 @@ pub const RaftApplyStore = struct {
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
-        try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
+        try shard.reservePreparation(self.alloc);
         if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
         shard.generation_preparations.putAssumeCapacity(group_id, .replace);
     }
@@ -873,7 +893,7 @@ pub const RaftApplyStore = struct {
             try shard_state_store.requireRetainedStatementCut(self.alloc, &previous.store, group_id, current.last_entry_index, try shard_state_store.snapshotStatementDrain(group_id, snapshot), incoming_route);
             if (retained != null) try shard_state_store.verifyRetainedRaftReceipts(&previous.store, snapshot);
         }
-        try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
+        try shard.reservePreparation(self.alloc);
         if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
         shard.generation_preparations.putAssumeCapacity(group_id, .replace);
         return true;
@@ -1606,7 +1626,7 @@ pub const RaftApplyStore = struct {
             defer shard.mutex.unlock(io);
             try self.waitForGenerationPreparationLocked(shard, group_id);
             if ((try self.ensureLoaded(shard, group_id)) != null) return false;
-            try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
+            try shard.reservePreparation(self.alloc);
             try shard.reserveSummary(self.alloc);
             const store = try self.writableGroupStoreLocked(shard, group_id);
             shard.generation_preparations.putAssumeCapacity(group_id, .replace);
@@ -1753,7 +1773,7 @@ pub const RaftApplyStore = struct {
             const current = (try self.ensureLoaded(shard, group_id)) orelse
                 return false;
             if (!batchIdentityEqual(current.*, expected)) return false;
-            try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
+            try shard.reservePreparation(self.alloc);
             const store = try self.writableGroupStoreLocked(shard, group_id);
             shard.generation_preparations.putAssumeCapacity(group_id, .replace);
             break :prepare store;
@@ -2717,7 +2737,8 @@ pub const RaftApplyStore = struct {
 
         // Own the entire Ready, including all prefixes. Retirement during
         // I/O must not close and reopen this group between durable writes.
-        try shard.generation_preparations.putNoClobber(self.alloc, group_id, .append);
+        try shard.reservePreparation(self.alloc);
+        shard.generation_preparations.putAssumeCapacity(group_id, .append);
         defer self.finishGenerationPreparationLocked(shard, group_id);
 
         if (!self.read_only and !shard.stores.contains(group_id))
@@ -7744,6 +7765,35 @@ test "data raft cold protocol observation keeps a sibling writable and fences th
     try std.testing.expectEqual(0, stripe.generation_preparations.count());
     try std.testing.expectEqual(0, stripe.opening_stores);
     try store.writeBatch(1, 1, entry);
+
+    // Simulate a reduction in the pressure target with no new writes.
+    store.max_cached_group_stores_per_shard = 1;
+    _ = try store.workAssignment(1);
+    try std.testing.expectEqual(1, stripe.stores.count());
+    try std.testing.expect(stripe.stores.contains(1));
+    store.max_cached_group_stores_per_shard = 2;
+    _ = try store.workAssignment(sibling);
+    try store.retainActiveGroups(&.{ 1, sibling });
+    _ = (try store.pinPublishedGroup(1)) orelse return error.MissingDataBatch;
+    try store.retainActiveGroups(&.{sibling});
+    try std.testing.expect(stripe.stores.contains(1));
+    park = .{ .group = 1, .park_close = true };
+    var closer = try std.testing.io.concurrent(RaftApplyStore.releaseSnapshotReader, .{ &store, 1 });
+    defer {
+        park.release.store(true, .release);
+        closer.await(std.testing.io);
+    }
+    attempts = 0;
+    while (!park.started.load(.acquire) and attempts < 100_000) : (attempts += 1) platform.time.yieldBriefly();
+    try std.testing.expect(park.started.load(.acquire));
+    try std.testing.expect(stripe.mutex.tryLock());
+    stripe.mutex.unlock(store.runtimeIo());
+    try store.retainActiveGroups(&.{ 1, sibling });
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, store.workAssignment(1));
+    const next = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=") }});
+    defer a.free(next);
+    try store.writeBatch(sibling, 2, next);
+    try std.testing.expectEqual(@as(u64, 2), (try store.observeMergeMembership(a, sibling)).applied_index);
 }
 
 fn testProjectionIsolation(cold_open: bool) !void {
