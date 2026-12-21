@@ -931,6 +931,12 @@ pub fn firstTokenCoalesceLimit() usize {
     return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS") orelse 2048;
 }
 
+/// Whether a prefill chunk runs as one command frame (see
+/// `decoder_step_executor.Executor.forward`).
+fn prefillFrameEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_FRAME", true);
+}
+
 const PreparedEmbeddingOutput = decoder_routes.PrefillOutputIntent;
 
 pub const Runtime = struct {
@@ -1042,7 +1048,26 @@ pub const Runtime = struct {
         defer if (execution_scope) |*scope| scope.deinit();
         const phase_timer = @import("antfly_readers").pipeline_metrics.start(.prefill);
         defer phase_timer.finish();
-        return @import("invocation_observation.zig").callContextOperationClassified(&self.forward.context, .prefill, classifyChunkOutcome, @This().runChunkUnobserved, .{ self, request });
+        // The direct path's frame; the scheduled path owns its own. A frame
+        // already active is left to its owner, and a host readback inside
+        // the chunk flushes the frame first.
+        const cb = self.forward.context.cb;
+        const frame_eligible = prefillFrameEnabled() and cb.traits().command_frames;
+        const framed = if (frame_eligible) cb.decoderRuntimeBeginFrame() catch false else false;
+        if (framed) cb.decoderRuntimeSetActiveFrameRegime(.prefill) catch {};
+        errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+        const outcome = try @import("invocation_observation.zig").callContextOperationClassified(&self.forward.context, .prefill, classifyChunkOutcome, @This().runChunkUnobserved, .{ self, request });
+        if (framed) {
+            switch (outcome) {
+                // A memory-budget retry abandons this attempt's chunk size
+                // entirely; the caller re-issues a smaller chunk from
+                // scratch. Anything encoded into this frame belongs to the
+                // too-large attempt, so drop it rather than submit it.
+                .retry_chunk_size => cb.decoderRuntimeCancelFrame() catch {},
+                .complete => try cb.decoderRuntimeSubmitAndWaitFrame(),
+            }
+        }
+        return outcome;
     }
 
     fn runChunkUnobserved(self: *Runtime, request: ChunkRequest) !ChunkOutcome {

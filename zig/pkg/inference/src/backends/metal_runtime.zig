@@ -20194,6 +20194,16 @@ pub extern fn antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtim
 pub extern fn antfly_metal_configure_grouped_flash_prefill(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_prefill_sg(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_high_row_mm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+// Process-wide, monotonic (never reset) counters: command buffers completed
+// and failed, their summed GPU-busy nanoseconds, and timestamp-missing
+// occurrences. A snapshot before and after a span (one prefill
+// call) gives that span's GPU-busy time and command buffer count.
+pub extern fn antfly_metal_telemetry_snapshot(values: [*]u64) void;
+pub const metal_telemetry_command_completed_index: usize = 6;
+pub const metal_telemetry_command_failed_index: usize = 7;
+pub const metal_telemetry_gpu_nanos_index: usize = 8;
+pub const metal_telemetry_gpu_timestamp_missing_index: usize = 9;
+pub const metal_telemetry_count: usize = 19;
 pub extern fn antfly_metal_decode_runtime_argmax_into(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
