@@ -88,8 +88,12 @@ fn recurrentIndex(layer: usize) usize {
 /// later releases of the same architecture have stored it as IQ4_NL
 /// instead (same 128-wide rows, a different block format), so the loader
 /// detects which one is present from the GGUF tensor type rather than
-/// assuming Q5_0.
-pub const PleTableFormat = enum { q5_0, iq4_nl };
+/// assuming Q5_0. The RadixArk ModelOpt NVFP4 checkpoint stores the same
+/// table as one E4M3 byte per value plus a single checkpoint-wide F32
+/// scale (`ple.ple_embedding.ngram_embedding.weight_scale`); that scale is
+/// not a GGUF tensor type, so it is threaded through separately (see
+/// `Constants.ple_scale`) instead of being folded into this enum.
+pub const PleTableFormat = enum { q5_0, iq4_nl, e4m3 };
 
 pub fn pleTableFormatFromTensorType(tensor_type: tensor_types.TensorType) !PleTableFormat {
     if (tensor_type != .known) return error.UnsupportedTensorType;
@@ -139,10 +143,27 @@ fn dequantizeIq4NlRow(table: []const u8, row: usize, out: *[128]f32) !void {
     }
 }
 
-fn dequantizePleRow(format: PleTableFormat, table: []const u8, row: usize, out: *[128]f32) !void {
+/// One 128-wide E4M3 row: 128 bytes, each `antfly_decode_e4m3`'s signed
+/// OCP E4M3 code (sign, 4-bit exponent, 3-bit mantissa; see
+/// `ops/cuda/kernels/block_scaled_formats.cuh`) times the checkpoint-wide
+/// scale the n-gram table ships alongside it (`ple.ple_embedding
+/// .ngram_embedding.weight_scale`, read once into `Constants.ple_scale`).
+/// `runtime/kv/pool.zig`'s `fp8E4M3ToF32` already decodes that exact bit
+/// layout for the retain-all KV cache, so this reuses it rather than a
+/// second copy.
+fn dequantizeE4M3Row(table: []const u8, row: usize, scale: f32, out: *[128]f32) !void {
+    const row_bytes = 128;
+    const start = std.math.mul(usize, row, row_bytes) catch return error.InvalidTensorShape;
+    if (start + row_bytes > table.len) return error.InvalidTensorShape;
+    const kv_pool = @import("../runtime/kv/pool.zig");
+    for (out, table[start..][0..row_bytes]) |*v, code| v.* = kv_pool.fp8E4M3ToF32(code) * scale;
+}
+
+fn dequantizePleRow(format: PleTableFormat, table: []const u8, row: usize, scale: f32, out: *[128]f32) !void {
     return switch (format) {
         .q5_0 => dequantizeQ5_0Row(table, row, out),
         .iq4_nl => dequantizeIq4NlRow(table, row, out),
+        .e4m3 => dequantizeE4M3Row(table, row, scale, out),
     };
 }
 
@@ -178,6 +199,10 @@ pub const Constants = struct {
     /// overflows 32-bit offsets.
     ple_table: []const u8,
     ple_table_format: PleTableFormat,
+    /// The external scale `dequantizePleRow` multiplies by for `.e4m3`
+    /// rows (unused, and left at its default, for `.q5_0`/`.iq4_nl`, whose
+    /// blocks already carry their own scale).
+    ple_scale: f32 = 1.0,
 
     pub fn deinit(self: *Constants, cb: *const ComputeBackend) void {
         for (self.hc_attn_norm ++ self.hc_ffn_norm ++ self.shared_gate) |tensor| cb.free(tensor);
@@ -208,11 +233,12 @@ fn rowVector(cb: *const ComputeBackend, allocator: std.mem.Allocator, name: []co
 
 /// `ple_cfg` is the 35 `qwen4exp.ple.*` integers the n-gram hash reads:
 /// 3 layer multipliers, then 16 head offsets and 16 head vocabulary sizes.
-pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, ple_cfg: [35]u64, ple_table: []const u8, ple_table_format: PleTableFormat) !Constants {
+pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, ple_cfg: [35]u64, ple_table: []const u8, ple_table_format: PleTableFormat, ple_scale: f32) !Constants {
     var self: Constants = undefined;
     self.ple_cfg = ple_cfg;
     self.ple_table = ple_table;
     self.ple_table_format = ple_table_format;
+    self.ple_scale = ple_scale;
     var name_buf: [128]u8 = undefined;
     for (0..layers) |layer| {
         self.hc_attn_norm[layer] = try rowVector(cb, allocator, try std.fmt.bufPrint(&name_buf, "blk.{d}.hc_attn_norm.weight", .{layer}), residual_width);
@@ -298,6 +324,14 @@ pub const Sequence = struct {
     /// Whether routes are chosen and consumed on the device
     /// (`moeDeviceRouted`); cleared when the backend declines.
     device_routes: bool = false,
+    /// Whether routed experts are three independent NVFP4 matrices
+    /// (`blk.L.ffn_{gate,up,down}_exps.{weight,scales,weight_scale_2,
+    /// input_scale}`, the ModelOpt checkpoint's own layout) read through
+    /// `ComputeBackend.moeRoutedExperts` with `separate_gate_up = true`,
+    /// instead of the packed GGUF quantized tensors `moePerExpert`/
+    /// `mulMatId` read. Set once by the caller from which checkpoint
+    /// format opened the session; never toggled at runtime.
+    nvfp4_experts: bool = false,
     /// Whether each step encodes into backend frames, submitted only at the
     /// step's host readbacks (router logits, the PLE gate) and its end.
     frames: bool = false,
@@ -351,6 +385,16 @@ pub const Sequence = struct {
         }
     }
 };
+
+/// `ANTFLY_QWEN4_OPS_TRACE=1`: print the host top-8 route selection (the
+/// same ids/weights `moeSeparateGateUp`/`moePerExpert`/the packed path all
+/// receive) beside the tensor stage stats, to tell "wrong experts chosen"
+/// from "right experts, wrong math" when `moe_out` diverges.
+fn traceRoutes(pos: usize, layer: usize, ids: *const [top_k]u32, weights: *const [top_k]f32) void {
+    const env = @import("antfly_platform").env;
+    if (!env.getenvBool("ANTFLY_QWEN4_OPS_TRACE") or pos != (env.getenvUsize("ANTFLY_QWEN4_OPS_TRACE_POS") orelse 0)) return;
+    std.debug.print("qwen4 trace: layer={d} route_ids={any} route_weights={any}\n", .{ layer, ids.*, weights.* });
+}
 
 /// `ANTFLY_QWEN4_OPS_TRACE=1`: print each stage's tensor statistics at
 /// position 0, to find where two backends part.
@@ -565,7 +609,7 @@ const Step = struct {
         errdefer std.log.err("qwen4 ops: PLE failed", .{});
         const rows = self.pleRows();
         var values: [hidden]f32 = undefined;
-        for (rows, 0..) |row, h| try dequantizePleRow(self.constants.ple_table_format, self.constants.ple_table, @intCast(row), values[h * 128 ..][0..128]);
+        for (rows, 0..) |row, h| try dequantizePleRow(self.constants.ple_table_format, self.constants.ple_table, @intCast(row), self.constants.ple_scale, values[h * 128 ..][0..128]);
         const embedded = try deviceF32(self.cb, &values, 1, hidden);
         defer self.cb.free(embedded);
         trace(self.cb, self.allocator, self.pos, "ple_rows", 1, embedded);
@@ -829,6 +873,7 @@ const Step = struct {
         errdefer std.log.err("qwen4 ops: MoE failed", .{});
         const router = try self.project(mixed, layer, "ffn_gate_inp.weight", hidden, experts);
         defer self.cb.free(router);
+        trace(self.cb, self.allocator, self.pos, "router_logits", layer, router);
         if (self.seq.device_routes) {
             if (try self.moeDeviceRouted(layer, mixed, router)) |routed| {
                 defer self.cb.free(routed);
@@ -900,7 +945,9 @@ const Step = struct {
             total += w.*;
         }
         for (&weights) |*w| w.* /= total;
+        traceRoutes(self.pos, layer, &ids, &weights);
 
+        if (self.seq.nvfp4_experts) return self.moeSeparateGateUp(layer, mixed, &ids, &weights);
         if (!self.seq.packed_experts) return self.moePerExpert(layer, mixed, &ids, &weights);
         const repeated = blk: {
             var rows = try self.cb.concat(mixed, mixed, 1, hidden, hidden);
@@ -1012,10 +1059,97 @@ const Step = struct {
         return self.addShared(layer, mixed, routed.?);
     }
 
+    /// The routed (top-8 of 256) experts as three independent NVFP4
+    /// matrices (the ModelOpt checkpoint's own layout; see
+    /// `architectures/qwen4_nvfp4_weights.zig`'s `experts`), through the
+    /// generic block-scaled routed-experts op with
+    /// `separate_gate_up = true`. `ids`/`weights` are the same host top-8
+    /// softmax selection `moeHostRouted` already computed; this just
+    /// uploads them so `ComputeBackend.moeRoutedExperts`'s `selected`
+    /// bypass skips its own (sigmoid-biased, device-side) route selection,
+    /// which does not match Qwen4's plain softmax over raw router logits.
+    fn moeSeparateGateUp(self: *Step, layer: usize, mixed: CT, ids: *const [top_k]u32, weights: *const [top_k]f32) !CT {
+        var ids_i32: [top_k]i32 = undefined;
+        for (&ids_i32, ids) |*dst, id| dst.* = @intCast(id);
+        const route_ids = (try self.cb.fromInt32Shape(&ids_i32, &.{top_k})) orelse return error.UnsupportedOperation;
+        defer self.cb.free(route_ids);
+        const route_weights = try deviceF32(self.cb, weights, 1, top_k);
+        defer self.cb.free(route_weights);
+        const gate_w = try self.weight(layer, "ffn_gate_exps.weight");
+        defer self.cb.free(gate_w);
+        const gate_s = try self.weight(layer, "ffn_gate_exps.scales");
+        defer self.cb.free(gate_s);
+        const gate_a = try self.weight(layer, "ffn_gate_exps.weight_scale_2");
+        defer self.cb.free(gate_a);
+        const gate_in = try self.weight(layer, "ffn_gate_exps.input_scale");
+        defer self.cb.free(gate_in);
+        const up_w = try self.weight(layer, "ffn_up_exps.weight");
+        defer self.cb.free(up_w);
+        const up_s = try self.weight(layer, "ffn_up_exps.scales");
+        defer self.cb.free(up_s);
+        const up_a = try self.weight(layer, "ffn_up_exps.weight_scale_2");
+        defer self.cb.free(up_a);
+        const up_in = try self.weight(layer, "ffn_up_exps.input_scale");
+        defer self.cb.free(up_in);
+        const down_w = try self.weight(layer, "ffn_down_exps.weight");
+        defer self.cb.free(down_w);
+        const down_s = try self.weight(layer, "ffn_down_exps.scales");
+        defer self.cb.free(down_s);
+        const down_a = try self.weight(layer, "ffn_down_exps.weight_scale_2");
+        defer self.cb.free(down_a);
+        const down_in = try self.weight(layer, "ffn_down_exps.input_scale");
+        defer self.cb.free(down_in);
+        const denominator = try self.weight(null, "ffn_exps.denominator");
+        defer self.cb.free(denominator);
+        const routed = (try self.cb.moeRoutedExperts(&.{
+            .layer_index = layer,
+            .input = mixed,
+            .route_ids = route_ids,
+            .route_weights = route_weights,
+            .w1 = gate_w,
+            .w3 = up_w,
+            .w2 = down_w,
+            .expert_scale = null,
+            .total = 1,
+            .hidden_size = hidden,
+            .inter_size = expert_width,
+            .num_experts = experts,
+            .top_k = top_k,
+            .activation = .silu,
+            .block_scaled_format = .nvfp4,
+            .separate_gate_up = true,
+            .gate_up_scales = gate_s,
+            .gate_up_amax = gate_a,
+            .gate_up_denominator = denominator,
+            .up_scales = up_s,
+            .up_amax = up_a,
+            .up_denominator = denominator,
+            .down_scales = down_s,
+            .down_amax = down_a,
+            .down_denominator = denominator,
+            .calibrated_gate_scale = gate_in,
+            .calibrated_up_scale = up_in,
+            .calibrated_down_scale = down_in,
+            .no_cap = true,
+            // The checkpoint's calibrated `input_scale` for the down
+            // projection assumes the unweighted SwiGLU magnitude (so does
+            // the hand-built ModelOpt NVFP4 graph's `combine_routed_bf16`);
+            // apply the route weight after the down projection instead of
+            // to the activation, or the down quantizer sees a shrunk
+            // activation against a calibration scale sized for the
+            // unweighted one and most of the signal underflows to zero.
+            .weight_after_projection = true,
+        })) orelse return error.UnsupportedOperation;
+        defer self.cb.free(routed);
+        return self.addShared(layer, mixed, routed);
+    }
+
     /// `routed + shared_expert(mixed) * sigmoid(shared_gate(mixed))`.
     fn addShared(self: *Step, layer: usize, mixed: CT, routed: CT) !CT {
+        trace(self.cb, self.allocator, self.pos, "moe_routed_sum", layer, routed);
         const shared_scaled = try self.sharedExpert(layer, mixed);
         defer self.cb.free(shared_scaled);
+        trace(self.cb, self.allocator, self.pos, "shared_out", layer, shared_scaled);
         return self.cb.add(shared_scaled, routed);
     }
 
@@ -1029,8 +1163,10 @@ const Step = struct {
         defer self.cb.free(shared_activated);
         const shared = try self.project(shared_activated, layer, "ffn_down_shexp.weight", expert_width, hidden);
         defer self.cb.free(shared);
+        trace(self.cb, self.allocator, self.pos, "shared_down", layer, shared);
         const shared_logit = try self.cb.linearNoBias(mixed, self.constants.shared_gate[layer], self.rows, hidden, 1);
         defer self.cb.free(shared_logit);
+        trace(self.cb, self.allocator, self.pos, "shared_gate", layer, shared_logit);
         const shared_scale = try self.cb.sigmoid(shared_logit);
         defer self.cb.free(shared_scale);
         const scale_row = try self.cb.linearNoBias(shared_scale, self.constants.ones_column, self.rows, 1, hidden);
@@ -1160,6 +1296,17 @@ pub fn prefill(cb: *const ComputeBackend, allocator: std.mem.Allocator, constant
 
 /// The greedy next token after `logits`.
 pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT) !u32 {
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_TRACE")) {
+        // The device argmax path below never brings logits to the host, so
+        // route through the CPU fallback instead when tracing is on and
+        // print the top-5 margin, in the same format the hand-built graph's
+        // own top-5 print uses, so the two backends compare directly at the
+        // position where they part.
+        const values = try cb.toFloat32(logits, allocator);
+        defer allocator.free(values);
+        printTop5(values);
+        return @intCast(std.mem.indexOfMax(f32, values));
+    }
     if (try cb.argmaxRowsSuppress(logits, 0, 1, vocab, &.{}, allocator)) |picked| {
         defer allocator.free(picked);
         return picked[0];
@@ -1167,6 +1314,27 @@ pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: C
     const values = try cb.toFloat32(logits, allocator);
     defer allocator.free(values);
     return @intCast(std.mem.indexOfMax(f32, values));
+}
+
+/// `ANTFLY_QWEN4_OPS_TRACE=1` bisect helper: print the 5 highest logits
+/// (id, value) in the same "qwen4 trace: top5 ..." line format the
+/// hand-built graph's own print uses (`qwen4_graph.zig`'s `printTop5`), so a
+/// position's margin between two candidate next-token ids compares directly
+/// across backends.
+fn printTop5(values: []const f32) void {
+    var top_idx: [5]usize = @splat(0);
+    var top_val: [5]f32 = @splat(-std.math.inf(f32));
+    for (values, 0..) |v, i| {
+        if (v <= top_val[4]) continue;
+        var pos: usize = 4;
+        while (pos > 0 and v > top_val[pos - 1]) : (pos -= 1) {
+            top_val[pos] = top_val[pos - 1];
+            top_idx[pos] = top_idx[pos - 1];
+        }
+        top_val[pos] = v;
+        top_idx[pos] = i;
+    }
+    std.debug.print("qwen4 trace: top5 idx={any} val={any}\n", .{ top_idx, top_val });
 }
 
 test "dequantizePleRow decodes Q5_0 and IQ4_NL rows per ggml's block formulas" {
@@ -1180,7 +1348,7 @@ test "dequantizePleRow decodes Q5_0 and IQ4_NL rows per ggml's block formulas" {
     for (0..4) |b| @memcpy(q5_table[b * 22 ..][0..22], &q5_block);
 
     var q5_out: [128]f32 = undefined;
-    try dequantizePleRow(.q5_0, &q5_table, 0, &q5_out);
+    try dequantizePleRow(.q5_0, &q5_table, 0, 1.0, &q5_out);
     for (q5_out) |v| try std.testing.expectApproxEqAbs(@as(f32, 2.0 * (5 - 16)), v, 1e-6);
 
     // One IQ4_NL block: scale 1.0, every nibble 0 (both low and high decode
@@ -1192,7 +1360,7 @@ test "dequantizePleRow decodes Q5_0 and IQ4_NL rows per ggml's block formulas" {
     for (0..4) |b| @memcpy(iq_table[b * 18 ..][0..18], &iq_block);
 
     var iq_out: [128]f32 = undefined;
-    try dequantizePleRow(.iq4_nl, &iq_table, 0, &iq_out);
+    try dequantizePleRow(.iq4_nl, &iq_table, 0, 1.0, &iq_out);
     for (iq_out) |v| try std.testing.expectApproxEqAbs(@as(f32, -127.0), v, 1e-6);
 
     // A second row at a non-zero stride must not alias the first.
@@ -1200,8 +1368,37 @@ test "dequantizePleRow decodes Q5_0 and IQ4_NL rows per ggml's block formulas" {
     @memset(&iq_table2, 0);
     for (0..4) |b| @memcpy(iq_table2[(4 + b) * 18 ..][0..18], &iq_block);
     var iq_out2: [128]f32 = undefined;
-    try dequantizePleRow(.iq4_nl, &iq_table2, 1, &iq_out2);
+    try dequantizePleRow(.iq4_nl, &iq_table2, 1, 1.0, &iq_out2);
     for (iq_out2) |v| try std.testing.expectApproxEqAbs(@as(f32, -127.0), v, 1e-6);
+}
+
+test "dequantizePleRow decodes E4M3 rows with the checkpoint scale, matching the CUDA ple_lookup_e4m3 kernel" {
+    // Row 0: byte 0x00 (+0.0), 0x38 (code 0x38: sign=0,exp=0b0111=7,mant=0,
+    // normal value (1+0/8)*2^(7-7)=1.0), 0xB8 (same magnitude, sign bit set,
+    // so -1.0), 0x01 (subnormal: fraction=1, value=1/512).
+    var table: [2 * 128]u8 = undefined;
+    @memset(&table, 0);
+    table[0] = 0x00;
+    table[1] = 0x38;
+    table[2] = 0xB8;
+    table[3] = 0x01;
+    // Row 1 starts at byte 128; put a distinct value there to catch stride bugs.
+    table[128] = 0x40; // exp=0b1000=8, mant=0: (1+0)*2^(8-7) = 2.0
+
+    var out0: [128]f32 = undefined;
+    try dequantizePleRow(.e4m3, &table, 0, 2.0, &out0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), out0[0], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out0[1], 1e-6); // 1.0 * scale 2.0
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), out0[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0 / 512.0), out0[3], 1e-6);
+    for (out0[4..]) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.0), v, 1e-9);
+
+    var out1: [128]f32 = undefined;
+    try dequantizePleRow(.e4m3, &table, 1, 1.0, &out1);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out1[0], 1e-6);
+    for (out1[1..]) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.0), v, 1e-9);
+
+    try std.testing.expectError(error.InvalidTensorShape, dequantizePleRow(.e4m3, &table, 2, 1.0, &out1));
 }
 
 test "pleTableFormatFromTensorType accepts exactly the two known PLE encodings" {

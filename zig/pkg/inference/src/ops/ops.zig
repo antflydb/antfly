@@ -1186,6 +1186,27 @@ pub const MoeRoutedExpertsRequest = struct {
     /// Apply the route weight after the down projection instead of to the
     /// activation.
     weight_after_projection: bool = false,
+    /// `w1` is gate-only and `w3` is up-only, each with its own
+    /// `up_scales`/`up_amax`/`up_denominator` (mirroring the `gate_up_*`
+    /// fields, which are unused in this mode) instead of one fused,
+    /// interleaved operand. ModelOpt NVFP4 checkpoints (Qwen4) calibrate
+    /// and export gate_proj and up_proj as two independent matrices;
+    /// Inkling 2 leaves this false and its bits don't change.
+    separate_gate_up: bool = false,
+    up_scales: ?CT = null,
+    up_amax: ?CT = null,
+    up_denominator: ?CT = null,
+    /// Fixed per-expert activation quantization scales (the checkpoint's
+    /// `input_scale`) for the gate, up and down projections respectively,
+    /// in place of the row's own peak magnitude. Only meaningful with
+    /// `separate_gate_up`; null keeps the existing data-dependent scale.
+    calibrated_gate_scale: ?CT = null,
+    calibrated_up_scale: ?CT = null,
+    calibrated_down_scale: ?CT = null,
+    /// Plain SwiGLU (`gate * sigmoid(gate) * up`), no softcap. `gate_cap`/
+    /// `up_cap` are ignored and may be left at zero. Only meaningful with
+    /// `separate_gate_up`.
+    no_cap: bool = false,
 };
 
 pub const BlockScaledFormat = enum { nvfp4, mxfp8 };

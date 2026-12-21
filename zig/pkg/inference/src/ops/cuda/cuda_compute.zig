@@ -9672,6 +9672,42 @@ pub const CudaCompute = struct {
         self.stats.resident_weight_bytes += tensor.data.len;
     }
 
+    test "insertU8RawWeightFromTensorBorrowedKey uploads packed .u8 bytes verbatim, not widened" {
+        if (comptime !cuda_enabled) return error.SkipZigTest;
+        var compute = try CudaCompute.testing.init(std.testing.allocator);
+        defer compute.deinit();
+        // A packed NVFP4 byte blob: no particular structure matters here,
+        // only that the uploaded resident buffer keeps every byte and the
+        // tensor's own element count, rather than `convertToF32`'s `.u8`
+        // branch widening each byte into its own 4-byte float (4x too many
+        // bytes, and a different `elem_count`).
+        var bytes = [_]u8{ 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE };
+        const shape = [_]i64{ 2, 4 };
+        const tensor: tensor_mod.Tensor = .{
+            .data = &bytes,
+            .dtype = .u8,
+            .shape = &shape,
+            .name = "ffn_gate_exps.weight",
+            .allocator = std.testing.allocator,
+            .owns_data = false,
+            .owns_shape = false,
+        };
+        const key = try std.testing.allocator.dupe(u8, "ffn_gate_exps.weight");
+        errdefer std.testing.allocator.free(key);
+        try compute.insertU8RawWeightFromTensorBorrowedKey(key, &tensor);
+
+        const resident = compute.resident_weights.get(key) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(tensor_mod.DType.u8, resident.dtype);
+        try std.testing.expectEqual(bytes.len, resident.buffer.len);
+        try std.testing.expectEqual(tensor.elementCount(), resident.elem_count);
+        try std.testing.expectEqual(@as(usize, 8), resident.elem_count);
+        try std.testing.expectEqual(@as(?gguf_tensor_types.TensorType, null), resident.quant_type);
+
+        var readback: [8]u8 = undefined;
+        try copyToHostTrackedAndSync(&compute, resident.buffer, &readback);
+        try std.testing.expectEqualSlices(u8, &bytes, &readback);
+    }
+
     // Family methods still called through method syntax.
     pub const validateEmbeddingGemma2WeightShape = embedding_gemma2_family.validateEmbeddingGemma2WeightShape;
     pub const validateEmbeddingGemma2Weights = embedding_gemma2_family.validateEmbeddingGemma2Weights;
@@ -30244,7 +30280,274 @@ fn routedRowFormat(tensor: *const CudaTensor) ?kernels_mod.KernelModule.RoutedRo
 /// per-expert scale.
 /// Block-scaled experts (NVFP4/MXFP8) with capped SwiGLU on routes from any
 /// selector: the routed block-scaled FFN's stages. BF16 rows in and out.
+fn routedExpertsSeparateGateUp(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest, format: ops.BlockScaledFormat) !?CT {
+    const block = @import("routed_block_scaled_projection.zig");
+    // Only the calibrated, uncapped, weight-after-projection combination
+    // (ModelOpt NVFP4) is wired up; decline anything else rather than
+    // silently approximating it. `weight_after_projection = false` used to
+    // be accepted here (pre-multiplying the route weight into the SwiGLU
+    // activation before the down quantizer), but ModelOpt's checkpoint
+    // calibration -- and the hand-built graph's `combine_routed_bf16` --
+    // assume the down projection's input carries the unweighted SwiGLU
+    // magnitude; pre-weighting it by a route weight well below 1 shrinks it
+    // below the calibrated scale's useful range before quantizing, losing
+    // most of the signal to FP4 underflow. `runSeparateFfn` now only
+    // supports weighting after the down projection.
+    if (!request.weight_after_projection or format != .nvfp4 or !request.no_cap) {
+        return null;
+    }
+    const routes = try checkedMul(request.total, request.top_k);
+    const input = tensorFromCt(request.input);
+    const ids = tensorFromCt(request.route_ids);
+    const weights = tensorFromCt(request.route_weights);
+    const input_count = try checkedMul(request.total, request.hidden_size);
+    if ((input.dtype != .bf16 and input.dtype != .f32) or input.elem_count != input_count or
+        ids.elem_count != routes or weights.elem_count != routes)
+    {
+        return null;
+    }
+    // qwen4_ops.zig keeps its forward's hidden state in f32 (unlike
+    // Inkling 2, which is bf16 throughout); the shared activation
+    // quantizer reads a bf16 row, so narrow a throwaway copy here rather
+    // than require every caller to pre-convert.
+    var input_bf16_scratch: buffer_mod.DeviceBuffer = .{};
+    defer if (input_bf16_scratch.ptr != 0) releaseDeviceBuffer(self, &input_bf16_scratch);
+    const input_buffer: buffer_mod.DeviceBuffer = if (input.dtype == .bf16) input.buffer else blk: {
+        input_bf16_scratch = try allocDeviceBuffer(self, try checkedMul(input_count, @sizeOf(u16)));
+        try self.kernels.launchF32ToBf16(&self.ctx, input_bf16_scratch, input.buffer, input_count);
+        break :blk input_bf16_scratch;
+    };
+    const packed_weights = struct {
+        fn run(values: CT, scales: ?CT, amax: ?CT, denominator: ?CT) ?block.PackedWeights {
+            return .{
+                .values = tensorFromCt(values).buffer,
+                .scales = tensorFromCt(scales orelse return null).buffer,
+                .amax = if (amax) |t| tensorFromCt(t).buffer else .{},
+                .denominator = if (denominator) |t| tensorFromCt(t).buffer else .{},
+            };
+        }
+    }.run;
+    const calibrated = struct {
+        fn run(t: ?CT) buffer_mod.DeviceBuffer {
+            return if (t) |value| tensorFromCt(value).buffer else .{};
+        }
+    }.run;
+    var ffn: block.SeparateFfnRequest = .{
+        .format = .nvfp4,
+        .input = input_buffer,
+        .logits = .{},
+        .router_bias = .{},
+        .gate = packed_weights(request.w1, request.gate_up_scales, request.gate_up_amax, request.gate_up_denominator) orelse return null,
+        .up = packed_weights(request.w3, request.up_scales, request.up_amax, request.up_denominator) orelse return null,
+        .down = packed_weights(request.w2, request.down_scales, request.down_amax, request.down_denominator) orelse return null,
+        .output = .{},
+        .scratch = .{},
+        .rows = std.math.cast(u32, request.total) orelse return null,
+        .hidden = std.math.cast(u32, request.hidden_size) orelse return null,
+        .intermediate = std.math.cast(u32, request.inter_size) orelse return null,
+        .experts = std.math.cast(u32, request.num_experts) orelse return null,
+        .topk = std.math.cast(u32, request.top_k) orelse return null,
+        .route_scale = 1,
+        .calibrated_gate_scale = calibrated(request.calibrated_gate_scale),
+        .calibrated_up_scale = calibrated(request.calibrated_up_scale),
+        .calibrated_down_scale = calibrated(request.calibrated_down_scale),
+        .selected = .{ .ids = ids.buffer, .weights = weights.buffer },
+    };
+    const scratch_bytes = block.separateFfnScratchBytes(ffn) catch return null;
+    var scratch = try allocDeviceBuffer(self, scratch_bytes);
+    defer releaseDeviceBuffer(self, &scratch);
+    const shape = try dupeShape(self.allocator, &.{ @intCast(request.total), @intCast(request.hidden_size) });
+    const count = try checkedMul(request.total, request.hidden_size);
+    var output = try OwnedF32Output.fromOwnedShapeBytes(self, shape, count, try checkedMul(count, @sizeOf(u16)));
+    defer output.deinit();
+    ffn.scratch = scratch;
+    ffn.output = output.buffer;
+    try self.block_scaled_experts.runSeparateFfn(&self.ctx, ffn);
+    // `runSeparateFfn`'s combine kernel writes BF16 into `output.buffer`
+    // (`antfly_reduce_weighted_routed_rows_bf16`); unlike
+    // `routedExpertsBlockScaled` (Inkling 2's fused path, BF16 throughout),
+    // this request's sole caller (`qwen4_ops.zig`) keeps its forward in F32
+    // and immediately adds this result to an F32 shared-expert tensor via
+    // the generic elementwise `add`, which requires both operands F32. Widen
+    // on the way out, symmetric with the narrowing on the way in, instead of
+    // tagging a BF16 buffer with a dtype the caller can't consume.
+    const out_shape = try dupeShape(self.allocator, &.{ @intCast(request.total), @intCast(request.hidden_size) });
+    errdefer self.allocator.free(out_shape);
+    var widened = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &widened);
+    try self.kernels.launchSourceWidenBf16(&self.ctx, widened, output.buffer, count);
+    return try createTensor(self, widened, out_shape, count);
+}
+
+test "CUDA separate gate/up NVFP4 route accepts an F32 activation and returns F32" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute = try CudaCompute.testing.init(std.testing.allocator);
+    defer compute.deinit();
+    const allocator = std.testing.allocator;
+
+    const hidden: u32 = 16;
+    const intermediate: u32 = 16;
+    const experts: u32 = 2;
+
+    const upload = struct {
+        fn bytes(self: *CudaCompute, data: []const u8, dtype: tensor_mod.DType, shape: []const i64) !CT {
+            var device = try allocDeviceBuffer(self, data.len);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
+            try copyFromHostTracked(self, device, data);
+            try synchronizeAndDrainDeferredDeviceFrees(self);
+            const owned_shape = try dupeShape(self.allocator, shape);
+            errdefer self.allocator.free(owned_shape);
+            return createTensorWithDType(self, device, owned_shape, data.len / dtype.byteSize(), dtype);
+        }
+    }.bytes;
+
+    // One packed byte (two E2M1 nibbles) decoding to exactly 1.0 in each
+    // half, and one E4M3 scale byte decoding to exactly 1.0: every weight
+    // element decodes to 1.0 * 1.0 = 1.0, so the raw dot product is just
+    // the input dimension times the activation's decoded value.
+    const weight_byte: u8 = 0x22; // e2m1(0b0010)=1.0 in both nibbles
+    const weight_scale_byte: u8 = 0x38; // e4m3(0x38)=1.0
+
+    var gate_values: [experts * intermediate * (hidden / 2)]u8 = undefined;
+    @memset(&gate_values, weight_byte);
+    var gate_scales: [experts * intermediate * (hidden / 16)]u8 = undefined;
+    @memset(&gate_scales, weight_scale_byte);
+    var down_values: [experts * hidden * (intermediate / 2)]u8 = undefined;
+    @memset(&down_values, weight_byte);
+    var down_scales: [experts * hidden * (intermediate / 16)]u8 = undefined;
+    @memset(&down_scales, weight_scale_byte);
+
+    const amax = [experts]f32{ 1.0, 1.0 };
+    const denominator = [1]f32{1.0};
+
+    // Self-calibrate: `calibrated_scale = block_max / 1536` makes the
+    // activation quantizer's chosen E4M3 micro-scale and outer factor
+    // reconstruct the uniform block's true value almost exactly, whatever
+    // that value is (see zig/lib/tile/src/block_scaled.zig's
+    // `quantize_nvfp4_rows`/`e2m1_block`: with `calibrated_scale == block
+    // max / 1536`, `maximum == block_max` so `scale4` always lands on the
+    // same exact E4M3 code regardless of the block's actual magnitude).
+    const block_val: f64 = 5.0;
+    const gate_calibrated = [experts]f32{ @as(f32, @floatCast(block_val / 1536.0)), 1.0 };
+
+    var input: [hidden]f32 = undefined;
+    @memset(&input, @as(f32, @floatCast(block_val)));
+
+    const route_ids = [1]i32{0};
+    // Well below 1: this is the regression the test now also guards. The
+    // down projection's calibrated scale below is sized for the unweighted
+    // SwiGLU magnitude (matching the checkpoint's real calibration and the
+    // hand-built graph's `combine_routed_bf16`); a route weight at 1.0
+    // can't distinguish pre- from post-projection weighting since 1.0 is a
+    // no-op either way. The old pre-weighted order quantized `activated_value
+    // * route_weight` (0.1x smaller) against a calibrated scale sized for
+    // the full `activated_value`, breaking the self-calibration identity
+    // below and landing well outside this test's tolerance.
+    const route_weight: f64 = 0.1;
+    const route_weights = [1]f32{@floatCast(route_weight)};
+
+    const input_ct = try upload(&compute, std.mem.sliceAsBytes(&input), .f32, &.{ 1, hidden });
+    defer freeTensor(@ptrCast(&compute), input_ct);
+    const route_ids_ct = try upload(&compute, std.mem.sliceAsBytes(&route_ids), .i32, &.{1});
+    defer freeTensor(@ptrCast(&compute), route_ids_ct);
+    const route_weights_ct = try upload(&compute, std.mem.sliceAsBytes(&route_weights), .f32, &.{1});
+    defer freeTensor(@ptrCast(&compute), route_weights_ct);
+    const gate_w_ct = try upload(&compute, &gate_values, .u8, &.{gate_values.len});
+    defer freeTensor(@ptrCast(&compute), gate_w_ct);
+    const gate_s_ct = try upload(&compute, &gate_scales, .u8, &.{gate_scales.len});
+    defer freeTensor(@ptrCast(&compute), gate_s_ct);
+    const up_w_ct = try upload(&compute, &gate_values, .u8, &.{gate_values.len});
+    defer freeTensor(@ptrCast(&compute), up_w_ct);
+    const up_s_ct = try upload(&compute, &gate_scales, .u8, &.{gate_scales.len});
+    defer freeTensor(@ptrCast(&compute), up_s_ct);
+    const down_w_ct = try upload(&compute, &down_values, .u8, &.{down_values.len});
+    defer freeTensor(@ptrCast(&compute), down_w_ct);
+    const down_s_ct = try upload(&compute, &down_scales, .u8, &.{down_scales.len});
+    defer freeTensor(@ptrCast(&compute), down_s_ct);
+    const gate_amax_ct = try upload(&compute, std.mem.sliceAsBytes(&amax), .f32, &.{experts});
+    defer freeTensor(@ptrCast(&compute), gate_amax_ct);
+    const up_amax_ct = try upload(&compute, std.mem.sliceAsBytes(&amax), .f32, &.{experts});
+    defer freeTensor(@ptrCast(&compute), up_amax_ct);
+    const down_amax_ct = try upload(&compute, std.mem.sliceAsBytes(&amax), .f32, &.{experts});
+    defer freeTensor(@ptrCast(&compute), down_amax_ct);
+    const denominator_ct = try upload(&compute, std.mem.sliceAsBytes(&denominator), .f32, &.{1});
+    defer freeTensor(@ptrCast(&compute), denominator_ct);
+    const gate_calibrated_ct = try upload(&compute, std.mem.sliceAsBytes(&gate_calibrated), .f32, &.{experts});
+    defer freeTensor(@ptrCast(&compute), gate_calibrated_ct);
+    const up_calibrated_ct = try upload(&compute, std.mem.sliceAsBytes(&gate_calibrated), .f32, &.{experts});
+    defer freeTensor(@ptrCast(&compute), up_calibrated_ct);
+
+    // Host reference: the quantized activation decodes (near-)exactly to
+    // `block_val` and the quantized weight decodes to exactly 1.0 (see the
+    // `upload`/weight-byte comments above), so the projection's dot product
+    // is the same as an ordinary dense matmul over the decoded values --
+    // `input_scale * weight_scale_2 / denominator` is purely how the device
+    // kernel reconstructs that dot product from raw E2M1/E4M3 codes
+    // (`project<FP4>` in prototypes/routed_block_scaled_projection.cu:
+    // `sum = (mantissa dot) * block_scales`, then once `sum *=
+    // outer_scale[row]` to land on the true value), not an extra factor on
+    // top of it. Plain (uncapped) SwiGLU; then the same for the down
+    // projection; then the routed (single-route, weight 1.0) sum.
+    const gate_out_value: f64 = @as(f64, hidden) * block_val * 1.0;
+    const sigmoid_gate = 1.0 / (1.0 + @exp(-gate_out_value));
+    const activated_value = gate_out_value * sigmoid_gate * gate_out_value; // gate == up
+
+    const down_calibrated = [experts]f32{ @as(f32, @floatCast(activated_value / 1536.0)), 1.0 };
+    const down_calibrated_ct = try upload(&compute, std.mem.sliceAsBytes(&down_calibrated), .f32, &.{experts});
+    defer freeTensor(@ptrCast(&compute), down_calibrated_ct);
+
+    const expected: f64 = @as(f64, intermediate) * activated_value * 1.0 * route_weight;
+
+    const request: ops.MoeRoutedExpertsRequest = .{
+        .layer_index = 0,
+        .input = input_ct,
+        .route_ids = route_ids_ct,
+        .route_weights = route_weights_ct,
+        .w1 = gate_w_ct,
+        .w3 = up_w_ct,
+        .w2 = down_w_ct,
+        .expert_scale = null,
+        .total = 1,
+        .hidden_size = hidden,
+        .inter_size = intermediate,
+        .num_experts = experts,
+        .top_k = 1,
+        .activation = .silu,
+        .block_scaled_format = .nvfp4,
+        .separate_gate_up = true,
+        .gate_up_scales = gate_s_ct,
+        .gate_up_amax = gate_amax_ct,
+        .gate_up_denominator = denominator_ct,
+        .up_scales = up_s_ct,
+        .up_amax = up_amax_ct,
+        .up_denominator = denominator_ct,
+        .down_scales = down_s_ct,
+        .down_amax = down_amax_ct,
+        .down_denominator = denominator_ct,
+        .calibrated_gate_scale = gate_calibrated_ct,
+        .calibrated_up_scale = up_calibrated_ct,
+        .calibrated_down_scale = down_calibrated_ct,
+        .no_cap = true,
+        .weight_after_projection = true,
+    };
+    const routed = (try moeRoutedExpertsOp(@ptrCast(&compute), &request)) orelse return error.TestUnexpectedResult;
+    defer freeTensor(@ptrCast(&compute), routed);
+
+    // This is the regression this test guards: `routedExpertsSeparateGateUp`
+    // once returned a BF16-tagged buffer here, which the sole caller
+    // (`qwen4_ops.zig`, F32 throughout) could not add to its F32
+    // shared-expert tensor (`ensureF32` rejects anything but F32).
+    try std.testing.expectEqual(tensor_mod.DType.f32, tensorFromCt(routed).dtype);
+
+    var host: [hidden]f32 = undefined;
+    _ = try downloadTensorToFloat32(&compute, tensorFromCt(routed), allocator, &host);
+    for (host) |value| {
+        try std.testing.expectApproxEqRel(expected, @as(f64, value), 0.03);
+    }
+}
+
 fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest, format: ops.BlockScaledFormat) !?CT {
+    if (request.separate_gate_up) return routedExpertsSeparateGateUp(self, request, format);
     const block = @import("routed_block_scaled_projection.zig");
     // The CUDA stages weight the activation; route weights after the down
     // projection are the Metal adapter numerics only.

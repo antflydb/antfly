@@ -771,7 +771,10 @@ fn f32ToFp8E4M3(val: f32) u8 {
     return @as(u8, sign) << 7;
 }
 
-fn fp8E4M3ToF32(bits: u8) f32 {
+/// Public so other E4M3-encoded host data (the Qwen4 NVFP4 checkpoint's PLE
+/// n-gram table, decoded in `architectures/qwen4_ops.zig`) can share this
+/// exact bit decode instead of a second copy.
+pub fn fp8E4M3ToF32(bits: u8) f32 {
     const sign: u32 = @as(u32, (bits >> 7) & 1);
     const exp4: u32 = @as(u32, (bits >> 3) & 0xF);
     const mant3: u32 = @as(u32, bits & 0x7);

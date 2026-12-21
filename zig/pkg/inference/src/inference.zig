@@ -380,6 +380,7 @@ test {
     _ = native_qwen4_ops;
     _ = native_gguf_merge;
     _ = @import("architectures/qwen4_ops.zig");
+    _ = @import("architectures/qwen4_nvfp4_weights.zig");
     _ = @import("architectures/qwen4_vision.zig");
     _ = native_inkling2_ops;
     _ = @import("architectures/inkling2_ops.zig");

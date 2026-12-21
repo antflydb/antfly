@@ -207,6 +207,32 @@ extern "C" __global__ void antfly_weighted_softcapped_swiglu_interleaved_bf16(
     output[index] = antfly_routed_swiglu::weighted(gate_up[2 * index], gate_up[2 * index + 1], route_weights[row], gate_cap, up_cap);
 }
 
+// Plain SwiGLU (`gate * sigmoid(gate) * up`) over two independent gate/up
+// buffers, for checkpoints that calibrate and store those projections as
+// separate matrices instead of one interleaved or column-split operand.
+// `gate_cap`/`up_cap` do not apply: there is no softcap to skip. Unweighted:
+// the route weight is applied after the down projection instead (see
+// `antfly_reduce_weighted_routed_rows_bf16`), because a per-expert
+// *calibrated* NVFP4 quantizer (fixed, checkpoint-exported scale, not the
+// row's own peak magnitude) assumes the down projection's input carries the
+// unweighted SwiGLU magnitude the checkpoint was calibrated against;
+// pre-multiplying by a route weight well below 1 here shrinks that input
+// below the calibrated scale's useful range before it is quantized, losing
+// most of the signal to FP4 underflow.
+extern "C" __global__ void antfly_routed_swiglu_separate_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+    uint32_t columns, uint32_t rows
+) {
+    const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned row = blockIdx.y;
+    if (column >= columns || row >= rows) return;
+    const size_t index = (size_t)row * columns + column;
+    const float g = __bfloat162float(gate[index]);
+    const float u = __bfloat162float(up[index]);
+    const float value = g * antfly_routed_swiglu::sigmoid(g) * u;
+    output[index] = __float2bfloat16_rn(value);
+}
+
 extern "C" __global__ void antfly_reduce_routed_rows_bf16(
     __nv_bfloat16* output, const __nv_bfloat16* input,
     uint32_t columns, uint32_t rows, uint32_t route_count
@@ -221,6 +247,29 @@ extern "C" __global__ void antfly_reduce_routed_rows_bf16(
     output[(size_t)row * columns + column] = __float2bfloat16_rn(sum);
 }
 
+// Same per-row-contiguous route layout as `antfly_reduce_routed_rows_bf16`,
+// weighting each route before the sum instead of after a pre-weighted
+// activation: `route_weights` uses the same `[row * route_count + i]`
+// layout the separate-gate/up activation kernels already take, since a
+// routed row's routes are contiguous. The down projection must run on the
+// unweighted activation (see `antfly_routed_swiglu_separate_bf16`) for calibrated
+// NVFP4 quantization to see the magnitude it was calibrated against; this
+// kernel applies the weight after that projection instead, matching the
+// hand-built ModelOpt NVFP4 graph's `combine_routed_bf16`.
+extern "C" __global__ void antfly_reduce_weighted_routed_rows_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, const float* route_weights,
+    uint32_t columns, uint32_t rows, uint32_t route_count
+) {
+    const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned row = blockIdx.y;
+    if (column >= columns || row >= rows) return;
+    const size_t base = (size_t)row * route_count * columns + column;
+    float sum = 0.0f;
+    for (unsigned i = 0; i < route_count; ++i)
+        sum += __bfloat162float(input[base + (size_t)i * columns]) * route_weights[(size_t)row * route_count + i];
+    output[(size_t)row * columns + column] = __float2bfloat16_rn(sum);
+}
+
 extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
@@ -228,6 +277,17 @@ extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3(
 ) {
     antfly_nvfp4::quantize_nvfp4_rows<false>(values, scales, outer, input, ids, weight_amax,
                                               weight_denominator, width, repeat, expert_count);
+}
+
+// ModelOpt NVFP4 checkpoints (Qwen4's routed experts) calibrate one scale
+// per expert per projection instead of deriving it from each row's data.
+extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3_calibrated(
+    uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
+    const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
+    uint32_t width, uint32_t repeat, uint32_t expert_count, const float* calibrated_scale
+) {
+    antfly_nvfp4::quantize_nvfp4_rows<false>(values, scales, outer, input, ids, weight_amax,
+                                              weight_denominator, width, repeat, expert_count, calibrated_scale);
 }
 
 extern "C" __global__ void antfly_quantize_bf16_rows_e4m3_e8m0(

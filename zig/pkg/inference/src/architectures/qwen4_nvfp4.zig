@@ -46,8 +46,8 @@ pub fn matchesRelease(a: std.mem.Allocator, man: *const Manifest) bool {
         matches(a, man.safetensors_index_path, 16 << 20, "d9a3a102b669ec1be69fb9fd532e4f8dab63a6505240c677ae3a276ab215294c");
 }
 
-const rows_per_shard = 1250028;
-const table_rows = 128 * rows_per_shard;
+pub const rows_per_shard = 1250028;
+pub const table_rows = 128 * rows_per_shard;
 // The two endpoints, mixers and shared expert are BF16. The router,
 // normalization and recurrent constants are widened once. Indexer q/k share
 // a single allocation. Only the bank currently being tiled needs a second copy.
@@ -67,8 +67,11 @@ const ScalarOp = enum { identity, add_one, negative_exp };
 const Order = enum { natural, value_heads, qkv_heads, output_columns };
 
 // The recurrent graph numbers value heads as [value within key, key].
-// The source checkpoint orders them [key, value within key].
-fn sourceHead(index: usize, width: usize) usize {
+// The source checkpoint orders them [key, value within key]. Public so
+// `qwen4_nvfp4_weights.zig` (the ops-forward adapter for this same
+// checkpoint) reorders identically instead of a second copy of this
+// permutation.
+pub fn sourceHead(index: usize, width: usize) usize {
     const head = index / width;
     return ((head % 16) * 2 + head / 16) * width + index % width;
 }
