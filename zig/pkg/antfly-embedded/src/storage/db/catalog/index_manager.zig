@@ -48986,6 +48986,12 @@ fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixe
             vectors[2 * i + 1] = 0;
         }
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..4], opts, 1, 1);
+        vectors[8] = 0;
+        try std.testing.expectError(error.NonUnitVector, manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[4..8], opts, 2, 80));
+        try std.testing.expectEqual(@as(u64, 4), entry.index.stats().active_count);
+        try std.testing.expectEqual(@as(u64, 0), entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expect(!entry.run_policy.streaming);
+        vectors[8] = -1;
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[4..8], opts, 2, 80);
         try std.testing.expectEqual(@as(u64, 4), entry.index.getWriteProfile().appended_run_rows);
         try std.testing.expectEqual(@as(u64, 8), entry.index.stats().active_count);

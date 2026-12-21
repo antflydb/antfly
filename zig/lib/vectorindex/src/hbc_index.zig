@@ -10951,7 +10951,12 @@ fn appendReplayWindow(
             if (existing.len != dims) return error.InvalidDimensions;
             @memcpy(transformed, existing);
         } else _ = self.transformVector(item.vector, transformed);
-        try kmeans.validateClusteringVector(transformed, dims);
+        // A cancelling directory centroid is valid, but a zero source
+        // row would leave this posting unsplittable on a later insert.
+        // Match the cosine leaf splitter before staging the new members.
+        const norm = vec.norm(transformed);
+        if (!std.math.isFinite(norm)) return error.InvalidEmeansVector;
+        if (@abs(norm - 1.0) > 1e-3) return error.NonUnitVector;
         inputs[i] = .{ .vector_id = item.vector_id, .metadata = item.metadata, .vector = item.vector, .transformed = transformed };
     }
     for (inputs) |input| {
