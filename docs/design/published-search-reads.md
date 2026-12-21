@@ -598,6 +598,19 @@ Implementation and qualification are tracked separately.
   still need exclusive ownership. A parked writer test reads the old
   receipt and rejects a concurrent transition. The reopened route test
   verifies the append and replacement cases independently.
+- [x] Runs 1009 through 1011 passed projection and native isolation,
+  participant loss and split recovery on `46d25d9c27`.
+- [ ] Run 1012 failed during seed with an unconfirmed BEGIN and HTTP
+  409. The underlying error was again `SplitSourceProjectionNotReady`.
+  Route lookup alone was insufficient. Ordinary proposal admission also
+  reads merge state. The failed stateless request was not replayed.
+- [x] Build 1013 passed 123 steps including 136 storage, 14 QuePaxa
+  and four local tests. During append, membership reads now bind the
+  watermark, drain, route, head, reservation and receiver to one native
+  transaction. Split observation binds state, terminal, acknowledgment
+  and delta to one transaction, including legacy acknowledgment decoding.
+  The parked writer test reads the previous membership watermark during
+  both initial and subsequent writes. Handoffs and replacements stay fenced.
 - [ ] Repeat with slow physical I/O and exhausted maintenance credits.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures

@@ -1861,7 +1861,7 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
         var key_buf: [176]u8 = undefined;
         const raw = group_store.store.get(alloc, try @import("online_topology_arbitration.zig").rejectionKey(&key_buf, group_id, index)) catch |err| switch (err) {
@@ -1882,7 +1882,7 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
         return try shard_state_store.currentMergeSourceState(&group_store.store, alloc, group_id);
     }
@@ -1901,53 +1901,41 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return .{};
+        var txn = try group_store.store.beginReadTxn();
+        defer txn.abort();
         var result: admission.Observation = .{};
         var key_buf: [160]u8 = undefined;
-        const watermark = group_store.store.get(alloc, try keyForGroup(&key_buf, group_id)) catch |err| switch (err) {
+        const watermark = txn.getLeased(try keyForGroup(&key_buf, group_id)) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
-        defer if (watermark) |raw| alloc.free(raw);
         if (watermark) |raw| {
             if (raw.len < 8) return error.InvalidDataApplyBatch;
             result.applied_index = std.mem.readInt(u64, raw[0..8], .little);
         }
-        {
-            var txn = try group_store.store.beginReadTxn();
-            defer txn.abort();
-            result.statement_drain = try shard_state_store.statementDrainTxn(&txn, group_id);
-        }
-        const route_bytes = shard_state_store.statementRouteBytes(&group_store.store, alloc, group_id) catch |err| switch (err) {
-            error.MissingTimelineBaseline => null,
-            else => return err,
-        };
-        if (route_bytes) |bytes| {
-            defer alloc.free(bytes);
-            var route = try @import("../statement_route.zig").decode(alloc, group_id, bytes);
+        result.statement_drain = try shard_state_store.statementDrainTxn(&txn, group_id);
+        if (try shard_state_store.statementRouteTxn(&txn, alloc, group_id)) |route| {
             defer route.deinit();
             if (route.value.installed.index > result.applied_index) return error.InvalidTimelinePosition;
             if (!std.meta.eql(result.statement_drain orelse return error.InvalidTimelineOwner, route.value.logical_digest)) return error.InvalidTimelineOwner;
             result.statement_drain = null;
-            var head_txn = try group_store.store.beginReadTxn();
-            defer head_txn.abort();
-            const head = try shard_state_store.statementHeadTxn(&head_txn, group_id);
+            const head = try shard_state_store.statementHeadTxn(&txn, group_id);
             if (head.position.index < route.value.installed.index or head.position.index > result.applied_index or
                 head.position.term < route.value.installed.term) return error.InvalidTimelinePosition;
             result.statement_head = head;
             result.statement_target = try route.value.target().admissionDigest(alloc);
         }
-        const reservation = group_store.store.get(alloc, try arbitration.reservationKey(&key_buf, group_id)) catch |err| switch (err) {
+        const reservation = txn.getLeased(try arbitration.reservationKey(&key_buf, group_id)) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
-        defer if (reservation) |raw| alloc.free(raw);
         if (reservation) |raw| {
             const value = try arbitration.Reservation.decode(raw);
             if (!value.released and value.scope.fence.role == .merge_source) result.source_scope = value.scope;
         }
-        if (try shard_state_store.currentMergeReceiverState(&group_store.store, alloc, group_id)) |value| {
+        if (try shard_state_store.currentMergeReceiverStateTxn(&txn, alloc, group_id)) |value| {
             var receiver = value;
             defer receiver.deinit(alloc);
             if (receiver.phase != .finalized and receiver.phase != .rolled_back and receiver.phase != .none) {
@@ -1971,12 +1959,12 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
         return try shard_state_store.currentMergeReceiverState(&group_store.store, alloc, group_id);
     }
 
-    /// Reads all source split control fields under one apply-store shard lock.
+    /// Reads all source split control fields from one committed transaction.
     /// Unlike the general state accessors, observation fails fast while a new
     /// generation is staging so control-plane polling cannot wedge serving
     /// threads behind snapshot I/O.
@@ -1989,15 +1977,17 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return .{};
 
+        var txn = try group_store.store.beginReadTxn();
+        defer txn.abort();
         var observation = SplitControlObservation{};
         errdefer observation.deinit(alloc);
-        observation.state = try shard_state_store.currentSplitState(&group_store.store, alloc, group_id);
-        observation.terminal = try shard_state_store.currentSplitTerminal(&group_store.store, alloc, group_id);
-        observation.acknowledgement = try shard_state_store.currentSplitAcknowledgement(&group_store.store, alloc, group_id);
-        observation.delta_sequence = try shard_state_store.currentSplitDeltaSequence(&group_store.store, alloc, group_id);
+        observation.state = try shard_state_store.currentSplitStateTxn(&txn, alloc, group_id);
+        observation.terminal = try shard_state_store.currentSplitTerminalTxn(&txn, alloc, group_id);
+        observation.acknowledgement = try shard_state_store.currentSplitAcknowledgementTxn(&txn, alloc, group_id);
+        observation.delta_sequence = try shard_state_store.currentSplitDeltaSequenceTxn(&txn, alloc, group_id);
         return observation;
     }
 
@@ -7669,6 +7659,13 @@ test "data raft durable projection does not monopolize a colliding group stripe"
         try std.testing.expectError(error.RaftApplyWriterUnavailable, store.writeBatch(1, index, bytes_to_write));
         _ = try store.raftBatchProtocolVersionForRequest(1);
         _ = try store.workAssignment(1);
+        const membership = try store.observeMergeMembership(a, 1);
+        try std.testing.expectEqual(@as(u64, index - 1), membership.applied_index);
+        try std.testing.expect(try store.currentMergeSourceState(a, 1) == null);
+        try std.testing.expect(try store.currentMergeReceiverState(a, 1) == null);
+        var split = try store.observeSplitControl(a, 1);
+        defer split.deinit(a);
+        try std.testing.expect(split.state == null);
         try std.testing.expectError(error.SplitSourceProjectionNotReady, store.latestBatchForTransition(1));
         if (index == 2) {
             const previous = try store.committedNormalEntry(a, 1, 1, 1, 1024);

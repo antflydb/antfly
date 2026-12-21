@@ -421,13 +421,18 @@ pub fn compareGroupSnapshot(
 }
 
 pub fn currentSplitState(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    return currentSplitStateTxn(&txn, alloc, group_id);
+}
+
+pub fn currentSplitStateTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
     const key = try groupSplitStateKeyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
+    const raw = txn.getLeased(key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    defer alloc.free(raw);
     const decoded = try decodeSplitStateAlloc(alloc, raw);
     if (decoded.phase == .none) {
         freeSplitState(alloc, decoded);
@@ -461,13 +466,22 @@ pub fn currentMergeReceiverState(
     alloc: std.mem.Allocator,
     group_id: u64,
 ) !?merge_state.State {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    return currentMergeReceiverStateTxn(&txn, alloc, group_id);
+}
+
+pub fn currentMergeReceiverStateTxn(
+    txn: *docstore.DocStore.Txn,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+) !?merge_state.State {
     const key = try groupMergeReceiverStateKeyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
+    const raw = txn.getLeased(key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    defer alloc.free(raw);
     return try merge_state.decodeAlloc(alloc, raw);
 }
 
@@ -491,29 +505,39 @@ pub fn freeHandoffMetadata(alloc: std.mem.Allocator, handoff: SplitHandoffMetada
 }
 
 pub fn currentSplitDeltaSequence(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !u64 {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    return currentSplitDeltaSequenceTxn(&txn, alloc, group_id);
+}
+
+pub fn currentSplitDeltaSequenceTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !u64 {
     const key = try groupSplitDeltaSeqKeyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
+    const raw = txn.getLeased(key) catch |err| switch (err) {
         error.NotFound => return 0,
         else => return err,
     };
-    defer alloc.free(raw);
     if (raw.len != 8) return error.InvalidSplitDeltaSequence;
     return std.mem.readInt(u64, raw[0..8], .little);
 }
 
 pub fn currentSplitAcknowledgement(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?SplitAcknowledgement {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    return currentSplitAcknowledgementTxn(&txn, alloc, group_id);
+}
+
+pub fn currentSplitAcknowledgementTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?SplitAcknowledgement {
     const key = try groupSplitAcknowledgementKeyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
+    const raw = txn.getLeased(key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    defer alloc.free(raw);
     if (raw.len == 32) return try decodeSplitAcknowledgement(raw, null);
-    const split_state = try currentSplitState(store, alloc, group_id);
+    const split_state = try currentSplitStateTxn(txn, alloc, group_id);
     defer if (split_state) |state| freeSplitState(alloc, state);
-    const terminal = if (split_state == null) try currentSplitTerminal(store, alloc, group_id) else null;
+    const terminal = if (split_state == null) try currentSplitTerminalTxn(txn, alloc, group_id) else null;
     defer if (terminal) |state| freeSplitTerminal(alloc, state);
     const identity: ?SplitAcknowledgementIdentity = if (split_state) |state| .{
         .transition_id = state.transition_id,
@@ -528,13 +552,18 @@ pub fn currentSplitAcknowledgement(store: *docstore.DocStore, alloc: std.mem.All
 }
 
 pub fn currentSplitTerminal(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    return currentSplitTerminalTxn(&txn, alloc, group_id);
+}
+
+pub fn currentSplitTerminalTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
     const key = try groupSplitTerminalKeyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
+    const raw = txn.getLeased(key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    defer alloc.free(raw);
     return try decodeSplitTerminalAlloc(alloc, raw);
 }
 
