@@ -6113,16 +6113,28 @@ and after rewrap. Both three-voter compacted handoff cases reported a
 dependency with the historical peer key and an unverified archive with
 the wrong peer key, even though the envelope still opened.
 
-Compacted history retirement also requires the approved snapshot index
-and transfer scope. The offline verifier streams the embedded transfer
+Retiring keys for an archived voter with a snapshot requires the approved
+snapshot index and transfer scope. The manifest records `snapshot` for a
+compacted journal or `handoff` for an optional package preserved alongside
+a complete journal. The latter still replays from the start of the WAL.
+The offline verifier streams the embedded transfer
 through the same key inventory reader as Raft. A WAL rewrap alone cannot
 clear the transfer keys. Run `packaged_voter_recovery.py` with
 `--scenario repeated-compacted` to check both dependencies independently
-and exercise wrong peer and transfer keys. Stripped Debug CLI
-`32ba9f46423e` passed document and relational runs on encrypted APFS.
-Both three-voter groups retained a snapshot at index 4 through cut 7.
-The audit authenticated the payload, primary and witness. Neither
-fixture included a frozen store.
+and exercise wrong peer and transfer keys.
+
+Stripped Debug CLI `3f2e7538cf2c` passed document and relational runs
+on encrypted APFS. In each three-voter run, the original donor retained
+a complete journal and a handoff at index 4. Its replacement retained a
+compacted snapshot at index 4 through cut 7. The fleet key index bound
+the payload, primary and witness to the transfer key for both archives.
+Removing the handoff file or its manifest entry failed verification.
+The five-voter drains each reconciled 30 live and 10 retained directories
+across six roots. Rewrapping cleared all 10 old directory-key dependencies.
+The packaged cases had no frozen store. A separate native storage test
+covered independent primary and frozen keys, missing historical keys
+and rejection of the other backend's native identities for both Raft and
+QuePaxa.
 
 Stripped Debug CLI `446138dab685` passed six packaged graph and vector
 search cases in directories and on encrypted APFS. Tests covered explicit

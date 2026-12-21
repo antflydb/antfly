@@ -221,6 +221,7 @@ def test_summary_requires_stable_live_voters_and_rewrapped_histories():
         sha256="live",
         components=[
             dict(
+                role="directory",
                 envelope=dict(member="root"),
                 key_reference="current",
                 matched_retiring_keys=[],
@@ -234,6 +235,7 @@ def test_summary_requires_stable_live_voters_and_rewrapped_histories():
         sha256="previous",
         components=[
             dict(
+                role="directory",
                 envelope=dict(member="quepaxa-history-archive/fixture"),
                 key_reference="old",
                 matched_retiring_keys=["old"],
@@ -255,6 +257,15 @@ def test_summary_requires_stable_live_voters_and_rewrapped_histories():
         dependencies_before=1,
         dependencies_after=0,
     )
+    for role in ("primary", "frozen", "payload", "witness"):
+        component = dict(role=role, key_reference="transfer", matched_retiring_keys=[])
+        retained["components"].append(component)
+        journal["components"].append(deepcopy(component))
+    assert runner.rotation_summary(before, after)["sealed_journals"] == 1
+    missing = journal["components"].pop()
+    with pytest.raises(ValueError, match="unresolved history transfer"):
+        runner.rotation_summary(before, after)
+    journal["components"].append(missing)
     with pytest.raises(ValueError, match="retirement mismatch"):
         runner.rotation_summary(before, before)
     journal["sha256"] = "previous"

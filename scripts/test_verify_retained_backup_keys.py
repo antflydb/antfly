@@ -3738,7 +3738,7 @@ def sealed_history(tmp_path):
         "zero_scope",
         "future_index",
         "boolean_index",
-        "uncompacted_transfer",
+        "partial_handoff",
     ],
 )
 def test_invalid_history_pin_rejected(sealed_history, fault):
@@ -3767,12 +3767,28 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         pin["snapshot_index"] = pin["ready"]["cut"]["index"] + 1
     elif fault == "boolean_index":
         pin["snapshot_index"] = True
-    elif fault == "uncompacted_transfer":
+    elif fault == "partial_handoff":
         pin["compacted"] = False
+        del pin["snapshot_index"]
     else:
         pin[fault] = dict(node=True, voters=4, extra=1, compacted=1)[fault]
     with pytest.raises(ValueError):
         retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+
+
+def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):
+    args, copy, wal = sealed_history
+    pin = copy["quepaxa_history"]
+    pin["compacted"] = False
+    del pin["snapshot_index"], pin["transfer_scope"]
+    (wal.parent / "quepaxa-handoff-archive.v1").write_bytes(b"snapshot")
+    retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+    monkeypatch.setattr(
+        retention, "native_report", lambda *_: pytest.fail("unpinned handoff")
+    )
+    assert retention.verify(copy, args, {}) == dict(
+        status="unverified", reason="history_package_mismatch"
+    )
 
 
 @pytest.mark.parametrize(
@@ -3784,6 +3800,7 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         "wrong_node",
         "wrong_envelope",
         "missing_transfer",
+        "missing_package",
         "wrong_scope",
         "wrong_checkpoint",
         "wrong_member",
@@ -3795,10 +3812,16 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         "limit",
     ],
 )
-def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fault):
+@pytest.mark.parametrize("compacted", [True, False])
+def test_history_needs_replay_and_stable_journal(
+    sealed_history, monkeypatch, fault, compacted
+):
     args, copy, wal = sealed_history
-    retention.inventory(json.dumps(dict(version=1, copies=[copy])))
     pin = copy["quepaxa_history"]
+    pin["compacted"] = compacted
+    if fault != "missing_package":
+        (wal.parent / "quepaxa-handoff-archive.v1").write_bytes(b"snapshot")
+    retention.inventory(json.dumps(dict(version=1, copies=[copy])))
     envelope = dict(
         format="directory_key",
         index_format="primary",

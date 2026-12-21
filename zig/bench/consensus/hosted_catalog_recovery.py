@@ -29,7 +29,12 @@ from threading import Barrier, BoundedSemaphore, Event, Lock
 from urllib.parse import quote
 
 from hosted_agent_recovery import MetadataCluster
-from history_recovery import audit_compacted_history, check_history, pin_history
+from history_recovery import (
+    audit_history_transfer,
+    check_history,
+    history_inventory,
+    pin_history,
+)
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
@@ -3851,12 +3856,8 @@ def assert_initial_placement(
                 owner = shard.history_owner(voter, incarnation.encode().hex())
                 retained.append((journal, owner, previous[voter]["WAL"]))
                 pin = pin_history(manifest.parent, ready, voter, len(predecessor))
-                histories[journal] = dict(
-                    manifest_sha256=pin,
-                    ready=ready,
-                    node=voter,
-                    voters=len(predecessor),
-                    compacted=False,
+                histories[journal] = history_inventory(
+                    manifest.parent, pin, ready, voter, len(predecessor)
                 )
                 rings = retired_rings if voter == retired else voter_keyrings(voter)
                 replacement[journal] = rings["WAL"]
@@ -3886,7 +3887,9 @@ def assert_initial_placement(
             replacement_keyrings,
             live,
         )
-        reconcile = audit_rotation(*audit_args, retained, histories)
+        reconcile = audit_rotation(
+            *audit_args, retained, histories, credentials=cluster.credentials
+        )
         final = recover()
         historical = {}
         for voter in archived_voters:
@@ -3961,6 +3964,7 @@ def assert_initial_placement(
             *audit_args,
             refreshed,
             histories,
+            credentials=cluster.credentials,
             evidence_name="retained-rotation-evidence",
         )
         offsets = {v: logs[v].stat().st_size for v in live}
@@ -6180,6 +6184,37 @@ def assert_initial_placement(
             time.sleep(0.2)
         processes[donor].kill()
         processes[donor].wait(timeout=15)
+        if (
+            voter_replacement == "repeated-compacted"
+            and verify_encrypted_replacement
+            and not plaintext_predecessors
+        ):
+            # The donor retains a transfer alongside its complete epoch-one
+            # journal. It must block key retirement just like a compacted WAL.
+            archived = verify_archive(
+                donor, group, 1, application, incarnation, ready["cut"]
+            )
+            ((journal, envelope),) = archived.items()
+            pin = pin_history(journal.parent, ready, donor, 3)
+            donor_args = (
+                verify_encrypted_replacement,
+                journal.parent,
+                voter_keyrings(donor)["WAL"],
+                pin,
+                ready,
+                cluster.credentials,
+            )
+            assert check_history(*donor_args, controls=True) == envelope
+            handoff = audit_history_transfer(
+                *donor_args,
+                owner=Shard(group, application, 1).history_owner(
+                    donor, incarnation.encode().hex()
+                ),
+                envelope=envelope,
+                voter=donor,
+            )
+            assert not handoff["compacted"]
+            print("Verified the retained handoff alongside the full WAL", flush=True)
         start_data(witness)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -6393,9 +6428,11 @@ def assert_initial_placement(
                     )
                     envelope = verified[archive_wal]
                     assert check_history(*archive_args, controls=True) == envelope
-                    evidence = audit_compacted_history(
+                    evidence = audit_history_transfer(
                         *archive_args, owner=owner, envelope=envelope, voter=retiring
                     )
+                    assert evidence["compacted"]
+                    evidence["full_history_handoff"] = handoff
                     (cluster.root / "compacted-history-evidence.json").write_text(
                         json.dumps(evidence)
                     )

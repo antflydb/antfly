@@ -39,6 +39,12 @@ def rotation_summary(before, after):
             raise ValueError("empty or duplicate rotation inventory")
         return by_ref
 
+    def directory(row):
+        components = {item["role"]: item for item in row["components"]}
+        if len(components) != len(row["components"]) or "directory" not in components:
+            raise ValueError("invalid directory components")
+        return components.pop("directory"), components
+
     original, current = inventory(before), inventory(after)
     if original.keys() != current.keys():
         raise ValueError("rotation inventory changed")
@@ -46,8 +52,21 @@ def rotation_summary(before, after):
     retained = journals = 0
     for ref, first in original.items():
         last = current[ref]
-        (old,) = first["components"]
-        (new,) = last["components"]
+        old, previous = directory(first)
+        new, current_transfer = directory(last)
+        if previous or current_transfer:
+            if (
+                first["directory_use"] != "retained"
+                or not old["envelope"]["member"].startswith("quepaxa-history-archive/")
+                or previous != current_transfer
+                or set(previous)
+                not in (
+                    {"payload", "primary", "witness"},
+                    {"payload", "primary", "witness", "frozen"},
+                )
+                or any(item["matched_retiring_keys"] for item in previous.values())
+            ):
+                raise ValueError("changed or unresolved history transfer")
         owner = old["envelope"]["member"]
         if (
             first["directory_use"] != last["directory_use"]

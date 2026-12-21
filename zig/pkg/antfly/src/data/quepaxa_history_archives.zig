@@ -178,6 +178,9 @@ pub fn Archive(comptime Replica: type) type {
         config: Log.Config,
         cut: qp.membership.Anchor,
         snapshot: ?qp.membership.Anchor = null,
+        // A full journal may also retain a transfer for future handoffs.
+        // It does not change the base used to replay the journal.
+        handoff: ?qp.membership.Anchor = null,
     };
     return struct {
         const Self = @This();
@@ -295,7 +298,8 @@ pub fn Archive(comptime Replica: type) type {
             else
                 try Log.recoverSealedArchive(a, journal, manifest.config, manifest.cut);
             errdefer log.deinit();
-            if (manifest.snapshot) |snapshot| {
+            const package = manifest.snapshot orelse if (transfer != null) manifest.handoff else null;
+            if (package) |snapshot| {
                 const verified = try verifySnapshot(io, dir, &log, key, manifest.cut, transfer);
                 if (!std.meta.eql(verified, snapshot)) return error.WrongApplicationHistory;
             }
@@ -315,7 +319,10 @@ pub fn Archive(comptime Replica: type) type {
                 return error.WrongPredecessorHistory;
             var key: [32]u8 = @splat(0);
             defer std.crypto.secureZero(u8, &key);
-            if (manifest.snapshot != null) {
+            if (manifest.snapshot != null and manifest.handoff != null) return error.InvalidHistoryArchiveManifest;
+            const packaged = manifest.snapshot != null or manifest.handoff != null;
+            if (packaged != try hasPackage(io, dir)) return error.InvalidHistoryArchiveManifest;
+            if (packaged) {
                 const encoded = @import("antfly_platform").env.getenvSlice("ANTFLY_QUEPAXA_PEER_KEY") orelse return error.MissingQuePaxaPeerKey;
                 if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
                 _ = std.fmt.hexToBytes(&key, encoded) catch return error.InvalidQuePaxaPeerKey;
@@ -415,6 +422,15 @@ pub fn Archive(comptime Replica: type) type {
             return Log.recoverSealedCompactedSuccessor(a, journal, config, cut, Peer.archiveCompaction(snapshot, key));
         }
 
+        fn hasPackage(io: std.Io, dir: std.Io.Dir) !bool {
+            const stat = dir.statFile(io, Peer.archive_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            if (stat.kind != .file) return error.InvalidHistoryArchiveManifest;
+            return true;
+        }
+
         fn verifySnapshot(io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor, transfer: ?*TransferAudit) !qp.membership.Anchor {
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
             const file = try dir.openFile(io, Peer.archive_name, .{ .follow_symlinks = false });
@@ -493,6 +509,9 @@ pub fn Archive(comptime Replica: type) type {
             if (manifest.snapshot == null) preserveSnapshot(a, io, peer, source, dir) catch |err| {
                 std.log.warn("QuePaxa retired snapshot publication failed group_id={d} err={s}", .{ manifest.config.group, @errorName(err) });
             };
+            if (manifest.snapshot == null and try hasPackage(io, dir)) {
+                manifest.handoff = try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null);
+            }
             const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{ .emit_null_optional_fields = false });
             defer a.free(encoded);
             const file = try dir.createFile(io, manifest_name, .{ .exclusive = true });

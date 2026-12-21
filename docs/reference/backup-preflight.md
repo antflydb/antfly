@@ -416,7 +416,8 @@ history before and after changing the WAL wrapping key. Supply the SHA-256
 of the exact `archive.v1.json` bytes from a trusted retention record and the
 independently saved catalog ready cut for the same transition. Computing
 a fresh digest from an untrusted restore would lose the binding to the
-original voter. For compacted history, supply the historical peer key in
+original voter. For archives carrying a snapshot or handoff package,
+supply the historical peer key in
 `ANTFLY_QUEPAXA_PEER_KEY`, the transfer keyring path in
 `ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING` and the approved scope in
 `ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE`.
@@ -427,8 +428,8 @@ antfly storage verify-quepaxa-history "$archive" /keys/wal.json "$manifest_sha25
 
 The command opens the encrypted journal read-only, checks the group,
 predecessor epoch, cut index and hash, and replays the successor decision
-against the approved plan digest. It also verifies the snapshot for compacted
-history. Compare the reported voter and envelope store ID against inventory.
+against the approved plan digest. It also verifies any retained snapshot or handoff
+package. Compare the reported voter and envelope store ID against inventory.
 After rewrap, repeat with a keyring containing only the replacement and
 check the wrapping key ID. A successful report covers one three- or
 five-voter group's archived voter. Recovery of the active cluster and
@@ -443,10 +444,14 @@ original ready-cut JSON object including the successor plan digest).
 Keep `sha256` on the parent entry bound to the envelope. Rewrap changes
 that digest while preserving the manifest pin and catalog cut.
 
-For compacted archives only, include `transfer_scope` (32 lowercase hex
-digits) and `snapshot_index` in `quepaxa_history`. Pin the index from the
-retained manifest's snapshot. It may precede the final catalog cut. The
-audit reports the authenticated payload, primary, witness and any frozen
+For a manifest with either `snapshot` or `handoff`, include `transfer_scope`
+(32 lowercase hex digits) and `snapshot_index` in `quepaxa_history`. Pin
+the index from that manifest entry. It may precede the final catalog cut.
+Set `compacted` to true only for `snapshot`. A `handoff` accompanies a
+complete journal and still requires transfer keys. Omit both transfer
+fields for a journal with no package.
+
+The audit reports the authenticated payload, primary, witness and any frozen
 store under `quepaxa_transfer`. Rewrapping the WAL leaves these dependencies
 in place. Keep the historical peer key separately for recovery.
 
@@ -455,7 +460,7 @@ owner and runs the history verifier with the same WAL keyring. Both
 reports must identify the same envelope. The audit watches the archive
 tree through the end of the scan and rejects links, unexpected additional
 envelopes and changing files. Keep each archive under a separate immutable
-root. For compacted archives the audit process needs the historical peer
+root. For either package type the audit process needs the historical peer
 key in its environment. Never put that key in the inventory or report.
 If different peer keys are required, use separate local audits with the
 appropriate recovery environment for each. The fleet verifier compares

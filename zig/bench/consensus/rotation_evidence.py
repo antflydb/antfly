@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -12,7 +13,9 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
-def check_directory_manifest(manifest, copies, voters, retained, retiring):
+def check_directory_manifest(
+    manifest, copies, voters, retained, retiring, *, transfers=None
+):
     """Compare the exported reverse index with independently collected owners."""
     assert manifest["version"] == 1
     (scope,) = manifest["scopes"]
@@ -41,18 +44,33 @@ def check_directory_manifest(manifest, copies, voters, retained, retiring):
         else:
             assert row["directory_use"] == "retained" and "voter_recovery" not in row
             key = retained[ref]
-        (component,) = row["components"]
-        assert component["role"] == "directory"
-        assert component["envelope"]["member"] == copy["owner"]
-        assert component["key_reference"] == key and component["key_version"] is None
-        assert component["matched_retiring_keys"] == ([key] if key in retiring else [])
-        uses.setdefault(key, []).append(
-            dict(
-                scope_id="data",
-                resource_index=index,
-                component_indices=[0],
+        roles = {"directory": key}
+        if "snapshot_index" in copy.get("quepaxa_history", {}):
+            assert ref in retained
+            transfer = transfers[ref]
+            for role in ("payload", "witness", "primary", "frozen"):
+                if transfer[f"{role}_key_id"] is not None:
+                    roles[role] = transfer[f"{role}_key_id"]
+        positions = {}
+        for position, component in enumerate(row["components"]):
+            role = component["role"]
+            assert role in roles
+            expected_key = roles.pop(role)
+            if role == "directory":
+                assert component["envelope"]["member"] == copy["owner"]
+            else:
+                assert component["envelope"] == transfer["transfer_dependencies"][role]
+            assert component["key_reference"] == expected_key
+            assert component["key_version"] is None
+            assert component["matched_retiring_keys"] == (
+                [expected_key] if expected_key in retiring else []
             )
-        )
+            positions.setdefault(expected_key, []).append(position)
+        assert not roles
+        for reference, indices in positions.items():
+            uses.setdefault(reference, []).append(
+                dict(scope_id="data", resource_index=index, component_indices=indices)
+            )
     assert not expected, expected.keys()
     assert manifest["key_index"] == [
         dict(key_reference=key, key_version=None, resources=uses[key])
@@ -71,6 +89,7 @@ def audit_rotation(
     retained,
     histories,
     *,
+    credentials,
     evidence_name="rotation-evidence",
     replica_roots=None,
 ):
@@ -149,7 +168,9 @@ def audit_rotation(
         command.extend(["--retiring-key", target])
     for home in roots:
         command.extend(["--directory-envelope-root", home])
-    audit = subprocess.run(command, capture_output=True, timeout=60)
+    audit = subprocess.run(
+        command, capture_output=True, timeout=60, env={**os.environ, **credentials}
+    )
     report = directory / "audit.json"
     report.write_bytes(audit.stdout)
     retiring = set(targets)
@@ -249,7 +270,18 @@ def audit_rotation(
         fleet = outcome["fleet"]
         manifest = outcome["dependency_manifest"]
         assert manifest["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
-        check_directory_manifest(manifest, copies, voters, retained_keys, retiring)
+        check_directory_manifest(
+            manifest,
+            copies,
+            voters,
+            retained_keys,
+            retiring,
+            transfers={
+                row["ref"]: row["quepaxa_transfer"]
+                for row in audited["copies"]
+                if "quepaxa_transfer" in row
+            },
+        )
         (directory / "dependency-manifest.json").write_text(json.dumps(manifest))
         verified = fleet["voter_recovery"]
         assert verified["status"] == "verified" and verified["voter_count"] == len(

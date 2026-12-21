@@ -879,9 +879,9 @@ def transfer_descriptors(copy, *, required=False):
 
 
 def quepaxa_transfer(copy):
-    """Require complete native transfer evidence for a compacted predecessor."""
+    """Require native transfer evidence for every pinned history package."""
     history = copy.get("quepaxa_history")
-    if not history or not history["compacted"]:
+    if not history or not (history["compacted"] or "snapshot_index" in history):
         if "quepaxa_transfer" in copy:
             raise ValueError("unexpected QuePaxa transfer evidence")
         return {}, {}

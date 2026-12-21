@@ -190,7 +190,11 @@ def require_history_pin(copy):
         not isinstance(pin, dict)
         or pin.keys()
         != {"manifest_sha256", "ready", "node", "voters", "compacted"}
-        | ({"transfer_scope", "snapshot_index"} if pin.get("compacted") else set())
+        | (
+            {"transfer_scope", "snapshot_index"}
+            if pin.get("compacted") or "snapshot_index" in pin
+            else set()
+        )
         or not isinstance(pin["manifest_sha256"], str)
         or not re.fullmatch("[0-9a-f]{64}", pin["manifest_sha256"])
         or path.parts[-2:] != ("wal", "directory.key")
@@ -216,7 +220,7 @@ def require_history_pin(copy):
     ):
         if type(value) is not int or not 0 < value < 2**64:
             raise ValueError("invalid QuePaxa history identity")
-    if pin["compacted"] and (
+    if "snapshot_index" in pin and (
         not valid_transfer_scope(pin["transfer_scope"])
         or type(pin["snapshot_index"]) is not int
         or not 0 < pin["snapshot_index"] <= ready["cut"]["index"]
@@ -2885,13 +2889,16 @@ def verify(copy, args, verified_sources, blob_reports=None):
             observed.append(recovery_generation(Path(transfer_keyring)))
         history = copy.get("quepaxa_history")
         if history is not None:
-            if history["compacted"]:
+            if "snapshot_index" in history:
                 ring = Path(os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"])
                 observed.append(recovery_generation(ring))
             root = source_path.parent.parent.absolute()
             envelopes, required, generations, _ = directory_envelope_members(
                 root, track_payloads=True
             )
+            package = root / "quepaxa-handoff-archive.v1"
+            if (package in generations) != ("snapshot_index" in history):
+                return {"status": "unverified", "reason": "history_package_mismatch"}
             if envelopes != {source_path.absolute()} or not required <= envelopes:
                 return {
                     "status": "unverified",
@@ -2930,9 +2937,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 for field in ("manifest_sha256", "ready", "node", "voters", "compacted")
             }
             transfer = replay.get("transfer")
-            if history["compacted"]:
+            if "snapshot_index" in history:
                 if not isinstance(transfer, dict):
-                    raise ValueError("missing compacted transfer")
+                    raise ValueError("missing history transfer")
                 actual.update(
                     transfer_scope=transfer["transfer_scope"],
                     snapshot_index=transfer["index"],
@@ -3033,7 +3040,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if suites is None:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     managed_report = {"quepaxa_history": history} if history is not None else {}
-    if history is not None and history["compacted"]:
+    if history is not None and "snapshot_index" in history:
         managed_report["quepaxa_transfer"] = transfer
     if managed:
         try:
