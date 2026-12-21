@@ -30,6 +30,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"runtime"
 	"slices"
 )
 
@@ -140,6 +141,17 @@ type tenantDeltas struct {
 	open    map[*tenantRun]struct{}
 }
 
+// On Unix the open descriptor keeps the file alive through the merge.
+// Drop the name before writing so an interrupted restore cannot strand data.
+// Other platforms remove the encrypted file after close.
+func unlinkTenantScratch() bool {
+	switch runtime.GOOS {
+	case "aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris":
+		return true
+	}
+	return false
+}
+
 func (d *tenantDeltas) create() (*tenantRun, error) {
 	var key [32]byte
 	rand.Read(key[:])
@@ -151,6 +163,12 @@ func (d *tenantDeltas) create() (*tenantRun, error) {
 	f, err := os.CreateTemp(d.dir, "tenant-delta-*")
 	if err != nil {
 		return nil, err
+	}
+	if unlinkTenantScratch() {
+		if err := os.Remove(f.Name()); err != nil {
+			f.Close()
+			return nil, err
+		}
 	}
 	const domain = "antfly/tenant/scratch/1"
 	// Reserve the ordinal suffix once. Each run has a single reader or writer.
@@ -165,9 +183,15 @@ func (d *tenantDeltas) create() (*tenantRun, error) {
 
 func (d *tenantDeltas) remove(r *tenantRun) error {
 	delete(d.open, r)
-	err := r.file.Close()
-	if e := os.Remove(r.file.Name()); e != nil {
-		return e
+	f := r.file
+	// Release the cipher, decrypted row and buffers even when a merge
+	// fails and another level still references the run.
+	*r = tenantRun{}
+	err := f.Close()
+	if !unlinkTenantScratch() {
+		if e := os.Remove(f.Name()); e != nil {
+			return e
+		}
 	}
 	return err
 }
@@ -286,11 +310,12 @@ func (d *tenantDeltas) finish(ctx context.Context) (*tenantRun, error) {
 	}
 	var result *tenantRun
 	// The lowest occupied level holds the most recent changes.
-	for _, run := range d.runs {
+	for level, run := range d.runs {
 		if run == nil {
 			continue
 		}
 		var err error
+		d.runs[level] = nil
 		result, err = d.merge(ctx, run, result)
 		if err != nil {
 			return nil, err

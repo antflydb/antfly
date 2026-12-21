@@ -11304,6 +11304,11 @@ record as an encrypted length-prefixed key followed by the original
 document bytes. A missing document denotes a deletion. Each run uses
 its own ephemeral AES-256-GCM key and authenticates record order.
 Intermediate merges avoid parsing and encoding the document again.
+On Unix, creation must unlink the empty file before the first write.
+The open descriptor supports replay until close. Process exit releases
+the descriptor even after an interrupted merge. Use a local filesystem
+that supports unlinking open files. Other platforms remove each encrypted
+file after close and can leave ciphertext after an abrupt exit.
 The exported snapshot and segment formats are unchanged. On the same
 machine, three five-iteration samples of the 16,384-row benchmark
 immediately before and after this change gave median times of 81.2 and
@@ -11369,6 +11374,12 @@ GOMEMLIMIT=32MiB /usr/bin/time -l zig/zig-out/bin/tenant-stream.test \
   -test.run '^$' -test.bench '^BenchmarkApplyTenantSnapshotSegment$' \
   -test.benchtime=3x -test.benchmem -test.memprofile=zig/zig-out/tenant-alloc.pprof
 ```
+
+A separate three-iteration run after the scratch lifetime changes processed
+the 133.5 MiB base at 166.30 MB/s with a 36,421,632-byte peak resident set
+on macOS arm64. It used the same 32 MiB soft target without allocation
+profiling. The segment contains one insertion and one deletion. Use the
+16,384-row benchmark above to exercise multiple scratch merge levels.
 
 ### Managed directory primaries
 

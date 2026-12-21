@@ -295,6 +295,47 @@ func TestTenantEncryptedDeltaFlushFailure(t *testing.T) {
 	}
 }
 
+func TestTenantEncryptedDeltaLifetime(t *testing.T) {
+	d := tenantDeltas{dir: t.TempDir()}
+	defer d.close()
+	run, err := d.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := run.file.Name()
+	if unlinkTenantScratch() {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("scratch still linked before first write", err)
+		}
+		// A different file at the old name must survive cleanup.
+		if err := os.WriteFile(path, []byte("unrelated"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run.put(tenantDelta{Key: "private"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.seal(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.next(); err != nil || run.row.Key != "private" {
+		t.Fatal("cannot replay scratch", err)
+	}
+	if err := d.close(); err != nil {
+		t.Fatal(err)
+	}
+	if run.file != nil || run.reader != nil || run.writer.aead != nil || run.frames != nil || run.row.Key != "" {
+		t.Fatal("closed run retained state")
+	}
+	if unlinkTenantScratch() {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "unrelated" {
+			t.Fatal("cleanup touched unrelated file", err)
+		}
+	} else if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("scratch survived close", err)
+	}
+}
+
 func TestTenantEncryptedDeltaRecords(t *testing.T) {
 	d := tenantDeltas{dir: t.TempDir()}
 	defer d.close()
@@ -362,7 +403,7 @@ func TestTenantEncryptedDeltaRuns(t *testing.T) {
 	if err != nil || r.count != 1 || !bytes.Equal(r.row.Doc, []byte(`{"value":6}`)) {
 		t.Fatal("merge order", err)
 	}
-	raw, err := os.ReadFile(r.file.Name())
+	raw, err := io.ReadAll(io.NewSectionReader(r.file, 0, 1<<20))
 	if err != nil || bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("value")) {
 		t.Fatal("scratch encryption", err)
 	}
