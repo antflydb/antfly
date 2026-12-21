@@ -415,7 +415,16 @@ pub const TableHost = struct {
         return cut;
     }
 
+    pub fn recoverBaseline(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
+        if (read.participant != null) return error.InvalidTimelineOwner;
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const recover = entry.work.recover_baseline orelse return error.ReadUnavailable;
+        return recover(entry.work.ptr, self.alloc, &read, plan, accepted, signer);
+    }
+
     const Work = struct {
+        recover_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.Ack = null,
         install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
         observe_baseline: ?*const fn (*anyopaque, *const StatementRead, ?[32]u8) anyerror!BaselineCut = null,
@@ -887,7 +896,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -1092,6 +1101,34 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(current.enrollment, after.enrollment)) return error.PrefixChanged;
             if (after.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
             return after;
+        }
+
+        // A lost response must never cause a new proposal. Observe a
+        // quorum before and after checking the raw route and native owner.
+        fn recoverMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
+            if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
+            const group = read.fence.route.group_id;
+            const before = try observeMountedStatement(ptr, read);
+            const proof = before.proof.quepaxa orelse return error.InvalidTimelineOwner;
+            const member = try checkpoint.placementFor(group, proof.configuration, read.fence);
+            const config = checkpoint.statement_config orelse return error.InvalidTimelineOwner;
+            const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const record = try store.installedStatementRoute(alloc, group);
+            defer record.deinit();
+            const target = @import("statement_entry.zig").Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
+            const verifier = read.owner.statementVerifier(group, read.table, read.descriptor, read.deadline_ns);
+            const ack = try Activation.Ack.recoverOrdered(alloc, plan, accepted, &record.value, member, verifier, signer, .{
+                .config = config,
+                .index = before.proof.applied_index,
+                .hash = proof.prefix,
+            });
+            const after = try observeMountedStatement(ptr, read);
+            if (!std.meta.eql(before.proof, after.proof)) return error.PrefixChanged;
+            return ack;
         }
 
         fn installMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut, plan: Activation.Intent, accepted: [32]u8) !TableHost.StatementCut {

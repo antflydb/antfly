@@ -1222,6 +1222,25 @@ pub const Ack = struct {
     index: u64,
     signature: [64]u8,
 
+    quepaxa: ?QuePaxaPrefix = null,
+
+    pub fn jsonStringify(self: Ack, writer: anytype) !void {
+        try writePlacementJson(self, writer, &.{"quepaxa"});
+    }
+
+    fn prefixMessage(digest: [32]u8, route: Range, prefix: QuePaxaPrefix) ![32]u8 {
+        if (!std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, prefix.config))
+            return error.InvalidTimelineOwner;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-quepaxa-baseline/v1");
+        hash.update(&digest);
+        number(&hash, route.group);
+        try prefix.bind(&hash);
+        var out: [32]u8 = undefined;
+        hash.final(&out);
+        return out;
+    }
+
     fn message(digest: [32]u8, group: u64, term: u64, index: u64) ![32]u8 {
         if (term == 0 or index == 0) return error.InvalidTimelinePosition;
         var hash = std.crypto.hash.Blake3.init(.{});
@@ -1254,13 +1273,22 @@ pub const Ack = struct {
     /// route and primary checkpoint must independently identify the cut.
     /// This operation cannot install a baseline on a missing replica.
     pub fn recover(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, record: anytype, placement: Placement, db: anytype, signer: root_signing.State) !Ack {
+        return recoverOrdered(a, intent, accepted, record, placement, db, signer, null);
+    }
+
+    /// Use only a quorum-observed installation prefix. A later prefix
+    /// cannot stand in for the hash at the installation position.
+    pub fn recoverOrdered(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, record: anytype, placement: Placement, db: anytype, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Ack {
         const group = record.fence.route.group_id;
         try record.verifyPreparation(a, intent, accepted);
         const ordinal = for (intent.ranges, 0..) |route, i| {
             if (route.group == group) break i;
         } else return error.InvalidTimelineOwner;
         const route = intent.ranges[ordinal];
-        if (route.quepaxa != null) return error.InvalidTimelineOwner;
+        if (prefix) |cut| {
+            if (record.installed.term != cut.config.epoch or record.installed.index != cut.index) return error.InvalidTimelinePosition;
+            _ = try prefixMessage(accepted, route, cut);
+        } else if (route.quepaxa != null) return error.InvalidTimelineOwner;
         if (!std.meta.eql(route.placement, placement) or signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
         const installed = try db.verifyOrderedTimelineBaseline(.{
             .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) },
@@ -1268,15 +1296,20 @@ pub const Ack = struct {
             .index = record.installed.index,
             .predecessor = 0,
         }, Time.tick(intent.baseline), route.bounds);
-        return sign(a, intent, ordinal, installed, signer);
+        if (!std.meta.eql(installed.progress.position, record.installed)) return error.InvalidTimelinePosition;
+        return signOrdered(a, intent, ordinal, installed, signer, prefix);
     }
 
     /// Only the ordered baseline installer supplies this result. A
     /// progress sample from an ordinary write is not an installation.
     pub fn sign(a: std.mem.Allocator, intent: Intent, ordinal: usize, installed: visibility.InstalledBaseline, signer: root_signing.State) !Ack {
+        return signOrdered(a, intent, ordinal, installed, signer, null);
+    }
+
+    fn signOrdered(a: std.mem.Allocator, intent: Intent, ordinal: usize, installed: visibility.InstalledBaseline, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Ack {
         if (ordinal >= intent.ranges.len) return error.InvalidTableTransitionFence;
         const route = intent.ranges[ordinal];
-        if (route.quepaxa != null) return error.InvalidTimelineOwner;
+        if ((route.quepaxa != null) != (prefix != null)) return error.InvalidTimelineOwner;
         const point = installed.progress;
         const owner = visibility.Owner{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) };
         if (!std.meta.eql(owner, point.owner) or signer.root_incarnation != route.placement.root or installed.binding.root != route.primary_root or
@@ -1284,6 +1317,11 @@ pub const Ack = struct {
             point.closed != Time.tick(intent.baseline) or point.last != point.closed)
             return error.InvalidTimelineBaseline;
         const pos = point.position;
+        if (prefix) |cut| {
+            if (pos.term != cut.config.epoch or pos.index != cut.index) return error.InvalidTimelinePosition;
+            const bytes = try prefixMessage(try intent.digest(a), route, cut);
+            return .{ .term = 0, .index = pos.index, .quepaxa = cut, .signature = try signer.sign(&bytes) };
+        }
         const payload = try message(try intent.digest(a), route.group, pos.term, pos.index);
         return .{ .term = pos.term, .index = pos.index, .signature = try signer.sign(&payload) };
     }
@@ -1291,8 +1329,16 @@ pub const Ack = struct {
     /// The key is loaded from the current enrolled root in metadata
     /// apply. The submitted command cannot supply its own verifier.
     pub fn verify(self: Ack, digest: [32]u8, route: Range, public_key: [32]u8) !void {
-        if (route.quepaxa != null) return error.InvalidTimelineOwner;
+        if (route.quepaxa != null or self.quepaxa != null) return error.InvalidTimelineOwner;
         const payload = try message(digest, route.group, self.term, self.index);
+        root_signing.verify(public_key, &payload, self.signature) catch return error.InvalidTimelineBaseline;
+    }
+
+    pub fn verifyPrefix(self: Ack, digest: [32]u8, route: Range, public_key: [32]u8, expected: QuePaxaPrefix) !void {
+        if (self.term != 0 or self.index != expected.index or
+            !std.meta.eql(self.quepaxa orelse return error.InvalidTimelineOwner, expected))
+            return error.InvalidTimelinePosition;
+        const payload = try prefixMessage(digest, route, expected);
         root_signing.verify(public_key, &payload, self.signature) catch return error.InvalidTimelineBaseline;
     }
 };
@@ -1360,6 +1406,29 @@ test "metadata raft apply store statement frontier distinguishes a voter prefix 
     try std.testing.expect(!replacement.sameCut(plan));
     try std.testing.expect(!std.meta.eql(try replacement.digest(a), try plan.digest(a)));
     const prefix = QuePaxaPrefix{ .config = config, .index = 10, .hash = @splat(14) };
+    const binding = visibility.Binding{ .root = route.primary_root, .namespace = .{ .table_id = 9, .shard_id = route.shard, .range_id = route.range } };
+    const instant = Time.tick(plan.baseline);
+    const receipt = visibility.InstalledBaseline{ .binding = binding, .progress = .{
+        .owner = .{ .lineage = (try plan.timeline()).lineage, .incarnation = binding.domain().? },
+        .position = .{ .term = config.epoch, .index = prefix.index },
+        .closed = instant,
+        .last = instant,
+    } };
+    const digest = try plan.digest(a);
+    const ack = try Ack.signOrdered(a, plan, 0, receipt, signer, prefix);
+    try ack.verifyPrefix(digest, route, signer.public_key, prefix);
+    try std.testing.expectError(error.InvalidTimelineOwner, ack.verify(digest, legacy, signer.public_key));
+    try std.testing.expectError(error.InvalidTimelineOwner, Ack.sign(a, plan, 0, receipt, signer));
+    var forged = ack;
+    forged.quepaxa.?.hash[0] ^= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, forged.verifyPrefix(digest, route, signer.public_key, prefix));
+    try std.testing.expectError(error.InvalidTimelineBaseline, forged.verifyPrefix(digest, route, signer.public_key, forged.quepaxa.?));
+    var stale = prefix;
+    stale.index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, Ack.signOrdered(a, plan, 0, receipt, signer, stale));
+    const wire = try std.json.Stringify.valueAlloc(a, .{ .installed = ack }, .{});
+    defer a.free(wire);
+    try std.testing.expect(wire.len <= 1024);
     const inspected = try OwnerProof.signPrefix(challenge, 9, 8, position, 11, prefix, signer, false);
     try inspected.verifyPrefix(challenge, 9, 8, signer.public_key, config);
     try std.testing.expectError(error.InvalidTimelineOwner, inspected.verify(challenge, 9, 8, signer.public_key));

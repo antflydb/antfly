@@ -3639,6 +3639,18 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
             try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);
             try std.testing.expectEqual(recovered.primary_root, installed.observed.progress.binding.root);
+            const keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(17));
+            const signer = local.storage_db_root_signing_identity.State{ .root_incarnation = recovered.placement.root, .seed = @splat(17), .public_key = keys.public_key.toBytes() };
+            const ack = try successor.recoverBaseline(request, rebound, accepted, signer);
+            try ack.verifyPrefix(accepted, replacement_route, signer.public_key, .{
+                .config = recovered.config,
+                .index = installed.proof.applied_index,
+                .hash = installed.proof.quepaxa.?.prefix,
+            });
+            try std.testing.expectEqualDeep(ack, try successor.recoverBaseline(request, rebound, accepted, signer));
+            var foreign = signer;
+            foreign.root_incarnation += 1;
+            try std.testing.expectError(error.InvalidTimelineOwner, successor.recoverBaseline(request, rebound, accepted, foreign));
             try std.testing.expectError(error.InvalidTimelinePosition, successor.installBaseline(request, recovered, rebound, accepted));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
             return;
