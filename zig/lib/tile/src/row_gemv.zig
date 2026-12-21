@@ -96,9 +96,9 @@ pub const Format = enum {
     }
 };
 
-/// A batch of at most this many input rows runs as one row launch each: the
-/// kernel stages one input row, and below this count that many launches beat
-/// the multi-row matrix kernels.
+/// On Metal the grid's second axis is the input row of a plain or pair entry,
+/// so a batch is one launch and each row gets the bits it gets alone. Up to
+/// this many rows take it; past it the multi-row matrix kernels win.
 pub const batch_rows_max = 8;
 pub const batch_contract_header = std.fmt.comptimePrint("#define ANTFLY_ROW_GEMV_BATCH_ROWS_MAX {d}u\n", .{batch_rows_max});
 
@@ -386,12 +386,13 @@ pub fn renderEntry(comptime desc: RowGemv, comptime lang: Lang) []const u8 {
         return switch (lang) {
             .metal => if (desc.pair) fmt(
                 \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
-                \\    antfly_quant_row_gemv_pair<{1s}, {2s}>(input, weight_a, weight_b, output_a, output_b, p.row_blocks, p.out_dim, tg.x, uint(lane));
+                \\    const ulong x_row = ulong(tg.y) * p.row_blocks * {1s}::block_values; const ulong y_row = ulong(tg.y) * p.out_dim;
+                \\    antfly_quant_row_gemv_pair<{1s}, {2s}>(input + x_row, weight_a, weight_b, output_a + y_row, output_b + y_row, p.row_blocks, p.out_dim, tg.x, uint(lane));
                 \\}}
                 \\
             , .{ desc.name, decoder, rows }) else fmt(
                 \\kernel void {0s}(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {{
-                \\    antfly_quant_row_gemv<{1s}, {2s}>(input, weight, output, p.row_blocks, p.out_dim, tg.x, uint(lane));
+                \\    antfly_quant_row_gemv<{1s}, {2s}>(input + ulong(tg.y) * p.row_blocks * {1s}::block_values, weight, output + ulong(tg.y) * p.out_dim, p.row_blocks, p.out_dim, tg.x, uint(lane));
                 \\}}
                 \\
             , .{ desc.name, decoder, rows }),

@@ -19223,19 +19223,20 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_quant_row_gemv<D, Rows>(x + (ulong)input_row * row_blocks * D::block_values, w + first_row * row_blocks * D::block_bytes, yr, row_blocks, out_dim, group, lane);\n"
            "}\n"
            "kernel void antfly_q4_k_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_quant_row_gemv<antfly_row_q4_k, 2u>(input, weight, output, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
+           "    antfly_quant_row_gemv<antfly_row_q4_k, 2u>(input + ulong(tg.y) * p.row_blocks * antfly_row_q4_k::block_values, weight, output + ulong(tg.y) * p.out_dim, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
            "}\n"
            "kernel void antfly_q6_k_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_quant_row_gemv<antfly_row_q6_k, 2u>(input, weight, output, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
+           "    antfly_quant_row_gemv<antfly_row_q6_k, 2u>(input + ulong(tg.y) * p.row_blocks * antfly_row_q6_k::block_values, weight, output + ulong(tg.y) * p.out_dim, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
            "}\n"
            "kernel void antfly_q4_0_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_quant_row_gemv<antfly_row_q4_0, 2u>(input, weight, output, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
+           "    antfly_quant_row_gemv<antfly_row_q4_0, 2u>(input + ulong(tg.y) * p.row_blocks * antfly_row_q4_0::block_values, weight, output + ulong(tg.y) * p.out_dim, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
            "}\n"
            "kernel void antfly_q4_0_row_gemv_rows4(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_quant_row_gemv<antfly_row_q4_0, 4u>(input, weight, output, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
+           "    antfly_quant_row_gemv<antfly_row_q4_0, 4u>(input + ulong(tg.y) * p.row_blocks * antfly_row_q4_0::block_values, weight, output + ulong(tg.y) * p.out_dim, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
            "}\n"
            "kernel void antfly_q4_k_pair_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_quant_row_gemv_pair<antfly_row_q4_k, 2u>(input, weight_a, weight_b, output_a, output_b, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
+           "    const ulong x_row = ulong(tg.y) * p.row_blocks * antfly_row_q4_k::block_values; const ulong y_row = ulong(tg.y) * p.out_dim;\n"
+           "    antfly_quant_row_gemv_pair<antfly_row_q4_k, 2u>(input + x_row, weight_a, weight_b, output_a + y_row, output_b + y_row, p.row_blocks, p.out_dim, tg.x, uint(lane));\n"
            "}\n"
            "kernel void antfly_q4_k_routed_row_gemv_rows2(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant antfly_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_quant_row_gemv_routed<antfly_row_q4_k, 2u, false>(input, weight, output, expert_ids, p.row_blocks, p.out_dim, p.source_out_dim, p.row_offset, p.expert_count, p.routes_per_input, tg.x, tg.y, uint(lane));\n"
@@ -30184,7 +30185,8 @@ static id<MTLComputePipelineState> antfly_metal_quant_row_gemv_pipeline_for(
     const antfly_metal_quant_matmul_descriptor *descriptor,
     bool frame_allows_parallel_rows
 ) {
-    if (!frame_allows_parallel_rows || descriptor->rows != 1u ||
+    if (!frame_allows_parallel_rows || descriptor->rows == 0u || descriptor->rows > ANTFLY_ROW_GEMV_BATCH_ROWS_MAX ||
+        (descriptor->rows != 1u && antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ROW_GEMV_BATCH"))) ||
         descriptor->input_dtype != ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 ||
         descriptor->output_dtype != ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 ||
         descriptor->sumsq_buffer != nil || descriptor->sumsq_partials != 0u ||
@@ -31653,25 +31655,6 @@ static int antfly_metal_encode_quant_matmul_generic_pair_on_encoder(
         descriptor->values_per_block != expected_values_per_block ||
         descriptor->bytes_per_block != expected_bytes_per_block) return failure_code;
     const size_t second_out_dim = descriptor->second_out_dim != 0 ? descriptor->second_out_dim : descriptor->out_dim;
-    if (descriptor->rows >= 2u && descriptor->rows <= ANTFLY_ROW_GEMV_BATCH_ROWS_MAX &&
-        descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_K &&
-        second_out_dim == descriptor->out_dim &&
-        descriptor->input_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
-        descriptor->output_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
-        !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ROW_GEMV_BATCH"))) {
-        antfly_metal_quant_matmul_descriptor row = *descriptor;
-        row.rows = 1u;
-        if (antfly_metal_quant_row_gemv_pipeline(runtime, ANTFLY_METAL_QUANT_ROW_GEMV_Q4_K_PAIR, &row) != nil) {
-            for (size_t index = 0; index < descriptor->rows; ++index) {
-                row.input_offset = descriptor->input_offset + index * descriptor->in_dim * sizeof(float);
-                row.output_offset = descriptor->output_offset + index * descriptor->out_dim * sizeof(float);
-                row.second_output_offset = descriptor->second_output_offset + index * descriptor->out_dim * sizeof(float);
-                const int status = antfly_metal_encode_quant_matmul_generic_pair_on_encoder(runtime, encoder, &row);
-                if (status != 0) return status;
-            }
-            return 0;
-        }
-    }
     if (antfly_metal_prepare_quant_matmul_accesses(runtime, descriptor, failure_code) != 0) return failure_code;
 
     if (runtime->grouped_flash_prefill && descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 &&
@@ -31773,7 +31756,7 @@ static int antfly_metal_encode_quant_matmul_generic_pair_on_encoder(
                 pipeline = row_gemv_pipeline;
                 use_reduce = YES;
                 reduce_shmem_floats = 0u;
-                reduce_threadgroups = MTLSizeMake((descriptor->out_dim + ANTFLY_METAL_QUANT_ROW_GEMV_ROWS - 1u) / ANTFLY_METAL_QUANT_ROW_GEMV_ROWS, 1, 1);
+                reduce_threadgroups = MTLSizeMake((descriptor->out_dim + ANTFLY_METAL_QUANT_ROW_GEMV_ROWS - 1u) / ANTFLY_METAL_QUANT_ROW_GEMV_ROWS, descriptor->rows, 1);
                 reduce_threads = MTLSizeMake(32, 1, 1);
                 runtime->quant_row_gemv_calls += 1;
             } else if (descriptor->rows == 1 && runtime->q4_k_pair_reduce_pipeline != nil) {
@@ -33546,31 +33529,6 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
     if (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q8_0) {
         return antfly_metal_encode_quant_matmul_none_on_encoder(runtime, encoder, descriptor);
     }
-    // A few rows (a batched decode step) run as one single-row launch each:
-    // the row GEMV kernels take one input row, and the generic multi-row
-    // kernel a small batch otherwise falls to costs several times more than
-    // that many row launches. Each row also gets the bits it gets alone.
-    if (descriptor->rows >= 2u && descriptor->rows <= ANTFLY_ROW_GEMV_BATCH_ROWS_MAX &&
-        (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_K || descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q6_K) &&
-        descriptor->input_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
-        descriptor->output_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
-        descriptor->sumsq_buffer == nil && descriptor->sumsq_partials == 0u &&
-        antfly_metal_parallel_row_kernels(runtime) &&
-        !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ROW_GEMV_BATCH"))) {
-        antfly_metal_quant_matmul_descriptor row = *descriptor;
-        row.rows = 1u;
-        if (antfly_metal_quant_row_gemv_pipeline(runtime,
-                descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_K ? ANTFLY_METAL_QUANT_ROW_GEMV_Q4_K : ANTFLY_METAL_QUANT_ROW_GEMV_Q6_K,
-                &row) != nil) {
-            for (size_t index = 0; index < descriptor->rows; ++index) {
-                row.input_offset = descriptor->input_offset + index * descriptor->in_dim * sizeof(float);
-                row.output_offset = descriptor->output_offset + index * descriptor->out_dim * sizeof(float);
-                const int status = antfly_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &row);
-                if (status != 0) return status;
-            }
-            return 0;
-        }
-    }
     if (antfly_metal_prepare_quant_matmul_accesses(runtime, descriptor, failure_code) != 0) return failure_code;
     if (antfly_metal_encode_tiled_q4_projection(runtime, encoder, descriptor)) {
         antfly_metal_workload_profile_record_quant_matmul(runtime, descriptor,
@@ -33894,6 +33852,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
             } else if (q4_0_mmv_selection.pipeline != nil &&
                 (q4_0_mmv_selection.policy_default || q4_0_mmv_selection.defaulted_override) &&
                 // A defaulted variant carries no qualified summation order of its own.
+                descriptor->rows == 1u &&
                 (row_gemv_pipeline = antfly_metal_quant_row_gemv_pipeline_for(runtime, antfly_metal_q4_0_row_gemv_kind(descriptor), descriptor,
                     antfly_metal_parallel_row_kernels(runtime) || q4_0_mmv_selection.defaulted_override)) != nil) {
                 // Shapes with a measured schedule keep it.
@@ -34137,7 +34096,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
     if (row_gemv_pipeline != nil && pipeline == row_gemv_pipeline) {
         use_reduce = YES;
         reduce_shmem_floats = 0u;
-        reduce_threadgroups = MTLSizeMake((descriptor->out_dim + row_gemv_rows - 1u) / row_gemv_rows, 1, 1);
+        reduce_threadgroups = MTLSizeMake((descriptor->out_dim + row_gemv_rows - 1u) / row_gemv_rows, descriptor->rows, 1);
         reduce_threads = MTLSizeMake(32, 1, 1);
         runtime->quant_row_gemv_calls += 1;
     } else {
