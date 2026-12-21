@@ -9891,6 +9891,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.relational_read_set.",
             "storage.retained_read_registry.",
             "storage.row_identity.",
+            "storage.statement_range.",
+            "storage.statement_timeline.",
             "storage.statement_read_fence.",
             "storage.embedded_graph_catalog.",
             "storage.read_session_contract.",
