@@ -1132,6 +1132,7 @@ pub const Status = enum(u32) {
     artifact_store_read_only = 1178,
     lsm_directory_key_missing = 1179,
     managed_apply_snapshot_protection_required = 1180,
+    invalid_standalone_native_owner = 1181,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

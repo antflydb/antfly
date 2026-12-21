@@ -177,6 +177,33 @@ pub const Identity = struct {
     }
 };
 
+/// Caller-owned encoding shared by standalone startup and admin enrollment.
+/// The signed request borrows the public bytes until serialization completes.
+pub const HybridProof = struct {
+    public_key: [2 * MLDSA87.PublicKey.encoded_length]u8,
+    signature: [2 * MLDSA87.Signature.encoded_length]u8,
+
+    pub fn sign(self: *@This(), identity: Identity, legacy: root_keys.State, pq: *const root_keys.PqIdentity) !Request {
+        if (identity.root_incarnation != pq.root_incarnation or legacy.root_incarnation != pq.root_incarnation or
+            !std.mem.eql(u8, &identity.public_key, &legacy.public_key)) return error.InvalidStoreRootEnrollment;
+        var target = identity;
+        target.pq_key_id = pq.key_id;
+        const digest = try target.digest();
+        var public: root_keys.PqPublicKey = undefined;
+        const next_signature = pq.signWithPublic(&digest, pq_context, &public) catch |err| switch (err) {
+            error.InvalidRootSigningIdentity => return error.InvalidStoreRootEnrollment,
+            else => return err,
+        };
+        self.public_key = std.fmt.bytesToHex(public, .lower);
+        self.signature = std.fmt.bytesToHex(next_signature, .lower);
+        return .{
+            .identity = target,
+            .signature = try legacy.sign(&digest),
+            .mldsa87 = .{ .public_key = &self.public_key, .signature = &self.signature },
+        };
+    }
+};
+
 pub const Request = struct {
     identity: Identity,
     /// Proof of possession is in addition to the administrator's body-bound

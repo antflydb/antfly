@@ -13488,12 +13488,29 @@ the verifier and renew it after upgrading. QuePaxa still checks its own
 catalog command allowlist.
 
 Decoder 354 requires an ML-DSA-87 countersignature on fresh standalone
-native reporter registrations for enrolled roots. The owner obtains
-the pinned key ID through a catalog projection. Metadata rechecks the
-enrollment when admitting the registration. If a restart left an
+native reporter registrations. Under the exclusive physical lease, startup
+enrolls the Ed25519 and ML-DSA-87 verifier together before the first
+registration. An existing classical enrollment can gain its first pin.
+The enrollment transaction checks the previously admitted owner binding,
+the catalog revision and any existing store header. A reporter cannot
+supply its own verifier. Remote administrative enrollment still requires
+a registered header and a matching physical enrollment.
+
+The owner obtains the pinned key ID through a catalog projection. Metadata
+rechecks the enrollment when admitting the registration. A missing pinned
+signing seed stops startup without generating a replacement. If a restart left an
 unfinished registration under an older activation, startup first
 replays that cursor under the previous policy with the physical lease.
-It then upgrades before preparing a fresh reporter.
+It then upgrades before preparing a fresh reporter. Schema preparation
+and group reports wait for catalog confirmation. Standalone API startup
+and standby cleanup preserve the catalog's retirement authority, which
+delegates HA-only owners to the terminal ledger.
+
+The stripped Debug `antfly-native-reporter-recovery-test` suite passed
+all ten cases, including cold reopening between enrollment and registration.
+The 15 cases in `antfly-standalone-initial-fk-test` passed, including
+interrupted predecessor recovery, missing pinned seed rejection, private
+child cancellation, TRUNCATE, CASCADE and prepared transactions.
 
 Upgrade native data owners to restore capability 6 before activating
 decoder 343. When an owner with an enrolled ML-DSA-87 key publishes

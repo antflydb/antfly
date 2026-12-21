@@ -114,6 +114,9 @@ pub const StandaloneCatalogUpdate = struct {
     /// An exact physical-root proof for native schema finalization, or a
     /// binding-only first registration before any FK publication begins.
     native_owner: ?@import("../standalone_native_owner.zig").Binding = null,
+    /// Local physical owner only. Pin the root before the first reporter
+    /// CAS, independently of any signed reporter message.
+    native_root_enrollment: ?[]const u8 = null,
     /// Signed startup-only reporter CAS for the already admitted native root.
     /// Possession cannot enroll a key or authorize a publication ACK.
     native_registration: ?@import("../standalone_native_owner.zig").Registration = null,

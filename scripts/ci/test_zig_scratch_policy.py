@@ -628,6 +628,51 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
+    def test_native_reporter_enrolls_before_signing_and_rechecks_on_apply(self):
+        root = ROOT / "antfly/src"
+        standalone = (root / "standalone/runtime.zig").read_text()
+        activate = function_flow(standalone, "activateNativeReporter")
+        self.assertLess(
+            activate.index("nativeReporterRestartProgress("),
+            activate.index("ensureNativeReporterVerifier("),
+        )
+        self.assertLess(
+            activate.index("ensureNativeReporterVerifier("),
+            activate.index("prepareNativeReporterRestart("),
+        )
+        enroll = function_flow(standalone, "ensureNativeReporterVerifier")
+        self.assertLess(
+            enroll.index("nativeReporterPqKeyId("), enroll.index("preparePqIdentity(")
+        )
+        self.assertIn("requireNativeIndexLease()", enroll)
+        self.assertIn(".native_root_enrollment=", enroll)
+        runtime = (root / "data/runtime.zig").read_text()
+        self.assertNotIn(
+            ".sign(", function_flow(runtime, "prepareNativeReporterRegistration")
+        )
+        sign = function_flow(runtime, "countersignNativeReporter")
+        self.assertIn("loadPqIdentity(", sign)
+        self.assertNotIn("preparePqIdentity(", sign)
+        self.assertIn(".signHybrid(", sign)
+        self.assertLess(
+            activate.index("observeStandaloneNativeReporter("),
+            activate.index("confirmNativeReporter("),
+        )
+        self.assertIn(
+            "if(!self.native_reporter_admitted)returnerror.StoreRegistrationRequired",
+            function_flow(runtime, "admittedNativeReporter"),
+        )
+        self.assertIn(
+            "tryself.admittedNativeReporter()",
+            function_flow(runtime, "publishNativeOwnerGroupAlloc"),
+        )
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        admit = function_flow(store, "checkStandaloneNativeOwnerTxn")
+        self.assertIn(
+            "native_reporter.active(activation.version)andverifier==null", admit
+        )
+        self.assertIn("request.verifyPq(verifier)", admit)
+
     def test_consensus_receipts_require_shared_hybrid_proofs(self):
         root = ROOT / "antfly/src"
         for module in (
@@ -724,7 +769,7 @@ class HybridProofPolicy(unittest.TestCase):
             [
                 ("hybrid_proof.zig", "lookupVerifier"),
                 ("storage/apply_store.zig", "enrolledKeyRowTxn"),
-                ("storage/apply_store.zig", "applyStoreRootEnrollmentTxn"),
+                ("storage/apply_store.zig", "persistRootEnrollmentTxn"),
                 ("storage/apply_store.zig", "validateSnapshotRootEnrollment"),
             ],
         )

@@ -78,21 +78,8 @@ const root_signing = @import("antfly_local_sources").storage_db_root_signing_ide
 const MLDSA87 = root_signing.MLDSA87;
 
 pub fn encodePqEnrollmentAlloc(alloc: std.mem.Allocator, identity: enrollment.Identity, legacy: root_signing.State, pq: root_signing.PqIdentity) ![]u8 {
-    if (identity.root_incarnation != pq.root_incarnation or legacy.root_incarnation != pq.root_incarnation or
-        !std.mem.eql(u8, &identity.public_key, &legacy.public_key)) return error.InvalidStoreRootEnrollment;
-    var target = identity;
-    target.pq_key_id = pq.key_id;
-    const digest = try target.digest();
-    var public: root_signing.PqPublicKey = undefined;
-    const next_signature = pq.signWithPublic(&digest, enrollment.pq_context, &public) catch |err| switch (err) {
-        error.InvalidRootSigningIdentity => return error.InvalidStoreRootEnrollment,
-        else => return err,
-    };
-    return encodeAlloc(alloc, .{
-        .identity = target,
-        .signature = try legacy.sign(&digest),
-        .mldsa87 = .{ .public_key = &std.fmt.bytesToHex(public, .lower), .signature = &std.fmt.bytesToHex(next_signature, .lower) },
-    });
+    var proof: enrollment.HybridProof = undefined;
+    return encodeAlloc(alloc, try proof.sign(identity, legacy, &pq));
 }
 
 pub fn encodeAlloc(alloc: std.mem.Allocator, request: enrollment.Request) ![]u8 {

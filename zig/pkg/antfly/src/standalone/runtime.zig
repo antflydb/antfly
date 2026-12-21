@@ -2750,9 +2750,10 @@ const LocalStandaloneMetadata = struct {
         // durable cursor. Upgrade before signing any fresh reporter.
         const policy = @import("../metadata/hybrid_proof.zig").Policy.native_reporter;
         const group = group_ids.main_metadata_group_id;
-        if (policy.active(self.relation_reconciliation.decoderVersion()) and !policy.active(((try store.topologyActivation(group)) orelse return error.TableTopologyProtocolUpgradeRequired).version)) {
-            try context.ensureActive();
-            if (cancellation) |token| try token.check();
+        try context.ensureActive();
+        if (cancellation) |token| try token.check();
+        if (!policy.active(self.relation_reconciliation.decoderVersion())) return error.TableTopologyProtocolUpgradeRequired;
+        if (!policy.active(((try store.topologyActivation(group)) orelse return error.TableTopologyProtocolUpgradeRequired).version)) {
             _ = try self.reconcileRelationsRound(.startup);
             if (!policy.active(((try store.topologyActivation(group)) orelse return error.TableTopologyProtocolUpgradeRequired).version))
                 return error.IndexBuildPending;
@@ -2760,6 +2761,7 @@ const LocalStandaloneMetadata = struct {
         try context.ensureActive();
         if (cancellation) |token| try token.check();
         try store.flushHotStandbyOutbox();
+        try self.ensureNativeReporterVerifier(context, cancellation);
         const prepared = try self.prepareNativeReporterRestart();
         try self.applyNativeRestartStep(.{ .request = prepared.request, .expected = prepared.observation }, context, cancellation);
         while (try store.nativeReporterRestartProgress(group_ids.main_metadata_group_id, self.store_id)) |progress| {
@@ -2767,31 +2769,13 @@ const LocalStandaloneMetadata = struct {
             try io.sleep(.fromNanoseconds(1), .awake);
         }
         try self.requireNativeIndexLease();
-        const enrollment = try self.data_server.?.prepareNativeRootEnrollment(prepared.request);
-        // Recheck the local physical root above on every restart, but enroll
-        // only a new root. A legacy enrollment cannot replace a pinned ML-DSA
-        // verifier. The observation below revalidates the retained pin.
-        if (!prepared.observation.root_enrolled) {
-            const enrollment_bytes = try std.json.Stringify.valueAlloc(self.alloc, enrollment, .{});
-            defer self.alloc.free(enrollment_bytes);
-            var locked = try self.lockMutation();
-            defer locked.deinit();
-            try context.ensureActive();
-            if (cancellation) |token| try token.check();
-            const checked = try store.storeRootControlJson(self.alloc, group_ids.main_metadata_group_id, .{ .preflight_enrollment = enrollment });
-            self.alloc.free(checked);
-            store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = enrollment_bytes }) catch |err| {
-                try self.refreshLifecycleProjectionLocked();
-                return err;
-            };
-            try self.refreshLifecycleProjectionLocked();
-        }
         const observed = try store.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, prepared.request);
         if (!observed.reporter_matches or !observed.root_enrolled) return error.StoreRootEnrollmentChanged;
         const header = (try store.readStore(self.alloc, group_ids.main_metadata_group_id, self.store_id, false)) orelse return error.StoreRegistrationRequired;
         defer antfly.metadata.table_manager.freeStore(self.alloc, header);
         if (!header.live or !std.meta.eql(header.schema_reader, prepared.request.schema_reader)) return error.StoreRootEnrollmentChanged;
         try self.requireNativeIndexLease();
+        try self.data_server.?.confirmNativeReporter(prepared.request);
         self.native_reporter_ready.store(true, .release);
     }
 
@@ -2879,10 +2863,35 @@ const LocalStandaloneMetadata = struct {
         observation: @import("../metadata/standalone_native_owner.zig").RestartObservation,
     };
 
-    /// Read-only admission preparation, not a steady-state re-registration
-    /// loop. The metadata owner rechecks the captured preimage in one snapshot;
-    /// contention returns a conflict rather than signing a newer reporter cut.
-    fn prepareNativeReporterRestart(self: *LocalStandaloneMetadata) !NativeReporterRestartPlan {
+    // Enroll under the independent physical lease, never from evidence
+    // supplied by a reporter. A durable pin makes key loading read-only.
+    fn ensureNativeReporterVerifier(self: *LocalStandaloneMetadata, context: antfly.public_api.operation.RequestContext, cancellation: ?antfly.common.runtime_lifecycle.CancellationToken) !void {
+        const group = group_ids.main_metadata_group_id;
+        const store = self.lifecycle_store orelse return error.UnsupportedNativeIndexOwner;
+        const candidate = try self.nativeReporterCandidate();
+        if (try store.nativeReporterPqKeyId(group, candidate.identity) != null) return;
+        const io = self.backend_runtime.filesystemIo() orelse return error.MissingBackendRuntimeIo;
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var root = try signing.load(self.alloc, io, self.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        var pq = try signing.preparePqIdentity(self.alloc, io, self.replica_root_dir);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        var proof: @import("../metadata/store_root_enrollment.zig").HybridProof = undefined;
+        const enrollment = try std.json.Stringify.valueAlloc(self.alloc, try proof.sign(candidate.identity, root, &pq), .{});
+        defer self.alloc.free(enrollment);
+        try self.requireNativeIndexLease();
+        var locked = try self.lockMutation();
+        defer locked.deinit();
+        try context.ensureActive();
+        if (cancellation) |token| try token.check();
+        store.updateStandaloneCatalog(group, self.durable_revision, .{ .native_root_enrollment = enrollment }) catch |err| {
+            try self.refreshLifecycleProjectionLocked();
+            return err;
+        };
+        try self.refreshLifecycleProjectionLocked();
+    }
+
+    fn nativeReporterCandidate(self: *LocalStandaloneMetadata) !@import("../metadata/standalone_native_owner.zig").Registration {
         try self.requireNativeIndexLease();
         const cut = blk: {
             lockAtomic(&self.mutex);
@@ -2897,13 +2906,20 @@ const LocalStandaloneMetadata = struct {
             };
         };
         defer if (cut.previous) |record| antfly.metadata.table_manager.freeStore(self.alloc, record);
-        var request = try cut.server.prepareNativeReporterRegistration(cut.binding, cut.previous);
-        if (try cut.store.nativeReporterPqKeyId(group_ids.main_metadata_group_id, request.identity)) |expected| {
-            try self.requireNativeIndexLease();
-            request = try cut.server.countersignNativeReporter(request, expected);
-        }
+        return cut.server.prepareNativeReporterRegistration(cut.binding, cut.previous);
+    }
+
+    /// Read-only admission preparation, not a steady-state re-registration
+    /// loop. The metadata owner rechecks the captured preimage in one snapshot;
+    /// contention returns a conflict rather than signing a newer reporter cut.
+    fn prepareNativeReporterRestart(self: *LocalStandaloneMetadata) !NativeReporterRestartPlan {
+        const candidate = try self.nativeReporterCandidate();
+        const store = self.lifecycle_store orelse return error.UnsupportedNativeIndexOwner;
+        const expected = (try store.nativeReporterPqKeyId(group_ids.main_metadata_group_id, candidate.identity)) orelse return error.StoreRootEnrollmentChanged;
         try self.requireNativeIndexLease();
-        return .{ .request = request, .observation = try cut.store.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, request) };
+        const request = try self.data_server.?.countersignNativeReporter(candidate, expected);
+        try self.requireNativeIndexLease();
+        return .{ .request = request, .observation = try store.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, request) };
     }
 
     const CatalogReader = struct {
@@ -15088,15 +15104,16 @@ test "standalone native startup activates actual root and fresh reporter after i
             try std.testing.expect(server.native_reporter_registration == null);
             cancellation.cancelled.store(false, .release);
         }
-        try metadata.activateNativeReporter(.{}, cancellation.token());
-        const current = try metadata.prepareNativeReporterRestart();
-        try std.testing.expect(current.observation.reporter_matches and current.observation.root_enrolled);
-        try std.testing.expect(metadata.native_reporter_ready.load(.acquire));
-        try std.testing.expectEqualDeep(antfly.metadata.table_manager.SchemaReaderCapabilities.current, current.request.schema_reader);
-        const revision = try metadata.lifecycle_store.?.standaloneRevision();
-        try metadata.activateNativeReporter(.{}, cancellation.token());
-        try std.testing.expectEqual(revision, try metadata.lifecycle_store.?.standaloneRevision());
         if (previous) |prior| {
+            try metadata.activateNativeReporter(.{}, cancellation.token());
+            const current = try metadata.prepareNativeReporterRestart();
+            try std.testing.expect(current.observation.reporter_matches and current.observation.root_enrolled);
+            try std.testing.expect(metadata.native_reporter_ready.load(.acquire));
+            try std.testing.expect(server.native_reporter_admitted);
+            try std.testing.expectEqualDeep(antfly.metadata.table_manager.SchemaReaderCapabilities.current, current.request.schema_reader);
+            const revision = try metadata.lifecycle_store.?.standaloneRevision();
+            try metadata.activateNativeReporter(.{}, cancellation.token());
+            try std.testing.expectEqual(revision, try metadata.lifecycle_store.?.standaloneRevision());
             try std.testing.expectEqualDeep(prior.identity, current.request.identity);
             try std.testing.expect(prior.reporter_mldsa87 == null and current.request.reporter_mldsa87 != null);
             try std.testing.expectEqual(@import("../metadata/topology_protocol.zig").current_version, (try metadata.lifecycle_store.?.topologyActivation(group_ids.main_metadata_group_id)).?.version);
@@ -15105,23 +15122,23 @@ test "standalone native startup activates actual root and fresh reporter after i
             try std.testing.expectEqual(interrupted_reporter, current.request.expected_reporter_incarnation.?);
             try std.testing.expect((try metadata.lifecycle_store.?.nativeReporterRestartProgress(group_ids.main_metadata_group_id, 1)) == null);
         } else {
-            previous = current.request;
-            var interrupted = current.request;
-            interrupted.expected_reporter_incarnation = current.request.reporter_incarnation;
+            // Simulate an interrupted released reporter with only the
+            // classical root enrolled. Current startup must upgrade it.
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, metadata.activateNativeReporter(.{}, cancellation.token()));
+            const store = metadata.lifecycle_store.?;
+            const group = group_ids.main_metadata_group_id;
+            const candidate = try metadata.nativeReporterCandidate();
+            const signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, std.testing.io, root);
+            const legacy = try candidate.sign(signing);
+            try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = legacy });
+            const enrollment = try @import("../metadata/store_root_enrollment.zig").Request.sign(legacy.identity, signing.seed);
+            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, enrollment, .{}) });
+            previous = legacy;
+            var interrupted = legacy;
+            interrupted.expected_reporter_incarnation = legacy.reporter_incarnation;
             interrupted.reporter_incarnation +%= 1;
             if (interrupted.reporter_incarnation == 0) interrupted.reporter_incarnation = 1;
             interrupted_reporter = interrupted.reporter_incarnation;
-            const signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, std.testing.io, root);
-            // Model a predecessor with an enrolled ML-DSA key whose reporter
-            // cursor was written before hybrid admission was activated.
-            const store = metadata.lifecycle_store.?;
-            const group = group_ids.main_metadata_group_id;
-            try std.testing.expectEqual(metadata.relation_reconciliation.decoderVersion(), (try store.topologyActivation(group)).?.version);
-            const enrollment_http = @import("../api/store_root_enrollment_http.zig");
-            var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, root);
-            defer std.crypto.secureZero(u8, &pq.seed);
-            const envelope = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, try enrollment_http.encodePqEnrollmentAlloc(scratch, interrupted.identity, signing, pq), .{});
-            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try envelope.toDomain(), .{}) });
             interrupted = try interrupted.sign(signing);
             const observed = try metadata.lifecycle_store.?.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, interrupted);
             try metadata.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, observed.revision, .{ .native_restart = .{ .request = interrupted, .expected = observed } });
@@ -15163,13 +15180,20 @@ test "standalone native root ownership excludes independent catalogs until shutd
     try std.testing.expect(first.native_owner_lease != null);
     var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
     try first.awaitInitialRelationPublication(std.testing.io, cancellation.token());
+    const unpinned = try first.nativeReporterCandidate();
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, first.prepareNativeReporterRestart());
+    try first.ensureNativeReporterVerifier(.{}, cancellation.token());
     const prepared_revision = try first.lifecycle_store.?.standaloneRevision();
+    const legacy_signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, std.testing.io, root);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, first.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, prepared_revision, .{ .native_registration = try unpinned.sign(legacy_signer) }));
     const prepared = try first.prepareNativeReporterRestart();
+    try std.testing.expect(prepared.request.reporter_mldsa87 != null);
+    try std.testing.expect(!first_server.native_reporter_admitted);
     try prepared.request.validate();
     try std.testing.expectEqual(binding.root_incarnation, prepared.request.identity.root_incarnation);
     try std.testing.expect(prepared.request.expected_reporter_incarnation == null);
     try std.testing.expect(prepared.request.reporter_incarnation != 0);
-    try std.testing.expect(!prepared.observation.reporter_matches and !prepared.observation.root_enrolled);
+    try std.testing.expect(!prepared.observation.reporter_matches and prepared.observation.root_enrolled);
     try std.testing.expect(prepared.observation.header_digest == null);
     try std.testing.expectEqualDeep(prepared, try first.prepareNativeReporterRestart());
     try std.testing.expectEqual(prepared_revision, try first.lifecycle_store.?.standaloneRevision());
@@ -15180,7 +15204,7 @@ test "standalone native root ownership excludes independent catalogs until shutd
     // primitive. No automatic producer or old-report retirement is enabled.
     try first.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, prepared_revision, .{ .native_registration = prepared.request });
     const confirmed = try first.prepareNativeReporterRestart();
-    try std.testing.expect(confirmed.observation.reporter_matches and !confirmed.observation.root_enrolled);
+    try std.testing.expect(confirmed.observation.reporter_matches and confirmed.observation.root_enrolled);
     try std.testing.expectEqualDeep(prepared.request, confirmed.request);
     first_server.deinit();
     first_server = antfly.data.runtime.DataServer.initFromLocalMetadataSources(a, .{
@@ -15195,7 +15219,7 @@ test "standalone native root ownership excludes independent catalogs until shutd
     try std.testing.expectEqual(prepared.request.reporter_incarnation, restart.request.expected_reporter_incarnation.?);
     try std.testing.expect(restart.request.reporter_incarnation != prepared.request.reporter_incarnation);
     try std.testing.expectEqualSlices(u8, &prepared.request.identity.public_key, &restart.request.identity.public_key);
-    try std.testing.expect(!restart.observation.reporter_matches and !restart.observation.root_enrolled);
+    try std.testing.expect(!restart.observation.reporter_matches and restart.observation.root_enrolled);
     try std.testing.expectEqual(restart_revision, try first.lifecycle_store.?.standaloneRevision());
     {
         const retained = (try first.lifecycle_store.?.readStore(a, group_ids.main_metadata_group_id, 1, false)).?;
@@ -15203,6 +15227,17 @@ test "standalone native root ownership excludes independent catalogs until shutd
         try std.testing.expectEqual(prepared.request.reporter_incarnation, retained.reporter_incarnation);
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         const io = runtime.ptr().apiIo().?;
+        // Once pinned, a missing ML-DSA checkpoint is never replaced.
+        const pq_path = try std.fs.path.join(a, &.{ root, "root_signing_identity.v2.checkpoint" });
+        defer a.free(pq_path);
+        const paused_pq = try std.fmt.allocPrint(a, "{s}.paused", .{pq_path});
+        defer a.free(paused_pq);
+        try std.Io.Dir.rename(.cwd(), pq_path, .cwd(), paused_pq, io);
+        try first.ensureNativeReporterVerifier(.{}, cancellation.token());
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, first.prepareNativeReporterRestart());
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, pq_path, .{}));
+        try std.Io.Dir.rename(.cwd(), paused_pq, .cwd(), pq_path, io);
+        try std.testing.expectEqualDeep(restart, try first.prepareNativeReporterRestart());
         const key_path = try signing.checkpointPathAlloc(a, root);
         defer a.free(key_path);
         const paused_key_path = try std.fmt.allocPrint(a, "{s}.paused", .{key_path});
@@ -15221,7 +15256,9 @@ test "standalone native root ownership excludes independent catalogs until shutd
         var successor = restart.request;
         successor.reporter_incarnation +%= 1;
         if (successor.reporter_incarnation == 0) successor.reporter_incarnation = 1;
-        successor = try successor.sign(physical_key);
+        var pq = (try signing.loadPqIdentity(a, io, root, binding.root_incarnation)).?;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        successor = try successor.signHybrid(physical_key, &pq);
         try first.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, restart_revision, .{ .native_registration = successor });
         const successor_revision = try first.lifecycle_store.?.standaloneRevision();
         try std.testing.expectError(error.GenerationPublicationChanged, first.prepareNativeReporterRestart());
@@ -15662,6 +15699,10 @@ fn reconcileStandaloneInitialFkVisible(
             try std.testing.io.sleep(.fromMilliseconds(20), .awake);
             continue;
         };
+        if (result.indexes_pending != 0 and @import("antfly_platform").time.monotonicNs() < deadline) {
+            try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+            continue;
+        }
         return result;
     }
 }
@@ -15924,19 +15965,7 @@ fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, pub
         // The real standalone maintenance hook clears the owner's deferred
         // descriptor only after installed schema/index reconciliation. Do not
         // bypass that serving-read gate to begin the next publication.
-        const published_ranges = try metadata.lifecycle_store.?.listRanges(alloc, group_id);
-        defer metadata.lifecycle_store.?.freeRanges(alloc, published_ranges);
-        const published_tables = try metadata.lifecycle_store.?.listTables(alloc, group_id);
-        defer metadata.lifecycle_store.?.freeTables(alloc, published_tables);
-        const owner_groups = try alloc.alloc(u64, published_ranges.len);
-        defer alloc.free(owner_groups);
-        for (published_ranges, owner_groups) |range, *owner_group| owner_group.* = range.group_id;
-        const summary = try runLocalReplicaRootReconcileHook(&server, .{
-            .metadata_group_id = group_id,
-            .group_ids = owner_groups,
-            .tables = published_tables,
-            .ranges = published_ranges,
-        });
+        const summary = try reconcileStandaloneInitialFkVisible(&metadata, &server, alloc);
         try std.testing.expect(summary.indexes_pending == 0);
     }
     if (!truncate_after) {
@@ -16646,7 +16675,8 @@ fn nativeTruncateWait(alloc: std.mem.Allocator, metadata: *LocalStandaloneMetada
                             return true;
                         }
                         self.metadata.mutex.unlock();
-                        return self.cancel_after_read and self.calls == 2;
+                        // Entry and pre-lock probes precede the captured read.
+                        return self.cancel_after_read and self.calls == 3;
                     }
                 };
                 var probe: Probe = .{ .metadata = metadata };
@@ -16660,12 +16690,12 @@ fn nativeTruncateWait(alloc: std.mem.Allocator, metadata: *LocalStandaloneMetada
                 var authority = try LocalStandaloneMetadata.getRestoreStagingAuthority(metadata, alloc, authority_request, context);
                 defer authority.deinit(alloc);
                 try std.testing.expect(!probe.contended);
-                try std.testing.expectEqual(@as(usize, 2), probe.calls);
+                try std.testing.expectEqual(@as(usize, 4), probe.calls);
                 probe.calls = 0;
                 probe.cancel_after_read = true;
                 try std.testing.expectError(error.Canceled, LocalStandaloneMetadata.getRestoreStagingAuthority(metadata, alloc, authority_request, context));
                 try std.testing.expect(!probe.contended);
-                try std.testing.expectEqual(@as(usize, 2), probe.calls);
+                try std.testing.expectEqual(@as(usize, 3), probe.calls);
             }
             _ = try reconcileStandaloneInitialFkVisible(metadata, data, alloc);
             return;
@@ -20591,7 +20621,16 @@ test "standalone SQL prepared transactions preserve node-zero ownership and row 
             try scopeMutate(a, api, backend, if (named) 101 else 91, .{ .register = registration });
             try scopeMutate(a, api, backend, if (named) 102 else 92, .{ .begin = command_frame });
             const frame: @import("../system_catalog/command_fence.zig").Fence = .{ .backend = backend, .command = command_frame, .database = 1, .principal = registration.lease.principal, .standalone = true };
-            const session = try api.txn_sessions.beginForPrincipalWithSettings(backing, .{ .sync_level = .full_index, .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 0, null, &.{}, connection_id);
+            // The connection's durable BEGIN fence must name the exact
+            // transaction before the session registry may create it.
+            const connections = @import("../api/sql/session/connections.zig");
+            const txn_id = @import("../api/transactions.zig").newSessionTxnId(0);
+            const durable = api.txn_sessions.durable.?;
+            const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+            try connections.create(durable, &api.txn_sessions, .{ .id = connection_id, .principal = "", .owner_node_id = 0, .expires_at_ms = registration.lease.expires_at_ms, .database = "default", .namespace = "public" }, now);
+            _ = try connections.mutate(durable, .{ .begin = .{ .id = connection_id, .expected_revision = 1, .txn_id = txn_id } }, "", 0, now);
+            const session = try api.txn_sessions.beginForPrincipalWithSettingsAndId(backing, .{ .sync_level = .full_index, .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 0, null, &.{}, connection_id, txn_id);
+            _ = try connections.mutate(durable, .{ .bind = .{ .id = connection_id, .txn_id = txn_id } }, "", 0, now);
             if (named) {
                 try scopeMutate(a, api, backend, 103, .{ .bind = .{ .command = command_frame, .transaction = session.txn_id } });
                 try scopeMutate(a, api, backend, 104, .{ .effect = .{ .command = command_frame, .effect = .{ .backend = backend, .sequence = 1, .nonce = @splat(35), .action = .{ .try_acquire = .{ .resource = @splat(36), .mode = .{ .advisory = .exclusive }, .scope = .{ .transaction = .{ .id = session.txn_id, .subtransaction = 0 } } } } } } });

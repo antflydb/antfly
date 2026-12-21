@@ -8373,8 +8373,20 @@ pub const ProvisionedTableWriteSource = struct {
         self: *ProvisionedTableWriteSource,
         ownership: ?ReplicaRetirementOwnership,
     ) *ProvisionedTableWriteSource {
+        self.attachReplicaRetirementOwnership(ownership, true);
+        return self;
+    }
+
+    /// Startup and standby cleanup supply a fallback only. In standalone
+    /// mode the catalog already owns restore and initial FK classification
+    /// and delegates HA-only owners to the server's terminal ledger.
+    pub fn ensureReplicaRetirementOwnership(self: *ProvisionedTableWriteSource, fallback: ReplicaRetirementOwnership) void {
+        self.attachReplicaRetirementOwnership(fallback, false);
+    }
+
+    fn attachReplicaRetirementOwnership(self: *ProvisionedTableWriteSource, ownership: ?ReplicaRetirementOwnership, replace: bool) void {
         lockAtomic(&self.replica_retirement_ownership_mutex);
-        self.replica_retirement_ownership = ownership;
+        if (replace or self.replica_retirement_ownership == null) self.replica_retirement_ownership = ownership;
         self.replica_retirement_ownership_mutex.unlock();
         // The general cleanup worker can race source construction and scan
         // before the live Raft host is attached. Scan synchronously when the
@@ -8390,7 +8402,6 @@ pub const ProvisionedTableWriteSource = struct {
             };
             if (retry_required) self.scheduleDroppedTableRecoveryRetry();
         }
-        return self;
     }
 
     fn replicaRetirementOwnershipSnapshot(self: *ProvisionedTableWriteSource) ?ReplicaRetirementOwnership {
@@ -9545,7 +9556,7 @@ pub const ProvisionedTableWriteSource = struct {
         // Construction-time sources (including standalone/manual runtimes)
         // may not yet have installed their durable ownership provider.
         if (self.replicaRetirementOwnershipSnapshot() == null)
-            _ = self.withReplicaRetirementOwnership(ownership);
+            self.ensureReplicaRetirementOwnership(ownership);
         var prepared = try self.prepareReplicaRetirements(alloc, &.{.{
             .group_id = group_id,
             .table_name = descriptor.value.table_name,

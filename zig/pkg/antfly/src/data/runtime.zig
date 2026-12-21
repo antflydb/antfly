@@ -9652,6 +9652,8 @@ pub const DataServer = struct {
     /// The first native startup preimage is immutable for this producer's
     /// lifetime. Protected by reporter_incarnation_mutex, not rearmed by polls.
     native_reporter_registration: ?@import("../metadata/standalone_native_owner.zig").Registration = null,
+    // A candidate and even a countersigned request are not an admission.
+    native_reporter_admitted: bool = false,
     native_owner_report: ?NativeOwnerReportPort = null,
     /// Durable physical store-root identity, protected by
     /// reporter_incarnation_mutex but independent of process incarnation.
@@ -11588,7 +11590,7 @@ pub const DataServer = struct {
         } else {
             if (self.api_server_cfg.deployment_mode != .standalone) return;
             lockAtomic(&self.reporter_incarnation_mutex);
-            const registered = self.native_reporter_registration != null;
+            const registered = self.native_reporter_admitted;
             self.reporter_incarnation_mutex.unlock();
             if (!registered) return;
         }
@@ -12519,11 +12521,7 @@ pub const DataServer = struct {
             return scope;
         }
         if (self.data_raft != null or self.remote_metadata != null or self.api_server_cfg.deployment_mode != .standalone) return error.UnsupportedNativeIndexOwner;
-        const registration = blk: {
-            lockAtomic(&self.reporter_incarnation_mutex);
-            defer self.reporter_incarnation_mutex.unlock();
-            break :blk self.native_reporter_registration orelse return error.StoreRegistrationRequired;
-        };
+        const registration = try self.admittedNativeReporter();
         if (!std.mem.eql(u8, &registration.identity.metadata_incarnation, &incarnation) or
             registration.identity.root_incarnation != root.root_incarnation or
             !std.mem.eql(u8, &registration.identity.public_key, &root.public_key)) return error.StoreRootEnrollmentChanged;
@@ -14779,7 +14777,7 @@ pub const DataServer = struct {
         }
         _ = try self.write_source.withHotStandbyWriteGate(replication_write_gate);
         _ = try self.write_source.withHotStandbyMirror(hot_standby_primary_mirror);
-        _ = self.write_source.withReplicaRetirementOwnership(self.replicaRetirementOwnership());
+        self.write_source.ensureReplicaRetirementOwnership(self.replicaRetirementOwnership());
         self.write_source.structural_reconcile_node_id = if (self.data_raft != null) self.dataReadGroupRouter().localNodeId() else null;
         if (comptime linked_storage) {
             _ = self.kernel_owner_source.?.withHotStandbyControls(replication_write_gate, hot_standby_primary_mirror);
@@ -16345,7 +16343,7 @@ pub const DataServer = struct {
                 var descriptor = value;
                 defer descriptor.deinit();
                 if (!std.mem.eql(u8, &scope, &descriptor.value.scope.digest()) or descriptor.value.scope.target_namespace.shard_id != group_id) return error.RestoreStagingScopeChanged;
-                _ = source.withReplicaRetirementOwnership(self.replicaRetirementOwnership());
+                source.ensureReplicaRetirementOwnership(self.replicaRetirementOwnership());
                 var prepared = try source.prepareReplicaRetirements(self.alloc, &.{.{ .group_id = group_id, .table_name = descriptor.value.table_name }});
                 defer prepared.deinit();
                 try source.completePreparedReplicaRetirements(&prepared);
@@ -22184,11 +22182,7 @@ pub const DataServer = struct {
             }
             if (self.native_owner_report == null or self.remote_metadata != null or self.api_server_cfg.deployment_mode != .standalone) return error.UnsupportedNativeIndexOwner;
             if (self.hotStandbyWriteGate()) |gate| try gate.check();
-            const registration = capture: {
-                lockAtomic(&self.reporter_incarnation_mutex);
-                defer self.reporter_incarnation_mutex.unlock();
-                break :capture self.native_reporter_registration orelse return error.StoreRegistrationRequired;
-            };
+            const registration = try self.admittedNativeReporter();
             if (!std.mem.eql(u8, &registration.identity.metadata_incarnation, &request.metadata_incarnation) or registration.identity.root_incarnation != root.root_incarnation or
                 !std.mem.eql(u8, &registration.identity.public_key, &root.public_key)) return error.StoreRootEnrollmentChanged;
             break :native .{ .identity = registration.identity, .reporter_incarnation = registration.reporter_incarnation, .authority = .{ .native = try registration.binding().digest() } };
@@ -34323,7 +34317,7 @@ pub const DataServer = struct {
     }
 
     /// Prepare once under the caller's exclusive physical-root startup lease.
-    /// This signs a fixed preimage; it neither registers nor enrolls the root.
+    /// Pin an unsigned preimage without registering or enrolling the root.
     /// Steady-state reporting must not recapture a successor reporter preimage.
     pub fn prepareNativeReporterRegistration(
         self: *DataServer,
@@ -34371,7 +34365,7 @@ pub const DataServer = struct {
             .dense_native_storage_protocol_version = denseNativeCapabilityForRuntimeStatusVersion(@import("../metadata/runtime_status_protocol.zig").current_record_version),
             .relational_topology_protocol_version = antfly.metadata.table_manager.relational_topology_protocol_version,
             .expected_reporter_incarnation = if (previous) |record| record.reporter_incarnation else null,
-            .signature = undefined,
+            .signature = @splat(0),
         };
         lockAtomic(&self.reporter_incarnation_mutex);
         defer self.reporter_incarnation_mutex.unlock();
@@ -34380,7 +34374,9 @@ pub const DataServer = struct {
                 return error.StoreRootEnrollmentChanged;
             return request;
         }
-        self.native_reporter_registration = try candidate.sign(root);
+        // Pin the preimage only. It cannot authorize a report before
+        // countersignNativeReporter verifies the catalog's ML-DSA key ID.
+        self.native_reporter_registration = candidate;
         return self.native_reporter_registration.?;
     }
 
@@ -35135,11 +35131,7 @@ pub const DataServer = struct {
     fn publishNativeOwnerGroupAlloc(self: *DataServer, a: std.mem.Allocator, sink: NativeOwnerReportPort, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !void {
         if (self.data_raft != null or self.remote_metadata != null or self.api_server_cfg.deployment_mode != .standalone) return error.UnsupportedNativeIndexOwner;
         try context.ensureActive();
-        const registration = capture: {
-            lockAtomic(&self.reporter_incarnation_mutex);
-            defer self.reporter_incarnation_mutex.unlock();
-            break :capture self.native_reporter_registration orelse return error.StoreRegistrationRequired;
-        };
+        const registration = try self.admittedNativeReporter();
         const owner = try self.ensureKernelOwnerSource();
         var observed = try owner.runtimeStatusGroupAtRoot(a, group, table, context);
         defer observed.deinit(a);
@@ -35154,10 +35146,15 @@ pub const DataServer = struct {
         try sink.publish(registration, report, context);
     }
 
-    /// Startup has separately proved exclusive ownership and admitted the
-    /// reporter. Enrollment still signs the ordinary root-possession message
-    /// using the actual existing key, never a fabricated seed or verifier.
-    pub fn prepareNativeRootEnrollment(self: *DataServer, request: @import("../metadata/standalone_native_owner.zig").Registration) !@import("../metadata/store_root_enrollment.zig").Request {
+    fn admittedNativeReporter(self: *DataServer) !@import("../metadata/standalone_native_owner.zig").Registration {
+        lockAtomic(&self.reporter_incarnation_mutex);
+        defer self.reporter_incarnation_mutex.unlock();
+        if (!self.native_reporter_admitted) return error.StoreRegistrationRequired;
+        return self.native_reporter_registration orelse error.StoreRegistrationRequired;
+    }
+
+    /// Recheck the physical root after admission without issuing another proof.
+    pub fn confirmNativeReporter(self: *DataServer, request: @import("../metadata/standalone_native_owner.zig").Registration) !void {
         try request.validate();
         const pinned = blk: {
             lockAtomic(&self.reporter_incarnation_mutex);
@@ -35168,10 +35165,14 @@ pub const DataServer = struct {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const physical = try @import("antfly_local_sources").storage_db_root_identity.load(self.alloc, io, self.write_source.replica_root_dir);
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(self.alloc, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(self.alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         if (physical.incarnation != request.identity.root_incarnation or root.root_incarnation != physical.incarnation or
             !std.mem.eql(u8, &root.public_key, &request.identity.public_key)) return error.StoreRootEnrollmentChanged;
-        return @import("../metadata/store_root_enrollment.zig").Request.sign(request.identity, root.seed);
+        if (request.reporter_mldsa87 == null) return error.StoreRootEnrollmentChanged;
+        lockAtomic(&self.reporter_incarnation_mutex);
+        defer self.reporter_incarnation_mutex.unlock();
+        self.native_reporter_admitted = true;
     }
 
     pub fn registerNodeIfConfigured(self: *DataServer) !void {
