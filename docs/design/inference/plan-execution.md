@@ -1489,8 +1489,24 @@ the pipeline lane uses) and debug timing remain.
   The Qwen3 long prompt went from 1,156 command buffers to 59 with the
   same GPU busy time (about 1,267 ms), so the gain is idle gaps between
   buffers. A4B already framed its own prefill. llama.cpp takes 416 ms on
-  the Qwen3 prompt; what remains is kernel time, 41% of it in the Q6_K
+  the Qwen3 prompt; what remained was kernel time, 41% of it in the Q6_K
   matrix kernel staging F32 tiles.
+- The dense Q6_K high-row matrix kernel stages half tiles, as the Q4_K one
+  does (`quant_matmul`'s `antfly_qmm_q6_k`): 581 to 110 ms on that prompt.
+  Only Qwen3 dispatches it. Qwen3 prefill also asks for the SIMD-group row
+  RMS norm (`norm.RowRmsSchedule`) for the length of the prefill call; it
+  had run the scalar row kernel, 461 us a call against 41. Frame GPU time
+  on the 3,000-token prompt fell from 1,414 to 848 ms with the same ids on
+  long and short prompts and decode speed unchanged. Of what remains,
+  prefill attention is 366 ms and the Q4_K matrix kernel 315 ms. The Q4_K
+  kernel already has llama.cpp's shape (half tiles, F32 accumulators);
+  the attention kernel loads K/V from device memory in each of its four
+  SIMD groups where llama.cpp stages a chunk once in threadgroup memory.
+- The grouped route layout writes an indirect dispatch grid, so the
+  product kernel launches the tiles the layout built and not the worst
+  case: 179 of 320 on a 512-row Qwen4 chunk. Qwen4 prefill gained 1 to 5%
+  in four alternating pairs with the same ids on Qwen4 and A4B. Those
+  tiles are 36% full (26 routes an expert in 64-row tiles).
 - `ANTFLY_METAL_TRACE_ENCODER_TIMING_WINDOW_FRAMES=N` prints the per-kernel
   timing table every N frames and clears it, for servers, which never reach
   the exit-time report.
