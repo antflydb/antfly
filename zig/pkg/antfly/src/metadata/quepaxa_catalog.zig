@@ -703,6 +703,16 @@ pub fn Group(comptime Peer: type) type {
                 else
                     try self.peer.requireDecoderVersion(version);
             }
+            if (command == .apply_sql_policies) {
+                const policies = @import("antfly_local_sources").system_catalog_policies;
+                const Header = struct { version: u16 = 1 };
+                var header = try std.json.parseFromSlice(Header, self.peer.alloc, command.apply_sql_policies, .{ .ignore_unknown_fields = true });
+                defer header.deinit();
+                if (header.value.version >= policies.writer_barrier_version) {
+                    if (header.value.version != policies.writer_barrier_version or prefix == null) return error.ApplicationDecoderUnavailable;
+                    try self.peer.requireDecoderVersion(topology_protocol.tenant_writer_version);
+                }
+            }
             if (command == .apply_native_return_cutover) {
                 if (prefix == null) return error.WrongCatalogCut;
                 try self.peer.requireDecoderVersion(topology_protocol.native_return_cutover_version);

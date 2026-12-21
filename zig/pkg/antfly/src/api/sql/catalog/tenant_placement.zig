@@ -141,6 +141,35 @@ fn logicalPrimaryKey(schema: anytype, owner: S) bool {
     return false;
 }
 
+const Writer = struct { schema: u32, generation: u64, epoch: u64, logical_pk: bool };
+
+fn activeWriter(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, table: local.system_catalog_domain.ResolvedTable, entry: anytype) !Writer {
+    var ctx = catalog.context;
+    ctx.setting_admin = true;
+    ctx.setting_read_principal = identity.username;
+    ctx.row_policy_install_authority = true;
+    const policies = local.system_catalog_policies;
+    const serving = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_snapshot = .{ .table_id = table.table_id, .principal = identity.username, .database = "default" } });
+    const snap = try std.json.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
+    const status = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_publication_status = table.table_id });
+    const stamp = try std.json.parseFromSliceLeaky(?policies.PublicationStamp, a, status, .{}) orelse return error.VersionConflict;
+    if (snap.table_id != table.table_id or stamp.phase != .active or stamp.generation != snap.policy_generation or stamp.catalog_epoch != snap.catalog_epoch) return error.VersionConflict;
+    try entry.requireServing(snap.policy_generation, snap.catalog_epoch);
+    const def = table.query_definition orelse return error.Forbidden;
+    const relation = try catalog.server.sql_schema_cache.resolve(catalog.server.sqlPlanCacheIo(), a, def.schema_json, table.table_id, table.name);
+    if (relation.schema_version != snap.schema_version) return error.VersionConflict;
+    const ordinal = for (relation.columns, 0..) |column, i| {
+        if (std.mem.eql(u8, column.name, entry.tenant_column)) break i;
+    } else return error.Forbidden;
+    for (snap.records) |record| {
+        if (record.tenant_writer_version == 1 and record.isTenantBoundaryOn(ordinal, relation.storage_mode == .document, entry.tenant_column)) break;
+    } else return error.VersionConflict;
+    var validator = try catalog.server.sql_schema_cache.pinValidator(catalog.server.sqlPlanCacheIo(), a, def.schema_json);
+    defer validator.deinit();
+    const logical_pk = relation.storage_mode == .relational and logicalPrimaryKey(validator.validator().schema, entry.tenant_column);
+    return .{ .schema = snap.schema_version, .generation = snap.policy_generation, .epoch = snap.catalog_epoch, .logical_pk = logical_pk };
+}
+
 fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, command: local.sql_compiler.TenantPlacement, prefix: S, old: ?S) !?S {
     const name = @import("tenant_policy.zig").identifier(.{ .string = command.migration.? }) catch return error.InvalidSqlParameters;
     const domain = local.system_catalog_domain;
@@ -151,6 +180,12 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
     const table = snapshot.tables[0] orelse return error.Forbidden;
     const entry = try catalog.server.tenantProfile().?.lookup(table.table_id);
     if (table.native_service != null) return error.Forbidden;
+    if (command.writer_check) {
+        if (!entry.online_rekey and !entry.tenant_keys) return error.Forbidden;
+        const live = try activeWriter(a, catalog, identity, table, entry);
+        try authorize(catalog.server, identity);
+        return try std.json.Stringify.valueAlloc(a, .{ .table_id = try decimal(a, table.table_id), .writer_version = @as(u8, 1), .policy_generation = try decimal(a, live.generation), .catalog_epoch = try decimal(a, live.epoch), .logical_primary_key = live.logical_pk }, .{});
+    }
     if (old) |key| {
         if (!entry.online_rekey and !entry.tenant_keys) return error.Forbidden;
         const location = try managed.mappingKey(a, table.table_id, prefix, key);
@@ -216,38 +251,18 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
     // the beginning. Already moved rows keep their physical identity.
     task.after = "";
     if (!cancel) {
-        var ctx = catalog.context;
-        ctx.setting_admin = true;
-        ctx.setting_read_principal = identity.username;
-        ctx.row_policy_install_authority = true;
-        const policies = local.system_catalog_policies;
-        const serving = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_snapshot = .{ .table_id = table.table_id, .principal = identity.username, .database = "default" } });
-        const snap = try std.json.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
-        const status = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_publication_status = table.table_id });
-        const stamp = try std.json.parseFromSliceLeaky(?policies.PublicationStamp, a, status, .{}) orelse return error.VersionConflict;
-        if (snap.table_id != table.table_id or stamp.phase != .active or stamp.generation != snap.policy_generation or stamp.catalog_epoch != snap.catalog_epoch) return error.VersionConflict;
-        try entry.requireServing(snap.policy_generation, snap.catalog_epoch);
-        const def = table.query_definition orelse return error.Forbidden;
-        const relation = try catalog.server.sql_schema_cache.resolve(catalog.server.sqlPlanCacheIo(), a, def.schema_json, table.table_id, table.name);
-        if (relation.schema_version != snap.schema_version) return error.VersionConflict;
-        const ordinal = for (relation.columns, 0..) |column, i| {
-            if (std.mem.eql(u8, column.name, entry.tenant_column)) break i;
-        } else return error.Forbidden;
-        for (snap.records) |record| {
-            if (record.tenant_writer_version == 1 and record.isTenantBoundaryOn(ordinal, relation.storage_mode == .document, entry.tenant_column)) break;
-        } else return error.VersionConflict;
-        var validator = try catalog.server.sql_schema_cache.pinValidator(catalog.server.sqlPlanCacheIo(), a, def.schema_json);
-        defer validator.deinit();
-        task.logical_pk = relation.storage_mode == .relational and logicalPrimaryKey(validator.validator().schema, entry.tenant_column);
+        const live = try activeWriter(a, catalog, identity, table, entry);
+        task.logical_pk = live.logical_pk;
+
         if (!task.logical_pk and !mapped and !preflight) return error.VersionConflict;
         task.writer_version = 1;
         task.preflight = preflight;
         task.mapped = mapped;
         task.scanned = 0;
         task.legacy = 0;
-        task.schema = snap.schema_version;
-        task.policy = snap.policy_generation;
-        task.epoch = snap.catalog_epoch;
+        task.schema = live.schema;
+        task.policy = live.generation;
+        task.epoch = live.epoch;
     }
     var tx = docs.Control{};
     try tx.observe(a, id, prior);
@@ -289,6 +304,10 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
     try authorize(server, identity);
     const profile = server.tenantProfile() orelse return error.Forbidden;
     if (command.migration == null and !profile.placement.sql_management and (command.mode != null or !profile.placement.managed_workers)) return error.Forbidden;
+    if (command.writer_check) {
+        if (params.len != 0 or command.mode != null or command.migration == null) return error.InvalidSqlParameters;
+        return migration(a, .{ .server = server, .context = context, .name = "" }, identity, command, "", null);
+    }
     const tenant = switch (command.tenant) {
         .parameter => if (params.len == @as(usize, if (command.lookup_key) 2 else 1) and params[0] == .string) params[0].string else return error.InvalidSqlParameters,
         .string => |id| if (params.len == 0) id else return error.InvalidSqlParameters,

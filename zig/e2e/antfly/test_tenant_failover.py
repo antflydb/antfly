@@ -2795,6 +2795,9 @@ def test_tenant_online_rekey(tenant_cluster):
     base = _activate_tenant_tables(c, [pin])[0]
     grant, sql, _ = _tenant_worker(c, base, ["documents"], replication=True)
     grant()
+    writer = _placement_sql(base, "SHOW TENANT WRITER ON documents", ())
+    assert writer["writer_version"] == 1 and writer["logical_primary_key"]
+    assert int(writer["table_id"]) == table_id
     status = "SHOW TENANT $1 MIGRATION ON documents"
     action = "ALTER TENANT $1 SET MIGRATION ON documents = "
 

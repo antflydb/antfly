@@ -280,18 +280,56 @@ func rekeyRequest(tenant, table string) (SQLRequest, error) {
 	return SQLRequest{Statement: fmt.Sprintf(`SHOW TENANT $1 MIGRATION ON "%s"`, table), Parameters: []json.RawMessage{value}}, nil
 }
 
+// TenantWriterStatus describes the serving table policy, including the
+// publication cut checked by the native SQL writer.
+type TenantWriterStatus struct {
+	TableID           uint64 `json:"table_id,string"`
+	PolicyGeneration  uint64 `json:"policy_generation,string"`
+	CatalogEpoch      uint64 `json:"catalog_epoch,string"`
+	WriterVersion     uint8  `json:"writer_version"`
+	LogicalPrimaryKey bool   `json:"logical_primary_key"`
+}
+
+// ShowTenantWriter requires an active barrier on the configured tenant column.
+// It does not need a tenant, maintenance grant or migration ticket.
+func (c *AntflyClient) ShowTenantWriter(ctx context.Context, table string) (TenantWriterStatus, error) {
+	var status TenantWriterStatus
+	if !tenantIdentifier.MatchString(table) || table == migrationControl {
+		return status, errors.New("invalid migration table")
+	}
+	req := SQLRequest{Statement: fmt.Sprintf(`SHOW TENANT WRITER ON "%s"`, table)}
+	err := c.migrationResult(ctx, req, &status)
+	if err != nil {
+		return TenantWriterStatus{}, err
+	}
+	if status.TableID == 0 || status.WriterVersion != 1 || status.PolicyGeneration == 0 || status.CatalogEpoch == 0 {
+		return TenantWriterStatus{}, errors.New("inactive tenant writer")
+	}
+	return status, nil
+}
+
+func (c *AntflyClient) migrationResult(ctx context.Context, req SQLRequest, dest any) error {
+	result, err := c.ExecuteSQL(ctx, req)
+	if err != nil {
+		return err
+	}
+	var raw string
+	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || json.Unmarshal([]byte(raw), dest) != nil {
+		return errors.New("invalid tenant migration result")
+	}
+	return nil
+}
+
 func (c *AntflyClient) ShowTenantMigration(ctx context.Context, tenant, table string) (TenantRekeyStatus, error) {
 	var s TenantRekeyStatus
 	req, err := rekeyRequest(tenant, table)
 	if err != nil {
 		return s, err
 	}
-	result, err := c.ExecuteSQL(ctx, req)
-	if err != nil {
-		return s, err
+	if err = c.migrationResult(ctx, req, &s); err != nil {
+		return TenantRekeyStatus{}, err
 	}
-	var raw string
-	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || json.Unmarshal([]byte(raw), &s) != nil || s.TableID == 0 || (s.Phase == "idle") != (s.Generation == 0) {
+	if s.TableID == 0 || (s.Phase == "idle") != (s.Generation == 0) {
 		return TenantRekeyStatus{}, errors.New("invalid tenant migration status")
 	}
 	switch s.Phase {
@@ -321,13 +359,11 @@ func (c *AntflyClient) LookupTenantMigrationKey(ctx context.Context, tenant, tab
 	req.Statement += " KEY $2"
 	key, _ := json.Marshal(old)
 	req.Parameters = append(req.Parameters, key)
-	result, err := c.ExecuteSQL(ctx, req)
-	if err != nil {
-		return m, err
+	if err = c.migrationResult(ctx, req, &m); err != nil {
+		return TenantKeyMapping{}, err
 	}
-	var raw string
 	part, _ := NewTenantPartition(tenant)
-	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || json.Unmarshal([]byte(raw), &m) != nil || m.TableID == 0 || (m.NewID != nil && !validArchiveKey(part, *m.NewID)) {
+	if m.TableID == 0 || (m.NewID != nil && !validArchiveKey(part, *m.NewID)) {
 		return TenantKeyMapping{}, errors.New("invalid tenant key mapping")
 	}
 	return m, nil

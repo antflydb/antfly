@@ -543,9 +543,12 @@ The tenant key declaration installs the row policy. Converting a populated
 table is a separate, resumable operation. First verify the owner column
 against an independent assignment. Every row must have a valid tenant.
 Retain a backup and stable application keys. A conversion changes legacy
-physical `_id` values. The SQL writer generates a fresh opaque suffix
-for each legacy row. An already scoped key stays intact. Migrate external
-references to logical keys first.
+physical `_id` values. An already scoped key stays intact. An ordinary
+conversion requires a declared, non-temporal primary key containing the
+tenant column directly. SQL clients should use those primary key columns.
+Choose `running_mapped` if consumers need to translate old physical IDs.
+Documents and tables without a qualifying primary key require this explicit
+choice. Account for one private mapping record per moved row.
 
 Use a permanent table in `default.public` with the mandatory boundary
 and full tenant visibility for the maintenance account. Every unique
@@ -553,8 +556,27 @@ constraint must include the tenant column as a direct key. The native
 writer rejects triggers, foreign keys, sequence defaults, partial tenant
 policies for this operation and global uniqueness exceptions. Do not
 combine conversion with SQL transactions or the document change stream.
-Keep the profile on every writer and drain old or privileged raw writers
-before starting. Keep schema and policy publications stable during a pass.
+Upgrade all metadata voters, storage owners and gateways first. A gateway
+with a loaded tenant profile reports `X-Antfly-Tenant-Writer: 1` on its
+operator status endpoint. Install the persistent write barrier once per
+table, after defining the permissive access policy.
+
+```sql
+ALTER TABLE documents SET TENANT KEY (tenant_id) FOR MIGRATION;
+```
+
+The SDK builder is `TenantMigrationKeyRequest`. Wait for the successor
+publication to become active before pinning its generation and epoch.
+With the profile installed, run `SHOW TENANT WRITER ON documents` or
+`ShowTenantWriter` to verify the live table ID, writer version, logical
+key eligibility and serving policy cut before enrolling a worker.
+The change also works on an existing matching tenant key. Storage now
+checks authenticated SQL intent and the tenant prefix on every insert,
+including distributed writes. Old writers, ordinary batch imports and
+raw administrative inserts cannot write this table. The barrier remains
+in effect after cancellation and completion. You cannot drop or modify
+this boundary or disable its row policies. Keep schema and policy
+publications stable during a pass.
 
 ```json
 {"table_id":18,"tenant_column":"tenant_id","policy_generation":2,"catalog_epoch":9,"native_sql_writes":true,"online_rekey":true}
@@ -580,12 +602,34 @@ ALTER TENANT 'acme' SET MIGRATION ON documents = 'running'
 ```
 
 Read the JSON value in the `migration` column. The initial state is
-`idle` at generation zero. Expect `queued`, `copying`, `validating`
+`idle` at generation zero. Expect `inspecting`, `copying`, `validating`
 and finally `ready`. Inspect `blocked_at`, `blocked_reason` and
 `rows_moved` if progress stops. A missing local account needs attention
 on the worker ingress. Never infer completion from a row count. A stale
 generation returns HTTP 409. Check status after an uncertain response.
 The Go equivalents are `ShowTenantMigration` and `SetTenantMigration`.
+
+For a read-only inspection of application rows, start with `preflight`
+instead. This publishes checkpoints and stops at `checked`. Review
+`logical_primary_key`, `writer_version`, `rows_scanned` and `legacy_rows`.
+Counts describe one scan while writes continue. A subsequent run checks
+again under its own grant and schema. For example, on a document table
+with an idle ticket, submit the first statement and wait for `checked`
+before submitting the second.
+
+```sql
+ALTER TENANT 'acme' SET MIGRATION ON events = 'preflight'
+    USING 'basic:acme-move' IF GENERATION 0;
+ALTER TENANT 'acme' SET MIGRATION ON events = 'running_mapped'
+    USING 'basic:acme-move' IF GENERATION 1;
+SHOW TENANT $1 MIGRATION ON events KEY $2;
+```
+
+Bind the tenant and original ID as strings in the lookup. The SDK exposes
+`LookupTenantMigrationKey`. A null `new_id` means no move was recorded for
+that tenant and table, including an already scoped ID. The lookup is
+operator-only and remains available with `tenant_keys`. Translate external
+references explicitly. Ordinary reads never resolve aliases.
 
 To pause an unfinished conversion, use the observed generation. Resume
 with the next observed generation after correcting the worker or policy.

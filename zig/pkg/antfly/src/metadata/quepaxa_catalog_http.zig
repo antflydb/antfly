@@ -426,7 +426,12 @@ fn AdapterFor(comptime Group: type) type {
                 else
                     try service.transitionRequiredCoordinatedDecoderVersion(self.group.peer.alloc, command);
                 const activation = try self.group.store.topologyActivation(cut.group);
-                const limit = if (self.restore_control and command == .apply_restore_staging)
+                // A writer barrier is an application decoder change. The
+                // catalog group checks every voter at the proposal cut. Keep
+                // the independent topology activation ceiling unchanged.
+                const limit = if (command == .apply_sql_policies and required == topology_protocol.tenant_writer_version)
+                    topology_protocol.tenant_writer_version
+                else if (self.restore_control and command == .apply_restore_staging)
                     Catalog.restore_topology_version
                 else
                     Catalog.table_topology_version;

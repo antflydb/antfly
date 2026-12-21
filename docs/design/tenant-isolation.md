@@ -877,8 +877,11 @@ deletes each old physical key and inserts the equivalent image under its
 tenant prefix in the same transaction as the grant guard and checkpoint.
 A separate validation pass activates prefix reads per tenant. The change
 preserves logical keys and changes physical identifiers. Mixed scans remain
-policy-filtered after interruption. Do not admit unscoped insert paths
-during conversion. See [worker recovery](tenant-placement-controller.md#durable-maintenance).
+policy-filtered after interruption. The permanent table barrier requires
+signed, scoped new identities even during cancellation and rolling
+upgrades. Preflight reports logical primary key eligibility. Document
+migrations require explicit mapping of old IDs, available only through
+operator lookup. See [worker recovery](tenant-placement-controller.md#durable-maintenance).
 
 Rekeying needs an independent ownership map. Use the [offline backfill](../reference/auth.md#validating-and-rekeying-a-document-export)
 for exports. For a fixed key space use the

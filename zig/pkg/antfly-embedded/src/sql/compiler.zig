@@ -417,6 +417,7 @@ pub const TenantPlacement = struct {
     tenant: ast.Value,
     migration: ?[]const u8 = null,
     lookup_key: bool = false,
+    writer_check: bool = false,
     worker: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     expected: ?u64 = null,
@@ -438,6 +439,13 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
     var diagnostic: Diagnostic = .{};
     var p: Parser = .{ .alloc = a, .source = sql, .tokens = tokens, .limits = .{ .max_parameters = 2 }, .diagnostic = &diagnostic, .control = null };
     if (!p.ddlWord(first) or !p.ddlWord("TENANT")) return null;
+    if (!alter and p.ddlWord("WRITER")) {
+        if (!p.ddlWord("ON")) return error.InvalidSqlSyntax;
+        const table = try p.identifier();
+        _ = p.take(.semicolon);
+        if (p.pos != tokens.len) return error.InvalidSqlSyntax;
+        return .{ .tenant = .null, .migration = table, .writer_check = true };
+    }
     if (!p.peek(.string) and !p.peek(.placeholder)) return null;
     var result: TenantPlacement = .{ .tenant = try p.value() };
     if (result.tenant == .parameter and result.tenant.parameter != 1) return error.InvalidSqlParameter;
@@ -6313,6 +6321,7 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     try std.testing.expectEqualStrings("docs", migrate.migration.?);
     const lookup = (try tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $2")).?;
     try std.testing.expect(lookup.lookup_key);
+    try std.testing.expect((try tenantPlacement(a, "SHOW TENANT WRITER ON docs")).?.writer_check);
     try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $1"));
     try std.testing.expectEqualStrings("basic:worker", migrate.worker.?);
     try std.testing.expectEqual(3, migrate.expected.?);

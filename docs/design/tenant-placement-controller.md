@@ -138,7 +138,37 @@ on an enrolled permanent SQL relation. The policy declaration and
 physical conversion have separate lifetimes. A table can contain many
 tenants, and each can move at a different rate. The `online_rekey` writer
 requires scoped identities on insert and allows existing identities for
-update and delete. Never enable unscoped writers after validation.
+update and delete. The table owner enforces that property across a
+rolling deployment. `SET TENANT KEY (...) FOR MIGRATION` publishes a
+versioned restrictive boundary through the existing install and serving
+barriers. Repeating the plain declaration preserves the version. Catalog
+apply refuses removal, replacement and policy disable. A failed or partial
+installation cannot authorize a conversion.
+
+The metadata command requires decoder 282. Raft uses coordinated decoder
+admission. QuePaxa checks the catalog application decoder on every voter
+without changing its table topology ceiling. Owners must decode and
+acknowledge the exact bundle. The authenticated `tenant_sql_v1` purpose
+binds tenant, physical table, generation and epoch. Both batch application
+and distributed prepare index the SQL predicates once, derive one prefix
+per participant and reject legacy inserts, missing intent and ordinary
+proofs. Updates and deletes still require a visible preimage. A stale
+writer cannot introduce another legacy key between validation and the
+routing change. This is a permanent table property, independent of the
+worker lease, grant, job phase and choice of shared or dedicated ranges.
+
+Each attempt starts with a bounded inspection under the same worker
+permissions. A standalone preflight finishes at `checked` without changing
+application rows or enabling prefix pruning. A run repeats inspection
+before copying. A tenant-qualified primary key preserves SQL identity.
+For a document relation or a relation lacking that key, the operator must
+select `running_mapped`. This choice becomes immutable after a committed
+move. The control table holds one `rm1/<table>/<tenant-prefix><digest>`
+record per moved ID. Its absence predicate and value commit with the
+move. Exact old ID comparison and a scoped output check protect lookup.
+Storage grows with the number of moved keys. Worker memory stays bounded
+by a page. Keep mappings through external reference migration and backup
+recovery. The SQL and document read paths never consult this index.
 
 One durable `r1/<table>/<tenant-prefix>state` record owns a primary-order
 cursor, schema, policy cut, generation and worker. Each page visits at
@@ -160,8 +190,10 @@ starts from the beginning, skipping committed keys. A second independent
 scan checks the entire tenant before publishing readiness. Until that
 commit the SQL planner keeps mixed-key access under the same row policy.
 The marker enables prefix pruning only for the matching table and tenant.
-The table ID and application primary key survive. Physical identifiers
-change and are unsuitable as external references for this operation.
+The table ID and application primary key survive. Cancellation retains the
+write barrier, mappings and moved rows. A ticket written before the writer
+protocol was introduced cannot enable the prefix fast path. Reissue that
+conversion after installing the barrier and verifying external references.
 
 ## Observation, admission and movement
 
