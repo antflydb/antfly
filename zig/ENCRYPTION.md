@@ -11119,6 +11119,16 @@ rows and an idempotent repeat.
 Only an explicit tenant operation unavailable response allows another
 restore attempt. The probe checks durable progress first and stops after
 three consecutive stalls. Conflicts and permission errors stop immediately.
+The fixture polls promptly for a committed page. An unchanged checkpoint
+can coexist with unresolved intents. It polls for up to six minutes before
+re-entering restore, covering the default five-minute pending transaction
+cutoff plus two 30-second maintenance intervals. Elapsed time cannot prove
+an abort or authorize a write. The server still checks the current grant,
+checkpoint, stream and key absence. The fixture keeps the overall write
+deadline. [Server recovery defaults](pkg/antfly/src/storage/server_transaction_recovery_contract.zig)
+and [coordinator recovery](pkg/antfly/src/storage/server_transaction_recovery.zig)
+describe these timings.
+
 Earlier local runs with both 64 and 128 rows per page stopped at 6,144
 confirmed rows with a conflict following an unavailable response.
 Another run stopped on a read-only probe after 4,800 confirmed rows
@@ -11141,6 +11151,24 @@ continuing. Independent readback matched all 8,193 rows in 60.62 s.
 The entire case took 1,004 s on a shared host. These timings describe one
 recovery run and do not establish steady-state throughput or cloud recovery
 performance.
+
+After merging #2221 the stripped ReleaseFast CLI `5b123026b9b2` passed
+both encrypted APFS cases. The 34,359,815-byte export and sync took 55.25 s.
+The interrupted restore took 539.75 s, followed by three successful
+restart checks. Resume took 734.03 s. Independent destination readback
+matched all 8,193 rows in 66.58 s. Six unavailable responses reached the
+outer recovery loop, including two waits with unchanged checkpoints at
+3,264 and 6,784 rows. The full case took 1,622 s including both waits.
+
+The stripped Debug CLI `9b2a7ea5beb7` passed the incremental case.
+Two large Debug runs stopped without progress at 1,216 and 1,344 rows.
+Earlier packaged attempts failed to confirm source setup or encountered
+intent conflicts during preparation with shorter observation windows.
+The final fixture uses 64-row source batches, refreshes the reported
+leader for each batch and emits counts of selected transaction errors
+from the cluster log tails. These counts can omit older messages. A
+single successful packaged restore does not establish predictable
+recovery latency or resolve every transaction failure.
 
 Run from the repository root with a built CLI on an encrypted-volume test host.
 

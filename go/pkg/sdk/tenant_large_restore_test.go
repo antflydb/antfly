@@ -202,16 +202,26 @@ func resumeTenantFixture(t *testing.T, restore func() (int, error), checkpoint f
 		}
 		t.Logf("tenant unavailable after %d confirmed rows, rechecking progress", n)
 		stalls++
-		for observation := 1; observation <= 10; observation++ {
-			time.Sleep(2 * time.Second)
+		// A pending coordinator record becomes eligible for presumed
+		// abort after five minutes. Allow two 30-second maintenance
+		// intervals beyond that cutoff while observing the checkpoint.
+		// Time alone proves nothing. Re-enter through RestoreTenantSnapshot
+		// and fail on any conflict, including a still-held intent.
+		const recoveryWindow = 5*time.Minute + 2*30*time.Second
+		until := time.Now().Add(recoveryWindow)
+		for delay := 2 * time.Second; ; delay = min(30*time.Second, delay*2) {
+			time.Sleep(min(delay, time.Until(until)))
 			p, err := checkpoint()
 			if errors.Is(err, ErrTenantOperationUnavailable) {
+				if !time.Now().Before(until) {
+					t.Fatal("checkpoint unavailable throughout recovery window", confirmed)
+				}
 				continue
 			}
 			if err != nil || p.Rows < max(n, confirmed) || p.Rows > expected {
 				t.Fatal("invalid checkpoint after unavailable response", p.Rows, err)
 			}
-			if p.Rows > n || observation == 10 {
+			if p.Rows > n || !time.Now().Before(until) {
 				if p.Rows > confirmed {
 					confirmed = p.Rows
 					stalls = 0

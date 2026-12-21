@@ -18,12 +18,14 @@
 import base64
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
 import struct
 import subprocess
 import time
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -2655,6 +2657,69 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
     record_volume_evidence(request)
 
 
+_RESTORE_PHASES = (
+    "tenant document request unavailable operation=restore",
+    "transaction begin failed",
+    "transaction prepare candidate failed",
+    "transaction prepare rejected phase=parse",
+    "transaction prepare rejected phase=owner",
+    "transaction prepare failed",
+    "transaction commit decision remains unknown",
+    "transaction commit visibility barrier failed",
+    "transaction participant visibility deferred",
+    "transaction commit propagation failed",
+    "transaction participant acknowledgement deferred",
+    "transaction abort delivery failed",
+)
+
+
+_RESTORE_ERRORS = frozenset(
+    "AbortDecisionNotDurable CommitDecisionUnknown ConnectionRefused "
+    "DeadlineExceeded GroupLeaderUnavailable IntentConflict InvalidArgument "
+    "ReadUnavailable RetainedEffectsFull StorageReadTemporarilyUnavailable "
+    "Timeout TransactionBeginFailed TransactionPrepareAbortedUnavailable "
+    "UnexpectedHttpStatus VersionConflict".split()
+)
+
+
+def _restore_diagnostics(lines):
+    # Only log fixed phase labels and Zig error names. Cluster logs can
+    # contain document IDs, table names and transaction metadata.
+    counts = Counter()
+    for line in lines:
+        for phase in _RESTORE_PHASES:
+            if phase in line:
+                error = re.search(
+                    r"\b(?:err|class)=([A-Za-z][A-Za-z0-9_]{0,79})(?:\s|$)",
+                    line.partition(phase)[2],
+                )
+                if error:
+                    counts[
+                        phase, error[1] if error[1] in _RESTORE_ERRORS else "Other"
+                    ] += 1
+                break
+    return counts
+
+
+def test_restore_diagnostics():
+    lines = [
+        "transaction prepare failed table=private group_id=1 err=Timeout",
+        "transaction prepare failed table=secret group_id=2 err=Timeout",
+        "tenant document request unavailable operation=restore err=ReadUnavailable",
+        "tenant document request unavailable operation=query err=Forbidden",
+        "transaction commit propagation failed err=private/key",
+        "transaction abort delivery failed table=private",
+        "transaction prepare rejected phase=owner group_id=1 class=InvalidArgument",
+        "transaction begin failed table=private err=PrivateValue",
+    ]
+    assert _restore_diagnostics(lines) == {
+        ("transaction prepare failed", "Timeout"): 2,
+        ("transaction prepare rejected phase=owner", "InvalidArgument"): 1,
+        ("transaction begin failed", "Other"): 1,
+        ("tenant document request unavailable operation=restore", "ReadUnavailable"): 1,
+    }
+
+
 def _check_large_tenant_restore(cluster, archive):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
@@ -2665,10 +2730,13 @@ def _check_large_tenant_restore(cluster, archive):
         )
         assert topology, c.debug_logs()
         (group,) = topology[1]
-        for start in range(0, 8192, 128):
+        # Match the archive page size and refresh the reported leader for
+        # each new batch. Never redirect or replay an uncertain write.
+        batch_size = 64
+        for start in range(0, 8192, batch_size):
+            leader = int(c.wait_for_group_leader(group)["leader_store_id"])
+            endpoint = c.data_api_urls[c.data_node_ids.index(leader)]
             if start % 1024 == 0:
-                leader = int(c.wait_for_group_leader(group)["leader_store_id"])
-                endpoint = c.data_api_urls[c.data_node_ids.index(leader)]
                 print(
                     "tenant restore fixture seeded", start, "leader", leader, flush=True
                 )
@@ -2687,7 +2755,7 @@ def _check_large_tenant_restore(cluster, archive):
                     "label": f"tenant-large-private-{i:04d}-" + secrets.token_hex(2048),
                     "embedding": "[1,0]",
                 }
-                for i in range(start, start + 128)
+                for i in range(start, start + batch_size)
             }
             _seed_cluster_docs_when_writable(
                 c,
@@ -2758,13 +2826,9 @@ def _check_large_tenant_restore(cluster, archive):
             run("large-resume", base, password)
             run("large-verify", base, password)
         finally:
-            for line in target.debug_logs().splitlines():
-                if "tenant document request unavailable operation=restore err=" in line:
-                    print(
-                        "tenant restore unavailable",
-                        line.split("err=")[-1].split()[0],
-                        flush=True,
-                    )
+            counts = _restore_diagnostics(target.debug_logs().splitlines())
+            for (phase, error), count in sorted(counts.items()):
+                print("tenant restore", phase, error, count, flush=True)
         target.assert_processes_alive()
 
 
