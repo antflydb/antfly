@@ -63,6 +63,7 @@ const Reader = struct {
     offset: u64 = 0,
     buffer: []u8,
     diagnostic: *set.Diagnostic,
+    recheck_tail: bool = false,
     used: usize = 0,
     filled: usize = 0,
     remaining: ?u64 = null,
@@ -161,11 +162,8 @@ const Reader = struct {
         self.filled = 0;
     }
 
-    /// Reads to the end of the file from `start`, which is left as the
-    /// position. A crash can extend a file before its data blocks land.
-    fn unwrittenFrom(self: *Reader, start: u64) !bool {
-        self.seek(start);
-        defer self.seek(start);
+    /// The header was all zeros. Check that the rest is unwritten too.
+    fn unwrittenRemainder(self: *Reader) !bool {
         var chunk: [512]u8 = undefined;
         while (self.offset < self.size) {
             const len: usize = @intCast(@min(chunk.len, self.size - self.offset));
@@ -211,9 +209,9 @@ const Reader = struct {
     /// one cut short, one whose bytes were never written (the file grew but
     /// the blocks did not land), or one of complete length whose payload fails
     /// its checksum with nothing after it. Any other damage is corruption.
-    /// Only the last frame is read twice, so replay cost stays one pass.
+    /// Healthy frames stream once. Only a rejected final payload can request
+    /// another pass with checksum verification before any catalog mutation.
     fn frame(self: *Reader, catalog: *Catalog, checkpoint: bool, sealed: bool) !bool {
-        const frame_start = self.offset;
         self.diagnostic.offset = self.offset;
         self.diagnostic.check = "frame_length";
         if (self.size - self.offset < 24) {
@@ -224,7 +222,7 @@ const Reader = struct {
         try self.read(&header);
         self.diagnostic.check = "frame_header_checksum";
         if (Crc32.hash(header[0..20]) != std.mem.readInt(u32, header[20..24], .little)) {
-            if (!sealed and std.mem.allEqual(u8, &header, 0) and try self.unwrittenFrom(frame_start)) return false;
+            if (!sealed and std.mem.allEqual(u8, &header, 0) and try self.unwrittenRemainder()) return false;
             return error.InvalidManifest;
         }
         self.diagnostic.check = "frame_sequence_or_kind";
@@ -237,10 +235,8 @@ const Reader = struct {
             if (sealed) return error.InvalidManifest;
             return false;
         }
-        // The final append is the only one that can be partially durable.
-        // Check it before applying any of it; earlier frames are verified as
-        // they are decoded and a failure discards the entire candidate.
-        if (!sealed and len + 4 == self.size - self.offset) {
+        const final_append = !sealed and len + 4 == self.size - self.offset;
+        if (self.recheck_tail and final_append) {
             self.diagnostic.check = "frame_payload_checksum";
             if (!try self.payloadIntact(len)) return false;
         }
@@ -248,8 +244,10 @@ const Reader = struct {
         self.remaining = len;
         self.outer = Crc32.init();
         self.readFramePayload(catalog, checkpoint) catch |err| {
-            if (self.remaining != null and (err == error.InvalidManifest or err == error.UnsupportedVersion))
-                self.diagnoseRejectedFrame();
+            if (err == error.InvalidManifest or err == error.UnsupportedVersion) {
+                if (final_append and !self.recheck_tail) return error.RecheckManifestTail;
+                if (self.remaining != null) self.diagnoseRejectedFrame();
+            }
             return err;
         };
         return true;
@@ -325,6 +323,16 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
 }
 
 pub fn loadWithDiagnostic(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize, diagnostic: *set.Diagnostic) !Catalog {
+    return loadAttempt(allocator, storage, root, descriptor, limit, diagnostic, false) catch |err| {
+        if (err != error.RecheckManifestTail) return err;
+        // The failed attempt already released its private catalog and buffer.
+        // Rebuild the valid prefix once, checking the final append before it
+        // can remove any records. A valid CRC still requires a valid edit.
+        return loadAttempt(allocator, storage, root, descriptor, limit, diagnostic, true);
+    };
+}
+
+fn loadAttempt(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize, diagnostic: *set.Diagnostic, recheck_tail: bool) !Catalog {
     diagnostic.* = .{ .checkpoint = descriptor.checkpoint, .file = .checkpoint, .id = descriptor.checkpoint, .check = "read_checkpoint" };
     var catalog: Catalog = .{ .next_sequence = descriptor.sequence, .recovery = .{ .descriptor = descriptor } };
     errdefer catalog.deinit(allocator);
@@ -357,7 +365,7 @@ pub fn loadWithDiagnostic(allocator: Allocator, storage: storage_io.Storage, roo
         defer allocator.free(path);
         const segment_size = try storage.fileSize(path);
         if (segment_size > limit -| catalog.bytes_read) return error.FileTooBig;
-        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer, .diagnostic = diagnostic };
+        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer, .diagnostic = diagnostic, .recheck_tail = recheck_tail };
         diagnostic.check = "journal_header";
         var header: [set.header_len]u8 = undefined;
         try reader.read(&header);
@@ -499,6 +507,47 @@ test "lsm publication snapshot distinguishes missing inputs from damaged complet
         try std.testing.expectEqualStrings(expected, diagnostic.check);
         try std.testing.expectEqual(@as(u64, set.header_len), diagnostic.offset);
         edit[28] ^= 1;
+    }
+}
+
+test "streaming replay reads healthy final frames once across buffer boundaries" {
+    const Forward = struct {
+        data: []const u8,
+        position: usize = 0,
+
+        fn range(ptr: *anyopaque, _: []const u8, offset: u64, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.position, offset);
+            @memcpy(out, self.data[self.position..][0..out.len]);
+            self.position += out.len;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var vtable = memory.storage().vtable.*;
+    vtable.read_file_range_into = Forward.range;
+    const frame = try manifest.encodeJournalFrameAlloc(alloc, 0, false, &.{}, &.{}, .{ .next_run_id = 1, .runs = &.{} });
+    defer alloc.free(frame);
+    // Exercise a fully buffered edit, a split checksum and a multi-buffer edit.
+    for ([_]usize{ frame.len, frame.len - 2, 17 }) |capacity| {
+        const buffer = try alloc.alloc(u8, capacity);
+        defer alloc.free(buffer);
+        var source: Forward = .{ .data = frame };
+        var diagnostic: set.Diagnostic = .{};
+        var reader: Reader = .{
+            .storage = .{ .ptr = &source, .vtable = &vtable },
+            .allocator = alloc,
+            .path = "journal",
+            .size = frame.len,
+            .buffer = buffer,
+            .diagnostic = &diagnostic,
+        };
+        var catalog: Catalog = .{};
+        defer catalog.deinit(alloc);
+        try std.testing.expect(try reader.frame(&catalog, false, false));
+        try std.testing.expectEqual(frame.len, source.position);
+        try std.testing.expectEqual(@as(u64, 1), catalog.next_sequence);
     }
 }
 
