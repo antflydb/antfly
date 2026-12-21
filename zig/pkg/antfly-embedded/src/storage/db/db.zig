@@ -10461,7 +10461,7 @@ pub const DB = struct {
         // the existing ordered retry path redeliver this exact entry if
         // storage is busy. No receipt or frontier is written on contention.
         if (!self.core.tryLockApplyExclusive()) {
-            types.write_stall_trace.deferred("close_apply", self.core.apply_mutex.trace_id, identity.index);
+            self.core.apply_mutex.traceDeferral("close_apply", identity.index);
             return error.RaftApplyWriterUnavailable;
         }
         defer self.core.unlockApply();
@@ -40120,7 +40120,7 @@ pub const DB = struct {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         const route = decision.route orelse return error.InvalidTimelineDecision;
         if (!self.core.tryLockApplyExclusive()) {
-            types.write_stall_trace.deferred("completion_apply", self.core.apply_mutex.trace_id, decision.entry.index);
+            self.core.apply_mutex.traceDeferral("completion_apply", decision.entry.index);
             return error.RaftApplyWriterUnavailable;
         }
         defer self.core.unlockApply();
@@ -77133,7 +77133,7 @@ fn saveAppliedSequencesBatchLockedContext(
                 closing_status_force,
                 // A close drain has no later commit to ride along on, so it
                 // must flush durably regardless of what the caller asked for.
-                deferred and !closing_status_force,
+                if (deferred and !closing_status_force) .deferred else .durable,
             );
         }
         return;
@@ -77165,13 +77165,13 @@ fn saveAppliedSequencesBatchLockedContext(
             true,
             if (closing_status_force) enriched_updates else generic_updates.items,
             closing_status_force,
-            deferred and !closing_status_force,
+            if (deferred and !closing_status_force) .deferred else .durable,
         );
         return;
     }
     try checkpointManagedProjectionEffectsForAppliedSequenceUpdates(ctx.index_manager, generic_updates.items);
     try savePhysicalProjectionMetadataForAppliedSequenceUpdates(ctx.index_manager, generic_updates.items);
-    try publishManagedProgress(ctx.alloc, ctx.store, ctx.index_manager, generic_updates.items, true, generic_updates.items, false, deferred);
+    try publishManagedProgress(ctx.alloc, ctx.store, ctx.index_manager, generic_updates.items, true, generic_updates.items, false, if (deferred) .deferred else .durable);
 }
 
 const appliedSequenceUpdatesWithConfigHashes = local_mutation.appliedSequenceUpdatesWithConfigHashes;
@@ -77255,18 +77255,9 @@ pub fn resetStatusPersistCountForTest() void {
 /// keep in sync, so this call *is* the one docstore-side commit for the
 /// flush pass that reaches it.
 ///
-/// `deferred` selects which of `apply_state.contributeProgress`/
-/// `contributeProgressDeferred` carries that commit: `true` for a
-/// background/catch-up flush pass, `false` for a synchronous-ack caller.
-/// See `contributeProgressDeferred`'s doc comment for exactly what that
-/// buys today (avoiding an extra memtable flush under `defer_commit_flush`,
-/// not an elided fsync — the WAL still syncs on every commit regardless of
-/// this flag, which is why it is safe: the physical effects this progress
-/// reports are already durable, so losing the record to any failure before
-/// it is itself durable just makes the consumer replay back to its last
-/// durable watermark, never observe progress ahead of effects) and why
-/// making it also skip the fsync is a separate, larger change this does
-/// not attempt.
+/// Only opportunistic publication can report ProgressWriterBusy, and
+/// only before opening a write batch. It shares deferred durability with
+/// background replay. A forced caller always uses a durable commit.
 fn publishManagedProgress(
     alloc: Allocator,
     store: *docstore_mod.DocStore,
@@ -77275,7 +77266,7 @@ fn publishManagedProgress(
     lsm_wal_checkpointed: bool,
     status_targets: []const apply_state.AppliedSequenceUpdate,
     force_status: bool,
-    deferred: bool,
+    mode: enum { durable, deferred, opportunistic },
 ) !void {
     if (updates.len == 0 and status_targets.len == 0) return;
 
@@ -77316,10 +77307,10 @@ fn publishManagedProgress(
     }
 
     if (progress.len == 0 and status_writes.items.len == 0) return;
-    if (deferred) {
-        try apply_state.contributeProgressDeferred(alloc, store, progress, status_writes.items);
-    } else {
-        try apply_state.contributeProgress(alloc, store, progress, status_writes.items);
+    switch (mode) {
+        .durable => try apply_state.contributeProgress(alloc, store, progress, status_writes.items),
+        .deferred => try apply_state.contributeProgressDeferred(alloc, store, progress, status_writes.items),
+        .opportunistic => try apply_state.tryContributeProgressDeferred(alloc, store, progress, status_writes.items),
     }
     if (status_writes.items.len > 0) {
         index_manager.markStatusPersisted(now_ns);
@@ -83465,7 +83456,7 @@ fn finalizeCoveredDenseProjectionCheckpointClaimed(
         // (this finalizer is shared by saveAppliedSequencesBatchLockedContext
         // and the dense flush passes below); a completed lifecycle marker
         // is durable rather than guessing.
-        false,
+        .durable,
     ) catch |err| {
         std.log.warn("dense status snapshot persistence deferred index={s} sequence={} err={s}", .{
             index_name,
@@ -83656,6 +83647,44 @@ fn prepareTextWalOutsideApply(
     return true;
 }
 
+test "db apply fences wait through their borrowed runtime without pinning a busy progress writer" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("progress-gate");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const ctx = db.async_context;
+    const io = ctx.io orelse std.Options.debug_io;
+    ctx.applied_sequence_flush_mutex.lockUncancelable(io);
+    defer ctx.applied_sequence_flush_mutex.unlock(io);
+    const coalescer = &ctx.applied_sequence_coalescer;
+    try coalescer.note(ctx.alloc, "text", 1);
+    var completed = false;
+    {
+        const original = ctx.store.runtime_store.write_gate;
+        var gate: std.atomic.Mutex = .unlocked;
+        try std.testing.expect(gate.tryLock());
+        defer gate.unlock();
+        ctx.store.runtime_store.write_gate = &gate;
+        defer ctx.store.runtime_store.write_gate = original;
+        try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, false, &completed));
+        try std.testing.expectEqual(1, coalescer.pending.get("text").?);
+        try std.testing.expect(coalescer.join_after_ns != 0);
+        try std.testing.expect(ctx.apply_mutex.tryLockExclusive());
+        ctx.apply_mutex.unlockExclusive();
+    }
+    try std.testing.expect(try flushPendingAppliedSequencesLocked(ctx, true, &completed));
+    try std.testing.expectEqual(0, coalescer.pending.count());
+    try std.testing.expectEqual(1, try apply_state.loadAppliedSequence(alloc, ctx.store, "text"));
+}
+
 test "db apply fences wait through their borrowed runtime after pinned text preparation" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("text-stage");
@@ -83785,7 +83814,7 @@ fn flushFinishedDenseAppliedSequenceLocked(
             // Background dense catch-up finish (finishDerivedCatchUpSessionAsync
             // is this function's only caller): defer, except a close drain,
             // which has no later commit to pick this up.
-            !closing_status_force,
+            if (closing_status_force) .durable else .deferred,
         );
         status_snapshot_ns +|= elapsedSince(status_started);
         break :blk elapsedSince(save_start_ns);
@@ -83822,6 +83851,7 @@ fn flushPendingAppliedSequencesLocked(
 ) !bool {
     var text_stage_ns: u64 = 0;
     var publish_ns: u64 = 0;
+    var opportunistic = false;
     var admitted_at: ?u64 = null;
     defer if (admitted_at) |started| ctx.apply_mutex.unlockSharedTraced(started, @src());
     const flush_start_ns = monotonicTimeNs();
@@ -83846,6 +83876,7 @@ fn flushPendingAppliedSequencesLocked(
                 return false;
             },
             .try_shared => {
+                opportunistic = true;
                 try enforcePortableRuntimeGateOptional(&ctx.portable_runtime_activation_pending);
                 if (!ctx.apply_mutex.tryLockShared()) {
                     coalescer.noteBusy(flush_start_ns);
@@ -83938,7 +83969,22 @@ fn flushPendingAppliedSequencesLocked(
         // gate inside `publishManagedProgress`.
         const closing_status_force = authoritative_lifecycle_completed or ctx.background_closing.load(.acquire);
         const status_started = monotonicTimeNs();
-        try publishManagedProgress(
+        // Distinguish background progress writes from the foreground batch
+        // whose replay woke us. The flush mutex serializes these per lock.
+        const trace = types.write_stall_trace;
+        const previous = if (trace.enabled()) trace.enter(status_started) else null;
+        defer if (trace.enabled()) {
+            trace.sourcePhase("progress_finished");
+            _ = trace.enter(previous);
+        };
+        if (trace.enabled()) {
+            const pressure = if (ctx.resource_manager) |manager| manager.pressureDecision(.lsm_in_memory_state) else resource_manager_mod.PressureDecision{};
+            std.log.info("antfly_stall_progress batch={d} lock={d} pressure={s} action={s} used={d} hard={d} force={}", .{
+                status_started, ctx.apply_mutex.trace_id, @tagName(pressure.pressure), @tagName(pressure.action), pressure.used_bytes, pressure.hard_limit_bytes, force,
+            });
+            trace.sourcePhase("progress_status");
+        }
+        publishManagedProgress(
             ctx.alloc,
             ctx.store,
             ctx.index_manager,
@@ -83946,14 +83992,21 @@ fn flushPendingAppliedSequencesLocked(
             generic_updates.items.len > 0,
             enriched_updates,
             closing_status_force,
-            // `force == false` is the coalescer's opportunistic background
-            // flush -- no synchronous caller is waiting on it (the only
-            // caller for that case, persistAppliedSequenceAsync, tries the
-            // lock and skips entirely rather than block). `force == true`
-            // means a synchronous caller needs this watermark visible now,
-            // or this is the close drain; both must flush durably.
-            !force and !closing_status_force,
-        );
+            if (force or closing_status_force) .durable else if (opportunistic) .opportunistic else .deferred,
+        ) catch |err| {
+            if (err != error.ProgressWriterBusy) return err;
+            // No progress/status write began. Durable effects may already
+            // exist. Repeating their checkpoint is safe. Merge concurrent
+            // notes by maximum and retain the original join deadline.
+            const io = ctx.io orelse std.Options.debug_io;
+            var seq_lock = lockAtomicWithBackoffProfiledIo(&ctx.applied_sequence_mutex, &ctx.stats.applied_sequence_mutex, io);
+            defer seq_lock.unlock();
+            const coalescer = &ctx.applied_sequence_coalescer;
+            for (updates.items) |update| try coalescer.note(ctx.alloc, update.index_name, update.sequence);
+            coalescer.noteBusy(flush_start_ns);
+            _ = ctx.stats.applied_sequence.skipped_flush_calls.fetchAdd(1, .monotonic);
+            return false;
+        };
         status_snapshot_ns +|= elapsedSince(status_started);
         const finished = monotonicTimeNs();
         publish_ns = finished -| hold_start;

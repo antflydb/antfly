@@ -3529,7 +3529,7 @@ pub const Backend = struct {
         const mutable_flush_required = mutable_idle_flush_required or
             mutable_size_flush_required or
             mutable_wal_flush_required;
-        const immutable_flush_required = self.shouldFlushImmutableForIdleLocked();
+        const immutable_flush_required = self.shouldFlushImmutableForIdleLocked() or self.immutablePressureFlushDue();
         if (mutable_flush_required) {
             try self.rotateMutableToImmutable();
         }
@@ -4629,6 +4629,22 @@ pub const Backend = struct {
     // Under soft pressure let the existing worker publish durable windows
     // instead of building an SST synchronously under that lock. A bounded
     // queue, hard admission and foreground-only stores keep their backstops.
+    fn immutablePressureFlushDue(self: *const Backend) bool {
+        // A publication window is measured in logical bytes. A busy database
+        // can hit the shared resident limit long before any single shard fills
+        // that window. Offer an ordinary generation's worth of retained memory
+        // to the maintenance worker without draining every scan-rotated tail.
+        if (self.options.maintenance_waker == null or self.options.immutable_flush_window_bytes == 0 or
+            self.activeImmutableMemtableCount() == 0 or self.bulkIngestActive()) return false;
+        const target = self.effectiveFlushThresholdBytes();
+        if (target == 0 or self.activeImmutableMemtableBytes() < target) return false;
+        const manager = self.options.resource_manager orelse return false;
+        return switch (manager.pressureDecision(.lsm_in_memory_state).action) {
+            .throttle_writes, .reject_work => true,
+            else => false,
+        };
+    }
+
     fn deferSoftFlush(self: *Backend) !bool {
         if (!self.shouldDeferCommitFlush() or self.options.maintenance_waker == null or
             self.closing.load(.acquire) or
@@ -4640,7 +4656,11 @@ pub const Backend = struct {
             if (self.options.max_deferred_immutable_bytes > 0 and
                 self.activeImmutableMemtableBytes() > self.options.max_deferred_immutable_bytes) return false;
         }
-        self.scheduleImmutableFlushJob();
+        if (self.immutablePressureFlushDue()) {
+            self.notePotentialMaintenanceDebtLocked();
+        } else {
+            self.scheduleImmutableFlushJob();
+        }
         return true;
     }
 
@@ -5384,6 +5404,7 @@ pub const Backend = struct {
         const reserved_run_id_end = self.next_run_id;
         self.immutable_flush_build_in_flight = true;
 
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_window_build");
         runtime_mod.unlockBackend(Backend, self, true);
 
         var build_result: std.ArrayListUnmanaged(Run) = .empty;
@@ -5401,8 +5422,10 @@ pub const Backend = struct {
         };
         if (build_err == null) build_result_valid = true;
 
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_window_relock");
         const relocked = runtime_mod.lockBackend(Backend, self);
         std.debug.assert(relocked);
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_window_validate");
         var build_in_flight = true;
         defer if (build_in_flight) self.finishImmutableFlushBuildLocked();
         errdefer if (build_result_valid) compaction_mod.discardOutputRunsLocked(Backend, self, &build_result);
@@ -5439,6 +5462,7 @@ pub const Backend = struct {
             if (self.immutableMemtableIsPinned(window_state)) pinned_retirements += 1;
         }
         try self.retired_immutable_memtables.ensureUnusedCapacity(self.allocator, pinned_retirements);
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_window_install");
         var directory = try self.prepareRunDirectoryChange(null, build_result.items);
         errdefer if (directory) |owned| owned.destroy(self.allocator);
         self.invalidateReadVersion();
@@ -5455,6 +5479,7 @@ pub const Backend = struct {
         // Building and installing this SST is complete. Its durability lane
         // may wait on fsync, but that must not hold up the next immutable's
         // builder or overwrite a successor builder's completion flag.
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_window_retired");
         self.finishImmutableFlushBuildLocked();
         build_in_flight = false;
         if (self.bulkIngestActive()) {
@@ -5464,10 +5489,12 @@ pub const Backend = struct {
             }
             return true;
         }
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_window_pressure");
         try self.enforceWritePressure();
         if (self.options.foreground_soft_compaction) {
             try self.maybeCompactRuns();
         }
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_window_manifest");
         if (self.root_dir != null) {
             try self.persistManifestLocked();
         }
@@ -11000,6 +11027,68 @@ fn implementationTests() type {
             try std.testing.expect(backend.write_stats.immutable_flushes > 0);
             try std.testing.expectEqualStrings("a", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:a"));
             try std.testing.expectEqualStrings("b", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:b"));
+        }
+
+        test "lsm backend aggregate soft pressure wakes maintenance for resident partial windows" {
+            var sample: ActiveMemTable = .{};
+            defer sample.deinit(std.testing.allocator);
+            try sample.upsert(std.testing.allocator, .{}, "key:a", "a", false);
+            const one_memtable_bytes = Backend.estimateStateBytes(&sample);
+            try std.testing.expect(one_memtable_bytes > 0);
+
+            var budgets = resource_manager_mod.Options.defaultBudgets();
+            budgets[@backingInt(resource_manager_mod.Slice.lsm_in_memory_state)] = .{
+                .soft_limit_bytes = 1,
+                .hard_limit_bytes = one_memtable_bytes * 10,
+            };
+            var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+            var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+            defer storage.deinit();
+
+            var backend = try Backend.open(std.testing.allocator, "/lsm-resource-window-throttle-test", .{
+                .storage = storage.storage(),
+                .resource_manager = &manager,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_memtables = 8,
+                .immutable_flush_window_bytes = std.math.maxInt(u64),
+                .immutable_flush_window_max_memtables = 8,
+            });
+            defer backend.close();
+
+            const Worker = struct {
+                fn wake(ptr: *anyopaque) void {
+                    const calls: *usize = @ptrCast(@alignCast(ptr));
+                    calls.* += 1;
+                }
+            };
+            var calls: usize = 0;
+            backend.options.maintenance_waker = .{ .ptr = &calls, .wake_fn = Worker.wake };
+            defer backend.options.maintenance_waker = null;
+
+            var first = try backend.beginWrite();
+            try first.put(.{}, "key:a", "a");
+            try first.commit();
+            try std.testing.expect(calls > 0);
+            try std.testing.expectEqual(@as(usize, 1), backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(@as(u64, 0), backend.write_stats.immutable_flushes);
+            const retained = backend.activeImmutableMemtableBytes();
+            try std.testing.expect(retained > 0);
+            try std.testing.expectEqual(0, backend.immutableFlushWindowCount(false));
+            backend.options.flush_threshold_bytes = retained + 1;
+            try std.testing.expect(!backend.immutablePressureFlushDue());
+            backend.options.flush_threshold_bytes = retained;
+            calls = 0;
+            try std.testing.expect(try backend.deferSoftFlush());
+            try std.testing.expect(calls > 0);
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            for (0..8) |_| {
+                if (backend.activeImmutableMemtableCount() == 0) break;
+                _ = try backend.runMaintenanceStep();
+            }
+            try std.testing.expectEqual(0, backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqualStrings("a", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:a"));
         }
 
         test "lsm backend aggregate soft pressure preserves a partial immutable window" {

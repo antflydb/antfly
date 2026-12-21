@@ -62,6 +62,7 @@ pub const ApplyRwLock = struct {
     // not generate events. Holder fields belong to the exclusive owner.
     trace_id: u64 = 0,
     trace_holder: u64 = 0,
+    trace_reader_debt_ns: AtomicU64 = .init(0),
     trace_batch: ?u64 = null,
 
     fn traceQueued(self: *@This(), caller: usize) u64 {
@@ -75,6 +76,7 @@ pub const ApplyRwLock = struct {
 
     fn traceAcquired(self: *@This(), id: u64) void {
         if (self.trace_id == 0) return;
+        self.trace_reader_debt_ns.store(0, .monotonic);
         self.trace_holder = id;
         self.trace_batch = stall.currentBatch();
         std.log.info("antfly_stall_apply event=acquired lock={d} op={d} batch={?d} operation={s} at_ns={d}", .{
@@ -357,14 +359,31 @@ pub const ApplyRwLock = struct {
     // thread-local acquisition stack or holding up the wake for logging.
     pub fn unlockSharedFrom(self: *@This(), caller: usize) void {
         const id = self.trace_id;
+        // Sample before release. A concurrent arrival can invalidate the
+        // sample, so only emit if this really was the last reader.
+        const queued = if (id != 0 and self.state.load(.monotonic) & ~writer_bit == 1)
+            self.trace_reader_debt_ns.swap(0, .monotonic)
+        else
+            0;
         const previous = self.state.fetchSub(1, .release);
         std.debug.assert(previous & ~writer_bit != 0);
-        if (previous != writer_bit + 1) return;
+        if (previous & ~writer_bit != 1) return;
+        const wake = previous == writer_bit + 1;
+        if (!wake and queued == 0) return;
         const end = if (id == 0) 0 else platform_time.monotonicNs();
-        self.signal();
-        if (id != 0) std.log.info("antfly_stall_last_reader lock={d} activity={s} caller=0x{x} at_ns={d}", .{
-            id, stall.currentActivity(), caller, end,
+        if (wake) self.signal();
+        if (id != 0 and (wake or end -| queued >= std.time.ns_per_ms)) std.log.info("antfly_stall_last_reader lock={d} activity={s} caller=0x{x} at_ns={d} deferred_ns={d}", .{
+            id, stall.currentActivity(), caller, end, if (queued == 0) 0 else end -| queued,
         });
+    }
+
+    // Diagnostic sample only. No admission decision uses these observations.
+    pub fn traceDeferral(self: *ApplyRwLock, comptime stage: []const u8, index: u64) void {
+        if (self.trace_id == 0) return;
+        const state = self.state.load(.acquire);
+        if (state & ~writer_bit != 0 and self.trace_reader_debt_ns.load(.monotonic) == 0)
+            _ = self.trace_reader_debt_ns.cmpxchgStrong(0, platform_time.monotonicNs(), .monotonic, .monotonic);
+        stall.deferredWithState(stage, self.trace_id, index, state & ~writer_bit, state & writer_bit != 0, self.exclusive_waiters.load(.acquire), self.priority_shared_waiters.load(.acquire));
     }
 
     pub fn tryLockExclusive(self: *@This()) bool {
@@ -486,6 +505,23 @@ test "apply rw lock exclusive blocks while shared held" {
     defer lock.unlockShared();
 
     try std.testing.expect(!lock.tryLockExclusive());
+}
+
+test "apply rw lock VOPR deferred observation never registers a writer or wakes an absent waiter" {
+    var runtime = try LockVoprHarness.vopr.vopr_io.VoprIo.init(.{});
+    defer runtime.deinit();
+    var lock: ApplyRwLock = .{ .trace_id = 1, .io = runtime.io() };
+    lock.lockShared();
+    const epoch = lock.wake_epoch.load(.seq_cst);
+    lock.traceDeferral("close_apply", 7);
+    try std.testing.expect(lock.tryLockShared());
+    lock.unlockShared();
+    try std.testing.expect(lock.trace_reader_debt_ns.load(.monotonic) != 0);
+    lock.unlockShared();
+    try std.testing.expectEqual(@as(u64, 0), lock.trace_reader_debt_ns.load(.monotonic));
+    try std.testing.expectEqual(epoch, lock.wake_epoch.load(.seq_cst));
+    try std.testing.expect(lock.tryLockExclusive());
+    lock.unlockExclusive();
 }
 
 test "apply rw lock failed exclusive try does not poison future shared or exclusive lock" {

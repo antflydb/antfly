@@ -92,7 +92,7 @@ The library fixture in `zig build lib-raft-test -Dstrip=true -j1`
 passed with all 433 tests (844) and 434 after saturation coverage (846). It blocked one group for ten seconds,
 completed ten writes and ten reads with ticks on the other, rejected
 retirement and then drained both blocked writes and the held read.
-The managed host still needs independent qualification. Enable the
+The managed isolation result is recorded below. Enable the
 candidate only in local traced WAL runs with `ANTFLY_TEST_ORDERED_APPLY=1`.
 
 ### Driver progress and qualification on main
@@ -151,6 +151,80 @@ The longest observed driver hold was 1,270 ms. A wake alone did not
 resolve storage contention. Correlate per-stage admission refusals and
 apply lock holds using `ANTFLY_BENCH_WRITE_STALL_TRACE=1` on a diagnostic
 run. Repeat without that logging for performance comparisons.
+
+#### December 20 traced ingestion
+
+Run 885 used the run 880 binary, 120,000 seed rows, 16 shards, 20
+replacement batches and forced scans with write stall tracing enabled.
+The short workload passed its public assertions and **failed** the
+release criterion with nine internal read-index timeouts and one
+uncertain write. At index 92, lock 203 had ten sampled close admission
+refusals during a single 9,118 ms shared checkpoint hold. Progress
+publication took 9,118 ms, WAL preparation 2.54 ms and projection
+metadata 0.064 ms. Separately, group 7794889913069947525 at index
+281 took 6,643 ms for commit. The LSM hard immutable admission phase
+lasted 6,292 ms before the next storage phase. The latter measurement
+does not prove the same breakdown inside the checkpoint.
+
+Ordinary logical flush windows can remain partial even when resident
+allocations reach the memory budget. Have the maintenance worker
+recheck current pressure and offer a partial window once its retained
+bytes reach the normal mutable flush threshold. Keep smaller tails,
+bulk windows and the hard admission guard. Run 886 passed all four
+`lsm-backend-test -Dtest-filter='lsm backend aggregate soft pressure'`
+cases with `-Dstrip=true -j1`. A worker wake alone does not prove
+ingestion can stay ahead of hard pressure.
+
+Run 888 on build 887 produced 67 successful reads, nine internal
+read-index timeouts and no uncertain writes. The longest progress hold
+was 8,599 ms. Run 890 on build 889 gave 64 successful reads and nine
+internal timeouts. In the 9,189 ms checkpoint beginning at
+765509281127000 ns, 9,183 ms passed between entering the write batch
+open and starting the merge. The initial sample was soft pressure
+at 762 MiB of a 768 MiB slice. Opens also took over two seconds at
+normal pressure. Keep the shared-lease admission investigation separate
+from foreground hard flush latency. Correlate the operation timestamps
+and shard index, since a lock number alone can recur across modules.
+
+For an optional checkpoint, request nonblocking writer admission before
+the first progress mutation. A refused open preserves the pending
+watermarks including concurrent higher notes. Only successful publication
+can advance the status cadence. Forced drains and the existing coalescer
+deadline still admit waiting. Never replay an uncertain commit.
+
+Run 892b passed four apply-fence tests using
+`zig build vopr-runtime-regression-test -Dstrip=true -j1 --summary all -- --test-filter "db apply fences wait through their borrowed runtime"`.
+The busy-gate test holds the writer slot during an optional checkpoint,
+observes the retained pending watermark and acquires the exclusive apply
+lock before releasing the writer. A forced drain then persists the
+watermark. This verifies refusal before mutation only. Run 892 had an
+invalid argument separator and did not execute the test.
+
+Run 894 failed the strict #2164 gate on build 893. The 120,000-row
+Raft workload used 16 shards, four readers and 600 batch replacements.
+All 1,364 reads were exact (1,287 accelerated, nine stale-index
+fallbacks and 68 forced scans). Up to 16 commits progressed during a
+scan. All 624 decisions retired. Combined peak RSS was 2,094,416 KiB
+and disk usage peaked at 554,072 KiB. The timed portion took 369.116 s
+at 3.70 reads/s. Read and batch p99 were 5,919 and 1,012 ms respectively.
+Treat the latency and throughput variance as unresolved.
+
+Nine internal read-index timeouts and two uncertain apply outcomes
+remain disqualifying. At index 97 the worker was idle after 4,254
+admission attempts in 6,194 ms. The same group later stalled at 218.
+A different group completed commit 267 in 6,507 ms after an uncertain
+proposal. The nonblocking progress change alone is insufficient.
+Distinguish reader occupancy, queued writers, immutable build time,
+backend reacquisition and manifest durability in the next trace.
+This run does not establish QuePaxa activation or performance.
+
+Run 896 passed all four apply lock tests with zero leaks using
+`zig build vopr-runtime-regression-test -Dstrip=true -j1 --summary all -- --test-filter "apply rw lock"`.
+Run 895 included only the three preexisting VOPR tests. The added
+deterministic case verifies that tracking a rejected exclusive attempt
+admits another reader, clears diagnostic state at the last release and
+leaves the wake epoch unchanged. The new trace phases still need a
+server workload to attribute the delays from run 894.
 
 #### Ordered shutdown and managed-host checks
 
@@ -266,6 +340,20 @@ reopen after a lost claim response and rejection after reassignment.
 The data runtime suites passed 3, 53 and 262 tests respectively.
 All four suites reported zero skips and zero leaks. Distributed
 transaction activation for QuePaxa remains unqualified.
+
+Run 893 passed the 14 mounted tests and the migration build (109/109
+steps). In `0b736ede01`, participant status on a mounted group uses
+`Peer.readSnapshot` to capture the native progress and participant
+under one resident descriptor lease. The applied slot, replay epoch,
+application, namespace and metadata incarnation must agree. Release the
+lease before further quorum I/O and recheck the route, mount generation
+and prefix. The test fixture uses ordered membership and the metadata
+incarnation like production replica genesis. Runs 889 and 891 failed
+before reaching the missing-baseline assertion with an unscoped and
+then invalidly scoped fixture. Run 893 verifies that a legacy checkpoint
+does not establish timeline authority, including after reopening the WAL.
+A positive activated statement and signed install across a handoff are
+still required. Keep the metadata gates closed.
 
 Run 856 on the candidate through 653f610150 with the working-tree span
 validation change passed all 14 tests with zero skips or leaks using

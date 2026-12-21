@@ -79,6 +79,10 @@ pub fn sourcePhase(comptime name: []const u8) void {
 /// Rate limit each site independently so a hot redelivery loop cannot turn
 /// the tracing sink into a second bottleneck.
 pub fn deferred(comptime stage: []const u8, lock: u64, index: u64) void {
+    deferredWithState(stage, lock, index, 0, false, 0, 0);
+}
+
+pub fn deferredWithState(comptime stage: []const u8, lock: u64, index: u64, readers: usize, writer: bool, waiting_writers: u64, priority_readers: u64) void {
     if (!enabled()) return;
     const Site = struct {
         var next = std.atomic.Value(u64).init(0);
@@ -87,7 +91,7 @@ pub fn deferred(comptime stage: []const u8, lock: u64, index: u64) void {
     const now = platform.time.monotonicNs();
     const due = Site.next.load(.monotonic);
     if (now < due or Site.next.cmpxchgStrong(due, now +| std.time.ns_per_s, .monotonic, .monotonic) != null) return;
-    std.log.info("antfly_stall_deferred stage={s} lock={d} index={d} batch={?d} at_ns={d}", .{
-        Site.label, lock, index, currentBatch(), now,
+    std.log.info("antfly_stall_deferred stage={s} lock={d} index={d} batch={?d} at_ns={d} readers={d} writer={} waiting_writers={d} priority_readers={d}", .{
+        Site.label, lock, index, currentBatch(), now, readers, writer, waiting_writers, priority_readers,
     });
 }
