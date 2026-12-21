@@ -116,7 +116,7 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
     backup_api.batch_write(
         table, inserts={"row": {"title": "original"}}, sync_level="full_text"
     )
-    repository = dict(location=location, connection=f"{BACKUP_CONNECTION}-s3")
+    repository = {"location": location, "connection": f"{BACKUP_CONNECTION}-s3"}
     result = backup_api.s.post(
         f"{backup_api.url}/backup",
         json=dict(repository, backup_id="interrupted"),
