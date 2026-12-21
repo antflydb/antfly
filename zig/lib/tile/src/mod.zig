@@ -52,6 +52,7 @@ pub const routed_gemv = @import("routed_gemv.zig");
 pub const gated_delta_step = @import("gated_delta_step.zig");
 pub const head_norm = @import("head_norm.zig");
 pub const row_rms_bf16 = @import("row_rms_bf16.zig");
+pub const q4_0_tiled_projection = @import("q4_0_tiled_projection.zig");
 pub const causal_conv = @import("causal_conv.zig");
 pub const block_scaled = @import("block_scaled.zig");
 pub const residual = @import("residual.zig");

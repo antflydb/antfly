@@ -270,7 +270,7 @@ pub const regions = r.regions(&.{
     r.metalSourceFamily("residual.gated_bf16", @import("antfly_tile").residual.metal_gated_source),
     r.metalSourceFamily("normalization.head_bf16", @import("antfly_tile").head_norm.metal_source),
     r.metalSourceFamily("vision.patch_transformer_bf16", @embedFile("native/metal/patch_transformer_bf16.metal")),
-    r.metalSourceFamily("projection.q4_0_tiled_f16", @embedFile("native/metal/q4_0_tiled_projection.metal")),
+    r.metalSourceFamily("projection.q4_0_tiled_f16", @import("antfly_tile").q4_0_tiled_projection.metal_source),
     r.metalSourceFamily("projection.dense_bf16", @embedFile("native/metal/dense_bf16_projection.metal")),
     r.metalSourceFamily("convolution.causal_depthwise4_bf16", @import("antfly_tile").causal_conv.metal_source),
     r.metalSourceFamily("attention.paged_relative_bf16", @import("antfly_tile").decode_attention.online.metal_source),
