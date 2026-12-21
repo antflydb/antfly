@@ -30,6 +30,44 @@ const Top = [k]u64;
 const Mode = enum { replay, coalesced, lloyd, global };
 const global_limit = 2 * k;
 
+// Only the explicit Linux benchmark mode invalidates the private training
+// fixture. Leave database files and the rest of the page cache untouched.
+const ColdInput = struct {
+    file: std.Io.File,
+    io: std.Io,
+    bytes: usize,
+    device: []const u8,
+    const bio = root.benchmark_device_io;
+
+    fn sample(self: ColdInput) !bio.Device {
+        return bio.Device.sampleFile(self.io, "/sys/fs/cgroup/io.stat", self.device);
+    }
+
+    fn begin(optional: ?ColdInput) !?bio.Device {
+        const self = optional orelse return null;
+        if (comptime @import("builtin").os.tag != .linux) return error.RequiresLinux;
+        try self.file.sync(self.io);
+        const map = try std.posix.mmap(null, self.bytes, .{ .READ = true }, .{ .TYPE = .SHARED }, self.file.handle, 0);
+        defer std.posix.munmap(map);
+        const pages = try bio.evictSyncedFixtureIo(alloc, self.io, self.file, map);
+        std.debug.print("cold_input pages={} resident=0\n", .{pages});
+        return try self.sample();
+    }
+
+    fn finish(optional: ?ColdInput, initial: ?bio.Device, name: []const u8, elapsed: u64) !void {
+        const self = optional orelse return;
+        const delta = try (try self.sample()).difference(initial.?);
+        if (delta.reads == 0 or delta.bytes < self.bytes) return error.ColdReadAccountingIncomplete;
+        std.debug.print("device stage={s} ns={} reads={} read_bytes={} writes={} write_bytes={}\n", .{ name, elapsed, delta.reads, delta.bytes, delta.writes.?, delta.written.? });
+    }
+};
+
+fn orderDigest(rows: []const Top) [64]u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(rows), &hash, .{});
+    return std.fmt.bytesToHex(hash, .lower);
+}
+
 const Segment = struct {
     source: fixture.Source,
     path: [:0]const u8,
@@ -223,12 +261,13 @@ const Members = struct {
     }
 };
 
-fn verifyConsolidation(arena: std.mem.Allocator, budget: *root.memory_budget, parts: []Segment, path: []const u8, source: fixture.Source, queries: []const f32, truth: []const Top, prior: []const Top, prior_width: u32, width: u32, scratch: []f32) !void {
+fn verifyConsolidation(cold: ?ColdInput, arena: std.mem.Allocator, budget: *root.memory_budget, parts: []Segment, path: []const u8, source: fixture.Source, queries: []const f32, truth: []const Top, prior: []const Top, prior_width: u32, width: u32, scratch: []f32) !void {
     const merged_ids = try arena.alloc(Top, truth.len);
     const times = try arena.alloc(u64, truth.len);
     for ([_]bool{ true, false }) |merging| {
         const name = if (merging) "merged" else "fresh";
         var result: [1]Segment = .{.{ .source = source, .global = false, .path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ path, name }, 0) }};
+        const before_io = try ColdInput.begin(cold);
         const started = now();
         const receiver = &result[0];
         try receiver.open(budget);
@@ -244,6 +283,7 @@ fn verifyConsolidation(arena: std.mem.Allocator, budget: *root.memory_budget, pa
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(source.count, .{ .flatten = true, .make_authoritative = true });
         try receiver.reopen(budget);
         const built = now() - started;
+        try ColdInput.finish(cold, before_io, name, built);
         if (merging) {
             // Verify the original readers before retiring them. Publication
             // here is local to the fixture and is deliberately synchronous.
@@ -265,6 +305,7 @@ fn verifyConsolidation(arena: std.mem.Allocator, budget: *root.memory_budget, pa
             const actual = try rank(&result, queries[i * source.dims ..][0..source.dims], width, scratch);
             if (!std.mem.eql(u64, &ids, &actual)) return error.ReopenRankingChanged;
         }
+        std.debug.print("ranking stage={s} digest={s}\n", .{ name, orderDigest(merged_ids) });
         std.debug.print("consolidation stage={s} count={} build_reopen_ns={} width={} hits={} total={} p50_ns={} p95_ns={} ordered=true\n", .{ name, source.count, built, width, hits, k * truth.len, times[(times.len - 1) / 2], times[(times.len * 95 - 1) / 100] });
     }
 }
@@ -305,6 +346,8 @@ pub fn main(init: std.process.Init) !void {
     var loads = std.atomic.Value(u64).init(0);
     var opened: usize = 0;
     defer for (segments[0..opened]) |*seg| seg.close(&budget);
+    const cold: ?ColdInput = if (init.environ_map.get("ANTFLY_BENCH_COLD_INPUT_DEVICE")) |dev| .{ .io = io, .file = file, .bytes = @intCast(size), .device = dev } else null;
+    const initial = try ColdInput.begin(cold);
     const start = now();
     for (segments, 0..) |*seg, i| {
         const first = i * span;
@@ -328,9 +371,11 @@ pub fn main(init: std.process.Init) !void {
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(end, .{ .flatten = true, .make_authoritative = true });
         const published = now();
         try seg.reopen(&budget);
+        if (i == 0) std.debug.print("first_segment through={} ready_ns={}\n", .{ end, now() - start });
         std.debug.print("segment through={} build_ns={} publish_ns={} reopen_verify_ns={} split_load_ns={} spool_read={} spool_written={}\n", .{ end, built - before, published - built, now() - published, profile.split_leaf_vector_load_ns, profile.bulk_spool_partition_read_bytes, profile.bulk_spool_partition_bytes });
     }
     const duration = now() - start;
+    try ColdInput.finish(cold, initial, "build", duration);
     const build_loads = loads.swap(0, .monotonic);
     const scratch = try arena.alloc(f32, dims);
     const expected = try arena.alloc(Top, truth.len);
@@ -353,5 +398,6 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.eql(u64, &ids, &actual)) return error.ReopenRankingChanged;
     }
     std.debug.print("trial mode={s} dims={} count={} unit={} parts={} build_reopen_ns={} peak_admitted={} queries={} hits={} total={} p50_ns={} p95_ns={} restart_verify_ns={} ordered=true\n", .{ @tagName(mode), dims, count, unit, parts, duration, budget.peak, truth.len, matches, k * truth.len, latencies[(truth.len - 1) / 2], latencies[(truth.len * 95 - 1) / 100], reopened - restart });
-    if (merged_width != 0) try verifyConsolidation(arena, &budget, segments, args[7], .{ .values = &.{}, .count = count, .dims = dims, .io = io, .file = file }, queries, truth, expected, width, merged_width, scratch);
+    std.debug.print("ranking stage=build digest={s}\n", .{orderDigest(expected)});
+    if (merged_width != 0) try verifyConsolidation(cold, arena, &budget, segments, args[7], .{ .values = &.{}, .count = count, .dims = dims, .io = io, .file = file }, queries, truth, expected, width, merged_width, scratch);
 }
