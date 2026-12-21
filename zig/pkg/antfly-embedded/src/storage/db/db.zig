@@ -8740,8 +8740,11 @@ pub const DB = struct {
         const path = path_tmp.path().ptr;
         defer cleanupTempDir(path);
 
-        var db = try DB.open(alloc, std.mem.span(path), .{
+        // Fresh dense indexes normally select native v2. Exercise the
+        // actual LSM owner whose cleanup the scheduler must prioritize.
+        var db = try openLegacyDenseTestDB(alloc, std.mem.span(path), .{
             .start_index_workers = false,
+            .start_independent_maintenance = false,
             // This test drives primary maintenance explicitly; keep detached
             // primary LSM maintenance from racing the precondition checks.
             .executor = .{ .backend = .manual },
@@ -8777,24 +8780,24 @@ pub const DB = struct {
             });
             switch (db.core.primary_store_owner) {
                 .lsm => |*owner| try owner.handle.backend.sync(true),
-                else => return error.SkipZigTest,
+                else => return error.TestUnexpectedResult,
             }
         }
 
         switch (db.core.primary_store_owner) {
             .lsm => |*owner| try owner.handle.backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true }),
-            else => return error.SkipZigTest,
+            else => return error.TestUnexpectedResult,
         }
 
         switch (db.core.primary_store_owner) {
             .lsm => |*owner| owner.handle.backend.options.l0_soft_limit_runs = 1,
-            else => return error.SkipZigTest,
+            else => return error.TestUnexpectedResult,
         }
 
         const dense_entry = db.core.index_manager.denseIndex("dv_v1") orelse return error.TestUnexpectedResult;
         const dense_backend = switch (dense_entry.index.env_owner) {
             .lsm => |*handle| handle.backend,
-            else => return error.SkipZigTest,
+            else => return error.TestUnexpectedResult,
         };
         const dense_root = dense_backend.root_dir orelse return error.TestUnexpectedResult;
         const obsolete_path = try lsm_backend_mod.repository.runPath(alloc, dense_root, 999_999);

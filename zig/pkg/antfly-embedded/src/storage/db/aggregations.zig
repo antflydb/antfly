@@ -7989,6 +7989,9 @@ fn computeDateHistogramAggregation(
         const value = try extractTimestampFieldFromStoredJson(alloc, stored, request.field);
         if (value) |ns| {
             try agg.collect(ns);
+            // Pipelines consume the completed buckets. Only primary
+            // children require retaining every matching row by hour.
+            if (child_aggs.primary.len == 0) continue;
             const bucket_key = try search_agg_mod.truncateSignedToInterval(ns, interval);
             const entry = try grouped.getOrPut(bucket_key);
             if (!entry.found_existing) entry.value_ptr.* = .empty;
