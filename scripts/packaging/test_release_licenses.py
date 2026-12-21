@@ -80,7 +80,6 @@ class ReleaseLicenseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in (
-                "scripts/packaging/build_zig_release_archive.sh",
                 "scripts/packaging/fixture_process.py",
                 "scripts/packaging/create_reproducible_tar.py",
                 "scripts/packaging/render_libantfly_pkgconfig.py",
@@ -121,7 +120,7 @@ class ReleaseLicenseTests(unittest.TestCase):
                 "    if built.returncode: raise RuntimeError(built.stdout + built.stderr)\n"
                 "inference = Path.cwd().name == 'inference'\n"
                 "library = 'lib/libantfly.dylib' if any(arg.startswith('-Dtarget=aarch64-macos') for arg in args) else 'lib/libantfly.so'\n"
-                "names = (() if '--build-file' in args else ('bin/antfly', 'bin/grepaf')) + (library, 'include/antfly.h')\n"
+                "names = (() if '--build-file' in args else ('bin/antfly',)) + (library, 'include/antfly.h')\n"
                 "if '-Dapple-providers=true' in args: names += ('lib/libantfly-apple.dylib',)\n"
                 "for name in names:\n"
                 "    path = prefix / name\n"
@@ -194,21 +193,21 @@ pub fn build(b: *std.Build) void {
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     False,
                 ),
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     False,
                 ),
                 (
                     "server",
                     "aarch64-linux-musl",
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     False,
                 ),
@@ -222,7 +221,7 @@ pub fn build(b: *std.Build) void {
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grepaf"],
+                    ["antfly", "libantfly"],
                     "LICENSE",
                     True,
                 ),
@@ -234,8 +233,10 @@ pub fn build(b: *std.Build) void {
                         [
                             "bash",
                             str(
-                                root / "scripts/packaging/build_zig_release_archive.sh"
+                                ROOT / "scripts/packaging/build_zig_release_archive.sh"
                             ),
+                            "--source-root",
+                            str(root),
                             "--product",
                             product,
                             "--version",
@@ -270,7 +271,8 @@ pub fn build(b: *std.Build) void {
                         [
                             arg
                             for arg in args
-                            if arg in ("libantfly", "antfly", "grepaf")
+                            if arg
+                            in ("libantfly", "antfly", "grep", "grepaf", "antfly-grep")
                         ],
                     )
                     self.assertIn(
@@ -299,9 +301,8 @@ pub fn build(b: *std.Build) void {
                         )
                     compiled_targets.add(target)
                     with tarfile.open(root / "out" / (product + ".tar.gz")) as archive:
-                        self.assertEqual(
-                            product == "server", "./grepaf" in archive.getnames()
-                        )
+                        self.assertNotIn("./grepaf", archive.getnames())
+                        self.assertNotIn("./antfly-grep", archive.getnames())
                         self.assertFalse(
                             any("stale-product" in name for name in archive.getnames())
                         )
