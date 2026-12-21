@@ -1686,6 +1686,11 @@ pub const IndexManager = struct {
     text_indexes: std.ArrayListUnmanaged(TextIndex),
     index_publication_reopen_required: std.atomic.Value(bool) = .init(false),
     text_merge_scheduler: TextMergeScheduler,
+    // Private rebuilds have no producer runtime. Leave room for the live
+    // owner's largest admitted publication when handing a generation over.
+    text_repair_segment_limit: usize = std.math.maxInt(usize),
+    test_repair_max_inputs: if (builtin.is_test) usize else void = if (builtin.is_test) std.math.maxInt(usize) else {},
+    test_repair_max_attempt: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     dense_indexes: std.ArrayListUnmanaged(DenseIndex),
     retired_lsm_owner_stats: std.ArrayListUnmanaged(LsmOwnerStats) = .empty,
     retired_lsm_owner_overflow_stats: [2]lsm_backend_mod.Backend.MaintenanceStats = .{ .{}, .{} },
@@ -4560,6 +4565,20 @@ pub const IndexManager = struct {
         if (self.source_payload_store) |source| {
             generation.source_snapshot = try source.snapshot(self.alloc);
             generation.opened.external_payloads = &generation.source_snapshot.?;
+            // The ANN key -> digest map is another immutable segment chain.
+            // Filter misses there as well as in the digest -> payload store.
+            // WAL-only successors already retain the admitted catalog. Do
+            // this last, before publication, since sharing transfers ownership
+            // of the arrays in opened. The writer's reference pins any old
+            // blocks while the new catalog checks physical identity.
+            const refs = &generation.opened;
+            if (refs.readers.len != 0 and refs.shared_catalog == null) {
+                const prior = self.acquireVectorBlockGeneration();
+                defer if (prior) |old| old.release();
+                refs.prepareSourceCatalogWithBase(if (prior) |old| &old.opened else null, true) catch |err| switch (err) {
+                    error.OutOfMemory => {}, // Optional. Exact lookup remains available.
+                };
+            }
         }
         return generation;
     }
@@ -7967,6 +7986,7 @@ pub const IndexManager = struct {
     pub const FullTextRebuildSlice = struct {
         rebuilt: u64,
         resume_key: ?[]u8 = null,
+        merge_progress: bool = false,
 
         pub fn deinit(self: *@This(), alloc: Allocator) void {
             if (self.resume_key) |key| alloc.free(key);
@@ -7990,11 +8010,12 @@ pub const IndexManager = struct {
             try entry.persistent.resetAllForRebuild();
             try rebuild_state.updateWithIo(self.checkpointIo(), "");
         }
-        const cursor = try self.backfillTextIndexFromReadTxn(store, read_txn, entry, resume_from, options.cancel_check, options.capacity_check, options.yield_check);
+        var lane = TextRepairMergeLane{ .manager = self, .entry = entry };
+        const cursor = try self.backfillTextIndexFromReadTxn(store, read_txn, &lane, resume_from, options);
         errdefer if (cursor) |key| self.alloc.free(key);
         try checkRepairCancelled(options.cancel_check);
         try entry.persistent.sync(true);
-        return .{ .rebuilt = entry.persistent.snapshot().liveDocCount(), .resume_key = cursor };
+        return .{ .rebuilt = entry.persistent.snapshot().liveDocCount(), .resume_key = cursor, .merge_progress = lane.progressed };
     }
 
     pub fn clearDenseHbcCaches(self: *IndexManager) void {
@@ -24226,12 +24247,14 @@ pub const IndexManager = struct {
         self: *IndexManager,
         store: *docstore_mod.DocStore,
         read_txn: *docstore_mod.DocStore.Txn,
-        entry: *TextIndex,
+        lane: *TextRepairMergeLane,
         resume_from: ?[]const u8,
-        cancel_check: ?types.RepairCancelCheck,
-        capacity_check: ?types.RepairCapacityCheck,
-        yield_check: ?types.RepairYieldCheck,
+        options: types.ArtifactRepairRunOptions,
     ) !?[]u8 {
+        const entry = lane.entry;
+        const cancel_check = options.cancel_check;
+        const capacity_check = options.capacity_check;
+        const yield_check = options.yield_check;
         self.beginTextBackfill(entry, resume_from == null);
         defer endTextBackfill(entry);
         const rebuild_state = self.rebuildState(.full_text, entry.rebuild_root_path, entry.config);
@@ -24333,6 +24356,12 @@ pub const IndexManager = struct {
         const backfill_doc_limit = limits.docs;
         const backfill_source_target_bytes = limits.bytes;
         const scan_budget_per_page = @max(backfill_doc_limit * 2, 256);
+        defer lane.discard();
+        if (resumable and !try lane.service(false, options)) {
+            // A slice may pay down a multi-segment page without moving
+            // the scan cursor. Report that progress separately.
+            return try self.alloc.dupe(u8, scan_lower_buf orelse return error.ResourceBudgetExceeded);
+        }
         var reached_end = false;
 
         while (!reached_end) {
@@ -24447,17 +24476,16 @@ pub const IndexManager = struct {
                     resumable,
                 );
             }
-            if (!reached_end) if (yield_check) |check| {
-                if (check.requested()) {
-                    try entry.persistent.sync(true);
-                    try entry.persistent.checkpointLsmWalAfterDurableBoundary();
-                    return try self.alloc.dupe(u8, scan_lower_buf.?);
-                }
-            };
+            const yielding = !reached_end and (if (yield_check) |check| check.requested() else false);
+            const paused = resumable and !try lane.service(reached_end or yielding, options);
+            if (yielding or (paused and !reached_end)) {
+                try entry.persistent.sync(true);
+                try entry.persistent.checkpointLsmWalAfterDurableBoundary();
+                return try self.alloc.dupe(u8, scan_lower_buf.?);
+            }
         }
 
-        // Cooperative builds leave merging to the normal bounded text merge
-        // scheduler instead of adding a whole-index compaction to their tail.
+        // Leave ordinary tier optimization to the live merge worker.
         if (flushed_batches > 0 and !resumable) try self.compactTextIndex(&entry.persistent, activeTextMergePolicy());
         if (!saw_visible_doc or flushed_batches > 0) try rebuild_state.clearWithIo(self.checkpointIo());
         if (flushed_batches > 0) try entry.persistent.checkpointLsmWalAfterDurableBoundary();
@@ -28860,6 +28888,232 @@ pub const IndexManager = struct {
         if (self.textIndexEntry(task.index_name)) |entry| entry.detachMergeDeletionState(task.deletion_state);
     }
 
+    // Only the build step runs concurrently. Planning, publication, cursor
+    // commits and scheduler bookkeeping stay on the private owner. Never
+    // transfer a pointer to an inline index beyond its repair slice.
+    const TextRepairMergeLane = struct {
+        manager: *IndexManager,
+        entry: *TextIndex,
+        task: ?TextMergeTask = null,
+        future: ?std.Io.Future(anyerror!TextMergeResult) = null,
+        handoff: bool = false,
+        progressed: bool = false,
+        done: std.atomic.Value(bool) = .init(false),
+        loaded_cap: bool = false,
+        cap: u32 = std.math.maxInt(u32),
+
+        const Outcome = enum { applied, narrowed, deferred };
+        const cap_key = persistent_mod.meta_repair_merge_width;
+        const optional_input_bytes = 8 * 1024 * 1024;
+
+        fn count(lane: *const TextRepairMergeLane) usize {
+            return lane.entry.persistent.snapshot().segments.len;
+        }
+
+        fn limit(lane: *const TextRepairMergeLane) usize {
+            const retained = lane.manager.text_repair_segment_limit;
+            // A low watermark of zero or one must not rewrite the growing
+            // corpus for every page. Allow one tier until final handoff.
+            return if (lane.handoff) retained else @max(retained, activeTextMergePolicy().max_segments_per_tier);
+        }
+
+        fn required(lane: *const TextRepairMergeLane) bool {
+            return lane.count() > lane.limit();
+        }
+
+        fn loadCap(lane: *TextRepairMergeLane) !void {
+            if (lane.loaded_cap) return;
+            const alloc = lane.manager.alloc;
+            if (try lane.entry.persistent.readGenerationMetadataAlloc(alloc, cap_key)) |bytes| {
+                defer alloc.free(bytes);
+                if (bytes.len == 4) {
+                    const width = std.mem.readInt(u32, bytes[0..4], .little);
+                    if (width >= 2) lane.cap = width;
+                }
+            }
+            lane.loaded_cap = true;
+        }
+
+        fn narrow(lane: *TextRepairMergeLane, width: usize) !Outcome {
+            if (width <= 2) return .deferred;
+            // A memory-denied plan must not return at its original width
+            // when a deadline closes the candidate before the next attempt.
+            const next: u32 = @intCast(@max(2, width / 2));
+            if (next >= lane.cap) return .deferred;
+            var bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &bytes, next, .little);
+            try lane.entry.persistent.writeGenerationMetadata(cap_key, &bytes);
+            try lane.entry.persistent.sync(true);
+            lane.cap = next;
+            return .narrowed;
+        }
+
+        fn optionalAllowed(lane: *const TextRepairMergeLane) bool {
+            if (lane.manager.resource_manager) |resources| {
+                if (resources.maintenancePressure() != .idle) return false;
+            }
+            return !lane.manager.shouldDeferTextMergeForResourcePressure();
+        }
+
+        fn plan(lane: *TextRepairMergeLane) !?TextMergeTask {
+            const manager = lane.manager;
+            const entry = lane.entry;
+            if (lane.count() < 2) return null;
+            const mandatory = lane.required();
+            var policy = activeTextMergePolicy();
+            if (!mandatory) {
+                if (lane.count() <= policy.max_segments_per_tier or !lane.optionalAllowed()) return null;
+                // Compare actual input bytes and skew instead of treating a
+                // small growing output as equal to each new page. A normal
+                // build must not force a large rewrite for optional work.
+                policy.max_segment_size = @min(policy.max_segment_size, optional_input_bytes);
+                policy.floor_segment_size = 1;
+            } else {
+                policy.max_segments_per_tier = @intCast(@min(policy.max_segments_per_tier, lane.limit()));
+            }
+            try lane.loadCap();
+            policy.max_merge_at_once = @min(policy.max_merge_at_once, lane.cap);
+            const snap = entry.persistent.acquireSnapshot();
+            defer snap.release();
+            const planned = (try text_index_maintenance.planPolicyMergeAlloc(manager.alloc, snap, policy)) orelse blk: {
+                if (!mandatory) return null;
+                // A skewed pair is preferable to stalling activation forever.
+                break :blk try text_index_maintenance.planForceCompactAlloc(manager.alloc, snap, 2);
+            };
+            defer manager.alloc.free(planned);
+            if (planned.len < 2) return null;
+            return try manager.admitTextMergePlan(entry, snap, planned, if (mandatory) .required_repair else .tiered);
+        }
+
+        fn build(lane: *TextRepairMergeLane) anyerror!TextMergeResult {
+            defer lane.done.store(true, .release);
+            if (builtin.is_test) {
+                const width = lane.task.?.merge_indices.len;
+                lane.manager.test_repair_max_attempt = @max(lane.manager.test_repair_max_attempt, width);
+                if (width > lane.manager.test_repair_max_inputs) return error.ResourceBudgetExceeded;
+            }
+            return executeTextMergeTask(lane.manager.alloc, &lane.task.?);
+        }
+
+        fn start(lane: *TextRepairMergeLane) !bool {
+            std.debug.assert(lane.task == null);
+            lane.task = (lane.plan() catch |err| {
+                if (err != error.ResourceBudgetExceeded and err != error.PersistentDescriptorAdmissionExhausted and !isTextMergeContention(err)) return err;
+                lane.manager.text_merge_scheduler.deferred_for_pressure += 1;
+                return false;
+            }) orelse return false;
+            lane.done.store(false, .release);
+            // Mandatory work must complete before the owner can advance.
+            // Don't spend an executor slot just to await it immediately.
+            if (lane.required()) return true;
+            if (comptime builtin.os.tag != .freestanding) {
+                if (lane.manager.io) |io| {
+                    lane.future = io.concurrent(build, .{lane}) catch null;
+                }
+            }
+            if (lane.future == null) {
+                lane.discard();
+                return false;
+            }
+            return true;
+        }
+
+        fn discard(lane: *TextRepairMergeLane) void {
+            const task = if (lane.task) |*active| active else return;
+            if (lane.future) |*future| {
+                if (future.await(lane.manager.io.?)) |built| {
+                    var result = built;
+                    result.deinit(lane.manager.alloc);
+                } else |_| {}
+                lane.future = null;
+            }
+            lane.manager.cancelTextMergeTask(task);
+            task.deinit(lane.manager.alloc);
+            lane.task = null;
+        }
+
+        fn failed(lane: *TextRepairMergeLane, err: anyerror) !Outcome {
+            const task = &lane.task.?;
+            lane.manager.cancelTextMergeTask(task);
+            if (err == error.ResourceBudgetExceeded) return lane.narrow(task.merge_indices.len);
+            if (err == error.PersistentDescriptorAdmissionExhausted or isTextMergeContention(err)) return .deferred;
+            return err;
+        }
+
+        fn finish(lane: *TextRepairMergeLane) !Outcome {
+            const task = &lane.task.?;
+            const manager = lane.manager;
+            defer {
+                task.deinit(manager.alloc);
+                lane.task = null;
+            }
+            const work = if (lane.future) |*future| future.await(manager.io.?) else lane.build();
+            lane.future = null;
+            var result = work catch |err| return lane.failed(err);
+            defer result.deinit(manager.alloc);
+            const before = lane.count();
+            while (true) {
+                const applied = manager.finishTextMergeTask(task, &result) catch |err| {
+                    if (err != error.TextMergePublicationLookupRequired) return lane.failed(err);
+                    prepareTextMergeTaskPublicationLookup(task, &result) catch |lookup_err| return lane.failed(lookup_err);
+                    continue;
+                };
+                return if (applied and lane.count() < before) .applied else .deferred;
+            }
+        }
+
+        // False pauses scan admission at the last durable page. When the
+        // required merge cannot advance, adding another page would grow the
+        // backlog without bound. Optional work never stalls a producer.
+        fn service(lane: *TextRepairMergeLane, closing: bool, options: types.ArtifactRepairRunOptions) !bool {
+            if (lane.task != null) {
+                if (!closing and !lane.required() and !lane.done.load(.acquire)) return true;
+                try checkRepairCancelled(options.cancel_check);
+                const outcome = try lane.finish();
+                if (outcome != .applied) return !lane.required();
+            }
+            if (closing) return true;
+            if (lane.required()) return lane.drainRequired(options);
+            if (lane.count() <= activeTextMergePolicy().max_segments_per_tier or !lane.optionalAllowed()) return true;
+            try checkRepairCancelled(options.cancel_check);
+            if (options.capacity_check) |check| try check.boundary();
+            _ = try lane.start();
+            return true;
+        }
+
+        // A page or replay window can split at several build-memory
+        // boundaries. One successful pair merge need not cover that debt.
+        fn drainRequired(lane: *TextRepairMergeLane, options: types.ArtifactRepairRunOptions) !bool {
+            while (lane.required()) {
+                try checkRepairCancelled(options.cancel_check);
+                if (options.capacity_check) |admission| try admission.boundary();
+                if (!try lane.start()) return false;
+                if (try lane.finish() == .deferred) return false;
+                lane.progressed = true;
+                // Once handoff is ready, continue to the separately bounded
+                // activation fence. Yielding here could let each new replay
+                // window recreate the same debt before activation.
+                if (lane.handoff and !lane.required()) break;
+                if (options.yield_check) |check| if (check.requested()) return false;
+            }
+            return true;
+        }
+    };
+
+    pub const TextRepairHandoff = enum { ready, progressed, deferred };
+
+    /// Drain only outside the serving barrier. A reduced
+    /// width is durable progress even if the segment count has not moved yet.
+    pub fn drainTextRepairSegments(self: *IndexManager, name: []const u8, options: types.ArtifactRepairRunOptions, phase: enum { replay, handoff }) !TextRepairHandoff {
+        const entry = self.textIndexEntry(name) orelse return error.IndexNotFound;
+        var lane = TextRepairMergeLane{ .manager = self, .entry = entry, .handoff = phase == .handoff };
+        defer lane.discard();
+        const ready = try lane.drainRequired(options);
+        if (lane.progressed) try entry.persistent.sync(true);
+        if (ready) return .ready;
+        return if (lane.progressed) .progressed else .deferred;
+    }
+
     fn beginTextMergeTaskForEntry(self: *IndexManager, entry: *TextIndex) !?TextMergeTask {
         return self.beginTextMergeTaskForEntryWithPressure(entry, 0, false);
     }
@@ -28986,6 +29240,22 @@ pub const IndexManager = struct {
         if (planned.len < 2) return null;
         if (level0_plan == null) write_stage_profile.count(.merge_plan_tiered, planned.len);
 
+        return try self.admitTextMergePlan(entry, snap, planned, .tiered);
+    }
+
+    fn smallestRepairPair(snap: *const index_mod.IndexSnapshot) [2]usize {
+        const segments = snap.segments;
+        var pair: [2]usize = .{ 0, 1 };
+        if (segments[0].data.len() > segments[1].data.len()) std.mem.swap(usize, &pair[0], &pair[1]);
+        for (2..segments.len) |i| {
+            if (segments[i].data.len() >= segments[pair[1]].data.len()) continue;
+            pair[1] = i;
+            if (segments[i].data.len() < segments[pair[0]].data.len()) std.mem.swap(usize, &pair[0], &pair[1]);
+        }
+        return pair;
+    }
+
+    fn admitTextMergePlan(self: *IndexManager, entry: *TextIndex, snap: *index_mod.IndexSnapshot, planned: []const usize, mode: enum { tiered, required_repair }) !TextMergeTask {
         // The tier policy optimizes write amplification by selecting a wider
         // group, but that group may exceed the merge-buffer slice even though
         // a smaller merge can make forward progress. Adapt admission down to
@@ -29002,6 +29272,12 @@ pub const IndexManager = struct {
         var admitted_len = @min(planned.len, @as(usize, entry.merge_segment_cap.load(.acquire)));
         if (admitted_len < 2) admitted_len = @min(planned.len, 2);
         var task = while (true) {
+            // Tier skew and deletion scoring can skip the smallest input.
+            // At minimum width a private owner has no narrower retry left.
+            if (admitted_len == 2 and mode == .required_repair) {
+                const pair = smallestRepairPair(snap);
+                break try self.copyTextMergeTask(entry.config.name, &entry.persistent, snap, &pair);
+            }
             break self.copyTextMergeTask(entry.config.name, &entry.persistent, snap, planned[0..admitted_len]) catch |err| switch (err) {
                 error.ResourceBudgetExceeded => {
                     if (admitted_len == 2) return err;
@@ -54874,6 +55150,106 @@ test "text backfill can retry either cursor allocation failure without losing pr
     }
 }
 
+test "text backfill isolates merge work under query pressure and joins before retirement" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    const name = "private";
+    try manager.addAllNoBackfill(&store, &.{.{ .name = name, .kind = .full_text, .config_json = "{}" }});
+    // Make one input too small for a balanced pair with any of its peers.
+    var payload: [32 * 1024]u8 = undefined;
+    const prefix = "{\"body\":\"";
+    @memcpy(payload[0..prefix.len], prefix);
+    @memcpy(payload[payload.len - 2 ..], "\"}");
+    const body = payload[prefix.len .. payload.len - 2];
+    var random = std.Random.DefaultPrng.init(42);
+    random.random().bytes(body);
+    for (body, 0..) |*ch, i| ch.* = if (i % 8 == 7) ' ' else 'a' + ch.* % 26;
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+        _ = try manager.indexTextKernelDocuments(name, &.{.{
+            .id = id,
+            .stored_data = if (i == 0) "{}" else &payload,
+            .text_fields = &.{.{ .field_name = "body", .text = if (i == 0) "original" else body }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    const entry = manager.textIndexEntry(name).?;
+    manager.beginTextBackfill(entry, true);
+    defer IndexManager.endTextBackfill(entry);
+    var lane = IndexManager.TextRepairMergeLane{ .manager = &manager, .entry = entry };
+    defer lane.discard();
+    const resources = manager.resource_manager.?;
+    try std.testing.expectEqual(@as(usize, 14), lane.count());
+    {
+        resources.beginForegroundQuery();
+        defer resources.finishForegroundQuery();
+        try std.testing.expect(!try lane.start());
+        try std.testing.expect(lane.task == null);
+    }
+    resources.foreground_query_quiet_until_ns.store(0, .release);
+    try std.testing.expect(try lane.start());
+    try std.testing.expect(lane.future != null);
+    // Commit an empty page while a merge owns the old segment snapshot.
+    var page = persistent_mod.PersistentIndex.RebuildPage{ .index = &entry.persistent, .cursor = "end" };
+    defer page.deinit();
+    try page.begin();
+    try page.commit();
+    lane.discard();
+    try std.testing.expectEqual(@as(u64, 0), manager.textMergeStats().in_flight_merges);
+    try std.testing.expectEqual(@as(usize, 14), lane.count());
+    const cursor = (try entry.persistent.rebuildCursorAlloc(alloc)).?;
+    defer alloc.free(cursor);
+    try std.testing.expectEqualStrings("end", cursor);
+    manager.text_repair_segment_limit = 10;
+    // Even the minimum width can be denied. Stop taking pages, release
+    // all reservations, and resume when the same pair fits.
+    lane.cap = 2;
+    manager.test_repair_max_inputs = 1;
+    try std.testing.expect(!try lane.service(false, .{}));
+    try std.testing.expect(!lane.progressed);
+    try std.testing.expectEqual(@as(u64, 0), manager.textMergeStats().in_flight_merges);
+    try std.testing.expectEqual(@as(usize, 14), lane.count());
+    manager.test_repair_max_inputs = 2;
+    resources.beginForegroundQuery();
+    defer resources.finishForegroundQuery();
+    try std.testing.expect(try lane.start());
+    const task = &lane.task.?;
+    const segments = task.snapshot.segments;
+    try std.testing.expect(segments[task.merge_indices[0]].data.len() * 4 < segments[task.merge_indices[1]].data.len());
+    try std.testing.expect(try lane.finish() == .applied);
+    try std.testing.expectEqual(@as(usize, 13), lane.count());
+
+    // A split page can leave several segments above the scan limit. A
+    // deadline should pause after one pair. On resume, drain both remaining
+    // pairs before allowing another page, even under foreground pressure.
+    var token: u8 = 0;
+    try std.testing.expect(!try lane.service(false, .{ .yield_check = .{ .ptr = &token, .is_requested = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    }.requested } }));
+    try std.testing.expect(lane.progressed);
+    try std.testing.expectEqual(@as(usize, 12), lane.count());
+    try std.testing.expect(try lane.service(false, .{}));
+    try std.testing.expectEqual(@as(usize, 10), lane.count());
+    try std.testing.expectEqual(@as(u64, 14), entry.persistent.snapshot().liveDocCount());
+}
+
 test "text backfill isolates merge admission and preserves unrelated in-flight work" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -57587,6 +57963,15 @@ test "ANN base publication serves exact source references before source consolid
     const published = manager.acquireVectorBlockGeneration().?;
     defer published.release();
     try std.testing.expectEqual(@as(?u64, 1), IndexManager.denseVectorArtifactCoverageCount(&published.opened, entry));
+    const catalog = published.opened.shared_catalog orelse return error.MissingReferenceCatalog;
+    const membership = catalog.membership orelse return error.MissingReferenceMembership;
+    const hash = vector_block_mod.keyHash(key);
+    const shard: usize = @intCast(hash & (published.opened.store.manifest.?.shard_count - 1));
+    const slot = published.opened.reader_order[published.opened.shard_offsets[shard]];
+    try std.testing.expect(membership.mayContain(slot, hash));
+    var successor = try published.opened.clone(alloc);
+    defer successor.deinit();
+    try std.testing.expect(successor.shared_catalog == catalog);
     const first = try published.opened.get(key, 1, 1);
     var scratch: [3]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &vector, try first.vector.decodeExactInto(&scratch));

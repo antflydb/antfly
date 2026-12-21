@@ -9469,7 +9469,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const large_table_recovery_tests = b.addTest(.{
         .name = "large-table-recovery-tests",
         .root_module = db_test_mod,
-        .filters = &.{ "db ordered artifact inventory producer", "ordered artifact inventory producer definition", "ordered artifact inventory producer template", "ordered artifact inventory completion", "producer scheduler coverage", "text backfill isolates merge", "force text compaction supersedes", "text merge task carries concurrent deletes" },
+        .filters = &.{ "db ordered artifact inventory producer", "ordered artifact inventory producer definition", "ordered artifact inventory producer template", "ordered artifact inventory completion", "producer scheduler coverage", "text backfill retains separate scan", "text backfill can retry either cursor", "text backfill isolates merge", "force text compaction supersedes", "text merge task carries concurrent deletes" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-large-table-recovery-test", "Verify productive coverage cadence and index-scoped backfill merge admission").dependOn(&addCuratedTestRunArtifact(b, large_table_recovery_tests, large_table_recovery_tests.filters).step);
@@ -10168,7 +10168,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.benchmark_device_io.",
             "storage.benchmark_payload_aliases.",
             "storage.dense_perf_experiments.",
+            "storage.posting_checkpoint_pause.",
             "storage.posting_refresh_progress.",
+            "storage.posting_rewrite_window.",
             "storage.primary_ranges_bench.",
             "storage.projection_ranges.",
             "storage.refinement_blocks_bench.",

@@ -943,6 +943,7 @@ pub const PreparedMergeSegment = struct {
 
 /// Meta keys in persistent storage.
 const meta_committed_lsn = "committed_lsn";
+pub const meta_repair_merge_width = "text_repair_merge_width_v1";
 const meta_rebuild_cursor = "rebuild_snapshot_cursor";
 const meta_next_seg_id = "next_seg_id";
 /// Segment ids a native catalog index reserves at the tip per commit.
@@ -1256,6 +1257,14 @@ pub const PersistentIndex = struct {
             else
                 null;
             defer if (publication) |*prepared| prepared.abort();
+            // A prepared publication already owns the writer mutex. A
+            // cursor-only page must also sample the counter under that mutex
+            // because an overlapping merge may reserve an output segment ID.
+            const next_segment_id = if (publication != null) index.writer.next_segment_id else blk: {
+                index.writer.lockMutex();
+                defer index.writer.mu.unlock();
+                break :blk index.writer.next_segment_id;
+            };
             var resolution = VersionResolution.init(index);
             defer resolution.deinit();
             for (self.segments.items) |segment| {
@@ -1267,7 +1276,7 @@ pub const PersistentIndex = struct {
             }
             var counter_floor: SegmentCounterFloor = .{ .floor = 0 };
             defer counter_floor.deinit();
-            try index.saveSegmentCounterFloor(&txn, &counter_floor, index.writer.next_segment_id);
+            try index.saveSegmentCounterFloor(&txn, &counter_floor, next_segment_id);
             try txn.put(.meta, meta_rebuild_cursor, self.cursor);
             if (index.resolvesAtTip()) try resolution.stage(&txn);
             try txn.commit();
@@ -2282,6 +2291,10 @@ pub const PersistentIndex = struct {
         defer counter_floor.deinit();
         try self.saveSegmentCounterFloor(&txn, &counter_floor, replacement_writer.next_segment_id);
         txn.delete(.meta, meta_rebuild_cursor) catch |err| switch (err) {
+            error.NotFound => {},
+            else => return err,
+        };
+        txn.delete(.meta, meta_repair_merge_width) catch |err| switch (err) {
             error.NotFound => {},
             else => return err,
         };

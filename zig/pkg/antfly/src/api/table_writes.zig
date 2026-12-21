@@ -22394,7 +22394,12 @@ pub const ProvisionedTableWriteSource = struct {
             return;
         };
         if (self.local_write_source) |source_override| {
-            if ((try source_override.batchGroupLocal(alloc, group.group_id, table_name, groupBatchRequest(group, req))) == null) return error.TableNotFound;
+            const local_req = groupBatchRequest(group, req);
+            const applied = if (self.documentBatchAdmission(group, local_req))
+                try source_override.foregroundDocumentBatch(alloc, group.group_id, table_name, local_req, cancellation)
+            else
+                try source_override.batchGroupLocal(alloc, group.group_id, table_name, local_req);
+            if (applied == null) return error.TableNotFound;
             return;
         }
         if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
@@ -22623,11 +22628,22 @@ pub const ProvisionedTableWriteSource = struct {
     fn documentBatchAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch, req: db_mod.types.BatchRequest) bool {
         const local_route = group.route_fence != null and group.route_fence.?.route.execution == .native_local;
         if ((!local_route and self.replicated_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
-            req.writes.len == 0 or req.sync_level != .write) return false;
+            !isPlainDocumentBatch(req)) return false;
+        const owner = (if (local_route) self.groupLocalWriteSource() else self.local_write_source) orelse return false;
+        if (!owner.shares_group_owner_with_reads) return false;
+        return if (owner.vtable.concurrent_document_batches) |check| check(owner.ptr) else false;
+    }
+
+    pub fn isPlainDocumentBatch(req: db_mod.types.BatchRequest) bool {
+        if (req.writes.len == 0 or req.sync_level != .write) return false;
         // Only the ordinary public write shape can overlap. New private
         // controls automatically fall back to serialized operation admission.
+        // Single-group HTTP commits set reject_graph_transform_projections
+        // even for plain inserts. Preserve it on the request. Any actual
+        // transforms, graph operations or other controls still disqualify it.
         inline for (comptime std.meta.fieldNames(db_mod.types.BatchRequest)) |name| {
             if (comptime !std.mem.eql(u8, name, "writes") and !std.mem.eql(u8, name, "timestamp_ns") and
+                !std.mem.eql(u8, name, "reject_graph_transform_projections") and
                 !std.mem.eql(u8, name, "sync_level") and !std.mem.eql(u8, name, "row_policy_database") and
                 !std.mem.eql(u8, name, "row_policy_principal_proof") and !std.mem.eql(u8, name, "row_policy_admitted_at_seconds"))
             {
@@ -22639,9 +22655,7 @@ pub const ProvisionedTableWriteSource = struct {
                 }
             }
         }
-        const owner = (if (local_route) self.groupLocalWriteSource() else self.local_write_source) orelse return false;
-        if (!owner.shares_group_owner_with_reads) return false;
-        return if (owner.vtable.concurrent_document_batches) |check| check(owner.ptr) else false;
+        return true;
     }
 
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
@@ -34927,6 +34941,13 @@ test "cold serving document batch acknowledges during startup preparation" {
             f.acknowledged = true;
             return {};
         }
+        fn applyForeground(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !?void {
+            try std.testing.expect(cancellation.ptr != null);
+            try std.testing.expectEqualStrings("tenant-db", request.row_policy_database);
+            try std.testing.expectEqualStrings("signed-principal", request.row_policy_principal_proof);
+            try std.testing.expectEqual(@as(i64, 1234), request.row_policy_admitted_at_seconds);
+            return local(ptr, alloc, group, table, request);
+        }
         fn detectBlocked(ptr: *const anyopaque) !void {
             const calls: *usize = @ptrCast(@alignCast(@constCast(ptr)));
             calls.* += 1;
@@ -34939,6 +34960,14 @@ test "cold serving document batch acknowledges during startup preparation" {
             var foreground: GroupBatch = .{ .group_id = group };
             defer foreground.deinit(a);
             try foreground.writes.append(a, .{ .key = "last-ack", .value = "{}" });
+            var admitted: db_mod.types.BatchRequest = .{
+                .writes = foreground.writes.items,
+                .sync_level = .write,
+                .reject_graph_transform_projections = true,
+                .row_policy_database = "tenant-db",
+                .row_policy_principal_proof = "signed-principal",
+                .row_policy_admitted_at_seconds = 1234,
+            };
             const publication = options.startup_publication orelse return error.MissingGroupPublicationFence;
             const cold_open = publication.cold_open orelse return error.MissingColdOpenFence;
             {
@@ -34946,12 +34975,13 @@ test "cold serving document batch acknowledges during startup preparation" {
                 defer cold_open.end(publication.ptr);
                 try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
                 var open_checks: usize = 0;
-                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
+                try f.source.applyProvisionedGroupBatch(a, table, foreground, admitted, .{ .ptr = &open_checks, .check_fn = detectBlocked });
                 try std.testing.expect(f.acknowledged);
             }
             f.acknowledged = false;
+            admitted.reject_graph_transform_projections = false;
             var checks: usize = 0;
-            try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &checks, .check_fn = detectBlocked });
+            try f.source.applyProvisionedGroupBatch(a, table, foreground, admitted, .{ .ptr = &checks, .check_fn = detectBlocked });
             try std.testing.expect(f.acknowledged);
             try std.testing.expect(publication.try_begin(publication.ptr));
             try std.testing.expect(!f.source.tryBeginDocumentBatch(table, group));
@@ -34963,7 +34993,7 @@ test "cold serving document batch acknowledges during startup preparation" {
     var f = Fixture{ .source = &source };
     source.local_write_source = .{ .ptr = &f, .shares_group_owner_with_reads = true, .stages_startup_reconciliation = true, .vtable = &.{
         .batch = Fixture.batch,
-        .batch_group_local = Fixture.local,
+        .foreground_document_batch = Fixture.applyForeground,
         .concurrent_document_batches = Fixture.supports,
         .reconcile_table_group_local_observed = Fixture.observe,
     } };
