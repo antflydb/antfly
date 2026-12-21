@@ -1498,6 +1498,30 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+The December 21 stripped Debug [public matrix](../../e2e/antfly/replication_matrix.py)
+at `21bcb8676e` passed 233 of 234 cases on macOS arm64. Across 249 routes,
+241 succeeded on both engines and eight returned the expected rejections.
+The matrix failed because opening the third SQL connection timed out on
+QuePaxa during the [cold-majority lock scenario](../../e2e/antfly/test_sql_population.py).
+An instrumented repeat also exposed a connection revision conflict. Neither
+failure established that the server could safely replay the request.
+
+The same scenario passed on both engines at `375a370410` with the original
+ten-second connection timeout. The slowest of three connection creations
+took 256 ms on Raft and 414 ms on QuePaxa. The binary SHA-256 was
+`c08cbd0227e25dafea63588afd918348593adec7749bf6dbe84a79b6c622862f`.
+This focused run does not establish the cause of the original timeout.
+
+* SQL admission rechecks an idle source after a racing renewal. A pending
+  or completed renewal must account for the revision change and preserve
+  the owner's identity and command sequence. Both interleavings admitted
+  exactly one command in the [producer suite](../../pkg/antfly/src/api/sql/testing/command_producer_test.zig)
+  (65 passed).
+* SQL upkeep and [legacy transaction recovery](../../pkg/antfly/src/api/transactions.zig)
+  resume interrupted scans after the last visited key. Queued work requires
+  a fresh ownership check and recovery candidates are rechecked before
+  index publication. The transaction test groups passed 90 and 154 cases.
+
 On December 21, 2026, the stripped Debug server on macOS arm64
 (`ffc3b6353486e8f3bd7fbf2821d772e23699d2cb1137559d9cba041740febb6e`)
 passed the following focused checks after the routing change in `4ef98c87a6`.

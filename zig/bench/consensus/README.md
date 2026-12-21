@@ -731,6 +731,43 @@ offline voter. The totals exclude process logs and symlinks. They measure
 retained files at that cut. Use the sampled disk counters below for live
 traffic. Filesystem allocation and time spent in fsync need separate measurements.
 
+#### Peer admission follow-up on macOS arm64, December 21
+
+All [16 trials](results/hosted-paired-failover-2026-12-21-admission-macos-arm64.jsonl)
+completed on stripped ReleaseFast build `21bcb8676e`, SHA-256
+`07d8356056ac28e046fbf17426bfefe43b2bb6a3e1b08ab7c74a63df4b060c54`.
+This build includes the peer admission fix and predates the SQL upkeep
+changes. Both engines passed rolling restarts from the routing build below.
+
+Each cell gives round 1 / round 2. Raft ran first in round 1 and QuePaxa
+first in round 2. Data failure rates count acknowledged writes. Other rates
+count mixed operations. The driver verified cold-majority recovery, including
+all 400 increments on the shared key in each contention trial. CPU, peak RSS
+and disk writes are sampled across voters. Concurrent Zig and Antfly jobs
+averaged 5.1 cores on this shared 14-core host.
+
+| Workload | Engine | Ops/s | Write p99 (ms) | Strong read p99 (ms) | CPU (s) | Peak RSS (MiB) | Disk writes (MiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Independent | Raft | 454 / 438 | 97 / 101 | 70 / 81 | 8.9 / 8.8 | 871 / 1515 | 85 / 83 |
+| Independent | QuePaxa | 522 / 404 | 91 / 99 | 83 / 105 | 6.7 / 8.5 | 2579 / 1319 | 46 / 50 |
+| Shared key | Raft | 467 / 389 | 107 / 119 | 83 / 98 | 8.6 / 10.1 | 788 / 817 | 86 / 89 |
+| Shared key | QuePaxa | 232 / 250 | 226 / 171 | 89 / 85 | 12.8 / 13.5 | 1208 / 1470 | 136 / 137 |
+| Metadata failure | Raft | 131 / 144 | 4403 / 179 | 4451 / 3414 | 8.4 / 9.8 | 846 / 617 | 82 / 82 |
+| Metadata failure | QuePaxa | 674 / 605 | 75 / 58 | 58 / 66 | 5.1 / 6.1 | 1966 / 2022 | 40 / 42 |
+| Data failure | Raft | 62 / 56 | 1084 / 708 | 4530 / 4584 | 14.6 / 16.0 | 1459 / 654 | 66 / 66 |
+| Data failure | QuePaxa | 234 / 204 | 83 / 154 | 66 / 69 | 5.5 / 6.0 | 1203 / 921 | 29 / 34 |
+
+| Interruption (ms) | Raft | QuePaxa |
+|---|---:|---:|
+| Metadata loss to first new catalog commit | 4383 / 3476 | 30 / 52 |
+| Data loss to first new write acknowledgment | 4552 / 4543 | 25 / 18 |
+| Longest gap between write acknowledgments during data loss | 4552 / 4543 | 73 / 37 |
+
+Independent throughput changed rank between rounds. With 16 writers on
+one key, QuePaxa delivered 36–50% fewer operations per second and used
+more CPU and disk writes in both rounds. Both failure workloads resumed
+sooner on QuePaxa. The shared host limits attribution of these differences.
+
 #### Routing snapshot follow-up on macOS arm64, December 21
 
 The stripped ReleaseFast executable includes the write admission change
