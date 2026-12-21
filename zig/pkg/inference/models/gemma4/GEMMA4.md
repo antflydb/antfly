@@ -265,13 +265,21 @@ path instead of silently losing MTP eligibility.
 
 ## Prompt lookup
 
-On native CPU and CUDA, Gemma 4 keeps ordinary decoding when
-[prompt lookup](../../CUDA.md#prompt-lookup-decoding) is requested.
-Multi-row verification changed greedy output on prose on both backends.
-See the [parity regressions](../../CUDA.md#gemma-4-parity-regressions)
-for reproduction steps. Timing JSON reports `target_verification_unavailable`
-for eligible greedy requests on these layouts. The guard leaves MTP
-eligibility unchanged. Metal still requires separate verification testing.
+Dense E2B and E4B support [prompt lookup](../../CUDA.md#prompt-lookup-decoding)
+on native CPU and CUDA. Dense 12B supports it on CUDA. Use eager greedy
+text generation with F16 paged KV. On native CPU, pass
+`--cache-dtype f16` to `generate`. The CPU default is F32, so native CPU
+chat keeps ordinary decoding. On CUDA, set
+`ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY=off` and keep device token
+handoff enabled. Other Gemma 4 layouts, including A4B, and Metal remain
+outside this route. MTP eligibility is independent.
+
+Multi-query verification changed greedy output on prose. Gemma 4 now
+runs the ordinary one-token decoder for each proposed input and groups
+the target choices for verification. This still incurs a decoder step
+per input, including rejected proposals. See the
+[parity regressions](../../CUDA.md#gemma-4-parity-regressions) for the
+hardware checks and reproduction commands.
 
 ## Chat REPL
 

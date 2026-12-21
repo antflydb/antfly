@@ -538,7 +538,7 @@ pub const NativeDecodeState = struct {
         }
     }
 
-    fn kvPageSizeTokens(self: *const NativeDecodeState) ?usize {
+    pub fn kvPageSizeTokens(self: *const NativeDecodeState) ?usize {
         const manager = self.kv_manager orelse return null;
         const pool_id = self.pool_id orelse return null;
         const pool = manager.getPool(pool_id) orelse return null;

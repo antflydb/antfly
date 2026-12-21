@@ -2216,7 +2216,7 @@ test "prompt lookup admission covers index and verification even with a one-row 
     try std.testing.expectEqualDeep(base, try component.estimate(32, 32, 1));
 }
 
-test "prompt lookup force declines divergent Gemma layouts before reserving verification rows" {
+test "prompt lookup force declines incomplete Gemma layouts before reserving verification rows" {
     const models = [_]gpt_mod.Config{
         .{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35, .num_kv_shared_layers = 20 },
         .{ .family = .gemma, .hidden_size = 2560, .num_hidden_layers = 42, .num_kv_shared_layers = 18, .num_attention_heads = 8, .num_key_value_heads = 2, .attention_head_dim = 256, .global_head_dim = 512 },
@@ -5480,6 +5480,12 @@ pub const NativeGenerationPipeline = struct {
 
     fn promptLookupFallback(self: *const NativeGenerationPipeline, config: GenerationConfig, state: *const NativeDecodeState, max_seq: usize, media: bool, checkpoint: bool) ?[]const u8 {
         if (promptLookupConfigFallback(self.cb.kind(), self.gpt_config, config, media)) |reason| return reason;
+        if (decoder_routes.promptLookupVerification(self.cb.kind(), self.gpt_config) == .decode_rows) {
+            if (self.kv_dtype != .f16) return "unsupported_cache";
+            if (self.cb.kind() == .cuda and (self.cb.vtable.readTokenIds == null or
+                !decoder_forward.deviceTokenHandoffEnabled() or decoder_forward.gatedTokenTensorEnabled()))
+                return "target_verification_unavailable";
+        }
         // Preserve the ordinary request's numerical route even on a miss.
         // CUDA graph replay can choose a different greedy token than eager
         // execution, and the graph cannot verify multiple pending rows.
@@ -5501,11 +5507,32 @@ pub const NativeGenerationPipeline = struct {
         bonus: bool = false,
     };
 
+    // CUDA can partition split attention by physical KV capacity. Rollback
+    // restores the logical length but leaves that allocation enlarged. Keep
+    // all draft rows on the page containing the first new token so a rejected
+    // suffix cannot grow the allocation ahead of the ordinary decode path.
+    fn lookupPageLimit(start: usize, page: usize, requested: usize) !usize {
+        if (page == 0) return error.InvalidPagedKvState;
+        return @min(requested, page - start % page);
+    }
+
+    test "prompt lookup CUDA decode rows cannot grow KV past the first new token's page" {
+        try std.testing.expectEqual(@as(usize, 1), try lookupPageLimit(63, 16, 8));
+        try std.testing.expectEqual(@as(usize, 8), try lookupPageLimit(64, 16, 8));
+        try std.testing.expectEqual(@as(usize, 3), try lookupPageLimit(125, 16, 4));
+        try std.testing.expectEqual(@as(usize, 2), try lookupPageLimit(125, 16, 2));
+        try std.testing.expectError(error.InvalidPagedKvState, lookupPageLimit(64, 0, 8));
+    }
+
     fn lookupRound(self: *NativeGenerationPipeline, index: *lookup.Index, probe: *lookup.Probe, stats: *SpeculativeDecodeStats, tokens: []i64, start: usize, state: *NativeDecodeState, config: GenerationConfig, remaining: usize) !VerifiedSuffix {
         const automatic = config.speculation_policy == .auto;
         // tokens.len is the request's admitted context extent. The final
         // matched input may occupy its last row, in which case there is no bonus.
-        const limit = @min(config.speculative_k, remaining, tokens.len - start, decoder_routes.promptLookupLimit(self.cb.kind()));
+        const requested = @min(config.speculative_k, remaining, tokens.len - start, decoder_routes.promptLookupLimit(self.cb.kind()));
+        const limit = if (self.cb.kind() == .cuda and decoder_routes.promptLookupVerification(.cuda, self.gpt_config) == .decode_rows)
+            try lookupPageLimit(start, state.kvPageSizeTokens() orelse return error.InvalidPagedKvState, requested)
+        else
+            requested;
         const before = platform.time.monotonicNs();
         const proposal = index.propose(tokens[0..start], limit, if (automatic) 2 else 1);
         stats.lookup_attempts += 1;
@@ -5912,7 +5939,10 @@ pub const NativeGenerationPipeline = struct {
                 break;
             }
 
-            if (!publishing and next_device_token.tensor == null and self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar)) {
+            const matched = seq_len.* < verified.matched_end;
+            if ((!publishing or (!matched and decoder_routes.promptLookupVerification(self.cb.kind(), self.gpt_config) == .decode_rows)) and
+                next_device_token.tensor == null and self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar))
+            {
                 try next_device_token.seed(next_token);
                 decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
             }
@@ -5920,7 +5950,6 @@ pub const NativeGenerationPipeline = struct {
 
             // Matched KV was already written in the target pass. Corrections
             // and bonuses are pending inputs, exactly like a normal step.
-            const matched = seq_len.* < verified.matched_end;
             if (!matched) _ = try storage_request.commitGeneratedToken(&decode_runtime, .{
                 .has_prefix_cache = self.prompt_cache != null,
                 .execution = if (self.execution_lock) |mutex| self.executionAccess(mutex) else .{ .io = self.io, .control = self.execution_control },
@@ -16591,6 +16620,37 @@ test "prompt lookup preserves causal attention across rejected drafts and page r
         try std.testing.expectEqual(result.prompt_tokens + 48, manager.tokenCount(state.sequence_id.?).?);
         const stats = result.speculative.?;
         try std.testing.expect(stats.correction_tokens > 0 and stats.rounds > 1);
+    }
+}
+
+test "prompt lookup force requires F16 paged KV for Gemma 4 decode rows" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var pipeline = model.pipeline(a, .{
+        .family = .gemma,
+        .vocab_size = 262144,
+        .hidden_size = 2560,
+        .num_hidden_layers = 42,
+        .num_kv_shared_layers = 18,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+    });
+    defer pipeline.deinit();
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const config: GenerationConfig = .{ .prompt_lookup = true, .temperature = 0, .speculation_policy = .force };
+    for ([_]runtime.kv.pool.KvDType{ .fp8, .f16 }) |dtype| {
+        pipeline.kv_dtype = dtype;
+        const pool = try manager.addPool(.{ .backend = .native, .dtype = dtype, .page_size_tokens = 2, .num_kv_heads = 2, .head_dim = 256 });
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        const reason = pipeline.promptLookupFallback(config, &state, 8, false, false);
+        if (dtype == .f16) try std.testing.expect(reason == null) else try std.testing.expectEqualStrings("unsupported_cache", reason.?);
     }
 }
 

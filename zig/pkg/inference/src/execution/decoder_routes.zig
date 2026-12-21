@@ -84,17 +84,28 @@ pub fn supportsSpeculativeTargetVerification(
         !gemma4_runtime.isQualifiedA4bArchitecture(target_config);
 }
 
-/// Gemma 4 multi-row forwards changed greedy choices on CPU and CUDA.
-/// Keep this family on ordinary decode until a route proves parity. A
-/// short successful copy is insufficient (12B diverged at token 122).
-pub fn supportsPromptLookupTarget(backend: ops.BackendKind, config: gpt_mod.Config) bool {
-    if (config.usesGemma4Channels()) return false;
-    // Also recognize affected layouts without optional channel metadata.
+/// Multi-query verification changed later greedy choices on Gemma 4.
+/// Never route an unrecognized Gemma 4 layout through that verifier.
+pub const PromptLookupVerification = enum { unavailable, multi_query, decode_rows };
+
+pub fn promptLookupVerification(backend: ops.BackendKind, config: gpt_mod.Config) PromptLookupVerification {
+    if (!supportsSpeculativeTargetVerification(backend, config)) return .unavailable;
     const e2b = config.family == .gemma and config.hidden_size == 1536 and
         config.num_hidden_layers == 35 and config.num_kv_shared_layers == 20;
     const gemma4_12b = config.family == .gemma and config.hidden_size == 3840 and config.num_hidden_layers == 48;
-    return supportsSpeculativeTargetVerification(backend, config) and
-        !e2b and !gemma4E4bLayout(config) and !gemma4_12b;
+    const e4b = gemma4E4bLayout(config);
+    if (!config.usesGemma4Channels() and !e2b and !e4b and !gemma4_12b) return .multi_query;
+    if (backend != .cuda and backend != .native) return .unavailable;
+    if (config.usesMoe() or config.gemma4_mtp_assistant or config.num_attention_heads == 0 or config.vocab_size != 262144 or
+        config.headDim() != 256 or config.global_head_dim != 512) return .unavailable;
+    if (config.isGemma4E2bDenseLayout() or e4b) return .decode_rows;
+    if (backend == .cuda and gemma4_12b and config.num_attention_heads == 16 and config.effectiveKVHeads() == 8 and
+        config.num_kv_shared_layers == 0) return .decode_rows;
+    return .unavailable;
+}
+
+pub fn supportsPromptLookupTarget(backend: ops.BackendKind, config: gpt_mod.Config) bool {
+    return promptLookupVerification(backend, config) != .unavailable;
 }
 
 /// Upper bound for eligible shared-pipeline targets. The resident
@@ -107,7 +118,7 @@ pub fn promptLookupLimit(backend: ops.BackendKind) usize {
     };
 }
 
-test "prompt lookup excludes E2B independently of model speculation" {
+test "prompt lookup uses decode rows on E2B independently of model speculation" {
     const config: gpt_mod.Config = .{
         .family = .gemma,
         .gemma4_channel_protocol = true,
@@ -126,18 +137,39 @@ test "prompt lookup excludes E2B independently of model speculation" {
         .sliding_window = 512,
         .sliding_window_pattern = 5,
     };
-    try std.testing.expect(!supportsPromptLookupTarget(.cuda, config));
-    try std.testing.expect(!supportsPromptLookupTarget(.native, config));
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.cuda, config));
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.native, config));
+    try std.testing.expect(!supportsPromptLookupTarget(.metal, config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.native, config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, config));
 }
 
-test "prompt lookup excludes Gemma 4 channels independently of model speculation" {
+test "prompt lookup excludes unqualified Gemma 4 layouts independently of model speculation" {
     const gemma4: gpt_mod.Config = .{ .family = .gemma, .gemma4_channel_protocol = true };
     try std.testing.expect(!supportsPromptLookupTarget(.cuda, gemma4));
     try std.testing.expect(!supportsPromptLookupTarget(.native, gemma4));
     try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, gemma4));
     try std.testing.expect(supportsPromptLookupTarget(.native, .{ .family = .gemma }));
+}
+
+test "prompt lookup admits dense Gemma 4 12B CUDA decode rows only" {
+    var model: gpt_mod.Config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 3840,
+        .num_hidden_layers = 48,
+        .vocab_size = 262144,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+    };
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.cuda, model));
+    try std.testing.expectEqual(.unavailable, promptLookupVerification(.native, model));
+    try std.testing.expectEqual(.unavailable, promptLookupVerification(.metal, model));
+    model.num_local_experts = 128;
+    model.num_experts_per_tok = 8;
+    try std.testing.expectEqual(.unavailable, promptLookupVerification(.cuda, model));
 }
 
 test "prompt lookup verification width follows backend qualification" {
@@ -322,6 +354,7 @@ pub fn cudaE4bPrefillKvCapacity(config: gpt_mod.Config, prompt_tokens: usize, ou
 test "native prefill KV reservation and prompt lookup honor qualified E4B limits" {
     var config = gpt_mod.Config{
         .family = .gemma,
+        .vocab_size = 262144,
         .hidden_size = 2560,
         .num_hidden_layers = 42,
         .num_kv_shared_layers = 18,
@@ -333,8 +366,8 @@ test "native prefill KV reservation and prompt lookup honor qualified E4B limits
         .image_token_index = 255,
         .vision_patch_size = 14,
     };
-    try std.testing.expect(!supportsPromptLookupTarget(.cuda, config));
-    try std.testing.expect(!supportsPromptLookupTarget(.native, config));
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.cuda, config));
+    try std.testing.expectEqual(.decode_rows, promptLookupVerification(.native, config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.native, config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, config));
     try std.testing.expect(config.isMultimodal());

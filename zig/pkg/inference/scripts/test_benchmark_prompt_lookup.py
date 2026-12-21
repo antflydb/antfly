@@ -68,6 +68,12 @@ class QualificationTest(unittest.TestCase):
         validate([dict(self.row, mode="auto", fallback="verification_cost")])
         validate([dict(self.row, device_passes=0)])  # Host logit reduction.
 
+    def test_device_verification_requires_every_pass_in_each_trial(self):
+        validate([self.row], require_device_verification=True)
+        mixed = dict(self.row, trial=1, passes=2, lookup_hits=2, lookup_attempts=2)
+        with self.assertRaisesRegex(SystemExit, "trial 1 verification used host"):
+            validate([self.row, mixed], require_device_verification=True)
+
     def test_baseline_requires_fresh_complete_greedy_output(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)

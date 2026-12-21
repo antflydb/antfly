@@ -34,7 +34,7 @@ keeps that route and reports `cuda_graph_replay` instead of proposing.
 export ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY=off
 export ANTFLY_INFERENCE_JSON_TOKEN_IDS=1
 antfly inference generate "$MODEL_DIR" --prompt-file request.txt \
-  --backend cuda --mode eager --temperature 0 --max-tokens 128 \
+  --backend cuda --mode eager --temperature 0 --cache-dtype f16 --max-tokens 128 \
   --prompt-lookup --speculative-k 8 --speculation-policy auto \
   --stream --print-token-ids --json-timing lookup.json
 ```
@@ -50,9 +50,11 @@ and chat budget for the index, the maximum verification width and all
 logit rows, including a possible host copy on CUDA. Reducing the prefill
 chunk size leaves the verification allowance intact.
 
-A single causal forward evaluates the pending token and proposed inputs.
-The shared CUDA pipeline uses batched row argmax with model suppression. If that
-reduction declines, the decoder reads logits from the same forward.
+The default verifier evaluates the pending token and proposed inputs in
+one causal forward. Dense Gemma 4 uses the [decode path](#gemma-4-parity-regressions)
+for each input. The default shared CUDA verifier uses batched row argmax
+with model suppression. If that reduction declines, the decoder reads
+logits from the same forward.
 It keeps the matched KV prefix and publishes the target's first correction
 or, after a full match, its bonus if space remains. Normal per-token
 streaming and stopping rules apply. A miss takes one ordinary step.
@@ -71,7 +73,7 @@ The shared native pipeline supports exclusive eager CUDA and CPU text
 requests with greedy selection and full retained paged KV. Sampling,
 penalties, grammar, media, shared execution, prefix caching, checkpoints,
 trimming, and recurrent or compressed target state use ordinary decoding.
-Gemma 4 on CPU and CUDA reports `target_verification_unavailable`.
+Unqualified Gemma 4 layouts report `target_verification_unavailable`.
 Metal including Gemma 4 A4B remains outside this route. Lookup is mutually
 exclusive with `--draft-model`. Server requests and block diffusion are
 outside this route.
@@ -204,7 +206,33 @@ These single runs checked correctness on a shared device.
 
 ### Gemma 4 parity regressions
 
-On GB10 with eager CUDA, F16 paged KV and graph replay disabled, Gemma 4
+Dense E2B and E4B support lookup on native CPU and CUDA. Dense 12B
+supports it on CUDA. Use eager greedy text generation and F16 paged KV.
+Native CPU defaults to F32, so pass `--cache-dtype f16` to `generate`.
+CPU chat uses the default cache and falls back to ordinary decoding.
+On CUDA, disable graph replay and leave device token handoff enabled.
+The verifier submits the pending token and the proposed tokens in order,
+exposing only the current causal prefix to each one-token attention step.
+On CUDA it keeps the ordinary device-token path, including the greedy
+head, and reads the ordered target choices together. On CPU it collects
+the final hidden rows and projects them together through the LM head.
+The number of verification passes counts proposals checked. Each pass
+still runs the decoder stack once per input. Measure cost separately from
+the fraction of copied tokens.
+
+CUDA also limits each proposal to the page containing its first draft
+token. Split attention can use the physical KV capacity to choose a
+partition even when the request never replays a graph. A speculative
+write across a page boundary can grow that capacity. Rejecting the
+suffix restores the logical length but leaves the allocation enlarged.
+In a one-query verification run without the page limit, E2B diverged
+at token 157 at K=2, 4 and 8. Running with
+`ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY=0` restored parity
+at all three widths and preserved the greedy baseline. The page limit
+keeps the ordinary capacity policy in effect for both arms.
+
+The original multi-query verifier diverged on GB10. With eager CUDA,
+F16 paged KV and graph replay disabled, Gemma 4
 E2B IT QAT Q4_0 matched greedy for 64 tokens on the prose case. At a
 256-token limit, forced K=2, K=4 and K=8 changed token 105. E4B IT QAT
 Q4_0 also diverged on prose at all three widths. The 12B IT QAT Q4_0
@@ -215,23 +243,45 @@ with K=2 and K=8. Extending prose to 256 tokens changed token 122 from
 
 With the same checkpoints on the native CPU backend and a 24-token limit,
 E2B changed token seven at K=16 in two trials. E4B changed token ten at
-K=4. The shared pipeline now keeps Gemma 4 on ordinary decoding on CPU
-and CUDA even with `force`. This includes layouts without separate
-parity results. Model-based speculation has its own eligibility checks.
+K=4. The new verifier keeps these decisions independent of multi-query
+prefill arithmetic. Model-based speculation has its own eligibility checks.
+
+On a shared GB10 using Nix Zig 0.17.0 ReleaseFast and the IT QAT Q4_0
+GGUF checkpoints, all 36 lookup runs matched the ten greedy baselines
+on token IDs and finish reason. All 26 forced runs verified proposals.
+Auto verified proposals on all five extraction cases and stopped after
+16 misses on each prose case. The 1,044 verification passes included
+1,008 on CUDA, all returning device choices.
+
+Each row below shows one fresh process per mode. Request time includes
+prefill and excludes model loading. The matched counts and lookup times
+use forced K=8 on CUDA and K=16 on CPU. The extraction timings show
+no consistent speedup. Forcing lookup on prose adds work on rejected
+tokens, so prefer auto for mixed requests.
+
+| Backend | Model | Extraction matched / proposed | Extraction greedy / lookup (ms) | Prose matched / proposed | Prose greedy / lookup (ms) |
+|---|---|---:|---:|---:|---:|
+| CUDA | E2B | 55 / 55 | 1,506 / 1,497 | 12 / 520 | 5,440 / 14,294 |
+| CUDA | E4B | 55 / 55 | 2,281 / 2,334 | 14 / 555 | 8,381 / 24,725 |
+| CUDA | 12B | 56 / 56 | 5,638 / 5,685 | 7 / 605 | 18,083 / 59,726 |
+| CPU | E2B | 22 / 22 | 4,592 / 4,562 | 0 / 26 | 5,171 / 8,049 |
+| CPU | E4B | 22 / 22 | 17,063 / 17,182 | 0 / 29 | 17,952 / 24,743 |
 
 Run the CUDA regression with E2B, E4B or 12B and the CPU regression
-with E2B or E4B. Each lookup request must match
-greedy token IDs and finish reason, report the expected fallback and
-record zero lookup attempts and verification passes.
+with E2B or E4B. Each lookup request must match greedy token IDs and
+finish reason. Every forced width must verify proposals. Repeat with
+`--cases extract` and a 64-token CUDA or 24-token CPU limit to exercise
+long accepted prefixes. Use a separate result directory for each case.
 
 ```sh
 python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
   "$MODEL_DIR" "$RESULTS_DIR" --cases prose --tokens 256 --trials 1 \
-  --modes k2 k4 k8 auto --expect-fallback target_verification_unavailable
+  --backend-budget-mb 49152 --combined-budget-mb 81920 --host-budget-mb 49152 \
+  --modes k2 k4 k8 auto --require-device-verification
 
 python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
   "$MODEL_DIR" "$RESULTS_DIR/native" --backend native --cases prose --tokens 24 \
-  --trials 1 --modes k4 k16 auto --expect-fallback target_verification_unavailable
+  --trials 1 --modes k4 k16 auto
 ```
 
 ## Research Basis

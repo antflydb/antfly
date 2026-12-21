@@ -14143,6 +14143,24 @@ fn copyToPinnedBulkDownloadAndSync(self: *CudaCompute, device: buffer_mod.Device
     return true;
 }
 
+fn readTokenIdsOp(ctx: *anyopaque, tensors: []const CT, ids: []u32) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    for (tensors) |ct| {
+        const tensor = tensorFromCt(ct);
+        if (tensor.dtype != .i32 or tensor.quant_type != null or tensor.elem_count != 1 or
+            tensor.buffer.len < @sizeOf(i32)) return error.InvalidTensorShape;
+    }
+    const bytes = std.mem.sliceAsBytes(ids);
+    var bank = try allocTokenTransferScratch(self, bytes.len);
+    defer releaseDeviceBuffer(self, &bank);
+    errdefer synchronizeAndDrainDeferredDeviceFrees(self) catch platform.inference_process_supervisor.restartWorker();
+    for (tensors, 0..) |ct, i| {
+        const dst = try bank.borrowRange(i * @sizeOf(i32), @sizeOf(i32));
+        try copyFromDeviceTracked(self, dst, tensorFromCt(ct).buffer, @sizeOf(i32));
+    }
+    try copyToHostTrackedAndSync(self, bank, bytes);
+}
+
 fn beginI32ScalarDownloadOp(ctx: *anyopaque, tensor: CT) anyerror!?ops.PendingI32ScalarDownload {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const cuda_tensor = tensorFromCt(tensor);
@@ -37598,6 +37616,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .fromInt32Shape = &fromInt32ShapeOp,
     .toFloat32 = &toFloat32Op,
     .exportTensorData = &exportTensorDataOp,
+    .readTokenIds = &readTokenIdsOp,
     .beginI32ScalarDownload = &beginI32ScalarDownloadOp,
     .finishI32ScalarDownload = &finishI32ScalarDownloadOp,
     .drainI32ScalarDownload = &drainI32ScalarDownloadOp,
@@ -56713,6 +56732,26 @@ test "CUDA KV typed mutation refuses copied hook table before invalid context ca
     std.mem.doNotOptimizeAway(&copied);
     try std.testing.expect(@intFromPtr(&copied) != @intFromPtr(&CudaKvDeviceStorage.hook_vtable));
     try std.testing.expectError(error.UnsupportedReaderEpochBackend, CudaKvDeviceStorage.prepareMutationWithCleanup(@ptrFromInt(1), &copied, 1, .{}));
+}
+
+test "CUDA prompt lookup reads ordered device choices in one download" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute = try CudaCompute.testing.init(std.testing.allocator);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const first = (try cb.fromInt32Shape(&.{73}, &.{1})) orelse return error.MissingCudaScalarImport;
+    defer cb.free(first);
+    const second = (try cb.fromInt32Shape(&.{262143}, &.{1})) orelse return error.MissingCudaScalarImport;
+    defer cb.free(second);
+    const pair = (try cb.fromInt32Shape(&.{ 1, 2 }, &.{2})) orelse return error.MissingCudaScalarImport;
+    defer cb.free(pair);
+    var ids: [3]u32 = undefined;
+    try std.testing.expectError(error.InvalidTensorShape, cb.readTokenIds(&.{first}, &ids));
+    try std.testing.expectError(error.InvalidTensorShape, cb.readTokenIds(&.{ first, second, pair }, &ids));
+    const before = compute.stats.download_syncs;
+    try cb.readTokenIds(&.{ second, first, second }, &ids);
+    try std.testing.expectEqualSlices(u32, &.{ 262143, 73, 262143 }, &ids);
+    try std.testing.expectEqual(before + 1, compute.stats.download_syncs);
 }
 
 test "CUDA scalar download event record failure retires direct and staged writes before retry" {

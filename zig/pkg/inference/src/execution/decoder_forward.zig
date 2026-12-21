@@ -1117,6 +1117,61 @@ pub const Runtime = struct {
         return (try self.verifyTarget(history, sequence_length, draft_count, state, false)).logits;
     }
 
+    /// The last committed token is pending. Reserve each subsequent input
+    /// immediately before its step so every causal view, including its page
+    /// table and sliding-window origin, is the same as for ordinary decode.
+    /// No choice is observed until the whole proposed suffix is submitted.
+    fn verifyDecodeRows(self: *Runtime, input: []const i64, state: *NativeDecodeState) !Verification {
+        const cb = self.context.cb;
+        const a = self.context.allocator;
+        const model = self.context.gpt_config.*;
+        if (cb.kind() == .cuda) {
+            var results: [9]ops.CT = undefined;
+            if (input.len > results.len) return error.InvalidSpeculativeState;
+            var submitted: usize = 0;
+            defer for (results[0..submitted]) |tensor| cb.free(tensor);
+            const choices = try a.alloc(u32, input.len);
+            errdefer a.free(choices);
+            for (input, 0..) |id, i| {
+                if (self.context.execution_control) |control| try control.check();
+                var token = DeviceToken{ .backend = cb };
+                defer token.clear();
+                try token.seed(@intCast(id));
+                if (i != 0) try self.appendGenerated(state, 1);
+                var events: DeviceStepEvents = .{};
+                results[i] = (try self.forwardDeviceTokenTensor(state, state.total_tokens, token.tensor orelse
+                    return error.MissingDeviceToken, 4, null, &events)) orelse return error.UnsupportedBackendOp;
+                submitted += 1;
+            }
+            try cb.readTokenIds(results[0..submitted], choices);
+            for (choices) |id| if (id >= model.vocab_size) return error.InvalidModelOutput;
+            return .{ .choices = choices };
+        }
+        if (cb.kind() != .native) return error.UnsupportedBackendOp;
+        // Preserve the one-query layer stack, then project all final hidden
+        // rows together. The head has no effect on retained KV.
+        const hidden = (try cb.allocUninitF32Shape(&.{ @intCast(input.len), @intCast(model.hidden_size) })) orelse
+            return error.UnsupportedBackendOp;
+        defer cb.free(hidden);
+        var physical = BorrowedDecodeStateRuntime.init(state);
+        for (input, 0..) |_, i| {
+            if (self.context.execution_control) |control| try control.check();
+            if (i != 0) try self.appendGenerated(state, 1);
+            var decode = physical.makeDecodeContext(state.total_tokens, 1);
+            try self.context.bindDecoderCleanup(&decode);
+            const row = try gpt_arch.forwardHiddenTensorWithCudaReplay(cb, a, model, input[i..][0..1], 1, state.total_tokens, &decode, "gpt.lookup_hidden");
+            defer cb.free(row);
+            if (!try cb.copyRows2D(a, hidden, i, row, 0, 1, model.hidden_size)) return error.UnsupportedBackendOp;
+        }
+        const head = try gpt_arch.getLmHeadWeight(cb, model);
+        defer cb.free(head);
+        const logits = try cb.linearNoBias(hidden, head, input.len, model.hidden_size, model.vocab_size);
+        defer cb.free(logits);
+        const values = try cb.toFloat32(logits, a);
+        gpt_arch.applyFinalLogitSoftcapInPlace(model, values);
+        return .{ .logits = .{ .allocator = a, .values = values, .query_rows = input.len, .vocabulary_size = model.vocab_size } };
+    }
+
     /// Only the target owns this reservation. Model proposers independently
     /// retire their draft suffix on failure. Token-only proposers have none.
     pub fn verifyTarget(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState, greedy: bool) !Verification {
@@ -1127,10 +1182,18 @@ pub const Runtime = struct {
         var physical = BorrowedDecodeStateRuntime.init(state);
         const query_rows: usize = if (physical.kvView() != null) try std.math.add(usize, draft_count, 1) else sequence_length;
         if (query_rows == 0 or query_rows > sequence_length or sequence_length > history.len) return error.InvalidSpeculativeState;
+        const input = history[sequence_length - query_rows .. sequence_length];
+        if (greedy) switch (@import("decoder_routes.zig").promptLookupVerification(self.context.cb.kind(), self.context.gpt_config.*)) {
+            .unavailable => return error.InvalidSpeculativeState,
+            .decode_rows => {
+                if (physical.kvView() == null) return error.InvalidSpeculativeState;
+                return @import("invocation_observation.zig").callContextOperation(&self.context, .forward, @This().verifyDecodeRows, .{ self, input, state });
+            },
+            .multi_query => {},
+        };
         try reserveSpeculativeTargetVerification(&physical, self.context.cb.kind(), self.context.gpt_config.*, query_rows, draft_count, self.cleanup());
         var decode = physical.makeDecodeContext(sequence_length, query_rows);
         try self.context.bindDecoderCleanup(&decode);
-        const input = history[sequence_length - query_rows .. sequence_length];
         if (greedy and self.context.cb.kind() == .cuda and self.graph_cache == null and self.context.compiled_partition_backend == null) {
             // One causal forward. A declined row reduction must reuse the
             // resident logits, since replaying would write the suffix twice.
@@ -2176,6 +2239,51 @@ pub fn isSuppressedToken(token_id: u32, token_ids: []const i32) bool {
 
 fn getenvBool(comptime name: [*:0]const u8) bool {
     return platform.env.getenvBool(name);
+}
+
+test "prompt lookup decode rows retain ordinary attention after a rejected suffix crosses pages" {
+    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const kv = @import("../runtime/root.zig").kv;
+    const Fixture = @import("native_decoder_program.zig").Testing;
+    var model = try Fixture.init(a);
+    defer model.data.deinitOwned();
+    var compute = @import("../ops/native_compute.zig").NativeCompute.init(a, &model.data, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const config = Fixture.config();
+    var decoder = Runtime{ .context = .{ .allocator = a, .cb = &cb, .gpt_config = &config, .weight_semantics = .traced_decoder } };
+    // Supply the same inputs to two independent sequences. Keep only the
+    // first two rows of the proposal, then overwrite its rejected suffix.
+    const committed = [_]i64{ 1, 2, 8, 9, 10 };
+    const proposed = [_]i64{ 1, 2, 3, 4, 5 };
+    var reference: [committed.len][16]f32 = undefined;
+    for ([_]bool{ false, true }) |verify| {
+        var manager = kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const pool_config: kv.pool.KvPoolConfig = .{ .backend = .native, .dtype = .f16, .page_size_tokens = 2, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 4 };
+        const pool = try manager.addPool(pool_config);
+        var storage = try kv.storage_runtime.KvStorageRuntime.init(a, pool_config);
+        defer storage.deinit();
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        state.kv_storage = &storage;
+        try state.notePrefill(1);
+        if (verify) {
+            var logits = (try decoder.verifyDecodeRows(&proposed, &state)).logits;
+            defer logits.deinit();
+            try std.testing.expectEqual(proposed.len, state.total_tokens);
+            for (0..2) |i| try std.testing.expectEqualSlices(f32, &reference[i], logits.values[i * 16 ..][0..16]);
+            try decoder.truncateTo(&state, 2);
+            try std.testing.expectEqual(@as(usize, 1), state.kvView().?.logical_block_count);
+        }
+        for (if (verify) @as(usize, 2) else 0..committed.len) |i| {
+            if (i != 0) try decoder.appendGenerated(&state, 1);
+            const step = try decoder.eagerStep(&state, .{ .token_history = committed[0 .. i + 1], .sequence_length = i + 1, .generated_tokens = i, .has_prefill_logits = false });
+            defer a.free(step.logits);
+            if (verify) try std.testing.expectEqualSlices(f32, &reference[i], step.logits) else @memcpy(&reference[i], step.logits);
+        }
+    }
 }
 
 fn populateDeviceStepWeights(store: *@import("../ops/native_compute.zig").WeightStore) !void {

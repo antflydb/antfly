@@ -231,7 +231,7 @@ def summarize(rows):
         yield summary
 
 
-def validate(rows, expected_fallback=None):
+def validate(rows, expected_fallback=None, require_device_verification=False):
     for row in rows:
         label = f"{row['case']} {row['mode']} trial {row['trial']}"
         if not row["parity"]:
@@ -246,6 +246,8 @@ def validate(rows, expected_fallback=None):
             <= row["lookup_attempts"]
         ):
             raise SystemExit(f"{label} inconsistent lookup and verification counters")
+        if require_device_verification and row["device_passes"] != row["passes"]:
+            raise SystemExit(f"{label} verification used host logits")
         if expected_fallback is not None:
             if (
                 row["fallback"] != expected_fallback
@@ -290,11 +292,19 @@ def main():
     parser.add_argument(
         "--modes", nargs="+", choices=list(MODES)[1:], default=DEFAULT_MODES
     )
-    parser.add_argument(
+    evidence = parser.add_mutually_exclusive_group()
+    evidence.add_argument(
         "--expect-fallback",
         help="require this reason and zero attempts in every lookup run",
     )
+    evidence.add_argument(
+        "--require-device-verification",
+        action="store_true",
+        help="require CUDA to return device choices for every verified proposal",
+    )
     args = parser.parse_args()
+    if args.require_device_verification and args.backend != "cuda":
+        parser.error("--require-device-verification requires --backend cuda")
     if args.trials < 1 or args.tokens < 2:
         parser.error("need at least one trial and two output tokens")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -312,6 +322,7 @@ def main():
         "host_budget_mb": args.host_budget_mb,
         "tokens": args.tokens,
         "expected_fallback": args.expect_fallback,
+        "require_device_verification": args.require_device_verification,
         "modes": args.modes,
         "auto_k": args.auto_k,
         "trials": args.trials,
@@ -345,7 +356,7 @@ def main():
         != metadata["binary_sha256"]
     ):
         raise SystemExit("Benchmark binary changed during the run")
-    validate(rows, args.expect_fallback)
+    validate(rows, args.expect_fallback, args.require_device_verification)
 
 
 if __name__ == "__main__":

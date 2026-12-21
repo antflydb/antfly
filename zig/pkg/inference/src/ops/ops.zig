@@ -4480,6 +4480,8 @@ pub const ComputeBackend = struct {
         /// tensor in its native logical dtype without widening through f32.
         exportTensorData: ?*const fn (ctx: *anyopaque, tensor: CT, allocator: std.mem.Allocator) anyerror!?ExportTensorData = null,
 
+        /// Read an ordered set of i32 scalar tensors in a single host transfer.
+        readTokenIds: ?*const fn (ctx: *anyopaque, tensors: []const CT, ids: []u32) anyerror!void = null,
         /// Enqueue a backend-side i32 scalar download without blocking the
         /// caller. The returned handle must be finished or drained before the
         /// backend is destroyed. Backends return null when unsupported.
@@ -7256,6 +7258,13 @@ pub const ComputeBackend = struct {
             return export_tensor_data(self.ptr, tensor, allocator);
         }
         return null;
+    }
+
+    /// Collect independently produced device choices in one ordered transfer.
+    pub fn readTokenIds(self: *const ComputeBackend, tensors: []const CT, ids: []u32) !void {
+        const read = self.vtable.readTokenIds orelse return error.UnsupportedBackendOp;
+        if (tensors.len == 0 or tensors.len != ids.len) return error.InvalidTensorShape;
+        try read(self.ptr, tensors, ids);
     }
 
     pub fn beginI32ScalarDownload(self: *const ComputeBackend, tensor: CT) !?PendingI32ScalarDownload {
