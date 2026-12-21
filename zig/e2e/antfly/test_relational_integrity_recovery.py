@@ -1595,10 +1595,29 @@ def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_clust
             assert wait_until(lambda: read_rows() == [["1", "7"]], timeout_s=45), (
                 diagnostics()
             )
+            # The child can serve reads before the parent can authorize
+            # the FK lookup. A failed insert may already have consumed an
+            # identity value, so establish both read paths before issuing it.
+            parent_rows = execute_distributed_sql(
+                cluster,
+                session,
+                new_base,
+                f"SELECT id FROM {parent} WHERE id = 7",
+                restart_read_snapshot=True,
+                timeout_s=45,
+            )
+            assert parent_rows["rows"] == [["7"]], parent_rows
             new_row = query(new_base, insert)
             assert new_row.ok and new_row.json()["rows"] == [["2", "7"]], new_row.text
-            orphan = query(new_base, f"INSERT INTO {child} (parent_id) VALUES (99)")
-            assert not orphan.ok and orphan.json().get("code") == "23503", orphan.text
+            orphan = execute_distributed_sql(
+                cluster,
+                session,
+                new_base,
+                f"INSERT INTO {child} (id, parent_id) VALUES (101, 99)",
+                retry_precommit_read=True,
+                allowed_error_code="23503",
+            )
+            assert orphan.get("code") == "23503", orphan
 
             def cascade_applied():
                 if read_rows() != []:
