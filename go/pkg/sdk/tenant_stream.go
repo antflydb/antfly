@@ -177,9 +177,14 @@ func (c *AntflyClient) WriteTenantSnapshot(ctx context.Context, w io.Writer, tab
 	}
 }
 
+func readTenantSnapshot(ctx context.Context, r io.Reader, aead cipher.AEAD, tenant, source string, expected []byte, emit func(int, *TenantExportPage) error) (*tenantStreamInfo, error) {
+	var frames tenantFrameBuffer
+	return frames.readSnapshot(ctx, r, aead, tenant, source, expected, emit)
+}
+
 // The second pass must have the same random header. Each page is then
 // authenticated under that header and ordinal before it can be published.
-func readTenantSnapshot(ctx context.Context, r io.Reader, aead cipher.AEAD, tenant, source string, expected []byte, emit func(int, *TenantExportPage) error) (*tenantStreamInfo, error) {
+func (frames *tenantFrameBuffer) readSnapshot(ctx context.Context, r io.Reader, aead cipher.AEAD, tenant, source string, expected []byte, emit func(int, *TenantExportPage) error) (*tenantStreamInfo, error) {
 	s := &tenantStreamInfo{tenant: tenant, header: make([]byte, aead.Overhead())}
 	digest := sha256.New()
 	in := io.TeeReader(r, digest)
@@ -193,7 +198,6 @@ func readTenantSnapshot(ctx context.Context, r io.Reader, aead cipher.AEAD, tena
 		return nil, errTenantBackup
 	}
 	last := ""
-	var frames tenantFrameBuffer
 	for ordinal := uint64(0); ; ordinal++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -237,26 +241,24 @@ func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
-	s, err := readTenantSnapshot(ctx, r, aead, tenant, source, nil, nil)
+	// Each frame is cleared by read, including on error. Reuse its storage
+	// across both passes, keeping all decoded data and hash state independent.
+	var frames tenantFrameBuffer
+	s, err := frames.readSnapshot(ctx, r, aead, tenant, source, nil, nil)
 	if err != nil {
 		return 0, err
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
-	req := tenantRestoreRequest{TenantID: tenant, TenantColumn: s.column, Total: s.rows, Archive: s.archive}
-	var progress tenantRestoreProgress
-	send := func() error {
-		var err error
-		progress, err = c.tenantRestoreStep(ctx, table, req, progress)
-		return err
-	}
-	if err := send(); err != nil {
+	base := tenantRestoreRequest{TenantID: tenant, TenantColumn: s.column, Total: s.rows, Archive: s.archive}
+	progress, err := c.tenantRestoreStep(ctx, table, base, tenantRestoreProgress{})
+	if err != nil {
 		return 0, err
 	}
 	var last string
 	confirmed := 0
-	restored, err := readTenantSnapshot(ctx, r, aead, tenant, source, s.header, func(end int, page *TenantExportPage) error {
+	restored, err := frames.readSnapshot(ctx, r, aead, tenant, source, s.header, func(end int, page *TenantExportPage) error {
 		defer func() { last = page.Next }()
 		if end <= progress.Rows {
 			if end == progress.Rows {
@@ -270,12 +272,17 @@ func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 		if end-len(page.Rows) != progress.Rows || last != progress.Last {
 			return errTenantDelivery
 		}
+		// Keep inserts scoped to this call so decoding the next frame
+		// does not retain the previous page through the request.
+		req := base
 		req.Scope = progress.Scope
 		req.After = &progress.Rows
 		req.Inserts = page.Rows
-		if err := send(); err != nil {
+		next, err := c.tenantRestoreStep(ctx, table, req, progress)
+		if err != nil {
 			return err
 		}
+		progress = next
 		confirmed = progress.Rows
 		return nil
 	})

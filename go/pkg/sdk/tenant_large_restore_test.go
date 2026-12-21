@@ -26,6 +26,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -38,6 +39,16 @@ func TestTenantLargeRestore(t *testing.T) {
 	if len(args) != 3 || (args[0] != "large-export" && args[0] != "large-interrupt" && args[0] != "large-checkpoint" && args[0] != "large-resume" && args[0] != "large-verify") {
 		t.Skip("requires local tenant recovery fixture")
 	}
+	// Each invocation owns one phase. Report process RSS separately from
+	// cumulative Go allocations, including any retries and file rechecks.
+	var startMemory runtime.MemStats
+	runtime.ReadMemStats(&startMemory)
+	defer func() {
+		var end runtime.MemStats
+		runtime.ReadMemStats(&end)
+		t.Logf("phase=%s allocated_bytes=%d gc_cycles=%d", args[0], end.TotalAlloc-startMemory.TotalAlloc, end.NumGC-startMemory.NumGC)
+		logTenantProbeRSS(t, args[0])
+	}()
 	var auth struct {
 		Password string
 		Key      []byte

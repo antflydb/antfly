@@ -11223,6 +11223,21 @@ the 1 MiB page limit. Each active frame reader and writer reuses at most
 2 MiB of scratch. The decoder clears its frame on return. Large log
 records still require temporary space up to the 32 MiB log frame limit.
 
+Restore reuses the cleared frame buffer across verification and replay.
+Each pass authenticates the header and every frame independently. A page's
+insert map leaves scope before decoding the next page. On an Apple M4 Max,
+the median cumulative allocation for two passes over 512 rows with varying
+document sizes fell from 7.20 MB to 5.57 MB in three five-iteration samples
+of `BenchmarkTenantSnapshotReplay`. This measurement excludes destination
+writes and does not establish peak memory or elapsed-time improvements.
+
+The large encrypted drill launches a separate SDK probe for each phase.
+On macOS and Linux the probe reports the process high-water mark in bytes
+as `peak_rss_bytes`, including startup, verification and retries. It also
+reports cumulative Go allocations and GC cycles from the start of the phase.
+The Go memory limit is a soft runtime target. Measure the database processes
+separately when sizing a host.
+
 For validated documents of at least 1 KiB, the size bound counts possible
 HTML and Unicode separator escapes in the existing JSON. This avoids
 serializing a whole page to determine its length in the common case.
