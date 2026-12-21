@@ -1189,15 +1189,30 @@ const TableDirectoryKeys = struct {
         frozen: [64]u8,
     };
 
+    const frozen_prefix = "table-db.frozen-import-";
+    const Marker = [frozen_prefix.len + 64 + ".enrolled".len]u8;
+
+    fn markerName(path: []const u8, buffer: *Marker) ?[]const u8 {
+        const name = std.fs.path.basename(path);
+        if (std.mem.eql(u8, name, "table-db")) return enrollment_name;
+        if (name.len != frozen_prefix.len + 64 or !std.mem.startsWith(u8, name, frozen_prefix)) return null;
+        for (name[frozen_prefix.len..]) |c| switch (c) {
+            '0'...'9', 'a'...'f' => {},
+            else => return null,
+        };
+        return std.fmt.bufPrint(buffer, "{s}.enrolled", .{name}) catch unreachable;
+    }
+
     fn enrolled(io: std.Io, path: []const u8) !bool {
-        if (!std.mem.eql(u8, "table-db", std.fs.path.basename(path))) return false;
+        var buffer: Marker = undefined;
+        const marker = markerName(path, &buffer) orelse return false;
         const parent = std.fs.path.dirname(path) orelse return false;
         const dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
         defer dir.close(io);
-        dir.access(io, enrollment_name, .{}) catch |err| switch (err) {
+        dir.access(io, marker, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -1207,7 +1222,9 @@ const TableDirectoryKeys = struct {
     fn publishEnrollment(io: std.Io, path: []const u8) !void {
         const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path).?, .{});
         defer dir.close(io);
-        const file = dir.createFile(io, enrollment_name, .{ .exclusive = true }) catch |err| switch (err) {
+        var buffer: Marker = undefined;
+        const marker = markerName(path, &buffer) orelse return error.InvalidManagedApplyIdentity;
+        const file = dir.createFile(io, marker, .{ .exclusive = true }) catch |err| switch (err) {
             error.PathAlreadyExists => return fs_paths.syncDirectoryHandlePortable(io, dir),
             else => return err,
         };
@@ -1217,25 +1234,24 @@ const TableDirectoryKeys = struct {
     }
 
     fn configure(self: TableDirectoryKeys, path: []const u8, expected_group: ?u64, scope: *Scope, options: *db_mod.OpenOptions) !void {
+        return self.configureOwner(path, expected_group, null, scope, options);
+    }
+
+    fn configureOwner(self: TableDirectoryKeys, path: []const u8, expected_group: ?u64, frozen_import: ?[32]u8, scope: *Scope, options: *db_mod.OpenOptions) !void {
         const group_path = std.fs.path.dirname(path) orelse return error.InvalidManagedApplyIdentity;
         const root = std.fs.path.dirname(group_path) orelse return error.InvalidManagedApplyIdentity;
         const group_component = std.fs.path.basename(group_path);
-        if (!std.mem.eql(u8, self.root, root) or !std.mem.eql(u8, "table-db", std.fs.path.basename(path)) or
+        var buffer: [frozen_prefix.len + 64]u8 = undefined;
+        const expected_name = if (frozen_import) |digest|
+            try std.fmt.bufPrint(&buffer, frozen_prefix ++ "{s}", .{std.fmt.bytesToHex(digest, .lower)})
+        else
+            "table-db";
+        if (!std.mem.eql(u8, self.root, root) or !std.mem.eql(u8, expected_name, std.fs.path.basename(path)) or
             !std.mem.startsWith(u8, group_component, "group-")) return error.InvalidManagedApplyIdentity;
         const group = std.fmt.parseInt(u64, group_component["group-".len..], 10) catch return error.InvalidManagedApplyIdentity;
         if (group == 0 or group != (expected_group orelse group)) return error.InvalidManagedApplyIdentity;
         options.primary_backend.lsm.directory_key = self.mount.table(group, &scope.primary);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(switch (self.backend) {
-            .raft => "antfly/raft/change-journal/v1\x00",
-            .quepaxa => "antfly/quepaxa/change-journal/v1\x00",
-        });
-        hash.update(&scope.primary);
-        scope.journal = std.fmt.bytesToHex(hash.finalResult(), .lower);
-        var journal = self.mount.root();
-        journal.owner = &scope.journal;
-        options.change_journal_directory_key = journal;
-        hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update(switch (self.backend) {
             .raft => "antfly/raft/frozen-primary/v1\x00",
             .quepaxa => "antfly/quepaxa/frozen-primary/v1\x00",
@@ -1244,7 +1260,20 @@ const TableDirectoryKeys = struct {
         scope.frozen = std.fmt.bytesToHex(hash.finalResult(), .lower);
         var history = self.mount.root();
         history.owner = &scope.frozen;
+        // A frozen import becomes the immutable base opened by the live
+        // table. Its journal must be distinct from the live journal too.
+        if (frozen_import != null) options.primary_backend.lsm.directory_key = history;
         options.frozen_directory_key = history;
+        hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(switch (self.backend) {
+            .raft => "antfly/raft/change-journal/v1\x00",
+            .quepaxa => "antfly/quepaxa/change-journal/v1\x00",
+        });
+        hash.update(options.primary_backend.lsm.directory_key.?.owner);
+        scope.journal = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        var journal = self.mount.root();
+        journal.owner = &scope.journal;
+        options.change_journal_directory_key = journal;
     }
 };
 
@@ -6470,7 +6499,13 @@ fn storageOwnerOpenImpl(
         if (context.table_directory_keys) |keys| {
             const scope = alloc.create(TableDirectoryKeys.Scope) catch return .out_of_memory;
             directory_scope = scope;
-            keys.configure(path, request.group_id, scope, &open_options) catch |err| return storageOwnerStatusFromError(err);
+            const frozen_import: ?[32]u8 = if (restore_bootstrap) |bootstrap| frozen: {
+                const target = bootstrap.value.scope;
+                const population = target.population orelse break :frozen null;
+                const rows = population.transaction_rows orelse break :frozen null;
+                break :frozen if (rows.image == .frozen) target.digest() else null;
+            } else null;
+            keys.configureOwner(path, request.group_id, frozen_import, scope, &open_options) catch |err| return storageOwnerStatusFromError(err);
             open_options.primary_backend.lsm.backend.create_if_missing = !enrolled;
             publish_directory_enrollment = !enrolled;
         } else if (enrolled) return storageOwnerStatusFromError(error.LsmDirectoryKeyRequired);

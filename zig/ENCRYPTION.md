@@ -11256,13 +11256,28 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 19-case recovery check from the repository root with the E2E
+Run the 20-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
 ```
+
+The Raft test `test_raft_encrypted_frozen_generation` commits a pgwire
+`COPY FREEZE` after `TRUNCATE`, updates the live rows and stops all voters.
+It checks for plaintext markers, authenticates the live and frozen keys
+and the frozen checkpoint payload, and reads the updated rows after a
+cold restart. Each frozen import has its own
+`table-db.frozen-import-<scope digest>.enrolled` marker. Include its
+directory, sealed generation images and installed frozen archives in
+the retained key inventory.
+
+This case covers reopening existing Raft disks. It does not establish
+fresh-voter installation, QuePaxa recovery of frozen rows or reads from
+transactions opened before the import. In a separate distributed pgwire
+probe, a serializable reader opened before the import reported that a
+consistent statement snapshot was unavailable after commit.
 
 The three-voter Raft case withholds one verifier through the compaction
 threshold, checks continued writes, then completes enrollment. Both three-

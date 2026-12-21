@@ -52,6 +52,30 @@ def enrollment_envelopes(marker):
     if marker.name == "table-directory-key.enrolled":
         primary = marker.parent / "table-db"
         return (primary / "directory.key", primary / "change_journal" / "directory.key")
+    if marker.name.startswith("table-db.frozen-import-") and marker.name.endswith(
+        ".enrolled"
+    ):
+        if not re.fullmatch(
+            r"table-db\.frozen-import-[0-9a-f]{64}\.enrolled", marker.name
+        ):
+            raise ValueError("invalid frozen table enrollment")
+        primary = marker.with_suffix("")
+        return (primary / "directory.key", primary / "change_journal" / "directory.key")
+    # Sealed and transported frozen cuts are standalone checkpoints.
+    # They have no mutable WAL marker to reveal a missing envelope.
+    if marker.name in ("generation-image.json", "manifest.bin"):
+        image = marker.parent
+        if (
+            re.fullmatch(
+                r"table-db\.frozen-import-[0-9a-f]{64}\.generation-images",
+                image.parent.name,
+            )
+            and re.fullmatch(r"[0-9a-f]{64}", image.name)
+        ) or (
+            image.parent.name == "table-db"
+            and re.fullmatch(r"frozen-archive-[0-9a-f]{64}", image.name)
+        ):
+            return (image / "directory.key",)
     if marker.name != "wal.protection":
         return ()
     # Secondary index WALs may inherit their parent key. Only stores with
@@ -67,7 +91,8 @@ def enrollment_envelopes(marker):
     if name == "wal" and directory.parent.parent.name == "indexes":
         table = directory.parent.parent.parent
         if re.fullmatch(
-            r"table-db(?:\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+)?", table.name
+            r"table-db(?:\.frozen-import-[0-9a-f]{64})?(?:\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+)?",
+            table.name,
         ):
             return (table / "directory.key",)
     independent = {
@@ -80,6 +105,8 @@ def enrollment_envelopes(marker):
     }
     if (
         name in independent
+        or re.fullmatch(r"table-db\.frozen-import-[0-9a-f]{64}", name)
+        or re.fullmatch(r"frozen-archive-[0-9a-f]{64}", name)
         or directory.parent.name == "data-apply-groups"
         or (name == "state-wal" and directory.parent.name == "raft-log")
     ):

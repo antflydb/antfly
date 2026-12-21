@@ -395,7 +395,11 @@ class EnvelopeDependency:
         )
         if (
             re.search(
-                r"(?:^|/)group-[1-9][0-9]*/table-db(?:/change_journal)?\Z", directory
+                r"(?:^|/)group-[1-9][0-9]*/table-db"
+                r"(?:\.frozen-import-[0-9a-f]{64}(?:\.generation-images/[0-9a-f]{64})?"
+                r"|/frozen-archive-[0-9a-f]{64})?"
+                r"(?:/change_journal)?\Z",
+                directory,
             )
             and row["index_format"] != "graph"
         ):

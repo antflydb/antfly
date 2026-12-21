@@ -330,6 +330,8 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
 
 
 PROTECTED_STORES = (
+    "group-1/table-db.frozen-import-" + "a" * 64,
+    "group-1/table-db/frozen-archive-" + "b" * 64,
     "api-transaction-sessions",
     "api-transaction-sessions.restore-stage-2a-F",
     "data-apply-store",
@@ -357,6 +359,10 @@ PROTECTED_STORES = (
         ("partial_stage", 2, "unverified_directory_envelope"),
         ("missing_archive", 2, "incomplete_directory_envelopes"),
         ("missing_raft_wal", 2, "incomplete_directory_envelopes"),
+        ("missing_frozen_import", 2, "incomplete_directory_envelopes"),
+        ("missing_frozen_image", 2, "incomplete_directory_envelopes"),
+        ("missing_frozen_archive", 2, "incomplete_directory_envelopes"),
+        ("invalid_frozen_import", 2, "invalid_directory_envelope_layout"),
         *((store, 2, "incomplete_directory_envelopes") for store in PROTECTED_STORES),
         ("duplicate", 2, "incomplete_directory_envelopes"),
         ("changed", 2, "directory_envelope_contents_changed"),
@@ -377,6 +383,21 @@ def test_directory_envelope_coverage(
     journal = primary / "change_journal"
     journal.mkdir(parents=True)
     (group / "table-directory-key.enrolled").touch()
+    if scenario == "missing_frozen_image":
+        image = (
+            group
+            / ("table-db.frozen-import-" + "ac" * 32 + ".generation-images")
+            / ("ab" * 32)
+        )
+        image.mkdir(parents=True)
+        (image / "generation-image.json").touch()
+    if scenario == "missing_frozen_archive":
+        image = primary / ("frozen-archive-" + "ac" * 32)
+        image.mkdir(parents=True)
+        (image / "manifest.bin").touch()
+    if scenario in ("missing_frozen_import", "invalid_frozen_import"):
+        digest = "ac" * 32 if scenario == "missing_frozen_import" else "bad"
+        (group / f"table-db.frozen-import-{digest}.enrolled").touch()
     first = primary / "directory.key"
     second = journal / "directory.key"
     first.write_bytes(b"encrypted primary")

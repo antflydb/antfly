@@ -28829,7 +28829,10 @@ pub const DB = struct {
     fn openFrozenDatabase(self: *DB, path: []const u8, binding: @import("relational/rows/frozen_image.zig").Binding, reader: @import("native_query_cut_contract.zig").ReadLease, source: FrozenSource, cancellation: types.CancellationToken) !DB {
         var opts: OpenOptions = switch (source) {
             .transported => .inspectTransportedPrimary(),
-            .local => .{ .open_mode = .query_readonly },
+            // Local images retain their indexes. A sealed image carries no
+            // mutable change journal, and the importer journal is private to
+            // its writer. Never try to replay it under an inherited key.
+            .local => .{ .open_mode = .query_readonly, .change_journal_backend = .lsm_memory },
         };
         opts.backend_runtime = self.backend_runtime;
         opts.identity_namespace = binding.namespace;

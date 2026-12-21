@@ -2655,6 +2655,46 @@ class PgwireBackupCluster(ThreeByThreeBackupCluster):
         return command
 
 
+class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
+    """Transactional relation generations are owned by metadata sessions."""
+
+    auth_enabled = True
+
+    def _write_config(self):
+        super()._write_config()
+        self.pgwire_ports = self.port_reservations.reserve_many(3)
+        self.metadata_configs = []
+        for index, port in enumerate(self.pgwire_ports):
+            config = json.loads(self.config_path.read_bytes())
+            config["pgwire"] = dict(enabled=True, bind_host=self.host, bind_port=port)
+            path = self.root / f"pgwire-metadata-{index}.json"
+            path.write_text(json.dumps(config))
+            self.metadata_configs.append(path)
+
+    def _metadata_listener_ports(self, index):
+        return (*super()._metadata_listener_ports(index), self.pgwire_ports[index])
+
+    def _metadata_command(self, node_id, *, recover=False):
+        command = super()._metadata_command(node_id, recover=recover)
+        command[command.index("--config") + 1] = str(self.metadata_configs[node_id - 1])
+        return command
+
+    def connect(self):
+        psycopg = pytest.importorskip("psycopg")
+        leader = self.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None, self.debug_logs()
+        return psycopg.connect(
+            host=self.host,
+            port=self.pgwire_ports[leader - 1],
+            dbname="default",
+            user="admin",
+            password=AUTH_BOOTSTRAP_PASSWORD,
+            sslmode="disable",
+            autocommit=True,
+            connect_timeout=8,
+        )
+
+
 def _assert_archive_device(mount, *paths):
     assert mount.is_mount()
     for path in paths:
@@ -6108,6 +6148,7 @@ def _raft_snapshot_command(
     limit=None,
     transfer=None,
     scope=None,
+    frozen=False,
 ):
     with path.open("rb") as payload:
         header = payload.read(48)
@@ -6146,16 +6187,22 @@ def _raft_snapshot_command(
         manifest_len = int.from_bytes(header[40:48], "little")
         assert report["witness_key_id"] == (key_id if manifest_len else None)
         assert report["primary_key_id"] == key_id
-        assert report["frozen_key_id"] is None
+        assert report["frozen_key_id"] == (key_id if frozen else None)
         dependencies = report["transfer_dependencies"]
-        assert dependencies["frozen"] is None
+        assert (dependencies["frozen"] is not None) == frozen
         assert (dependencies["witness"] is not None) == bool(manifest_len)
         for role, evidence in dependencies.items():
             if evidence is not None:
                 assert evidence["role"] == f"raft_transfer_{role}"
                 assert evidence["key_reference"] == report[f"{role}_key_id"]
         suites = report["transfer_ciphers"]
-        assert suites["frozen"] is None
+        assert (suites["frozen"] is not None) == frozen
+        if frozen:
+            history = suites["frozen"]
+            assert history["runs"] == history["aes256_gcm_runs"] > 0
+            assert dependencies["frozen"]["member"] == (
+                f"raft/native/{scope}/group-{owner.rsplit('/', 2)[-2]}/index-{index}/frozen"
+            )
         assert (suites["witness"] is not None) == bool(manifest_len)
         assert suites["payload"]["cipher"] == "aes256-gcm"
         assert suites["payload"]["envelope_cipher"] == "aes256-gcm"
@@ -6464,6 +6511,138 @@ def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
             )
             _raft_snapshot_command(binary, reference, owner, new, reject=True)
     return reference
+
+
+@e2e_resource("antfly_process")
+def test_raft_encrypted_frozen_generation(monkeypatch, request):
+    """Freeze historical births and update the live relation in one SQL commit."""
+    from encrypted_volumes import encrypted_image
+    from test_encrypted_volume_recovery import keyring
+
+    psycopg = pytest.importorskip("psycopg")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("raft-frozen") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
+        rings = {}
+        for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
+            rings[role] = keyring(work / f"{role}.json", role)
+            monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(rings[role]))
+        cluster = MetadataPgwireRecoveryCluster(
+            binary,
+            backend="raft",
+            root_parent=work,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+            data_health=True,
+        )
+        try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            historical = secrets.token_hex(32)
+            live = secrets.token_hex(32)
+            with cluster.connect() as db:
+                db.execute(
+                    "CREATE TABLE frozen_seed (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
+                )
+                db.execute("BEGIN")
+                db.execute("TRUNCATE frozen_seed")
+                with db.cursor().copy(
+                    "COPY frozen_seed FROM STDIN WITH (FORMAT CSV, FREEZE)"
+                ) as stream:
+                    stream.write(f"1,52,{historical}\n2,55,{live}\n")
+                db.execute(
+                    f"UPDATE frozen_seed SET amount = 53, note = '{live}' WHERE id = 1"
+                )
+                db.execute("COMMIT")
+                assert db.execute(
+                    "SELECT amount FROM frozen_seed ORDER BY id"
+                ).fetchall() == [(53,), (55,)]
+
+                for amount in range(79, 85):
+                    assert (
+                        db.execute(
+                            f"UPDATE frozen_seed SET amount = {amount} WHERE id = 1"
+                        ).rowcount
+                        == 1
+                    )
+
+            def inspect():
+                transfers = 0
+                markers = list(cluster.root.rglob("table-db.frozen-import-*.enrolled"))
+                assert len(markers) == len(cluster.data_node_ids), cluster.debug_logs()
+                for marker in markers:
+                    frozen = marker.with_suffix("")
+                    replica = frozen.parent.parent
+                    _assert_markers_absent(
+                        replica, [historical.encode(), live.encode()]
+                    )
+                    identity = (replica / "root_identity.checkpoint").read_bytes()
+                    group = int(frozen.parent.name.removeprefix("group-"))
+                    ((primary, owner), _) = _table_directory_stores(
+                        replica, group, identity, "raft"
+                    )
+                    history = hashlib.sha256(
+                        b"antfly/raft/frozen-primary/v1\x00" + owner.encode()
+                    ).hexdigest()
+                    journal = hashlib.sha256(
+                        b"antfly/raft/change-journal/v1\x00" + history.encode()
+                    ).hexdigest()
+                    _verify_directory_key(
+                        binary, primary, owner, rings["PRIMARY"], "PRIMARY"
+                    )
+                    _verify_directory_key(
+                        binary, frozen, history, rings["PRIMARY"], "PRIMARY"
+                    )
+                    _verify_directory_key(binary, frozen, owner, rings["PRIMARY"], None)
+                    _verify_directory_key(
+                        binary,
+                        frozen / "change_journal",
+                        journal,
+                        rings["PRIMARY"],
+                        "PRIMARY",
+                    )
+
+                    node = int(replica.name.split("-")[1])
+                    ((wal, wal_owner),) = _raft_wal_directories(
+                        replica, node, (group,), identity
+                    )
+                    snapshots = wal.parent.parent / "snapshots"
+                    for snapshot in snapshots.glob("state-*.snap"):
+                        _raft_snapshot_command(
+                            binary,
+                            snapshot,
+                            wal_owner,
+                            rings["WAL"],
+                            transfer=rings["DATA_SNAPSHOT"],
+                            scope=cluster.process_env[
+                                "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"
+                            ],
+                            frozen=True,
+                        )
+                        transfers += 1
+                assert transfers, cluster.debug_logs()
+
+            cluster.restart_cold_majority(
+                metadata=False, voters=(0, 1, 2), inspect_stopped=inspect
+            )
+            with cluster.connect() as db:
+
+                def recovered():
+                    try:
+                        rows = db.execute(
+                            "SELECT amount FROM frozen_seed ORDER BY id"
+                        ).fetchall()
+                    except psycopg.errors.SerializationFailure:
+                        # Retry the entire autocommit read while the cold voters elect.
+                        return False
+                    assert rows == [(84,), (55,)]
+                    return True
+
+                assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
+        finally:
+            cluster.stop()
+    record_volume_evidence(request)
 
 
 @e2e_resource("antfly_process")
