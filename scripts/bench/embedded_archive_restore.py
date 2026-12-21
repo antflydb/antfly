@@ -371,12 +371,13 @@ def restore_directory(root, destination):
         yield destination
 
 
-def restore(root, destination=None, file_keyring=None):
+def restore(root, destination=None, file_keyring=None, *, source_sha256=None):
     import antfly_embedded as af
 
     info = json.loads((root / "fixture.json").read_text())
     archive = root / "backup.afe"
     recovery = file_keyring or root / "restore-key.json"
+    pin = {} if source_sha256 is None else {"source_sha256": source_sha256}
     with restore_directory(root, destination) as tmp:
         path = tmp / "target.aflite"
         usage_start = resource.getrusage(resource.RUSAGE_SELF)
@@ -385,7 +386,7 @@ def restore(root, destination=None, file_keyring=None):
         with af.create(path, file_keyring=recovery) as db:
             ready = time.monotonic()
             db.import_encrypted_file(
-                archive, keyring=root / "archive-key.json", staging_dir=tmp
+                archive, keyring=root / "archive-key.json", staging_dir=tmp, **pin
             )
             imported = time.monotonic()
             import_peak = peak_rss_bytes()
@@ -399,6 +400,7 @@ def restore(root, destination=None, file_keyring=None):
         return {
             **info,
             **verification,
+            "verified_source_sha256": source_sha256,
             "archive_bytes": archive.stat().st_size,
             "restore_seconds": closed - start,
             "restore_cpu_seconds": cpu_seconds,
@@ -577,10 +579,13 @@ def profiled_restore(
     timeout=None,
     cold_reopen=False,
     low_memory=None,
+    source_sha256=None,
 ):
     # Use a separate process so native diagnostics and RSS belong to one
     # restore. Its internal timer still excludes startup and verification.
     command = [sys.executable, __file__, "restore", str(root)]
+    if source_sha256 is not None:
+        command.extend(["--source-sha256", source_sha256])
     if destination is not None:
         command.extend(["--destination-dir", str(destination)])
     if file_keyring is not None:
@@ -637,6 +642,8 @@ def profiled_restore(
         print(result.stderr, file=sys.stderr, end="")
         result.check_returncode()
     report = json.loads(result.stdout)
+    if report.get("verified_source_sha256") != source_sha256:
+        raise ValueError("restore source digest missing or unexpected")
     phases = parse_profile(result.stderr)
     if low_memory is not None:
         modes = [p.get("low_memory") for p in phases if p["phase"] == "open_generation"]
@@ -688,6 +695,7 @@ def compare(
     candidate_first=False,
     low_memory_candidate=False,
     same_build_control=False,
+    pinned_candidate=False,
 ):
     """Alternate fresh processes over the same immutable archive and keyrings."""
     if trials < 1:
@@ -707,14 +715,18 @@ def compare(
         "candidate": candidate.resolve(strict=True),
     }
     digests = {name: _digest(path) for name, path in libraries.items()}
+    if pinned_candidate and (low_memory_candidate or same_build_control):
+        raise ValueError(
+            "pin comparison requires identical allocator modes and no control"
+        )
     if same_build_control:
         if low_memory_candidate:
             raise ValueError("control requires identical allocator modes")
         if libraries["baseline"] != libraries["candidate"]:
             raise ValueError("control requires the same library path")
-    elif low_memory_candidate:
+    elif low_memory_candidate or pinned_candidate:
         if digests["baseline"] != digests["candidate"]:
-            raise ValueError("allocator comparison requires the same library build")
+            raise ValueError("mode comparison requires the same library build")
     elif digests["baseline"] == digests["candidate"]:
         raise ValueError("expected two distinct library builds")
     runs = {name: [] for name in libraries}
@@ -732,6 +744,9 @@ def compare(
                 timeout=timeout,
                 cold_reopen=cold_reopen,
                 low_memory=(name == "candidate") if low_memory_candidate else None,
+                source_sha256=original[0]
+                if pinned_candidate and name == "candidate"
+                else None,
             )
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during restore")
@@ -741,7 +756,9 @@ def compare(
     return {
         "archive_sha256": original[0],
         "comparison": (
-            "control"
+            "source_pin"
+            if pinned_candidate
+            else "control"
             if same_build_control
             else "allocator"
             if low_memory_candidate
@@ -916,6 +933,11 @@ def main():
         action="store_true",
         help="use the same library for both modes and require observed allocator selection",
     )
+    modes.add_argument(
+        "--pinned-candidate",
+        action="store_true",
+        help="use one library and verify the fixture ciphertext digest during candidate imports",
+    )
     paired.add_argument(
         "--candidate-first",
         action="store_true",
@@ -926,6 +948,10 @@ def main():
     )
     read = commands.add_parser("restore", help="measure one restore")
     read.add_argument("directory", type=Path)
+    read.add_argument(
+        "--source-sha256",
+        help="require this SHA-256 of the exact AFE input during import",
+    )
     read.add_argument(
         "--file-keyring",
         type=Path,
@@ -1041,6 +1067,8 @@ def main():
                 )
             worker_options["timeout"] = args.timeout_seconds
         if paired:
+            if args.pinned_candidate:
+                worker_options["pinned_candidate"] = True
             if args.same_build_control:
                 worker_options["same_build_control"] = True
             if args.low_memory_candidate:
@@ -1055,6 +1083,8 @@ def main():
                 **worker_options,
             )
         else:
+            if args.source_sha256 is not None:
+                worker_options["source_sha256"] = args.source_sha256
             run = profiled_restore if args.profile else restore
             report = run(
                 args.directory,

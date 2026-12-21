@@ -164,6 +164,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
 
     order = []
     observed = []
+    pins = []
     emit_mode = False
 
     def run(command, *, env, **kwargs):
@@ -174,6 +175,11 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
             diagnostics = diagnostics.replace(
                 "open_generation ", f"open_generation low_memory={mode} "
             )
+        pins.append(
+            command[command.index("--source-sha256") + 1]
+            if "--source-sha256" in command
+            else None
+        )
         order.append(env["ANTFLY_LIBRARY"])
         assert env["ANTFLY_LITE_RESTORE_PROFILE"] == "1"
         if len(order) > 4:
@@ -198,6 +204,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                     ),
                     len(order),
                 )
+                | {"verified_source_sha256": pins[-1]}
             ),
             diagnostics,
         )
@@ -226,6 +233,22 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
             same_build_control=True,
             low_memory_candidate=True,
         )
+    with pytest.raises(ValueError, match="same library"):
+        compare(tmp_path, baseline, candidate, 1, pinned_candidate=True)
+    with pytest.raises(ValueError, match="identical allocator"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            pinned_candidate=True,
+            low_memory_candidate=True,
+        )
+    pins.clear()
+    pinned = compare(tmp_path, baseline, baseline, 2, pinned_candidate=True)
+    assert pinned["comparison"] == "source_pin"
+    assert pins == [None, pinned["archive_sha256"], pinned["archive_sha256"], None]
+    order.clear()
     control = compare(tmp_path, baseline, baseline, 2, same_build_control=True)
     assert control["comparison"] == "control"
     assert order == [str(baseline.resolve())] * 4
@@ -804,3 +827,27 @@ def test_vector_restore_rejects_changed_projection_with_valid_counts(
     definitions[name][1].update(change)
     with pytest.raises(ValueError, match=f"changed {name} projection"):
         verify_vectors(Table(), 4, 128, primary_dense=primary_dense)
+
+
+@pytest.mark.parametrize(
+    ("requested", "reported"),
+    [("a" * 64, None), ("a" * 64, "b" * 64), (None, "a" * 64)],
+)
+def test_restore_rejects_inconsistent_pin_evidence(
+    tmp_path, monkeypatch, requested, reported
+):
+    import json
+    import subprocess
+    import embedded_archive_restore as bench
+
+    def worker(command, **kwargs):
+        if requested is None:
+            assert "--source-sha256" not in command
+        else:
+            assert command[command.index("--source-sha256") + 1] == requested
+        evidence = {} if reported is None else {"verified_source_sha256": reported}
+        return subprocess.CompletedProcess(command, 0, json.dumps(evidence), "")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    with pytest.raises(ValueError, match="restore source digest missing or unexpected"):
+        bench.profiled_restore(tmp_path, source_sha256=requested)

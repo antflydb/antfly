@@ -1425,6 +1425,43 @@ and medians. The benchmark checks the archive, metadata and keyrings for
 changes, then reports process high-water marks through import and close.
 Reopen, row checks and repeated searches follow those measurements.
 
+To compare ciphertext pinning on a single build, use a new fixture on
+an encrypted volume. The parent computes the fixture SHA-256 before
+timing and requires the candidate worker to report that digest. For
+recovery, supply `restore --source-sha256` from trusted inventory.
+Hashing the input at benchmark setup only establishes a comparison
+control.
+
+```sh
+python3 scripts/bench/embedded_archive_restore.py prepare "$FIXTURE" \
+  --encrypted-source --rows 32768 --value-bytes 4096 --term-only --index-searches 512
+python3 scripts/bench/embedded_archive_restore.py compare "$FIXTURE" \
+  --baseline "$ANTFLY_LIBRARY" --candidate "$ANTFLY_LIBRARY" \
+  --pinned-candidate --trials 4 --cold-reopen --timeout-seconds 900 \
+  --max-peak-rss-bytes 2147483648 --max-cold-reopen-rss-bytes 1073741824
+```
+
+On arm64 macOS 27.0.1 with encrypted APFS, the stripped baseline-CPU
+ReleaseFast library `ca60734ee436` exported a 191,915,245-byte archive
+(`05dca0e77675`) in 5.32 s and rejected a different digest. All eight
+restores and independent reopens passed row, integrity and index checks.
+The table gives medians with observed ranges in parentheses.
+
+| Measurement | Unpinned | Pinned |
+|---|---:|---:|
+| Restore through close, s | 31.05 (26.38–43.01) | 38.24 (29.94–48.93) |
+| CPU, s | 5.06 (4.95–5.23) | 5.15 (4.98–5.37) |
+| Archive throughput, MiB/s | 5.90 | 4.83 |
+| Peak RSS through close, MiB | 265.6 (252.3–303.4) | 275.9 (262.0–279.7) |
+| Independent reopen peak RSS, MiB | 181.9 (153.6–186.9) | 186.7 (165.3–187.9) |
+| First / repeat 512 searches after reopen, ms | 116 / 79 | 101 / 76 |
+
+Primary staging alone took a median 25.13 s unpinned and 32.67 s pinned.
+One pinned restore finished faster than its paired control. With four
+pairs and variable staging times, the wall-time difference cannot be
+attributed to digest computation alone. Reopen isolates process state
+while the OS file cache may remain warm.
+
 Use `--max-peak-rss-bytes` on `restore` or `compare` to check a workload
 against a measured ceiling. The report includes `memory_check` even on a
 limit failure. One excessive candidate trial fails the comparison,
