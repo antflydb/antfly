@@ -33,17 +33,18 @@ import (
 // worker needs a separate credential, grant and serving policy on both
 // sides. The operator never writes a handoff or checkpoint directly.
 type TenantPlacementPlan struct {
-	TenantID      string                  `json:"tenant_id"`
-	GrantsTableID uint64                  `json:"grants_table_id"`
-	Generation    uint64                  `json:"generation"`
-	Mode          string                  `json:"mode"`
-	Worker        string                  `json:"worker"`
-	Targets       []TenantPlacementTarget `json:"targets"`
-	Text          bool                    `json:"text,omitempty"`
-	Vector        bool                    `json:"vector,omitempty"`
-	Promote       TenantWorkThresholds    `json:"promote,omitempty"`
-	Demote        TenantWorkThresholds    `json:"demote,omitempty"`
-	ColdWindows   uint8                   `json:"cold_windows,omitempty"`
+	ManagedWorkers bool                    `json:"managed_workers,omitempty"`
+	TenantID       string                  `json:"tenant_id"`
+	GrantsTableID  uint64                  `json:"grants_table_id"`
+	Generation     uint64                  `json:"generation"`
+	Mode           string                  `json:"mode"`
+	Worker         string                  `json:"worker"`
+	Targets        []TenantPlacementTarget `json:"targets"`
+	Text           bool                    `json:"text,omitempty"`
+	Vector         bool                    `json:"vector,omitempty"`
+	Promote        TenantWorkThresholds    `json:"promote,omitempty"`
+	Demote         TenantWorkThresholds    `json:"demote,omitempty"`
+	ColdWindows    uint8                   `json:"cold_windows,omitempty"`
 }
 
 type TenantPlacementTarget struct {
@@ -166,14 +167,17 @@ func TenantKeyRequest(table, column string) (SQLRequest, error) {
 
 // TenantPlacementStatus separates requested placement from serving ownership.
 type TenantPlacementStatus struct {
-	Root       uint64 `json:"root,string"`
-	Target     uint64 `json:"target,string"`
-	Generation uint64 `json:"generation,string"`
-	Mode       string `json:"mode"`
-	Text       bool   `json:"text"`
-	Vector     bool   `json:"vector"`
-	Owner      string `json:"owner"`
-	Epoch      uint64 `json:"epoch,string"`
+	Phase         string `json:"phase,omitempty"`
+	BlockedReason string `json:"blocked_reason,omitempty"`
+	RowsMoved     uint64 `json:"rows_moved,string,omitempty"`
+	Root          uint64 `json:"root,string"`
+	Target        uint64 `json:"target,string"`
+	Generation    uint64 `json:"generation,string"`
+	Mode          string `json:"mode"`
+	Text          bool   `json:"text"`
+	Vector        bool   `json:"vector"`
+	Owner         string `json:"owner"`
+	Epoch         uint64 `json:"epoch,string"`
 }
 
 // ShowTenantPlacement reads the complete placement group as a local operator.
@@ -237,6 +241,79 @@ func (c *AntflyClient) SetTenantPlacement(ctx context.Context, tenant, mode stri
 	return nil
 }
 
+// TenantRekeyStatus describes one authenticated tenant's physical key conversion.
+// A canceled conversion leaves mixed reads available. Only ready enables pruning.
+type TenantRekeyStatus struct {
+	TableID       uint64 `json:"table_id,string"`
+	Generation    uint64 `json:"generation,string"`
+	Phase         string `json:"phase"`
+	BlockedReason string `json:"blocked_reason"`
+	RowsMoved     uint64 `json:"rows_moved,string"`
+}
+
+func rekeyRequest(tenant, table string) (SQLRequest, error) {
+	if _, err := NewTenantPartition(tenant); err != nil {
+		return SQLRequest{}, err
+	}
+	if !tenantIdentifier.MatchString(table) || table == migrationControl {
+		return SQLRequest{}, errors.New("invalid migration table")
+	}
+	value, _ := json.Marshal(tenant)
+	return SQLRequest{Statement: fmt.Sprintf(`SHOW TENANT $1 MIGRATION ON "%s"`, table), Parameters: []json.RawMessage{value}}, nil
+}
+
+func (c *AntflyClient) ShowTenantMigration(ctx context.Context, tenant, table string) (TenantRekeyStatus, error) {
+	var s TenantRekeyStatus
+	req, err := rekeyRequest(tenant, table)
+	if err != nil {
+		return s, err
+	}
+	result, err := c.ExecuteSQL(ctx, req)
+	if err != nil {
+		return s, err
+	}
+	var raw string
+	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || json.Unmarshal([]byte(raw), &s) != nil || s.TableID == 0 || (s.Phase == "idle") != (s.Generation == 0) {
+		return TenantRekeyStatus{}, errors.New("invalid tenant migration status")
+	}
+	switch s.Phase {
+	case "idle", "queued", "copying", "validating", "ready", "canceled":
+		return s, nil
+	default:
+		return TenantRekeyStatus{}, errors.New("unknown tenant migration phase")
+	}
+}
+
+// SetTenantMigration starts or resumes a job using a separately authorized
+// worker. For cancellation pass "canceled" and an empty worker. An uncertain
+// result must be reconciled by reading the generation before retrying.
+func (c *AntflyClient) SetTenantMigration(ctx context.Context, tenant, table, state, worker string, expected uint64) error {
+	req, err := rekeyRequest(tenant, table)
+	if err != nil {
+		return err
+	}
+	if (state != "running" && state != "canceled") || state == "canceled" && worker != "" || (expected == 0 && worker == "") {
+		return errors.New("invalid migration state")
+	}
+	req.Statement = fmt.Sprintf(`ALTER TENANT $1 SET MIGRATION ON "%s" = '%s'`, table, state)
+	if worker != "" {
+		kind, name, _ := strings.Cut(worker, ":")
+		if (kind != "basic" && kind != "api-key") || name == "" || len(worker) > 256 || !utf8.ValidString(worker) || strings.ContainsAny(worker, "\x00'\\\r\n") {
+			return errors.New("invalid migration worker")
+		}
+		req.Statement += " USING '" + worker + "'"
+	}
+	req.Statement += fmt.Sprintf(" IF GENERATION %d", expected)
+	response, err := c.ExecuteSQL(ctx, req)
+	if err != nil {
+		return err
+	}
+	if response == nil || response.CommandTag != "ALTER TENANT" || response.MutationOutcome != "committed" {
+		return errors.New("migration publication unconfirmed")
+	}
+	return nil
+}
+
 func (r placementRequest) changed(raw []byte) (bool, error) {
 	if raw == nil {
 		return true, nil
@@ -282,7 +359,13 @@ func (c *AntflyClient) ApplyTenantPlacement(ctx context.Context, p TenantPlaceme
 	tx := c.NewTransaction()
 	reader := TenantMigration{client: c}
 	docs := map[string]any{}
-	for key, req := range requests {
+	scope, err := NewTenantPartition(p.TenantID)
+	if err != nil {
+		return err
+	}
+	for _, target := range p.Targets {
+		key := fmt.Sprintf("c1/%d/%splacement", target.Root, scope.prefix)
+		req := requests[key]
 		raw, err := reader.read(ctx, tx, migrationControl, key)
 		if err != nil {
 			return err
@@ -290,6 +373,33 @@ func (c *AntflyClient) ApplyTenantPlacement(ctx context.Context, p TenantPlaceme
 		change, err := req.changed(raw)
 		if err != nil {
 			return err
+		}
+		if p.ManagedWorkers {
+			id := fmt.Sprintf("w1/%d/%sstate", req.Root, scope.prefix)
+			prior, err := reader.read(ctx, tx, migrationControl, id)
+			if err != nil {
+				return err
+			}
+			if prior != nil {
+				var task struct {
+					Generation uint64 `json:"generation"`
+					Root       uint64 `json:"root"`
+					Target     uint64 `json:"target"`
+					Worker     string `json:"worker"`
+					Source     string `json:"source"`
+				}
+				if json.Unmarshal(prior, &task) != nil || task.Root != req.Root || task.Target != req.Target || task.Generation == 0 || task.Generation > req.Generation || task.Generation == req.Generation && (task.Source != target.Source || task.Worker != req.Worker) {
+					return ErrPlacementConflict
+				}
+				if task.Generation == req.Generation {
+					if change {
+						return ErrPlacementConflict
+					}
+					continue
+				}
+			}
+			docs[id] = map[string]any{"root": req.Root, "target": req.Target, "generation": req.Generation, "worker": req.Worker, "source": target.Source}
+			docs["jq/"+id] = map[string]any{"pending": true}
 		}
 		if !change {
 			continue

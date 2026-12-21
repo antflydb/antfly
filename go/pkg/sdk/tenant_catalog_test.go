@@ -106,6 +106,14 @@ func TestTenantPlacementStatements(t *testing.T) {
 	if c.SetTenantPlacement(t.Context(), "a", "shared'; SELECT 1", nil) == nil {
 		t.Fatal("unexpected SQL mode")
 	}
+	for _, worker := range []string{"", "basic:u' OR true", "basic:", "root", "api-key:k\n"} {
+		if c.SetTenantMigration(t.Context(), "t0", "docs", "running", worker, 0) == nil {
+			t.Fatal(worker)
+		}
+	}
+	if _, err := rekeyRequest("t0", "docs; DROP TABLE docs"); err == nil {
+		t.Fatal("unsafe relation")
+	}
 	if _, err := c.ShowTenantPlacement(t.Context(), ""); err == nil {
 		t.Fatal("missing tenant")
 	}
@@ -205,8 +213,11 @@ func TestTenantPlacementPublication(t *testing.T) {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(body, []byte(`"root":18446744073709551615`)) || bytes.Count(body, []byte(`"version":"0"`)) != 2 || bytes.Count(body, []byte("/placement")) != 4 {
+		if !bytes.Contains(body, []byte(`"root":18446744073709551615`)) || bytes.Count(body, []byte(`"version":"0"`)) != map[bool]int{false: 2, true: 4}[plan.ManagedWorkers] || bytes.Count(body, []byte("/placement")) != 4 {
 			t.Errorf("bad transaction %s", body)
+		}
+		if plan.ManagedWorkers && (!bytes.Contains(body, []byte("jq/w1/1/t/YS9i/")) || !bytes.Contains(body, []byte("jq/w1/18446744073709551615/t/YS9i/"))) {
+			t.Error("missing durable queue entries")
 		}
 		committed = true
 		fmt.Fprint(w, `{"status":"committed"}`)
@@ -217,7 +228,11 @@ func TestTenantPlacementPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if err := c.ApplyTenantPlacement(t.Context(), plan); err != nil || !committed {
-		t.Fatal(err)
+	for _, enabled := range []bool{false, true} {
+		committed = false
+		plan.ManagedWorkers = enabled
+		if err := c.ApplyTenantPlacement(t.Context(), plan); err != nil || !committed {
+			t.Fatal(err)
+		}
 	}
 }
