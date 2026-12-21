@@ -255,7 +255,7 @@ const OpProfileEntry = struct {
     total_ns: u64 = 0,
 };
 
-const OpProfiler = struct {
+pub const OpProfiler = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayListUnmanaged(OpProfileEntry) = .empty,
 
@@ -263,7 +263,7 @@ const OpProfiler = struct {
         self.entries.deinit(self.allocator);
     }
 
-    fn add(self: *OpProfiler, name: []const u8, ns: u64) !void {
+    pub fn add(self: *OpProfiler, name: []const u8, ns: u64) !void {
         for (self.entries.items) |*entry| {
             if (std.mem.eql(u8, entry.name, name)) {
                 entry.count += 1;
@@ -278,7 +278,7 @@ const OpProfiler = struct {
         });
     }
 
-    fn print(self: *OpProfiler) void {
+    pub fn print(self: *OpProfiler) void {
         std.debug.print("[graph-op-profile] top ops by wall time\n", .{});
         var printed: usize = 0;
         var last_ns: ?u64 = null;
@@ -371,7 +371,7 @@ fn graphExecTraceEnabled() bool {
     return value.len > 0 and !std.mem.eql(u8, value, "0") and !std.ascii.eqlIgnoreCase(value, "false");
 }
 
-fn graphOpProfileEnabled() bool {
+pub fn graphOpProfileEnabled() bool {
     return platform.env.getenvBoolDefault("TERMITE_GRAPH_OP_PROFILE", false);
 }
 
@@ -475,11 +475,11 @@ fn graphExecDiag(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("[graph-exec] " ++ fmt ++ "\n", args);
 }
 
-fn graphNowNs() u64 {
+pub fn graphNowNs() u64 {
     return platform.time.monotonicNs();
 }
 
-fn graphElapsedNs(start_ns: u64, end_ns: u64) u64 {
+pub fn graphElapsedNs(start_ns: u64, end_ns: u64) u64 {
     if (end_ns <= start_ns) return 0;
     return end_ns - start_ns;
 }
@@ -2517,6 +2517,11 @@ pub fn executeNode(
     state: *ExecState,
 ) !CT {
     const n = graph.node(node_id);
+    // Common dynamic shapes fit on the stack. The backend can still
+    // allocate larger ranks or temporary metadata from the fallback.
+    var shape_bytes: [4 * ml.graph.shape.max_rank * @sizeOf(i64)]u8 align(@alignOf(i64)) = undefined;
+    var shape_storage: std.heap.BufferFirstAllocator = .init(&shape_bytes, std.heap.page_allocator);
+    const shape_allocator = shape_storage.allocator();
     const ins = n.getInputs();
 
     // Helper to get a computed input CT
@@ -2662,6 +2667,11 @@ pub fn executeNode(
         },
 
         .fused_gelu_exact => {
+            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
+                if (cb.vtable.geluExactConsume) |consume| {
+                    if (try consume(cb.ptr, V.get(ins[0]))) |result| return result;
+                }
+            }
             if (try cb.geluExact(V.get(ins[0]))) |device_result| return device_result;
             return executeExactGeluFallback(graph.allocator, n.output_shape, cb, V.get(ins[0]));
         },
@@ -2690,6 +2700,18 @@ pub fn executeNode(
             return executeGeluBackwardFallback(graph.allocator, graph.node(ins[0]).output_shape, cb, V.get(ins[0]), V.get(ins[1]), true);
         },
 
+        .fused_channel_residual => |attrs| {
+            const run = cb.vtable.channelResidual orelse return error.UnsupportedPrimitiveOp;
+            return run(cb.ptr, V.get(ins[0]), V.get(ins[1]), graph.node(node_id).output_shape.dims[0..4].*, attrs);
+        },
+        .fused_conv2d_post => |attrs| {
+            const run = cb.vtable.convPost orelse return error.UnsupportedPrimitiveOp;
+            return run(cb.ptr, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), if (ins.len == 4) V.get(ins[3]) else null, attrs);
+        },
+        .fused_hard_activation => |activation| {
+            const run = cb.vtable.hardActivation orelse return error.UnsupportedPrimitiveOp;
+            return run(cb.ptr, V.get(ins[0]), activation);
+        },
         .fused_relu => {
             if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
                 if (try cb.unaryConsume(.relu, V.get(ins[0]))) |consumed| return consumed;
@@ -2802,6 +2824,7 @@ pub fn executeNode(
         },
 
         .fused_add_mul_scalar => {
+            if (cb.vtable.scalarResidual) |run| if (try run(cb.ptr, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), false)) |value| return value;
             if (try cb.addMultiplyScalarTensor(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]))) |fused| return fused;
             const sum = try cb.add(V.get(ins[0]), V.get(ins[1]));
             errdefer cb.free(sum);
@@ -3082,8 +3105,8 @@ pub fn executeNode(
         },
 
         .fused_conv1d => |attrs| {
-            const input_actual = cb.tensorShape(V.get(ins[0]), std.heap.page_allocator) catch null;
-            defer if (input_actual) |dims| std.heap.page_allocator.free(dims);
+            const input_actual = cb.tensorShape(V.get(ins[0]), shape_allocator) catch null;
+            defer if (input_actual) |dims| shape_allocator.free(dims);
             const input_declared = graph.node(ins[0]).output_shape;
             return cb.conv1d(
                 V.get(ins[0]),
@@ -3100,8 +3123,8 @@ pub fn executeNode(
         },
 
         .fused_conv2d => |attrs| {
-            const input_actual = cb.tensorShape(V.get(ins[0]), std.heap.page_allocator) catch null;
-            defer if (input_actual) |dims| std.heap.page_allocator.free(dims);
+            const input_actual = cb.tensorShape(V.get(ins[0]), shape_allocator) catch null;
+            defer if (input_actual) |dims| shape_allocator.free(dims);
             const input_declared = graph.node(ins[0]).output_shape;
             return cb.conv2d(
                 V.get(ins[0]),
@@ -3296,8 +3319,8 @@ pub fn executeNode(
             const out_rank = n.output_shape.rank();
             if (out_rank < 1) return result;
             var out_dims: [8]i64 = undefined;
-            const actual = cb.tensorShape(result, std.heap.page_allocator) catch return result;
-            defer std.heap.page_allocator.free(actual);
+            const actual = cb.tensorShape(result, shape_allocator) catch return result;
+            defer shape_allocator.free(actual);
             const runtime_dims = resolveRuntimeReshapeDims(actual, graph.node(ins[0]).output_shape, n.output_shape, &out_dims) orelse return result;
             if (safeElementCountFromDims(runtime_dims) != safeElementCountFromDims(actual)) return result;
             const reshaped = cb.primReshape(result, runtime_dims) catch return result;
@@ -3332,8 +3355,8 @@ pub fn executeNode(
             const out_rank = n.output_shape.rank();
             if (out_rank < 1) return result;
             var out_dims: [8]i64 = undefined;
-            const actual = cb.tensorShape(result, std.heap.page_allocator) catch return result;
-            defer std.heap.page_allocator.free(actual);
+            const actual = cb.tensorShape(result, shape_allocator) catch return result;
+            defer shape_allocator.free(actual);
             const runtime_dims = resolveRuntimeReshapeDims(actual, graph.node(ins[0]).output_shape, n.output_shape, &out_dims) orelse return result;
             if (safeElementCountFromDims(runtime_dims) != safeElementCountFromDims(actual)) return result;
             const reshaped = cb.primReshape(result, runtime_dims) catch return result;
@@ -3432,10 +3455,10 @@ pub fn executeNode(
             }
             const a_declared_ct = a_reshaped orelse a_val;
             const b_declared_ct = b_reshaped orelse b_val;
-            const a_actual = cb.tensorShape(a_declared_ct, std.heap.page_allocator) catch null;
-            defer if (a_actual) |shape| std.heap.page_allocator.free(shape);
-            const b_actual = cb.tensorShape(b_declared_ct, std.heap.page_allocator) catch null;
-            defer if (b_actual) |shape| std.heap.page_allocator.free(shape);
+            const a_actual = cb.tensorShape(a_declared_ct, shape_allocator) catch null;
+            defer if (a_actual) |shape| shape_allocator.free(shape);
+            const b_actual = cb.tensorShape(b_declared_ct, shape_allocator) catch null;
+            defer if (b_actual) |shape| shape_allocator.free(shape);
             var a_broadcast: ?CT = null;
             defer if (a_broadcast) |value| cb.free(value);
             var b_broadcast: ?CT = null;
@@ -3552,10 +3575,10 @@ pub fn executeNode(
                 },
                 else => unreachable,
             } catch |err| {
-                const lhs_actual = cb.tensorShape(a_ct, std.heap.page_allocator) catch null;
-                defer if (lhs_actual) |shape| std.heap.page_allocator.free(shape);
-                const rhs_actual = cb.tensorShape(b_ct, std.heap.page_allocator) catch null;
-                defer if (rhs_actual) |shape| std.heap.page_allocator.free(shape);
+                const lhs_actual = cb.tensorShape(a_ct, shape_allocator) catch null;
+                defer if (lhs_actual) |shape| shape_allocator.free(shape);
+                const rhs_actual = cb.tensorShape(b_ct, shape_allocator) catch null;
+                defer if (rhs_actual) |shape| shape_allocator.free(shape);
                 std.log.warn("binary op failed node_id={d} op={s} lhs_id={d} rhs_id={d} lhs_op={s} rhs_op={s} lhs_declared={any} rhs_declared={any} lhs_actual={?any} rhs_actual={?any} err={s}", .{
                     node_id,
                     @tagName(n.op),
@@ -3688,14 +3711,14 @@ pub fn executeNode(
             const runtime_dims = blk: {
                 if (attrs.runtime_shape) {
                     if (ins.len < 2 or ins[1] == null_node) return error.MissingRuntimeInput;
-                    const actual = try cb.tensorShape(input_value, std.heap.page_allocator);
-                    defer std.heap.page_allocator.free(actual);
+                    const actual = try cb.tensorShape(input_value, shape_allocator);
+                    defer shape_allocator.free(actual);
                     var shape_buf: [8]i64 = undefined;
                     const shape_values = try readRuntimeShape(cb, V.get(ins[1]), &shape_buf);
                     break :blk try resolveOnnxRuntimeReshapeDims(shape_values, actual, attrs.allow_zero, &resolved_dims);
                 }
-                const actual = cb.tensorShape(input_value, std.heap.page_allocator) catch break :blk dims[0..rank];
-                defer std.heap.page_allocator.free(actual);
+                const actual = cb.tensorShape(input_value, shape_allocator) catch break :blk dims[0..rank];
+                defer shape_allocator.free(actual);
                 const input_numel = safeElementCountFromDims(actual) orelse break :blk dims[0..rank];
                 if (resolveFlattenedProjectionRestoreDims(graph, state.runtime_shapes, ins[0], attrs.new_shape, input_numel, &resolved_dims)) |resolved| {
                     break :blk resolved;
@@ -3785,8 +3808,8 @@ pub fn executeNode(
                 const shape_values = try readRuntimeShape(cb, V.get(ins[1]), &shape_buf);
                 if (shape_values.len > 0 and shape_values.len <= target_dims.len) {
                     rank = shape_values.len;
-                    const actual_input_shape = cb.tensorShape(V.get(ins[0]), std.heap.page_allocator) catch null;
-                    defer if (actual_input_shape) |actual| std.heap.page_allocator.free(actual);
+                    const actual_input_shape = cb.tensorShape(V.get(ins[0]), shape_allocator) catch null;
+                    defer if (actual_input_shape) |actual| shape_allocator.free(actual);
                     const effective_input_shape = actual_input_shape orelse in_shape;
                     for (0..rank) |d| {
                         var target_dim = shape_values[d];
@@ -3823,11 +3846,11 @@ pub fn executeNode(
                 }
                 const declared_numel = safeNumel(in_shape);
                 if (target_known and declared_numel != null and declared_numel.? != target_numel) {
-                    const actual = cb.tensorShape(V.get(ins[0]), std.heap.page_allocator) catch |err| switch (err) {
+                    const actual = cb.tensorShape(V.get(ins[0]), shape_allocator) catch |err| switch (err) {
                         error.UnsupportedShape => null,
                         else => return err,
                     };
-                    defer if (actual) |shape| std.heap.page_allocator.free(shape);
+                    defer if (actual) |shape| shape_allocator.free(shape);
                     if (actual) |shape| {
                         if (safeNumel(shape) == target_numel) {
                             return cb.primReshape(V.get(ins[0]), target_dims[0..rank]);
@@ -3866,10 +3889,10 @@ pub fn executeNode(
                 attrs.rhs_batch[0..attrs.num_batch],
             ) catch |err| {
                 if (err == error.UnsupportedShape) {
-                    const lhs_actual = cb.tensorShape(lhs_r orelse V.get(ins[0]), std.heap.page_allocator) catch null;
-                    defer if (lhs_actual) |shape| std.heap.page_allocator.free(shape);
-                    const rhs_actual = cb.tensorShape(rhs_r orelse V.get(ins[1]), std.heap.page_allocator) catch null;
-                    defer if (rhs_actual) |shape| std.heap.page_allocator.free(shape);
+                    const lhs_actual = cb.tensorShape(lhs_r orelse V.get(ins[0]), shape_allocator) catch null;
+                    defer if (lhs_actual) |shape| shape_allocator.free(shape);
+                    const rhs_actual = cb.tensorShape(rhs_r orelse V.get(ins[1]), shape_allocator) catch null;
+                    defer if (rhs_actual) |shape| shape_allocator.free(shape);
                     std.log.warn("dot_general execution failed node_id={d} lhs_id={d} rhs_id={d} lhs_shape={any} rhs_shape={any} lhs_contracting={any} rhs_contracting={any} lhs_batch={any} rhs_batch={any}", .{
                         node_id,
                         ins[0],
@@ -3897,8 +3920,8 @@ pub fn executeNode(
                             graph.node(lhs_inputs[0]).output_shape,
                         });
                         if (values[lhs_inputs[0]]) |lhs0_val| {
-                            const lhs0_actual = cb.tensorShape(lhs0_val, std.heap.page_allocator) catch null;
-                            defer if (lhs0_actual) |shape| std.heap.page_allocator.free(shape);
+                            const lhs0_actual = cb.tensorShape(lhs0_val, shape_allocator) catch null;
+                            defer if (lhs0_actual) |shape| shape_allocator.free(shape);
                             std.log.warn("dot_general lhs input0 actual={?any}", .{lhs0_actual});
                         }
                         const lhs0_inputs = graph.node(lhs_inputs[0]).getInputs();
@@ -3917,8 +3940,8 @@ pub fn executeNode(
                             graph.node(lhs_inputs[1]).output_shape,
                         });
                         if (values[lhs_inputs[1]]) |lhs1_val| {
-                            const lhs1_actual = cb.tensorShape(lhs1_val, std.heap.page_allocator) catch null;
-                            defer if (lhs1_actual) |shape| std.heap.page_allocator.free(shape);
+                            const lhs1_actual = cb.tensorShape(lhs1_val, shape_allocator) catch null;
+                            defer if (lhs1_actual) |shape| shape_allocator.free(shape);
                             std.log.warn("dot_general lhs input1 actual={?any}", .{lhs1_actual});
                         }
                     }
@@ -3929,8 +3952,8 @@ pub fn executeNode(
                             graph.node(rhs_inputs[0]).output_shape,
                         });
                         if (values[rhs_inputs[0]]) |rhs0_val| {
-                            const rhs0_actual = cb.tensorShape(rhs0_val, std.heap.page_allocator) catch null;
-                            defer if (rhs0_actual) |shape| std.heap.page_allocator.free(shape);
+                            const rhs0_actual = cb.tensorShape(rhs0_val, shape_allocator) catch null;
+                            defer if (rhs0_actual) |shape| shape_allocator.free(shape);
                             std.log.warn("dot_general rhs input0 actual={?any}", .{rhs0_actual});
                         }
                         const rhs0_inputs = graph.node(rhs_inputs[0]).getInputs();
@@ -4027,17 +4050,17 @@ pub fn executeNode(
             var indices_buf: [8]i64 = undefined;
             const indices_shape = runtimeOrDeclaredShape(state, graph, ins[1], &indices_buf);
             if (attrs.nd) {
-                const actual_input = try cb.tensorShape(V.get(ins[0]), std.heap.page_allocator);
-                defer std.heap.page_allocator.free(actual_input);
-                const actual_indices = try cb.tensorShape(V.get(ins[1]), std.heap.page_allocator);
-                defer std.heap.page_allocator.free(actual_indices);
+                const actual_input = try cb.tensorShape(V.get(ins[0]), shape_allocator);
+                defer shape_allocator.free(actual_input);
+                const actual_indices = try cb.tensorShape(V.get(ins[1]), shape_allocator);
+                defer shape_allocator.free(actual_indices);
                 return executeGatherND(std.heap.page_allocator, cb, V.get(ins[0]), V.get(ins[1]), actual_input, actual_indices, attrs.batch_dims);
             }
             if (attrs.elements) {
-                const actual_in_shape = cb.tensorShape(V.get(ins[0]), std.heap.page_allocator) catch null;
-                defer if (actual_in_shape) |shape| std.heap.page_allocator.free(shape);
-                const actual_indices_shape = cb.tensorShape(V.get(ins[1]), std.heap.page_allocator) catch null;
-                defer if (actual_indices_shape) |shape| std.heap.page_allocator.free(shape);
+                const actual_in_shape = cb.tensorShape(V.get(ins[0]), shape_allocator) catch null;
+                defer if (actual_in_shape) |shape| shape_allocator.free(shape);
+                const actual_indices_shape = cb.tensorShape(V.get(ins[1]), shape_allocator) catch null;
+                defer if (actual_indices_shape) |shape| shape_allocator.free(shape);
                 return executeGatherElements(
                     std.heap.page_allocator,
                     cb,
@@ -4104,8 +4127,8 @@ pub fn executeNode(
             var strides: [8]i64 = undefined;
             try runtime_slice.resolve(graph.allocator, cb, values, ins, attrs, &starts, &limits, &strides);
             const result = cb.primSlice(V.get(ins[0]), starts[0..rank], limits[0..rank], strides[0..rank], in_shape) catch |err| {
-                const actual = cb.tensorShape(V.get(ins[0]), std.heap.page_allocator) catch null;
-                defer if (actual) |shape| std.heap.page_allocator.free(shape);
+                const actual = cb.tensorShape(V.get(ins[0]), shape_allocator) catch null;
+                defer if (actual) |shape| shape_allocator.free(shape);
                 std.log.warn("slice execution failed node_id={d} input_id={d} input_op={s} starts={any} limits={any} strides={any} declared={any} actual={?any} out_shape={any} err={s}", .{
                     node_id,
                     ins[0],
@@ -4315,8 +4338,8 @@ pub fn executeNode(
         .conv_general => |attrs| {
             const input_shape = graph.node(ins[0]).output_shape;
             const weight_shape = graph.node(ins[1]).output_shape;
-            const input_actual = cb.tensorShape(V.get(ins[0]), std.heap.page_allocator) catch null;
-            defer if (input_actual) |shape| std.heap.page_allocator.free(shape);
+            const input_actual = cb.tensorShape(V.get(ins[0]), shape_allocator) catch null;
+            defer if (input_actual) |shape| shape_allocator.free(shape);
             if (attrs.transposed) {
                 if (cb.kind() != .native) return error.UnsupportedPrimitiveOp;
                 const output_shape = graph.node(node_id).output_shape;
@@ -4336,8 +4359,8 @@ pub fn executeNode(
                     if (dims.len != expected_rank_usize) return error.UnsupportedShape;
                 }
 
-                const weight_actual = cb.tensorShape(V.get(ins[1]), std.heap.page_allocator) catch null;
-                defer if (weight_actual) |shape| std.heap.page_allocator.free(shape);
+                const weight_actual = cb.tensorShape(V.get(ins[1]), shape_allocator) catch null;
+                defer if (weight_actual) |shape| shape_allocator.free(shape);
                 if (weight_actual) |dims| {
                     if (dims.len != expected_rank_usize) return error.UnsupportedShape;
                 }
@@ -4473,8 +4496,6 @@ pub fn executeNode(
 
             if (attrs.num_spatial == 2 and
                 input_shape.rank() == 4 and weight_shape.rank() == 4 and
-                attrs.padding[0][0] == attrs.padding[0][1] and
-                attrs.padding[1][0] == attrs.padding[1][1] and
                 attrs.dilations[0] == 1 and attrs.dilations[1] == 1 and
                 attrs.output_padding[0] == 0 and attrs.output_padding[1] == 0)
             {
@@ -4502,6 +4523,10 @@ pub fn executeNode(
                 const bias = try cb.fromFloat32(bias_data);
                 defer cb.free(bias);
 
+                if (attrs.padding[0][0] != attrs.padding[0][1] or attrs.padding[1][0] != attrs.padding[1][1]) {
+                    const padded = cb.vtable.conv2dPadded orelse return error.UnsupportedShape;
+                    return padded(cb.ptr, V.get(ins[0]), V.get(ins[1]), bias, batch, in_channels, out_channels, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w, groups, std.math.cast(usize, attrs.padding[0][1]) orelse return error.UnsupportedShape, std.math.cast(usize, attrs.padding[1][1]) orelse return error.UnsupportedShape);
+                }
                 return cb.conv2d(
                     V.get(ins[0]),
                     V.get(ins[1]),

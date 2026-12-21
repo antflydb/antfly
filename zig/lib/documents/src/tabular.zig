@@ -79,11 +79,12 @@ pub fn scanTables(a: A, bytes: []const u8, found: *bool) !bool {
             continue;
         }
         const offset = tableOpening(bytes[start..pos]) orelse {
-            if (pos == bytes.len or std.mem.indexOfScalar(u8, line, '|') == null or markdown.Grounding.parse(line) != null) continue;
+            const header = if (markdown.Grounding.parse(line)) |g| line[g.content_offset..] else line;
+            if (pos == bytes.len or std.mem.indexOfScalar(u8, header, '|') == null) continue;
             const end = lineEnd(bytes, pos);
             const width = markdown.dividerWidth(bytes[pos..end]) orelse continue;
             found.* = true;
-            if (width != markdown.width(line) or width > 1_000_000) return true;
+            if (width != markdown.width(header) or width > 1_000_000) return true;
             pos = end;
             var rows: usize = 1;
             while (pos < bytes.len) {

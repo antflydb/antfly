@@ -4245,6 +4245,10 @@ pub const PromptCacheConfig = struct {
 };
 
 pub const ReadObject = struct {
+    /// Image-space detector evidence separate from recognition regions.
+    detections: ?[]const TextRegion = null,
+    /// Model selected for independent detection.
+    detector: ?[]const u8 = null,
     audio: OpenApiOptionalNullable(AudioReadMetadata) = .absent,
     /// Original document source ID.
     source_id: ?[]const u8 = null,
@@ -4280,6 +4284,8 @@ pub const ReadObject = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "detections", "detections", true },
+        .{ "detector", "detector", true },
         .{ "audio", "audio", false },
         .{ "source_id", "source_id", true },
         .{ "number", "number", true },
@@ -4311,6 +4317,14 @@ pub const ReadObject = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.detections) |value| {
+            try jw.objectField("detections");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         switch (self.audio) {
             .absent => {},
             .null_value => {
@@ -4408,6 +4422,10 @@ pub const ReadObject = struct {
 
 /// Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
 pub const ReadRequest = struct {
+    /// Image task. Read transcribes the image. Detect returns text locations in regions without transcription and accepts no prompt, token budget or second detector. Omit to infer detection for detector-only models.
+    task: ?[]const u8 = null,
+    /// Independent detector model for an image read. Run it before full-frame recognition and return its evidence in detections.
+    detector: ?[]const u8 = null,
     /// Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
     model: []const u8,
     audio_options: ?AudioReadOptions = null,
@@ -4428,6 +4446,8 @@ pub const ReadRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "task", "task", true },
+        .{ "detector", "detector", true },
         .{ "model", "model", false },
         .{ "audio_options", "audio_options", false },
         .{ "audio", "audio", true },
@@ -4449,6 +4469,14 @@ pub const ReadRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.task) |value| {
+            try jw.objectField("task");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         try jw.objectField("model");
         try jw.write(self.model);
         if (self.audio_options) |value| {
@@ -4552,6 +4580,10 @@ pub const ReadResponse = struct {
 };
 
 pub const ReadResult = struct {
+    /// Image-space detector evidence separate from recognition regions.
+    detections: ?[]const TextRegion = null,
+    /// Model selected for independent detection.
+    detector: ?[]const u8 = null,
     audio: OpenApiOptionalNullable(AudioReadMetadata) = .absent,
     /// Original document source ID.
     source_id: ?[]const u8 = null,
@@ -4584,6 +4616,8 @@ pub const ReadResult = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "detections", "detections", true },
+        .{ "detector", "detector", true },
         .{ "audio", "audio", false },
         .{ "source_id", "source_id", true },
         .{ "number", "number", true },
@@ -4613,6 +4647,14 @@ pub const ReadResult = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.detections) |value| {
+            try jw.objectField("detections");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         switch (self.audio) {
             .absent => {},
             .null_value => {
@@ -4939,6 +4981,8 @@ pub const TextRegion = struct {
     fields: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Recognized text within the region
     text: []const u8,
+    /// Optional outline in the same coordinate space as bbox, in vertex order.
+    polygon: ?[]const []const f64 = null,
     /// Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing.
     bbox: ?[]const f64,
     /// Recognition confidence score (0-1)
@@ -4958,6 +5002,7 @@ pub const TextRegion = struct {
         .{ "tables", "tables", true },
         .{ "fields", "fields", false },
         .{ "text", "text", false },
+        .{ "polygon", "polygon", true },
         .{ "bbox", "bbox", false },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
@@ -5025,6 +5070,10 @@ pub const TextRegion = struct {
         }
         try jw.objectField("text");
         try jw.write(self.text);
+        if (self.polygon) |value| {
+            try jw.objectField("polygon");
+            try jw.write(value);
+        }
         try jw.objectField("bbox");
         try jw.write(self.bbox);
         if (self.confidence) |value| {

@@ -398,6 +398,7 @@ pub const storage_db_enrichment_document_unit_payload = @import("storage/db/enri
 pub const storage_db_enrichment_embedder = @import("storage/db/enrichment/embedder.zig");
 pub const storage_db_enrichment_execution_policy = @import("storage/db/enrichment/execution_policy.zig");
 pub const storage_db_enrichment_ocr_region_recovery = @import("storage/db/enrichment/ocr_region_recovery.zig");
+pub const storage_db_enrichment_ocr_routing = @import("storage/db/enrichment/ocr_routing.zig");
 pub const storage_db_enrichment_ocr_ruled_layout = @import("storage/db/enrichment/ocr_ruled_layout.zig");
 pub const storage_db_enrichment_scoped_retry_backlog = @import("storage/db/enrichment/scoped_retry_backlog.zig");
 pub const storage_db_enrichment_enrichment_runtime = @import("storage/db/enrichment/enrichment_runtime.zig");

@@ -9776,11 +9776,11 @@ export interface components {
             /** @description Select pages matching any reason. Only valid for needs_review. */
             reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete" | "needs_review";
+            selection?: "all" | "incomplete" | "needs_review" | "page_digests";
             /** @description Restrict this pass to one nonempty source key. Cannot be combined with range bounds or shard cursors. A missing key scans zero rows. */
             exact_key?: string;
             /**
@@ -9876,11 +9876,11 @@ export interface components {
             /** @description Select pages matching any reason. Only valid for needs_review. */
             reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete" | "needs_review";
+            selection?: "all" | "incomplete" | "needs_review" | "page_digests";
             /**
              * @description Exclusive lower bound source document key.
              * @default
@@ -9907,11 +9907,11 @@ export interface components {
             /** @description Select pages matching any reason. Only valid for needs_review. */
             reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete" | "needs_review";
+            selection?: "all" | "incomplete" | "needs_review" | "page_digests";
             /**
              * Format: uint64
              * @description Server-assigned durable repair job identifier.
@@ -18386,6 +18386,9 @@ export interface components {
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
             /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
+            detector?: components["schemas"]["DocumentExtractionReaderConfig"];
+            /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
+            content_aware?: boolean;
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */
         CloudflareSTTConfig: {
@@ -25259,6 +25262,13 @@ export interface components {
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
             /**
+             * @description Image task. Read transcribes the image. Detect returns text locations in regions without transcription and accepts no prompt, token budget or second detector. Omit to infer detection for detector-only models.
+             * @enum {string}
+             */
+            task?: "read" | "detect";
+            /** @description Independent detector model for an image read. Run it before full-frame recognition and return its evidence in detections. */
+            detector?: string;
+            /**
              * @description Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
              * @example lightonai/LightOnOCR-3-0.8B
              */
@@ -25344,6 +25354,8 @@ export interface components {
             } | null;
             /** @description Recognized text within the region */
             text: string;
+            /** @description Optional outline in the same coordinate space as bbox, in vertex order. */
+            polygon?: number[][];
             /** @description Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing. */
             bbox: number[] | null;
             /** @description Recognition confidence score (0-1) */
@@ -25357,6 +25369,10 @@ export interface components {
             coordinate_space?: "unknown" | "image_pixels_top_left";
         };
         InferenceReadResult: {
+            /** @description Image-space detector evidence separate from recognition regions. */
+            detections?: components["schemas"]["InferenceTextRegion"][];
+            /** @description Model selected for independent detection. */
+            detector?: string;
             audio?: components["schemas"]["InferenceAudioReadMetadata"] | null;
             /** @description Original document source ID. */
             source_id?: string;

@@ -102,4 +102,12 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, next, previous, 15);
     try std.testing.expectEqual(inventory.caption_selection_protocol, request.artifact_catalog.?.binding.effect_protocol);
     try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
+    const routed =
+        \\{"type":"document_extraction","config":{"ocr":{"content_aware":true}}}
+    ;
+    const both = try catalog.serializeCatalog(a, &.{ .{ .name = "pictures", .kind = .asset, .source_field = "pdf", .producer_json = selected }, .{ .name = "literal", .kind = .asset, .source_field = "pdf", .producer_json = routed } });
+    defer a.free(both);
+    request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, .{ .enrichments = both }, previous, 15);
+    try std.testing.expectEqual(inventory.content_aware_ocr_protocol, request.artifact_catalog.?.binding.effect_protocol);
+    try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
 }

@@ -80,12 +80,7 @@ const Input = extern struct {
 };
 extern fn antfly_vision_read(input: *const Input) c_int;
 
-const Region = struct {
-    text: []const u8,
-    bbox: [4]f64,
-    confidence: f32,
-    coordinate_space: []const u8 = "image_pixels_top_left",
-};
+const Region = readers.Region;
 
 const Collector = struct {
     alloc: Allocator,
@@ -126,7 +121,7 @@ const Collector = struct {
         if (total > self.response_limit) return error.ResponseTooLarge;
         const owned = try self.alloc.dupe(u8, text);
         errdefer self.alloc.free(owned);
-        try self.regions.append(self.alloc, .{ .text = owned, .bbox = bbox, .confidence = confidence });
+        try self.regions.append(self.alloc, .{ .text = owned, .bbox = bbox, .confidence = confidence, .coordinate_space = "image_pixels_top_left" });
         self.charged = total;
     }
 
@@ -142,15 +137,15 @@ const Collector = struct {
         for (self.regions.items) |item| try texts.append(self.alloc, item.text);
         const text = try std.mem.join(self.alloc, "\n", texts.items);
         errdefer self.alloc.free(text);
-        const regions_json = try std.json.Stringify.valueAlloc(self.alloc, self.regions.items, .{});
-        errdefer self.alloc.free(regions_json);
-        if (text.len > self.response_limit or regions_json.len > self.response_limit - text.len)
+        const regions = try readers.cloneRegions(self.alloc, self.regions.items);
+        errdefer readers.freeRegions(self.alloc, regions);
+        if (text.len > self.response_limit or readers.regionsBytes(regions) > self.response_limit - text.len)
             return error.ResponseTooLarge;
         const item_id = if (identity.item_id.len > 0) try self.alloc.dupe(u8, identity.item_id) else "";
         errdefer if (item_id.len > 0) self.alloc.free(item_id);
         return .{
             .text = text,
-            .regions_json = regions_json,
+            .regions = regions,
             .item_id = item_id,
             .source_fingerprint = if (identity.source_fingerprint) |value| try self.alloc.dupe(u8, value) else null,
             .page_number = identity.page_number,
@@ -206,7 +201,7 @@ fn invocationDeadline(opts: readers.RemoteOptions) ?u64 {
 }
 
 fn resultBytes(item: readers.Result) usize {
-    return item.text.len + (if (item.regions_json) |json| json.len else @as(usize, 0));
+    return item.text.len + readers.regionsBytes(item.regions);
 }
 
 fn deinitPartial(alloc: Allocator, items: []readers.Result, filled: usize) void {
@@ -439,18 +434,16 @@ test "apple OCR registry reads bounded data URI images" {
 
 fn expectFixture(item: readers.Result) !void {
     try std.testing.expectEqualStrings("Antfly local OCR\nInvoice 12345\nTotal USD 42.00", item.text);
-    const parsed = try std.json.parseFromSlice([]Region, std.testing.allocator, item.regions_json.?, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 3), parsed.value.len);
-    for (parsed.value) |region_value| {
-        try std.testing.expectEqualStrings("image_pixels_top_left", region_value.coordinate_space);
-        try std.testing.expect(region_value.confidence >= 0 and region_value.confidence <= 1);
-        try std.testing.expect(region_value.bbox[0] < region_value.bbox[2]);
-        try std.testing.expect(region_value.bbox[1] < region_value.bbox[3]);
-        try std.testing.expect(region_value.bbox[0] >= 0 and region_value.bbox[2] <= 1200);
-        try std.testing.expect(region_value.bbox[1] >= 0 and region_value.bbox[3] <= 360);
+    try std.testing.expectEqual(@as(usize, 3), item.regions.len);
+    for (item.regions) |region_value| {
+        try std.testing.expectEqualStrings("image_pixels_top_left", region_value.coordinate_space.?);
+        try std.testing.expect(region_value.confidence.? >= 0 and region_value.confidence.? <= 1);
+        try std.testing.expect(region_value.bbox.?[0] < region_value.bbox.?[2]);
+        try std.testing.expect(region_value.bbox.?[1] < region_value.bbox.?[3]);
+        try std.testing.expect(region_value.bbox.?[0] >= 0 and region_value.bbox.?[2] <= 1200);
+        try std.testing.expect(region_value.bbox.?[1] >= 0 and region_value.bbox.?[3] <= 360);
     }
-    try std.testing.expect(parsed.value[0].bbox[1] < parsed.value[1].bbox[1]);
+    try std.testing.expect(item.regions[0].bbox.?[1] < item.regions[1].bbox.?[1]);
 }
 
 test "apple OCR cancels before native execution and rejects unsupported languages" {

@@ -169,11 +169,13 @@ pub fn Batcher(comptime Node: type) type {
         };
         fn cloneResult(a: A, item: readers.Result) !readers.Result {
             var result = item;
+            result.regions = &.{};
             inline for (@typeInfo(readers.Result).@"struct".field_names, @typeInfo(readers.Result).@"struct".field_types) |name, T| {
                 if (T == []const u8) @field(result, name) = "";
                 if (T == ?[]const u8) @field(result, name) = null;
             }
             errdefer readers.deinitResult(a, &result);
+            result.regions = try readers.cloneRegions(a, item.regions);
             inline for (@typeInfo(readers.Result).@"struct".field_names, @typeInfo(readers.Result).@"struct".field_types) |name, T| {
                 if (T == []const u8) @field(result, name) = try a.dupe(u8, @field(item, name));
                 if (T == ?[]const u8) if (@field(item, name)) |value| {
@@ -332,7 +334,7 @@ test "document incompatible ready batches preserve concurrent calls and independ
 test "document reader batch results own every JSON field and release failed clones" {
     const Check = struct {
         fn run(a: A) !void {
-            var result = try Batcher(struct {}).cloneResult(a, .{ .text = "OCR", .document_json = "{\"text\":\"OCR\"}", .fields_json = "{}", .regions_json = "[]", .item_id = "page", .source_fingerprint = "source", .page_number = 7 });
+            var result = try Batcher(struct {}).cloneResult(a, .{ .text = "OCR", .document_json = "{\"text\":\"OCR\"}", .fields_json = "{}", .regions = &.{.{ .text = "OCR", .label = "line", .coordinate_space = "image_pixels_top_left" }}, .item_id = "page", .source_fingerprint = "source", .page_number = 7 });
             defer readers.deinitResult(a, &result);
             try std.testing.expectEqualStrings("OCR", result.text);
             try std.testing.expectEqualStrings("{\"text\":\"OCR\"}", result.document_json.?);
