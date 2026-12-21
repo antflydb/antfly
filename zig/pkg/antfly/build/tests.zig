@@ -8174,6 +8174,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     db_test_mod.addImport("antfly_transcribing", transcribing_db_test_stub_mod);
     db_test_mod.addImport("vopr", vopr_mod);
 
+    const replay_mod = b.createModule(.{
+        .root_source_file = b.path("bench/vectors/dense_replay_main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    replay_mod.addImport("antfly-zig", db_test_mod);
+    const replay = b.addTest(.{
+        .name = "dense_replay_bench",
+        .root_module = replay_mod,
+        .filters = &.{"embedded dense replay benchmark"},
+    });
+    b.step("dense-replay-bench", "Build the embedded HBC replay fixture without the server")
+        .dependOn(&b.addInstallArtifact(replay, .{ .dest_sub_path = "dense_replay_bench" }).step);
+
     // Compile the query wire contract under its existing named module owner.
     // Importing its source into the broad catalog would give the file two
     // owners anywhere a storage client also imports local_query_abi.

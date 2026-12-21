@@ -174,3 +174,81 @@ ANTFLY_DENSE_FIXTURE_DIR="$pressure" \
 Check `attached_rows` and `attached_runs` before comparing timings. A worker that keeps up without coalescing can legitimately see no treatment. Such a run cannot measure the new path. Zero errors and zero missed probes are separate checks. The timing to first verified query after reopening includes a tree-link check and uses a clean shutdown.
 
 The standalone smoke test also submits a single 4,097-row replay transaction at 2,048 dimensions. Its transformed matrix would exceed 32 MiB by one row. It requires all 4,097 rows to take the new path and checks the ordered result after reopening.
+
+### Compare effort on completed databases
+
+The local benchmark uses the embedded owner and the same fixture as
+`dense_stack_bench`. Run `zig build dense-replay-bench` from `zig/`. The
+executable defaults to 768 dimensions and writes 128 rows at a time. Set
+`ANTFLY_DENSE_DIMS` and `ANTFLY_DENSE_BATCH` to override those values. Build
+the two trees using the small-write instructions above. Omit the CLI
+arguments when using `dense_replay_bench` in place of `dense_stack_bench`.
+
+Use disposable copies of both trees. Opening them uses writer mode with
+background replay disabled. Both must already have the complete row count
+and pass the tree-link check. Keep the queries, vector ID order and oracle
+identical across builds.
+
+```sh
+export ANTFLY_DENSE_FIXTURE_DIR="$PWD/.zig-cache/replay-128"
+export ANTFLY_DENSE_FIXTURE_OUTPUT="$ANTFLY_DENSE_FIXTURE_DIR/control"
+export ANTFLY_DENSE_FIXTURE_SWEEP="$ANTFLY_DENSE_FIXTURE_DIR/treatment"
+zig-out/bin/dense_replay_bench 2> .zig-cache/effort.log
+python3 tools/dense_effort_report.py .zig-cache/effort.log
+ANTFLY_DENSE_FIXTURE_FINE=1 zig-out/bin/dense_replay_bench 2> .zig-cache/fine.log
+python3 tools/dense_effort_report.py .zig-cache/fine.log --fine
+unset ANTFLY_DENSE_FIXTURE_SWEEP
+```
+
+The first sweep covers 0.20 through 0.50 in steps of 0.05, and the fine
+sweep covers 0.45 through 0.50 in steps of 0.01. Each arm receives a warm-up
+pass over all queries. The first arm alternates, and the first effort rotates
+across queries. Arm 0 is the ordinary tree. Report recall against exhaustive
+cosine search and p95 together. The reducer checks completeness, then draws
+3,000 paired bootstrap samples of the query IDs for each comparison to arm 0
+at effort 0.50. Sampling uncertainty across queries excludes variation among
+index builds and hosts. These settings apply only to benchmark requests.
+
+### Embedded independent segments
+
+`DB.SegmentedDense.Store` is an experiment for a dedicated embedded database
+with one producer. The benchmark uses synthetic data only. It exercises
+primary commits and HBC storage without the normal document encoding, HTTP
+server, policy service or text index. Its timings cannot establish a speedup
+in the paper workload.
+
+```sh
+export ANTFLY_DENSE_FIXTURE_DIR="$PWD/.zig-cache/replay-128"
+ANTFLY_DENSE_FIXTURE_OUTPUT="$ANTFLY_DENSE_FIXTURE_DIR/runs-50k" \
+  ANTFLY_SEGMENT_ROWS=50000 zig-out/bin/dense_replay_bench
+ANTFLY_DENSE_FIXTURE_OUTPUT="$ANTFLY_DENSE_FIXTURE_DIR/runs-live" \
+  ANTFLY_SEGMENT_ROWS=8192 ANTFLY_SEGMENT_LIVE=1 zig-out/bin/dense_replay_bench
+```
+
+Each write commits immutable version records and a high-water mark in one
+primary batch. In memory, each version is visible until its successor. A
+reader pins the manifest, captures the version frontier, and evaluates the
+same tenant and version predicate across runs and the exact suffix. A
+document ID is local to its tenant. Each run can contribute the entire top
+100, and the merge compares exact cosine distances. Reopening reconstructs
+the scratch file and version map from primary records before accepting
+queries. This takes work proportional to the retained version history.
+
+The worker seals contiguous ranges using the streaming Lloyd builder. The
+producer waits when the unsealed suffix would exceed two runs. The first
+command holds consolidation so the intermediate layout is observable.
+The second allows size-tiered consolidation while the producer writes. The
+controller merges four comparable adjacent runs, uses the smallest adjacent
+pair near the fan-out limit, and drains remaining runs into one tree on
+request. The new range map is committed only after the rebuilt run reopens
+and passes validation. A pinned reader delays retirement. Failed publication
+leaves old files available for recovery.
+
+Report write and search latencies in nanoseconds. The first post-ack probe
+checks a complete ranking. The sealed and consolidated phases also score the
+whole oracle. Consolidation can change approximate rankings. The benchmark
+requires exact ordered IDs across restart of the same tree. Checkpoint
+bytes sum logical file sizes at build time, including intermediate runs.
+Device I/O, WAL traffic and retained size need separate counters. The tiny
+tenant regression covers update, deletion, interrupted publication and
+reader pinning. Run it with `zig build dense-replay-construction-test`.

@@ -3391,6 +3391,9 @@ var next_query_schema_identity: std.atomic.Value(u64) = .init(1);
 const RetiredContextReader = struct { reader: *@import("context_source_db_reader.zig").RemoteReader, table_id: []u8 };
 
 pub const DB = struct {
+    /// Separate embedded experiment. No production read or write path opts in.
+    pub const SegmentedDense = @import("segmented_dense.zig");
+
     /// Content-only proof for this physical owner and immutable catalog cut.
     /// Native heads, grants and live logical bindings are validated separately.
     pub const ResolverQuerySchemaEpoch = struct {
@@ -153874,6 +153877,12 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     const doc_count = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_DOCS", 100_000));
     const batch_docs = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_BATCH_DOCS", 1_000));
     try qualifyDenseStreaming(doc_count, batch_docs, false);
+}
+
+test "db dense replay subtrees with segmented publication preserve tenant and version scope" {
+    var tmp = try TestDirectory.init("segmented");
+    defer tmp.cleanup();
+    try DB.SegmentedDense.exercise(std.heap.c_allocator, std.testing.io, tmp.path());
 }
 
 test "db dense replay subtrees serve new vectors through catch-up and reopen" {

@@ -68,8 +68,8 @@ fn queryEffort(db: *db_mod.DB, q: []const f32, max_id: usize, effort: f32) !Top 
     return ids;
 }
 
-fn effortSweep(io: std.Io, queries: []const f32, truth: []const Top, rows: usize, dims: usize, paths: [2][]const u8) !void {
-    const efforts = [_]u8{ 20, 25, 30, 35, 40, 45, 50 };
+fn effortSweep(io: std.Io, queries: []const f32, truth: []const Top, rows: usize, dims: usize, paths: [2][]const u8, fine: bool) !void {
+    const efforts: []const u8 = if (fine) &.{ 45, 46, 47, 48, 49, 50 } else &.{ 20, 25, 30, 35, 40, 45, 50 };
     var dbs: [paths.len]db_mod.DB = undefined;
     var opened: usize = 0;
     defer for (dbs[0..opened]) |*db| db.close();
@@ -149,7 +149,7 @@ const Probes = struct {
 
 /// Stream the source one batch at a time. Both arms use the same write
 /// schedule and document encoding. Include encoding in end-to-end time.
-pub fn run(init: std.process.Init, path: []const u8, dims: usize, batch_size: usize) !void {
+pub fn run(init: anytype, path: []const u8, dims: usize, batch_size: usize) !void {
     if (dims < 2 or dims > 16384 or batch_size < k or batch_size > 16384 or dims * batch_size > 16 * 1024 * 1024) return error.InvalidShape;
     const io = init.io;
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
@@ -171,7 +171,10 @@ pub fn run(init: std.process.Init, path: []const u8, dims: usize, batch_size: us
     const output = init.environ_map.get("ANTFLY_DENSE_FIXTURE_OUTPUT") orelse return error.MissingOutput;
     if (init.environ_map.get("ANTFLY_DENSE_FIXTURE_SWEEP")) |attached| {
         if (std.mem.eql(u8, output, attached)) return error.InvalidShape;
-        return effortSweep(io, queries, truth, rows, dims, .{ output, attached });
+        return effortSweep(io, queries, truth, rows, dims, .{ output, attached }, init.environ_map.get("ANTFLY_DENSE_FIXTURE_FINE") != null);
+    }
+    if (init.environ_map.get("ANTFLY_SEGMENT_ROWS")) |target| {
+        return @import("segmented_bench.zig").run(io, file, output, rows, dims, batch_size, try std.fmt.parseInt(usize, target, 10), init.environ_map.get("ANTFLY_SEGMENT_LIVE") == null, queries, truth);
     }
     try std.Io.Dir.cwd().createDir(io, output, .fromMode(0o700));
     const cfg = try std.fmt.allocPrint(a, "{{\"field\":\"embedding\",\"dims\":{d},\"external\":true,\"metric\":\"cosine\",\"leaf_size\":128,\"branching_factor\":16,\"quantization_bits\":4}}", .{dims});

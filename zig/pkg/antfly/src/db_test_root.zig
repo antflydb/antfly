@@ -42,5 +42,10 @@ pub const antfly_sources = struct {
     pub const selected_db = @import("antfly_local_sources").storage_db_mod;
 };
 
+// Minimal embedded surface for the dense replay fixture. Avoid linking
+// the server and its C API just to exercise primary writes and HBC.
+pub const db = antfly_sources.selected_db;
+pub const platform_time = @import("antfly_platform").time;
+
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
