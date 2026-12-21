@@ -1902,9 +1902,9 @@ typedef struct antfly_metal_decode_runtime {
     BOOL precise_library_safe;
     ANTFLY_METAL_PIPELINE_GROUP_0(ANTFLY_METAL_DECLARE_PIPELINE)
     // Precompiled in the shared library for every model; see
-    // antfly_metal_buffer_copy16_on_frame.
-    id<MTLComputePipelineState> buffer_copy16_pipeline;
-    uint64_t buffer_copy16_dispatches;
+    // antfly_metal_buffer_copy4_on_frame.
+    id<MTLComputePipelineState> buffer_copy4_pipeline;
+    uint64_t buffer_copy4_dispatches;
     id<MTLComputePipelineState> lightonocr3_copy_pipeline;
     uint64_t lightonocr3_copy_dispatches;
     id<MTLComputePipelineState> lightonocr3_recurrent_parallel_pipeline;
@@ -22218,7 +22218,7 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end elementwise.direct.14 family
            // tile-codegen:begin elementwise.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void antfly_buffer_copy16(device const uint4 *src [[buffer(0)]], device uint4 *dst [[buffer(1)]], constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+           "kernel void antfly_buffer_copy4(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid < count) dst[gid] = src[gid];\n"
            "}\n"
            "\n"
@@ -41199,7 +41199,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         *((float *)runtime->optional_dummy_buffer.contents) = 0.0f;
         antfly_metal_prepare_pipeline_catalog(device, library, precise_library, runtime->pipeline_quant_formats);
         antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_embed_absolute_position_pipeline, antfly_metal_index_head_rms_rope_pipeline - antfly_metal_index_embed_absolute_position_pipeline + 1u);
-        runtime->buffer_copy16_pipeline = antfly_metal_make_pipeline(device, library, @"antfly_buffer_copy16");
+        runtime->buffer_copy4_pipeline = antfly_metal_make_pipeline(device, library, @"antfly_buffer_copy4");
         runtime->glide_core_conv_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_conv");
         runtime->glide_core_prepare_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_prepare");
         runtime->glide_core_recurrent_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_recurrent");
@@ -82900,14 +82900,14 @@ int antfly_metal_buffer_download(
 // conversions; this is pure bytes. The pipeline is precompiled in the shared
 // library built for every model, so trying this path costs nothing beyond an
 // already-amortized pipeline lookup.
-static int antfly_metal_buffer_copy16_on_frame(antfly_metal_decode_runtime *runtime,
+static int antfly_metal_buffer_copy4_on_frame(antfly_metal_decode_runtime *runtime,
     id<MTLBuffer> src, size_t src_offset, id<MTLBuffer> dst, size_t dst_offset, size_t length) {
     if (runtime == NULL || !antfly_metal_should_coalesce_planned_compute_encoder(runtime) ||
         antfly_metal_concurrent_planned_dispatch_enabled(runtime) ||
         antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY")) ||
-        length > 65536 || length % 16 != 0 || src_offset % 16 != 0 || dst_offset % 16 != 0 ||
+        length > 65536 || length % 4 != 0 || src_offset % 4 != 0 || dst_offset % 4 != 0 ||
         src.device != runtime->device || dst.device != runtime->device) return 0;
-    id<MTLComputePipelineState> pipeline = runtime->buffer_copy16_pipeline;
+    id<MTLComputePipelineState> pipeline = runtime->buffer_copy4_pipeline;
     if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
         pipeline.maxTotalThreadsPerThreadgroup < 128 ||
         pipeline.staticThreadgroupMemoryLength > runtime->device.maxThreadgroupMemoryLength) return 0;
@@ -82920,13 +82920,13 @@ static int antfly_metal_buffer_copy16_on_frame(antfly_metal_decode_runtime *runt
     if (antfly_metal_decode_runtime_prepare_planned_compute_unary_accesses(runtime,
         src, src_offset, length, dst, dst_offset, length, -7)) return -7;
     id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
-    const uint32_t count = (uint32_t)(length / 16);
+    const uint32_t count = (uint32_t)(length / 4);
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     [encoder setBuffer:src offset:src_offset atIndex:0];
     [encoder setBuffer:dst offset:dst_offset atIndex:1];
     [encoder setBytes:&count length:sizeof(count) atIndex:2];
     antfly_metal_dispatch_threads(encoder, MTLSizeMake(count, 1, 1), MTLSizeMake(128, 1, 1));
-    if (runtime->buffer_copy16_dispatches++ == 0 &&
+    if (runtime->buffer_copy4_dispatches++ == 0 &&
         antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY")))
         fprintf(stderr, "frame_buffer_compute_copy: bytes=%zu planned=1\n", length);
     return 1;
@@ -82992,7 +82992,7 @@ int antfly_metal_buffer_copy(
             return 0;
         }
         if (runtime == NULL || runtime->device == nil || runtime->queue == nil) return -3;
-        int copied = antfly_metal_buffer_copy16_on_frame(runtime, src, src_offset, dst, dst_offset, length);
+        int copied = antfly_metal_buffer_copy4_on_frame(runtime, src, src_offset, dst, dst_offset, length);
         if (copied == 0) copied = antfly_metal_lightonocr3_copy_on_frame(runtime, src, src_offset, dst, dst_offset, length);
         if (copied != 0) {
             if (copied > 0) antfly_metal_telemetry_copy(ANTFLY_METAL_COPY_BYTES, ANTFLY_METAL_COPY_CALLS, length);
