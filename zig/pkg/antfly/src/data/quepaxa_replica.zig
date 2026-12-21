@@ -442,6 +442,7 @@ pub fn Replica(comptime voters: usize) type {
                 .metadata_group = binding.metadata_group,
                 .incarnation = binding.metadata_incarnation,
                 .configuration = config.epoch,
+                .statement_config = try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(config.epoch, config.application, &config.members),
                 .member = .{ .node = local.node_id, .store = local.store_id, .replica = record.replica_id, .version = record.metadata_version, .root = local.root_incarnation },
             };
             self.machine = .{

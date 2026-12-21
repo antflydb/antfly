@@ -137,7 +137,7 @@ pub const Intent = struct {
     /// position. Only the selected placement can sign the metadata receipt.
     pub fn installReplica(self: Intent, a: std.mem.Allocator, mounted: Range, db: anytype, position: local.storage_db_apply_receipts.OrderedApplyReceipt, predecessor: u64) !visibility.InstalledBaseline {
         _ = try self.digest(a);
-        if (mounted.quepaxa != null) return error.InvalidTimelineOwner;
+        if (mounted.quepaxa) |config| if (position.term != config.epoch) return error.InvalidTimelinePosition;
         const expected = try self.validateMountedRange(mounted);
         return db.applyOrderedTimelineBaseline(.{
             .owner = .{ .lineage = (try self.timeline()).lineage, .incarnation = try mounted.domain(self.table) },

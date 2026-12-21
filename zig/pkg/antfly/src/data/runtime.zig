@@ -2449,7 +2449,11 @@ pub const RaftTableApplyStateMachine = struct {
             defer self.alloc.free(projected);
             if (!std.mem.eql(u8, expected, projected)) return error.InvalidTimelineOwner;
             const member = checkpoint_member orelse try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
-            return owner.installStatementAtRaftEntry(self.alloc, &install, member);
+            const config = switch (driver) {
+                .raft => null,
+                .quepaxa => |binding| (binding orelse return error.InvalidTimelineOwner).statement_config orelse return error.InvalidTimelineOwner,
+            };
+            return owner.installStatementAtOrderedEntry(self.alloc, &install, member, config);
         }
         const target = record.value.target();
         var decoded = try @import("statement_entry.zig").decode(self.alloc, target, entry.data);
@@ -3124,6 +3128,7 @@ pub const RaftTableApplyStateMachine = struct {
         metadata_group: u64,
         incarnation: [32]u8,
         configuration: u64,
+        statement_config: ?@import("../metadata/storage/statement_activation.zig").QuePaxaConfig = null,
         member: antfly.raft.ReadSafetyBarrier.Placement,
 
         pub fn placementFor(binding: *const @This(), group: u64, configuration: u64, fence: antfly.metadata_api.CatalogRouteFence) !antfly.raft.ReadSafetyBarrier.Placement {

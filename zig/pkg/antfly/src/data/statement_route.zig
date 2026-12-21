@@ -316,11 +316,21 @@ pub const Installation = struct {
     /// A crash can leave the native head ahead of the host Ready cursor.
     /// A replay skip never issues an installation acknowledgment.
     pub fn replayReplica(self: *const Installation, a: std.mem.Allocator, member: local.storage_read_consistency.ReadSafetyBarrier.Placement, lease: anytype) !void {
+        return self.replayOrderedReplica(a, member, lease, null);
+    }
+
+    pub fn replayOrderedReplica(self: *const Installation, a: std.mem.Allocator, member: local.storage_read_consistency.ReadSafetyBarrier.Placement, lease: anytype, config: ?Activation.QuePaxaConfig) !void {
         const intent = self.intent;
         const selected = for (intent.ranges) |r| {
             if (r.group == lease.group) break r;
         } else return error.InvalidTimelineOwner;
-        if (selected.quepaxa != null) return error.InvalidTimelineOwner;
+        // Derive protocol identity from the actual mounted replay owner.
+        // The position stores the configuration epoch for QuePaxa, never
+        // a leadership claim. Reject mismatches even on duplicate replay.
+        if (!std.meta.eql(selected.quepaxa, config)) return error.InvalidTimelineOwner;
+        if (config) |active| {
+            if (self.replacement != null or active.epoch != self.record.installed.term) return error.InvalidTimelinePosition;
+        }
         const ns = lease.binding.namespace;
         if (lease.group != self.record.fence.route.group_id or ns.table_id != intent.table or
             ns.range_id != selected.range or ns.shard_id != selected.shard or !std.mem.eql(u8, lease.table, self.record.table) or
@@ -356,7 +366,7 @@ pub const Installation = struct {
                 return;
             }
         }
-        _ = try self.applyReplica(a, historical, lease);
+        _ = try self.applyOrderedReplica(a, historical, lease, config);
     }
 
     pub fn applyReplica(
@@ -364,6 +374,16 @@ pub const Installation = struct {
         a: std.mem.Allocator,
         member: local.storage_read_consistency.ReadSafetyBarrier.Placement,
         lease: anytype,
+    ) !local.storage_db_apply_receipts.visibility.InstalledBaseline {
+        return self.applyOrderedReplica(a, member, lease, null);
+    }
+
+    fn applyOrderedReplica(
+        self: *const Installation,
+        a: std.mem.Allocator,
+        member: local.storage_read_consistency.ReadSafetyBarrier.Placement,
+        lease: anytype,
+        config: ?Activation.QuePaxaConfig,
     ) !local.storage_db_apply_receipts.visibility.InstalledBaseline {
         const ns = lease.binding.namespace;
         if (lease.group != self.record.fence.route.group_id or ns.table_id != self.record.fence.table_id or
@@ -375,6 +395,7 @@ pub const Installation = struct {
             .primary_root = lease.binding.root,
             .bounds = self.record.bounds,
             .placement = member,
+            .quepaxa = config,
         };
         if (self.replacement) |cut| {
             const change = try Split.successor(&cut.plan, mounted, cut.proof, cut.parent_key, cut.sequence, self.record.copy_predecessor, self.record.installed);

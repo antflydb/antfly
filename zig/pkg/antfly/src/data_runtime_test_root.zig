@@ -2263,6 +2263,7 @@ const QuePaxaWorkHandoff = struct {
 
     const Catalog = struct {
         snapshot: app.metadata_api.AdminSnapshot,
+        revision: u64 = 0,
         const Routing = app.public_api.table_catalog.TestAdminRoutingAdapter(admin, free);
 
         fn admin(ptr: *anyopaque) !app.metadata_api.AdminSnapshot {
@@ -2278,7 +2279,10 @@ const QuePaxaWorkHandoff = struct {
         fn free(_: *anyopaque, _: *app.metadata_api.AdminSnapshot) void {}
 
         fn point(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
-            return Routing.routingSnapshot(ptr, deadline);
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var snapshot = try Routing.routingSnapshot(ptr, deadline);
+            snapshot.catalog_revision = self.revision;
+            return snapshot;
         }
 
         fn validatePublication(ptr: *anyopaque, contract: app.metadata_api.CatalogPublicationContract) !bool {
@@ -3498,7 +3502,8 @@ const QuePaxaWorkHandoff = struct {
     fn run(io: std.Io, dir: std.Io.Dir, root: []const u8, drain_only: bool) !void {
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
         var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
-        var catalog_fixture = Catalog{ .snapshot = .{
+        // Ordered installation requires a versioned point projection.
+        var catalog_fixture = Catalog{ .revision = if (drain_only) 17 else 0, .snapshot = .{
             .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
             .tables = &tables,
             .ranges = &ranges,
@@ -3573,7 +3578,7 @@ const QuePaxaWorkHandoff = struct {
                 .group = group,
                 .shard = identity.shard_id,
                 .range = identity.range_id,
-                .bounds = @splat(8),
+                .bounds = local.storage_statement_read_fence.RankedRead.rangeDigest(ranges[0].start_key, ranges[0].end_key orelse ""),
                 .primary_root = cut.primary_root,
                 .placement = cut.placement,
                 .quepaxa = cut.config,
@@ -3611,6 +3616,31 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(members[1].node_id, recovered.placement.node);
             try std.testing.expectError(error.PrefixChanged, successor.ensureBaselineProtocol(request, recovered));
             try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
+            // Rebind to the surviving owner without changing the logical
+            // cut. The former owner's physical preparation no longer fits.
+            var replacement_route = route;
+            replacement_route.primary_root = recovered.primary_root;
+            replacement_route.placement = recovered.placement;
+            var rebound = plan;
+            rebound.placement_epoch = 1;
+            rebound.previous = digest;
+            rebound.ranges = &.{replacement_route};
+            try std.testing.expect(rebound.sameCut(plan));
+            const accepted = try rebound.digest(a);
+            request.fence = try routing.preparedFence(binding.table, routing.resolveRouteForKey("doc").?, try rebound.timeline(), .{});
+            try std.testing.expectError(error.InvalidTimelineOwner, successor.installBaseline(request, recovered, plan, digest));
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, successor.installBaseline(request, recovered, rebound, accepted));
+            try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
+            network.isolated.store(0, .release);
+            try std.testing.expectEqual(17, request.fence.catalog_revision);
+            const verifier = request.owner.statementVerifier(group, binding.table, request.descriptor, request.deadline_ns);
+            try std.testing.expectError(error.InvalidTimelineOwner, verifier.verifyUninstalledRange((try rebound.timeline()).lineage, @splat(8), recovered.primary_root));
+            const installed = try successor.installBaseline(request, recovered, rebound, accepted);
+            try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
+            try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);
+            try std.testing.expectEqual(recovered.primary_root, installed.observed.progress.binding.root);
+            try std.testing.expectError(error.InvalidTimelinePosition, successor.installBaseline(request, recovered, rebound, accepted));
+            try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
             return;
         }
 

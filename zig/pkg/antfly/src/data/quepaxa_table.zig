@@ -347,6 +347,16 @@ pub const TableHost = struct {
     /// The control owner must reload the accepted preparation under the
     /// metadata leadership fence. Never submit caller-supplied drain bytes.
     pub fn drainBaseline(self: *TableHost, read: StatementRead, expected: BaselineCut, plan: Activation.Intent, accepted: [32]u8) !BaselineCut {
+        try self.requireBaselinePlan(read, expected, plan, accepted);
+        return self.advanceBaseline(read, expected, .{
+            .group = read.fence.route.group_id,
+            .table_id = plan.table,
+            .logical = plan.logicalDigest(),
+            .preparation = accepted,
+        });
+    }
+
+    fn requireBaselinePlan(self: *TableHost, read: StatementRead, expected: BaselineCut, plan: Activation.Intent, accepted: [32]u8) !void {
         const fence = read.fence;
         if (plan.metadata_group != fence.metadata_group_id or plan.table != fence.table_id or
             !std.meta.eql(plan.incarnation, fence.metadata_incarnation orelse return error.InvalidTimelineOwner) or
@@ -360,12 +370,23 @@ pub const TableHost = struct {
             route.primary_root != expected.primary_root or !std.meta.eql(route.placement, expected.placement) or
             !std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, expected.config))
             return error.InvalidTimelineOwner;
-        return self.advanceBaseline(read, expected, .{
-            .group = group,
-            .table_id = plan.table,
-            .logical = plan.logicalDigest(),
-            .preparation = accepted,
-        });
+    }
+
+    /// Installation is conditional on both the new preparation (after
+    /// any rebind) and the exact previously drained logical prefix.
+    pub fn installBaseline(self: *TableHost, read: StatementRead, expected: BaselineCut, plan: Activation.Intent, accepted: [32]u8) !StatementCut {
+        try self.requireBaselinePlan(read, expected, plan, accepted);
+        if (read.participant != null or !std.meta.eql(read.fence.statement_timeline orelse return error.InvalidTimelineOwner, try plan.timeline()))
+            return error.InvalidTimelineOwner;
+        if (expected.authority != .drain or !std.meta.eql(expected.authority.drain, plan.logicalDigest()))
+            return error.InvalidTableTransitionFence;
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        if (entry.generation != expected.mount_generation) return error.PrefixChanged;
+        const install = entry.work.install_baseline orelse return error.ReadUnavailable;
+        var cut = try install(entry.work.ptr, self.alloc, &read, expected, plan, accepted);
+        cut.proof.quepaxa.?.mount_generation = entry.generation;
+        return cut;
     }
 
     fn advanceBaseline(self: *TableHost, read: StatementRead, expected: BaselineCut, drain: ?StatementDrain) !BaselineCut {
@@ -395,6 +416,7 @@ pub const TableHost = struct {
     }
 
     const Work = struct {
+        install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
         observe_baseline: ?*const fn (*anyopaque, *const StatementRead, ?[32]u8) anyerror!BaselineCut = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
@@ -865,7 +887,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -1069,6 +1091,41 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 current.predecessor != after.predecessor or !std.meta.eql(current.placement, after.placement) or
                 !std.meta.eql(current.enrollment, after.enrollment)) return error.PrefixChanged;
             if (after.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
+            return after;
+        }
+
+        fn installMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut, plan: Activation.Intent, accepted: [32]u8) !TableHost.StatementCut {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const quorum = try self.statementWait(read);
+            try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.statement_v1_batch_floor, protocol.statement_v1_profile, protocol.statement_install_format });
+            var prefix: Peer.AppliedPrefix = undefined;
+            var current = try self.captureBaseline(read, &prefix, plan.logicalDigest());
+            current.mount_generation = expected.mount_generation;
+            if (!std.meta.eql(current, expected)) return error.PrefixChanged;
+            // Catch stale range metadata before committing an entry the
+            // mounted primary would reject during ordered replay.
+            const bounds = for (plan.ranges) |r| {
+                if (r.group == read.fence.route.group_id) break r.bounds;
+            } else return error.InvalidTimelineOwner;
+            const verifier = read.owner.statementVerifier(read.fence.route.group_id, read.table, read.descriptor, read.deadline_ns);
+            try verifier.verifyUninstalledRange((try plan.timeline()).lineage, bounds, current.primary_root);
+            const bytes = try @import("statement_route.zig").encodeInstall(alloc, plan, accepted, .{
+                .table = read.table,
+                .fence = &read.fence,
+                .descriptor = read.descriptor.view(),
+            }, current.predecessor);
+            defer alloc.free(bytes);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
+                self.peer, prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries,
+            });
+            const after = try observeMountedStatement(ptr, read);
+            const proof = after.proof.quepaxa orelse return error.InvalidTimelineOwner;
+            if (after.proof.applied_index != applied.cut.index or !std.meta.eql(proof.prefix, applied.cut.hash) or
+                proof.configuration != expected.config.epoch or after.observed.progress.binding.root != expected.primary_root)
+                return error.PrefixChanged;
             return after;
         }
 

@@ -4035,12 +4035,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         install: *const @import("../data/statement_route.zig").Installation,
         member: @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement,
     ) !void {
+        return self.installStatementAtOrderedEntry(alloc, install, member, null);
+    }
+
+    pub fn installStatementAtOrderedEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        install: *const @import("../data/statement_route.zig").Installation,
+        member: @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement,
+        config: ?@import("../metadata/storage/statement_activation.zig").QuePaxaConfig,
+    ) !void {
         const record = &install.record;
         const group = record.fence.route.group_id;
         var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
         defer lease.deinit();
         const timeline = try lease.owner().timelineOwner(record.table, group);
-        try install.replayReplica(alloc, member, timeline);
+        try install.replayOrderedReplica(alloc, member, timeline, config);
         lease.entry.apply_handoff_until_ns.store(0, .release);
     }
 
@@ -10511,6 +10521,15 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         /// Both fields must describe the same open native owner. A work
         /// claim or no-op can advance the consensus slot without a row write.
+        pub fn verifyUninstalledRange(self: StatementVerifier, lineage: [16]u8, bounds: [32]u8, root: u128) !void {
+            var held = try self.acquireOwner();
+            defer held.deinit();
+            const timeline = try held.owner().timelineOwner(self.table, self.group);
+            if (timeline.binding.root != root) return error.InvalidTimelineOwner;
+            if (try timeline.replayHead(lineage, bounds) != null) return error.InvalidTimelinePosition;
+            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+        }
+
         pub fn baseline(self: StatementVerifier) !struct { binding: visibility.Binding, predecessor: u64 } {
             var held = try self.acquireOwner();
             defer held.deinit();
