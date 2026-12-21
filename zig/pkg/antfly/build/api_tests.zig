@@ -3705,6 +3705,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "backup manifest validation rejects ambiguous or unbound artifacts",
             "canonical repository file adapter streams blobs and compare-and-swaps refs",
             "remote repository coordinator fences a resumed stale owner",
+            "owned cluster manifest rejects takeover and finishes a remote publication decision",
+            "remote repository coordinator preserves publication across takeover and lost replies",
             "repository remote verification accepts only full-object SHA-256 proofs",
             "backup manifest cancellation prevents late publication",
             "backup root publication cancellation leaves no visible control record",

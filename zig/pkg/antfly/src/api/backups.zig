@@ -480,6 +480,28 @@ fn encodeRepositoryEpoch(buf: *[32]u8, epoch: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}\n", .{epoch}) catch unreachable;
 }
 
+// A reference PUT cannot compare the coordinator ETag. Authorize the exact
+// transition by CAS on the coordinator first. A successor must finish it
+// before admitting another lease mutation, even if the writer disappeared.
+// The JSON envelope is distinct from a normal hex-owner/newline lease.
+const PendingRemoteRef = struct {
+    version: u8 = 1,
+    owner: [32]u8,
+    expires_at_unix_ns: u64,
+    publication: backup_repository.RefPublication,
+
+    const max_bytes = 4096;
+
+    fn recover(alloc: std.mem.Allocator, store: *RemoteBackupStore, body: []const u8, now: u64) !void {
+        var parsed = try std.json.parseFromSlice(PendingRemoteRef, alloc, body, .{});
+        defer parsed.deinit();
+        const intent = parsed.value;
+        if (intent.version != 1 or !clusterBackupLeaseReclaimable(intent.expires_at_unix_ns, now))
+            return error.BackupRepositoryBusy;
+        try publishRemoteRef(alloc, store, intent.publication, null);
+    }
+};
+
 const RemoteRepositoryCoordinator = struct {
     alloc: std.mem.Allocator,
     store: *RemoteBackupStore,
@@ -492,9 +514,18 @@ const RemoteRepositoryCoordinator = struct {
         self.* = undefined;
     }
 
-    /// Refreshing with an ETag CAS is the fencing check. An owner paused past
-    /// expiry cannot resume a control-plane mutation after a successor has
-    /// replaced the coordinator object.
+    fn authorize(self: *@This(), publication: backup_repository.RefPublication) !void {
+        const intent: PendingRemoteRef = .{
+            .owner = self.owner,
+            .expires_at_unix_ns = @as(u64, @intCast(platform_time.realtimeNs())) +| repository_coordinator_duration_ns,
+            .publication = publication,
+        };
+        const encoded = try std.json.Stringify.valueAlloc(self.alloc, intent, .{});
+        defer self.alloc.free(encoded);
+        if (encoded.len > PendingRemoteRef.max_bytes) return error.InvalidBackupRef;
+        try self.replace(encoded);
+    }
+
     fn refresh(self: *@This()) !void {
         const now_unix_ns: u64 = @intCast(platform_time.realtimeNs());
         const encoded = try encodeClusterBackupReservationLease(
@@ -503,6 +534,10 @@ const RemoteRepositoryCoordinator = struct {
             now_unix_ns +| repository_coordinator_duration_ns,
         );
         defer self.alloc.free(encoded);
+        try self.replace(encoded);
+    }
+
+    fn replace(self: *@This(), encoded: []const u8) !void {
         const key = try self.store.keyAlloc(self.alloc, repository_coordinator_path);
         defer self.alloc.free(key);
         var result = self.store.client.putObject(self.store.bucket, key, encoded, .{
@@ -534,11 +569,18 @@ fn acquireRemoteRepositoryCoordinator(
     alloc: std.mem.Allocator,
     store: *RemoteBackupStore,
 ) !RemoteRepositoryCoordinator {
+    return acquireRemoteRepositoryCoordinatorAt(alloc, store, @intCast(platform_time.realtimeNs()));
+}
+
+fn acquireRemoteRepositoryCoordinatorAt(
+    alloc: std.mem.Allocator,
+    store: *RemoteBackupStore,
+    now_unix_ns: u64,
+) !RemoteRepositoryCoordinator {
     try store.ensureBucket();
     var entropy: [16]u8 = undefined;
     try store.io.randomSecure(&entropy);
     const owner = std.fmt.bytesToHex(entropy, .lower);
-    const now_unix_ns: u64 = @intCast(platform_time.realtimeNs());
     const encoded = try encodeClusterBackupReservationLease(
         alloc,
         &owner,
@@ -553,15 +595,19 @@ fn acquireRemoteRepositoryCoordinator(
     }) catch |err| switch (err) {
         error.PreconditionFailed => blk: {
             var current = try store.client.getObject(store.bucket, key, .{
-                .range = .{ .offset = 0, .length = max_backup_attempt_lease_bytes },
+                .range = .{ .offset = 0, .length = PendingRemoteRef.max_bytes },
                 .skip_metadata_probe = true,
-                .max_response_bytes = max_backup_attempt_lease_bytes,
+                .max_response_bytes = PendingRemoteRef.max_bytes,
             });
             defer current.deinit(alloc);
-            const lease = parseClusterBackupReservationLease(current.body) catch
-                return error.BackupRepositoryBusy;
-            if (!clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns))
-                return error.BackupRepositoryBusy;
+            if (std.mem.startsWith(u8, current.body, "{")) {
+                try PendingRemoteRef.recover(alloc, store, current.body, now_unix_ns);
+            } else {
+                const lease = parseClusterBackupReservationLease(current.body) catch
+                    return error.BackupRepositoryBusy;
+                if (!clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns))
+                    return error.BackupRepositoryBusy;
+            }
             const etag = current.metadata.etag orelse
                 return error.BackupReservationIdentityUnavailable;
             break :blk store.client.putObject(store.bucket, key, encoded, .{
@@ -580,6 +626,51 @@ fn acquireRemoteRepositoryCoordinator(
         result.etag orelse return error.BackupReservationIdentityUnavailable,
     );
     return .{ .alloc = alloc, .store = store, .owner = owner, .etag = etag };
+}
+
+fn publishRemoteRef(
+    alloc: std.mem.Allocator,
+    store: *RemoteBackupStore,
+    publication: backup_repository.RefPublication,
+    coordinator: ?*RemoteRepositoryCoordinator,
+) !void {
+    const path = try backup_repository.refPathAlloc(alloc, publication.next.backup_id);
+    defer alloc.free(path);
+    const encoded = try backup_repository.encodeRefCanonicalAlloc(alloc, publication.next);
+    defer alloc.free(encoded);
+    const key = try store.keyAlloc(alloc, path);
+    defer alloc.free(key);
+    var current_result = store.client.getObject(store.bucket, key, .{
+        .range = .{ .offset = 0, .length = 64 * 1024 + 1 },
+        .max_response_bytes = 64 * 1024 + 1,
+    }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (current_result) |*value| value.deinit(alloc);
+    if (current_result) |*value| {
+        if (std.mem.eql(u8, value.body, encoded)) return;
+    }
+    var current: ?backup_repository.ParsedRef = if (current_result) |*value|
+        try backup_repository.parseRefCanonical(alloc, value.body)
+    else
+        null;
+    defer if (current) |*value| value.deinit();
+    try backup_repository.validateRefPublication(publication, if (current) |value| value.value else null);
+    const etag = if (current_result) |value|
+        value.metadata.etag orelse return error.BackupReservationIdentityUnavailable
+    else
+        null;
+    if (coordinator) |owner| try owner.authorize(publication);
+    var result = store.client.putObject(store.bucket, key, encoded, .{
+        .content_type = "application/json",
+        .if_none_match = current_result == null,
+        .if_match_etag = etag,
+    }) catch |err| switch (err) {
+        error.FileNotFound, error.PreconditionFailed => return error.BackupRefConflict,
+        else => return err,
+    };
+    result.deinit(alloc);
 }
 
 pub const RepositoryLocationBackend = struct {
@@ -723,44 +814,7 @@ pub const RepositoryLocationBackend = struct {
                 try ensureBackupRelativeParentNoFollow(self.io, root, path);
                 try replaceFileInBackupRootUnderHeldLock(self.alloc, self.io, root, path, encoded);
             },
-            .remote => |*store| {
-                try store.ensureBucket();
-                const key = try store.keyAlloc(self.alloc, path);
-                defer self.alloc.free(key);
-                var current_result = store.client.getObject(store.bucket, key, .{
-                    .range = .{ .offset = 0, .length = 64 * 1024 + 1 },
-                    .max_response_bytes = 64 * 1024 + 1,
-                }) catch |err| switch (err) {
-                    error.FileNotFound => null,
-                    else => return err,
-                };
-                defer if (current_result) |*value| value.deinit(self.alloc);
-                if (current_result) |*value| {
-                    if (std.mem.eql(u8, value.body, encoded)) return;
-                }
-                var current: ?backup_repository.ParsedRef = if (current_result) |*value|
-                    try backup_repository.parseRefCanonical(self.alloc, value.body)
-                else
-                    null;
-                defer if (current) |*value| value.deinit();
-                try backup_repository.validateRefPublication(.{
-                    .next = next.value,
-                    .expected_manifest_sha256 = expected_manifest_sha256,
-                    .expected_generation = expected_generation,
-                }, if (current) |value| value.value else null);
-                var result = store.client.putObject(store.bucket, key, encoded, .{
-                    .content_type = "application/json",
-                    .if_none_match = current_result == null,
-                    .if_match_etag = if (current_result) |value|
-                        value.metadata.etag orelse return error.BackupReservationIdentityUnavailable
-                    else
-                        null,
-                }) catch |err| switch (err) {
-                    error.FileNotFound, error.PreconditionFailed => return error.BackupRefConflict,
-                    else => return err,
-                };
-                result.deinit(self.alloc);
-            },
+            .remote => return error.BackupPublicationFenced,
         }
     }
 
@@ -1062,7 +1116,10 @@ pub const RepositoryLocationBackend = struct {
         const self = fromContext(context);
         var next_ref = try backup_repository.parseRefCanonical(self.alloc, encoded_ref);
         defer next_ref.deinit();
-        if (!std.mem.eql(u8, next_ref.value.manifest_sha256, manifest_sha256))
+        const canonical_path = try backup_repository.refPathAlloc(self.alloc, next_ref.value.backup_id);
+        defer self.alloc.free(canonical_path);
+        if (!std.mem.eql(u8, canonical_path, ref_path) or
+            !std.mem.eql(u8, next_ref.value.manifest_sha256, manifest_sha256))
             return error.BackupPublicationFenced;
         return switch (self.location.*) {
             .file => |backup_root| blk: {
@@ -1125,8 +1182,14 @@ pub const RepositoryLocationBackend = struct {
                     !std.mem.eql(u8, lease.value.manifest_sha256, manifest_sha256))
                     return error.BackupPublicationFenced;
                 const stable = try self.beginRemoteRepositoryRootMutationUnderLock(store, &coordinator);
+                try publishRemoteRef(self.alloc, store, .{
+                    .next = next_ref.value,
+                    .expected_manifest_sha256 = expected_manifest_sha256,
+                    .expected_generation = expected_generation,
+                }, &coordinator);
+                // Clear the intent only after the reference is durable. If this
+                // fails, release cannot delete the JSON record as an owner lease.
                 try coordinator.refresh();
-                try publishRef(context, ref_path, encoded_ref, expected_manifest_sha256, expected_generation);
                 deleteRemoteRepositoryLease(self, store, lease_path, fencing_token) catch {};
                 try self.writeRemoteRepositoryEpochUnderLock(store, &coordinator, stable);
                 break :blk stable;
@@ -1691,6 +1754,117 @@ test "remote repository coordinator fences a resumed stale owner" {
 
     try std.testing.expectError(error.BackupPublicationFenced, stale.refresh());
     try std.testing.expectError(error.BackupPublicationFenced, stale.release());
+}
+
+test "remote repository coordinator preserves publication across takeover and lost replies" {
+    const alloc = std.testing.allocator;
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var location: BackupLocation = .{
+        .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups"),
+    };
+    defer location.deinit(alloc);
+    const store = &location.remote;
+    var adapter: RepositoryLocationBackend = .{ .alloc = alloc, .io = store.io, .location = &location };
+    const path = try backup_repository.refPathAlloc(alloc, "daily");
+    defer alloc.free(path);
+    const lease_path = try backup_repository.leasePathAlloc(alloc, "writer");
+    defer alloc.free(lease_path);
+    const first: backup_repository.RefPublication = .{ .next = .{
+        .backup_id = "daily",
+        .manifest_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .generation = 1,
+        .updated_at_unix_ns = 1,
+    } };
+    const second: backup_repository.RefPublication = .{
+        .next = .{
+            .backup_id = "daily",
+            .manifest_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            .generation = 2,
+            .updated_at_unix_ns = 2,
+        },
+        .expected_manifest_sha256 = first.next.manifest_sha256,
+        .expected_generation = 1,
+    };
+    const one = try backup_repository.encodeRefCanonicalAlloc(alloc, first.next);
+    defer alloc.free(one);
+    const two = try backup_repository.encodeRefCanonicalAlloc(alloc, second.next);
+    defer alloc.free(two);
+    const later = @as(u64, @intCast(platform_time.realtimeNs())) + std.time.ns_per_day;
+    const lease = try backup_repository.encodeLeaseCanonicalAlloc(alloc, .{
+        .lease_id = "writer",
+        .manifest_sha256 = first.next.manifest_sha256,
+        .fencing_token = 1,
+        .expires_at_unix_ns = later,
+    }, 0);
+    defer alloc.free(lease);
+    _ = try RepositoryLocationBackend.activateRepositoryLease(&adapter, lease_path, lease, 1);
+
+    // Pause after the last ordinary refresh. Revoke the lease while the
+    // destination ref is still absent, so a create-only PUT would succeed.
+    var stale = try acquireRemoteRepositoryCoordinator(alloc, store);
+    defer stale.deinit();
+    try stale.refresh();
+    var successor = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later);
+    defer successor.deinit();
+    try adapter.deleteRemoteRepositoryLease(store, lease_path, 1);
+    try successor.release();
+    const replacement = try backup_repository.encodeLeaseCanonicalAlloc(alloc, .{
+        .lease_id = "writer",
+        .manifest_sha256 = first.next.manifest_sha256,
+        .fencing_token = 2,
+        .expires_at_unix_ns = later,
+    }, 0);
+    defer alloc.free(replacement);
+    _ = try RepositoryLocationBackend.activateRepositoryLease(&adapter, lease_path, replacement, 2);
+    try std.testing.expectError(error.BackupPublicationFenced, publishRemoteRef(alloc, store, first, &stale));
+    try std.testing.expectError(error.FileNotFound, store.readBytesAllocLimited(alloc, path, 4096));
+
+    // Writer dies after authorization but before the first PUT. Cleanup must
+    // leave the decision intact, and acquisition must finish it before return.
+    var writer = try acquireRemoteRepositoryCoordinator(alloc, store);
+    defer writer.deinit();
+    try writer.authorize(first);
+    try std.testing.expectError(error.BackupPublicationFenced, writer.release());
+    try std.testing.expectError(error.BackupRepositoryBusy, acquireRemoteRepositoryCoordinator(alloc, store));
+    var helper = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later);
+    defer helper.deinit();
+    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, one));
+    try std.testing.expectError(error.BackupPublicationFenced, writer.refresh());
+
+    // Lose the reply after generation two reached the destination. Recovery
+    // must recognize exact replay without advancing the generation again.
+    try publishRemoteRef(alloc, store, second, &helper);
+    var recovered = try acquireRemoteRepositoryCoordinatorAt(alloc, store, later);
+    defer recovered.deinit();
+    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, two));
+    try std.testing.expectError(error.BackupRefConflict, publishRemoteRef(alloc, store, first, &writer));
+    try recovered.release();
+    try std.testing.expectError(error.BackupRefConflict, RepositoryLocationBackend.finalizeRepositoryPublication(
+        &adapter,
+        lease_path,
+        2,
+        first.next.manifest_sha256,
+        1,
+        path,
+        one,
+        null,
+        null,
+    ));
+    try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, two));
+
+    // Exercise the actual finalization path and retry after lease cleanup.
+    var third = first.next;
+    third.generation = 3;
+    third.updated_at_unix_ns = 3;
+    const three = try backup_repository.encodeRefCanonicalAlloc(alloc, third);
+    defer alloc.free(three);
+    const backend = adapter.backend();
+    for (0..2) |_| {
+        _ = try backend.finalize_publication(backend.context, lease_path, 2, third.manifest_sha256, 1, path, three, second.next.manifest_sha256, 2);
+        try std.testing.expect(try adapter.remoteRefMatchesEncoded(store, path, three));
+        try std.testing.expectError(error.FileNotFound, store.readBytesAllocLimited(alloc, lease_path, 4096));
+    }
 }
 
 test "repository remote verification accepts only full-object SHA-256 proofs" {
@@ -2326,6 +2500,8 @@ pub fn clusterMetadataPath(alloc: std.mem.Allocator, backup_root: []const u8, ba
     return try std.fmt.allocPrint(alloc, "{s}/{s}-cluster-metadata.json", .{ backup_root, backup_id });
 }
 
+const cluster_reservation_name = ".antfly-cluster-reservation";
+
 fn reservationPath(
     alloc: std.mem.Allocator,
     backup_root: []const u8,
@@ -2336,7 +2512,7 @@ fn reservationPath(
     return if (cluster)
         // A single location-wide lease serializes cluster backup writers
         // even when callers use distinct logical backup IDs.
-        try std.fmt.allocPrint(alloc, "{s}/.antfly-cluster-reservation", .{backup_root})
+        try std.fmt.allocPrint(alloc, "{s}/" ++ cluster_reservation_name, .{backup_root})
     else
         try std.fmt.allocPrint(alloc, "{s}/{s}-reservation", .{ backup_root, backup_id });
 }
@@ -7843,6 +8019,11 @@ pub fn reclaimExpiredClusterBackupAttemptAtLocation(
     now_unix_ns: u64,
 ) !bool {
     try validateBackupId(backup_id);
+    if (location.* == .remote) {
+        const suffix = try reservationPath(alloc, "", backup_id, true);
+        defer alloc.free(suffix);
+        if (try recoverClusterDecision(alloc, &location.remote, trimLeftSlash(suffix))) return true;
+    }
     const observed_attempt_id =
         (try clusterReservationAttemptIdAtLocation(
             alloc,
@@ -9349,6 +9530,9 @@ fn reclaimStaleClusterBackupAttemptsWithHook(
             cursor_lock.unlock(io);
         },
         .remote => |*store| {
+            // Finish an authorized aggregate before considering any of its
+            // table artifacts for reclamation, even without a new backup.
+            _ = try recoverClusterDecision(alloc, store, cluster_reservation_name);
             const key_prefix = try store.keyPrefixAlloc(alloc, incomplete_backup_prefix);
             defer alloc.free(key_prefix);
             const cursor_body = store.readBytesAllocLimited(
@@ -9587,6 +9771,111 @@ pub fn writeClusterManifestToLocationWithIo(
         manifest,
         .none,
     );
+}
+
+// Unlike a normal lease, a publication decision is not reclaimable by
+// timeout. Any contender can finish the exact immutable aggregate first.
+// The owner prefix cannot match a writer or a cleanup reservation.
+const cluster_publication_prefix = "!publish-v1:";
+const max_cluster_publication_bytes = max_backup_manifest_bytes + 512;
+
+fn materializeClusterDecision(
+    alloc: std.mem.Allocator,
+    store: *RemoteBackupStore,
+    backup_id: []const u8,
+    encoded: []const u8,
+    cancellation: CancellationToken,
+) !void {
+    const destination = try clusterMetadataPath(alloc, "", backup_id);
+    defer alloc.free(destination);
+    const path = trimLeftSlash(destination);
+    store.writeBytesIfAbsentWithCancellation(alloc, path, encoded, "application/json", cancellation) catch |err| switch (err) {
+        error.BackupAlreadyExists => {
+            const current = try store.readBytesAllocLimitedWithCancellation(alloc, path, max_backup_manifest_bytes, cancellation);
+            defer alloc.free(current);
+            if (!std.mem.eql(u8, encoded, current)) return error.BackupOutcomeAmbiguous;
+        },
+        else => return err,
+    };
+}
+
+fn recoverClusterDecision(alloc: std.mem.Allocator, store: *RemoteBackupStore, reservation: []const u8) !bool {
+    const body = store.readBytesAllocLimited(alloc, reservation, max_cluster_publication_bytes) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer alloc.free(body);
+    if (!std.mem.startsWith(u8, body, cluster_publication_prefix)) return false;
+    var fields = std.mem.splitScalar(u8, body, '\n');
+    const owner = fields.first();
+    try validateBackupId(owner[cluster_publication_prefix.len..]);
+    const backup_id = fields.next() orelse return error.InvalidBackupRequest;
+    const encoded = fields.rest();
+    try ensureManifestSize(encoded, max_backup_manifest_bytes);
+    var manifest = try parseClusterManifestBytes(alloc, encoded, backup_id);
+    defer manifest.deinit(alloc);
+    try materializeClusterDecision(alloc, store, backup_id, encoded, .none);
+    _ = try store.deleteSuffixIfOwned(alloc, reservation, owner);
+    return true;
+}
+
+/// The normal server owns the repository reservation. Check it at the
+/// publication boundary, including when a worker resumes after a handoff.
+pub fn publishOwnedClusterManifest(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: *BackupLocation,
+    manifest: *const ClusterBackupManifest,
+    attempt_id: []const u8,
+    cancellation: CancellationToken,
+) !void {
+    try cancellation.check();
+    try validateBackupId(attempt_id);
+    if (manifest.format_version != cluster_format_version) return error.UnsupportedBackupFormat;
+    try validateClusterManifest(alloc, manifest, manifest.backup_id);
+    const encoded = try stringifyJsonAlloc(alloc, manifest.*);
+    defer alloc.free(encoded);
+    try ensureManifestSize(encoded, max_backup_manifest_bytes);
+    const suffix = try reservationPath(alloc, "", manifest.backup_id, true);
+    defer alloc.free(suffix);
+    const reservation = trimLeftSlash(suffix);
+    switch (location.*) {
+        .file => |root| {
+            var dir = try openBackupRootNoFollow(io, root);
+            defer dir.close(io);
+            const lock_path = try std.fmt.allocPrint(alloc, "{s}.publish.lock", .{reservation});
+            defer alloc.free(lock_path);
+            var lock = try openOrCreateBackupLockFile(io, dir, lock_path);
+            defer lock.close(io);
+            try lockFileExclusiveWithCancellation(io, lock, cancellation);
+            defer lock.unlock(io);
+            const body = readFileFromBackupRootAlloc(alloc, io, dir, reservation, max_backup_attempt_lease_bytes) catch |err| switch (err) {
+                error.FileNotFound => return error.BackupAttemptLeaseLost,
+                else => return err,
+            };
+            defer alloc.free(body);
+            const lease = try parseClusterBackupReservationLease(body);
+            if (!std.mem.eql(u8, lease.attempt_id, attempt_id)) return error.BackupAttemptLeaseLost;
+            const dest = try clusterMetadataPath(alloc, "", manifest.backup_id);
+            defer alloc.free(dest);
+            if (!try writeFileToBackupRootIfAbsentWithCancellation(io, dir, trimLeftSlash(dest), encoded, cancellation))
+                return error.BackupAlreadyExists;
+        },
+        .remote => |*store| {
+            if (try clusterManifestExistsAtLocationWithIo(alloc, io, location, manifest.backup_id)) return error.BackupAlreadyExists;
+            const decision = try std.fmt.allocPrint(alloc, cluster_publication_prefix ++ "{s}\n{s}\n{s}", .{ attempt_id, manifest.backup_id, encoded });
+            defer alloc.free(decision);
+            if (decision.len > max_cluster_publication_bytes) return error.BackupManifestTooLarge;
+            if (!try store.replaceBytesIfOwnedWithCancellation(alloc, reservation, attempt_id, decision, "application/octet-stream", cancellation))
+                return error.BackupAttemptLeaseLost;
+            try materializeClusterDecision(alloc, store, manifest.backup_id, encoded, cancellation);
+            // Retain the original owner for normal head update and cleanup.
+            // A helper may have already finished and released this decision.
+            const lease = try encodeClusterBackupReservationLease(alloc, attempt_id, @as(u64, @intCast(platform_time.realtimeNs())) +| backup_attempt_lease_duration_ns);
+            defer alloc.free(lease);
+            _ = try store.replaceBytesIfOwnedWithCancellation(alloc, reservation, reservationOwner(decision), lease, "text/plain", cancellation);
+        },
+    }
 }
 
 pub fn writeClusterManifestToLocationWithIoAndCancellation(
@@ -9940,7 +10229,12 @@ pub fn clusterManifestExistsAtLocationWithIo(
             defer alloc.free(path);
             break :blk try pathExistsWithIo(io, path);
         },
-        .remote => false,
+        .remote => blk: {
+            const path = try clusterMetadataPath(alloc, "", backup_id);
+            defer alloc.free(path);
+            var adapter: RepositoryLocationBackend = .{ .alloc = alloc, .io = io, .location = location };
+            break :blk try RepositoryLocationBackend.contains(&adapter, trimLeftSlash(path));
+        },
     };
 }
 
@@ -13768,6 +14062,63 @@ test "remote backup reservations fence duplicate execution and can be released a
     );
     try cleanupClusterReservationAtLocation(std.testing.allocator, io, &location, "cluster-snap");
     try reserveBackupAtLocation(std.testing.allocator, io, &location, "cluster-snap", true);
+}
+
+test "owned cluster manifest rejects takeover and finishes a remote publication decision" {
+    const alloc = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(alloc, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const entries = [_]ClusterTableBackupEntry{.{ .name = "docs", .table_backup_id = "docs-prod-snap" }};
+    var manifest = try createClusterManifest(alloc, "prod-snap", "s3://bucket/backups/prod", &entries);
+    defer manifest.deinit(alloc);
+    for ([_]bool{ false, true }) |remote| {
+        var location: BackupLocation = if (remote) .{
+            .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups"),
+        } else .{
+            .file = try alloc.dupe(u8, root),
+        };
+        defer location.deinit(alloc);
+        try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, manifest.backup_id, "old", 1);
+        try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "other", std.math.maxInt(u64)));
+        try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, manifest.backup_id, "new", std.math.maxInt(u64));
+        try std.testing.expectError(error.BackupAttemptLeaseLost, publishOwnedClusterManifest(alloc, io, &location, &manifest, "old", .none));
+        try std.testing.expect(!try clusterManifestExistsAtLocationWithIo(alloc, io, &location, manifest.backup_id));
+        try publishOwnedClusterManifest(alloc, io, &location, &manifest, "new", .none);
+        try std.testing.expect(try clusterManifestExistsAtLocationWithIo(alloc, io, &location, manifest.backup_id));
+        try std.testing.expect(try cleanupClusterReservationIfOwnedAtLocation(alloc, io, &location, manifest.backup_id, "new"));
+        if (!remote) continue;
+
+        var interrupted = try createClusterManifest(alloc, "interrupted", "s3://bucket/backups/prod", &entries);
+        defer interrupted.deinit(alloc);
+        const encoded = try stringifyJsonAlloc(alloc, interrupted);
+        defer alloc.free(encoded);
+        const decision = try std.fmt.allocPrint(alloc, cluster_publication_prefix ++ "writer\ninterrupted\n{s}", .{encoded});
+        defer alloc.free(decision);
+        const suffix = try reservationPath(alloc, "", interrupted.backup_id, true);
+        defer alloc.free(suffix);
+        for (0..2) |attempt| {
+            // First recover before the aggregate PUT, then after a lost reply.
+            try location.remote.writeBytesIfAbsent(alloc, trimLeftSlash(suffix), decision, "application/octet-stream");
+            try std.testing.expect(!try cleanupClusterReservationIfOwnedAtLocation(alloc, io, &location, interrupted.backup_id, "writer"));
+            if (attempt == 0) {
+                _ = try reclaimStaleClusterBackupAttempts(alloc, io, &location, 1);
+            } else {
+                try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "other", 1));
+            }
+            try std.testing.expectError(error.FileNotFound, location.remote.readBytesAllocLimited(alloc, trimLeftSlash(suffix), 512));
+            var visible = try readClusterManifestFromLocation(alloc, &location, interrupted.backup_id);
+            defer visible.deinit(alloc);
+            try std.testing.expectEqualStrings(interrupted.backup_id, visible.backup_id);
+            try std.testing.expectEqualStrings(entries[0].table_backup_id, visible.tables[0].table_backup_id);
+        }
+    }
 }
 
 test "cluster repository reservation serializes distinct backup ids and owners" {

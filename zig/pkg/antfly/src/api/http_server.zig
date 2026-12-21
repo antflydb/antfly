@@ -24108,8 +24108,8 @@ pub const ApiHttpServer = struct {
                     return zig017_err;
                 },
             };
-            // Close the last renewal/publication race. If another process took
-            // an expired lease, this conditional renewal fences publication.
+            // Bail out early on lease loss. The publisher checks ownership
+            // again under the file lock or by replacing the remote lease.
             lease_heartbeat.ensureOwned() catch |err| return trace.internal(err) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
@@ -24154,12 +24154,18 @@ pub const ApiHttpServer = struct {
                     return zig017_err;
                 },
             };
+            // Stop renewal before converting the lease into a publication
+            // decision. A concurrent renewal could invalidate our own ETag.
+            lease_heartbeat.stop_event.set(backup_io);
+            lease_future.await(backup_io);
+            lease_future_running = false;
             cluster_cleanup_safe = false;
-            backups_api.writeClusterManifestToLocationWithIoAndCancellation(
+            backups_api.publishOwnedClusterManifest(
                 op_alloc,
                 backup_io,
                 location,
                 &manifest,
+                attempt_id,
                 operation_control.token(),
             ) catch |err| {
                 const normalized_err = operation_control.normalizeInterruption(err);
@@ -24200,13 +24206,8 @@ pub const ApiHttpServer = struct {
             })) {
                 std.log.warn("cluster backup committed with superseded attempt head", .{});
             }
-            // The immutable aggregate is now the commit record. Stop renewal
-            // before conditionally releasing the repository-global mutation
-            // lease; a cleanup failure is safe because the lease expires and
-            // exact recovery recognizes the committed marker.
-            lease_heartbeat.stop_event.set(backup_io);
-            lease_future.await(backup_io);
-            lease_future_running = false;
+            // Release only this attempt's reservation. Recovery can already
+            // recognize the immutable aggregate if cleanup fails.
             if (!(backups_api.cleanupClusterReservationIfOwnedAtLocation(
                 op_alloc,
                 backup_io,
