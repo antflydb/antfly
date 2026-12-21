@@ -38,12 +38,23 @@ def lost_publication_reply(monkeypatch, request):
     if endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost"):
         pytest.skip("requires a loopback HTTP S3 test endpoint")
     lost = threading.Event()
+    recovered = threading.Event()
     decision = []
     observed = []
 
     class Proxy(BaseHTTPRequestHandler):
         def forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if (
+                target == "unavailable"
+                and self.command == "PUT"
+                and self.path.endswith("/interrupted-cluster-metadata.json")
+                and not recovered.is_set()
+            ):
+                assert self.headers.get("If-None-Match") == "*"
+                lost.set()
+                self.send_error(503)
+                return
             upstream = http.client.HTTPConnection(
                 endpoint.hostname, endpoint.port, timeout=30
             )
@@ -88,7 +99,7 @@ def lost_publication_reply(monkeypatch, request):
         worker.start()
         monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{proxy.server_port}")
         try:
-            yield location, lost, decision, observed
+            yield location, lost, decision, observed, target, recovered
         finally:
             proxy.shutdown()
             worker.join()
@@ -96,10 +107,10 @@ def lost_publication_reply(monkeypatch, request):
 
 @pytest.mark.objectstore_integration
 @pytest.mark.parametrize(
-    "lost_publication_reply", ["decision", "aggregate"], indirect=True
+    "lost_publication_reply", ["decision", "aggregate", "unavailable"], indirect=True
 )
 def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_api):
-    location, lost, decision, observed = lost_publication_reply
+    location, lost, decision, observed, target, recovered = lost_publication_reply
     table = f"lost_reply_{time.time_ns()}"
     backup_api.create_table(table, num_shards=1)
     backup_api.batch_write(
@@ -113,8 +124,13 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
     )
     assert lost.is_set(), (result.text, backup_api.debug_logs())
     assert decision[0][0]
-    assert result.status_code == 200, (result.text, backup_api.debug_logs())
-    assert result.json()["status"] == "completed"
+    if target == "unavailable":
+        assert result.status_code >= 500, (result.text, backup_api.debug_logs())
+        assert observed == []
+        recovered.set()
+    else:
+        assert result.status_code == 200, (result.text, backup_api.debug_logs())
+        assert result.json()["status"] == "completed"
     # A successor sees a different source. It must finish the original
     # decision byte-for-byte before it can admit its own publication.
     backup_api.batch_write(

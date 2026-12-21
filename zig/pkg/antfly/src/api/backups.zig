@@ -5176,7 +5176,7 @@ pub fn writeClusterBackupAttemptHeadWithCancellation(
     }
 }
 
-fn readClusterBackupAttemptHead(
+pub fn readClusterBackupAttemptHead(
     alloc: std.mem.Allocator,
     io: std.Io,
     location: *BackupLocation,

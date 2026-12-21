@@ -15354,11 +15354,32 @@ pub const ApiHttpServer = struct {
         if (self.source.vtable.get_backup_cohort == null) return;
         var authority: BackupAuthorityControl = .{ .server = self, .upstream = null, .term = self.restore_leadership_term.load(.acquire) };
         const context = authority.bind(self.backupCohortContext());
+        try self.reconcileBackupCohortInContext(io, location, attempt_id, context, null);
+    }
+
+    const PriorBackupRepository = struct { location: []const u8, connection: []const u8 };
+
+    fn reconcilePreviousRemoteBackup(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, context: api_operation.RequestContext, repository: PriorBackupRepository) !void {
+        if (self.source.vtable.get_backup_cohort == null) return;
+        try context.ensureActive();
+        const head = (try backups_api.readClusterBackupAttemptHead(self.alloc, io, location)) orelse return;
+        defer head.deinit();
+        if (head.value.state != .active) return;
+        try self.reconcileBackupCohortInContext(io, location, head.value.attempt_id, context, repository);
+    }
+
+    fn reconcileBackupCohortInContext(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8, context: api_operation.RequestContext, previous: ?PriorBackupRepository) !void {
         try context.ensureActive();
         var session = (try BackupCohortSession.load(self.alloc, self.source, self.table_reads orelse return error.UnsupportedOperation, self.table_writes orelse return error.UnsupportedOperation, context, backup_cohort_driver.idForAttempt(attempt_id))) orelse return;
         defer session.deinit();
         if (session.parsed.value.terminal()) return;
         if (!std.mem.eql(u8, session.parsed.value.attempt_id, attempt_id)) return error.BackupCohortChanged;
+        // An object supplied by a different repository cannot authorize
+        // progress on this cohort, even if it names an existing attempt.
+        if (previous) |repository| {
+            if (!std.mem.eql(u8, session.parsed.value.location, repository.location) or
+                !std.mem.eql(u8, session.parsed.value.connection, repository.connection)) return error.BackupCohortChanged;
+        }
         var manifest = backups_api.readClusterManifestFromLocation(self.alloc, location, session.parsed.value.backup_id) catch |err| switch (err) {
             error.FileNotFound => {
                 const now: u64 = @intCast(std.Io.Timestamp.now(io, .real).toNanoseconds());
@@ -23800,6 +23821,15 @@ pub const ApiHttpServer = struct {
         // every attempt that can produce side effects is visible to restore.
         // Cleanup conditionally retires an ambiguous or failed publication.
         trace.enter(.attempt_head);
+        // Reclaim can finish an authorized aggregate after a failed PUT.
+        // Release its cohort before replacing the only direct pointer to it.
+        if (remote_repository) self.reconcilePreviousRemoteBackup(backup_io, location, operation_request, .{
+            .location = req.location,
+            .connection = connection,
+        }) catch |err| return trace.internal(err) catch |failure| {
+            zig017_return_error = failure;
+            return failure;
+        };
         backups_api.writeClusterBackupAttemptHeadWithCancellation(
             op_alloc,
             backup_io,
