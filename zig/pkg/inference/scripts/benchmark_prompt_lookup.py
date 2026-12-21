@@ -178,6 +178,9 @@ def run(args, case, mode, trial):
         "lookup_hits": stats.get("lookup_hits", 0),
         "passes": stats.get("verification_passes", 0),
         "device_passes": stats.get("device_verification_passes", 0),
+        "batched_passes": (data.get("cuda_generate") or {}).get(
+            "batched_decode_passes", 0
+        ),
         "proposed": stats.get("drafted", 0),
         "lookup_ns": stats.get("lookup_ns", 0),
         "verification_ns": stats.get("verification_ns", 0),
@@ -208,6 +211,7 @@ def summarize(rows):
             ),
             "passes": passes,
             "device_passes": sum(r["device_passes"] for r in group),
+            "batched_passes": sum(r["batched_passes"] for r in group),
             "accepted_per_pass": sum(r["accepted"] for r in group) / passes
             if passes
             else None,
@@ -231,23 +235,39 @@ def summarize(rows):
         yield summary
 
 
-def validate(rows, expected_fallback=None, require_device_verification=False):
+def validate(
+    rows,
+    expected_fallback=None,
+    require_device_verification=False,
+    require_batched_verification=False,
+):
     for row in rows:
         label = f"{row['case']} {row['mode']} trial {row['trial']}"
         if not row["parity"]:
             raise SystemExit(f"{label} token IDs or finish reason differ from greedy")
         if row["mode"] == "greedy":
+            if row.get("batched_passes"):
+                raise SystemExit(f"{label} unexpected batched baseline")
             continue
         if not (
             0
+            <= row.get("batched_passes", 0)
             <= row["device_passes"]
             <= row["passes"]
             == row["lookup_hits"]
             <= row["lookup_attempts"]
         ):
             raise SystemExit(f"{label} inconsistent lookup and verification counters")
-        if require_device_verification and row["device_passes"] != row["passes"]:
+        if (require_device_verification or require_batched_verification) and row[
+            "device_passes"
+        ] != row["passes"]:
             raise SystemExit(f"{label} verification used host logits")
+        if (
+            require_batched_verification
+            and row["passes"]
+            and not row.get("batched_passes")
+        ):
+            raise SystemExit(f"{label} no batched verification executed")
         if expected_fallback is not None:
             if (
                 row["fallback"] != expected_fallback
@@ -302,9 +322,16 @@ def main():
         action="store_true",
         help="require CUDA to return device choices for every verified proposal",
     )
+    evidence.add_argument(
+        "--require-batched-verification",
+        action="store_true",
+        help="require device choices and at least one batched CUDA pass per active run",
+    )
     args = parser.parse_args()
-    if args.require_device_verification and args.backend != "cuda":
-        parser.error("--require-device-verification requires --backend cuda")
+    if (
+        args.require_device_verification or args.require_batched_verification
+    ) and args.backend != "cuda":
+        parser.error("device verification requires --backend cuda")
     if args.trials < 1 or args.tokens < 2:
         parser.error("need at least one trial and two output tokens")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -323,11 +350,15 @@ def main():
         "tokens": args.tokens,
         "expected_fallback": args.expect_fallback,
         "require_device_verification": args.require_device_verification,
+        "require_batched_verification": args.require_batched_verification,
         "modes": args.modes,
         "auto_k": args.auto_k,
         "trials": args.trials,
     }
     if args.backend == "cuda":
+        metadata["cuda_batched_verify"] = os.environ.get(
+            "ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY", "default"
+        )
         metadata["cuda_decode_graph_replay"] = "off"
         metadata["gpu"] = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
@@ -356,7 +387,12 @@ def main():
         != metadata["binary_sha256"]
     ):
         raise SystemExit("Benchmark binary changed during the run")
-    validate(rows, args.expect_fallback, args.require_device_verification)
+    validate(
+        rows,
+        args.expect_fallback,
+        args.require_device_verification,
+        args.require_batched_verification,
+    )
 
 
 if __name__ == "__main__":

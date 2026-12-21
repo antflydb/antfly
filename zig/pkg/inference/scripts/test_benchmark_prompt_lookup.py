@@ -74,6 +74,25 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "trial 1 verification used host"):
             validate([self.row, mixed], require_device_verification=True)
 
+    def test_batched_verification_allows_page_boundaries_but_rejects_serial_runs(self):
+        active = dict(
+            self.row,
+            passes=2,
+            lookup_hits=2,
+            lookup_attempts=2,
+            device_passes=2,
+            batched_passes=1,
+        )
+        validate([active], require_batched_verification=True)
+        for change in (
+            dict(batched_passes=0),
+            dict(batched_passes=3),
+            dict(device_passes=1),
+            dict(mode="greedy"),
+        ):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                validate([dict(active, **change)], require_batched_verification=True)
+
     def test_baseline_requires_fresh_complete_greedy_output(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)

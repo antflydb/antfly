@@ -51,8 +51,8 @@ logit rows, including a possible host copy on CUDA. Reducing the prefill
 chunk size leaves the verification allowance intact.
 
 The default verifier evaluates the pending token and proposed inputs in
-one causal forward. Dense Gemma 4 uses the [decode path](#gemma-4-parity-regressions)
-for each input. The default shared CUDA verifier uses batched row argmax
+one causal forward. Dense Gemma 4 keeps [one-query attention](#gemma-4-parity-regressions)
+even when verifying several rows together. The default shared CUDA verifier uses batched row argmax
 with model suppression. If that reduction declines, the decoder reads
 logits from the same forward.
 It keeps the matched KV prefix and publishes the target's first correction
@@ -211,14 +211,25 @@ supports it on CUDA. Use eager greedy text generation and F16 paged KV.
 Native CPU defaults to F32, so pass `--cache-dtype f16` to `generate`.
 CPU chat uses the default cache and falls back to ordinary decoding.
 On CUDA, disable graph replay and leave device token handoff enabled.
-The verifier submits the pending token and the proposed tokens in order,
-exposing only the current causal prefix to each one-token attention step.
-On CUDA it keeps the ordinary device-token path, including the greedy
-head, and reads the ordered target choices together. On CPU it collects
-the final hidden rows and projects them together through the LM head.
-The number of verification passes counts proposals checked. Each pass
-still runs the decoder stack once per input. Measure cost separately from
-the fraction of copied tokens.
+
+On GB10 (SM 12.1), the Q4_0 checkpoints with a Q6_K head can verify the
+pending token and up to eight draft tokens in one decoder call. Batched
+projections use the decode quantization and skip prefill weight mirrors.
+Dense projections, including the E2B and E4B per-layer embedding
+projection, keep the single-row reduction schedule. Each KV writer appends
+the suffix once. Each query attends only to its own prefix using the
+ordinary one-query kernel. The head applies token suppression and returns
+the ordered greedy choices in one transfer.
+
+The decoder uses ordered one-token steps when the pending token and
+draft span two KV pages or the CUDA configuration falls outside this
+path. Set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0` to force that control.
+Native CPU keeps ordered steps and projects the final hidden rows together.
+A verification pass counts one checked proposal. The timing JSON field
+`cuda_generate.batched_decode_passes` counts the subset that used one
+decoder call. The benchmark flag `--require-batched-verification` checks
+that each active lookup run used at least one batch and returned all
+choices on device.
 
 CUDA also limits each proposal to the page containing its first draft
 token. Split attention can use the physical KV capacity to choose a
@@ -246,8 +257,48 @@ E2B changed token seven at K=16 in two trials. E4B changed token ten at
 K=4. The new verifier keeps these decisions independent of multi-query
 prefill arithmetic. Model-based speculation has its own eligibility checks.
 
-On a shared GB10 using Nix Zig 0.17.0 ReleaseFast and the IT QAT Q4_0
-GGUF checkpoints, all 36 lookup runs matched the ten greedy baselines
+### Gemma 4 batched verification on GB10
+
+All 36 lookup runs matched greedy token IDs and finish reasons on the
+E2B, E4B and 12B IT QAT Q4_0 GGUF checkpoints. Each model ran 256-token
+prose and 64-token extraction at forced K=2, 4 and 8 and auto K=4.
+The code edit and JSON repetition prompts used a 96-token limit at
+forced K=8 and auto K=4. All six prose and extraction baselines also
+matched greedy outputs saved before batching was added. Auto stopped after
+16 misses on each of the three auto prose runs. The other 33 runs
+exercised batching.
+Of 1,197 device verification passes, 1,105 ran in batches and
+92 used ordered steps.
+
+An earlier batch prototype kept one-query attention but changed E2B
+token 236 and E4B token 67 on prose at all three forced widths.
+The qualified path also keeps the ordinary attention residual and FFN
+slots and the single-row dense projection schedule.
+
+The table reports median decode time in milliseconds for 64-token
+extraction with Nix Zig 0.17.0 ReleaseFast and NVIDIA driver 580.178.04.
+Three trials rotated greedy, ordered K=8 and batched K=8,
+with a fresh process per run. Decode excludes loading and prefill.
+All 27 runs matched the corresponding greedy output. All K=8 extraction
+passes used batches when enabled. The checkpoints copied 55/55, 55/55
+and 56/56 proposed tokens respectively.
+
+| Model | Greedy | Ordered K=8 | Batched K=8 | Speedup vs greedy |
+|---|---:|---:|---:|---:|
+| E2B | 2,277 | 2,044 | 1,210 | 1.88× |
+| E4B | 3,872 | 4,195 | 2,466 | 1.57× |
+| 12B | 3,231 | 3,297 | 3,337 | 0.97× |
+
+These shared-device timings varied with concurrent workloads.
+E2B greedy ranged from 1,241 to 2,343 ms. The 12B greedy range was
+2,911–9,048 ms, so the data show no clear 12B speedup.
+On prose, forced K=8 matched only 12/520, 14/555 and 7/605 draft
+tokens and slowed all three models. Use auto for mixed requests.
+
+### Ordered verification baseline
+
+At `5ee4f56dca` on a shared GB10 using Nix Zig 0.17.0 ReleaseFast and
+the IT QAT Q4_0 GGUF checkpoints, all 36 lookup runs matched the ten greedy baselines
 on token IDs and finish reason. All 26 forced runs verified proposals.
 Auto verified proposals on all five extraction cases and stopped after
 16 misses on each prose case. The 1,044 verification passes included
@@ -267,17 +318,21 @@ tokens, so prefer auto for mixed requests.
 | CPU | E2B | 22 / 22 | 4,592 / 4,562 | 0 / 26 | 5,171 / 8,049 |
 | CPU | E4B | 22 / 22 | 17,063 / 17,182 | 0 / 29 | 17,952 / 24,743 |
 
-Run the CUDA regression with E2B, E4B or 12B and the CPU regression
+### Reproducing the Gemma 4 checks
+
+Run the GB10 CUDA regression with E2B, E4B or 12B and the CPU regression
 with E2B or E4B. Each lookup request must match greedy token IDs and
 finish reason. Every forced width must verify proposals. Repeat with
 `--cases extract` and a 64-token CUDA or 24-token CPU limit to exercise
 long accepted prefixes. Use a separate result directory for each case.
+For the ordered CUDA control, set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0`
+and replace `--require-batched-verification` with `--require-device-verification`.
 
 ```sh
 python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
   "$MODEL_DIR" "$RESULTS_DIR" --cases prose --tokens 256 --trials 1 \
   --backend-budget-mb 49152 --combined-budget-mb 81920 --host-budget-mb 49152 \
-  --modes k2 k4 k8 auto --require-device-verification
+  --modes k2 k4 k8 auto --require-batched-verification
 
 python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
   "$MODEL_DIR" "$RESULTS_DIR/native" --backend native --cases prose --tokens 24 \

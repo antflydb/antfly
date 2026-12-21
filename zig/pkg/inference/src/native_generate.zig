@@ -5561,6 +5561,7 @@ fn writeJsonTiming(
             try appendFmt(
                 allocator,
                 &cuda_generate_out,
+                \\"batched_decode_passes":{d},
                 \\"device_kv_attempts":{d},
                 \\"device_kv_successes":{d},
                 \\"device_kv_reads":{d},
@@ -5578,6 +5579,7 @@ fn writeJsonTiming(
                 \\
             ,
                 .{
+                    cuda_stats.batched_decode_passes,
                     cuda_stats.device_kv_attempts,
                     cuda_stats.device_kv_successes,
                     cuda_stats.device_kv_reads,

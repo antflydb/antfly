@@ -1117,9 +1117,58 @@ pub const Runtime = struct {
         return (try self.verifyTarget(history, sequence_length, draft_count, state, false)).logits;
     }
 
-    /// The last committed token is pending. Reserve each subsequent input
-    /// immediately before its step so every causal view, including its page
-    /// table and sliding-window origin, is the same as for ordinary decode.
+    /// Batch the projections, residuals and head in one decoder invocation.
+    /// Attention still sees a sequence of one-query causal prefixes.
+    fn verifyCausalBatch(self: *Runtime, input: []const i64, state: *NativeDecodeState) !?Verification {
+        if (comptime !@import("build_options").enable_cuda) return null;
+        const cb = self.context.cb;
+        const model = self.context.gpt_config.*;
+        const a = self.context.allocator;
+        // Appending past the anchor's page can change its split-attention
+        // partition before the anchor has even run. Keep the ordered path
+        // for this case, including an anchor in the final slot of a page.
+        const page = state.kvPageSizeTokens() orelse return error.InvalidPagedKvState;
+        if (page == 0 or state.total_tokens == 0) return error.InvalidPagedKvState;
+        if (input.len > page - (state.total_tokens - 1) % page) return null;
+        const head = try gpt_arch.getLmHeadWeight(cb, model);
+        defer cb.free(head);
+        const scope = @import("../ops/cuda/cuda_compute.zig").CudaCompute.CausalDecodeScope.begin(cb, input.len, head) orelse return null;
+        defer scope.deinit();
+        if (self.context.execution_control) |control| try control.check();
+        var ids: [9]i32 = undefined;
+        for (input, 0..) |id, i| ids[i] = @intCast(id);
+        const tokens = (try cb.fromInt32Shape(ids[0..input.len], &.{@intCast(input.len)})) orelse return error.UnsupportedBackendOp;
+        defer cb.free(tokens);
+        const weight = try gpt_arch.getEmbeddingWeight(cb, model);
+        defer cb.free(weight);
+        const hidden = (try gpt_arch.lookupScaledTokenEmbeddingsTensor(cb, a, model, weight, tokens, input.len, model.hidden_size)) orelse return error.UnsupportedBackendOp;
+        const ple = gpt_arch.computePleVectorsFromTokenTensor(cb, a, model, tokens, hidden, input.len) catch |err| {
+            cb.free(hidden);
+            return err;
+        };
+        defer if (ple) |tensor| cb.free(tensor);
+        var physical = BorrowedDecodeStateRuntime.init(state);
+        const decode = blk: {
+            errdefer cb.free(hidden);
+            try self.appendGenerated(state, input.len - 1);
+            var context = physical.makeDecodeContext(state.total_tokens, input.len);
+            try self.context.bindDecoderCleanup(&context);
+            break :blk context;
+        };
+        const result = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, model, hidden, .{}, 1, state.total_tokens, &decode, ple);
+        defer cb.free(result.hidden);
+        if (result.total_rows != input.len) return error.InvalidModelOutput;
+        if (self.context.execution_control) |control| try control.check();
+        const choices = (try cb.linearNoBiasArgmaxRowsSuppress(result.hidden, head, input.len, model.hidden_size, model.vocab_size, model.suppressTokenIds(), a)) orelse return error.UnsupportedBackendOp;
+        errdefer a.free(choices);
+        if (choices.len != input.len) return error.InvalidModelOutput;
+        for (choices) |id| if (id >= model.vocab_size) return error.InvalidModelOutput;
+        scope.complete();
+        return .{ .choices = choices };
+    }
+
+    /// The last committed token is pending. Batch only within its page.
+    /// Otherwise reserve each input immediately before its decode step.
     /// No choice is observed until the whole proposed suffix is submitted.
     fn verifyDecodeRows(self: *Runtime, input: []const i64, state: *NativeDecodeState) !Verification {
         const cb = self.context.cb;
@@ -1128,6 +1177,9 @@ pub const Runtime = struct {
         if (cb.kind() == .cuda) {
             var results: [9]ops.CT = undefined;
             if (input.len > results.len) return error.InvalidSpeculativeState;
+            if (!gatedTokenTensorEnabled() and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY", true)) {
+                if (try self.verifyCausalBatch(input, state)) |result| return result;
+            }
             var submitted: usize = 0;
             defer for (results[0..submitted]) |tensor| cb.free(tensor);
             const choices = try a.alloc(u32, input.len);
