@@ -40,7 +40,9 @@
 #define ANTFLY_FRAME_COPY_WORD_BYTES 4u
 #define ANTFLY_FRAME_COPY_MAX_BYTES 65536u
 #define ANTFLY_FRAME_COPY_THREADS 128u
-#define ANTFLY_ROUTE_GROUP_TILE_ROWS 64u
-#define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts) ((routes) / ANTFLY_ROUTE_GROUP_TILE_ROWS + ((routes) < (experts) ? (routes) : (experts)))
+#define ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS 64u
+#define ANTFLY_ROUTE_GROUP_NARROW_THRESHOLD 32u
+#define ANTFLY_ROUTE_GROUP_TILE_ROWS_FOR(routes, experts, narrow_tile_rows) ((experts) == 0u ? ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS : ((routes) <= (experts) * ANTFLY_ROUTE_GROUP_NARROW_THRESHOLD ? (narrow_tile_rows) : ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS))
+#define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts, tile_rows) ((routes) / (tile_rows) + ((routes) < (experts) ? (routes) : (experts)))
 #define ANTFLY_ROW_RMS_SIMD_THREADS(rows, hidden) ((rows) > 32u ? 32u : (hidden) <= 512u ? 128u : 256u)
 #define ANTFLY_ROW_GEMV_BATCH_ROWS_MAX 8u

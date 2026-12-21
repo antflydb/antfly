@@ -1889,6 +1889,12 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> route_group_layout_pipeline;
     id<MTLComputePipelineState> route_group_scatter_pipeline;
     id<MTLComputePipelineState> grouped_mm_pipelines[3];
+    // 32-row/64-thread variant of grouped_mm_pipelines[1] (Q4_K only): the
+    // generic grouping mechanism's product dispatch (plan-2106 occupancy
+    // measurement) is sparse enough on real Qwen4 shapes that most of a
+    // 64-row tile's simdgroup work is padding; see quant_matmul.zig's
+    // `routeGroupTileRowsFor`.
+    id<MTLComputePipelineState> grouped_mm_q4_k_narrow_pipeline;
     id<MTLComputePipelineState> moe_route_select_simd_pipeline;
     // Paged-attention block tables too long for setBytes, by content.
     id<MTLBuffer> block_table_buffers[4];
@@ -11783,6 +11789,34 @@ static NSString *antfly_metal_shader_source(void) {
            "        }\n"
            "    }\n"
            "};\n"
+           "// Narrow (32-row) weight stager: the same dequantization as\n"
+           "// antfly_qmm_q4_k, but one thread (col = tid, 64 threads) covers both\n"
+           "// K-halves instead of thread bit 6 selecting one. `block`, `sc`/`mn`,\n"
+           "// `d`, `m` and `hi` don't depend on khalf, so hoisting them out of the\n"
+           "// loop changes no value computed, only how many threads compute it\n"
+           "// (plan-2106: the output this stages into is read back bit-identically\n"
+           "// by the same simdgroup_multiply_accumulate sequence as the wide\n"
+           "// kernel's first two simdgroups already run for any tile <=32 rows).\n"
+           "struct antfly_qmm_q4_k_narrow {\n"
+           "    typedef half Tile;\n"
+           "    static void stage(threadgroup half *wt, device const uchar *weight, uint first_o, uint out_dim, uint in_dim, uint k0, uint tid) {\n"
+           "        const uint col = tid;\n"
+           "        device const uchar *block = weight + (min(first_o + col, out_dim - 1u) * (in_dim >> 8) + (k0 >> 8)) * 144u;\n"
+           "        const uint sub = (k0 & 255u) >> 5;\n"
+           "        float sc, mn; antfly_qmm_q4_k_scale_min(block + 4u, sub, sc, mn);\n"
+           "        const float d = antfly_qmm_half(block) * sc;\n"
+           "        const float m = antfly_qmm_half(block + 2u) * mn;\n"
+           "        const bool hi = (sub & 1u) != 0u;\n"
+           "        for (uint khalf = 0; khalf < 2u; ++khalf) {\n"
+           "            device const uchar *qs = block + 16u + (sub >> 1) * 32u + khalf * 16u;\n"
+           "            for (uint j = 0; j < 16u; ++j) {\n"
+           "                const uchar b = qs[j];\n"
+           "                const float q = float(hi ? (b >> 4) : (b & 15u));\n"
+           "                wt[(khalf * 16u + j) * 64u + col] = half(d * q - m);\n"
+           "            }\n"
+           "        }\n"
+           "    }\n"
+           "};\n"
            "template<typename T> struct antfly_qmm_q6_k_tile {\n"
            "    typedef T Tile;\n"
            "    // Thread (col, khalf): sixteen consecutive values of one quarter, so\n"
@@ -11857,6 +11891,56 @@ static NSString *antfly_metal_shader_source(void) {
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
            "}\n"
+           "// A 32-row, 64-thread/2-simdgroup grouped tile: each simdgroup covers\n"
+           "// all 32 rows times one 32-column half, exactly what simdgroups 0 and\n"
+           "// 1 of antfly_qmm_tile already compute for a <=32-row tile (the other\n"
+           "// two simdgroups there only ever computed rows 32-63, discarded by the\n"
+           "// `r < rows` guard for such a tile). Grouped-only: rows always start\n"
+           "// at local row 0 of the tile, so there is no `first_r`.\n"
+           "template<typename F, typename Input>\n"
+           "inline void antfly_qmm_tile_narrow(device const Input *input, device const uchar *weight, device float *output, uint in_dim, uint out_dim,\n"
+           "        uint first_o, uint rows, device const uint *routes, uint start, uint routes_per_input,\n"
+           "        uint tid, ushort sg, threadgroup float *shared_f) {\n"
+           "    typedef typename F::Tile Tile;\n"
+           "    threadgroup Tile *wt = (threadgroup Tile *)shared_f;\n"
+           "    threadgroup Tile *xt = wt + 32 * 64;\n"
+           "    simdgroup_matrix<float, 8, 8> acc[4][4];\n"
+           "    for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    const uint sg_n = uint(sg) * 32u;\n"
+           "    for (uint k0 = 0; k0 < in_dim; k0 += 32u) {\n"
+           "        F::stage(wt, weight, first_o, out_dim, in_dim, k0, tid);\n"
+           "        for (uint i = 0; i < 4u; ++i) {\n"
+           "            const uint idx = tid + i * 64u; const uint r = idx >> 3; const uint k4 = (idx & 7u) * 4u;\n"
+           "            vec<Input, 4> v = vec<Input, 4>(0);\n"
+           "            if (r < rows) {\n"
+           "                const uint in_row = routes_per_input != 0u ? routes[start + r] / routes_per_input : routes[start + r];\n"
+           "                v = *reinterpret_cast<device const vec<Input, 4> *>(input + ulong(in_row) * in_dim + k0 + k4);\n"
+           "            }\n"
+           "            *reinterpret_cast<threadgroup vec<Tile, 4> *>(xt + r * 32u + k4) = vec<Tile, 4>(v);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint kk = 0; kk < 32u; kk += 8u) {\n"
+           "            simdgroup_matrix<Tile, 8, 8> a[4], b[4];\n"
+           "            for (uint i = 0; i < 4u; ++i) simdgroup_load(a[i], xt + (i * 8u) * 32u + kk, 32u);\n"
+           "            for (uint j = 0; j < 4u; ++j) simdgroup_load(b[j], wt + kk * 64u + sg_n + j * 8u, 64u);\n"
+           "            for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    for (uint s = 0; s < 2u; ++s) {\n"
+           "        if (uint(sg) == s) for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) simdgroup_store(acc[i][j], shared_f + i * 8u * 32u + j * 8u, 32u);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const uint c0 = s * 32u;\n"
+           "        for (uint e = tid; e < 1024u; e += 64u) {\n"
+           "            const uint r = e >> 5, c = c0 + (e & 31u);\n"
+           "            if (r < rows && first_o + c < out_dim) {\n"
+           "                const uint out_row = routes[start + r];\n"
+           "                output[ulong(out_row) * out_dim + first_o + c] = shared_f[e];\n"
+           "            }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "}\n"
            "struct antfly_qmm_grouped_params { uint in_dim, out_dim, source_out_dim, row_offset, routes_per_input, max_tiles; };\n"
            "kernel void antfly_florence_q4_k_mm_matrix_m64_n64(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {\n"
            "    threadgroup float shared_f[2048];\n"
@@ -11886,6 +11970,14 @@ static NSString *antfly_metal_shader_source(void) {
            "    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;\n"
            "    antfly_qmm_tile<antfly_qmm_q4_k, float, true>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, 0u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);\n"
            "}\n"
+           "kernel void antfly_q4_k_grouped_mm_32(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *routes [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant antfly_qmm_grouped_params &p [[buffer(5)]], device const uint *tile_count [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {\n"
+           "    threadgroup float shared_f[2048];\n"
+           "    if (group_pos.y >= tile_count[0] || group_pos.x * 64u >= p.out_dim) return;\n"
+           "    const uint4 tile = tiles[group_pos.y];\n"
+           "    const ulong row_bytes = ulong(p.in_dim / 256u) * 144u;\n"
+           "    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;\n"
+           "    antfly_qmm_tile_narrow<antfly_qmm_q4_k_narrow, float>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);\n"
+           "}\n"
            "kernel void antfly_q6_k_grouped_mm(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *routes [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant antfly_qmm_grouped_params &p [[buffer(5)]], device const uint *tile_count [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {\n"
            "    threadgroup float shared_f[2048];\n"
            "    if (group_pos.y >= tile_count[0] || group_pos.x * 64u >= p.out_dim) return;\n"
@@ -11894,7 +11986,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;\n"
            "    antfly_qmm_tile<antfly_qmm_q6_k, float, true>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, 0u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);\n"
            "}\n"
-           "struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x; };\n"
+           "struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x, tile_rows; };\n"
            "kernel void antfly_route_group_count(device const uint *ids [[buffer(0)]], device atomic_uint *counts [[buffer(1)]], constant antfly_route_group_params &p [[buffer(2)]], uint r [[thread_position_in_grid]]) {\n"
            "    if (r < p.routes && ids[r] < p.experts) atomic_fetch_add_explicit(&counts[ids[r]], 1u, memory_order_relaxed);\n"
            "}\n"
@@ -11906,7 +11998,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint e = 0u; e < p.experts; ++e) {\n"
            "        const uint c = counts[e];\n"
            "        cursors[e] = offset;\n"
-           "        for (uint s = 0u; s < c && n < p.max_tiles; s += 64u) tiles[n++] = uint4(e, offset + s, min(64u, c - s), 0u);\n"
+           "        for (uint s = 0u; s < c && n < p.max_tiles; s += p.tile_rows) tiles[n++] = uint4(e, offset + s, min(p.tile_rows, c - s), 0u);\n"
            "        offset += c;\n"
            "        counts[e] = 0u;\n"
            "    }\n"
@@ -55554,7 +55646,7 @@ int antfly_metal_decode_runtime_route_select_device(
     }
 }
 
-typedef struct { uint32_t routes, experts, max_tiles, grid_x; } antfly_metal_route_group_params;
+typedef struct { uint32_t routes, experts, max_tiles, grid_x, tile_rows; } antfly_metal_route_group_params;
 typedef struct { uint32_t in_dim, out_dim, source_out_dim, row_offset, routes_per_input, max_tiles; } antfly_metal_grouped_mm_params;
 
 // Routed projection for many routes (`lib/tile` `quant_matmul` grouped
@@ -55582,7 +55674,20 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
     id<MTLComputePipelineState> scatter = antfly_metal_routing_pipeline(runtime, &runtime->route_group_scatter_pipeline, @"antfly_route_group_scatter");
     id<MTLComputePipelineState> mm = antfly_metal_routing_pipeline(runtime, &runtime->grouped_mm_pipelines[f], mm_names[f]);
     if (count == nil || layout == nil || scatter == nil || mm == nil || mm.maxTotalThreadsPerThreadgroup < 128u) return -5;
-    const size_t max_tiles = ANTFLY_ROUTE_GROUP_MAX_TILES(routes, expert_count);
+    // Q4_K is the only format with a narrow (32-row, 64-thread) product
+    // kernel; the host picks it from the route/expert counts (generated
+    // contract macro), not a model name (plan-2106).
+    const BOOL want_narrow = f == 1 &&
+        ANTFLY_ROUTE_GROUP_TILE_ROWS_FOR(routes, expert_count, 32u) == 32u &&
+        !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ROUTE_GROUP_NARROW_TILE"));
+    id<MTLComputePipelineState> narrow_mm = want_narrow
+        ? antfly_metal_routing_pipeline(runtime, &runtime->grouped_mm_q4_k_narrow_pipeline, @"antfly_q4_k_grouped_mm_32")
+        : nil;
+    const BOOL use_narrow_mm = narrow_mm != nil && narrow_mm.maxTotalThreadsPerThreadgroup >= 64u;
+    if (use_narrow_mm) mm = narrow_mm;
+    const size_t tile_rows = use_narrow_mm ? 32u : ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS;
+    const size_t mm_threads = use_narrow_mm ? 64u : 128u;
+    const size_t max_tiles = ANTFLY_ROUTE_GROUP_MAX_TILES(routes, expert_count, tile_rows);
     @autoreleasepool {
         id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> ids = (__bridge id<MTLBuffer>)ids_handle;
@@ -55620,7 +55725,7 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
             antfly_metal_planned_range_make(weight, weight_offset, weight_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -10) != 0 ||
             antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[3], -10) != 0 ||
             antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, -10) != 0) return -10;
-        const antfly_metal_route_group_params gp = { (uint32_t)routes, (uint32_t)expert_count, (uint32_t)max_tiles, (uint32_t)((out_dim + 63u) / 64u) };
+        const antfly_metal_route_group_params gp = { (uint32_t)routes, (uint32_t)expert_count, (uint32_t)max_tiles, (uint32_t)((out_dim + 63u) / 64u), (uint32_t)tile_rows };
         const antfly_metal_grouped_mm_params mp = { (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)source_out_dim, (uint32_t)row_offset, (uint32_t)routes_per_input, (uint32_t)max_tiles };
         antfly_metal_set_compute_pipeline(encoder, count);
         [encoder setBuffer:ids offset:ids_offset atIndex:0];
@@ -55656,7 +55761,7 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
         // 1) sized to the tiles layout actually built, not max_tiles' worst
         // case. The direct-dispatch timing hooks do not see indirect grids.
         antfly_metal_encoder_timing_note_dispatch(encoder);
-        [encoder dispatchThreadgroupsWithIndirectBuffer:tiles indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder dispatchThreadgroupsWithIndirectBuffer:tiles indirectBufferOffset:4 threadsPerThreadgroup:MTLSizeMake(mm_threads, 1, 1)];
         if (planned_encoder) return 0;
         [encoder endEncoding];
         return antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -11);
