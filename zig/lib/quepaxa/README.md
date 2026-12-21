@@ -1498,6 +1498,29 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+The December 21 follow-up [public matrix](../../e2e/antfly/replication_matrix.py)
+at `375a370410` on macOS arm64 **failed** with 226 of 234 cases passing in
+8,137 seconds. It recorded 239 paired successes and eight paired rejections
+across 249 routes. Both unmatched routes were graph metric actions. The
+cold-majority SQL connection scenario passed on both engines in this run.
+
+| Scenario | Failure in the full run |
+|---|---|
+| Graph metric after rename | Raft did not publish a fresh metric before the deadline. |
+| Session binding after name reuse | QuePaxa returned 503 at commit and required reconciliation by transaction ID. |
+| SQL native index recovery | The QuePaxa full-text query timed out before restart. |
+| Changefeed history pressure | Raft returned write unavailable. |
+| Tenant metadata partition | The client failed to allocate a local socket on Raft. |
+| Tenant PostgreSQL writes | Raft returned an unknown setup write outcome. The QuePaxa client failed to allocate a local socket. |
+| Native tenant policy transfer | The Raft setup write outcome was unknown. |
+
+On stripped Debug servers, the first four scenarios passed all ten focused
+cases at `3b18d8ea7e`, including both session binding variants. The last
+three passed all six paired cases at `72a5ac3925` after the other local
+clusters stopped. An earlier concurrent partition run passed five of six
+cases and timed out on a Raft SQL read. The focused runs do not resolve
+the original failures or establish the cause of the unknown write outcomes.
+
 The December 21 stripped Debug [public matrix](../../e2e/antfly/replication_matrix.py)
 at `21bcb8676e` passed 233 of 234 cases on macOS arm64. Across 249 routes,
 241 succeeded on both engines and eight returned the expected rejections.

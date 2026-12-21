@@ -1829,6 +1829,27 @@ lost-reply retry and a fresh write, then restarts the repaired voter. It
 checks every document directly on that voter's group endpoint using the
 physical table name. A gateway could otherwise read from the donor.
 
+The size test measures recovery separately from request latency. For N MiB
+it allows 60 + N seconds for a reopen and 60 + 3N seconds for quorum
+recovery during the full-text rebuild. Individual post-install checks
+allow 60 seconds. Without the size flag the original 60-second restart and
+eight-second request deadlines still apply. A timed-out seed write uses
+the same key and payload on every attempt. The post-install increments
+each get one request.
+
+On macOS arm64, a stripped Debug build at `72a5ac3925` installed a
+292,483,797-byte snapshot for 272 MiB of distinct fields. The donor
+reopened in 9.58 seconds. The first successful quorum read via the
+witness took 328.90 seconds after starting it. Replaying the original
+increment left the count at two. The next increment took 4.48 seconds
+and both voters returned three. After a cold restart the receiver served
+all 1,088 matching documents locally. Seeding required 17 conflict and
+two unavailable retries. Earlier runs exceeded the 60- and 332-second
+recovery deadlines and two subsequent runs timed out on eight-second
+strong reads. Two voters logged thousands of deferred apply attempts
+during the successful run. This test establishes recovery for that
+image size and leaves latency under pressure open.
+
 On macOS or Linux, use an empty root and `--snapshot-repair-pressure` with
 1–32 MiB of fields to test an index build denied by the disk reserve.
 The fixture mounts an isolated 2 GiB filesystem for the receiver group.

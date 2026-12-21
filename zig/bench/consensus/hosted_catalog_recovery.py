@@ -354,9 +354,18 @@ class ContendedCounter:
 
 
 def assert_mixed_document(
-    reader, key, count, indexed, *, cold=False, admission=None, label=None, counter=None
+    reader,
+    key,
+    count,
+    indexed,
+    *,
+    cold=False,
+    admission=None,
+    label=None,
+    counter=None,
+    timeout=8,
 ):
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + timeout
     retries = Counter()
     uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
     while True:
@@ -5255,8 +5264,14 @@ def assert_initial_placement(
             start_data(voter)
         return await_data_restarts(stores, survivors, read_path, expected_count)
 
-    def await_data_restarts(stores, survivors, read_path=None, expected_count=1):
-        deadline = time.monotonic() + 60
+    def await_data_restarts(
+        stores, survivors, read_path=None, expected_count=1, *, rebuilding_index=False
+    ):
+        # The donor reopens an existing projection. The recovering quorum
+        # must also wait for the receiver to tokenize and merge every row.
+        started = time.monotonic()
+        deadline = started + 60 + snapshot_repair_mib * (3 if rebuilding_index else 1)
+        last_read = None
         while time.monotonic() < deadline:
             status, body = request(cluster, node, "POST", admin_route, {})
             assert status == 200, (status, body)
@@ -5278,12 +5293,22 @@ def assert_initial_placement(
                     if status == 200:
                         if expected_count is not None:
                             assert json.loads(body)["count"] == expected_count, body
+                        if snapshot_repair_mib:
+                            print(
+                                f"Read count {expected_count} via voter {survivors[0]} "
+                                f"after {time.monotonic() - started:.2f}s.",
+                                flush=True,
+                            )
                         return restarted
+                    last_read = (status, body[:256])
                     assert status in (404, 503), (status, body)
-                except (urllib.error.URLError, TimeoutError, ConnectionError):
-                    pass
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                    last_read = str(exc)
             time.sleep(0.2)
-        raise AssertionError("Cold data quorum did not recover the committed row")
+        raise AssertionError(
+            f"Cold data quorum did not recover the committed row via {survivors} "
+            f"after {time.monotonic() - started:.2f}s, last read {last_read!r}"
+        )
 
     def assert_public_read_history(stores, initial_writer):
         operations = []
@@ -6204,30 +6229,58 @@ def assert_initial_placement(
             )
 
         start_data(witness)
-        stores = await_data_restarts(stores, (witness,), read_path, 2)
+        stores = await_data_restarts(
+            stores, (witness,), read_path, 2, rebuilding_index=True
+        )
+
+        # The size test measures availability during index maintenance.
+        # Keep a single request per successful observation. Never replay
+        # an uncertain publication or accept an older count.
+        request_timeout = 60 if snapshot_repair_mib else 8
+
+        def check_count(voter, expected):
+            started = time.monotonic()
+            assert_mixed_document(
+                stores[voter]["api_url"],
+                "first",
+                expected,
+                False,
+                cold=True,
+                timeout=request_timeout,
+            )
+            if snapshot_repair_mib:
+                print(
+                    f"Voter {voter} returned count {expected} in "
+                    f"{time.monotonic() - started:.2f}s.",
+                    flush=True,
+                )
+
+        def check_increment(identity):
+            started = time.monotonic()
+            status, body = json_request(
+                stores[lagging]["api_url"] + batch_path,
+                "POST",
+                increment,
+                headers=identity,
+                timeout=request_timeout,
+            )
+            assert status == 201 and json.loads(body)["transformed"] == 1, (
+                status,
+                body,
+            )
+            if snapshot_repair_mib:
+                print(
+                    f"Increment response in {time.monotonic() - started:.2f}s.",
+                    flush=True,
+                )
+
         for store in (lagging, donor):
-            assert_mixed_document(
-                stores[store]["api_url"], "first", 2, False, cold=True
-            )
-        status, body = json_request(
-            stores[lagging]["api_url"] + batch_path, "POST", increment, headers=headers
-        )
-        assert status == 201 and json.loads(body)["transformed"] == 1, (
-            status,
-            body,
-        )
-        assert_mixed_document(stores[lagging]["api_url"], "first", 2, False, cold=True)
-        status, body = json_request(
-            stores[lagging]["api_url"] + batch_path,
-            "POST",
-            increment,
-            headers={"Idempotency-Key": f"{group}:after-snapshot-repair"},
-        )
-        assert status == 201 and json.loads(body)["transformed"] == 1, (status, body)
+            check_count(store, 2)
+        check_increment(headers)
+        check_count(lagging, 2)
+        check_increment({"Idempotency-Key": f"{group}:after-snapshot-repair"})
         for voter in (lagging, donor):
-            assert_mixed_document(
-                stores[voter]["api_url"], "first", 3, False, cold=True
-            )
+            check_count(voter, 3)
         assert processes[lagging].pid == receiver_pid
         assert processes[lagging].poll() is None
         if snapshot_repair_mib:
@@ -6247,6 +6300,7 @@ def assert_initial_placement(
                     status, body = json_request(
                         base + key + "?consistency=read_index",
                         "GET",
+                        timeout=request_timeout,
                         headers={
                             "X-Antfly-Trusted-Principal": service_token(
                                 cluster.credentials
