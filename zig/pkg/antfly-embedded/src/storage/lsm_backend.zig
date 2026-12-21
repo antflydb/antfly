@@ -3517,14 +3517,14 @@ pub const Backend = struct {
         if (!self.manifest_checkpoint_build_in_flight and self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue()) {
             return try self.manifest_journal.runCheckpoint(self);
         }
-        if (self.wal_checkpoint_pending and self.reliefRetryDelay() == 0 and self.walCheckpointRetryDueLocked()) {
-            if (try self.runWalPressureMaintenanceStepLocked()) return true;
-        }
         self.maintenance_io_budget_remaining = if (self.options.background_io_budget_bytes > 0)
             self.options.background_io_budget_bytes
         else
             null;
         defer self.maintenance_io_budget_remaining = null;
+        if (self.wal_checkpoint_pending and self.reliefRetryDelay() == 0 and self.walCheckpointRetryDueLocked()) {
+            if (try self.runWalPressureMaintenanceStepLocked()) return true;
+        }
         // Retry a failed immutable prefix before rotating newer writes.
         // Independent cleanup and compaction remain runnable during backoff.
         if (self.relief_retry_at_ns != 0 and self.reliefRetryDelay() == 0 and !self.manifestReliefBusy()) {
@@ -3817,6 +3817,28 @@ pub const Backend = struct {
             // admission or post-publication cleanup failed. The recorded hard
             // pressure bit remains level-triggered; a cleanup-only failure
             // must not falsely advertise blocked write admission.
+            if (self.workerOwnsOrderedFlush()) {
+                // Keep the request pending until every older generation
+                // is durable. The foreground admission path rechecks the
+                // projected WAL size independently on each retry.
+                if (self.activeImmutableMemtableCount() == 0 and self.mutable.entryCount() != 0)
+                    try self.rotateForMaintenance();
+                if (self.activeImmutableMemtableCount() != 0) {
+                    const flushed = try self.flushMaintenanceWindow(true, false);
+                    if (!flushed) {
+                        // Strict I/O denial or another worker still owns
+                        // the file build. Retain debt without hot polling.
+                        self.wal_checkpoint_retry_deadline_ns = self.writeStatsNowNs() +| maintenance_admission_retry_ns;
+                        return false;
+                    }
+                    self.write_stats.wal_pressure_flushes +|= self.write_stats.immutable_flushes - before_flushes;
+                    self.write_stats.wal_pressure_manifest_publishes +|= self.write_stats.manifest_writes - before_manifest_writes;
+                    if (self.activeImmutableMemtableCount() != 0 or self.mutable.entryCount() != 0) {
+                        _ = self.refreshCachedMaintenanceHintLocked();
+                        return true;
+                    }
+                }
+            }
             self.checkpointCommittedStateForWalAdmissionLocked() catch |err| {
                 self.write_stats.wal_pressure_failures +|= 1;
                 self.scheduleWalCheckpointRetryLocked(.checkpoint_failure, true);
@@ -3830,7 +3852,7 @@ pub const Backend = struct {
                 self.scheduleWalCheckpointRetryLocked(.checkpoint_failure, true);
                 return err;
             };
-            self.enforceWalRetentionHardPressure(false) catch |err| {
+            self.enforceWalRetentionHardPressure(false, true) catch |err| {
                 self.write_stats.wal_pressure_failures +|= 1;
                 self.wal_pressure_blocked = true;
                 self.scheduleWalCheckpointRetryLocked(.checkpoint_failure, true);
@@ -3855,8 +3877,8 @@ pub const Backend = struct {
                 self.write_stats.manifest_writes != before_manifest_writes or
                 self.write_stats.wal_resets != before_wal_resets;
         };
-        self.wal_checkpoint_pending = self.walRetentionOverSoftLimit(retention);
         self.wal_pressure_blocked = self.walRetentionOverHardLimit(retention);
+        self.wal_checkpoint_pending = self.wal_pressure_blocked or self.walRetentionOverSoftLimit(retention);
         if (self.wal_checkpoint_pending) {
             self.scheduleWalCheckpointRetryLocked(if (self.wal_pressure_blocked) .hard_pressure else .soft_pressure, false);
         } else {
@@ -9094,7 +9116,7 @@ pub const Backend = struct {
         self.write_pressure_enforcing = true;
         defer self.write_pressure_enforcing = false;
 
-        try self.enforceWalRetentionHardPressure(true);
+        try self.enforceWalRetentionHardPressure(true, scheduled);
 
         const hard_runs = self.effectiveL0HardLimitRuns();
         const hard_bytes = self.options.l0_hard_limit_bytes;
@@ -9168,7 +9190,7 @@ pub const Backend = struct {
         if (self.write_pressure_enforcing) return;
         self.write_pressure_enforcing = true;
         defer self.write_pressure_enforcing = false;
-        try self.enforceWalRetentionHardPressure(false);
+        try self.enforceWalRetentionHardPressure(false, false);
     }
 
     fn enforceWalRetentionSoftPressureGuarded(self: *Backend, background_retry: bool) anyerror!void {
@@ -9185,13 +9207,10 @@ pub const Backend = struct {
         defer self.write_pressure_enforcing = false;
         const start_ns = self.writeStatsNowNs();
 
+        const scheduled = background_retry and self.workerOwnsOrderedFlush();
         if (self.activeImmutableMemtableCount() == 0 and self.mutable.entryCount() > 0) {
-            try self.rotateMutableToImmutable();
+            if (scheduled) try self.rotateForMaintenance() else try self.rotateMutableToImmutable();
         }
-
-        const saved_budget = self.maintenance_io_budget_remaining;
-        self.maintenance_io_budget_remaining = null;
-        defer self.maintenance_io_budget_remaining = saved_budget;
 
         var flushes: u64 = 0;
         // A direct-bulk-ingest batch queues its already-sorted state as an
@@ -9202,8 +9221,17 @@ pub const Backend = struct {
         // Bulk sessions defer their memtable flush to session finish (see
         // finishBulkIngestSessionWithOptionsLocked); only the manifest
         // checkpoint below must not wait for that.
-        if (!self.bulkIngestActive() and self.activeImmutableMemtableCount() > 0 and try self.flushOldestImmutableMemtable()) {
-            flushes = 1;
+        if (!self.bulkIngestActive() and self.activeImmutableMemtableCount() > 0) {
+            const before = self.write_stats.immutable_flushes;
+            if (scheduled) {
+                _ = try self.flushMaintenanceWindow(true, false);
+            } else {
+                const saved_budget = self.maintenance_io_budget_remaining;
+                self.maintenance_io_budget_remaining = null;
+                defer self.maintenance_io_budget_remaining = saved_budget;
+                _ = try self.flushOldestImmutableMemtable();
+            }
+            flushes = self.write_stats.immutable_flushes - before;
         }
         var manifest_publishes: u64 = 0;
         // Direct bulk ingest has already produced durable table files and has
@@ -9220,7 +9248,7 @@ pub const Backend = struct {
         }
     }
 
-    fn enforceWalRetentionHardPressure(self: *Backend, throttle_background: bool) anyerror!void {
+    fn enforceWalRetentionHardPressure(self: *Backend, throttle_background: bool, worker: bool) anyerror!void {
         // Best-effort maintenance is throttled, but foreground commit pressure
         // must always check the configured hard bound. Otherwise a fast second
         // commit can cross it inside the interval without forcing a checkpoint.
@@ -9230,6 +9258,14 @@ pub const Backend = struct {
 
         const start_ns = self.writeStatsNowNs();
         var flushes: u64 = 0;
+        if (worker and self.workerOwnsOrderedFlush()) {
+            // Service over-limit recovery through the same bounded queue
+            // as projected admission overflow. Keep the durable WAL until
+            // the final manifest checkpoint has completed.
+            self.wal_pressure_blocked = true;
+            self.scheduleWalCheckpointRetryLocked(.hard_pressure, false);
+            return;
+        }
         if (self.mutable.entryCount() > 0) {
             try self.rotateMutableToImmutable();
         }
@@ -11563,6 +11599,16 @@ fn implementationTests() type {
                 try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
                 try std.testing.expectEqual(1, backend.write_stats.wal_append_records);
                 try std.testing.expectEqualStrings("new", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "key"));
+                if (!bulk) {
+                    backend.options.background_io_budget_bytes = 1;
+                    backend.options.background_io_allow_oversized_single_job = false;
+                    backend.makeWalCheckpointRetryDueForTest();
+                    _ = try backend.runMaintenanceStep();
+                    try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+                    try std.testing.expect(backend.wal_checkpoint_pending);
+                    backend.options.background_io_budget_bytes = 1024 * 1024;
+                    backend.makeWalCheckpointRetryDueForTest();
+                }
                 for (0..12) |_| {
                     if (backend.runs.count() != 0) break;
                     _ = try backend.runMaintenanceStep();
@@ -12121,6 +12167,58 @@ fn implementationTests() type {
                 try std.testing.expectEqual(round + 1, backend.write_stats.immutable_flushes);
                 try std.testing.expectEqualSlices(u8, &value, try backend.getMergedWithMutable(&backend.mutable, ns, "key"));
             }
+        }
+
+        test "lsm ordered WAL relief respects one window and exhausted credit" {
+            var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+            defer storage.deinit();
+            const Worker = struct {
+                fn wake(_: *anyopaque) void {}
+            };
+            var backend = try Backend.open(std.testing.allocator, "/wal-worker-windows", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .wal_segment_bytes = 32,
+                .wal_hard_limit_segments = 3,
+                .background_io_allow_oversized_single_job = false,
+                .maintenance_waker = .{ .ptr = &storage, .wake_fn = Worker.wake },
+            });
+            defer backend.close();
+            const opts = backend_types.BatchOptions{ .try_write_gate = true };
+            for (0..3) |_| {
+                var write = try backend.beginBatchWithOptions(opts);
+                try write.put(.{}, "key", "older");
+                try write.commit();
+            }
+            try std.testing.expectEqual(3, backend.activeImmutableMemtableCount());
+            {
+                var write = try backend.beginBatchWithOptions(opts);
+                defer write.abort();
+                try write.put(.{}, "key", "newer");
+                try std.testing.expectError(error.WriterLocked, write.commit());
+            }
+            try std.testing.expect(backend.wal_pressure_blocked);
+            backend.options.background_io_budget_bytes = 1;
+            backend.makeWalCheckpointRetryDueForTest();
+            _ = try backend.runMaintenanceStep();
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqual(3, backend.write_stats.wal_append_records);
+            try std.testing.expect(backend.wal_checkpoint_pending and backend.wal_pressure_blocked);
+            backend.options.background_io_budget_bytes = 1024 * 1024;
+            for (0..16) |_| {
+                backend.makeWalCheckpointRetryDueForTest();
+                const before = backend.write_stats.immutable_flushes;
+                _ = try backend.runMaintenanceStep();
+                try std.testing.expect(backend.write_stats.immutable_flushes <= before + 1);
+                if (!backend.wal_checkpoint_pending and backend.activeImmutableMemtableCount() == 0) break;
+            }
+            try std.testing.expectEqual(3, backend.write_stats.immutable_flushes);
+            try std.testing.expect(!backend.wal_checkpoint_pending and !backend.wal_pressure_blocked);
+            var retry = try backend.beginBatchWithOptions(opts);
+            try retry.put(.{}, "key", "newer");
+            try retry.commit();
+            try std.testing.expectEqual(4, backend.write_stats.wal_append_records);
         }
 
         test "lsm backend aggregate ordered WAL overflow delegates before publication" {
