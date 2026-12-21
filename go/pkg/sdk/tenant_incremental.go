@@ -140,6 +140,38 @@ func ApplyTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base i
 	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, baseKey, segmentKey, destinationKey, scratchDir, &pins)
 }
 
+// Consumers must keep emitted entries private until both pins and EOF pass.
+func verifyTenantIncrement(ctx context.Context, base, segment io.Reader, aead, segmentCipher cipher.AEAD, tenant, source string, pins *TenantSegmentPins, emit func(*TenantLogEntry) error) (*tenantStreamInfo, TenantLogCursor, error) {
+	var zero TenantLogCursor
+	info, meta, checksum, err := snapshotSegmentBase(ctx, base, aead, tenant, source)
+	if err != nil {
+		return nil, zero, err
+	}
+	var segmentHash hash.Hash
+	if pins != nil {
+		if info.archive != pins.BaseSHA256 {
+			return nil, zero, errTenantBackup
+		}
+		segmentHash = sha256.New()
+		segment = io.TeeReader(segment, segmentHash)
+	}
+	end := meta.Cursor
+	err = replayTenantSegment(ctx, segment, segmentCipher, checksum, meta.Cursor, func(e *TenantLogEntry) error {
+		if err := meta.validateEntry(e); err != nil {
+			return err
+		}
+		end.After = e.Sequence
+		return emit(e)
+	})
+	if err != nil {
+		return nil, zero, err
+	}
+	if pins != nil && hex.EncodeToString(segmentHash.Sum(nil)) != pins.SegmentSHA256 {
+		return nil, zero, errTenantBackup
+	}
+	return info, end, nil
+}
+
 func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, baseKey, segmentKey, destinationKey []byte, scratchDir string, pins *TenantSegmentPins) (TenantLogCursor, error) {
 	var zero TenantLogCursor
 	if base == nil || dst == nil || segment == nil {
@@ -160,33 +192,13 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	if _, err := base.Seek(0, io.SeekStart); err != nil {
 		return zero, err
 	}
-	info, meta, checksum, err := snapshotSegmentBase(ctx, base, aead, tenant, source)
-	if err != nil {
-		return zero, err
-	}
-	var segmentHash hash.Hash
-	if pins != nil {
-		if info.archive != pins.BaseSHA256 {
-			return zero, errTenantBackup
-		}
-		segmentHash = sha256.New()
-		segment = io.TeeReader(segment, segmentHash)
-	}
 	changes := tenantDeltas{dir: scratchDir}
 	defer changes.close()
-	end := meta.Cursor
-	err = replayTenantSegment(ctx, segment, segmentCipher, checksum, meta.Cursor, func(e *TenantLogEntry) error {
-		if err := meta.validateEntry(e); err != nil {
-			return err
-		}
-		end.After = e.Sequence
+	info, end, err := verifyTenantIncrement(ctx, base, segment, aead, segmentCipher, tenant, source, pins, func(e *TenantLogEntry) error {
 		return changes.add(ctx, e)
 	})
 	if err != nil {
 		return zero, err
-	}
-	if pins != nil && hex.EncodeToString(segmentHash.Sum(nil)) != pins.SegmentSHA256 {
-		return zero, errTenantBackup
 	}
 	run, err := changes.finish(ctx)
 	if err != nil {
@@ -200,7 +212,7 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 		return zero, err
 	}
 	out := tenantSnapshotPageWriter{writer: w, page: TenantExportPage{
-		TenantID: tenant, TenantColumn: meta.TenantColumn, Scope: end.Scope, Head: end.After,
+		TenantID: tenant, TenantColumn: info.column, Scope: end.Scope, Head: end.After,
 		WholeTenant: true, Rows: make(map[string]json.RawMessage),
 	}}
 	checked, err := readTenantSnapshot(ctx, base, aead, tenant, source, info.header, func(_ int, p *TenantExportPage) error {

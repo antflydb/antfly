@@ -11299,6 +11299,17 @@ corresponding digest in trusted inventory. The SDK receives raw keys
 and cannot infer their provider identities. Retain the old keys while
 any retained input, copy or pending restore still depends on them.
 
+For an offline key inventory, pass the trusted `TenantBackupPin` for
+each input to [`VerifyTenantBackupInventory`](../go/pkg/sdk/tenant_inventory.go).
+The resolver must fetch the exact immutable version requested. The SDK
+resolves each distinct reference and version once per call, validates
+the entire snapshot and optional segment in one pass, and returns a
+versioned report with the input digests, key identifiers, cipher, base
+row count and log positions. It writes no scratch files. Protect the
+report as tenant metadata. The inventory establishes which inputs opened
+under the supplied resolver. A retirement decision still requires a
+complete inventory of retained copies and independent recovery evidence.
+
 The SDK tests cover a 10,000-row base, a 15,001-row merge, empty snapshots,
 encrypted scratch cleanup, interrupted rekey and source changes between
 passes. The incremental encrypted APFS drill used stripped ReleaseFast CLI

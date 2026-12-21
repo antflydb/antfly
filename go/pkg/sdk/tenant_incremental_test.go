@@ -153,13 +153,17 @@ func TestTenantSnapshotSegments(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
-	segment := func(raw []byte, entries ...TenantLogEntry) []byte {
+	segmentWithKey := func(segmentKey, raw []byte, entries ...TenantLogEntry) []byte {
 		_, s, sum, err := snapshotSegmentBase(ctx, bytes.NewReader(raw), aead, "t0", "docs")
 		if err != nil {
 			t.Fatal(err)
 		}
 		var buf bytes.Buffer
-		w := tenantSegmentWriter{w: &buf, aead: aead, checksum: sum}
+		segmentCipher, err := tenantBackupCipher(segmentKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := tenantSegmentWriter{w: &buf, aead: segmentCipher, checksum: sum}
 		if err := w.begin(s.Cursor.After + uint64(len(entries))); err != nil {
 			t.Fatal(err)
 		}
@@ -170,7 +174,67 @@ func TestTenantSnapshotSegments(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
+	segment := func(raw []byte, entries ...TenantLogEntry) []byte {
+		return segmentWithKey(key, raw, entries...)
+	}
 	digest := func(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+	t.Run("verified dependency inventory", func(t *testing.T) {
+		raw := base(2, original)
+		next := bytes.Repeat([]byte{27}, 32)
+		e := TenantLogEntry{Sequence: 1, First: 1, Last: 1, Inserts: map[string]json.RawMessage{id(1): changed}}
+		bp := TenantBackupPin{SHA256: digest(raw), KeyReference: "archive", KeyVersion: "1"}
+		calls := 0
+		resolve := func(_ context.Context, ref, version string) ([32]byte, error) {
+			calls++
+			if ref != "archive" {
+				t.Fatal("invalid key reference")
+			}
+			switch version {
+			case "1":
+				return [32]byte(key), nil
+			case "2":
+				return [32]byte(next), nil
+			default:
+				return [32]byte{}, io.ErrClosedPipe
+			}
+		}
+		verify := func(b TenantBackupPin, r io.Reader, pin *TenantBackupPin) (*TenantBackupInventory, error) {
+			calls = 0
+			return VerifyTenantBackupInventory(ctx, "t0", "docs", bytes.NewReader(raw), b, r, pin, resolve)
+		}
+		report, err := verify(bp, nil, nil)
+		if err != nil || calls != 1 || report.Base != bp || report.BaseRows != 2 || report.Segment != nil || report.End != report.BaseCursor || report.Cipher != "aes256-gcm" {
+			t.Fatal(report, err)
+		}
+		for i, k := range [][]byte{key, next} {
+			seg := segmentWithKey(k, raw, e)
+			sp := TenantBackupPin{SHA256: digest(seg), KeyReference: "archive", KeyVersion: fmt.Sprint(i + 1)}
+			report, err = verify(bp, bytes.NewReader(seg), &sp)
+			if err != nil || calls != i+1 || report.End.After != 1 || report.BaseCursor.After != 0 || report.Segment == nil || *report.Segment != sp || report.Segment == &sp {
+				t.Fatal(report, err, calls)
+			}
+			reject := func(b TenantBackupPin, r io.Reader, p *TenantBackupPin) {
+				t.Helper()
+				if got, err := verify(b, r, p); err == nil || got != nil {
+					t.Fatal("invalid evidence accepted", got)
+				}
+			}
+			reject(bp, nil, &sp)
+			reject(bp, bytes.NewReader(seg), nil)
+			reject(bp, bytes.NewReader(seg[:len(seg)-1]), &sp)
+			bad := bp
+			bad.SHA256 = sp.SHA256
+			reject(bad, bytes.NewReader(seg), &sp)
+			bad = sp
+			bad.SHA256 = bp.SHA256
+			reject(bp, bytes.NewReader(seg), &bad)
+			for _, version := range []string{" ", "1 ", "1\x00", "\xff", "missing", fmt.Sprint(2 - i)} {
+				bad = sp
+				bad.KeyVersion = version
+				reject(bp, bytes.NewReader(seg), &bad)
+			}
+		}
+	})
 	t.Run("empty snapshot and second pass identity", func(t *testing.T) {
 		empty := base(0, nil)
 		replacement := bytes.Repeat([]byte{23}, 32)
