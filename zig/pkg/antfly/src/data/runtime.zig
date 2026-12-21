@@ -16534,6 +16534,34 @@ pub const DataServer = struct {
         };
     }
 
+    // A hidden shard has no public route to warm its writer cache. Reopen
+    // only from an authoritative, same-head pair, never from the RPC hint.
+    fn reopenHiddenRestoreWriter(self: *DataServer, table: []const u8, group: u64, scope: [32]u8, context: antfly.public_api.operation.RequestContext) !void {
+        try context.ensureActive();
+        const private = @import("private_provisioning.zig");
+        const remote = self.remote_metadata orelse return error.RestoreStagingInProgress;
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        var pair = try remote.fetchProvisionedRootPair(registration.node_id);
+        defer pair.deinit(self.alloc);
+        const projection = pair.private_snapshot orelse return error.RestoreStagingInProgress;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const owners = try private.validate(arena.allocator(), pair.snapshot.tables, pair.snapshot.ranges, projection.value.catalog);
+        const owner = private.find(owners, group) orelse return error.RestoreStagingInProgress;
+        if (!std.mem.eql(u8, table, owner.table.name) or !std.mem.eql(u8, &scope, &owner.scope.digest()))
+            return error.RestoreStagingScopeChanged;
+        for (pair.snapshot.placement_intents) |placement| {
+            if (placement.record.group_id != group or placement.record.local_node_id != registration.node_id or
+                placement.store_id != registration.store_id) continue;
+            const source = self.liveRuntimeWriteSource();
+            var activity = source.tryBeginGroupRefreshActivity(table, group) orelse return error.RestoreStagingInProgress;
+            defer activity.deinit();
+            try context.ensureActive();
+            return self.primePrivateRestoreOwner(source, owner);
+        }
+        return error.GroupLeaderUnavailable;
+    }
+
     fn restoreOwnerControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, input: antfly.public_api.restore_owner.Request, context: antfly.public_api.operation.RequestContext) !antfly.public_api.restore_owner.Response {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
@@ -16581,7 +16609,13 @@ pub const DataServer = struct {
         try context.ensureActive();
         if (input.action == .publish) try self.requirePublishedRestorePosition(alloc, table_name, group_id, input.scope.target_namespace, null, null, context);
         if (comptime linked_storage) return self.restoreOwnerControlCompiled(alloc, table_name, group_id, input, context, local_work, quepaxa, if (captured) |*value| value.descriptor else null, captured_progress);
-        var lease = try self.liveRuntimeWriteSource().leaseRestoreStagingOwner(alloc, table_name, group_id, input.scope.digest(), true);
+        const source = self.liveRuntimeWriteSource();
+        var lease = source.leaseRestoreStagingOwner(alloc, table_name, group_id, input.scope.digest(), true) catch |err| retry: {
+            if (err != error.ResidentDbRetryRequired or local_work == null or input.action == .publish) return err;
+            try self.reopenHiddenRestoreWriter(table_name, group_id, input.scope.digest(), context);
+            try context.ensureActive();
+            break :retry try source.leaseRestoreStagingOwner(alloc, table_name, group_id, input.scope.digest(), true);
+        };
         defer lease.release(alloc);
         const Proposal = struct {
             server: *DataServer,
@@ -24268,6 +24302,20 @@ pub const DataServer = struct {
                         // as a changed staging scope.
                         const restore_io = self.dataRaftIo();
                         restore_owner_descriptor = try owner_source.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, antfly.public_api.ProvisionedKernelOwnerSource.restoreDescriptorUseForBatch(req), .{ .deadline_ns = deadline_ns, .deadline_io = if (restore_io) |*io| @import("antfly_runtime_abi").io_abi.Borrow.init(io) else null, .cancellation = route.visibility_cancellation });
+                    } else if (req.restore_staging) |control| {
+                        // The normal scoped read gate excludes reserved and
+                        // importing roots. BEGIN and import pages advance those
+                        // very phases. Require a fenced local owner and the
+                        // exact physical reservation before proposing control.
+                        if (route.required_local_work == null or route.allow_remote_forward)
+                            return error.RestoreStagingScopeChanged;
+                        const embedded = switch (control) {
+                            .begin => |begin| begin.digest(),
+                            inline else => |op| op.scope,
+                        };
+                        if (!std.mem.eql(u8, &scope, &embedded)) return error.RestoreStagingScopeChanged;
+                        var lease = try admission_source.leaseRestoreStagingOwner(alloc, table_name, group_id, scope, false);
+                        lease.release(alloc);
                     } else try admission_source.validateRestoreStagingScope(alloc, table_name, group_id, scope);
                 } else if (route.write_route_fence) |fence| {
                     // Preserve the remaining duration in the catalog's own

@@ -82,6 +82,8 @@ For object storage, the writer conditionally replaces its own reservation with a
 
 The temporary decision can contain a full manifest (up to 16 MiB plus the header). Let a current server finish any pending decision before downgrade. An older server cannot interpret that reservation. The protocol assumes cooperating writers, unique attempt IDs, immutable aggregate keys and an object store with conditional writes. Test with actual provider failures separately from the in-memory takeover cases.
 
+With main at `dface0d6bf` merged, the stripped Debug server passed 11 [distributed backup and restore cases](../../e2e/antfly/test_backup_restore.py). Raft and QuePaxa both recovered from coordinator loss, rejected a damaged selection, restored through the metadata API and retried partial native and portable backups after a cold catalog restart. Five-voter QuePaxa also restored over a public table. The S3 round trip passed against MinIO with a pre-created bucket. That run did not interrupt a conditional PUT or test a provider outage.
+
 ## Canonical repository references across coordinator replacement
 
 A reference ETag alone cannot prove ownership. The lease can change while the reference stays absent or unchanged. Before a new reference PUT, the writer conditionally replaces the coordinator lease with a versioned JSON record of the validated transition. This compares the coordinator ETag and binds the next canonical reference to its expected predecessor. Before this decision a takeover fences the writer. After it, either the writer or a successor can complete only the authorization already given. The reference remains the visibility point.
