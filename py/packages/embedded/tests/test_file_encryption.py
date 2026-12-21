@@ -928,13 +928,38 @@ def test_directory_full_text_survives_background_merge_and_cold_reopen(require_n
         for batch in range(32):
             rows = {f"row{i}": {"term": f"confidentialterm{i}"} for i in range(batch * 32, (batch + 1) * 32)}
             db.batch_json({"inserts": rows})
+        db.run_until_idle()
     with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
         for i in (0, 512, 1023):
             result = db.search({"full_text_search": {"match": f"confidentialterm{i}", "field": "term"}, "limit": 2})
             assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == [f"row{i}"]
+
+    updates = {f"row{i}": {"term": f"replacementterm{i}"} for i in range(0, 1024, 32)}
+    deletes = [f"row{i}" for i in range(31, 1024, 32)]
+
+    def verify(db):
+        for key in [*updates, *deletes]:
+            old = f"confidentialterm{key[3:]}"
+            result = db.search({"full_text_search": {"match": old, "field": "term"}, "limit": 2})
+            assert not result["responses"][0]["hits"]["hits"], key
+        for key, row in updates.items():
+            assert db.lookup(key)["term"] == row["term"]
+            result = db.search({"full_text_search": {"match": row["term"], "field": "term"}, "limit": 2})
+            assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == [key]
+        for key in deletes:
+            with pytest.raises(af.errors.NotFoundError):
+                db.lookup(key)
+
+    with af.open(root, **options) as db:
+        db.batch_json({"inserts": updates, "deletes": deletes, "sync_level": "query"})
+        verify(db)
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        verify(db)
     segments = list(root.rglob("*.seg"))
     assert segments
-    assert all(b"confidentialterm" not in path.read_bytes() for path in segments)
+    for path in segments:
+        data = path.read_bytes()
+        assert b"confidentialterm" not in data and b"replacementterm" not in data
 
 
 @pytest.mark.parametrize("key_bytes", [4010, 3900])

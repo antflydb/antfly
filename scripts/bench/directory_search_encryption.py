@@ -58,6 +58,7 @@ def worker(mode, root, rows, searches):
                     for i in range(start, min(start + 32, rows))
                 }
                 db.batch_json({"inserts": batch})
+            db.run_until_idle()
         return
     ids = random.Random(2008).sample(range(rows), searches)
     probes = [(f"row{i}", f"uniqueterm{i:06}") for i in ids]

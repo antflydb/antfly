@@ -102,6 +102,8 @@ def build(db_path, options, batches, indexed):
             )
         for batch in batches:
             db.batch_json({"inserts": batch})
+        if indexed:
+            db.run_until_idle()
     closed = time.monotonic_ns()
     size = sum(p.stat().st_size for p in db_path.rglob("*") if p.is_file())
     return {

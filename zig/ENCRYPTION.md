@@ -12503,6 +12503,12 @@ segment count before repeating the same primary lookups and both
 search passes. The JSON output reports these measurements separately
 under the `recovery_` prefix.
 
+For a single batch that must be searchable before closing the writer,
+pass `"sync_level": "query"` to `batch_json`. For a stream of batches,
+call `db.run_until_idle()` once after the final write. Both directory
+benchmarks now drain pending work before closing an indexed writer.
+The timings below predate this explicit wait.
+
 Two alternating pairs on encrypted APFS used stripped ReleaseFast SDK
 `ca60734ee436` and CLI `825e11933b23`, with `--isolate --rows 65536
 --value-bytes 512 --lookups 512 --searches 1024 --trials 2`. Each cell
@@ -15246,6 +15252,15 @@ immediate close and reopen. The assertion remains in the suite. The
 result did not recur in 25 paired KMS reruns or 1,400 local-key cycles.
 The local-key stress logs included cancelled background index appends
 and WAL tail repairs. The cause of the stale result remains unresolved.
+
+That control omitted the query wait. The rotation fixture now requests
+`query` for both writes and checks the old and new postings before close
+and on read-only reopen. All 18 local SDK transport cases passed. A
+separate 400-cycle local-key run with the query wait observed no stale
+results. The encrypted merge regression also checks 32 replacements and
+32 deletions across a cold reopen of a 1,024-row directory. These checks
+cover acknowledged full-text updates. They do not establish that closing
+the writer drains outstanding asynchronous work.
 
 The [strict loopback KMS suite](../py/packages/embedded/tests/test_kms_encryption.py)
 passed all fifteen cases with CLI `341c4bc308bb` and embedded library

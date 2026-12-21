@@ -416,7 +416,8 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
     with af.open(root, directory_keyring=writer, **options) as db:
         mounted = len(calls)
         db.add_index({"name": "full_text_index_v0", "type": "full_text", "config_json": {"field": "term"}})
-        db.batch_json({"inserts": {"patient": {"version": 1, "term": first}}})
+        db.batch_json({"inserts": {"patient": {"version": 1, "term": first}}, "sync_level": "query"})
+        check_search(db, first, ["patient"])
     assert len(calls) == mounted
     segments = {path: hashlib.sha256(path.read_bytes()).digest() for path in root.rglob("*.seg")}
     assert segments and all(first.encode() not in path.read_bytes() for path in segments)
@@ -474,7 +475,9 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
         before = len(calls)
         assert subprocess.run(command, capture_output=True, timeout=120).returncode != 0
         assert len(calls) == before
-        db.batch_json({"inserts": {"patient": {"version": 2, "term": second}}})
+        db.batch_json({"inserts": {"patient": {"version": 2, "term": second}}, "sync_level": "query"})
+        check_search(db, first, [])
+        check_search(db, second, ["patient"])
     assert calls[opened:] == [("TrentService.Decrypt", RECOVERY)]
     opened = len(calls)
     with af.open(root, mode=af.OpenMode.READONLY, directory_keyring=recovery, **options) as db:
