@@ -4321,54 +4321,81 @@ pub const DurableSessionStore = struct {
         }
     }
 
-    fn scanLegacyRecoveryTxn(read: anytype, cursor: *backend_erased.Cursor, alloc: std.mem.Allocator, start: ?[]const u8, limit: usize) !LegacyRecoveryPage {
+    fn scanLegacyRecoveryTxn(read: anytype, cursor: anytype, alloc: std.mem.Allocator, start: ?[]const u8, limit: usize) !LegacyRecoveryPage {
         var ids = std.ArrayListUnmanaged(db_mod.types.TxnId).empty;
         errdefer ids.deinit(alloc);
         if (limit == 0) return .{ .ids = try ids.toOwnedSlice(alloc), .next_after = null };
         cursor.setKeysOnly();
         var scanned: usize = 0;
-        var last: ?[]u8 = null;
-        errdefer if (last) |key| alloc.free(key);
-        var entry = try cursor.seekAtOrAfter(start orelse session_prefix);
-        while (entry) |row| : (entry = if (scanned < limit) try cursor.next() else null) {
+        // The remote cursor may lose its cut on any read. Retain only a
+        // successfully visited prefix. refreshRecoveryIndex rechecks each
+        // candidate in a write transaction before publishing a marker.
+        var last: std.ArrayListUnmanaged(u8) = .empty;
+        defer last.deinit(alloc);
+        var interrupted = false;
+        var first = true;
+        while (scanned < limit) {
+            const entry = if (first) try cursor.seekAtOrAfter(start orelse session_prefix) else cursor.next() catch |err| {
+                if (err != error.SessionLeaseLost or scanned == 0) return err;
+                interrupted = true;
+                break;
+            };
+            first = false;
+            const row = entry orelse break;
             if (!std.mem.startsWith(u8, row.key, session_prefix)) break;
             if (start) |key| if (std.mem.eql(u8, row.key, key)) continue;
+            const candidate = legacyRecoveryCandidate(read, alloc, row.key) catch |err| {
+                if (err != error.SessionLeaseLost or scanned == 0) return err;
+                interrupted = true;
+                break;
+            };
+            if (candidate) |id| try ids.append(alloc, id);
+            last.clearRetainingCapacity();
+            try last.appendSlice(alloc, row.key);
             scanned += 1;
-            if (scanned == limit) last = try alloc.dupe(u8, row.key);
-            const id = distributed_txn.parseTxnIdHex(row.key[session_prefix.len..]) catch continue;
-            var scope = read.openReadScope(alloc) catch |err| {
-                std.log.warn("legacy transaction recovery read scope unavailable txn_id={x} err={s}", .{ id, @errorName(err) });
-                continue;
-            };
-            defer scope.close();
-            const recovery_key = try makeSessionRecoveryKey(alloc, id);
-            defer alloc.free(recovery_key);
-            if (scope.get(recovery_key)) |_| {
-                continue;
-            } else |err| switch (err) {
-                error.NotFound => {},
-                else => {
-                    std.log.warn("legacy transaction recovery index unreadable txn_id={x} err={s}", .{ id, @errorName(err) });
-                    continue;
-                },
-            }
-            const may_need_work = recoveryPrefixMayNeedWork(&scope, row.key, id) catch |err| {
-                std.log.warn("legacy recovery status unreadable txn_id={x} err={s}", .{ id, @errorName(err) });
-                continue;
-            };
-            if (!may_need_work) continue;
-            const raw = scope.get(row.key) catch |err| {
-                std.log.warn("legacy transaction recovery row unreadable txn_id={x} err={s}", .{ id, @errorName(err) });
-                continue;
-            };
-            var session = decodeSessionRecord(alloc, id, raw) catch |err| {
-                std.log.warn("legacy transaction recovery row invalid txn_id={x} err={s}", .{ id, @errorName(err) });
-                continue;
-            };
-            defer session.deinit(alloc);
-            if (sessionNeedsRecovery(session)) try ids.append(alloc, id);
         }
-        return .{ .ids = try ids.toOwnedSlice(alloc), .next_after = last };
+        const next_after = if (interrupted or scanned == limit) try last.toOwnedSlice(alloc) else null;
+        errdefer if (next_after) |key| alloc.free(key);
+        return .{ .ids = try ids.toOwnedSlice(alloc), .next_after = next_after };
+    }
+
+    fn legacyRecoveryCandidate(read: anytype, alloc: std.mem.Allocator, key: []const u8) !?db_mod.types.TxnId {
+        const id = distributed_txn.parseTxnIdHex(key[session_prefix.len..]) catch return null;
+        var scope = read.openReadScope(alloc) catch |err| {
+            if (@as(anyerror, err) == error.SessionLeaseLost or @as(anyerror, err) == error.CatalogGenerationChanged) return err;
+            std.log.warn("legacy transaction recovery read scope unavailable txn_id={x} err={s}", .{ id, @errorName(err) });
+            return null;
+        };
+        defer scope.close();
+        const recovery_key = try makeSessionRecoveryKey(alloc, id);
+        defer alloc.free(recovery_key);
+        if (scope.get(recovery_key)) |_| {
+            return null;
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.SessionLeaseLost, error.CatalogGenerationChanged => return err,
+            else => {
+                std.log.warn("legacy transaction recovery index unreadable txn_id={x} err={s}", .{ id, @errorName(err) });
+                return null;
+            },
+        }
+        const may_need_work = recoveryPrefixMayNeedWork(&scope, key, id) catch |err| {
+            if (@as(anyerror, err) == error.SessionLeaseLost or @as(anyerror, err) == error.CatalogGenerationChanged) return err;
+            std.log.warn("legacy recovery status unreadable txn_id={x} err={s}", .{ id, @errorName(err) });
+            return null;
+        };
+        if (!may_need_work) return null;
+        const raw = scope.get(key) catch |err| {
+            if (@as(anyerror, err) == error.SessionLeaseLost or @as(anyerror, err) == error.CatalogGenerationChanged) return err;
+            std.log.warn("legacy transaction recovery row unreadable txn_id={x} err={s}", .{ id, @errorName(err) });
+            return null;
+        };
+        var session = decodeSessionRecord(alloc, id, raw) catch |err| {
+            std.log.warn("legacy transaction recovery row invalid txn_id={x} err={s}", .{ id, @errorName(err) });
+            return null;
+        };
+        defer session.deinit(alloc);
+        return if (sessionNeedsRecovery(session)) id else null;
     }
 
     /// Rechecks the current durable row under a write transaction before
@@ -13370,6 +13397,34 @@ test "distributed txn legacy recovery counts malformed cursor rows" {
     defer a.free(second.ids);
     defer a.free(second.next_after.?);
     try std.testing.expectEqualStrings(session_prefix ++ "!!", second.next_after.?);
+}
+
+test "distributed txn legacy recovery resumes after a lost remote scan cut" {
+    const Interrupted = struct {
+        fault: anyerror = error.SessionLeaseLost,
+        fn setKeysOnly(_: *@This()) void {}
+        fn seekAtOrAfter(_: *@This(), _: []const u8) !?backend_erased.Entry {
+            return .{ .key = session_prefix ++ "!", .value = "" };
+        }
+        fn next(self: *@This()) anyerror!?backend_erased.Entry {
+            return self.fault;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "system/api-transaction-sessions" });
+    defer store.deinit();
+    var read = try store.beginRead();
+    defer read.abort();
+    var cursor = Interrupted{};
+    const page = try DurableSessionStore.scanLegacyRecoveryTxn(&read, &cursor, a, null, 8);
+    defer a.free(page.ids);
+    defer a.free(page.next_after.?);
+    try std.testing.expectEqualStrings(session_prefix ++ "!", page.next_after.?);
+    try std.testing.expectError(error.SessionLeaseLost, DurableSessionStore.scanLegacyRecoveryTxn(&read, &cursor, a, page.next_after, 8));
+    cursor.fault = error.CatalogGenerationChanged;
+    try std.testing.expectError(error.CatalogGenerationChanged, DurableSessionStore.scanLegacyRecoveryTxn(&read, &cursor, a, null, 8));
 }
 
 test "distributed txn indexed recovery prunes a missing receipt marker" {
