@@ -17,7 +17,9 @@ package sources
 
 import (
 	"bytes"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -71,4 +73,28 @@ func pdfWithLastDrawing(t *testing.T, drawing string) []byte {
 	stream := bytes.Repeat([]byte(" "), len(lastPage))
 	copy(stream, drawing)
 	return bytes.Replace(pdf, []byte(lastPage), stream, 1)
+}
+
+func TestPDFBlankPageNeedsNoTesseract(t *testing.T) {
+	dir := t.TempDir()
+	for _, tool := range []string{"pdftotext", "pdftoppm"} {
+		path, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skipf("%s unavailable", tool)
+		}
+		require.NoError(t, os.Symlink(path, filepath.Join(dir, tool)))
+	}
+	t.Setenv("PATH", dir)
+	pdf := pdfWithLastDrawing(t, "")
+	for _, file := range []struct{ name, mime string }{
+		{"renamed.txt", "application/pdf"},
+		{"report.pdf", "text/plain"},
+		{"report.pdf", "application/pdf"},
+	} {
+		text, err := ExtractAttachmentText(t.Context(), file.name, file.mime, pdf)
+		require.NoError(t, err)
+		require.Contains(t, string(text), "Ordinary page 1")
+	}
+	_, err := ExtractAttachmentText(t.Context(), "marked.pdf", "application/pdf", pdfWithLastDrawing(t, "50 50 100 100 re f"))
+	require.ErrorContains(t, err, "tesseract")
 }

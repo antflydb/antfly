@@ -99,13 +99,14 @@ Google token renewal is handled by the injected OAuth client.
 
 Set `attachments: true` on a Slack, Discord, Gmail, Calendar, or Drive source to
 extract attached/binary content. Text, HTML, DOCX and PPTX work directly; PDFs
-use `pdftotext` for embedded text and `pdftoppm` plus `tesseract` for textless pages.
+use `pdftotext` for embedded text and `pdftoppm` to render textless pages.
+Only pages with visible marks require `tesseract`.
 A textless PDF page that renders completely white contributes no text. If a page
 has visible marks and OCR returns nothing, extraction keeps the other pages and
 reports a `pdf_page_ocr_empty` warning with the omitted page number. This can
 include graphics-only pages. A PDF with no searchable text still fails. Pages with any
 embedded text keep that text. The default extractor allows up to 100 pages
-requiring OCR and shares a 60-second deadline across the document.
+requiring rendering and shares a 60-second deadline across the document.
 Images use `tesseract`. Applications can also inject an extractor.
 Unsupported formats and failed extraction stop publication explicitly. Calendar
 Drive attachments also require the connection's `drive` service. Drive links,

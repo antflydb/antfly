@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"image"
 	"image/png"
 	"io"
 	"log/slog"
@@ -100,6 +102,10 @@ func htmlText(data []byte) []byte {
 	}
 }
 
+// A document exhausting its own budget is an extraction failure. Only
+// cancellation by the caller should stop the entire acquisition.
+var errAttachmentTimeout = errors.New("attachment extraction exceeded its time limit")
+
 // ExtractAttachmentText supports text/HTML, DOCX/PPTX, PDF (Poppler, with Tesseract for textless pages), and
 // images (tesseract). Missing tools and unsupported formats fail explicitly.
 // Input is sent over stdin; all pages share one extraction deadline.
@@ -107,20 +113,23 @@ func ExtractAttachmentText(ctx context.Context, name, mime string, data []byte) 
 	if len(data) > maxImportSourceObjectBytes {
 		return nil, fmt.Errorf("attachment exceeds byte limit")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeoutCause(ctx, 60*time.Second, errAttachmentTimeout)
 	defer cancel()
 	mime = strings.ToLower(strings.TrimSpace(strings.Split(mime, ";")[0]))
 	ext := strings.ToLower(filepath.Ext(name))
 	var text []byte
 	var err error
 	switch {
+	// Drive filenames can be changed independently of the underlying MIME type.
+	case mime == "application/pdf" || (ext == ".pdf" && bytes.HasPrefix(data, []byte("%PDF-"))):
+		text, err = extractPDFText(ctx, name, data)
 	case mime == "text/html" || ext == ".html" || ext == ".htm":
 		text = htmlText(data)
 	case strings.HasPrefix(mime, "text/") || mime == "application/json" || mime == "application/xml" || ext == ".md" || ext == ".txt" || ext == ".csv":
 		text = data
 	case ext == ".docx" || ext == ".pptx" || mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
 		text, err = officeAttachmentText(data)
-	case mime == "application/pdf" || ext == ".pdf":
+	case ext == ".pdf":
 		text, err = extractPDFText(ctx, name, data)
 	case strings.HasPrefix(mime, "image/"):
 		text, err = attachmentCommand(ctx, data, "tesseract", "stdin", "stdout")
@@ -244,33 +253,41 @@ func extractPDFText(ctx context.Context, name string, data []byte) ([]byte, erro
 
 func ocrPDFPage(ctx context.Context, name string, data []byte, pageNumber int) ([]byte, error) {
 	n := strconv.Itoa(pageNumber)
-	image, err := attachmentCommand(ctx, data, "pdftoppm", "-f", n, "-l", n, "-singlefile", "-scale-to", "2100", "-png", "-")
+	rendered, err := attachmentCommand(ctx, data, "pdftoppm", "-f", n, "-l", n, "-singlefile", "-scale-to", "2100", "-png", "-")
 	if err != nil {
 		return nil, err
 	}
-	text, err := attachmentCommand(ctx, image, "tesseract", "stdin", "stdout")
+	blank, err := blankPDFPage(rendered)
+	if err != nil || blank {
+		return nil, err
+	}
+	text, err := attachmentCommand(ctx, rendered, "tesseract", "stdin", "stdout")
 	if err != nil {
 		return nil, err
 	}
 	if len(bytes.TrimSpace(text)) != 0 {
 		return text, nil
 	}
-	blank, err := blankPDFPage(image)
-	if err != nil {
-		return nil, err
-	}
-	if !blank {
-		reportAttachmentDiagnostic(ctx, AttachmentDiagnostic{Name: name, Page: pageNumber, Code: "pdf_page_ocr_empty"})
-	}
+	reportAttachmentDiagnostic(ctx, AttachmentDiagnostic{Name: name, Page: pageNumber, Code: "pdf_page_ocr_empty"})
 	return nil, nil
 }
 
 // Poppler composites the page onto white. Only a completely white render can
-// be omitted without a warning when OCR found no text.
+// bypass OCR without risking a silent omission.
 func blankPDFPage(rendered []byte) (bool, error) {
 	page, err := png.Decode(bytes.NewReader(rendered))
 	if err != nil {
 		return false, fmt.Errorf("decode rendered PDF page: %w", err)
+	}
+	// Poppler emits opaque RGB PNGs. Scan the tightly packed decoded
+	// bytes directly to avoid boxing millions of colors through image.At.
+	if rgba, ok := page.(*image.RGBA); ok {
+		for _, component := range rgba.Pix {
+			if component != 0xff {
+				return false, nil
+			}
+		}
+		return true, nil
 	}
 	bounds := page.Bounds()
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
@@ -299,6 +316,9 @@ func attachmentCommand(ctx context.Context, data []byte, executable string, args
 	var out cappedOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
+		if context.Cause(ctx) == errAttachmentTimeout {
+			return nil, errAttachmentTimeout
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
