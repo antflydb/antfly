@@ -1114,15 +1114,33 @@ fn checkPlainKvBatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
         }
         const steps = histories[0].len - prompts[0];
         for (0..steps) |step| {
+            _ = step;
             var ids: [2]i64 = undefined;
             const views = [_]*const PlainKvCache{ &caches[0], &caches[1] };
             for (&ids, histories, &caches) |*id, history, *cache| id.* = history[cache.positions];
-            _ = step;
             const ctx = DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
-            if (plan) |p| p.beginDynamic(plan_mod.key("gpt-batch-step", &.{2}), &.{ caches[0].positions, caches[1].positions });
-            const logits = try forward(&forward_cb, a, cfg, &ids, 2, 1, &ctx);
+            // Mirrors `PlannedBatch.forward`'s own retry: a CUDA frame can
+            // decline mid-capture (a per-item rope launch uploads positions
+            // from the host, which a captured graph refuses) and the plan
+            // replays the step unframed. Without this retry the step sees
+            // only the synthetic `PlanDiverged` the decline raises.
+            const logits = logits: while (true) {
+                if (plan) |p| p.beginDynamic(plan_mod.key("gpt-batch-step", &.{2}), &.{ caches[0].positions, caches[1].positions });
+                const out = forward(&forward_cb, a, cfg, &ids, 2, 1, &ctx) catch |err| {
+                    const p = plan orelse return err;
+                    p.abandon();
+                    if (p.takeFrameDeclined()) continue;
+                    return err;
+                };
+                if (plan) |p| p.end() catch |err| {
+                    a.free(out);
+                    p.abandon();
+                    if (p.takeFrameDeclined()) continue;
+                    return err;
+                };
+                break :logits out;
+            };
             defer a.free(logits);
-            if (plan) |p| try p.end();
             for (histories, &caches, 0..) |history, *cache, item| {
                 const want = try fixture.eager(cb, cfg, history[0 .. cache.positions + 1]);
                 defer a.free(want);
