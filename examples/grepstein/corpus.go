@@ -463,6 +463,9 @@ func printCorpusJSON(value any) error {
 }
 
 type corpusIndexOptions struct {
+	ContentAware      bool
+	Grounding         bool
+	DetectorModel     string
 	RecoveryModel     string
 	Embedder          map[string]any
 	InferenceSecret   string
@@ -550,6 +553,34 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 				return nil, fmt.Errorf("PDF recovery requires pinned Antfly primary and recovery readers")
 			}
 			ocr["recovery_model"] = options.RecoveryModel
+			if options.ContentAware || options.Grounding || options.DetectorModel != "" {
+				ocr["content_aware"] = true
+			}
+			if options.Grounding {
+				if prompt, ok := reader["prompt"]; ok && prompt != "grounding" {
+					return nil, fmt.Errorf("explicit reader prompt conflicts with --grounding")
+				}
+				ocr["prompt"] = "grounding"
+			}
+			if options.DetectorModel != "" {
+				// Reader-specific endpoints and credentials stay private
+				// to the primary. Only explicit shared settings cross stages.
+				detector := map[string]any{"provider": "antfly", "model": options.DetectorModel}
+				if inferenceURL != "" {
+					endpoint, err := inferenceMLBaseURL(inferenceURL)
+					if err != nil {
+						return nil, err
+					}
+					detector["api_url"] = endpoint
+				}
+				if secretRef != "" {
+					if err := validateCorpusInferenceEndpoint(detector, inferenceURL); err != nil {
+						return nil, err
+					}
+					detector["api_key"] = secretRef
+				}
+				ocr["detector"] = detector
+			}
 			ocr["render"] = map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}
 			if execution == nil {
 				execution = map[string]any{"max_output_tokens_per_item": 8192}
