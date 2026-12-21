@@ -1905,8 +1905,6 @@ typedef struct antfly_metal_decode_runtime {
     // antfly_metal_buffer_copy4_on_frame.
     id<MTLComputePipelineState> buffer_copy4_pipeline;
     uint64_t buffer_copy4_dispatches;
-    id<MTLComputePipelineState> lightonocr3_copy_pipeline;
-    uint64_t lightonocr3_copy_dispatches;
     id<MTLComputePipelineState> lightonocr3_recurrent_parallel_pipeline;
     id<MTLComputePipelineState> lightonocr3_prefill_prepare_pipeline;
     id<MTLComputePipelineState> lightonocr3_prefill_norm_pipeline;
@@ -7968,9 +7966,6 @@ static NSString *antfly_metal_gated_delta_source(void) {
         "#include <metal_stdlib>\n"
         "using namespace metal;\n"
         ANTFLY_MSL_GDN_SOURCE
-           // tile-codegen:begin tensor.layout.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-        "kernel void antfly_lightonocr3_copy16(device const uint4 *x [[buffer(0)]], device uint4 *y [[buffer(1)]], constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) y[i] = x[i]; }\n"
-           // tile-codegen:end tensor.layout.direct.0 family
            "typedef antfly_gdn_params CoreParams;\n"
         "struct CoreRow {\n"
         "    device float *buffers[15];\n"
@@ -8217,12 +8212,12 @@ static NSString *antfly_metal_tensor_program_source(void) {
         " for(ushort i=0;i<out.get_capacity();i++){auto c=out.get_multidimensional_index(i);uint row=qrow+c[1],d=dcol+c[0];if(q0+row<p.seq_len)output[((b*p.seq_len+q0+row)*p.num_heads+h)*64+d]=rowsum[row]>0?out[i]/rowsum[row]:0;}\n"
         "}\n"
            // tile-codegen:end attention.direct.0 family
-           // tile-codegen:begin tensor.layout.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         "kernel void vision_pack_half(device const float*q[[buffer(0)]],device const float*k[[buffer(1)]],device const float*v[[buffer(2)]],device half*out[[buffer(3)]],constant VisionParams&p[[buffer(4)]],uint i[[thread_position_in_grid]]){\n"
         " uint count=p.batch*p.num_heads*p.reserved1*64;if(i>=count)return;uint d=i%64,s=(i/64)%p.reserved1,h=(i/(64*p.reserved1))%p.num_heads,b=i/(64*p.reserved1*p.num_heads);uint offset=((b*p.seq_len+s)*p.num_heads+h)*64+d;\n"
         " out[i]=s<p.seq_len?half(q[offset]*0.125f):half(0);out[count+i]=s<p.seq_len?half(k[offset]):half(0);out[2*count+i]=s<p.seq_len?half(v[offset]):half(0);\n"
         "}\n"
-           // tile-codegen:end tensor.layout.direct.1 family
+           // tile-codegen:end tensor.layout.direct.0 family
         "struct LightOnPrefillParams {\n"
         "    uint q_len, kv_tokens, num_heads, num_kv_heads, head_dim, key_row_bytes, base_key_row_bytes,\n"
         "        query_position_offset, kv_position_offset, sliding_window, v_row_stride, page_size, block_count,\n"
@@ -14241,12 +14236,12 @@ static NSString *antfly_metal_shader_source(void) {
            ANTFLY_MSL_BF16_AFFINE_TILE(14, 1)
            ANTFLY_MSL_BF16_AFFINE_TILE(15, 1)
            ANTFLY_MSL_BF16_AFFINE_TILE(16, 1)
-           // tile-codegen:begin tensor.layout.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_lightonocr3_pack_bf16(device const float *input [[buffer(0)]], device ushort *output [[buffer(1)]], constant uint &count [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
            " if(i>=count)return;uint bits=as_type<uint>(input[i]);\n"
            " output[i]=(bits&0x7fffffffu)>0x7f800000u?ushort((bits>>16)|0x40u):ushort((bits+0x7fffu+((bits>>16)&1u))>>16);\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.2 family
+           // tile-codegen:end tensor.layout.direct.1 family
            // tile-codegen:begin projection.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_apply_linear_pair_1x_reduce(device const float *input [[buffer(0)]], device const float *weight_a [[buffer(1)]], device const float *weight_b [[buffer(2)]], device const float *bias_a [[buffer(3)]], device const float *bias_b [[buffer(4)]], device float *output_a [[buffer(5)]], device float *output_b [[buffer(6)]], constant antfly_metal_apply_linear_params &p [[buffer(7)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
            "    if (group >= p.out_dim) return;\n"
@@ -18307,7 +18302,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (tid == 0u) output[row] = shmem[0];\n"
            "}\n"
            // tile-codegen:end reduce.rows.2 family
-           // tile-codegen:begin tensor.layout.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_broadcast_last_dim_f32_2d(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_broadcast_last_dim_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    const uint total = p.rows * p.out_dim;\n"
            "    if (gid >= total || p.in_dim == 0u || p.out_dim == 0u) return;\n"
@@ -18316,7 +18311,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    const uint in_col = p.in_dim == 1u ? 0u : col;\n"
            "    output[gid] = input[row * p.in_dim + in_col];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.3 family
+           // tile-codegen:end tensor.layout.direct.2 family
            "__attribute__((always_inline)) inline uint antfly_affine_input_offset(uint gid, uint rank, constant uint *out_strides, constant uint *input_strides) {\n"
            "    uint rem = gid; uint offset = 0u;\n"
            "    for (uint axis = 0u; axis < rank; ++axis) {\n"
@@ -18327,14 +18322,14 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "    return offset;\n"
            "}\n"
-           // tile-codegen:begin tensor.layout.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_broadcast_f32(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_broadcast_f32_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.total || p.rank == 0u || p.rank > 8u) return;\n"
            "    uint flat_in = antfly_affine_input_offset(gid, p.rank, p.out_strides, p.input_strides_for_out);\n"
            "    output[gid] = input[flat_in];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.4 family
-           // tile-codegen:begin tensor.layout.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end tensor.layout.direct.3 family
+           // tile-codegen:begin tensor.layout.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_reduce_axis_f32(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_reduce_axis_f32_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.out_total || p.rank == 0u || p.rank > 8u || p.reduce_dim == 0u) return;\n"
            "    uint base = antfly_affine_input_offset(gid, p.rank, p.out_strides, p.input_strides_for_out);\n"
@@ -18342,7 +18337,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint i = 0u; i < p.reduce_dim; ++i) {float x=input[base+i*p.reduce_stride];acc=p.kind==1u?((isnan(acc)||isnan(x))?NAN:max(acc,x)):acc+x;}\n"
            "    output[gid] = p.kind == 2u ? acc / float(p.reduce_dim) : acc;\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.5 family
+           // tile-codegen:end tensor.layout.direct.4 family
            "template<uint Kind> __attribute__((always_inline)) inline void antfly_binary_impl(device const float *lhs, device const float *rhs, device float *output, constant antfly_metal_apply_add_params &p, uint gid) {\n"
            "    uint total = p.rows * p.dim; if (gid >= total) return;\n"
            "    uint col = p.dim == 0u ? gid : gid % p.dim;\n"
@@ -18510,7 +18505,7 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end normalization.direct.3 family
            "struct antfly_spatial_pool_params { uint total, gx, gy, merge, dim, flags; float factor; };\n"
-           // tile-codegen:begin tensor.layout.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_spatial_pool_prepare(device const float *input [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *scale [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_spatial_pool_params &p [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
            "#pragma clang fp contract(off)\n"
            "    if (i >= p.total) return;\n"
@@ -18534,7 +18529,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (p.flags) { value=value-bias[channel]; value=value*scale[channel]; }\n"
            "    output[i]=value;\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.6 family
+           // tile-codegen:end tensor.layout.direct.5 family
            // tile-codegen:begin elementwise.direct.abi.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_CLAMP_ACTIVATION(antfly_clamp_silu) "\n"
            "    if (gid >= p.total) return; float v = input[gid];\n"
@@ -18790,13 +18785,13 @@ static NSString *antfly_metal_shader_source(void) {
 "        output[out_base + dim]=antfly_audio_gather<false>(scores,1.0f,v,valid,q_idx,head_base+dim,window,p);\n"
 "    }\n"
 "}\n"
-           // tile-codegen:begin tensor.layout.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_apply_where_select_1x(device const float *cond [[buffer(0)]], device const float *on_true [[buffer(1)]], device const float *on_false [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_add_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.rows * p.dim; if (gid >= total) return;\n"
            "    float c = cond[(p.flags & 1u) != 0u ? 0u : gid]; float t = on_true[(p.flags & 2u) != 0u ? 0u : gid]; float f = on_false[(p.flags & 4u) != 0u ? 0u : gid];\n"
            "    output[gid] = c != 0.0f ? t : f;\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.7 family
+           // tile-codegen:end tensor.layout.direct.6 family
            // tile-codegen:begin quant_metal.gemv_q2_k.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_QUANT_LINEAR_SCALAR(antfly_q2_k_linear) "\n"
            "    uint total = p.rows * p.out_dim; if (gid >= total) return; uint r = gid / p.out_dim; uint o = gid % p.out_dim; uint row_offset = o * p.row_blocks * 84u; float acc = 0.0f;\n"
@@ -19478,7 +19473,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    dst_v[physical * p.v_row_stride + col] = src_v[row * p.v_row_stride + col];\n"
            "}\n"
            // tile-codegen:end kv.storage.direct.2 family
-           // tile-codegen:begin tensor.layout.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_slice_last_dim_f32_2d(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]], constant antfly_metal_slice_last_dim_f32_2d_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (p.out_cols == 0u) return;\n"
            "    uint row = gid / p.out_cols;\n"
@@ -19486,15 +19481,15 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (row >= p.rows) return;\n"
            "    dst[gid] = src[row * p.cols + p.start + col];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.8 family
+           // tile-codegen:end tensor.layout.direct.7 family
            "// Raw byte copy used to migrate grown buffers while the frame's planned\n"
            "// compute encoder is open (a blit encoder on the same command buffer would\n"
            "// corrupt the open compute encoder).\n"
-           // tile-codegen:begin tensor.layout.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_copy_bytes(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid < count) dst[gid] = src[gid];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.9 family
+           // tile-codegen:end tensor.layout.direct.8 family
            "template<bool Bias> __attribute__((always_inline)) inline void antfly_gather_axis0_impl(device const float *input, device const float *bias, device const float *indices, device float *output, constant antfly_metal_gather_axis0_f32_2d_params &p, uint gid) {\n"
            "    uint total = p.index_count * p.cols; if (gid >= total || p.rows == 0u || p.cols == 0u) return;\n"
            "    uint out_row = gid / p.cols; uint col = gid - out_row * p.cols;\n"
@@ -19504,17 +19499,17 @@ static NSString *antfly_metal_shader_source(void) {
            "        else output[gid] = input[uint(row) * p.cols + col];\n"
            "    } else output[gid] = 0.0f;\n"
            "}\n"
-           // tile-codegen:begin tensor.layout.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_gather_axis0_f32_2d(device const float *input [[buffer(0)]], device const float *indices [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_gather_axis0_f32_2d_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    antfly_gather_axis0_impl<false>(input, input, indices, output, p, gid);\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.10 family
-           // tile-codegen:begin tensor.layout.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end tensor.layout.direct.9 family
+           // tile-codegen:begin tensor.layout.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_gather_axis0_add_bias_f32_2d(device const float *input [[buffer(0)]], device const float *bias [[buffer(1)]], device const float *indices [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_gather_axis0_f32_2d_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    antfly_gather_axis0_impl<true>(input, bias, indices, output, p, gid);\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.11 family
-           // tile-codegen:begin tensor.layout.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end tensor.layout.direct.10 family
+           // tile-codegen:begin tensor.layout.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_concat_lastdim_f32_2d(device const uint *a [[buffer(0)]], device const uint *b [[buffer(1)]], device uint *output [[buffer(2)]], constant antfly_metal_concat_lastdim_f32_2d_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint out_dim = p.dim_a + p.dim_b;\n"
            "    uint count = p.rows * out_dim;\n"
@@ -19523,7 +19518,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    uint col = gid - row * out_dim;\n"
            "    output[gid] = col < p.dim_a ? a[row * p.dim_a + col] : b[row * p.dim_b + (col - p.dim_a)];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.12 family
+           // tile-codegen:end tensor.layout.direct.11 family
            "// Keep the per-element branch order and separate stores, while specializing\n"
            "// the third projection and bias addition at compile time. Buffer ABIs stay at\n"
            "// the entrypoints; no pointer arrays or runtime projection loop are needed.\n"
@@ -19914,7 +19909,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    output[gid] = p.add_residual != 0u ? h1 + h0 : h1;\n"
            "}\n"
            // tile-codegen:end sequence.transforms.direct.3 family
-           // tile-codegen:begin tensor.layout.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_argmax_axis_f32(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_argmax_axis_f32_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint out_total = p.outer * p.inner; if (gid >= out_total || p.axis_dim == 0u || p.inner == 0u) return;\n"
            "    uint outer_idx = gid / p.inner; uint inner_idx = gid - outer_idx * p.inner;\n"
@@ -19923,7 +19918,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint i = 1u; i < p.axis_dim; ++i) { float candidate = input[base + i * p.inner]; if (candidate > best) { best = candidate; best_idx = i; } }\n"
            "    output[gid] = float(best_idx);\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.13 family
+           // tile-codegen:end tensor.layout.direct.12 family
            "struct antfly_scan_params { uint width; uint inner; uint exclusive; uint reverse; };\n"
            "template<typename T> inline void antfly_cumulative_sum_impl(\n"
            "    device const T *input, device T *output, constant antfly_scan_params &p,\n"
@@ -19954,12 +19949,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_cumulative_sum_impl<float>(input, output, p, tid, row, totals);\n"
            "}\n"
            // tile-codegen:end reduce.scan.0 family
-           // tile-codegen:begin tensor.layout.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_cumulative_sum_i32(device const uint *input [[buffer(0)]], device uint *output [[buffer(1)]], constant antfly_scan_params &p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    threadgroup uint totals[256];\n"
            "    antfly_cumulative_sum_impl<uint>(input, output, p, tid, row, totals);\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.14 family
+           // tile-codegen:end tensor.layout.direct.13 family
            // tile-codegen:begin reduce.scan.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_cumulative_sum_i64(device const ulong *input [[buffer(0)]], device ulong *output [[buffer(1)]], constant antfly_scan_params &p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    threadgroup ulong totals[256];\n"
@@ -19972,12 +19967,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_cumulative_sum_impl<uchar>(input, output, p, tid, row, totals);\n"
            "}\n"
            // tile-codegen:end tensor.layout.abi.0 family
-           // tile-codegen:begin tensor.layout.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_cumulative_sum_i16(device const ushort *input [[buffer(0)]], device ushort *output [[buffer(1)]], constant antfly_scan_params &p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    threadgroup ushort totals[256];\n"
            "    antfly_cumulative_sum_impl<ushort>(input, output, p, tid, row, totals);\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.15 family
+           // tile-codegen:end tensor.layout.direct.14 family
            // tile-codegen:begin tensor.layout.abi.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_CUMULATIVE_BYTE_SUM(antfly_cumulative_sum_u8) "\n"
            "    threadgroup uchar totals[256];\n"
@@ -19993,7 +19988,7 @@ static NSString *antfly_metal_shader_source(void) {
            "        default: return input[i];\n"
            "    }\n"
            "}\n"
-           // tile-codegen:begin tensor.layout.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_gather_typed(device const uchar *input [[buffer(0)]], device const uchar *indices [[buffer(1)]], device uchar *output [[buffer(2)]], constant uint *p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p[0]) return;\n"
            "    uint inner = p[1], count = p[2], extent = p[3], bytes = p[4];\n"
@@ -20003,7 +19998,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    ulong source = (ulong(gid / (inner * count)) * extent + ulong(index)) * inner + gid % inner;\n"
            "    for (uint j = 0; j < bytes; ++j) output[ulong(gid) * bytes + j] = input[source * bytes + j];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.16 family
+           // tile-codegen:end tensor.layout.direct.15 family
            "inline bool antfly_integer_lt_float(long a, float b) {\n"
            "    if (isnan(b)) return false;\n"
            "    if (b >= 9223372036854775808.0f) return true;\n"
@@ -20018,14 +20013,14 @@ static NSString *antfly_metal_shader_source(void) {
            "    long integral = long(a);\n"
            "    return integral < b || (integral == b && a < float(integral));\n"
            "}\n"
-           // tile-codegen:begin tensor.layout.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_slice_typed(device const uchar *src [[buffer(0)]], device const uchar *unused [[buffer(1)]], device uchar *out [[buffer(2)]], constant long *p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "  if (ulong(gid) >= ulong(p[0])) return; long index = p[3]; ulong rem = gid;\n"
            "  if (p[2] == 1) index += long(gid) * p[12]; else for (uint a = 0; a < uint(p[2]); ++a) { ulong coord = rem / ulong(p[4+a]); rem %= ulong(p[4+a]); index += long(coord) * p[12+a]; }\n"
            "  switch (p[1]) { case 8: ((device ulong *)out)[gid] = ((device const ulong *)src)[index]; break; case 4: ((device uint *)out)[gid] = ((device const uint *)src)[index]; break; case 2: ((device ushort *)out)[gid] = ((device const ushort *)src)[index]; break; default: out[gid] = src[index]; }\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.17 family
-           // tile-codegen:begin tensor.layout.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end tensor.layout.direct.16 family
+           // tile-codegen:begin tensor.layout.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_select_typed(device const uchar *c [[buffer(0)]], device const uchar *t [[buffer(1)]], device const uchar *f [[buffer(2)]], device uchar *out [[buffer(3)]], constant uint *p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "  if (gid >= p[0]) return; uint rem = gid; uint3 ix = uint3(0);\n"
            "  if (p[1] == 1) ix = gid * uint3(p[13], p[21], p[29]); else for (uint a = 0; a < p[1]; ++a) { uint coord = rem / p[5+a]; rem %= p[5+a]; ix += coord * uint3(p[13+a], p[21+a], p[29+a]); }\n"
@@ -20033,7 +20028,7 @@ static NSString *antfly_metal_shader_source(void) {
            "  if (p[2]) { src = c; index = ix.x; } else { bool take = p[3] == 0 ? ((device const float *)c)[ix.x] != 0.0f : antfly_read_integer(c, p[3], ix.x) != 0; src = take ? t : f; index = take ? ix.y : ix.z; }\n"
            "  switch (p[4]) { case 8: ((device ulong *)out)[gid] = ((device const ulong *)src)[index]; break; case 4: ((device uint *)out)[gid] = ((device const uint *)src)[index]; break; case 2: ((device ushort *)out)[gid] = ((device const ushort *)src)[index]; break; default: out[gid] = src[index]; }\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.18 family
+           // tile-codegen:end tensor.layout.direct.17 family
            // tile-codegen:begin elementwise.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_integer_binary(device const uchar *lhs [[buffer(0)]], device const uchar *rhs [[buffer(1)]], device uchar *output [[buffer(2)]], constant uint *p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p[0]) return;\n"
@@ -20061,7 +20056,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "}\n"
            // tile-codegen:end elementwise.direct.9 family
-           // tile-codegen:begin tensor.layout.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_cast_typed(device const uchar *input [[buffer(0)]], device uchar *output [[buffer(1)]], constant uint *p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p[0]) return;\n"
            "    long integer = 0;\n"
@@ -20084,7 +20079,7 @@ static NSString *antfly_metal_shader_source(void) {
            "        case 4: ((device ushort *)output)[gid] = ushort(integer); break;\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.19 family
+           // tile-codegen:end tensor.layout.direct.18 family
            // tile-codegen:begin attention.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_sdpa_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *bias [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_sdpa_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.num_heads * p.seq_len * p.head_dim; if (gid >= total || p.seq_len == 0u || p.head_dim == 0u) return;\n"
@@ -20516,12 +20511,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_sdpa_f32_blocks_impl<true, 256u>(q, k, v, ranges, qpos, kpos, output, p, tid, sg, lane, tpg, tg, kv, parts, mrow, lrow, alpha, rg, qp, kp);\n"
            "}\n"
            // tile-codegen:end attention.direct.abi.8 family
-           // tile-codegen:begin tensor.layout.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_compose_rows(device const float *wrappers [[buffer(0)]], device const float *media [[buffer(1)]], device const int *map [[buffer(2)]], device float *output [[buffer(3)]], constant uint2 &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.x * p.y) return; uint row = gid / p.y, col = gid % p.y; int source = map[row];\n"
            "    output[gid] = source < 0 ? media[uint(-source - 1) * p.y + col] : wrappers[uint(source) * p.y + col];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.20 family
+           // tile-codegen:end tensor.layout.direct.19 family
            // tile-codegen:begin projection.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_masked_mean_batch(device const float *input [[buffer(0)]], device const long *mask [[buffer(1)]], device float *output [[buffer(2)]], constant uint4 &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    bool segmented = (p.w & 0x80000000u) != 0; uint batch = p.w & 0x7fffffffu; if (gid >= p.z * batch) return; uint b = gid / p.z, d = gid % p.z; uint start = segmented ? uint(mask[2u * b]) : b * p.x, end = segmented ? uint(mask[2u * b + 1u]) : start + p.x; float sum = 0.0f; float count = segmented ? float(end - start) : float(mask[p.x * batch + b]);\n"
@@ -21831,15 +21826,15 @@ static NSString *antfly_metal_shader_source(void) {
            "    uint head_off = h * p.head_dim; for (uint d = lid; d < p.head_dim; d += width) { float accum = 0.0f; for (uint ki = 0u; ki < p.seq_len; ++ki) { uint v_base = (b * p.seq_len + ki) * hidden + head_off; accum += scores[ki] * v[v_base + d]; } output[(b * p.seq_len + qi) * hidden + head_off + d] = accum; }\n"
            "}\n"
            // tile-codegen:end attention.direct.19 family
-           // tile-codegen:begin tensor.layout.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_transpose_f32(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_transpose_f32_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.total || p.rank == 0u || p.rank > 8u) return;\n"
            "    uint rem = gid; uint flat_in = 0u;\n"
            "    for (uint axis = 0u; axis < p.rank; ++axis) { uint stride = p.out_strides[axis]; uint coord = stride == 0u ? 0u : rem / stride; if (stride != 0u) rem -= coord * stride; uint in_axis = p.perm[axis]; if (in_axis >= p.rank) return; flat_in += coord * p.in_strides[in_axis]; }\n"
            "    output[gid] = input[flat_in];\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.21 family
-           // tile-codegen:begin tensor.layout.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end tensor.layout.direct.20 family
+           // tile-codegen:begin tensor.layout.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_transpose_last2_tiled_f32(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_transpose_last2_params &p [[buffer(2)]], uint3 tid [[thread_position_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    threadgroup float tile[32][33];\n"
            "    uint tx = tid.x, ty = tid.y;\n"
@@ -21859,7 +21854,7 @@ static NSString *antfly_metal_shader_source(void) {
            "            output[base + (output_y + offset) * p.rows + output_x] = tile[tx][ty + offset];\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.22 family
+           // tile-codegen:end tensor.layout.direct.21 family
            // tile-codegen:begin elementwise.direct.abi.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_DOT_2D(antfly_dot_general_2d_f32) "\n"
            "    uint total = p.m * p.n; if (gid >= total || p.k == 0u) return; uint row = gid / p.n; uint col = gid - row * p.n; float acc = 0.0f;\n"
@@ -21942,7 +21937,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    uint total = p.m * p.n; if (gid >= total || p.k != 1u) return; uint row = gid / p.n; uint col = gid - row * p.n; output[gid] = lhs[row] * rhs[col];\n"
            "}\n"
            // tile-codegen:end elementwise.direct.abi.9 family
-           // tile-codegen:begin tensor.layout.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_dot_general_rank1_reduce_f32(device const float *lhs [[buffer(0)]], device const float *rhs [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_dot_general_2d_f32_params &p [[buffer(3)]], threadgroup float *partials [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    if (row >= p.m || p.n != 1u || p.k == 0u) return; float acc = 0.0f;\n"
            "    for (uint kk = uint(sgitg) * 32u + uint(lane); kk < p.k; kk += 256u) acc += lhs[row * p.k + kk] * rhs[kk];\n"
@@ -21950,7 +21945,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (lane == 0u) partials[sgitg] = acc; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    float total_acc = simd_sum(partials[lane]); if (lane == 0u && sgitg == 0u) output[row] = total_acc;\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.23 family
+           // tile-codegen:end tensor.layout.direct.22 family
            // tile-codegen:begin elementwise.lora.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_lora_after_a_f32(device const float *input [[buffer(0)]], device const float *lora_a [[buffer(1)]], device float *after_a [[buffer(2)]], constant antfly_metal_lora_linear_f32_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.rows * p.rank; if (gid >= total || p.in_dim == 0u) return; uint row = gid / p.rank; uint rk = gid - row * p.rank; float acc = 0.0f;\n"
@@ -22014,7 +22009,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    output[gid] = acc;\n"
            "}\n"
            // tile-codegen:end projection.direct.24 family
-           // tile-codegen:begin tensor.layout.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_scatter_add_axis0_f32(device const float *values [[buffer(0)]], device const uchar *indices [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_scatter_add_axis0_f32_params &p [[buffer(3)]], threadgroup uint *matches [[threadgroup(0)]], uint lid [[thread_index_in_threadgroup]], uint2 tpg [[threads_per_threadgroup]], uint2 group [[threadgroup_position_in_grid]]) {\n"
            "    uint out_row = group.x; uint col = group.y * tpg.x + lid; if (out_row >= p.out_rows || p.dim == 0u) return; float acc = 0.0f;\n"
            "    for (uint tile = 0u; tile < p.value_rows; tile += tpg.x) {\n"
@@ -22025,7 +22020,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "    if (col < p.dim) output[out_row * p.dim + col] = acc;\n"
            "}\n"
-           // tile-codegen:end tensor.layout.direct.24 family
+           // tile-codegen:end tensor.layout.direct.23 family
            // tile-codegen:begin convolution.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_conv1d_f32(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_conv1d_f32_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.out_channels * p.out_time * 1u;\n"
@@ -23565,9 +23560,9 @@ static NSString *antfly_metal_shader_source(void) {
            "    for(uint d=uint(lane);d<128u;d+=32u){float gate=z[base+d];output[base+d]=core[base+d]*scale*weight[d]*(gate/(1.0f+exp(-gate)));}\n"
            "}\n"
            // tile-codegen:end recurrence.packed_hd128.3 family
-           // tile-codegen:begin tensor.layout.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin tensor.layout.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_packed_gelu(device const float *x [[buffer(0)]], device float *y [[buffer(1)]], constant uint2 &p [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i >= p.x * p.y) return; uint row = i / p.y, col = i % p.y; y[i] = antfly_gated_activation_product(x[row * p.y * 2u + col], x[row * p.y * 2u + p.y + col], 0u); }\n"
-           // tile-codegen:end tensor.layout.direct.25 family
+           // tile-codegen:end tensor.layout.direct.24 family
            "struct antfly_rotary_params { uint dim, x, y, vision; float theta; };\n"
            // tile-codegen:begin normalization.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_rotary_table(device float2 *out [[buffer(0)]], constant antfly_rotary_params &p [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
@@ -40212,8 +40207,6 @@ static void antfly_metal_initialize_lightonocr3_recurrent(antfly_metal_decode_ru
     NSError *error = nil;
     id<MTLLibrary> library = antfly_metal_new_fixed_library(runtime->device, antfly_metal_fixed_library_gated_delta, &error);
     if (library != nil) {
-        runtime->lightonocr3_copy_pipeline = antfly_metal_make_pipeline(
-            runtime->device, library, @"antfly_lightonocr3_copy16");
         runtime->lightonocr3_recurrent_parallel_pipeline = antfly_metal_make_pipeline(
             runtime->device, library, @"antfly_lightonocr3_recurrent_parallel");
         runtime->lightonocr3_prefill_prepare_pipeline = antfly_metal_make_pipeline(
@@ -41755,7 +41748,6 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
         }
     }
     antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_embed_absolute_position_pipeline, antfly_metal_clear_index_qwen35_fused_decode_pipeline - antfly_metal_clear_index_embed_absolute_position_pipeline + 1u);
-    runtime->lightonocr3_copy_pipeline = nil;
     runtime->lightonocr3_recurrent_parallel_pipeline = nil;
     runtime->lightonocr3_prefill_prepare_pipeline = nil;
     runtime->lightonocr3_prefill_norm_pipeline = nil;
@@ -82932,45 +82924,6 @@ static int antfly_metal_buffer_copy4_on_frame(antfly_metal_decode_runtime *runti
     return 1;
 }
 
-// Bit-preserving small device copies stay on a tracked serial compute encoder.
-// This avoids a blit transition between each page's attention result and its
-// following projections. Standalone, large, unaligned and aliasing copies keep
-// their established route. No persistent buffers or arithmetic conversions.
-static int antfly_metal_lightonocr3_copy_on_frame(antfly_metal_decode_runtime *runtime,
-    id<MTLBuffer> src, size_t src_offset, id<MTLBuffer> dst, size_t dst_offset, size_t length) {
-    if (runtime == NULL || !runtime->lightonocr3_projections_enabled ||
-        !runtime->qwen35_ocr_vector_loads_enabled || runtime->active_frame_cb == nil ||
-        runtime->active_frame_regime != ANTFLY_METAL_FRAME_REGIME_DECODE ||
-        !antfly_metal_should_coalesce_planned_compute_encoder(runtime) ||
-        antfly_metal_concurrent_planned_dispatch_enabled(runtime) ||
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES")) ||
-        length > 65536 || length % 16 != 0 || src_offset % 16 != 0 || dst_offset % 16 != 0 ||
-        src.device != runtime->device || dst.device != runtime->device) return 0;
-    id<MTLComputePipelineState> pipeline = runtime->lightonocr3_copy_pipeline;
-    if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
-        pipeline.maxTotalThreadsPerThreadgroup < 128 ||
-        pipeline.staticThreadgroupMemoryLength > runtime->device.maxThreadgroupMemoryLength) return 0;
-    if (src == dst && src_offset < dst_offset + length && dst_offset < src_offset + length) return 0;
-    if (antfly_metal_decode_runtime_retain_frame_resource(runtime, src) ||
-        antfly_metal_decode_runtime_retain_frame_resource(runtime, dst)) return -7;
-    if (runtime->active_planned_compute_encoder == nil &&
-        antfly_metal_decode_runtime_begin_planned_compute_scope(runtime,
-            ANTFLY_METAL_COMPUTE_SOURCE_OTHER, runtime->active_compute_region)) return -7;
-    if (antfly_metal_decode_runtime_prepare_planned_compute_unary_accesses(runtime,
-        src, src_offset, length, dst, dst_offset, length, -7)) return -7;
-    id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
-    const uint32_t count = (uint32_t)(length / 16);
-    antfly_metal_set_compute_pipeline(encoder, (pipeline));
-    [encoder setBuffer:src offset:src_offset atIndex:0];
-    [encoder setBuffer:dst offset:dst_offset atIndex:1];
-    [encoder setBytes:&count length:sizeof(count) atIndex:2];
-    antfly_metal_dispatch_threads(encoder, MTLSizeMake(count, 1, 1), MTLSizeMake(128, 1, 1));
-    if (runtime->lightonocr3_copy_dispatches++ == 0 &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_LIGHTONOCR3_COMPUTE_COPIES")))
-        fprintf(stderr, "lightonocr3_compute_copy: bytes=%zu planned=1\n", length);
-    return 1;
-}
-
 int antfly_metal_buffer_copy(
     antfly_metal_decode_runtime *runtime,
     void *src_handle,
@@ -82992,8 +82945,7 @@ int antfly_metal_buffer_copy(
             return 0;
         }
         if (runtime == NULL || runtime->device == nil || runtime->queue == nil) return -3;
-        int copied = antfly_metal_buffer_copy4_on_frame(runtime, src, src_offset, dst, dst_offset, length);
-        if (copied == 0) copied = antfly_metal_lightonocr3_copy_on_frame(runtime, src, src_offset, dst, dst_offset, length);
+        const int copied = antfly_metal_buffer_copy4_on_frame(runtime, src, src_offset, dst, dst_offset, length);
         if (copied != 0) {
             if (copied > 0) antfly_metal_telemetry_copy(ANTFLY_METAL_COPY_BYTES, ANTFLY_METAL_COPY_CALLS, length);
             return copied > 0 ? 0 : copied;

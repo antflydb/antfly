@@ -207,7 +207,7 @@ def run(args, model, label, mode, concurrency, output):
             "ANTFLY_LIGHTONOCR3_READY_COHORTS",
             "ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK",
             "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
-            "ANTFLY_METAL_TRACE_LIGHTONOCR3_COMPUTE_COPIES",
+            "ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY",
             "ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE",
             "ANTFLY_METAL_TRACE_LIGHTONOCR3_WEIGHT_HANDLES",
             "ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_HANDLES",
@@ -273,7 +273,7 @@ def run(args, model, label, mode, concurrency, output):
     if args.disable_direct_core_output:
         env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT"] = "1"
     if args.disable_compute_copies:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES"] = "1"
+        env["ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY"] = "1"
     if args.weight_handles:
         env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_HANDLES"] = "1"
     if args.require_weight_handles:
@@ -283,7 +283,7 @@ def run(args, model, label, mode, concurrency, output):
     if args.trace_packed_core or args.require_packed_core:
         env["ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE"] = "1"
     if args.trace_compute_copies:
-        env["ANTFLY_METAL_TRACE_LIGHTONOCR3_COMPUTE_COPIES"] = "1"
+        env["ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY"] = "1"
     if args.disable_prefill_direct_kv_mpp:
         env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_DIRECT_KV"] = "1"
     if args.prefill_attention_mpp:
