@@ -226,7 +226,7 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     assert errors()
 
 
-@pytest.mark.parametrize("exit_code", [0, 1, 4])
+@pytest.mark.parametrize("exit_code", [0, 1, 4, -9])
 def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     monkeypatch, tmp_path, exit_code
 ):
@@ -266,6 +266,8 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
         assert command[-2:] == nodes
         path = Path(command[-3].split("=", 1)[1])
         assert path != output and not path.read_bytes()
+        assert command[-4] == f"--replication-progress={output}"
+        assert json.loads(output.read_text())["matrix"]["passed"] is False
         if exit_code != 4:
             coverage = Coverage({DOCUMENT: {"get": {}}})
             for engine in ("raft", "quepaxa"):
@@ -279,7 +281,10 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
             report = coverage.report()
             build = {f"{role}_sha256": digest for role in ("metadata", "data", "cli")}
             report.update(builds=[dict(build, tests=nodes)], excluded_binary_changes=[])
-            path.write_text(json.dumps(report))
+            if exit_code == -9:
+                matrix.publish_report(output, report, incomplete=True)
+            else:
+                path.write_text(json.dumps(report))
         return SimpleNamespace(returncode=exit_code)
 
     monkeypatch.setattr(matrix.subprocess, "run", run)
@@ -287,7 +292,9 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     verdict = json.loads(output.read_text())["matrix"]
     assert verdict["passed"] == (exit_code == 0)
     assert verdict["binary_sha256"] == digest
-    assert bool(verdict["failures"]) == (exit_code == 4)
+    assert bool(verdict["failures"]) == (exit_code in (4, -9))
+    if exit_code == -9:
+        assert json.loads(output.read_text())["matched"] == 1
     assert set(tmp_path.iterdir()) == {binary, output}
 
 
@@ -355,3 +362,29 @@ def test_recovery_report_requires_same_binary_on_both_clusters(
         )
     assert len(recorder.changed) == (2 if replace_binary else 0)
     assert coverage.report()["matched"] == (0 if replace_binary else 2)
+
+
+def test_partial_matrix_evidence_excludes_failed_teardown(tmp_path):
+    progress = tmp_path / "progress.json"
+    output = tmp_path / "final.json"
+    recorder = Recorder(output, Coverage({DOCUMENT: {"get": {}}}), progress)
+    case = "test_read.py::test_get[{engine}]"
+    for engine, passed in (("raft", True), ("quepaxa", False)):
+        node = case.format(engine=engine)
+        recorder.pending[node] = (
+            case,
+            f"{engine}/{engine}",
+            {("data", f"GET {DOCUMENT}")},
+            ("sha",) * 3,
+            set(),
+        )
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=node, when="teardown", passed=passed)
+        )
+        partial = json.loads(progress.read_text())
+        assert not partial["matrix"]["passed"]
+        assert partial["builds"][0]["tests"] == [case.format(engine="raft")]
+        assert partial["matched"] == 0
+        assert not output.exists()
+    recorder.pytest_sessionfinish()
+    assert "matrix" not in json.loads(output.read_text())

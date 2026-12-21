@@ -23,7 +23,6 @@ the report covers the entire selected suite.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections import defaultdict
 from contextlib import contextmanager
@@ -32,6 +31,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import requests
+from replication_matrix import publish_report
 
 _METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 _PARAMETER = re.compile(r"\{[^{}]+\}")
@@ -127,6 +127,11 @@ class Coverage:
 
 def pytest_addoption(parser):
     parser.addoption(
+        "--replication-progress",
+        type=Path,
+        help="Save incomplete matrix evidence after teardown",
+    )
+    parser.addoption(
         "--replication-report",
         type=Path,
         help="Write matched 3x3 public route observations",
@@ -145,11 +150,15 @@ def pytest_configure(config):
         raise pytest.UsageError("--replication-report requires PyYAML") from exc
     contract = Path(__file__).resolve().parents[3] / "openapi.yaml"
     document = yaml.safe_load(contract.read_text(encoding="utf-8"))
-    config.pluginmanager.register(Recorder(output, Coverage(document["paths"])))
+    progress = config.getoption("--replication-progress")
+    config.pluginmanager.register(
+        Recorder(output, Coverage(document["paths"]), progress)
+    )
 
 
 class Recorder:
-    def __init__(self, output, coverage):
+    def __init__(self, output, coverage, progress=None):
+        self.progress = progress
         self.output = output
         self.coverage = coverage
         self.pending = {}
@@ -292,7 +301,10 @@ class Recorder:
                 self.coverage.record(*result)
                 self.builds[result[3]].add(report.nodeid)
 
-    def pytest_sessionfinish(self):
+        if report.when == "teardown" and self.progress is not None:
+            publish_report(self.progress, self.report(), incomplete=True)
+
+    def report(self):
         report = self.coverage.report()
         report["builds"] = [
             {
@@ -304,4 +316,7 @@ class Recorder:
             for (metadata, data, cli), tests in sorted(self.builds.items())
         ]
         report["excluded_binary_changes"] = sorted(self.changed)
-        self.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        return report
+
+    def pytest_sessionfinish(self):
+        publish_report(self.output, self.report())

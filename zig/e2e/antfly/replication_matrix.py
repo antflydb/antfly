@@ -99,6 +99,25 @@ def failures(report, cases, digest):
         yield f"No common route on the same server role for {case}"
 
 
+def publish_report(output, report, *, incomplete=False):
+    if incomplete:
+        report = {
+            **report,
+            "matrix": {
+                "passed": False,
+                "failures": ["Matrix run incomplete"],
+                "pytest_exit_code": None,
+            },
+        }
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as stream:
+        path = Path(stream.name)
+    try:
+        path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        path.replace(output)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -129,6 +148,8 @@ def main():
     ):
         env.pop(name, None)
     env.update(ANTFLY_BIN=str(binary), ANTFLY_E2E_QUEPAXA="1")
+    # Never leave a green verdict from an older invocation during a run.
+    publish_report(output, {}, incomplete=True)
     # Only read a report produced by this process, even after collection errors.
     with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as stream:
         path = Path(stream.name)
@@ -142,6 +163,7 @@ def main():
                 "--tb=short",
                 "-p",
                 "replication_coverage",
+                f"--replication-progress={output}",
                 f"--replication-report={path}",
                 *node_ids(cases),
             ],
@@ -153,9 +175,10 @@ def main():
             report = json.loads(path.read_text(encoding="utf-8"))
             errors = list(failures(report, cases, digest))
         else:
-            # Replace any older green verdict even on collection failure.
-            report = {}
-            errors = ["No route observations were recorded"]
+            # A killed pytest child can leave a partial report. It is
+            # diagnostic only, even if the last teardown was recorded.
+            report = json.loads(output.read_text(encoding="utf-8"))
+            errors = ["No final route observations were recorded"]
         report["matrix"] = {
             "include_recovery": args.include_recovery,
             "binary_sha256": digest,

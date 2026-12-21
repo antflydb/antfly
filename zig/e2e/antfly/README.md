@@ -387,7 +387,11 @@ pairs, or any route without a paired success, except for the eight explicit
 data gateway rejections in [the checker](replication_matrix.py). These require
 a paired assertion of the expected error and must have no successful response.
 Every scenario must contribute a common operation on the same role.
-The report records the verdict under `matrix` alongside the raw observations.
+The runner atomically replaces the report at startup and after each teardown.
+Only passing cases contribute observations. During the run, `matrix.passed`
+stays false and `matrix.pytest_exit_code` is null. An interruption leaves
+the last completed observations available for diagnosis. Only the final
+report can pass the checks above.
 Add new scenarios using pytest node IDs with `{engine}` in place of the
 fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
 separate fault, SQL semantics and durability suites.
