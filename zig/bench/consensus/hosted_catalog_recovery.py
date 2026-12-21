@@ -10697,9 +10697,23 @@ def exercise_catalog_disk_full(
             )
             start((full,), "recover")
             await_ready(cluster, (full,))
-        seed = prepare(writer, "before_pressure", "acknowledged before disk pressure")
-        status, body, _ = submit(writer, seed)
-        seed_receipt = success_receipt(status, body)
+        # A cold catalog can still be populating the name registry when
+        # prepare succeeds. A durable rejection belongs to that nonce. Only
+        # start a fresh setup attempt after observing that exact rejection.
+        deadline = time.monotonic() + 30
+        while True:
+            seed = prepare(
+                writer, "before_pressure", "acknowledged before disk pressure"
+            )
+            status, body, _ = submit(writer, seed)
+            if status != 200 or json.loads(body) != {
+                "rejected": "CatalogOccupancyNotReady"
+            }:
+                seed_receipt = success_receipt(status, body)
+                break
+            assert observe(writer, seed) == json.loads(body), body
+            assert time.monotonic() < deadline, body
+            time.sleep(0.2)
         if compacted:
             for voter in (full, writer, stopped):
                 assert observe(voter, seed) == seed_receipt
