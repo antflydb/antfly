@@ -1071,7 +1071,11 @@ test "subscription receipt RPC checks the durable WAL checkpoint before feedback
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, authority.acknowledged("0/21"));
     try authority.acknowledged("0/20");
     try std.testing.expectEqual(@as(usize, 3), transport.reads);
+    try std.testing.expectEqualStrings("0/20", (try authority.pendingAdvance(31, "0/20")).?);
+    try std.testing.expect((try authority.pendingAdvance(32, "0/20")) == null);
+    try std.testing.expectError(error.ForeignProviderIdentityMismatch, authority.pendingAdvance(33, "0/20"));
     transport.allowed = false;
+    try std.testing.expectError(error.ReplicationCutoverAuthorityLost, authority.pendingAdvance(32, "0/20"));
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, authority.acknowledged("0/20"));
     const progress: registry.ReplicationProgress = .{
         .birth = owner.reference.birth,

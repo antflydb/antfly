@@ -2856,16 +2856,7 @@ pub const Executor = struct {
         var origin = try self.subscriptionOriginAlloc(a, conn, request);
         errdefer origin.deinit(a);
         try request.observe(a, origin);
-        const confirmed = try self.requireSubscriptionSlotAlloc(a, conn, request.slot_name, request.execution_deadline_ns);
-        // A recreated/externally advanced slot cannot silently skip a gap.
-        const durable = try foreign_source.requireSubscriptionCheckpoint(confirmed, request.checkpoint);
-        if (request.advance_durable_checkpoint and confirmed < durable) {
-            const checkpoint = request.checkpoint.?;
-            try request.authority.acknowledged(checkpoint);
-            const actual = try self.advanceLogicalReplicationSlotCheckpointAlloc(a, conn, request.slot_name, checkpoint, request.execution_deadline_ns);
-            defer a.free(actual);
-            if (!std.mem.eql(u8, actual, checkpoint)) return error.ForeignProviderIdentityMismatch;
-        }
+        try self.reconcileSubscriptionCheckpoint(a, conn, request, request.advance_durable_checkpoint);
         const publications = try subscriptionPublicationNames(a, request.publications, false);
         defer a.free(publications);
         var poll = try self.pollLogicalSlotAlloc(a, conn, request.slot_name, publications, request.limit, request.execution_deadline_ns, origin, null);
@@ -2893,17 +2884,22 @@ pub const Executor = struct {
         var origin = try self.subscriptionOriginAlloc(a, conn, request);
         defer origin.deinit(a);
         try request.observe(a, origin);
-        // Rejoin the actual native checkpoint AFTER acquiring the same slot
-        // lock, before the sole upstream acknowledgement effect.
-        try request.authority.acknowledged(checkpoint);
+        try self.reconcileSubscriptionCheckpoint(a, conn, request, true);
+        try request.authority.check();
+        try ensureDeadline(request.execution_deadline_ns);
+    }
+
+    // Both paths hold the slot lock and have verified the publisher identity.
+    fn reconcileSubscriptionCheckpoint(self: *@This(), a: Allocator, conn: ?*PGconn, request: foreign_source.SubscriptionRequest, advance: bool) !void {
         const confirmed = try self.requireSubscriptionSlotAlloc(a, conn, request.slot_name, request.execution_deadline_ns);
-        // A recreated/externally advanced slot cannot silently skip a gap.
-        _ = try foreign_source.requireSubscriptionCheckpoint(confirmed, request.checkpoint);
+        if (!advance) {
+            _ = try foreign_source.requireSubscriptionCheckpoint(confirmed, request.checkpoint);
+            return;
+        }
+        const checkpoint = try request.authority.pendingAdvance(confirmed, request.checkpoint) orelse return;
         const actual = try self.advanceLogicalReplicationSlotCheckpointAlloc(a, conn, request.slot_name, checkpoint, request.execution_deadline_ns);
         defer a.free(actual);
         if (!std.mem.eql(u8, actual, checkpoint)) return error.ForeignProviderIdentityMismatch;
-        try request.authority.check();
-        try ensureDeadline(request.execution_deadline_ns);
     }
 
     fn beginSubscriptionSnapshot(ptr: *anyopaque, a: Allocator, dsn: []const u8, request: foreign_source.SubscriptionRequest) !postgres_source.QueryExecutor.PreparedSubscriptionSnapshot {
@@ -9019,6 +9015,11 @@ test "postgres libpq subscription continuity preserves whole transactions replay
     defer caught_up_inline.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), caught_up_inline.poll.transactions.?.len);
     request.advance_durable_checkpoint = false;
+    try std.testing.expectEqual(@as(usize, 2), authority.acknowledgements);
+    try std.testing.expectEqualStrings(transaction.checkpoint, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
+    // Retry a lost inline acknowledgement through the explicit API.
+    authority.acknowledgements = 0;
+    try executor.asQueryExecutor().acknowledgeSubscription(a, dsn, request);
     try std.testing.expectEqual(@as(usize, 2), authority.acknowledgements);
     try std.testing.expectEqualStrings(transaction.checkpoint, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
     // A cold provider instance must detect an externally advanced/replaced slot

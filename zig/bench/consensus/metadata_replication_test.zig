@@ -646,13 +646,15 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
 
     const original = try first.claimWork(0);
     var source = Driver.workerSource(&first, original, request);
-    const observed = try source.systemCatalog(tmp, request, .{ .sql_lock_read = .{
+    const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
+    const probe: CatalogCall = .{ .sql_lock_read = .{
         .incarnation = scope.incarnation,
         .standalone = false,
         .actor = actor,
         .database = 0,
         .notification_work = .{},
-    } });
+    } };
+    const observed = try source.systemCatalog(tmp, request, probe);
     const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, tmp, observed, .{});
     try std.testing.expect(cut.notification_capable);
     try std.testing.expectEqualDeep(scope, cut.notification_work.?.scope.?);
@@ -684,7 +686,10 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
     var foreign = returned;
     foreign.incarnation[0] ^= 1;
     var stale = Driver.workerSource(&first, foreign, controlled);
-    const active = Driver.workerSource(&first, returned, controlled);
+    var active = Driver.workerSource(&first, returned, controlled);
+    try std.testing.expectError(error.NotLeader, source.systemCatalog(tmp, request, probe));
+    try std.testing.expectError(error.NotLeader, stale.systemCatalog(tmp, request, probe));
+    _ = try active.systemCatalog(tmp, request, probe);
     try std.testing.expect(try active.currentAuthority() != null);
     try std.testing.expect(try source.currentAuthority() == null);
     try std.testing.expect(try stale.currentAuthority() == null);

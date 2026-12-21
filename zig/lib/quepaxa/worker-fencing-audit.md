@@ -6,7 +6,7 @@ Source review of the Zig distributed server at `cc8dd214be`, after the main merg
 
 For some protocols any helper may finish a durable intent. In those cases a conditional transition can be safe if the intent and all its inputs remain valid, retries are harmless and no separate external effect escapes. This requires a different test. Replaying the same step must converge, while a replaced intent must reject it. A successful comparison of a table revision alone does not establish worker ownership.
 
-## Status through `41bea2df42`
+## Distributed server evidence through `96892f203f`
 
 The follow-up sections track fixes for logical publication and subscription recovery, privacy, CDC, changefeed pressure and expiry, and relational page preparation. For each producer, distinguish the local publication check from any effect accepted by another group or an external service.
 
@@ -81,6 +81,14 @@ The follow-up in `api/http_server.zig` binds metadata work before capture or col
 [Privacy scan selection](../../pkg/antfly/src/api/privacy.zig) now keeps the full catalog assignment from before the table read through successful progress, capacity backoff and failure publication. Both Raft adapters validate it under the proposal lock. QuePaxa retains it across conditional retries. Standalone checks the deployment epoch under its mutation lock. A missing publication callback fails closed.
 
 [Checkpoint uploads and collection](../../pkg/antfly/src/api/privacy_checkpoints.zig) use the catalog binding even with independent agent voters. Replicated destinations reject the generation-only checkpoint path. The [Raft handoff](../../pkg/antfly/src/metadata/agent_authority_test.zig) and [QuePaxa handoff](../../bench/consensus/metadata_replication_test.zig) tests submit an obsolete assignment and a token with only the incarnation changed. A real restore while a page is in flight remains a separate qualification case.
+
+## Worker reads and subscription feedback
+
+A successful quorum read establishes freshness. A paused worker also needs the assignment it held when it started. Both [Raft services](../../pkg/antfly/src/metadata/service.zig) compare the original assignment with the local leader and catalog incarnation under the runtime lock when the read barrier completes. Ordinary reads can still complete on followers. The [QuePaxa adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig) uses the assigned worker’s quorum read. The [Raft](../../pkg/antfly/src/metadata/agent_authority_test.zig) and [QuePaxa](../../bench/consensus/metadata_replication_test.zig) notification probes exercise the same read after a transfer away and back, a changed incarnation and a fresh assignment.
+
+The [PostgreSQL provider](../../pkg/antfly/src/foreign/postgres_libpq.zig) reconciles both inline and explicit feedback under the publisher slot lock. It checks the observed publisher, rejects a slot ahead of the durable receipt and [revalidates the receipt](../../pkg/antfly/src/foreign/source.zig) before advancing a lagging slot. Equality requires the same authority check and skips the advance. The live provider test retries an inline acknowledgement through the explicit API. The [receipt RPC test](../../pkg/antfly/src/api/replication_subscription_apply.zig) also checks revocation on replay.
+
+PostgreSQL does not validate an Antfly work token. An ownership change can still occur between the last catalog check and execution of the slot advance. The durable receipt bounds the advance, and the advisory lock serializes cooperating clients. A delayed request at that boundary and non-cooperating slot administrators remain outside the tested guarantee.
 
 ## Follow-up on CDC ownership
 

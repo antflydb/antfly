@@ -552,13 +552,14 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     const capture = selector.vtable.capture_metadata.?;
     const scheduled = try capture(selector.ptr, group, .{});
     const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
-    const bytes = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, .{ .sql_lock_read = .{
+    const probe: @import("../system_catalog/server_call.zig").Call = .{ .sql_lock_read = .{
         .incarnation = @splat(0),
         .standalone = false,
         .actor = actor,
         .database = 0,
         .notification_work = .{},
-    } });
+    } };
+    const bytes = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, probe);
     const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, bytes, .{});
     try std.testing.expect(cut.notification_capable);
     const cleanup: @import("../system_catalog/server_call.zig").Call = .{ .sql_lock_mutate = .{
@@ -590,6 +591,9 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     try std.testing.expectError(error.NotLeader, public_server.source.replacePrivacyDefinition(.{ .replicated = scheduled }, scan_table, scan_table));
     var restored = (try public_server.source.privacyAuthority()).?;
     restored.replicated.incarnation[0] ^= 1;
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, probe));
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = restored.replicated }, probe));
+    _ = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = current }, probe);
     try std.testing.expectError(error.NotLeader, public_server.source.replacePrivacyDefinition(restored, scan_table, scan_table));
     try std.testing.expectError(error.NotLeader, binding.job_state.compareExchange("privacy/g", null, "cursor", returned));
     try std.testing.expectError(error.NotLeader, authority.publishPrivacyCheckpoint(scheduled, "privacy/g", null, "cursor"));

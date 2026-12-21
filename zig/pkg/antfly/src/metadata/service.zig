@@ -7798,7 +7798,7 @@ pub const MetadataService = struct {
         var next_request_ns: u64 = 0;
         while (tracker.nowNs() < deadline_ns) {
             try request.ensureActive();
-            if (barriers.takeCompletedIndex(registration.token) != null) return;
+            if (barriers.takeCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
             const now_ns = tracker.nowNs();
             if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
                 self.lockRuntime();
@@ -7817,7 +7817,7 @@ pub const MetadataService = struct {
                 defer self.unlockRuntime();
                 try self.raft.runRaftProgressOnly();
             }
-            if (barriers.takeCompletedIndex(registration.token) != null) return;
+            if (barriers.takeCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
             try request.ensureActive();
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -14027,7 +14027,10 @@ pub const MetadataHttpService = struct {
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
         while (tracker.nowNs() < deadline_ns) {
             try request.ensureActive();
-            if (barriers.takeCompletedIndex(registration.token)) |index| return index;
+            if (barriers.takeCompletedIndex(registration.token)) |index| {
+                try requireCatalogReadAssignment(self, request);
+                return index;
+            }
             const now_ns = tracker.nowNs();
             if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
                 try self.lockRuntimeForRequest(request);
@@ -14069,11 +14072,17 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
-            if (barriers.takeCompletedIndex(registration.token)) |index| return index;
+            if (barriers.takeCompletedIndex(registration.token)) |index| {
+                try requireCatalogReadAssignment(self, request);
+                return index;
+            }
             try request.ensureActive();
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if (barriers.takeCompletedIndex(registration.token)) |index| return index;
+        if (barriers.takeCompletedIndex(registration.token)) |index| {
+            try requireCatalogReadAssignment(self, request);
+            return index;
+        }
         try request.ensureActive();
         self.logLinearizableReadTimeout(registration.token.request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
         return error.MetadataLinearizableReadTimeout;
@@ -17754,6 +17763,16 @@ fn captureCatalogAssignment(service: anytype) !?api_operation.GroupWorkToken {
     service.lockRuntime();
     defer service.unlockRuntime();
     return captureCatalogAssignmentLocked(service);
+}
+
+// A follower can complete a quorum read, as can a leader in a new term.
+// Workers using that read to authorize feedback still need their original assignment.
+fn requireCatalogReadAssignment(service: anytype, request: api_operation.RequestContext) !void {
+    const scheduled = request.metadata_work orelse return;
+    try lockProposalRuntime(service, request);
+    defer service.unlockRuntime();
+    const current = (try captureCatalogAssignmentLocked(service)) orelse return error.NotLeader;
+    if (!std.meta.eql(current, scheduled)) return error.NotLeader;
 }
 
 fn captureCatalogAssignmentLocked(service: anytype) !?api_operation.GroupWorkToken {
