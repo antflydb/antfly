@@ -729,7 +729,7 @@ fn computeAlgebraicAggregation(
 }
 
 fn resolveAlgebraicIndex(manager: *index_manager_mod.IndexManager, preferred_name: ?[]const u8) ?*index_manager_mod.IndexManager.AlgebraicIndex {
-    return manager.algebraicIndex(preferred_name);
+    return manager.servingAlgebraicIndex(preferred_name);
 }
 
 pub fn resolveTemporalAlgebraicIndex(
@@ -737,13 +737,13 @@ pub fn resolveTemporalAlgebraicIndex(
     preferred_name: ?[]const u8,
 ) ?*index_manager_mod.IndexManager.AlgebraicIndex {
     if (preferred_name) |name| {
-        if (manager.algebraicIndex(name)) |entry| return entry;
+        if (manager.servingAlgebraicIndex(name)) |entry| return entry;
         // A captured retrieval name is not an aggregate-index hint. Reuse a
         // unique aggregate index only for an ordinary full-primary projection.
         const text = manager.textIndexEntry(name) orelse return null;
         if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return null;
     }
-    return manager.algebraicIndex(null);
+    return manager.servingAlgebraicIndex(null);
 }
 
 fn isAlgebraicMetricType(agg_type: []const u8) bool {
