@@ -16,9 +16,9 @@
 //! Filesystem authority for managed model construction and readers. A receipt
 //! authenticates its listed files, never arbitrary siblings in the directory.
 //!
-//! Receipt members are hashed once, at pull time (see `registry/download.zig`).
-//! A load only checks that a listed path still exists, is a regular file, and
-//! still has the declared size; it never reads a whole artifact to rehash it.
+//! Pull verifies declared checksums (see `registry/download.zig`). During load,
+//! path and handle checks verify file kind and size without reading weights.
+//! Metadata read through readSelected still has its bytes checked.
 //! Stamp (inode/size/mtime/ctime) consistency is still enforced for the
 //! lifetime of one acquisition, so a file replaced mid-construction is still
 //! caught even though its new bytes are never hashed.
@@ -253,7 +253,22 @@ pub const PublishedArtifacts = struct {
         try control.check();
         const artifact = &self.receipt.?.artifacts[index];
         const stamp = managed.ArtifactStamp.fromStat(try std.Io.Dir.cwd().statFile(self.io, artifact.canonical_path, .{ .follow_symlinks = false }));
-        if (stamp.kind != .file or stamp.size != artifact.size) return error.InvalidManagedDownload;
+        try self.recordStamp(index, stamp);
+    }
+
+    // Path checks and retained handles must agree on the first version seen
+    // throughout construction, including across retries and handle eviction.
+    fn recordStamp(self: *PublishedArtifacts, index: usize, stamp: managed.ArtifactStamp) !void {
+        if (stamp.kind != .file or stamp.size != self.receipt.?.artifacts[index].size) return error.InvalidManagedDownload;
+        if (self.verified_stamps[index]) |prior| {
+            if (!std.meta.eql(prior, stamp)) return error.ModelArtifactsChanging;
+            return;
+        }
+        // Trust the declared digest for identity only if it is well formed.
+        if (self.receipt.?.artifacts[index].sha256) |digest| {
+            if (digest.len != 64) return error.ChecksumMismatch;
+            for (digest) |byte| if (!std.ascii.isHex(byte)) return error.ChecksumMismatch;
+        }
         self.verified_stamps[index] = stamp;
     }
     pub fn verifyFile(self: *PublishedArtifacts, relative: []const u8) !void {
@@ -332,15 +347,8 @@ pub const PublishedArtifacts = struct {
         const file = try std.Io.Dir.cwd().openFile(self.io, artifact.canonical_path, .{});
         errdefer file.close(self.io);
         const stamp = managed.ArtifactStamp.fromStat(try file.stat(self.io));
-        if (stamp.kind != .file or stamp.size != artifact.size) return error.InvalidManagedDownload;
-        const verified = if (self.verified_stamps[index]) |prior| blk: {
-            // Reopening must not adopt another inode/version mid-construction,
-            // even if it has the same declared size.
-            if (!std.meta.eql(prior, stamp)) return error.ModelArtifactsChanging;
-            break :blk stamp;
-        } else stamp;
-        self.verified_stamps[index] = verified;
-        const opened = OpenedArtifact{ .file = file, .stamp = verified, .borrows = 1, .used = self.handle_clock };
+        try self.recordStamp(index, stamp);
+        const opened = OpenedArtifact{ .file = file, .stamp = stamp, .borrows = 1, .used = self.handle_clock };
         self.opened_files.putAssumeCapacity(index, opened);
         return self.borrowedOnnxFile(opened);
     }
@@ -531,6 +539,33 @@ test "model selection load trusts a same-size receipt member without reopening i
     try published.verifyPath(path);
     try published.verify();
     try std.testing.expectEqual(@as(usize, 0), Probe.opens);
+
+    // A replacement before the first check is allowed, but a retry cannot
+    // silently advance the stamp and hide a replacement from verify().
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = original });
+    try tmp.dir.rename("replacement", tmp.dir, "model.onnx", io);
+    try std.testing.expectError(error.ModelArtifactsChanging, published.verifyPath(path));
+    try std.testing.expectError(error.ModelArtifactsChanging, published.verifyFile("model.onnx"));
+    try std.testing.expectError(error.ModelArtifactsChanging, published.verify());
+}
+
+test "model selection metadata checks reject malformed receipt digests" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.onnx", .data = "weights" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const invalid: [64]u8 = @splat('z');
+    for ([_][]const u8{ "00", &invalid }) |digest| {
+        const json = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .artifacts = .{.{ .path = "model.onnx", .size = @as(u64, 7), .sha256 = digest }} }, .{});
+        defer a.free(json);
+        try tmp.dir.writeFile(io, .{ .sub_path = managed.complete_filename, .data = json });
+        var published = try PublishedArtifacts.init(a, io, root, null);
+        defer published.deinit();
+        try std.testing.expectError(error.ChecksumMismatch, published.verifyFile("model.onnx"));
+    }
 }
 
 test "model selection load rejects a receipt member whose size no longer matches" {
