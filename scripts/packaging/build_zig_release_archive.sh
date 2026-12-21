@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N] [--memory-overrides NAME=SIZE,...]
+usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--source-root DIR] [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N] [--memory-overrides NAME=SIZE,...]
 
 Builds the native Antfly Zig runtime and writes a release archive whose root
 contains:
@@ -32,6 +32,7 @@ EOF
 }
 
 product=server
+source_root=
 version=
 target=
 archive_name=
@@ -47,6 +48,10 @@ memory_overrides=
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --source-root)
+      source_root="${2:?missing --source-root value}"
+      shift 2
+      ;;
     --product)
       product="${2:?missing --product value}"
       shift 2
@@ -179,7 +184,9 @@ case "$target" in
     ;;
 esac
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Release workflows run this script from the pinned controller checkout.
+# Build code, assets and the reproducible timestamp belong to the source.
+repo_root="$(cd "${source_root:-$(dirname "${BASH_SOURCE[0]}")/../..}" && pwd)"
 source_date_epoch="${SOURCE_DATE_EPOCH:-$(git -C "$repo_root" show -s --format=%ct HEAD)}"
 if ! [[ "$source_date_epoch" =~ ^[0-9]+$ ]]; then
   echo "SOURCE_DATE_EPOCH must be a non-negative integer, got: $source_date_epoch" >&2
@@ -334,7 +341,7 @@ run_zig_build_steps_with_retry() {
   if [ "$product" = embedded ]; then
     run_zig_build_steps_with_retry archive libantfly
   else
-    run_zig_build_steps_with_retry archive antfly libantfly grepaf
+    run_zig_build_steps_with_retry archive antfly libantfly
   fi
 )
 
@@ -346,8 +353,6 @@ fi
 if [ "$product" = server ]; then
   test -x "$prefix/bin/antfly"
   cp "$prefix/bin/antfly" "$stage/antfly"
-  test -x "$prefix/bin/grepaf"
-  cp "$prefix/bin/grepaf" "$stage/grepaf"
 fi
 if [ "$apple_providers" = true ] && [ ! -f "$prefix/lib/libantfly-apple.dylib" ]; then
   echo "missing native Apple bridge: $prefix/lib/libantfly-apple.dylib" >&2
@@ -389,7 +394,6 @@ python3 "$repo_root/scripts/packaging/create_reproducible_tar.py" \
   --mtime "$source_date_epoch"
 tar -tzf "$out_dir/$archive_name" > "$work_root/archive-contents.txt"
 if [ "$product" = server ]; then
-  grep -Fx "./grepaf" "$work_root/archive-contents.txt" >/dev/null
   grep -Fx "./antfly" "$work_root/archive-contents.txt" >/dev/null
 fi
 
@@ -397,8 +401,8 @@ if [ "$product" = embedded ] && grep -Eq '^\./(antfly|antfly-lite|antfly-inferen
   echo "Library archive unexpectedly contains a CLI executable" >&2
   exit 1
 fi
-if [ "$product" = embedded ] && grep -Eq '^\./(grepaf|completions/grepaf[^/]*|share/grepaf(/|$)|share/man/man1/grepaf\.1)' "$work_root/archive-contents.txt"; then
-  echo "Library archive unexpectedly contains grep" >&2
+if grep -Eq '^\./((bin/)?(grepaf|antfly-grep)(\.exe)?$|completions/(grepaf|antfly-grep)[^/]*|share/(grepaf|antfly-grep)(/|$)|share/man/man1/(grepaf|antfly-grep)\.1)' "$work_root/archive-contents.txt"; then
+  echo "Grep belongs to its independent release" >&2
   exit 1
 fi
 grep -Fx "./include/antfly.h" "$work_root/archive-contents.txt" >/dev/null
