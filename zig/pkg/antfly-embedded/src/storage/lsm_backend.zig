@@ -3232,7 +3232,7 @@ pub const Backend = struct {
         score +|= self.walRetentionPressureScoreLocked();
         // A blocked append forecasts a rotation. Current retention can
         // still be exactly at the cap, giving it a pressure score of zero.
-        if (self.wal_pressure_blocked and self.wal_checkpoint_pending and self.walCheckpointRetryDueLocked()) score +|= 1;
+        if (self.walCheckpointRetryDueLocked()) score +|= 1;
         if (self.manifest_dirty or self.obsolete_manifest_dirty or self.hasReclaimableObsoletePathsLocked()) score +|= 1;
         return score;
     }
@@ -4642,13 +4642,30 @@ pub const Backend = struct {
             (self.options.maintenance_waker != null or self.background_executor.canRunDetached());
     }
 
+    pub fn storageBatchOptions(self: *const Backend, options: backend_types.BatchOptions) backend_types.BatchOptions {
+        // Direct bulk ingestion drains older runs and performs compaction at
+        // batch exit. Ordered application must use the WAL-backed successor
+        // path for every mutation, including sorted appends.
+        var effective = options;
+        if (options.try_write_gate and options.mode == .bulk_ingest and self.workerOwnsOrderedFlush())
+            effective.mode = .default;
+        return effective;
+    }
+
     pub fn finishOrderedMutable(self: *Backend) !void {
         // Count-based stores without a deferred window used to build
         // an SST in the consensus driver. Keep exactly one full mutable
         // generation visible and let the owner rotate it on its own turn.
-        if (!self.workerOwnsOrderedFlush() or self.shouldDeferCommitFlush()) return self.maybeFlushMutable();
+        if (!self.workerOwnsOrderedFlush()) return self.maybeFlushMutable();
         try takeTestCommitFault(.after_publish);
-        if (self.shouldFlushMutable()) {
+        if (!self.shouldFlushMutable()) return;
+        if (self.shouldDeferCommitFlush()) {
+            // Capacity was checked on the prepared generation before WAL.
+            // Rechecking pressure after publication can force a synchronous
+            // flush for memory claimed by a different owner in the meantime.
+            try self.rotateMutableToImmutable();
+            self.scheduleImmutableFlushJob();
+        } else {
             self.mutable_relief_requested = true;
             self.notePotentialMaintenanceDebtLocked();
         }
@@ -4721,6 +4738,11 @@ pub const Backend = struct {
             }
         }
         if (!self.workerOwnsOrderedFlush()) return;
+        if (self.options.write_pressure_reject_on_overload and self.l0HardPressureLocked()) {
+            self.notePotentialMaintenanceDebtLocked();
+            self.write_stats.write_pressure_rejections +|= 1;
+            return error.WriterLocked;
+        }
         const strict = self.options.background_io_budget_bytes != 0 and !self.options.background_io_allow_oversized_single_job;
         if (strict) {
             // One immutable is indivisible. Charge both input and output.
@@ -4753,11 +4775,8 @@ pub const Backend = struct {
             }
         }
         const count_limit = self.options.max_deferred_immutable_memtables;
-        const byte_limit = self.options.max_deferred_immutable_bytes;
         const incoming_bytes = estimateStateBytes(incoming) +| estimateStateBytes(bulk);
         const count_full = count_limit != 0 and self.activeImmutableMemtableCount() >= count_limit;
-        const bytes_full = byte_limit != 0 and
-            self.activeImmutableMemtableBytes() +| incoming_bytes +| estimateStateBytes(&self.mutable) > byte_limit;
         const global_full = if (self.options.resource_manager) |manager| blk: {
             const decision = manager.admissionDecision(.lsm_in_memory_state, incoming_bytes);
             if (decision.pressure == .hard and decision.hard_limit_bytes != 0 and incoming_bytes > decision.hard_limit_bytes)
@@ -4773,7 +4792,7 @@ pub const Backend = struct {
             self.notePotentialMaintenanceDebtLocked();
             return error.WriterLocked;
         }
-        if (!count_full and !bytes_full and !global_full) return;
+        if (!count_full and !global_full) return;
         if (budget != 0 and !self.options.background_io_allow_oversized_single_job and
             estimatedFlushIoBytes(self.activeImmutableMemtables()[0]) > budget) return error.ResourceBudgetExceeded;
         self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
@@ -5468,6 +5487,13 @@ pub const Backend = struct {
         };
     }
 
+    fn maintenanceBeyondFlushLocked(self: *Backend) bool {
+        return self.admissionWorkPending() or self.walCheckpointRetryDueLocked() or
+            self.manifest_dirty or self.obsolete_manifest_dirty or self.hasReclaimableObsoletePathsLocked() or
+            self.l0HardPressureLocked() or self.maintenanceL0TierDueLocked() or
+            (self.leveledMaintenanceL0LimitLocked() != null and self.l0SoftPressureLocked());
+    }
+
     fn runImmutableFlushJob(ptr: *anyopaque) !void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         const locked = runtime_mod.lockBackend(Backend, self);
@@ -5478,8 +5504,9 @@ pub const Backend = struct {
             // Yield the lane to other owners. Never spin on a denied budget.
             if (progressed) {
                 self.scheduleImmutableFlushJob();
-                if (self.admissionWorkPending() or (self.wal_pressure_blocked and self.wal_checkpoint_pending))
-                    self.scheduleMaintenanceJobIfNeededLocked();
+                // Publishing the last window can create compaction or WAL
+                // debt even when no more writes arrive.
+                if (self.maintenanceBeyondFlushLocked()) self.scheduleMaintenanceJobIfNeededLocked();
             }
         }
         if (self.options.backend.read_only or self.closing.load(.acquire)) return;
@@ -5508,7 +5535,10 @@ pub const Backend = struct {
         if (self.maintenance_job_in_flight) return;
         if (!self.bulkIngestActive() and !ledger_cleanup) {
             if (self.immutable_flush_job_in_flight or self.immutable_flush_build_in_flight) return;
-            if (self.activeImmutableMemtableCount() > 0 and !self.admissionWorkPending()) return;
+            // A partial window contributes to the pressure score but
+            // cannot be flushed yet. It must neither schedule empty jobs
+            // nor mask independent work on already published files.
+            if (self.activeImmutableMemtableCount() != 0 and !self.maintenanceBeyondFlushLocked()) return;
         }
         if (!self.background_executor.canRunDetached()) return;
         if (!self.bulkIngestActive() and score == 0 and !self.hasReclaimableObsoletePathsLocked()) return;
@@ -5580,8 +5610,8 @@ pub const Backend = struct {
         if (target == 0) return false;
         const configured = self.options.background_io_budget_bytes;
         const remaining = if (detached) configured else self.maintenance_io_budget_remaining orelse
-            return self.flushImmutablePrefix(target, false);
-        if (configured == 0) return self.flushImmutablePrefix(target, false);
+            return self.flushImmutablePrefix(target, false, detached);
+        if (configured == 0) return self.flushImmutablePrefix(target, false, detached);
         var count: usize = 0;
         var bytes: u64 = 0;
         for (self.activeImmutableMemtables()[0..target]) |state| {
@@ -5599,7 +5629,7 @@ pub const Backend = struct {
             self.background_io_reserved_bytes +|= bytes;
             if (bytes > configured) self.background_io_oversized_jobs +|= 1;
         } else self.reserveMaintenanceIoBudgetAssumeAdmitted(bytes);
-        return self.flushImmutablePrefix(count, false);
+        return self.flushImmutablePrefix(count, false, detached);
     }
 
     fn flushOldestImmutableMemtable(self: *Backend) !bool {
@@ -5611,17 +5641,17 @@ pub const Backend = struct {
     }
 
     fn flushImmutableMemtableWindowWithAdmission(self: *Backend, force: bool, charge_maintenance: bool) !bool {
-        return self.flushImmutablePrefix(self.immutableFlushWindowCount(force), charge_maintenance);
+        return self.flushImmutablePrefix(self.immutableFlushWindowCount(force), charge_maintenance, false);
     }
 
     // Admission must recheck the applicable budget after each retired
     // generation. A background window can be hundreds of MiB and another
     // shard may already have relieved the pressure while mu was dropped.
     fn flushPressurePrefix(self: *Backend) !bool {
-        return self.flushImmutablePrefix(@min(1, self.activeImmutableMemtableCount()), true);
+        return self.flushImmutablePrefix(@min(1, self.activeImmutableMemtableCount()), true, false);
     }
 
-    fn flushImmutablePrefix(self: *Backend, window_count: usize, charge_maintenance: bool) !bool {
+    fn flushImmutablePrefix(self: *Backend, window_count: usize, charge_maintenance: bool, detached: bool) !bool {
         if (window_count == 0) return false;
         const state = self.immutable_memtables.items[self.immutable_head];
         var estimated_io_bytes: u64 = 0;
@@ -5630,7 +5660,7 @@ pub const Backend = struct {
         }
         if (charge_maintenance and !self.tryReserveMaintenanceIoBudget(estimated_io_bytes)) return false;
         if (self.root_dir != null and self.storage != null) {
-            return try self.flushOldestImmutableMemtableUnlockedBuild(window_count);
+            return try self.flushOldestImmutableMemtableUnlockedBuild(window_count, detached);
         }
         const start_ns = self.writeStatsNowNs();
         const input_entries = state.entryCount();
@@ -5678,7 +5708,7 @@ pub const Backend = struct {
         return true;
     }
 
-    fn flushOldestImmutableMemtableUnlockedBuild(self: *Backend, window_count: usize) !bool {
+    fn flushOldestImmutableMemtableUnlockedBuild(self: *Backend, window_count: usize, detached: bool) !bool {
         if (self.activeImmutableMemtableCount() == 0) return false;
         if (self.immutable_flush_build_in_flight) return false;
         std.debug.assert(window_count > 0 and window_count <= self.activeImmutableMemtableCount());
@@ -5789,7 +5819,10 @@ pub const Backend = struct {
             return true;
         }
         @import("db/write_stall_trace.zig").sourcePhase("lsm_window_pressure");
-        try self.enforceWritePressure();
+        // A detached flush has already installed its run. A hard L0 cap
+        // must gate new admissions, never suppress the durable manifest
+        // for this generation. Schedule compaction as its own worker turn.
+        if (!detached) try self.enforceWritePressure();
         if (self.options.foreground_soft_compaction) {
             try self.maybeCompactRuns();
         }
@@ -6591,17 +6624,21 @@ pub const Backend = struct {
     }
 
     pub fn appendWalForMutable(self: *Backend, state: anytype) !void {
-        try self.appendWalWithPreparation(state, null);
+        try self.appendWalWithPreparation(state, null, false);
     }
 
     pub fn prepareAndAppendWalForMutable(self: *Backend, state: *const ActiveMemTable) !ActiveMemTable {
+        return self.prepareMutableCommit(state, false);
+    }
+
+    pub fn prepareMutableCommit(self: *Backend, state: *const ActiveMemTable, ordered: bool) !ActiveMemTable {
         var prepared: ActiveMemTable = .{};
         errdefer prepared.deinit(self.allocator);
-        try self.appendWalWithPreparation(state, &prepared);
+        try self.appendWalWithPreparation(state, &prepared, ordered);
         return prepared;
     }
 
-    fn appendWalWithPreparation(self: *Backend, state: anytype, prepared: ?*ActiveMemTable) !void {
+    fn appendWalWithPreparation(self: *Backend, state: anytype, prepared: ?*ActiveMemTable, ordered: bool) !void {
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         const wal_enabled = self.options.wal_enabled and self.root_dir != null and !self.options.backend.read_only and state.entryCount() != 0;
 
@@ -6618,6 +6655,24 @@ pub const Backend = struct {
             if (prepared) |candidate| {
                 trace.sourcePhase("lsm_candidate");
                 candidate.* = try self.mutable.preparePublication(self.allocator, state);
+                const cap = self.options.max_deferred_immutable_bytes;
+                if (ordered and cap != 0 and self.workerOwnsOrderedFlush() and self.shouldDeferCommitFlush()) {
+                    // The prepared root includes replacements, shared payloads
+                    // and allocator slack. A sum of input sizes cannot tell
+                    // whether this successor can fit in the deferred queue.
+                    const bytes = estimateStateBytes(candidate);
+                    if (bytes > cap) {
+                        if (self.mutable.entryCount() == 0) return error.ResourceBudgetExceeded;
+                        self.mutable_relief_requested = true;
+                        self.notePotentialMaintenanceDebtLocked();
+                        return error.WriterLocked;
+                    }
+                    if (self.activeImmutableMemtableBytes() > cap - bytes) {
+                        self.immutable_flush_debt = @max(1, self.immutable_flush_debt);
+                        self.scheduleImmutableFlushJob();
+                        return error.WriterLocked;
+                    }
+                }
                 if (self.options.resource_manager) |manager| {
                     trace.sourcePhase("lsm_candidate_budget");
                     const actual = self.estimateInMemoryStateBytesWithCandidateLocked(candidate);
@@ -8335,6 +8390,16 @@ pub const Backend = struct {
         try self.finalizeWriteReaderReleaseKind(.other);
     }
 
+    pub fn finalizeOrderedWriteReader(self: *Backend, kind: ReaderPinKind) !void {
+        if (!self.workerOwnsOrderedFlush()) return self.finalizeWriteReaderReleaseKind(kind);
+        self.releaseReaderKind(kind);
+        // The accepted transaction already owns WAL durability. Retiring
+        // this writer may expose older files to cleanup, but that work
+        // cannot be allowed to extend the ordered publication boundary.
+        if (self.manifest_dirty or self.obsolete_manifest_dirty or self.hasReclaimableObsoletePathsLocked())
+            self.notePotentialMaintenanceDebtLocked();
+    }
+
     pub fn finalizeWriteReaderReleaseKind(self: *Backend, kind: ReaderPinKind) !void {
         self.releaseReaderKind(kind);
         const reclaimable_obsolete_paths = self.hasReclaimableObsoletePathsLocked();
@@ -8743,6 +8808,10 @@ pub const Backend = struct {
     /// Checkpoint failures are maintenance failures: the acknowledged write is
     /// already WAL-backed and must not be reported as failed.
     pub fn finishCommittedWalAppend(self: *Backend) void {
+        self.finishWalPublication(false);
+    }
+
+    pub fn finishWalPublication(self: *Backend, ordered: bool) void {
         if (!self.walRetentionPressureEnabled()) return;
         const retention = self.snapshotWalRetentionForPressureLocked() catch |err| {
             self.recordCommittedWalPressureFailure(err);
@@ -8772,6 +8841,7 @@ pub const Backend = struct {
             self.wal_pressure_blocked = self.walRetentionOverHardLimit(retention);
             return;
         }
+        if (ordered and self.workerOwnsOrderedFlush()) return;
         self.enforceWalRetentionSoftPressureGuarded(false) catch |err| {
             self.recordCommittedWalPressureFailure(err);
             return;
@@ -11082,6 +11152,176 @@ fn implementationTests() type {
                     try retry.commit();
                 }
                 try std.testing.expectEqual(before + 1, backend.write_stats.wal_append_records);
+            }
+        }
+
+        test "lsm detached flush hands off final L0 debt with or without a partial window" {
+            for ([_]bool{ false, true }) |partial| {
+                var lane = WindowFlushLane{};
+                const executor = BackgroundExecutor.initLane(lane.lane(), 797);
+                const a = std.testing.allocator;
+                var storage = storage_io.MemoryStorage.init(a);
+                defer storage.deinit();
+                var backend = try Backend.open(a, "/ordered-tail", .{
+                    .storage = storage.storage(),
+                    .background_executor = &executor,
+                    .flush_threshold = 1,
+                    .defer_flush_on_commit = true,
+                    .l0_soft_limit_runs = 2,
+                    .l0_hard_limit_runs = 100,
+                    .compact_threshold_runs = 2,
+                    .bulk_ingest_tiered_l0_fan_in = 0,
+                });
+                defer backend.close();
+                for (0..3) |i| {
+                    var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+                    try write.put(.{}, "key", if (i == 2) "last" else "first");
+                    try write.commit();
+                    if (partial and i == 2) {
+                        backend.options.immutable_flush_window_bytes = Backend.estimateStateLogicalBytes(backend.activeImmutableMemtables()[0]);
+                        backend.options.immutable_flush_window_max_memtables = 2;
+                        var tail = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+                        try tail.put(.{}, "t", "x");
+                        try tail.commit();
+                    }
+                    const job = lane.submitted_job.?;
+                    lane.submitted_job = null;
+                    defer job.deinit(job.ptr);
+                    try job.run(job.ptr);
+                }
+                try std.testing.expect(backend.maintenance_job_in_flight);
+                for (0..16) |_| {
+                    const job = lane.submitted_job orelse break;
+                    lane.submitted_job = null;
+                    defer job.deinit(job.ptr);
+                    try job.run(job.ptr);
+                }
+                try std.testing.expect(lane.submitted_job == null);
+                try std.testing.expectEqual(@as(usize, @intFromBool(partial)), backend.activeImmutableMemtableCount());
+                try std.testing.expect(backend.runs.l0Files() <= 2);
+                try std.testing.expectEqualStrings("last", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+            }
+        }
+
+        test "lsm ordered writer leaves manifest retirement and hard L0 relief to detached maintenance" {
+            var lane = WindowFlushLane{};
+            const executor = BackgroundExecutor.initLane(lane.lane(), 798);
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/ordered-hard-l0", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .l0_soft_limit_runs = 100,
+                .l0_hard_limit_runs = 100,
+                .compact_threshold_runs = 100,
+                .write_pressure_reject_on_overload = true,
+            });
+            defer backend.close();
+            for (0..4) |_| {
+                var seed = try backend.beginWrite();
+                try seed.put(.{}, "key", "before");
+                try seed.commit();
+            }
+            backend.background_executor = executor;
+            backend.options.l0_soft_limit_runs = 2;
+            backend.options.l0_hard_limit_runs = 2;
+            backend.options.flush_threshold = 10000;
+            const before = backend.write_stats.wal_append_records;
+            const opts = backend_types.BatchOptions{ .try_write_gate = true };
+            {
+                var blocked = try backend.beginBatchWithOptions(opts);
+                defer blocked.abort();
+                try blocked.put(.{}, "key", "after");
+                try std.testing.expectError(error.WriterLocked, blocked.commit());
+            }
+            try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+            for (0..16) |_| {
+                const job = lane.submitted_job orelse break;
+                lane.submitted_job = null;
+                defer job.deinit(job.ptr);
+                try job.run(job.ptr);
+            }
+            try std.testing.expect(!backend.l0HardPressureLocked());
+            backend.markManifestDirty();
+            const manifests = backend.write_stats.manifest_writes;
+            var retry = try backend.beginBatchWithOptions(opts);
+            try retry.put(.{}, "key", "after");
+            try retry.commit();
+            try std.testing.expectEqual(before + 1, backend.write_stats.wal_append_records);
+            try std.testing.expectEqual(manifests, backend.write_stats.manifest_writes);
+            try std.testing.expect(backend.manifest_dirty);
+            const job = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer job.deinit(job.ptr);
+            try job.run(job.ptr);
+            try std.testing.expect(!backend.manifest_dirty);
+        }
+
+        test "lsm ordered deferred byte cap refuses indivisible candidate before WAL" {
+            var lane = WindowFlushLane{};
+            const executor = BackgroundExecutor.initLane(lane.lane(), 795);
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/ordered-cap", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_bytes = 1,
+            });
+            defer backend.close();
+            var write = try backend.beginBatchWithOptions(.{ .try_write_gate = true });
+            defer write.abort();
+            try write.put(.{}, "key", "value");
+            try std.testing.expectError(error.ResourceBudgetExceeded, write.commit());
+            try std.testing.expectEqual(0, backend.write_stats.wal_append_records);
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqual(0, backend.write_publication_attempts);
+            try std.testing.expect(lane.submitted_job == null);
+        }
+
+        test "lsm ordered bulk hint and soft WAL pressure leave physical work to owner" {
+            for ([_]bool{ false, true }) |bulk| {
+                const a = std.testing.allocator;
+                var storage = storage_io.MemoryStorage.init(a);
+                defer storage.deinit();
+                var backend = try Backend.open(a, "/ordered-bulk-worker", .{
+                    .storage = storage.storage(),
+                    .flush_threshold = if (bulk) 1 else 10000,
+                    .direct_bulk_ingest = true,
+                    .bulk_ingest_flush_threshold_multiplier = 1,
+                    .foreground_soft_wal_checkpoint = !bulk,
+                    .wal_soft_limit_bytes = if (bulk) 0 else 1,
+                });
+                defer backend.close();
+                var calls: usize = 0;
+                const Worker = struct {
+                    fn wake(ptr: *anyopaque) void {
+                        const counter: *usize = @ptrCast(@alignCast(ptr));
+                        counter.* += 1;
+                    }
+                };
+                backend.options.maintenance_waker = .{ .ptr = &calls, .wake_fn = Worker.wake };
+                defer backend.options.maintenance_waker = null;
+                var bound = try backend.runtimeStore(a, .{ .name = "docs" });
+                defer bound.deinit();
+                var first = try bound.beginBatchWithOptions(.{ .try_write_gate = true, .mode = if (bulk) .bulk_ingest else .default });
+                try first.appendPut("key", "old");
+                try first.appendPut("key", "new");
+                try first.commit();
+                try std.testing.expect(calls > 0);
+                try std.testing.expectEqual(0, backend.runs.count());
+                try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+                try std.testing.expectEqual(1, backend.write_stats.wal_append_records);
+                try std.testing.expectEqualStrings("new", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "key"));
+                for (0..12) |_| {
+                    if (backend.runs.count() != 0) break;
+                    _ = try backend.runMaintenanceStep();
+                }
+                try std.testing.expectEqual(1, backend.runs.count());
+                try std.testing.expectEqualStrings("new", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "key"));
             }
         }
 

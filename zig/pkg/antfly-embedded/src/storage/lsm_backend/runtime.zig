@@ -466,10 +466,12 @@ fn writePublicationAttempts(backend: anytype) u64 {
     return if (@hasField(@TypeOf(backend.*), "write_publication_attempts")) backend.write_publication_attempts else 0;
 }
 
-fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable) !void {
+fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable, ordered: bool) !void {
     if (incoming.entryCount() == 0) return;
     if (comptime @TypeOf(backend.mutable) == ActiveMemTable) {
-        var candidate = if (@hasDecl(@TypeOf(backend.*), "prepareAndAppendWalForMutable"))
+        var candidate = if (@hasDecl(@TypeOf(backend.*), "prepareMutableCommit"))
+            try backend.prepareMutableCommit(incoming, ordered)
+        else if (@hasDecl(@TypeOf(backend.*), "prepareAndAppendWalForMutable"))
             try backend.prepareAndAppendWalForMutable(incoming)
         else blk: {
             var prepared = try backend.mutable.preparePublication(allocator, incoming);
@@ -3965,7 +3967,8 @@ fn releaseWriteReader(comptime BackendType: type, backend: *BackendType, kind: a
     }
 }
 
-fn finalizeWriteReader(comptime BackendType: type, backend: *BackendType, kind: anytype) !void {
+fn finalizeWriteReader(comptime BackendType: type, backend: *BackendType, kind: anytype, ordered: bool) !void {
+    if (@hasDecl(BackendType, "finalizeOrderedWriteReader") and ordered) return backend.finalizeOrderedWriteReader(kind);
     if (@hasDecl(BackendType, "finalizeWriteReaderReleaseKind")) {
         try backend.finalizeWriteReaderReleaseKind(kind);
     } else if (@hasDecl(BackendType, "finalizeWriteReaderRelease")) {
@@ -4834,15 +4837,16 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
             errdefer releaseWriteReader(BackendType, backend, .write_txn);
-            backend.beginBatchMode(options);
-            errdefer backend.finishBatchMode(options);
+            const effective = if (@hasDecl(BackendType, "storageBatchOptions")) backend.storageBatchOptions(options) else options;
+            backend.beginBatchMode(effective);
+            errdefer backend.finishBatchMode(effective);
             return .{
                 .allocator = backend.allocator,
                 .metadata_allocator = runtimeScratchAllocator(backend.allocator),
                 .backend = backend,
                 .namespace = namespace,
                 .mutable = .{ .ordered_enabled = false },
-                .batch_options = options,
+                .batch_options = effective,
             };
         }
 
@@ -4955,7 +4959,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 }
                 if (@hasDecl(BackendType, "appendWalForMutable")) {
                     trace.sourcePhase("lsm_mutable_publish");
-                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable);
+                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable, self.batch_options.try_write_gate);
                 } else if (@hasDecl(BackendType, "appendWalForState")) {
                     var sorted = try self.mutable.toStateMove(self.allocator);
                     defer sorted.deinit(self.allocator);
@@ -4983,7 +4987,12 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 committed_write = true;
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             }
-            if (committed_write) finishCommittedWalAppend(self.backend);
+            if (committed_write) {
+                if (@hasDecl(BackendType, "finishWalPublication"))
+                    self.backend.finishWalPublication(self.batch_options.try_write_gate)
+                else
+                    finishCommittedWalAppend(self.backend);
+            }
             self.backend.finishBatchMode(self.batch_options);
             try self.backend.finalizeExitedBatchMode(self.batch_options);
             release_on_error = false;
@@ -4995,7 +5004,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 releaseWriteReader(BackendType, self.backend, .current_scan);
                 self.cursor_reader_retained = false;
             }
-            finalizeWriteReader(BackendType, self.backend, .write_txn) catch |err| {
+            finalizeWriteReader(BackendType, self.backend, .write_txn, self.batch_options.try_write_gate) catch |err| {
                 finalize_err = err;
             };
             if (finalize_err) |err| return err;
@@ -9449,14 +9458,15 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
             errdefer releaseWriteReader(BackendType, backend, .write_txn);
-            backend.beginBatchMode(options);
-            errdefer backend.finishBatchMode(options);
+            const effective = if (@hasDecl(BackendType, "storageBatchOptions")) backend.storageBatchOptions(options) else options;
+            backend.beginBatchMode(effective);
+            errdefer backend.finishBatchMode(effective);
             return .{
                 .allocator = backend.allocator,
                 .metadata_allocator = runtimeScratchAllocator(backend.allocator),
                 .backend = backend,
                 .mutable = .{ .ordered_enabled = false },
-                .batch_options = options,
+                .batch_options = effective,
             };
         }
 
@@ -9564,7 +9574,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 }
                 if (@hasDecl(BackendType, "appendWalForMutable")) {
                     trace.sourcePhase("lsm_mutable_publish");
-                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable);
+                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable, self.batch_options.try_write_gate);
                 } else if (@hasDecl(BackendType, "appendWalForState")) {
                     var sorted = try self.mutable.toStateMove(self.allocator);
                     defer sorted.deinit(self.allocator);
@@ -9592,7 +9602,12 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 committed_write = true;
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             }
-            if (committed_write) finishCommittedWalAppend(self.backend);
+            if (committed_write) {
+                if (@hasDecl(BackendType, "finishWalPublication"))
+                    self.backend.finishWalPublication(self.batch_options.try_write_gate)
+                else
+                    finishCommittedWalAppend(self.backend);
+            }
             self.backend.finishBatchMode(self.batch_options);
             try self.backend.finalizeExitedBatchMode(self.batch_options);
             release_on_error = false;
@@ -9605,7 +9620,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 releaseWriteReader(BackendType, self.backend, .current_scan);
                 self.cursor_reader_retained = false;
             }
-            finalizeWriteReader(BackendType, self.backend, .write_txn) catch |err| {
+            finalizeWriteReader(BackendType, self.backend, .write_txn, self.batch_options.try_write_gate) catch |err| {
                 finalize_err = err;
             };
             if (finalize_err) |err| return err;
