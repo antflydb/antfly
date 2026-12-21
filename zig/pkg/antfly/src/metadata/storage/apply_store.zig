@@ -14209,6 +14209,13 @@ pub const TransitionCommand = union(enum) {
     }
 };
 
+pub fn validateRetirementProposal(alloc: std.mem.Allocator, command: TransitionCommand) !void {
+    if (command == .compare_and_replace_table) {
+        const change = command.compare_and_replace_table;
+        try @import("../relational_retirement.zig").validateProposal(alloc, change.expected, change.replacement);
+    }
+}
+
 pub fn validateTransitionCommandSchemaReaderRequirements(command: TransitionCommand) !void {
     switch (command) {
         .upsert_table => |table| try table.validateSchemaReaderRequirements(),
@@ -14886,6 +14893,23 @@ test "distributed txn retirement metadata persists identity barriers and rejects
     const read_back = try decodeTableRecord(arena.allocator(), try txn.get(table_key));
     try std.testing.expectEqualStrings(replacement.relational_retirement_json, read_back.relational_retirement_json);
     current = replacement;
+    // Replay a historical retry before activation. An identical entry after
+    // activation must leave the failure intact until a versioned retry wins.
+    var failed = current;
+    job.failure = "TransactionTooLarge";
+    failed.relational_retirement_json = try std.json.Stringify.valueAlloc(arena.allocator(), job, .{});
+    job.failure = "";
+    try std.testing.expect(try store.tryApplyTableCompareAndReplaceTxn(&txn, group_id, current, failed));
+    try std.testing.expect(try store.tryApplyTableCompareAndReplaceTxn(&txn, group_id, failed, current));
+    try std.testing.expect(try store.tryApplyTableCompareAndReplaceTxn(&txn, group_id, current, failed));
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.relational_retirement_retry_version, .incarnation = @splat('1'), .member_count = 3, .membership_fingerprint = @splat(7) };
+    var key_buf: [160]u8 = undefined;
+    try txn.put(try metadataIncarnationKeyForGroup(&key_buf, group_id), &activation.incarnation);
+    try txn.put(try ApplyStore.topologyActivationKeyForGroup(&key_buf, group_id), try std.json.Stringify.valueAlloc(arena.allocator(), activation, .{}));
+    try std.testing.expect(!try store.tryApplyTableCompareAndReplaceTxn(&txn, group_id, failed, current));
+    job.retry_generation = 1;
+    current.relational_retirement_json = try std.json.Stringify.valueAlloc(arena.allocator(), job, .{});
+    try std.testing.expect(try store.tryApplyTableCompareAndReplaceTxn(&txn, group_id, failed, current));
     // Generic upsert cannot erase the private barrier from a stale snapshot.
     try store.applyTableUpsertTxn(&txn, group_id, parent);
     const after_upsert = try decodeTableRecord(arena.allocator(), try txn.get(table_key));
@@ -20516,6 +20540,7 @@ pub const ApplyStore = struct {
 
     pub fn applyStandaloneCommand(self: *ApplyStore, group_id: u64, command: TransitionCommand) !void {
         try validateTransitionCommandSchemaReaderRequirements(command);
+        try validateRetirementProposal(self.alloc, command);
         if (command == .compare_and_replace_table and command.compare_and_replace_table.relation_guard != null)
             try validateTransitionCommandDataGroupIds(command);
         var retirement: ?table_retirement.Input = if (command == .apply_table_retirement) try table_retirement.Input.parse(self.alloc, command.apply_table_retirement) else null;
@@ -21142,6 +21167,10 @@ pub const ApplyStore = struct {
                 expected.indexes_json = before.indexes_json;
             }
             if (!metadata_table_manager.tableDefinitionsEqual(before, expected)) return error.TableGenerationChanged;
+            @import("../relational_retirement.zig").validateProposal(self.alloc, expected, change.replacement) catch |err| switch (err) {
+                error.InvalidTableDefinitionReplacement => return error.TableLifecycleConflict,
+                else => return err,
+            };
             // Reuse replicated lifecycle admission, including owner coverage,
             // dependencies and topology fences. A rejected CAS aborts the whole
             // local transaction, including its logical delta and standby record.
@@ -47668,18 +47697,22 @@ pub const ApplyStore = struct {
         // must not resurrect a retired generation at final publication.
         if (try @import("../relational_retirement.zig").permitsSchema(self.alloc, current, replacement)) admission.read_schema_json = "";
         if (!try self.relationalParentsExistTxn(txn, group_id, admission)) return false;
-        if (!try @import("../relational_retirement.zig").transitionAllowed(self.alloc, current, replacement)) return false;
+        const lifecycle = @import("../relational_retirement.zig");
+        var format: lifecycle.RetryFormat = .current;
         if (replacement.relational_retirement_json.len != 0) {
-            var retirement = try @import("../relational_retirement.zig").parse(self.alloc, replacement.relational_retirement_json);
+            const active = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.relational_retirement_retry_version) catch |err| switch (err) {
+                error.TableTopologyProtocolUpgradeRequired => null,
+                else => return err,
+            };
+            if (active == null) format = .historical;
+        }
+        if (!try lifecycle.transitionAllowedForApply(self.alloc, current, replacement, format)) return false;
+        if (replacement.relational_retirement_json.len != 0) {
+            var retirement = try lifecycle.parse(self.alloc, replacement.relational_retirement_json);
             defer retirement.deinit();
-            if (retirement.value.retry_generation != 0) {
-                _ = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.relational_retirement_retry_version) catch |err| switch (err) {
-                    error.TableTopologyProtocolUpgradeRequired => {
-                        try self.recordTableDefinitionRejectionTxn(txn, group_id, current, replacement);
-                        return false;
-                    },
-                    else => return err,
-                };
+            if (retirement.value.retry_generation != 0 and format == .historical) {
+                try self.recordTableDefinitionRejectionTxn(txn, group_id, current, replacement);
+                return false;
             }
             if (current.relational_retirement_json.len == 0) {
                 var target = current;

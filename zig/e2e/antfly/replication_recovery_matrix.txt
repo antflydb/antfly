@@ -2,6 +2,7 @@ test_context_sources.py::test_hosted_enrichment_rejects_late_result_after_worker
 test_context_sources.py::test_hosted_enrichment_rejects_prior_generation_on_same_node[{engine}]
 test_distributed_artifact_replay.py::test_distributed_pdf_region_recovery[{engine}]
 test_grouped_sources.py::test_distributed_grouped_generation_survives_cold_data_quorum[{engine}]
+test_relational_lifecycle.py::test_distributed_retirement_retry_after_owner_loss[{engine}]
 test_relational_integrity_recovery.py::test_coordinated_ttl_cascades_after_cold_quorum[{engine}]
 test_relational_integrity_recovery.py::test_initial_fk_is_enforced_through_a_new_partition[{engine}]
 test_relational_integrity_recovery.py::test_initial_not_valid_fk_enforces_new_rows_after_cold_restart[{engine}]

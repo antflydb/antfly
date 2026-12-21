@@ -982,6 +982,7 @@ pub fn Group(comptime Peer: type) type {
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             try storage.validateTransitionCommandDataGroupIds(command);
+            try storage.raft_apply_store.validateRetirementProposal(self.peer.alloc, command);
             const merge_work: ?jobs.WorkToken = switch (command) {
                 .admit_online_merge => |admission| admission.work orelse return error.NotLeader,
                 .compare_and_set_online_merge => |update| update.work orelse return error.NotLeader,

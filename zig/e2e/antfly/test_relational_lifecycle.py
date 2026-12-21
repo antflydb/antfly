@@ -20,6 +20,7 @@ import json
 import pytest
 import requests
 import test_auth as auth
+from conftest import internal_service_headers
 from helpers import read_committed_document, wait_until
 from test_auth import AUTH_BOOTSTRAP_PASSWORD, _basic_auth
 from test_backup_restore import both_replication_backends
@@ -175,6 +176,89 @@ def test_distributed_constraint_retirement(
     _assert_constraint_retirement(
         replicated_api, False, prefix, three_by_three_backup_cluster
     )
+
+
+@both_replication_backends
+def test_distributed_retirement_retry_after_owner_loss(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    path = "/tables/retry_retirement"
+    api.post(path, {"num_shards": 1, "schema": _schema()})
+    read_committed_document(api, f"{path}/documents/row", 404)
+    _enforced(api, "retry_retirement")
+    api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}})
+    target = _schema()
+    target.pop("unique_constraints")
+    worker = cluster.wait_for_metadata_work_owner()
+    response = api._request(
+        "POST",
+        f"{path}/constraints/retire",
+        {"schema_version": 0, "target_schema": target},
+    )
+    assert response.status_code == 202, response.text
+
+    def replace(index, before, after):
+        return requests.put(
+            f"{cluster.metadata_admin_urls[index]}/internal/v1/tables/{before['name']}/definition",
+            json={"expected": before, "definition": after},
+            headers=internal_service_headers(),
+            timeout=15,
+        )
+
+    # Publish the worker's singleton page failure against the actual job.
+    # If progress won the comparison, use the new cursor only for setup.
+    def fail_page():
+        snapshot = cluster.metadata_snapshot_response(worker, request_timeout_s=5)
+        snapshot.raise_for_status()
+        (started,) = snapshot.json()["tables"]
+        if not started.get("relational_retirement_json"):
+            return None
+        job = json.loads(started["relational_retirement_json"])
+        assert job["phase"] not in ("ready", "published"), job
+        job["failure"] = "TransactionTooLarge"
+        failed = {**started, "relational_retirement_json": json.dumps(job)}
+        result = replace(worker, started, failed)
+        if result.status_code == 409:
+            return None
+        assert result.status_code == 202, result.text
+        return started, failed
+
+    pair = wait_until(fail_page, timeout_s=15, interval_s=0.05)
+    assert pair is not None, cluster.debug_logs()
+    started, failed = pair
+    cluster.metadata_procs[worker].kill()
+    cluster.metadata_procs[worker].wait(timeout=10)
+    successor = cluster.wait_for_metadata_work_owner()
+    assert successor != worker
+    cluster.restart_crashed_node(metadata=True, index=worker)
+
+    def paused():
+        status = _constraint_status(api, "retry_retirement") or {}
+        return (status.get("retirement") or {}).get("failure") == "TransactionTooLarge"
+
+    assert wait_until(paused, timeout_s=30)
+    # Replay the old gateway's unversioned clear against the exact failed job.
+    rejected = replace(cluster.wait_for_metadata_work_owner(), failed, started)
+    assert rejected.status_code == 400, rejected.text
+    assert rejected.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
+    assert paused()
+    response = api._request("POST", f"{path}/constraints/retry", {"schema_version": 0})
+    assert response.status_code == 202, response.text
+    stale = replace(cluster.wait_for_metadata_work_owner(), started, failed)
+    assert stale.status_code == 409, stale.text
+
+    def finished():
+        status = _constraint_status(api, "retry_retirement") or {}
+        return (
+            status.get("schema_version") == 1
+            and status.get("state") == "enforced"
+            and status.get("retirement") is None
+        )
+
+    assert wait_until(finished, timeout_s=60), cluster.debug_logs()[-5000:]
+    assert read_committed_document(api, f"{path}/documents/row") == {"id": 1}
 
 
 def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):

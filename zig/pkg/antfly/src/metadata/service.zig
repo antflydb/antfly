@@ -5319,7 +5319,10 @@ fn prepareCoordinatedDecoderAdmission(service: anytype, commands: []const metada
 fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []const metadata_storage.TransitionCommand, request: api_operation.RequestContext) !CoordinatedDecoderAdmission {
     // Reject malformed requirement facts before acquiring the runtime/apply
     // lock. Keep payload scanning out of final append's cheap group-ID checks.
-    for (commands) |command| try metadata_storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
+    for (commands) |command| {
+        try metadata_storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
+        try metadata_storage.raft_apply_store.validateRetirementProposal(service.alloc, command);
+    }
     if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
         for (commands) |command| try preflightRowPolicyTopologyCommand(service, command);
     }
@@ -16200,6 +16203,31 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     var vector_storage = plain;
     vector_storage.storage.dense_embeddings = .vector_store;
     const legacy: metadata_storage.TransitionCommand = .{ .upsert_table = plain };
+    {
+        const retirement = @import("relational_retirement.zig");
+        const version = metadata_topology_protocol.relational_retirement_retry_version;
+        var service: Fake = .{ .member_versions = &.{ version, version, version } };
+        var job: retirement.Job = .{
+            .id = @splat(1),
+            .source_schema_digest = retirement.digest("{}"),
+            .target_schema_digest = @splat(2),
+            .generation_set = @splat(3),
+            .generations = &.{@splat(4)},
+            .target_schema_json = "{}",
+            .owners = &.{.{ .group_id = 1, .range_id = 1, .start = "", .end = "" }},
+        };
+        var active = plain;
+        active.relational_retirement_json = try std.json.Stringify.valueAlloc(service.alloc, job, .{});
+        defer service.alloc.free(active.relational_retirement_json);
+        job.failure = "TransactionTooLarge";
+        var failed = plain;
+        failed.relational_retirement_json = try std.json.Stringify.valueAlloc(service.alloc, job, .{});
+        defer service.alloc.free(failed.relational_retirement_json);
+        const clear: metadata_storage.TransitionCommand = .{ .compare_and_replace_table = .{ .expected = failed, .replacement = active } };
+        try std.testing.expectError(error.InvalidTableDefinitionReplacement, service.propose(&.{ legacy, clear }));
+        try std.testing.expectEqual(0, service.appended);
+        try std.testing.expectEqual(0, service.probes);
+    }
     const commands = [_]metadata_storage.TransitionCommand{
         .{ .apply_system_catalog = "{\"mutation\":{\"action\":\"create\",\"kind\":\"table\",\"name\":\"native_owned\",\"native_service\":\"memory\"}}" },
         .{ .apply_resolver_authority = "{}" },

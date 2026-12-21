@@ -567,6 +567,7 @@ fn AdapterFor(comptime Group: type) type {
                 try self.request.ensureActive();
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 try storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
+                try storage.raft_apply_store.validateRetirementProposal(self.group.peer.alloc, command);
                 const required = if (command == .apply_native_return_cutover or command == .publish_quepaxa_split)
                     topology_protocol.lake_index_catalog_version
                 else

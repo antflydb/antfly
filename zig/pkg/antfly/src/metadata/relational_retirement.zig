@@ -100,7 +100,23 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Job) 
     return result;
 }
 
+/// Reject a stale retry before it can consume a proposal slot. Job creation
+/// and removal have their own checks in the applying catalog transaction.
+pub fn validateProposal(alloc: std.mem.Allocator, before: topology.TableRecord, after: topology.TableRecord) !void {
+    if (before.relational_retirement_json.len == 0 or after.relational_retirement_json.len == 0 or
+        std.mem.eql(u8, before.relational_retirement_json, after.relational_retirement_json)) return;
+    if (!try transitionAllowed(alloc, before, after)) return error.InvalidTableDefinitionReplacement;
+}
+
 pub fn transitionAllowed(alloc: std.mem.Allocator, before: topology.TableRecord, after: topology.TableRecord) !bool {
+    return transitionAllowedForApply(alloc, before, after, .current);
+}
+
+pub const RetryFormat = enum { historical, current };
+
+/// Replay depends on the protocol activation in this transaction, never on
+/// which binary happens to be applying the log or which voters are online.
+pub fn transitionAllowedForApply(alloc: std.mem.Allocator, before: topology.TableRecord, after: topology.TableRecord, format: RetryFormat) !bool {
     if (std.mem.eql(u8, before.relational_retirement_json, after.relational_retirement_json)) {
         return before.relational_retirement_json.len == 0 or
             (std.mem.eql(u8, before.schema_json, after.schema_json) and std.mem.eql(u8, before.read_schema_json, after.read_schema_json));
@@ -124,7 +140,7 @@ pub fn transitionAllowed(alloc: std.mem.Allocator, before: topology.TableRecord,
     const retry = old.value.failure.len != 0 and next.value.failure.len == 0;
     if (retry) {
         // Replay pre-generation commands only for an unversioned job.
-        if (next.value.retry_generation != 0 or old.value.retry_generation != 0) {
+        if (format == .current or next.value.retry_generation != 0 or old.value.retry_generation != 0) {
             const successor = std.math.add(u64, old.value.retry_generation, 1) catch return false;
             if (next.value.retry_generation != successor) return false;
             next.value.retry_generation = old.value.retry_generation;
@@ -249,6 +265,10 @@ test "distributed txn retirement barrier cursor is monotonic and preserved by fa
     before = after;
     const failed = before;
     job.failure = "";
+    after.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+    try std.testing.expect(try transitionAllowedForApply(alloc, failed, after, .historical));
+    try std.testing.expectError(error.InvalidTableDefinitionReplacement, validateProposal(alloc, failed, after));
+    try std.testing.expect(!try transitionAllowed(alloc, failed, after));
     job.retry_generation = 2;
     after.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
     try std.testing.expect(!try transitionAllowed(alloc, before, after));

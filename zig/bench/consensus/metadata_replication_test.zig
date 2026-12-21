@@ -1140,12 +1140,29 @@ test "QuePaxa HTTP retirement retry fences delayed failures and requires every d
     var resumed = started;
     resumed.relational_retirement_json = try std.json.Stringify.valueAlloc(tmp, job, .{});
     const before = try mounted.readCut();
+    // A pre-upgrade gateway can still send the old failure-clear payload.
+    // Reject it before append even when the new decoder cannot activate yet.
+    try std.testing.expectError(error.InvalidTableDefinitionReplacement, replace(admin.ptr, .{}, failed, started));
+    try std.testing.expectError(error.InvalidTableDefinitionReplacement, mounted.proposeAfter(before, 46, .{ .compare_and_replace_table = .{ .expected = failed, .replacement = started } }));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, replace(admin.ptr, .{}, failed, resumed));
     try std.testing.expectEqualDeep(before, try mounted.readCut());
     Set.decoder(&cluster.peers[2], version);
     _ = try replace(admin.ptr, .{}, failed, resumed);
     try std.testing.expectEqualDeep(mounted.topologyActivation(version), (try store.topologyActivation(group)).?);
     const after = try mounted.readCut();
+    const restored_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/retirement-recovery", .{cluster.dir.sub_path});
+    {
+        const image = try store.snapshotBuilder().buildSnapshot(tmp, group);
+        var restored = try MetadataStore.init(a, .{ .root_dir = restored_path });
+        defer restored.deinit();
+        try std.testing.expect(try restored.snapshotBuilder().installSnapshot(tmp, group, after.index, image));
+    }
+    {
+        var reopened = try MetadataStore.init(a, .{ .root_dir = restored_path });
+        defer reopened.deinit();
+        try std.testing.expectEqualDeep(mounted.topologyActivation(version), (try reopened.topologyActivation(group)).?);
+        try std.testing.expectEqualStrings(resumed.relational_retirement_json, (try reopened.getTable(tmp, group, table.table_id)).?.relational_retirement_json);
+    }
     try std.testing.expectError(error.TableGenerationChanged, replace(admin.ptr, .{}, started, failed));
     try std.testing.expectEqualDeep(after, try mounted.readCut());
     // Even a delayed command that passed preflight before the retry must
