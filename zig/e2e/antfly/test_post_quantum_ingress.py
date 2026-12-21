@@ -185,6 +185,37 @@ def _tls_certificate(
     return ca_cert, cert, pem
 
 
+def _go_tls_probe(port, ca_cert, group, certificate_key, accepted):
+    if probe := os.environ.get("ANTFLY_GO_TLS_PROBE"):
+        result = subprocess.run(
+            [
+                probe,
+                "-test.v",
+                "-test.run=^TestGoHybridIngress$",
+                "--",
+                "hybrid-ingress",
+                str(port),
+                str(ca_cert),
+                group,
+                certificate_key,
+                "allow" if accepted else "deny",
+            ],
+            env={
+                **os.environ,
+                "GODEBUG": "tlsauth=pq" if certificate_key == "ML-DSA-87" else "",
+            },
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 0, result.stderr + result.stdout
+        # Go versions without the ML-DSA tests otherwise exit
+        # successfully after selecting zero tests.
+        assert (
+            f"verified Go SDK hybrid ingress {group} {certificate_key}" in result.stdout
+        ), result.stdout + result.stderr
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     ("group", "certificate_key"),
@@ -268,6 +299,8 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                 if pq_certificate:
                     assert "Signature type: mldsa87" in response.stderr
                 assert response.stdout.startswith(("HTTP/1.1 200 ", "HTTP/1.1 401 "))
+
+                _go_tls_probe(http, ca_cert, group, certificate_key, True)
 
                 if group == "SecP384r1MLKEM1024":
                     cli_env = {
@@ -1664,6 +1697,13 @@ def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
             log.read_text(),
         )
         assert ("4242" in result.stdout) == accepted
+    _go_tls_probe(
+        urlparse(client["ANTFLY_URL"]).port,
+        ca,
+        "SecP384r1MLKEM1024",
+        "ML-DSA-87",
+        accepted,
+    )
     if accepted:
         _require_relay_sessions(log, start, accepted=True)
 

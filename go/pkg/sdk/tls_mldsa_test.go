@@ -26,17 +26,22 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
+	"flag"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/antflydb/antfly/go/pkg/sdk"
 	"github.com/antflydb/antfly/go/pkg/sdk/admin"
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -210,4 +215,57 @@ func tlsTestServerIdentity(t *testing.T, issuer, leaf crypto.Signer) (tls.Certif
 	der, err := x509.CreateCertificate(rand.Reader, server, root, leaf.Public(), issuer)
 	require.NoError(t, err)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: leaf}, root
+}
+
+// TestGoHybridIngress connects only to the local HAProxy fixture. Never
+// inherit application credentials or follow a redirect from the test server.
+func TestGoHybridIngress(t *testing.T) {
+	args := flag.Args()
+	if len(args) == 0 || args[0] != "hybrid-ingress" {
+		t.Skip("requires the loopback HAProxy fixture")
+	}
+	require.Len(t, args, 6)
+	require.Contains(t, []string{"allow", "deny"}, args[5])
+	port, err := strconv.ParseUint(args[1], 10, 16)
+	require.NoError(t, err)
+	require.NotZero(t, port)
+	origin := "https://localhost:" + strconv.FormatUint(port, 10)
+	pem, err := os.ReadFile(args[2])
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(pem))
+	group := map[string]tls.CurveID{"X25519MLKEM768": tls.X25519MLKEM768, "SecP384r1MLKEM1024": tls.SecP384r1MLKEM1024}[args[3]]
+	require.NotZero(t, group)
+	require.Contains(t, []string{"rsa:2048", "ML-DSA-87"}, args[4])
+	for _, strict := range []bool{false, true} {
+		factory := sdk.NewHybridTLSHTTPClient
+		if strict {
+			factory = sdk.NewMLKEM1024MLDSA87TLSHTTPClient
+		}
+		h := factory(roots)
+		defer h.CloseIdleConnections()
+		h.Timeout = 5 * time.Second
+		h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		c, err := oapi.NewClient(origin, oapi.WithHTTPClient(h))
+		require.NoError(t, err)
+		resp, err := c.GetStatus(t.Context())
+		if args[5] == "deny" || (strict && (group != tls.SecP384r1MLKEM1024 || args[4] != "ML-DSA-87")) {
+			require.Error(t, err)
+			var networkError net.Error
+			if errors.As(err, &networkError) {
+				require.False(t, networkError.Timeout())
+			}
+			require.Nil(t, resp)
+			continue
+		}
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Contains(t, []int{http.StatusOK, http.StatusUnauthorized}, resp.StatusCode)
+		require.NotNil(t, resp.TLS)
+		require.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
+		require.Equal(t, group, resp.TLS.CurveID)
+		require.Equal(t, uint16(tls.TLS_AES_256_GCM_SHA384), resp.TLS.CipherSuite)
+		require.NotEmpty(t, resp.TLS.VerifiedChains)
+	}
+	t.Log("verified Go SDK hybrid ingress", args[3], args[4])
 }

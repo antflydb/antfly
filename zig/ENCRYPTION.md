@@ -3978,6 +3978,27 @@ receives no HTTP request. Run these checks from `go/pkg/sdk` with
 The deployed probe still needs two trusted origins and an isolated fixture.
 [Deployment procedure](../docs/reference/auth.md#checking-deployed-search-endpoints)
 
+To include the generated Go status client in the local HTTP and PostgreSQL
+proxy and two-hop relay drills, build the Go probe and supply its path.
+The ML-DSA cases set `GODEBUG=tlsauth=pq` only for the probe process.
+Run from the repository root with the proxy and PostgreSQL tools above.
+
+```sh
+(cd go/pkg/sdk && GOWORK=off GOTOOLCHAIN=go1.27.5 go test -c -o ../../../zig/zig-out/bin/tls-ingress.test .)
+ANTFLY_GO_TLS_PROBE="$PWD/zig/zig-out/bin/tls-ingress.test" \
+ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" \
+zig/e2e/antfly/.venv/bin/python -m pytest -q \
+  zig/e2e/antfly/test_post_quantum_ingress.py::test_hybrid_tls_proxy_for_http_and_pgwire \
+  zig/e2e/antfly/test_post_quantum_ingress.py::test_strict_tls_relay_verifies_both_http_and_pgwire_hops
+```
+
+The three ingress profiles and two-hop relay passed locally with Go 1.27.5,
+HAProxy 3.5.0 linked to OpenSSL 4.1.0, the OpenSSL 3.5.9 command, and
+Antfly package `5b123026b9b2`. The probe checks the negotiated group,
+TLS version, cipher and verified chain. Strict clients also require
+ML-DSA-87. The relay test checks fresh connections during issuer overlap
+and after withdrawal while an existing PostgreSQL session stays open.
+
 Hybrid key establishment protects session confidentiality. For
 post-quantum server authentication, supply a PEM with an ML-DSA-87 leaf
 key and a chain issued and trusted under your post-quantum PKI. Use a
