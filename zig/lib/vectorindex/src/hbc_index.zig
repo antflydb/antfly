@@ -9417,7 +9417,17 @@ pub fn splitInternalWithOptions(
         .data = vec_data,
     };
 
-    var split = try self.splitVectorSet(&vector_set, node.children);
+    if (node.children.len < 2) return error.TooFewVectors;
+    // Opposing unit vectors can cancel exactly in a replay leaf or a
+    // higher directory. A zero centroid ties all cosine scores. Keep it
+    // neutral during partitioning without admitting zero source vectors.
+    if (self.config.metric == .cosine) {
+        for (0..count) |i| {
+            const n = vec.norm(vector_set.atConst(i));
+            if (n != 0 and (!std.math.isFinite(n) or @abs(n - 1.0) > 1e-3)) return error.NonUnitVector;
+        }
+    }
+    var split = try partitionVectorSet(self, &vector_set, node.children);
     defer {
         if (split.c1.len > 0) self.alloc.free(split.c1);
         if (split.g1.len > 0) self.alloc.free(split.g1);
@@ -12938,6 +12948,10 @@ pub fn splitVectorSet(
 ) !SplitResult {
     if (ids.len < 2) return error.TooFewVectors;
     if (self.config.metric == .cosine) try vec.validateUnitVectorSet(vectors);
+    return partitionVectorSet(self, vectors, ids);
+}
+
+fn partitionVectorSet(self: anytype, vectors: *const vec.Set, ids: []const u64) !SplitResult {
     return switch (self.config.split_algo) {
         .kmeans => splitVectorSetKmeans(self, vectors, ids),
         .hilbert => splitVectorSetHilbert(self, vectors, ids),
