@@ -881,7 +881,7 @@ const WriterLease = struct {
         const separate = store.projection_gate != null and store.write_serialization == .gate and
             store.write_serialization.gate == gate;
         var held = WriterLease{
-            .projection = if (separate and options.write_domain != .ordered_metadata) store.projection_gate else null,
+            .projection = if (separate and options.write_domain != .primary) store.projection_gate else null,
             .primary = if (separate and options.write_domain == .projection) null else gate,
         };
         if (held.projection) |mutex| try lock(mutex, options.try_write_gate);

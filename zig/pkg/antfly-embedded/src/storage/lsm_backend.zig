@@ -11379,7 +11379,7 @@ fn implementationTests() type {
             defer backend.close();
             var bound = try backend.runtimeStore(a, .{ .name = "docs" });
             defer bound.deinit();
-            const opts = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+            const opts = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true };
             const payload = @as([128 * 1024]u8, @splat(7));
             var first = try bound.beginBatchWithOptions(opts);
             try first.put("seed", &payload);
@@ -11568,7 +11568,7 @@ fn implementationTests() type {
             defer backend.close();
             var bound = try backend.runtimeStore(std.testing.allocator, .{ .name = "docs" });
             defer bound.deinit();
-            const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+            const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true };
             var first = try bound.beginBatchWithOptions(options);
             try first.put("key", "old");
             try first.commit();
@@ -11620,7 +11620,7 @@ fn implementationTests() type {
                 defer backend.options.maintenance_waker = null;
                 var bound = try backend.runtimeStore(std.testing.allocator, .{ .name = "docs" });
                 defer bound.deinit();
-                const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+                const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true };
                 var first = try bound.beginBatchWithOptions(options);
                 try first.put("key", "first");
                 try first.commit();
@@ -14501,7 +14501,7 @@ fn implementationTests() type {
             defer backend.close();
             var bound = try backend.runtimeStore(alloc, .{ .name = "docs" });
             defer bound.deinit();
-            const close_options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+            const close_options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true };
             {
                 // Simulate an admitted WAL writer that released mu for pressure.
                 backend.enterOrdinaryCommit();
@@ -14526,6 +14526,24 @@ fn implementationTests() type {
                 try std.testing.expect(backend.tryReserveMetadata());
                 backend.releaseMetadata();
             }
+            {
+                // Intent staging claims only its own conflict domain. A
+                // concurrent publication must reject the commit before WAL
+                // without leaking the reservation on abort.
+                const intent_options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .primary };
+                var intent = try bound.beginBatchWithOptions(intent_options);
+                defer intent.abort();
+                try intent.put("unpublished", "value");
+                try std.testing.expect(backend.tryReserveMetadata());
+                backend.releaseMetadata();
+                backend.enterOrdinaryCommit();
+                defer backend.leaveOrdinaryCommit();
+                const attempts = backend.write_publication_attempts;
+                try std.testing.expectError(error.WriterLocked, intent.commit());
+                try std.testing.expectEqual(attempts, backend.write_publication_attempts);
+            }
+            try std.testing.expect(backend.tryReserveMetadata());
+            backend.releaseMetadata();
             const options = backend_types.BatchOptions{ .try_write_gate = true };
             {
                 try std.testing.expect(backend.mu.tryLock());
@@ -25019,7 +25037,7 @@ fn implementationTests() type {
             defer backend.options.maintenance_waker = null;
             var bound = try backend.runtimeStore(a, .{ .name = "docs" });
             defer bound.deinit();
-            const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+            const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .primary, .reserve_publication_at_open = true };
             var first = try bound.beginBatchWithOptions(options);
             try first.put("a", "value");
             try first.commit();

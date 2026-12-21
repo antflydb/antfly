@@ -531,7 +531,9 @@ def statement_phase_bins(lines):
     pending = {}
     bins = {phase: Counter() for phase in starts}
     for line in lines:
-        match = pattern.search(line)
+        # Concurrent stderr writes can splice a nanosecond timestamp
+        # into a partial elapsed_ms field. Only accept whole phase lines.
+        match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:
             continue
         ident, phase, shard, elapsed = match.groups()
@@ -563,10 +565,17 @@ def test_hourly_interleaved_phase_timings():
             event(3, "pinned", 11),
             event(1, "release", 22),
             event(1, "released", 23),
+            event(4, "scan", 0),
+            "info: antfly_stall_phase at_ns=" + event(4, "scanned", 790553700902000),
+            event(5, "scan", 0),
+            event(5, "scanned", 7) + "info: interrupted",
+            event(6, "scan", 0),
+            event(6, "scanned", 12) + "\n",
         ]
     )
     assert bins["acquire"] == {7: 1, 18: 1}
     assert bins["release"] == {1: 1}
+    assert bins["scan"] == {12: 1}
 
 
 def test_hourly_latency_bins():

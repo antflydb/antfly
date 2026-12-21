@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 939 returned 2,820 exact histograms across 600 rotations. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Run 939 had zero public failures, internal timeouts or uncertain outcomes. | Recheck failover and activation. |
-| Bounded readers with writer progress | All 624 decisions retired. Up to 10 commits finished during a scan in 939. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Raft run 968 returned 2,608 exact reads across 600 rotations. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | Raft run 968 had zero public failures, internal timeouts or uncertain outcomes. | Recheck failover and activation. |
+| Bounded readers with writer progress | All 624 decisions retired. Up to 11 commits finished during a scan in 968. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Independent Raft progress.** Hold one shard's native apply for
   ten seconds. Require other groups to tick, commit and serve ReadIndex.
@@ -460,8 +460,38 @@ Implementation and qualification are tracked separately.
   Require the worker to have applied the previous revision before
   inline publication. Run 961 passed 112 tests with no leaks, including
   the paused-worker case and both hourly counts after catch-up.
-- [ ] Measure delta use and exact fallback latency on the concurrent
-  hourly workload. Require exact buckets and no mixed batch versions.
+- [x] Builds 958 and 962 passed 137 steps each including 14 mounted
+  QuePaxa, eight ordered apply and 29 admission tests. Run 963 passed
+  all three participant loss and outstanding split cases.
+- [x] Trace 964 measured ten delta exports. All 2,607 ordinary reads
+  used the materialized route. The 100 forced scans overlapped up to
+  13 commits. All buckets and batch versions matched. All 624 decisions
+  retired. Forced p99 was 14,018 ms and materialized p99 was 1,630 ms
+  with full write tracing on. This run failed the internal deadline gate.
+- [x] Trace 964 had three internal read deadlines and two uncertain
+  outcomes on one owner. At index 210, 23 attempts overlapped a
+  7.098 s projection lease. Run 965 reproduced prepare rejection with
+  a parked projection. Run 966 passed all eight ordered apply and 656
+  LSM tests (24 skipped) plus the FD check with independent preparation.
+  Plain intents take the primary domain and reserve publication only at
+  commit. A mixed batch still claims both domains. Contention before
+  publication leaves no WAL attempt and abort releases the writer.
+- [x] Build 967 passed 137 steps. Run 968 repeated 964 with unchanged
+  deadlines and tracing on a local Raft cluster. Four readers observed
+  2,608 exact results across 600 replacements on 16 shards and 120,000
+  rows. No internal waits, uncertain outcomes or public failures occurred.
+  All 624 decisions retired. Up to 11 commits completed during one scan.
+  Peak combined RSS was 1,184,688 KiB and disk use was 470,788 KiB.
+  Materialized p99 was 1,655 ms across 2,510 queries and forced scan
+  p99 was 15,281 ms across 98 queries. Batch p99 was 1,745 ms.
+  Ignore the malformed scan phase maximum. Run 970 passed 14 harness
+  checks after rejecting interleaved trace fragments. HTTP timings and
+  internal wait counts use independent measurements.
+- [x] Run 969 passed the three participant replacement and outstanding
+  split tests. Run 971 explicitly enabled the parked worker test skipped
+  by 970. The sibling completed a write and read during the pause.
+- [ ] Exercise forced scans under sustained pressure and compare equivalent
+  runs without verbose tracing. Retain the internal deadline gate.
 - [ ] Reserve local headroom before WAL admission. Eliminate foreground
   flush and compaction loops for worker-backed stores. Keep synchronous
   durability for stores without a background owner.

@@ -4825,14 +4825,14 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         }
 
         pub fn openWithOptions(backend: *BackendType, namespace: backend_types.Namespace, options: backend_types.BatchOptions) !@This() {
-            if (options.write_domain == .ordered_metadata) {
+            if (options.reservesAtOpen()) {
                 if (!@hasDecl(BackendType, "tryReserveMetadata")) return error.Unsupported;
                 if (!backend.tryReserveMetadata()) {
                     @import("../db/write_stall_trace.zig").deferred("lsm_publication", @intFromPtr(backend), 0);
                     return error.WriterLocked;
                 }
             }
-            errdefer if (@hasDecl(BackendType, "releaseMetadata") and options.write_domain == .ordered_metadata) backend.releaseMetadata();
+            errdefer if (@hasDecl(BackendType, "releaseMetadata") and options.reservesAtOpen()) backend.releaseMetadata();
             const locked = try lockForBatchOpen(BackendType, backend, options);
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
@@ -4853,7 +4853,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         pub fn abort(self: *@This()) void {
             if (self.closed) return;
             const backend = self.backend;
-            const close = self.batch_options.write_domain == .ordered_metadata;
+            const close = self.batch_options.reservesAtOpen();
             defer if (@hasDecl(BackendType, "releaseMetadata") and close) backend.releaseMetadata();
             self.bulk_index.deinit(self.allocator);
             self.prefix_index.deinit(self.allocator);
@@ -4878,10 +4878,17 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
             if (self.closed) return error.TransactionClosed;
-            const close = self.batch_options.write_domain == .ordered_metadata;
-            if (@hasDecl(BackendType, "enterOrdinaryCommit") and !close) self.backend.enterOrdinaryCommit();
+            const primary = self.batch_options.write_domain == .primary;
+            const early = self.batch_options.reservesAtOpen();
+            if (primary and !early) {
+                if (!@hasDecl(BackendType, "tryReserveMetadata")) return error.Unsupported;
+                if (!self.backend.tryReserveMetadata()) return error.WriterLocked;
+            }
+            if (@hasDecl(BackendType, "enterOrdinaryCommit") and !primary) self.backend.enterOrdinaryCommit();
             defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) {
-                if (!close) self.backend.leaveOrdinaryCommit() else if (self.closed) self.backend.releaseMetadata();
+                // An early lease belongs to the batch until commit or abort.
+                // A late lease belongs only to this publication attempt.
+                if (!primary) self.backend.leaveOrdinaryCommit() else if (!early or self.closed) self.backend.releaseMetadata();
             };
             var maybe_applied = false;
             self.commitTracked(&maybe_applied) catch |err| {

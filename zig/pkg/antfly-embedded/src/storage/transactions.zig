@@ -2623,6 +2623,12 @@ pub const TxnManager = struct {
 
         const changes_sources = intents.len != 0 or extra_batch.graph_sources.len != 0 or extra_batch.prepared_enrichments_json != null;
         const ticket = try self.applyBatchStaged(writes.items, extra_batch.deletes, null, .{
+            // A plain prepare writes intents, locks, and transaction evidence.
+            // Only resolution installs the user rows. Arbitrary extra writes
+            // and publication hooks still require the full conflict set.
+            .primary_only = timeline_effect != null and extra_batch.writes.len == 0 and extra_batch.deletes.len == 0 and
+                extra_batch.replication_prepare == null and extra_batch.publication_capture == null and
+                extra_batch.publication_prepare_sink == null and extra_batch.dag_prepare == null and extra_batch.dag_source == null,
             .previous = if (previous_admission) |old| old.reservation() else 0,
             .next = admission.reservation(),
             .timeline_id = txn_id,
@@ -6205,6 +6211,7 @@ pub const TxnManager = struct {
 
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
+        primary_only: bool = false,
         timeline_id: ?TxnId = null,
         timeline: ?TimelineEffect = null,
         dag_batch: ?DagBatch = null,
@@ -6300,7 +6307,8 @@ pub const TxnManager = struct {
             .normal => try self.store.beginBatch(),
             .ordered, .ordered_metadata => self.store.beginBatchWithOptions(.{
                 .try_write_gate = true,
-                .write_domain = if (writer_admission == .ordered_metadata) .ordered_metadata else .general,
+                .write_domain = if (writer_admission == .ordered_metadata or (reservation != null and reservation.?.primary_only)) .primary else .general,
+                .reserve_publication_at_open = writer_admission == .ordered_metadata,
             }) catch |err| switch (err) {
                 error.WriterLocked => return error.RaftApplyWriterUnavailable,
                 else => return err,
@@ -10349,7 +10357,21 @@ test "docstore statement timeline reserves and resolves with real transaction in
         try std.testing.expectError(error.StaleTimelineAssignment, mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare));
         try std.testing.expect(!try mgr.hasIntents(id));
         prepare.timeline_vote.?.assignment.proposed = T.tick(3);
-        try mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare);
+        {
+            // A paused projection must not prevent the transaction from
+            // durably voting. A mixed operation must still conflict.
+            var background = try store.beginWriteBatchWithOptions(.{ .write_domain = .projection });
+            defer background.abort();
+            try background.put("private-staging", "pending");
+            var mixed = prepare;
+            mixed.writes = &.{.{ .key = "extension", .value = "unknown" }};
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, mgr.writeIntentsExtraBatch(id, &writes, &.{}, mixed));
+            try mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare);
+            var check = try store.beginReadTxn();
+            defer check.abort();
+            try std.testing.expectError(error.NotFound, check.get("private-staging"));
+            try std.testing.expectError(error.NotFound, check.get("extension"));
+        }
         try std.testing.expect(try mgr.hasIntents(id));
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
