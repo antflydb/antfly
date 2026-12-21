@@ -107916,7 +107916,8 @@ test "db directory primary WAL protects document and relational values across re
                 const raw = try backend.storage.?.readFileAlloc(a, path, 16 << 20);
                 defer a.free(raw);
                 try std.testing.expect(raw.len > 60);
-                try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, raw[4..6], .little));
+                const wal_cipher = @import("../lsm_backend/wal_cipher.zig");
+                try std.testing.expectEqual(@backingInt(wal_cipher.Suite.aes256_gcm), std.mem.readInt(u16, raw[4..6], .little));
                 try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
                 try std.testing.expect(std.mem.indexOf(u8, raw, "wal-secret-row") == null);
                 _ = try db.snapshotNative("wal-cut");
@@ -107932,7 +107933,8 @@ test "db directory primary WAL protects document and relational values across re
             defer a.free(inventory);
             var decoded_inventory = try native_backup.parseManifestBytes(a, inventory);
             defer decoded_inventory.deinit();
-            try std.testing.expectEqual(@as(u32, if (protect_runs) 4 else 2), decoded_inventory.value().primary.artifact_version);
+            const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+            try std.testing.expectEqual(if (protect_runs) checkpoint.directory_aes_version else checkpoint.version(checkpoint.magic), decoded_inventory.value().primary.artifact_version);
             if (protect_runs) {
                 var files: usize = 0;
                 for (decoded_inventory.value().artifacts) |artifact| {
