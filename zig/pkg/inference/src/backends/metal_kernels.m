@@ -1901,6 +1901,10 @@ typedef struct antfly_metal_decode_runtime {
     // must require provenance of an actual safe compilation, not its name.
     BOOL precise_library_safe;
     ANTFLY_METAL_PIPELINE_GROUP_0(ANTFLY_METAL_DECLARE_PIPELINE)
+    // Precompiled in the shared library for every model; see
+    // antfly_metal_buffer_copy16_on_frame.
+    id<MTLComputePipelineState> buffer_copy16_pipeline;
+    uint64_t buffer_copy16_dispatches;
     id<MTLComputePipelineState> lightonocr3_copy_pipeline;
     uint64_t lightonocr3_copy_dispatches;
     id<MTLComputePipelineState> lightonocr3_recurrent_parallel_pipeline;
@@ -21492,6 +21496,101 @@ static NSString *antfly_metal_shader_source(void) {
            "    scores[p.batch * p.groups * cpg * cpg + gid] = sum;\n"
            "}\n"
            // tile-codegen:end elementwise.direct.11 family
+           // tile-codegen:begin elementwise.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct SoftcappedNllParams {\n"
+           "    uint rows, width;\n"
+           "    float cap;\n"
+           "};\n"
+           "\n"
+           "// A threadgroup owns one supervised vocabulary row. Store tanh once so\n"
+           "// the stable log-sum-exp and its adjoint use the same softcap rounding.\n"
+           "kernel void antfly_softcapped_sparse_nll_vjp_f32(\n"
+           "    device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]],\n"
+           "    device float *gradient [[buffer(2)]], device float *loss [[buffer(3)]],\n"
+           "    constant SoftcappedNllParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],\n"
+           "    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\n"
+           "    uint warp [[simdgroup_index_in_threadgroup]]\n"
+           ") {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    threadgroup float partials[8];\n"
+           "    threadgroup uint maxima[8];\n"
+           "    threadgroup float stripes[64];\n"
+           "    const ulong start = ulong(row) * p.width;\n"
+           "    float high = -INFINITY;\n"
+           "    for (uint i = tid; i < p.width; i += 256u) {\n"
+           "        float t = precise::tanh(precise::divide(logits[start + i], p.cap));\n"
+           "        gradient[start + i] = t;\n"
+           "        high = max(high, p.cap * t);\n"
+           "    }\n"
+           "    high = simd_max(high);\n"
+           "    if (!lane) partials[warp] = high;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    high = simd_max(lane < 8 ? partials[lane] : -INFINITY);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"
+           "    float sum = 0;\n"
+           "    if (p.width == 200058u) {\n"
+           "        // The Inkling vocabulary reduction uses 1024-class tiles. Each lane\n"
+           "        // accumulates four independent columns before their horizontal sum.\n"
+           "        // Preserve both reduction trees when the largest probability is near 1.\n"
+           "        for (uint stripe = warp; stripe < 64u; stripe += 8u) {\n"
+           "            float mass = 0;\n"
+           "            for (uint base = stripe * 1024u; base < p.width; base += 64u * 1024u) {\n"
+           "                float4 columns = 0;\n"
+           "                const uint end = min(base + 1024u, p.width);\n"
+           "                uint group = base;\n"
+           "                for (; group + 128u <= end; group += 128u) {\n"
+           "                    const uint first = group + 4u * lane;\n"
+           "                    for (uint col = 0; col < 4u; ++col) {\n"
+           "                        const float shifted = p.cap * gradient[start + first + col] - high;\n"
+           "                        columns[col] += precise::exp(shifted);\n"
+           "                    }\n"
+           "                }\n"
+           "                // An incomplete vector group feeds scalar columns into the\n"
+           "                // first accumulator before the four per-lane sums are joined.\n"
+           "                for (uint i = group + lane; i < end; i += 32u)\n"
+           "                    columns.x += precise::exp(p.cap * gradient[start + i] - high);\n"
+           "                float tile = ((columns.x + columns.y) + columns.z) + columns.w;\n"
+           "                for (uint shift = 16u; shift; shift >>= 1u) tile += simd_shuffle_down(tile, shift);\n"
+           "                mass += tile;\n"
+           "            }\n"
+           "            if (!lane) stripes[stripe] = mass;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        float total = stripes[lane] + stripes[lane + 32u];\n"
+           "        for (uint shift = 16u; shift; shift >>= 1u) total += simd_shuffle_down(total, shift);\n"
+           "        sum = simd_broadcast_first(total);\n"
+           "    } else {\n"
+           "        // Accumulate the smaller masses before adding the maximal term(s).\n"
+           "        // Adding them directly to 1 loses the gradient of a near-certain target.\n"
+           "        uint count = 0;\n"
+           "        for (uint i = tid; i < p.width; i += 256u) {\n"
+           "            const float shifted = p.cap * gradient[start + i] - high;\n"
+           "            if (shifted == 0.0f) ++count;\n"
+           "            else sum += precise::exp(shifted);\n"
+           "        }\n"
+           "        sum = simd_sum(sum);\n"
+           "        count = simd_sum(count);\n"
+           "        if (!lane) {\n"
+           "            partials[warp] = sum;\n"
+           "            maxima[warp] = count;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"
+           "        sum = simd_sum(lane < 8 ? partials[lane] : 0.0f) + float(simd_sum(lane < 8 ? maxima[lane] : 0u));\n"
+           "    }\n"
+           "    const float log_sum = precise::log(sum);\n"
+           "    const float seed = precise::divide(-1.0f, float(p.rows));\n"
+           "    const uint target = targets[row];\n"
+           "    if (!tid) loss[row] = target < p.width ? log_sum - (p.cap * gradient[start + target] - high) : NAN;\n"
+           "    threadgroup_barrier(mem_flags::mem_device);\n"
+           "    for (uint i = tid; i < p.width; i += 256u) {\n"
+           "        const float t = gradient[start + i];\n"
+           "        const float log_probability = (p.cap * t - high) - log_sum;\n"
+           "        const float upstream = (i == target ? seed : 0.0f) - precise::exp(log_probability) * seed;\n"
+           "        gradient[start + i] = precise::divide((upstream * p.cap) * (1.0f - t * t), p.cap);\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end elementwise.direct.16 family
            // tile-codegen:begin attention.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_florence_channel_apply_f32(device const float *qkv [[buffer(0)]], device const float *scores [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_florence_channel_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.seq_len * p.dim; uint cpg = p.channels_per_group; if (gid >= total || cpg == 0u) return;\n"
@@ -22117,102 +22216,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    const float bottom = values.z * (1.0f - wx) + values.w * wx;\n"
            "    output[gid] = input[gid] + (0.0f + (top * (1.0f - wy) + bottom * wy));\n"
            "}\n"
-           "\n"
            // tile-codegen:end elementwise.direct.14 family
            // tile-codegen:begin elementwise.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "struct SoftcappedNllParams {\n"
-           "    uint rows, width;\n"
-           "    float cap;\n"
-           "};\n"
-           "\n"
-           "// A threadgroup owns one supervised vocabulary row. Store tanh once so\n"
-           "// the stable log-sum-exp and its adjoint use the same softcap rounding.\n"
-           "kernel void antfly_softcapped_sparse_nll_vjp_f32(\n"
-           "    device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]],\n"
-           "    device float *gradient [[buffer(2)]], device float *loss [[buffer(3)]],\n"
-           "    constant SoftcappedNllParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],\n"
-           "    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\n"
-           "    uint warp [[simdgroup_index_in_threadgroup]]\n"
-           ") {\n"
-           "    #pragma clang fp contract(off)\n"
-           "    #pragma clang fp reassociate(off)\n"
-           "    threadgroup float partials[8];\n"
-           "    threadgroup uint maxima[8];\n"
-           "    threadgroup float stripes[64];\n"
-           "    const ulong start = ulong(row) * p.width;\n"
-           "    float high = -INFINITY;\n"
-           "    for (uint i = tid; i < p.width; i += 256u) {\n"
-           "        float t = precise::tanh(precise::divide(logits[start + i], p.cap));\n"
-           "        gradient[start + i] = t;\n"
-           "        high = max(high, p.cap * t);\n"
-           "    }\n"
-           "    high = simd_max(high);\n"
-           "    if (!lane) partials[warp] = high;\n"
-           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    high = simd_max(lane < 8 ? partials[lane] : -INFINITY);\n"
-           "    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"
-           "    float sum = 0;\n"
-           "    if (p.width == 200058u) {\n"
-           "        // The Inkling vocabulary reduction uses 1024-class tiles. Each lane\n"
-           "        // accumulates four independent columns before their horizontal sum.\n"
-           "        // Preserve both reduction trees when the largest probability is near 1.\n"
-           "        for (uint stripe = warp; stripe < 64u; stripe += 8u) {\n"
-           "            float mass = 0;\n"
-           "            for (uint base = stripe * 1024u; base < p.width; base += 64u * 1024u) {\n"
-           "                float4 columns = 0;\n"
-           "                const uint end = min(base + 1024u, p.width);\n"
-           "                uint group = base;\n"
-           "                for (; group + 128u <= end; group += 128u) {\n"
-           "                    const uint first = group + 4u * lane;\n"
-           "                    for (uint col = 0; col < 4u; ++col) {\n"
-           "                        const float shifted = p.cap * gradient[start + first + col] - high;\n"
-           "                        columns[col] += precise::exp(shifted);\n"
-           "                    }\n"
-           "                }\n"
-           "                // An incomplete vector group feeds scalar columns into the\n"
-           "                // first accumulator before the four per-lane sums are joined.\n"
-           "                for (uint i = group + lane; i < end; i += 32u)\n"
-           "                    columns.x += precise::exp(p.cap * gradient[start + i] - high);\n"
-           "                float tile = ((columns.x + columns.y) + columns.z) + columns.w;\n"
-           "                for (uint shift = 16u; shift; shift >>= 1u) tile += simd_shuffle_down(tile, shift);\n"
-           "                mass += tile;\n"
-           "            }\n"
-           "            if (!lane) stripes[stripe] = mass;\n"
-           "        }\n"
-           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        float total = stripes[lane] + stripes[lane + 32u];\n"
-           "        for (uint shift = 16u; shift; shift >>= 1u) total += simd_shuffle_down(total, shift);\n"
-           "        sum = simd_broadcast_first(total);\n"
-           "    } else {\n"
-           "        // Accumulate the smaller masses before adding the maximal term(s).\n"
-           "        // Adding them directly to 1 loses the gradient of a near-certain target.\n"
-           "        uint count = 0;\n"
-           "        for (uint i = tid; i < p.width; i += 256u) {\n"
-           "            const float shifted = p.cap * gradient[start + i] - high;\n"
-           "            if (shifted == 0.0f) ++count;\n"
-           "            else sum += precise::exp(shifted);\n"
-           "        }\n"
-           "        sum = simd_sum(sum);\n"
-           "        count = simd_sum(count);\n"
-           "        if (!lane) {\n"
-           "            partials[warp] = sum;\n"
-           "            maxima[warp] = count;\n"
-           "        }\n"
-           "        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"
-           "        sum = simd_sum(lane < 8 ? partials[lane] : 0.0f) + float(simd_sum(lane < 8 ? maxima[lane] : 0u));\n"
-           "    }\n"
-           "    const float log_sum = precise::log(sum);\n"
-           "    const float seed = precise::divide(-1.0f, float(p.rows));\n"
-           "    const uint target = targets[row];\n"
-           "    if (!tid) loss[row] = target < p.width ? log_sum - (p.cap * gradient[start + target] - high) : NAN;\n"
-           "    threadgroup_barrier(mem_flags::mem_device);\n"
-           "    for (uint i = tid; i < p.width; i += 256u) {\n"
-           "        const float t = gradient[start + i];\n"
-           "        const float log_probability = (p.cap * t - high) - log_sum;\n"
-           "        const float upstream = (i == target ? seed : 0.0f) - precise::exp(log_probability) * seed;\n"
-           "        gradient[start + i] = precise::divide((upstream * p.cap) * (1.0f - t * t), p.cap);\n"
-           "    }\n"
+           "kernel void antfly_buffer_copy16(device const uint4 *src [[buffer(0)]], device uint4 *dst [[buffer(1)]], constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    if (gid < count) dst[gid] = src[gid];\n"
            "}\n"
+           "\n"
            // tile-codegen:end elementwise.direct.15 family
            // tile-codegen:begin sequence.training.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "struct TrainingShape {\n"
@@ -41190,6 +41199,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         *((float *)runtime->optional_dummy_buffer.contents) = 0.0f;
         antfly_metal_prepare_pipeline_catalog(device, library, precise_library, runtime->pipeline_quant_formats);
         antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_embed_absolute_position_pipeline, antfly_metal_index_head_rms_rope_pipeline - antfly_metal_index_embed_absolute_position_pipeline + 1u);
+        runtime->buffer_copy16_pipeline = antfly_metal_make_pipeline(device, library, @"antfly_buffer_copy16");
         runtime->glide_core_conv_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_conv");
         runtime->glide_core_prepare_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_prepare");
         runtime->glide_core_recurrent_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_glide_core_recurrent");
@@ -82881,6 +82891,47 @@ int antfly_metal_buffer_download(
     }
 }
 
+// A bit-preserving small device copy stays on the already-open tracked compute
+// encoder instead of forcing a blit transition. The copy executes as a later
+// dispatch in encoder order, so it still observes any write recorded earlier
+// in the same encoder. Standalone, large, unaligned, aliasing or
+// cross-device copies, and any copy with no open frame/compute scope, keep
+// the established blit route below. No persistent buffers or arithmetic
+// conversions; this is pure bytes. The pipeline is precompiled in the shared
+// library built for every model, so trying this path costs nothing beyond an
+// already-amortized pipeline lookup.
+static int antfly_metal_buffer_copy16_on_frame(antfly_metal_decode_runtime *runtime,
+    id<MTLBuffer> src, size_t src_offset, id<MTLBuffer> dst, size_t dst_offset, size_t length) {
+    if (runtime == NULL || !antfly_metal_should_coalesce_planned_compute_encoder(runtime) ||
+        antfly_metal_concurrent_planned_dispatch_enabled(runtime) ||
+        antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY")) ||
+        length > 65536 || length % 16 != 0 || src_offset % 16 != 0 || dst_offset % 16 != 0 ||
+        src.device != runtime->device || dst.device != runtime->device) return 0;
+    id<MTLComputePipelineState> pipeline = runtime->buffer_copy16_pipeline;
+    if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
+        pipeline.maxTotalThreadsPerThreadgroup < 128 ||
+        pipeline.staticThreadgroupMemoryLength > runtime->device.maxThreadgroupMemoryLength) return 0;
+    if (src == dst && src_offset < dst_offset + length && dst_offset < src_offset + length) return 0;
+    if (antfly_metal_decode_runtime_retain_frame_resource(runtime, src) ||
+        antfly_metal_decode_runtime_retain_frame_resource(runtime, dst)) return -7;
+    if (runtime->active_planned_compute_encoder == nil &&
+        antfly_metal_decode_runtime_begin_planned_compute_scope(runtime,
+            ANTFLY_METAL_COMPUTE_SOURCE_OTHER, runtime->active_compute_region)) return -7;
+    if (antfly_metal_decode_runtime_prepare_planned_compute_unary_accesses(runtime,
+        src, src_offset, length, dst, dst_offset, length, -7)) return -7;
+    id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+    const uint32_t count = (uint32_t)(length / 16);
+    antfly_metal_set_compute_pipeline(encoder, (pipeline));
+    [encoder setBuffer:src offset:src_offset atIndex:0];
+    [encoder setBuffer:dst offset:dst_offset atIndex:1];
+    [encoder setBytes:&count length:sizeof(count) atIndex:2];
+    antfly_metal_dispatch_threads(encoder, MTLSizeMake(count, 1, 1), MTLSizeMake(128, 1, 1));
+    if (runtime->buffer_copy16_dispatches++ == 0 &&
+        antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY")))
+        fprintf(stderr, "frame_buffer_compute_copy: bytes=%zu planned=1\n", length);
+    return 1;
+}
+
 // Bit-preserving small device copies stay on a tracked serial compute encoder.
 // This avoids a blit transition between each page's attention result and its
 // following projections. Standalone, large, unaligned and aliasing copies keep
@@ -82941,7 +82992,8 @@ int antfly_metal_buffer_copy(
             return 0;
         }
         if (runtime == NULL || runtime->device == nil || runtime->queue == nil) return -3;
-        const int copied = antfly_metal_lightonocr3_copy_on_frame(runtime, src, src_offset, dst, dst_offset, length);
+        int copied = antfly_metal_buffer_copy16_on_frame(runtime, src, src_offset, dst, dst_offset, length);
+        if (copied == 0) copied = antfly_metal_lightonocr3_copy_on_frame(runtime, src, src_offset, dst, dst_offset, length);
         if (copied != 0) {
             if (copied > 0) antfly_metal_telemetry_copy(ANTFLY_METAL_COPY_BYTES, ANTFLY_METAL_COPY_CALLS, length);
             return copied > 0 ? 0 : copied;
