@@ -1583,7 +1583,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     restore_source_imports.configure(b, restore_owner_test_mod, true);
     const restore_owner_tests = b.addTest(.{
         .root_module = restore_owner_test_mod,
-        .filters = &.{ "restore owner SQL population", "restore owner verified decoder", "restore owner independent repository snapshot", "restore decoder", "relational integrity portable decoder resumes bounded row pages across LSM reopen", "relational integrity topology durable backup seal survives restart and later writes", "relational integrity historical restore stays fenced while coherent HA seed preserves namespace", "relational integrity accepted generation survives restart and bounded two-phase GC", "mapped restore admission" },
+        .filters = &.{ "relational integrity live two phase HA", "restore owner SQL population", "restore owner verified decoder", "restore owner independent repository snapshot", "restore decoder", "relational integrity portable decoder resumes bounded row pages across LSM reopen", "relational integrity topology durable backup seal survives restart and later writes", "relational integrity historical restore stays fenced while coherent HA seed preserves namespace", "relational integrity accepted generation survives restart and bounded two-phase GC", "mapped restore admission" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-restore-owner-test", "Run authenticated source cache and replicated owner control integration").dependOn(&addFilteredTestRunArtifact(b, restore_owner_tests).step);
@@ -8883,7 +8883,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.storage_boundary.configureSources(native_index_candidate_mod, false, false);
     const native_index_candidate_tests = b.addTest(.{
         .root_module = native_index_candidate_mod,
-        .filters = &.{ "relational index candidate", "relational index private addition" },
+        .filters = &.{ "relational index candidate", "relational index private addition", "relational integrity transaction reads" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const native_index_candidate_run = addFilteredTestRunArtifact(b, native_index_candidate_tests);

@@ -26188,7 +26188,7 @@ pub const DB = struct {
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         if (!self.core.byteRange().contains(&query.address.routing)) return error.PreparedGenerationChanged;
-        var read = try integrity.CurrentView.init(self.core.store);
+        var read = try integrity.CurrentView.initGuarded(self.core.store, alloc, null);
         defer read.deinit();
         try validateIntegrityReadGeneration(alloc, &read, query.schema_version, query.generation_set);
         try @import("online_integrity_shadow.zig").requireServing(&read, self.core.byteRange(), &query.address.routing);
@@ -26209,7 +26209,7 @@ pub const DB = struct {
         const items = try owned.alloc(Item, addresses.len);
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
-        var read = try integrity.CurrentView.init(self.core.store);
+        var read = try integrity.CurrentView.initGuarded(self.core.store, alloc, null);
         defer read.deinit();
         try validateIntegrityReadGeneration(owned, &read, expected_schema, expected_set);
         for (addresses, items) |address, *item| {
@@ -26255,7 +26255,7 @@ pub const DB = struct {
         } else null;
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
-        var read = try integrity.CurrentView.init(self.core.store);
+        var read = try integrity.CurrentView.initGuarded(self.core.store, alloc, null);
         defer read.deinit();
         try validateIntegrityReadGeneration(owned, &read, expected_schema, expected_set);
         try @import("online_integrity_shadow.zig").requireServing(&read, self.core.byteRange(), &address.routing);
@@ -26698,7 +26698,10 @@ pub const DB = struct {
         if (opts.relational_activation_json.len != 0) return self.lookupRelationalActivation(alloc, opts.relational_activation_json, opts);
         if (opts.relational_integrity_catalog) return self.lookupRelationalIntegrityCatalog(alloc);
         if (opts.relational_integrity_action) return self.lookupRelationalIntegrityAction(alloc, key);
-        if (opts.relational_integrity_jobs_json.len != 0) return self.lookupRelationalIntegrityJobs(alloc, opts.relational_integrity_jobs_json, opts);
+        if (opts.relational_integrity_jobs_json.len != 0) return self.lookupRelationalIntegrityJobs(alloc, opts.relational_integrity_jobs_json, opts) catch |err| switch (err) {
+            error.IntentConflict => error.StorageReadTemporarilyUnavailable,
+            else => err,
+        };
         // Derived-field loaders scan companion keys. Pin their snapshot before reading the primary.
         const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
         var probe = if (special.any())

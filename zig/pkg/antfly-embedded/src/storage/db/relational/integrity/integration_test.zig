@@ -2049,7 +2049,19 @@ test "relational integrity live two phase HA replay preserves rows and binary cl
     }
     const remove = try db.beginTransactionWithId(@splat(32), 300);
     try db.writeTransaction(remove, .{ .relational_schema_version = 1, .relational_integrity_generation_set = try generationSet(&db), .deletes = &.{"p"}, .integrity_commands = &.{ .{ .address = address, .operation = .{ .detach = reference } }, .{ .address = address, .operation = .{ .release = .{ .parent_table = "parents", .parent_key = "p" } } } } });
+    // A separate participant can already have removed the row. Planning
+    // must not report a uniqueness violation based on the old claim.
+    const claims = try std.json.Stringify.valueAlloc(alloc, .{ .kind = "claims", .schema_version = 1, .generation_set = try generationSet(&db), .addresses = &[_]integrity.Address{address} }, .{});
+    defer alloc.free(claims);
+    const refs = try std.json.Stringify.valueAlloc(alloc, .{ .kind = "references", .address = address }, .{});
+    defer alloc.free(refs);
+    for ([_][]const u8{ claims, refs }) |request| {
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, db.lookup(alloc, &address.routing, .{ .relational_integrity_jobs_json = request }));
+    }
     try db.commitTransaction(remove, 400);
+    var released = (try db.lookup(alloc, &address.routing, .{ .relational_integrity_jobs_json = claims })).?;
+    defer released.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, released.json, "\"claim\":null") != null);
     while (lsn <= primary.lastLsn()) : (lsn += 1) {
         var entry = (try primary.log.entryAt(alloc, lsn)).?;
         defer entry.deinit(alloc);
