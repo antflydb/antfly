@@ -90,8 +90,7 @@ kernel void antfly_slice_last_dim_f32_2d(device const float *src [[buffer(0)]], 
 // native-program:entry antfly_copy_bytes
 // native-program:indent 11
 kernel void antfly_copy_bytes(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
-    if (gid < count) dst[gid] = src[gid];
-}
+{{word_copy}}}
 // native-program:entry antfly_gather_axis0_f32_2d
 // native-program:indent 11
 kernel void antfly_gather_axis0_f32_2d(device const float *input [[buffer(0)]], device const float *indices [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_gather_axis0_f32_2d_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {

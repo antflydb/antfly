@@ -40375,9 +40375,7 @@ static void antfly_metal_dispatch_rms_norm_rows(
     }
     if (antfly_metal_a4b_simd4_rms_norm_rows_preferred(runtime, rows, hidden_size) ||
         antfly_metal_parallel_rms_norm_rows(runtime, rows, hidden_size)) {
-        // Few rows spread one row over several SIMD groups; many rows already
-        // fill the device, so each takes a single group.
-        const NSUInteger threads = rows > 32u ? 32u : hidden_size <= 512u ? 128u : 256u;
+        const NSUInteger threads = ANTFLY_ROW_RMS_SIMD_THREADS(rows, hidden_size);
         antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_rows_simd4_reduce_pipeline));
         [encoder setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
@@ -55523,7 +55521,7 @@ int antfly_metal_decode_runtime_grouped_routed_projection(
     id<MTLComputePipelineState> scatter = antfly_metal_routing_pipeline(runtime, &runtime->route_group_scatter_pipeline, @"antfly_route_group_scatter");
     id<MTLComputePipelineState> mm = antfly_metal_routing_pipeline(runtime, &runtime->grouped_mm_pipelines[f], mm_names[f]);
     if (count == nil || layout == nil || scatter == nil || mm == nil || mm.maxTotalThreadsPerThreadgroup < 128u) return -5;
-    const size_t max_tiles = routes / 64u + (routes < expert_count ? routes : expert_count);
+    const size_t max_tiles = ANTFLY_ROUTE_GROUP_MAX_TILES(routes, expert_count);
     @autoreleasepool {
         id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> ids = (__bridge id<MTLBuffer>)ids_handle;
@@ -82901,11 +82899,12 @@ static int antfly_metal_buffer_copy4_on_frame(antfly_metal_decode_runtime *runti
     if (runtime == NULL || !antfly_metal_should_coalesce_planned_compute_encoder(runtime) ||
         antfly_metal_concurrent_planned_dispatch_enabled(runtime) ||
         antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY")) ||
-        length > 65536 || length % 4 != 0 || src_offset % 4 != 0 || dst_offset % 4 != 0 ||
+        length > ANTFLY_FRAME_COPY_MAX_BYTES || length % ANTFLY_FRAME_COPY_WORD_BYTES != 0 ||
+        src_offset % ANTFLY_FRAME_COPY_WORD_BYTES != 0 || dst_offset % ANTFLY_FRAME_COPY_WORD_BYTES != 0 ||
         src.device != runtime->device || dst.device != runtime->device) return 0;
     id<MTLComputePipelineState> pipeline = runtime->buffer_copy4_pipeline;
     if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
-        pipeline.maxTotalThreadsPerThreadgroup < 128 ||
+        pipeline.maxTotalThreadsPerThreadgroup < ANTFLY_FRAME_COPY_THREADS ||
         pipeline.staticThreadgroupMemoryLength > runtime->device.maxThreadgroupMemoryLength) return 0;
     if (src == dst && src_offset < dst_offset + length && dst_offset < src_offset + length) return 0;
     if (antfly_metal_decode_runtime_retain_frame_resource(runtime, src) ||
@@ -82916,12 +82915,12 @@ static int antfly_metal_buffer_copy4_on_frame(antfly_metal_decode_runtime *runti
     if (antfly_metal_decode_runtime_prepare_planned_compute_unary_accesses(runtime,
         src, src_offset, length, dst, dst_offset, length, -7)) return -7;
     id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
-    const uint32_t count = (uint32_t)(length / 4);
+    const uint32_t count = (uint32_t)(length / ANTFLY_FRAME_COPY_WORD_BYTES);
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     [encoder setBuffer:src offset:src_offset atIndex:0];
     [encoder setBuffer:dst offset:dst_offset atIndex:1];
     [encoder setBytes:&count length:sizeof(count) atIndex:2];
-    antfly_metal_dispatch_threads(encoder, MTLSizeMake(count, 1, 1), MTLSizeMake(128, 1, 1));
+    antfly_metal_dispatch_threads(encoder, MTLSizeMake(count, 1, 1), MTLSizeMake(ANTFLY_FRAME_COPY_THREADS, 1, 1));
     if (runtime->buffer_copy4_dispatches++ == 0 &&
         antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY")))
         fprintf(stderr, "frame_buffer_compute_copy: bytes=%zu planned=1\n", length);

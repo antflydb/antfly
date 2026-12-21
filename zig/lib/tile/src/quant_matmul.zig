@@ -453,9 +453,28 @@ pub const grouping =
     \\
 ;
 
+/// Rows of one grouped tile; the layout kernel above cuts each expert's
+/// routes into tiles of this many rows.
+pub const group_tile_rows = 64;
+comptime {
+    if (std.mem.indexOf(u8, grouping, std.fmt.comptimePrint("s += {d}u) tiles[n++] = uint4(e, offset + s, min({d}u, c - s), 0u);", .{ group_tile_rows, group_tile_rows })) == null)
+        @compileError("grouping layout kernel and group_tile_rows disagree");
+}
+
 /// Tiles a grouped launch must cover: every expert's partial tile.
 pub fn maxTiles(routes: usize, experts: usize) usize {
-    return routes / 64 + @min(routes, experts);
+    return routes / group_tile_rows + @min(routes, experts);
+}
+
+/// Host launchers size the tile list and the launch grid from this.
+pub const grouping_contract_header = std.fmt.comptimePrint(
+    "#define ANTFLY_ROUTE_GROUP_TILE_ROWS {d}u\n#define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts) ((routes) / ANTFLY_ROUTE_GROUP_TILE_ROWS + ((routes) < (experts) ? (routes) : (experts)))\n",
+    .{group_tile_rows},
+);
+
+test "grouped tile bound covers every expert's partial tile" {
+    try std.testing.expectEqual(@as(usize, 4096 / 64 + 256), maxTiles(4096, 256));
+    try std.testing.expectEqual(@as(usize, 8), maxTiles(8, 256));
 }
 
 test "quant matmul renders dense and grouped entries" {

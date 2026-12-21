@@ -199,8 +199,7 @@ kernel void antfly_add_interpolated_grid_f32(device const float *input [[buffer(
 // native-program:entry antfly_buffer_copy4
 // native-program:indent 11
 kernel void antfly_buffer_copy4(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
-    if (gid < count) dst[gid] = src[gid];
-}
+{{word_copy}}}
 
 // native-program:entry antfly_softcapped_sparse_nll_vjp_f32
 struct SoftcappedNllParams {

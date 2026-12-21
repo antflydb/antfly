@@ -258,7 +258,7 @@ pub const regions = r.regions(&.{
     r.metalFamily("convolution.direct.5", struct {
         pub const source_0 = metal_convolution_sources[4];
     }),
-    r.shared(r.metalSourceFamily("elementwise.direct", program.render(@embedFile("native/metal/elementwise_direct.metal"), row_statistics.metal_scalar)), &.{.{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 12, .export_name = "antfly_dot_general_2d_f32_reduce", .precision = "F32; retain native max/sum, masks and nonfinite behavior", .schedule = "qualified halving shared tree and scratch publication order" }}),
+    r.shared(r.metalSourceFamily("elementwise.direct", program.render(@embedFile("native/metal/elementwise_direct.metal"), .{ .scalar_tree = row_statistics.metal_scalar.scalar_tree, .word_copy = layout_bindings.metal.word_copy })), &.{.{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 12, .export_name = "antfly_dot_general_2d_f32_reduce", .precision = "F32; retain native max/sum, masks and nonfinite behavior", .schedule = "qualified halving shared tree and scratch publication order" }}),
     r.encodedMetalSourceFamily("expert.projection.direct", @embedFile("native/metal/expert_projection.m")),
     r.metalSourceFamily("residual.sum_bf16", @import("antfly_tile").residual.metal_sum_source),
     r.metalSourceFamily("residual.mix_bf16", @import("antfly_tile").residual.metal_mix_source),

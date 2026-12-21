@@ -143,6 +143,49 @@ pub const Windows = struct {
     ;
 };
 
+/// Bit-preserving device copy of whole storage words, one thread per word.
+/// A small aligned copy inside an open frame takes it as a compute dispatch,
+/// so the frame's compute encoder is not closed for a blit; larger, unaligned
+/// or aliasing copies keep the blit.
+pub const WordCopy = struct {
+    word_bytes: u32,
+
+    /// Largest copy a frame encodes as a dispatch.
+    pub const frame_max_bytes = 65536;
+    pub const frame_threads = 128;
+
+    pub const Native = struct {
+        index: []const u8,
+        count: []const u8 = "count",
+        input: []const u8 = "src",
+        output: []const u8 = "dst",
+    };
+
+    pub fn native(comptime n: Native) []const u8 {
+        return std.fmt.comptimePrint("    if ({s} < {s}) {s}[{s}] = {s}[{s}];\n", .{ n.index, n.count, n.output, n.index, n.input, n.index });
+    }
+
+    /// Whether a frame may take `length` bytes at these offsets as a dispatch.
+    pub fn frameEligible(comptime c: WordCopy, source_offset: usize, destination_offset: usize, length: usize) bool {
+        return length <= frame_max_bytes and length % c.word_bytes == 0 and
+            source_offset % c.word_bytes == 0 and destination_offset % c.word_bytes == 0;
+    }
+};
+/// The in-frame copy moves 32-bit words: activation rows and scalar state.
+pub const frame_copy = WordCopy{ .word_bytes = 4 };
+pub const frame_copy_contract_header = std.fmt.comptimePrint(
+    "#define ANTFLY_FRAME_COPY_WORD_BYTES {d}u\n#define ANTFLY_FRAME_COPY_MAX_BYTES {d}u\n#define ANTFLY_FRAME_COPY_THREADS {d}u\n",
+    .{ frame_copy.word_bytes, WordCopy.frame_max_bytes, WordCopy.frame_threads },
+);
+
+test "word copy renders one guarded assignment and bounds frame copies" {
+    try std.testing.expectEqualStrings("    if (gid < count) dst[gid] = src[gid];\n", comptime WordCopy.native(.{ .index = "gid" }));
+    try std.testing.expect(frame_copy.frameEligible(16, 4, 6144));
+    try std.testing.expect(!frame_copy.frameEligible(2, 0, 16));
+    try std.testing.expect(!frame_copy.frameEligible(0, 0, 6));
+    try std.testing.expect(!frame_copy.frameEligible(0, 0, WordCopy.frame_max_bytes + 4));
+}
+
 pub const Operation = enum { slice, repeat, take, concat, first_match };
 pub const Program = struct {
     operation: Operation,

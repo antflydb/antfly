@@ -37,3 +37,9 @@
 #define ANTFLY_CONV3_S2_TILE16_THREADS_Y 16u
 #define ANTFLY_BF16_SCORE_SOFTMAX_THREADS 256u
 #define ANTFLY_BF16_SCORE_SOFTMAX_NARROW_LIMIT 512u
+#define ANTFLY_FRAME_COPY_WORD_BYTES 4u
+#define ANTFLY_FRAME_COPY_MAX_BYTES 65536u
+#define ANTFLY_FRAME_COPY_THREADS 128u
+#define ANTFLY_ROUTE_GROUP_TILE_ROWS 64u
+#define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts) ((routes) / ANTFLY_ROUTE_GROUP_TILE_ROWS + ((routes) < (experts) ? (routes) : (experts)))
+#define ANTFLY_ROW_RMS_SIMD_THREADS(rows, hidden) ((rows) > 32u ? 32u : (hidden) <= 512u ? 128u : 256u)
