@@ -172,7 +172,7 @@ pub const RaftApplyStore = struct {
         batches: std.AutoHashMapUnmanaged(u64, OwnedBatch) = .empty,
         stores: std.AutoHashMapUnmanaged(u64, *GroupStore) = .empty,
         snapshot_readers: std.AutoHashMapUnmanaged(u64, usize) = .empty,
-        generation_preparations: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        generation_preparations: std.AutoHashMapUnmanaged(u64, enum { append, replace }) = .empty,
         active_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
         placement_filter_enabled: bool = false,
 
@@ -702,8 +702,16 @@ pub const RaftApplyStore = struct {
     }
 
     fn requireTransitionReadyLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) !void {
-        if (self.shutting_down.load(.acquire)) return error.ApplyStoreShuttingDown;
+        try self.requirePublishedStoreLocked(shard, group_id);
         if (shard.generation_preparations.contains(group_id)) return error.SplitSourceProjectionNotReady;
+    }
+
+    // A single storage transaction can read the committed prefix during
+    // append. A replacement can invalidate the store itself. Transitions
+    // and writers still require exclusive ownership in both cases.
+    fn requirePublishedStoreLocked(self: *RaftApplyStore, shard: *BatchShard, group_id: u64) !void {
+        if (self.shutting_down.load(.acquire)) return error.ApplyStoreShuttingDown;
+        if (shard.generation_preparations.get(group_id) == .replace) return error.SplitSourceProjectionNotReady;
         if (shard.placement_filter_enabled and !shard.active_groups.contains(group_id)) return error.ApplyStoreGroupRetired;
     }
 
@@ -715,7 +723,7 @@ pub const RaftApplyStore = struct {
         try self.waitForGenerationPreparationLocked(shard, group_id);
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
         if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
-        shard.generation_preparations.putAssumeCapacity(group_id, {});
+        shard.generation_preparations.putAssumeCapacity(group_id, .replace);
     }
 
     fn beginSnapshotGenerationPreparation(
@@ -765,7 +773,7 @@ pub const RaftApplyStore = struct {
         }
         try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
         if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
-        shard.generation_preparations.putAssumeCapacity(group_id, {});
+        shard.generation_preparations.putAssumeCapacity(group_id, .replace);
         return true;
     }
 
@@ -822,7 +830,7 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
         var key_buf: [128]u8 = undefined;
         return loadWorkAssignment(&group_store.store, self.alloc, try workAssignmentKey(&key_buf, group_id));
@@ -866,17 +874,20 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const mounted = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingTimelineBaseline;
         var buf: [160]u8 = undefined;
-        const mark = try mounted.store.get(alloc, try keyForGroup(&buf, group_id));
-        defer alloc.free(mark);
+        var txn = try mounted.store.beginReadTxn();
+        defer txn.abort();
+        const mark = try txn.getLeased(try keyForGroup(&buf, group_id));
         if (mark.len < 8) return error.InvalidDataApplyBatch;
-        const bytes = try shard_state_store.statementRouteBytes(&mounted.store, alloc, group_id);
+        const watermark = std.mem.readInt(u64, mark[0..8], .little);
+        const route = (try shard_state_store.statementRouteValue(&txn, group_id)) orelse return error.MissingTimelineBaseline;
+        const bytes = try alloc.dupe(u8, route);
         errdefer alloc.free(bytes);
         const record = try statement_control.decode(alloc, group_id, bytes);
         errdefer record.deinit();
-        if (record.value.installed.index > std.mem.readInt(u64, mark[0..8], .little)) return error.InvalidTimelinePosition;
+        if (record.value.installed.index > watermark) return error.InvalidTimelinePosition;
         return .{ .bytes = bytes, .parsed = record };
     }
 
@@ -970,7 +981,7 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return 0;
         return try shard_state_store.currentRaftBatchProtocolVersion(&group_store.store, self.alloc, group_id);
     }
@@ -985,7 +996,7 @@ pub const RaftApplyStore = struct {
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
+        try self.requirePublishedStoreLocked(shard, group_id);
         const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.NotFound;
         var read = try group_store.store.beginReadTxn();
         defer read.abort();
@@ -1499,7 +1510,7 @@ pub const RaftApplyStore = struct {
             try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
             try shard.reserveSummary(self.alloc);
             const store = try self.writableGroupStoreLocked(shard, group_id);
-            shard.generation_preparations.putAssumeCapacity(group_id, {});
+            shard.generation_preparations.putAssumeCapacity(group_id, .replace);
             break :prepare store;
         };
 
@@ -1645,7 +1656,7 @@ pub const RaftApplyStore = struct {
             if (!batchIdentityEqual(current.*, expected)) return false;
             try shard.generation_preparations.ensureUnusedCapacity(self.alloc, 1);
             const store = try self.writableGroupStoreLocked(shard, group_id);
-            shard.generation_preparations.putAssumeCapacity(group_id, {});
+            shard.generation_preparations.putAssumeCapacity(group_id, .replace);
             break :prepare store;
         };
 
@@ -2642,7 +2653,7 @@ pub const RaftApplyStore = struct {
 
         // Own the entire Ready, including all prefixes. Retirement during
         // I/O must not close and reopen this group between durable writes.
-        try shard.generation_preparations.putNoClobber(self.alloc, group_id, {});
+        try shard.generation_preparations.putNoClobber(self.alloc, group_id, .append);
         defer self.finishGenerationPreparationLocked(shard, group_id);
 
         // A freeze certifies the durable projection through its predecessor.
@@ -4632,6 +4643,16 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     defer recovered.deinit();
     // The standalone runtime owns the decoded route after the encoded
     // buffer is released. The linked owner returns the same wire bytes.
+    {
+        const stripe = reopened.batchShard(91);
+        try stripe.generation_preparations.putNoClobber(reopened.alloc, 91, .append);
+        defer reopened.finishGenerationPreparationLocked(stripe, 91);
+        const during = try reopened.installedStatementRouteBytes(alloc, 91);
+        defer alloc.free(during);
+        try std.testing.expectEqualSlices(u8, persisted, during);
+        stripe.generation_preparations.getPtr(91).?.* = .replace;
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.installedStatementRouteBytes(alloc, 91));
+    }
     const direct = try reopened.installedStatementRoute(alloc, 91);
     defer direct.deinit();
     {
@@ -4950,7 +4971,7 @@ test "data raft protocol request observation never waits for generation preparat
     {
         shard.mutex.lockUncancelable(store.runtimeIo());
         defer shard.mutex.unlock(store.runtimeIo());
-        try shard.generation_preparations.put(std.testing.allocator, group_id, {});
+        try shard.generation_preparations.put(std.testing.allocator, group_id, .replace);
     }
     defer store.cancelGenerationPreparation(group_id);
 
@@ -7646,6 +7667,14 @@ test "data raft durable projection does not monopolize a colliding group stripe"
         try std.testing.expect(stripe.mutex.tryLock());
         stripe.mutex.unlock(store.runtimeIo());
         try std.testing.expectError(error.RaftApplyWriterUnavailable, store.writeBatch(1, index, bytes_to_write));
+        _ = try store.raftBatchProtocolVersionForRequest(1);
+        _ = try store.workAssignment(1);
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, store.latestBatchForTransition(1));
+        if (index == 2) {
+            const previous = try store.committedNormalEntry(a, 1, 1, 1, 1024);
+            defer a.free(previous);
+            try std.testing.expectEqualStrings("put:a=", previous);
+        }
         if (index == 1) {
             // Force a cache rehash while the first summary is outstanding.
             for (2..10) |n| try store.writeBatch(1 + n * batch_shard_count, 1, first);
@@ -7787,7 +7816,7 @@ test "data raft apply store bounds and retires resource-managed group owners" {
     try std.testing.expect(manager.sliceStats(.lsm_in_memory_state).used_bytes >= group_store_owner_accounting_bytes);
     {
         const stripe = store.batchShard(1);
-        try stripe.generation_preparations.putNoClobber(store.alloc, 1, {});
+        try stripe.generation_preparations.putNoClobber(store.alloc, 1, .append);
         defer store.finishGenerationPreparationLocked(stripe, 1);
         const sibling = 1 + batch_shard_count;
         const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:b=") }});

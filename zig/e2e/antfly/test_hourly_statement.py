@@ -465,6 +465,40 @@ def percentile_99_ms(samples):
     raise AssertionError("no completed requests")
 
 
+def slow_storage_turns(lines):
+    """Only slow completions are traced. Never treat this as a latency CDF."""
+    raw = re.compile(
+        r"warning: ordered projection completion group=\d+ index=\d+ elapsed_ms=(\d+)"
+    )
+    native = re.compile(
+        r"warning: ordered storage completion group=\d+ index=\d+ "
+        r"phase=\w+ elapsed_ms=(\d+) result=\w+ end_ns=\d+"
+    )
+    counts, maxima = Counter(), Counter()
+    for line in lines:
+        line = line.rstrip("\r\n")
+        for label, pattern in (("projection", raw), ("native", native)):
+            if match := pattern.fullmatch(line):
+                counts[label] += 1
+                maxima[label] = max(maxima[label], int(match[1]))
+                break
+    return {key: (count, maxima[key]) for key, count in counts.items()}
+
+
+def test_slow_storage_turns_separate_projection_and_native():
+    raw = "warning: ordered projection completion group=31 index=11 elapsed_ms="
+    native = "warning: ordered storage completion group=31 index=11 phase=commit "
+    assert slow_storage_turns(
+        [
+            raw + "106\n",
+            raw + "501",
+            native + "elapsed_ms=701 result=ok end_ns=509",
+            native + "elapsed_ms=812",
+            raw + "393" + native,
+        ]
+    ) == {"projection": (2, 501), "native": (1, 701)}
+
+
 def admission_wait_counts(lines):
     """Keep only bounded categories from the local fixture after timing."""
     counts = Counter()
@@ -1307,6 +1341,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             with path.open(errors="replace") as stream:
                 print(f"hourly internal_waits={dict(admission_wait_counts(stream))}")
                 stream.seek(0)
+                for stage, (count, maximum) in slow_storage_turns(stream).items():
+                    print(f"hourly slow_stage={stage} traced={count} max_ms={maximum}")
+                stream.seek(0)
                 for phase, samples in statement_phase_bins(stream).items():
                     if samples:
                         print(
@@ -1426,7 +1463,11 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         # response cannot erase a missed internal read deadline.
         with api._server.data_log_path.open(errors="replace") as stream:
             waits = admission_wait_counts(stream)
-        assert not (waits["read_index_timeout"] or waits["uncertain_apply"]), waits
+        assert not (
+            waits["read_index_timeout"]
+            or waits["uncertain_apply"]
+            or waits["callback_error"]
+        ), waits
 
     crash = os.getenv("ANTFLY_HOURLY_CRASH_DECISION")
     if qualified and tagged and crash:

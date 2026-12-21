@@ -586,6 +586,18 @@ Implementation and qualification are tracked separately.
   the storage archive and native commit for ten seconds. In each case
   the sibling completed a write and consistent read before release.
   Run 1006 passed both participant-loss cases and the outstanding split.
+- [ ] Run 1007 on `dd2c76ddbb` failed after seeding 120,000 rows.
+  Transaction prepare returned HTTP 500, `SplitSourceProjectionNotReady`.
+  The group reservation excluded normal reads even during plain append.
+  Require a complete repeat with the original deadlines.
+- [x] Build 1008 passed 123 steps including 136 storage, 14 mounted
+  QuePaxa and four local tests. A reservation distinguishes append from
+  replacement. Read the installed route and its watermark together using
+  one storage transaction. Work assignment, protocol and exact receipt
+  reads may observe the committed prefix. Mutations and transitions
+  still need exclusive ownership. A parked writer test reads the old
+  receipt and rejects a concurrent transition. The reopened route test
+  verifies the append and replacement cases independently.
 - [ ] Repeat with slow physical I/O and exhausted maintenance credits.
   Run 984 sampled one 104 ms raw projection above the logging threshold.
   It did not reproduce the multi-second I/O delay, so the earlier failures

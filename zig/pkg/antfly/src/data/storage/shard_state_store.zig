@@ -1917,13 +1917,17 @@ pub fn statementRouteBytes(store: *docstore.DocStore, alloc: std.mem.Allocator, 
     };
 }
 
-pub fn statementRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?std.json.Parsed(statement_route.Record) {
+pub fn statementRouteValue(txn: *docstore.DocStore.Txn, group_id: u64) !?[]const u8 {
     var buf: [160]u8 = undefined;
     const key = try std.fmt.bufPrint(&buf, route_key_format, .{group_id});
-    const bytes = txn.get(key) catch |err| switch (err) {
+    return txn.getLeased(key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
+}
+
+pub fn statementRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?std.json.Parsed(statement_route.Record) {
+    const bytes = (try statementRouteValue(txn, group_id)) orelse return null;
     return try statement_route.decode(alloc, group_id, bytes);
 }
 
