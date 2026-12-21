@@ -314,7 +314,7 @@ func (c *AntflyClient) migrationResult(ctx context.Context, req SQLRequest, dest
 		return err
 	}
 	var raw string
-	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || json.Unmarshal([]byte(raw), dest) != nil {
+	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > 2048 || jsonv2.Unmarshal([]byte(raw), dest) != nil {
 		return errors.New("invalid tenant migration result")
 	}
 	return nil
@@ -359,6 +359,9 @@ func (c *AntflyClient) LookupTenantMigrationKey(ctx context.Context, tenant, tab
 	req.Statement += " KEY $2"
 	key, _ := json.Marshal(old)
 	req.Parameters = append(req.Parameters, key)
+	// Missing new_id is an incomplete response. An explicit null clears
+	// this sentinel and represents an absent mapping.
+	m.NewID = new(string)
 	if err = c.migrationResult(ctx, req, &m); err != nil {
 		return TenantKeyMapping{}, err
 	}

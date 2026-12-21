@@ -161,6 +161,46 @@ func TestTenantPlacementSQL(t *testing.T) {
 	}
 }
 
+func TestTenantRekeyMapping(t *testing.T) {
+	const old = "id' with spaces"
+	cases := []struct {
+		response string
+		valid    bool
+		found    bool
+	}{
+		{`{"table_id":"17","new_id":"t/YQ/Yg"}`, true, true},
+		{`{"table_id":"17","new_id":null}`, true, false},
+		{`{"table_id":"17","new_id":"t/Yg/Yg"}`, false, false},
+		{`{"table_id":"17","new_id":"t/YQ/x/y"}`, false, false},
+		{`{"table_id":"17"}`, false, false},
+		{`{"table_id":"17","new_id":null,"new_id":"t/YQ/Yg"}`, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.response, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var call SQLRequest
+				var id string
+				if json.NewDecoder(r.Body).Decode(&call) != nil || call.Statement != `SHOW TENANT $1 MIGRATION ON "docs" KEY $2` || len(call.Parameters) != 2 || json.Unmarshal(call.Parameters[1], &id) != nil || id != old {
+					t.Error("expected a bound legacy id")
+				}
+				raw, _ := json.Marshal(tc.response)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"command_tag":"SHOW","columns":[{"name":"migration","type":"string"}],"rows":[[%s]],"rows_affected":0}`, raw)
+			}))
+			defer server.Close()
+			client, err := NewAntflyClient(server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			m, err := client.LookupTenantMigrationKey(t.Context(), "a", "docs", old)
+			if (err == nil) != tc.valid || (m.NewID != nil) != tc.found || tc.valid && m.TableID != 17 {
+				t.Fatal(m, err)
+			}
+		})
+	}
+}
+
 func TestTenantWorkerNative(t *testing.T) {
 	args := flag.Args()
 	if len(args) != 3 || args[0] != "tenant-worker" {
