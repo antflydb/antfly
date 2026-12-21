@@ -869,14 +869,28 @@ def ttl_handoff_gate(monkeypatch, tmp_path):
     reason="requires a POSIX Debug server built with -Dtest-ttl-handoff=true",
 )
 @backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("return_to_owner", [False, True], ids=["transfer", "return"])
 def test_coordinated_ttl_rejects_resumed_owner(
-    ttl_handoff_gate, three_by_three_backup_cluster
+    ttl_handoff_gate, three_by_three_backup_cluster, return_to_owner
 ):
-    _assert_coordinated_ttl(three_by_three_backup_cluster, gate=ttl_handoff_gate)
+    _assert_coordinated_ttl(
+        three_by_three_backup_cluster,
+        gate=ttl_handoff_gate,
+        return_to_owner=return_to_owner,
+    )
 
 
 def _handoff_ttl(
-    cluster, session, gate, parent, child, group, snapshot, former, status
+    cluster,
+    session,
+    gate,
+    parent,
+    child,
+    group,
+    snapshot,
+    former,
+    status,
+    return_to_owner,
 ):
     def log(voter):
         return cluster.data_log_paths[voter].read_text(errors="replace")
@@ -893,6 +907,11 @@ def _handoff_ttl(
         cluster.wait_for_group_work_owner(session, parent, group, snapshot=snapshot)
         == former
     )
+    if return_to_owner:
+        identity, initial = cluster.group_work_assignment(
+            session, parent, group, snapshot, former
+        )
+        assert initial == captured
     process = cluster.data_procs[former]
     process.send_signal(signal.SIGSTOP)
     try:
@@ -908,6 +927,16 @@ def _handoff_ttl(
     current = wait_until(lambda: paused(successor), timeout_s=80)
     assert current and current > captured, cluster.debug_logs()
     assert wait_until(lambda: status(former, parent, "due-parent") == 200, timeout_s=20)
+    if return_to_owner:
+        successor = cluster.return_group_work_to(
+            session, parent, group, snapshot, former, successor
+        )
+        renewed_identity, renewed = cluster.group_work_assignment(
+            session, parent, group, snapshot, former, previous=current
+        )
+        assert renewed_identity == identity
+        assert renewed > current
+        current = renewed
     (gate / f"{group}-{captured}").touch()
     error = (
         "ShardWorkChanged"
@@ -921,12 +950,17 @@ def _handoff_ttl(
         cluster.debug_logs()
     )
     assert process.poll() is None
+    if return_to_owner:
+        # A second loss during prepare would only prove ordinary failover.
+        assert cluster.group_work_assignment(
+            session, parent, group, snapshot, former, previous=current - 1
+        ) == (identity, current)
     for table, key in ((parent, "due-parent"), (child, "due-child")):
         assert status(successor, table, key) == 200, cluster.debug_logs()
     (gate / f"{group}-{current}").touch()
 
 
-def _assert_coordinated_ttl(cluster, *, gate=None):
+def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     parent, child = "ttl_parent", "ttl_child"
@@ -998,7 +1032,16 @@ def _assert_coordinated_ttl(cluster, *, gate=None):
             cluster.restart_cold_majority(metadata=False, voters=voters)
         else:
             _handoff_ttl(
-                cluster, session, gate, parent, child, group, snapshot, former, status
+                cluster,
+                session,
+                gate,
+                parent,
+                child,
+                group,
+                snapshot,
+                former,
+                status,
+                return_to_owner,
             )
             voters = tuple(range(len(cluster.data_procs)))
         assert wait_until(

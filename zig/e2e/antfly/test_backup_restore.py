@@ -2431,6 +2431,74 @@ class ThreeByThreeBackupCluster:
         assert found is not None, self.debug_logs()
         return found
 
+    def group_work_assignment(
+        self, session, table, group, snapshot, voter, *, previous=0
+    ):
+        if self.data_backend == "quepaxa":
+            token = self.quepaxa_work_token(session, table, snapshot, group, voter)
+            assert token is not None
+            # Group, application, incarnation, configuration and worker.
+            return token[:64], int.from_bytes(token[64:72], "big")
+
+        node = self.data_node_ids[voter]
+
+        def leader_term():
+            observer = self.metadata_leader_id_once(request_timeout_s=1)
+            if observer is None:
+                return None
+            current = self.metadata_snapshot(observer - 1, request_timeout_s=3)
+            return next(
+                (
+                    int(status["raft_term"])
+                    for store in current["stores"]
+                    if int(store["store_id"]) == node
+                    for status in store.get("group_statuses", [])
+                    if int(status["group_id"]) == group
+                    and status["local_leader"]
+                    and int(status["raft_term"]) > previous
+                ),
+                None,
+            )
+
+        term = wait_until(leader_term, timeout_s=10)
+        assert term, self.debug_logs()
+        return (group, node), term
+
+    def return_group_work_to(self, session, table, group, snapshot, former, successor):
+        assert former != successor
+        # Return ownership to the author while its work is
+        # outstanding. A node-only fence would accept this result.
+        for _ in range(6):
+            other = self.data_procs[successor]
+            other.send_signal(signal.SIGSTOP)
+            try:
+                # QuePaxa discovery actively attempts a takeover. Give
+                # the author the first probe interval and grace period.
+                # Otherwise polling in node order repeatedly hands the
+                # group to the two lowest IDs when the author is last.
+                reclaimed = self.data_backend == "quepaxa" and wait_until(
+                    lambda: self.acquire_quepaxa_work(
+                        session, table, snapshot, group, former
+                    ),
+                    timeout_s=5,
+                    interval_s=0.25,
+                )
+                # A real scheduler can win first. Discover that owner
+                # and pause it on the next iteration.
+                successor = (
+                    former
+                    if reclaimed
+                    else self.wait_for_group_work_owner(
+                        session, table, group, snapshot=snapshot, excluded=successor
+                    )
+                )
+            finally:
+                other.send_signal(signal.SIGCONT)
+            if successor == former:
+                break
+        assert successor == former, self.debug_logs()
+        return successor
+
     def acquire_quepaxa_work(self, session, table, snapshot, group, voter):
         return (
             self.quepaxa_work_token(session, table, snapshot, group, voter) is not None

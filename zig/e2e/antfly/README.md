@@ -295,11 +295,23 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_QUEPAXA=1 \
   python -m pytest -n0 e2e/antfly/test_relational_integrity_recovery.py::test_coordinated_ttl_rejects_resumed_owner
 ```
 
-The test suspends the original process, transfers the parent shard and
-resumes its old worker. It holds the successor until the old prepare fails
-and both parent and child remain visible. The successor must then expire
-the parent and cascade to the child. The ordinary cold-quorum case runs
-without the build option and stays in the shared recovery matrix.
+Both engines run two schedules. One transfers the parent shard to another
+voter. The other returns ownership to the original voter under a later
+term or assignment generation before resuming its old worker. Each holds
+fresh work until the old prepare fails and both parent and child remain
+visible. The current owner must then expire the parent and cascade to the
+child. The ordinary cold-quorum case runs without the build option.
+
+### Lost conditional S3 replies
+
+Use a loopback HTTP S3 endpoint with a pre-created test bucket. Set
+`OBJECTSTORE_S3_INTEGRATION=1`, `OBJECTSTORE_S3_TEST_BUCKET`,
+`AWS_ENDPOINT_URL`, the test credentials and `ANTFLY_BIN`. From
+`zig/e2e/antfly` run `uv run --locked --with PyYAML python -m pytest -n0 -m objectstore_integration test_backup_publication.py`.
+A local proxy drops a successful reply after the conditional reservation
+update or the create-only aggregate write. The public backup must complete,
+a second backup must succeed, and restoring the first must recover its
+original contents.
 
 ### Tenant recovery across replication backends
 

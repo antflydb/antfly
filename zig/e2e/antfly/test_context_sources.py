@@ -255,42 +255,11 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
                 session, table, group, snapshot=snapshot, excluded=excluded
             )
 
-        def assignment(voter, previous=0):
-            if cluster.data_backend == "quepaxa":
-                token = cluster.quepaxa_work_token(
-                    session, table, snapshot, group, voter
-                )
-                assert token is not None
-                # Group, application, incarnation, configuration and worker.
-                return token[:64], int.from_bytes(token[64:72], "big")
-
-            node = cluster.data_node_ids[voter]
-
-            def leader_term():
-                observer = cluster.metadata_leader_id_once(request_timeout_s=1)
-                if observer is None:
-                    return None
-                current = cluster.metadata_snapshot(observer - 1, request_timeout_s=3)
-                return next(
-                    (
-                        int(status["raft_term"])
-                        for store in current["stores"]
-                        if int(store["store_id"]) == node
-                        for status in store.get("group_statuses", [])
-                        if int(status["group_id"]) == group
-                        and status["local_leader"]
-                        and int(status["raft_term"]) > previous
-                    ),
-                    None,
-                )
-
-            term = wait_until(leader_term, timeout_s=10)
-            assert term, cluster.debug_logs()
-            return (group, node), term
-
         former = wait_owner()
         if return_to_author:
-            identity, initial = assignment(former)
+            identity, initial = cluster.group_work_assignment(
+                session, table, group, snapshot, former
+            )
         try:
             _batch_cluster_docs_when_writable(
                 cluster, session, table, inserts={"row": {"body": "same revision"}}
@@ -306,32 +275,12 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
             finally:
                 process.send_signal(signal.SIGCONT)
             if return_to_author:
-                # Return ownership to the author while its provider call is
-                # outstanding. A node-only fence would accept this result.
-                for _ in range(6):
-                    other = cluster.data_procs[successor]
-                    other.send_signal(signal.SIGSTOP)
-                    try:
-                        # QuePaxa discovery actively attempts a takeover. Give
-                        # the author the first probe interval and grace period.
-                        # Otherwise polling in node order repeatedly hands the
-                        # group to the two lowest IDs when the author is last.
-                        reclaimed = cluster.data_backend == "quepaxa" and wait_until(
-                            lambda: cluster.acquire_quepaxa_work(
-                                session, table, snapshot, group, former
-                            ),
-                            timeout_s=5,
-                            interval_s=0.25,
-                        )
-                        # A real scheduler can win first. Discover that owner
-                        # and pause it on the next iteration.
-                        successor = former if reclaimed else wait_owner(successor)
-                    finally:
-                        other.send_signal(signal.SIGCONT)
-                    if successor == former:
-                        break
-                assert successor == former, cluster.debug_logs()
-                current_identity, renewed = assignment(former, initial)
+                successor = cluster.return_group_work_to(
+                    session, table, group, snapshot, former, successor
+                )
+                current_identity, renewed = cluster.group_work_assignment(
+                    session, table, group, snapshot, former, previous=initial
+                )
                 assert identity == current_identity
                 assert initial < renewed
                 assert not echo_generator.first_reply_sent.is_set()
