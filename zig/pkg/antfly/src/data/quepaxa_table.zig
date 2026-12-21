@@ -3004,7 +3004,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     var dispatched = false;
                     const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
                     const proposed = if (slot_bound)
-                        proposal_wait.runTracked(.row, Peer.submitSlotBoundAfter, .{ self.peer, prefix, @as(u64, @truncate(id)), encoded, random, self.max_rounds }, dispatch_flag)
+                        proposal_wait.runTracked(.slot_bound_row, Peer.submitSlotBoundAfterUntil, .{ self.peer, prefix, @as(u64, @truncate(id)), encoded, random, self.max_rounds, proposal_wait.clock.deadline_ns }, dispatch_flag)
                     else if (windowed) |key|
                         proposal_wait.runTracked(.row, Peer.submitWindowedAfter, .{ self.peer, prefix, key, encoded, random, self.max_rounds }, dispatch_flag)
                     else
@@ -4047,6 +4047,45 @@ test "QuePaxa coalesces passive cancellation and preserves the earliest deadline
     try std.testing.expect(follower.work.singleKey() == null);
 }
 
+test "QuePaxa slot admission distinguishes canceled lock waits from uncertain votes and completed decisions" {
+    const Fixture = struct {
+        released: std.Io.Event = .unset,
+        reply: anyerror!u64,
+
+        fn propose(self: *@This()) anyerror!u64 {
+            self.released.waitUncancelable(std.testing.io);
+            return self.reply;
+        }
+
+        fn stop(ptr: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.released.set(std.testing.io);
+            // The caller cannot manufacture a non-dispatch proof.
+            return error.ProposalNotStarted;
+        }
+
+        fn submit(self: *@This(), dispatched: *bool) !u64 {
+            const wait: ConsensusWait = .{
+                .io = std.testing.io,
+                .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
+                .cancellation = .{ .ptr = self, .check_fn = stop },
+            };
+            return wait.runTracked(.slot_bound_row, propose, .{self}, dispatched);
+        }
+    };
+    var dispatched = false;
+    var locked: Fixture = .{ .reply = error.ProposalNotStarted };
+    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, locked.submit(&dispatched));
+    try std.testing.expect(!dispatched);
+    var uncertain: Fixture = .{ .reply = error.Canceled };
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, uncertain.submit(&dispatched));
+    try std.testing.expect(dispatched);
+    dispatched = false;
+    var committed: Fixture = .{ .reply = 262 };
+    try std.testing.expectEqual(@as(u64, 262), try committed.submit(&dispatched));
+    try std.testing.expect(dispatched);
+}
+
 const UnknownWritePhase = enum { wait, submit, apply, result };
 var next_unknown_write_log: [@typeInfo(UnknownWritePhase).@"enum".field_names.len]std.atomic.Value(u64) =
     @splat(.init(0));
@@ -4072,7 +4111,7 @@ const ConsensusWait = struct {
     /// Peer RPC timeouts are independent of the caller's routing budget.
     /// Wait on that budget and join the peer task before releasing its
     /// borrowed command bytes or the structural admission held by routed.
-    const Phase = enum { admission, row };
+    const Phase = enum { admission, row, slot_bound_row };
 
     fn Result(comptime call: anytype) type {
         const returned = @typeInfo(@TypeOf(call)).@"fn".return_type.?;
@@ -4094,15 +4133,26 @@ const ConsensusWait = struct {
         var done: std.Io.Event = .unset;
         var task = io.concurrent(Task.run, .{ io, args, &done }) catch return error.PreDispatchDecisionAdmissionUnavailable;
         if (dispatched) |flag| flag.* = true;
-        defer _ = task.cancel(io) catch {};
-        self.wait(&done) catch |err| {
-            // Only a reply from the peer can prove another row won the
-            // slot. A caller-owned checkpoint may return any error.
-            if (phase != .row) return err;
+        const wait_error: ?anyerror = if (self.wait(&done)) null else |err| err;
+        // Always join before releasing borrowed bytes. Cancellation may race
+        // a positive decision or interrupt a peer still waiting for its lock.
+        const joined = if (wait_error != null) task.cancel(io) else task.await(io);
+        if (phase == .slot_bound_row) {
+            if (joined) |index| return index else |peer_err| {
+                if (peer_err == error.ProposalNotStarted) {
+                    if (dispatched) |flag| flag.* = false;
+                    return error.PreDispatchDecisionAdmissionUnavailable;
+                }
+            }
+        }
+        if (wait_error) |err| {
+            // A cancellation callback can supply any error, including one
+            // that normally indicates a safe retry. Never trust it as proof.
+            if (phase == .admission) return err;
             if (self.write_position) |position| return unknownWriteOutcome(position.group, position.slot, .wait, err);
             return error.RaftBatchWriteOutcomeUnknown;
-        };
-        return task.await(io);
+        }
+        return joined;
     }
 
     fn wait(self: ConsensusWait, done: *std.Io.Event) !void {

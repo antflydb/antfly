@@ -1112,10 +1112,24 @@ pub fn Peer(comptime Log: type) type {
         /// Propose an internal command identified by its exact position and
         /// a distinct invocation nonce. A retry never moves to a newer slot.
         pub fn submitSlotBoundAfter(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            return self.submitSlotBoundAfterUntil(prefix, nonce, bytes, random, max_rounds, null);
+        }
+
+        /// A queued row can expire while waiting for the replica lock. Only
+        /// this gate, before retaining the payload or voting, can attest that
+        /// this invocation never started. The deadline uses this peer's awake
+        /// clock, including when the table catalog runs on a different clock.
+        pub fn submitSlotBoundAfterUntil(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const started = blk: {
-                const protection = try self.lockForMutation();
+                const protection = self.lockForMutation() catch |err| {
+                    if (deadline_awake_ns != null and err == error.Canceled) return error.ProposalNotStarted;
+                    return err;
+                };
                 defer self.unlockAfterMutation(protection);
+                if (deadline_awake_ns) |deadline| {
+                    if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
+                }
                 break :blk try self.log.proposeSlotBoundAfter(prefix, nonce, bytes);
             };
             return self.finishPayloadAfter(started, random, max_rounds);

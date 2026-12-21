@@ -735,6 +735,20 @@ test "QuePaxa routed rows survive a linked owner restart" {
         var log = if (pass == 0) try Log.create(a, &wal, cfg) else try Log.recover(a, &wal, cfg);
         defer log.deinit();
         var peer = Peer{ .alloc = a, .io = std.testing.io, .log = &log, .transport = .{ .ptr = &snapshot, .vtable = &.{ .execute = Catalog.remote } }, .config = .{ .key = @splat(71), .endpoints = .{""}, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 } };
+        const expired_entropy: std.Random.IoSource = .{ .io = peer.io };
+        const before_expired = log.committed;
+        const before_lsn = wal.lastLsn();
+        try std.testing.expectError(error.ProposalNotStarted, peer.submitSlotBoundAfterUntil(before_expired, 1, "expired", expired_entropy.interface(), 1, 0));
+        {
+            try peer.mutex.lock(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            var blocked = try peer.io.concurrent(Peer.submitSlotBoundAfterUntil, .{
+                &peer, before_expired, 2, "canceled", expired_entropy.interface(), 1, std.math.maxInt(u64),
+            });
+            try std.testing.expectError(error.ProposalNotStarted, blocked.cancel(peer.io));
+        }
+        try std.testing.expectEqual(before_expired, log.committed);
+        try std.testing.expectEqual(before_lsn, wal.lastLsn());
         var apply = try runtime.RaftTableApplyStateMachine.init(a, root, catalog, null);
         var bound = linked_owner_fixture.Bound.init(&apply.write_source) catch |err| {
             apply.deinit();
