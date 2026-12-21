@@ -75418,10 +75418,10 @@ test "db apply fences wait through their borrowed runtime only for mandatory flu
     }
     try std.testing.expect(!completed);
     try std.testing.expectEqual(0, ctx.applied_sequence_coalescer.last_flush_ns);
-    try std.testing.expectEqual(41, ctx.applied_sequence_coalescer.pending.get("text").?);
-    try std.testing.expectEqual(42, ctx.applied_sequence_coalescer.pending.get("vec").?);
+    try std.testing.expectEqual(41, ctx.applied_sequence_coalescer.pending.get("text").?.sequence);
+    try std.testing.expectEqual(42, ctx.applied_sequence_coalescer.pending.get("vec").?.sequence);
     try ctx.applied_sequence_coalescer.note(ctx.alloc, "vec", 43);
-    try std.testing.expectEqual(43, ctx.applied_sequence_coalescer.pending.get("vec").?);
+    try std.testing.expectEqual(43, ctx.applied_sequence_coalescer.pending.get("vec").?.sequence);
     try std.testing.expectEqual(1, ctx.stats.applied_sequence.skipped_flush_calls.load(.monotonic));
 }
 
@@ -83647,6 +83647,37 @@ fn prepareTextWalOutsideApply(
     return true;
 }
 
+test "db apply fences wait through their borrowed runtime with atomic checkpoint acknowledgement" {
+    const Case = struct {
+        fn run(alloc: Allocator) !void {
+            var pending: AppliedSequenceCoalescer = .{};
+            defer pending.deinit(alloc);
+            try pending.note(alloc, "text", 1);
+            try pending.note(alloc, "vec", 2);
+            try pending.note(alloc, "aux", 3);
+            var updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
+            defer {
+                for (updates.items) |update| alloc.free(@constCast(update.index_name));
+                updates.deinit(alloc);
+            }
+            pending.capture(alloc, &updates) catch |err| {
+                try std.testing.expectEqual(3, pending.pending.count());
+                try std.testing.expectEqual(1, pending.pending.get("text").?.sequence);
+                try std.testing.expectEqual(2, pending.pending.get("vec").?.sequence);
+                return err;
+            };
+            try pending.note(alloc, "text", 4);
+            pending.removePending(alloc, "vec");
+            try pending.note(alloc, "vec", 2);
+            pending.consumeCaptured(alloc, updates.items);
+            try std.testing.expectEqual(2, pending.pending.count());
+            try std.testing.expectEqual(4, pending.pending.get("text").?.sequence);
+            try std.testing.expectEqual(2, pending.pending.get("vec").?.sequence);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
 test "db apply fences wait through their borrowed runtime without pinning a busy progress writer" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("progress-gate");
@@ -83666,6 +83697,7 @@ test "db apply fences wait through their borrowed runtime without pinning a busy
     defer ctx.applied_sequence_flush_mutex.unlock(io);
     const coalescer = &ctx.applied_sequence_coalescer;
     try coalescer.note(ctx.alloc, "text", 1);
+    const last_flush = coalescer.last_flush_ns;
     var completed = false;
     {
         const original = ctx.store.runtime_store.write_gate;
@@ -83675,8 +83707,15 @@ test "db apply fences wait through their borrowed runtime without pinning a busy
         ctx.store.runtime_store.write_gate = &gate;
         defer ctx.store.runtime_store.write_gate = original;
         try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, false, &completed));
-        try std.testing.expectEqual(1, coalescer.pending.get("text").?);
+        try std.testing.expectEqual(1, coalescer.pending.get("text").?.sequence);
+        try std.testing.expectEqual(last_flush, coalescer.last_flush_ns);
         try std.testing.expect(coalescer.join_after_ns != 0);
+        // Reproduce a gate held beyond the shared-fence fairness deadline.
+        coalescer.join_after_ns = 1;
+        try std.testing.expect(!try flushPendingAppliedSequencesLocked(ctx, false, &completed));
+        try std.testing.expectEqual(1, coalescer.join_after_ns);
+        try std.testing.expectEqual(last_flush, coalescer.last_flush_ns);
+        try std.testing.expectEqual(1, coalescer.pending.get("text").?.sequence);
         try std.testing.expect(ctx.apply_mutex.tryLockExclusive());
         ctx.apply_mutex.unlockExclusive();
     }
@@ -83835,7 +83874,7 @@ fn flushFinishedDenseAppliedSequenceLocked(
     return true;
 }
 
-/// Drains the coalescer under `applied_sequence_mutex` -- a brief critical
+/// Captures the coalescer under `applied_sequence_mutex` -- a brief critical
 /// section that never yields -- then runs the durable commit below without
 /// that lock held. The caller must hold `applied_sequence_flush_mutex` for
 /// the duration of this call (see that field's doc comment): the commit
@@ -83851,7 +83890,6 @@ fn flushPendingAppliedSequencesLocked(
 ) !bool {
     var text_stage_ns: u64 = 0;
     var publish_ns: u64 = 0;
-    var opportunistic = false;
     var admitted_at: ?u64 = null;
     defer if (admitted_at) |started| ctx.apply_mutex.unlockSharedTraced(started, @src());
     const flush_start_ns = monotonicTimeNs();
@@ -83876,7 +83914,6 @@ fn flushPendingAppliedSequencesLocked(
                 return false;
             },
             .try_shared => {
-                opportunistic = true;
                 try enforcePortableRuntimeGateOptional(&ctx.portable_runtime_activation_pending);
                 if (!ctx.apply_mutex.tryLockShared()) {
                     coalescer.noteBusy(flush_start_ns);
@@ -83888,18 +83925,7 @@ fn flushPendingAppliedSequencesLocked(
             },
             .wait_shared => {},
         }
-        try updates.ensureTotalCapacity(ctx.alloc, ctx.applied_sequence_coalescer.pending.count());
-        var it = ctx.applied_sequence_coalescer.pending.iterator();
-        while (it.next()) |entry| {
-            updates.appendAssumeCapacity(.{
-                .index_name = entry.key_ptr.*,
-                .sequence = entry.value_ptr.*,
-            });
-        }
-        // Transfer all key allocations to updates. Subsequent notes own
-        // fresh keys and cannot invalidate this batch during the commit.
-        ctx.applied_sequence_coalescer.pending.clearRetainingCapacity();
-        ctx.applied_sequence_coalescer.last_flush_ns = monotonicTimeNs();
+        try coalescer.capture(ctx.alloc, &updates);
     }
     const sync_ns: u64 = 0;
     var posting_publish_ns: u64 = 0;
@@ -83920,7 +83946,16 @@ fn flushPendingAppliedSequencesLocked(
         const enriched_updates = try appliedSequenceUpdatesWithConfigHashes(ctx.alloc, ctx.index_manager, updates.items);
         defer ctx.alloc.free(enriched_updates);
         const stage_start = monotonicTimeNs();
-        const text_prepared = !force and try prepareTextWalOutsideApply(ctx, enriched_updates, &admitted_at, {});
+        const text_prepared = !force and (prepareTextWalOutsideApply(ctx, enriched_updates, &admitted_at, {}) catch |err| {
+            // A retired generation must never seed a replacement's progress.
+            // Its replay owner will supply fresh notes for the new catalog.
+            if (err == error.WouldBlock and admitted_at != null) {
+                var seq_lock = lockAtomicWithBackoffProfiledIo(&ctx.applied_sequence_mutex, &ctx.stats.applied_sequence_mutex, ctx.io orelse std.Options.debug_io);
+                defer seq_lock.unlock();
+                ctx.applied_sequence_coalescer.consumeCaptured(ctx.alloc, updates.items);
+            }
+            return err;
+        });
         if (text_prepared) {
             text_stage_ns = elapsedSince(stage_start);
             posting_publish_ns +|= text_stage_ns;
@@ -83992,18 +84027,14 @@ fn flushPendingAppliedSequencesLocked(
             generic_updates.items.len > 0,
             enriched_updates,
             closing_status_force,
-            if (force or closing_status_force) .durable else if (opportunistic) .opportunistic else .deferred,
+            // Joining the shared fence prevents starvation of the replay
+            // worker. It never authorizes waiting for a second lock while
+            // holding that fence. Only mandatory barriers may wait here.
+            if (force or closing_status_force) .durable else .opportunistic,
         ) catch |err| {
             if (err != error.ProgressWriterBusy) return err;
-            // No progress/status write began. Durable effects may already
-            // exist. Repeating their checkpoint is safe. Merge concurrent
-            // notes by maximum and retain the original join deadline.
-            const io = ctx.io orelse std.Options.debug_io;
-            var seq_lock = lockAtomicWithBackoffProfiledIo(&ctx.applied_sequence_mutex, &ctx.stats.applied_sequence_mutex, io);
-            defer seq_lock.unlock();
-            const coalescer = &ctx.applied_sequence_coalescer;
-            for (updates.items) |update| try coalescer.note(ctx.alloc, update.index_name, update.sequence);
-            coalescer.noteBusy(flush_start_ns);
+            // No mutation began. The flush owner alone controls admission.
+            ctx.applied_sequence_coalescer.noteBusy(flush_start_ns);
             _ = ctx.stats.applied_sequence.skipped_flush_calls.fetchAdd(1, .monotonic);
             return false;
         };
@@ -84013,13 +84044,14 @@ fn flushPendingAppliedSequencesLocked(
         ctx.applied_sequence_coalescer.published(finished, publish_ns, ctx.apply_mutex.exclusive_waiters.load(.acquire) != 0);
         break :blk finished -| save_start_ns;
     };
-    // The coalescer's pending map was already drained (and last_flush_ns
-    // updated) under applied_sequence_mutex above, before this unlocked
-    // commit ran -- see this function's doc comment. Clearing it again
-    // here would discard any note() that arrived while this commit was in
-    // flight.
     ctx.apply_mutex.unlockSharedTraced(admitted_at.?, @src());
     admitted_at = null;
+    {
+        var seq_lock = lockAtomicWithBackoffProfiledIo(&ctx.applied_sequence_mutex, &ctx.stats.applied_sequence_mutex, ctx.io orelse std.Options.debug_io);
+        defer seq_lock.unlock();
+        ctx.applied_sequence_coalescer.consumeCaptured(ctx.alloc, updates.items);
+        ctx.applied_sequence_coalescer.last_flush_ns = monotonicTimeNs();
+    }
     const flush_ns = elapsedSince(flush_start_ns);
     if (types.write_stall_trace.enabled()) {
         std.log.info("antfly_stall_checkpoint force={} count={} text_stage_and_reentry_ns={} publish_ns={} effects_ns={} seal_ns={} file_ns={} status_ns={} total_ns={}", .{

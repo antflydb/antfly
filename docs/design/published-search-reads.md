@@ -226,6 +226,39 @@ admits another reader, clears diagnostic state at the last release and
 leaves the wake epoch unchanged. The new trace phases still need a
 server workload to attribute the delays from run 894.
 
+#### Apply contention follow-up
+
+Run 898 used the stripped, traced migration build 897 (86/86 steps,
+local checkpoint `61739215e6`). With 120,000 rows, 16 shards and 20
+replacements it returned 55 exact reads, nine internal read-index
+timeouts and one uncertain outcome. Passing the short test establishes
+neither availability nor release readiness.
+
+* The checkpoint on apply lock 162 failed fast at 770290563436000 ns.
+  At 770291598029000 ns it joined after the coalescer deadline. Opening
+  its writer took 7,666 ms at normal memory pressure. The last reader
+  released after 7,674 ms of deferred close admission. Another optional
+  progress open took 8,164 ms. Keep writer admission nonblocking even
+  when the flush joins the shared apply fence. Forced durability and
+  lifecycle barriers still wait.
+* On another group at index 274, the 6,533 ms commit spent 6,138 ms
+  between immutable build and backend reacquisition. The log shows the
+  pre-WAL hard-pressure path. Recheck pressure after cache reclamation.
+  Schedule resident partial windows on both the primary detached queue
+  and dedicated maintenance workers. Keep hard admission and local caps.
+* Keep pending watermarks owned by the coalescer while a serialized
+  flush holds copied names. Acknowledge only entries unchanged since
+  capture. A busy writer cannot require a fallible requeue or advance
+  the successful flush time. Invalidation must never transfer a retired
+  generation's progress to its replacement.
+
+Run 899 passed six selected tests and the FD admission link test with
+`zig build lsm-backend-test -Dtest-filter='lsm backend aggregate' -Dstrip=true -j1`.
+The detached queue test verifies duplicate scheduling, visibility before
+and after publication and eventual removal of the partial window.
+Repeat the traced seed and strict 600-replacement gate before accepting
+the changes. The duration of the underlying writer remains unexplained.
+
 #### Ordered shutdown and managed-host checks
 
 Shutdown owns the same driver mutex as a regular turn. Once closing
