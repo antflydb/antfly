@@ -578,6 +578,120 @@ def test_released_lite_export_to_pinned_encrypted_file(monkeypatch):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_pinned_multiframe_backup_rotation(monkeypatch):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_disk("archive-pin") as (volume, offline):
+        monkeypatch.setenv("TMPDIR", str(volume))
+        writer = keyring(volume / "writer.json", "writer")
+        wrapper = keyring(volume / "wrapper.json", "wrapper")
+        recovery = keyring(volume / "recovery.json", "recovery")
+        destination = keyring(volume / "destination.json", "destination")
+        source = volume / "source.aflite"
+        plain = volume / "plain.afb"
+        sealed = volume / "sealed.afe"
+        wrapped = volume / "wrapped.afe"
+        rotated = volume / "rotated.afe"
+        target = volume / "target.aflite"
+        batch = volume / "input.json"
+        records = {str(i): {"payload": secrets.token_hex(16384)} for i in range(48)}
+        batch.write_text(json.dumps({"inserts": records}))
+        lite_cli(binary, volume, "init", source)
+        lite_cli(binary, volume, "batch", source, "--file", batch)
+        lite_cli(binary, volume, "backup", source, "--out", plain)
+        assert plain.stat().st_size > 2 * 256 * 1024
+        source.unlink()
+        batch.unlink()
+
+        def digest(path):
+            with path.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+
+        def transform(op, path, output, ring, pin, *options, check=True):
+            return subprocess.run(
+                [
+                    binary,
+                    "backup",
+                    op,
+                    "--input",
+                    path,
+                    "--out",
+                    output,
+                    "--keyring",
+                    ring,
+                    "--source-sha256",
+                    pin,
+                    *options,
+                ],
+                cwd=volume,
+                capture_output=True,
+                timeout=90,
+                check=check,
+            )
+
+        transform("encrypt", plain, sealed, writer, digest(plain))
+        plain.unlink()
+        original = digest(sealed)
+        transform("rewrap", sealed, wrapped, writer, original, "--new-keyring", wrapper)
+        sealed.unlink()
+        writer.unlink()
+        # The same authenticated frames under a new wrapper are a different file.
+        result = transform(
+            "rekey",
+            wrapped,
+            rotated,
+            wrapper,
+            original,
+            "--new-keyring",
+            recovery,
+            check=False,
+        )
+        assert result.returncode and b"BackupArtifactIntegrityMismatch" in result.stderr
+        assert not rotated.exists() and not list(volume.glob("*.partial-*"))
+        transform(
+            "rekey",
+            wrapped,
+            rotated,
+            wrapper,
+            digest(wrapped),
+            "--new-keyring",
+            recovery,
+        )
+        wrapped.unlink()
+        wrapper.unlink()
+        retained = digest(rotated)
+        with offline():
+            assert not volume.is_mount()
+        lite_cli(
+            binary,
+            volume,
+            "restore",
+            rotated,
+            "--keyring",
+            recovery,
+            "--source-sha256",
+            retained,
+            "--out",
+            target,
+            key=destination,
+        )
+        rotated.unlink()
+        recovery.unlink()
+        lite_cli(binary, volume, "check", target, key=destination)
+        for key in records:
+            result = lite_cli(
+                binary,
+                volume,
+                "lookup",
+                target,
+                "--key",
+                key,
+                "--readonly",
+                key=destination,
+            )
+            assert json.loads(result.stdout)["_source"] == records[key]
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     old_key = keyring(tmp_path / "historical.json", "historical")
@@ -1675,6 +1789,8 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
                 rotation,
                 "--input",
                 original,
+                "--source-sha256",
+                original_evidence["sha256"],
                 "--out",
                 retained,
                 "--keyring",

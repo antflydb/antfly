@@ -65,14 +65,25 @@ includes its companion manifest inside that file. A native export encloses
 the full bundle. The original server backup and its retention policy still
 apply. Provision encrypted volumes or bucket encryption for the repository.
 
-To protect a previously exported archive and its adjacent companion, run:
+To protect a previously exported archive, keep its adjacent companion
+alongside it. Set `SOURCE_SHA256` to the archive digest recorded in your
+trusted recovery inventory at export time.
 
 ```sh
-antfly backup encrypt --input snapshot.afb --out snapshot.afe --keyring /run/keys/backup.json
+antfly backup encrypt --input snapshot.afb --out snapshot.afe --keyring /run/keys/backup.json \
+  --source-sha256 "$SOURCE_SHA256"
 antfly backup inspect --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work
 antfly restore --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work \
   --table recovered --connection backups --location file:///srv/backups
 ```
+
+The optional `--source-sha256` flag on `encrypt`, `rewrap` and `rekey`
+takes 64 hexadecimal characters. It covers the entire input file. For
+`encrypt`, separately protect the companion and its association with the
+archive. For either rotation command, use the ciphertext digest of the
+selected AFE generation from your inventory. After rotation, record a
+new digest even when the encrypted payload frames are unchanged. A
+mismatch stops publication and leaves the input in place.
 
 Mount a recovery keyring readable only by the backup or recovery identity.
 Its JSON object has an `active` key ID and a `keys` array. Each entry has an

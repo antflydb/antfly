@@ -4506,11 +4506,26 @@ To rotate a portable stream key without writing a plaintext archive, use
 frames, use `backup rewrap`. Verify the output and recover it in isolation
 before retiring an original key. Retained copies still need their own keys.
 
+Supply the selected generation’s previously recorded `backup verify`
+`sha256` as `SOURCE_SHA256`. Both rotation commands accept this optional
+pin. Antfly checks the complete AFE input while processing frames and
+discards the staged output on mismatch. Record the new digest after
+verification. Rewrapping changes the digest because the envelope changes.
+
 ```sh
 antfly backup rekey --input old.afe --out rotated.afe \
-  --keyring old.json --new-keyring recovery.json
+  --keyring old.json --new-keyring recovery.json --source-sha256 "$SOURCE_SHA256"
 antfly backup verify --input rotated.afe --keyring recovery.json
 ```
+
+The [local recovery drills](e2e/antfly/test_encrypted_volume_recovery.py)
+passed with stripped macOS arm64 Debug CLI `0605d0959a23`. Portable
+and native restores used pinned input for both rotation modes on
+encrypted APFS. The multi-frame Lite drill sealed an AFB, rewrapped it,
+rejected the original ciphertext digest during rekey, and retried with
+the new digest. After removing the earlier keys and remounting the
+volume, it restored into a separately encrypted file. All 48 documents
+matched after removal of the final archive and recovery key.
 
 Encrypted Lite pages, checkpoint metadata, redo records and redo frontiers
 use AES-256-GCM. Each write uses a fresh 192-bit random salt and derives a
@@ -11997,11 +12012,13 @@ For a v0.3.10 Lite file (format 7), use that release’s embedded SDK and
 native library to open the file and call `db.backup_to_file(path)` with a
 fresh `.afb` path on an encrypted volume. This export contains plaintext.
 Use a separate process with the current CLI to seal the embedded image.
-Keep the exported file isolated from server manifest sidecars.
+Keep the exported file isolated from server manifest sidecars. Set
+`SOURCE_SHA256` to the SHA-256 digest recorded at export. The optional
+pin covers the AFB file alone and is checked during encryption.
 
 ```sh
 antfly backup encrypt --input /secure/source.afb --out /secure/transfer.afe \
-  --keyring /keys/transfer.json --cipher aes256-gcm
+  --keyring /keys/transfer.json --cipher aes256-gcm --source-sha256 "$SOURCE_SHA256"
 ```
 
 Use the current embedded SDK to stream the archive into a fresh owner.

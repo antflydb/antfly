@@ -1377,11 +1377,7 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
     while (args.next()) |arg| {
         if (operation != .backup and std.mem.eql(u8, arg, "--source-sha256")) {
             if (source_sha256 != null) return error.DuplicateArgument;
-            const hex = try nextRequiredArg(args);
-            if (hex.len != 64) return error.InvalidArguments;
-            var digest: [32]u8 = undefined;
-            _ = std.fmt.hexToBytes(&digest, hex) catch return error.InvalidArguments;
-            source_sha256 = digest;
+            source_sha256 = try backup_files.parseSourceSha256(try nextRequiredArg(args));
             continue;
         }
         if (std.mem.eql(u8, arg, "--replace") and operation != .backup) {

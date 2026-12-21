@@ -230,36 +230,42 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
     new = recovery_key("new")
     baseline = inspect(fixture)
     assert baseline["completeness"]["scan_complete"]
-    backup("encrypt", "--input", fixture, "--out", original, "--keyring", old)
+
+    def transform(operation, source, destination, *options):
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        args = (
+            operation,
+            "--input",
+            source,
+            "--out",
+            destination,
+            "--keyring",
+            old,
+            *options,
+        )
+        for flags, error in (
+            (("0" * 64,), b"BackupArtifactIntegrityMismatch"),
+            (("z" * 64,), b"InvalidArguments"),
+            ((digest[:-1],), b"InvalidArguments"),
+            ((digest, "--source-sha256", digest), b"DuplicateArgument"),
+        ):
+            refused = backup(*args, "--source-sha256", *flags, check=False)
+            assert refused.returncode != 0 and error in refused.stderr, refused.stderr
+            assert not destination.exists()
+            assert not list(tmp_path.glob("*.partial-*"))
+        backup(*args, "--source-sha256", digest.upper())
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+
+    transform("encrypt", fixture, original)
     assert inspect(original)["completeness"]["failure_code"] == "backup_key_required"
-    backup(
-        "rewrap",
-        "--input",
-        original,
-        "--out",
-        rotated,
-        "--keyring",
-        old,
-        "--new-keyring",
-        new,
-    )
+    transform("rewrap", original, rotated, "--new-keyring", new)
     assert (
         inspect(rotated, "--keyring", old)["completeness"]["failure_code"]
         == "backup_key_unavailable"
     )
     rekeyed = tmp_path / "rekeyed.afe"
-    backup(
-        "rekey",
-        "--input",
-        original,
-        "--out",
-        rekeyed,
-        "--keyring",
-        old,
-        "--new-keyring",
-        new,
-        "--cipher",
-        "aes256-gcm",
+    transform(
+        "rekey", original, rekeyed, "--new-keyring", new, "--cipher", "aes256-gcm"
     )
 
     def cipher(path, key):

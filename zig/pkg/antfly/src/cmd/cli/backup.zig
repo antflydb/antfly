@@ -109,15 +109,21 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
     var keyring: ?[]const u8 = null;
     var new_keyring: ?[]const u8 = null;
     var cipher: ?encrypted.Cipher = null;
+    var source_sha256: ?[32]u8 = null;
     while (args.next()) |arg| {
         if (cli.isHelpArg(arg)) {
             switch (command) {
-                .encrypt => cli.output.notice("usage: antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE [--cipher CIPHER]\n", .{}),
-                .rewrap => cli.output.notice("usage: antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW\n", .{}),
-                .rekey => cli.output.notice("usage: antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER]\n", .{}),
+                .encrypt => cli.output.notice("usage: antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE [--cipher CIPHER] [--source-sha256 HEX]\n", .{}),
+                .rewrap => cli.output.notice("usage: antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--source-sha256 HEX]\n", .{}),
+                .rekey => cli.output.notice("usage: antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER] [--source-sha256 HEX]\n", .{}),
             }
             if (command != .rewrap) cli.output.notice("Cipher: aes256-gcm\n", .{});
             return;
+        }
+        if (std.mem.eql(u8, arg, "--source-sha256")) {
+            if (source_sha256 != null) return error.DuplicateArgument;
+            source_sha256 = try encrypted.parseSourceSha256(try nextRequired(args));
+            continue;
         }
         if (command != .rewrap and std.mem.eql(u8, arg, "--cipher")) {
             if (cipher != null) return error.DuplicateArgument;
@@ -131,11 +137,12 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
     const source = input orelse return error.MissingArgument;
     const destination = output orelse return error.MissingArgument;
     const recovery = keyring orelse return error.BackupKeyRequired;
-    switch (command) {
-        .encrypt => try encrypted.encryptWithCipher(allocator, io, source, destination, recovery, cipher),
-        .rewrap => try encrypted.rewrap(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired),
-        .rekey => try encrypted.rekeyWithCipher(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired, cipher),
-    }
+    const operation: encrypted.ArchiveTransform = switch (command) {
+        .encrypt => .{ .encrypt = cipher },
+        .rewrap => .{ .rewrap = new_keyring orelse return error.BackupKeyRequired },
+        .rekey => .{ .rekey = .{ .new_keyring = new_keyring orelse return error.BackupKeyRequired, .cipher = cipher } },
+    };
+    try encrypted.transformArchive(allocator, io, source, destination, recovery, operation, source_sha256);
     try cli.output.acknowledge("backup");
 }
 
@@ -1014,12 +1021,12 @@ pub const usage =
     \\  antfly backup --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--format native|portable] [--url <url>]
     \\  antfly backup --list --connection <id> --location <uri> [--limit <1-1000>] [--cursor <cursor>] [--output json] [--url <url>]
     \\
-    \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE [--cipher CIPHER]
+    \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE [--cipher CIPHER] [--source-sha256 HEX]
     \\  antfly backup manifest-statement --help
     \\  antfly backup verify-manifest --help
     \\  antfly backup verify --input FILE.afe --keyring FILE [--max-input-bytes N] [--max-expanded-bytes N]
-    \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
-    \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER]
+    \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--source-sha256 HEX]
+    \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER] [--source-sha256 HEX]
     \\  antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--native-primary-keyring FILE --native-primary-owners FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
     \\
     \\notes:
