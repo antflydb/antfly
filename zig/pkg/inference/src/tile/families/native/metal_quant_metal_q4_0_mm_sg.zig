@@ -44,11 +44,8 @@ pub const source_0 =
     \\
 ;
 
-const grouped_projection = @import("std").mem.cutPrefix(
-    u8,
-    @embedFile("metal/grouped_q4_0_projection.metal"),
-    @import("../../source_boundary.zig").apache_header,
-).?;
+// The plane-table kernels live in `lib/tile`'s `grouped_q4_0_projection.zig`.
+const grouped_projection = @import("antfly_tile").grouped_q4_0_projection.metal_source;
 
 // The A4B MoE block's expert count (128) and gathered FP32 input row width
 // (2816) are this family's shape; the routed-grouping description itself
