@@ -128,6 +128,12 @@ func (s *tenantSegmentWriter) frame(value any, ordinal uint64) error {
 	// Encode appends a newline. Keep the exact Marshal wire representation.
 	raw := out.Bytes()[4 : out.Len()-1]
 	defer clear(raw)
+	return s.frameBytes(raw, ordinal)
+}
+
+// raw is either the encoder's in-place payload or disjoint borrowed
+// plaintext from a frame authenticated under the previous key.
+func (s *tenantSegmentWriter) frameBytes(raw []byte, ordinal uint64) error {
 	size, err := tenantFrameSize(len(raw), s.aead.Overhead())
 	if err != nil {
 		return err

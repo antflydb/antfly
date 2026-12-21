@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,7 @@ type tenantStreamInfo struct {
 	tenant, column string
 	cursor         TenantLogCursor
 	rows           int
+	terminal       uint64
 	archive        string
 	header         []byte
 }
@@ -210,6 +212,7 @@ func (frames *tenantFrameBuffer) readSnapshot(ctx context.Context, r io.Reader, 
 			return nil, err
 		}
 		if page.Next == "" {
+			s.terminal = ordinal
 			break
 		}
 		if emit != nil {
@@ -225,6 +228,90 @@ func (frames *tenantFrameBuffer) readSnapshot(ctx context.Context, r io.Reader, 
 	}
 	s.archive = hex.EncodeToString(digest.Sum(nil))
 	return s, nil
+}
+
+func (frames *tenantFrameBuffer) preflight(ctx context.Context, r io.ReadSeeker, aead cipher.AEAD, tenant, source, sourceSHA256 string) (*tenantStreamInfo, error) {
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	// Each frame is cleared by read, including on error. Reuse its storage
+	// across both passes, keeping all decoded data and hash state independent.
+	s, err := frames.readSnapshot(ctx, r, aead, tenant, source, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if sourceSHA256 != "" && sourceSHA256 != s.archive {
+		return nil, errTenantBackup
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// RekeyTenantSnapshot authenticates an immutable snapshot against a trusted
+// lowercase ciphertext SHA-256 before writing to a separate destination.
+// It preserves the exact page data, frame boundaries and cursor. Discard
+// partial output on error. Publish the new digest only after durable sync.
+// Retain the old key for any old copies and outstanding restore attempts.
+func RekeyTenantSnapshot(ctx context.Context, dst io.Writer, r io.ReadSeeker, tenant, source string, oldKey, newKey []byte, sourceSHA256 string) (TenantLogCursor, error) {
+	var zero TenantLogCursor
+	if dst == nil || r == nil || !tenantIdentifier.MatchString(source) || !validPublicationDigest(sourceSHA256) {
+		return zero, errTenantBackup
+	}
+	oldCipher, err := tenantBackupCipher(oldKey)
+	if err != nil {
+		return zero, err
+	}
+	newCipher, err := tenantBackupCipher(newKey)
+	if err != nil {
+		return zero, err
+	}
+	if subtle.ConstantTimeCompare(oldKey, newKey) == 1 {
+		return zero, errTenantBackup
+	}
+	var frames tenantFrameBuffer
+	info, err := frames.preflight(ctx, r, oldCipher, tenant, source, sourceSHA256)
+	if err != nil {
+		return zero, err
+	}
+	digest := sha256.New()
+	in := io.TeeReader(r, digest)
+	header := make([]byte, len(info.header))
+	if _, err := io.ReadFull(in, header); err != nil {
+		return zero, err
+	}
+	if !bytes.Equal(header, info.header) {
+		return zero, errTenantBackup
+	}
+	out, err := newTenantStreamWriter(dst, newCipher, source)
+	if err != nil {
+		return zero, err
+	}
+	// The preflight validated all logical records. Authenticate each frame
+	// again without decoding its JSON. Withhold the terminal frame until
+	// the second pass matches the complete retained ciphertext.
+	for ordinal := uint64(0); ordinal <= info.terminal; ordinal++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		err := frames.withPlaintext(in, oldCipher, header, ordinal, maxStreamFrame, func(raw []byte) error {
+			if ordinal == info.terminal {
+				var extra [1]byte
+				if _, err := io.ReadFull(in, extra[:]); err != io.EOF || hex.EncodeToString(digest.Sum(nil)) != sourceSHA256 {
+					return errTenantBackup
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return out.frameBytes(raw, ordinal)
+		})
+		if err != nil {
+			return zero, err
+		}
+	}
+	return info.cursor, nil
 }
 
 // RestoreTenantSnapshot verifies a complete immutable encrypted file before
@@ -253,20 +340,9 @@ func (c *AntflyClient) restoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 	if err != nil {
 		return 0, err
 	}
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return 0, err
-	}
-	// Each frame is cleared by read, including on error. Reuse its storage
-	// across both passes, keeping all decoded data and hash state independent.
 	var frames tenantFrameBuffer
-	s, err := frames.readSnapshot(ctx, r, aead, tenant, source, nil, nil)
+	s, err := frames.preflight(ctx, r, aead, tenant, source, sourceSHA256)
 	if err != nil {
-		return 0, err
-	}
-	if sourceSHA256 != "" && sourceSHA256 != s.archive {
-		return 0, errTenantBackup
-	}
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
 	base := tenantRestoreRequest{TenantID: tenant, TenantColumn: s.column, Total: s.rows, Archive: s.archive}

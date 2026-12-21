@@ -385,6 +385,48 @@ func TestTenantSnapshotFrames(t *testing.T) {
 	if err != nil || info.rows != 1 || info.cursor.After != 2 {
 		t.Fatal(info, err)
 	}
+	t.Run("rekey", func(t *testing.T) {
+		replacement := bytes.Repeat([]byte{19}, 32)
+		reader, err := tenantBackupCipher(replacement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		for _, tc := range []struct {
+			old, next []byte
+			digest    string
+		}{
+			{key, key, info.archive},
+			{key, nil, info.archive},
+			{replacement, key, info.archive},
+			{key, replacement, ""},
+			{key, replacement, strings.Repeat("0", 64)},
+		} {
+			cursor, err := RekeyTenantSnapshot(t.Context(), &out, bytes.NewReader(valid), "t0", "docs", tc.old, tc.next, tc.digest)
+			if err == nil || cursor != (TenantLogCursor{}) || out.Len() != 0 {
+				t.Fatal("unexpected output on invalid rekey")
+			}
+		}
+		interrupted := &interruptedTenantSnapshot{SectionReader: io.NewSectionReader(bytes.NewReader(valid), 0, int64(len(valid))), end: int64(len(valid) - 1)}
+		if cursor, err := RekeyTenantSnapshot(t.Context(), &out, interrupted, "t0", "docs", key, replacement, info.archive); err == nil || cursor != (TenantLogCursor{}) || out.Len() <= len(header) {
+			t.Fatal("expected partial output without terminal frame")
+		}
+		if _, err := readTenantSnapshot(t.Context(), bytes.NewReader(out.Bytes()), reader, "t0", "docs", nil, nil); err == nil {
+			t.Fatal("accepted interrupted rekey")
+		}
+		out.Reset()
+		cursor, err := RekeyTenantSnapshot(t.Context(), &out, bytes.NewReader(valid), "t0", "docs", key, replacement, info.archive)
+		if err != nil || cursor != info.cursor || out.Len() != len(valid) {
+			t.Fatal("rekey", cursor, err)
+		}
+		if _, err := readTenantSnapshot(t.Context(), bytes.NewReader(out.Bytes()), cipher, "t0", "docs", nil, nil); err == nil {
+			t.Fatal("old key opened new snapshot")
+		}
+		rotated, err := readTenantSnapshot(t.Context(), bytes.NewReader(out.Bytes()), reader, "t0", "docs", nil, nil)
+		if err != nil || rotated.archive == info.archive || rotated.rows != info.rows || rotated.terminal != info.terminal || rotated.cursor != info.cursor {
+			t.Fatal("rotated checkpoint mismatch", err)
+		}
+	})
 	damaged := bytes.Clone(valid)
 	damaged[len(header)+4] ^= 1
 	for _, bad := range [][]byte{damaged, valid[:len(valid)-1], append(bytes.Clone(valid), 0)} {
@@ -434,28 +476,51 @@ func createTenantStreamFile(t *testing.T, dir, name string) *os.File {
 	return f
 }
 
-func TestTenantPinnedStream(t *testing.T) {
+func TestTenantRotatingStream(t *testing.T) {
 	args := flag.Args()
-	if len(args) != 3 || (args[0] != "tenant-stream-export" && args[0] != "tenant-stream-restore") {
+	if len(args) != 3 || !strings.HasPrefix(args[0], "tenant-stream-") {
 		t.Skip("requires local tenant streaming fixture")
 	}
 	var auth struct {
-		Password string
-		Key      []byte
-		Pins     TenantSegmentPins
+		Password                        string
+		Key, SegmentKey, DestinationKey []byte
+		Pins                            TenantSegmentPins
+		SourceSHA256                    string
 	}
-	if err := json.NewDecoder(io.LimitReader(os.Stdin, 512)).Decode(&auth); err != nil {
+	if err := json.NewDecoder(io.LimitReader(os.Stdin, 1024)).Decode(&auth); err != nil {
 		t.Fatal(err)
 	}
-	c := tenantFixtureClient(t, args[1], "tenant-worker", auth.Password)
-	if args[0] == "tenant-stream-export" {
-		exportTenantStream(t, c, args[2], auth.Key)
-	} else {
-		restoreTenantStream(t, c, args[2], auth.Key, auth.Pins)
+	dir := args[2]
+	switch args[0] {
+	case "tenant-stream-export":
+		exportTenantStream(t, tenantFixtureClient(t, args[1], "tenant-worker", auth.Password), dir, auth.Key, auth.SegmentKey)
+	case "tenant-stream-merge":
+		mergeTenantStream(t, dir, auth.Key, auth.SegmentKey, auth.DestinationKey, auth.Pins)
+	case "tenant-stream-rekey":
+		f, err := os.Open(filepath.Join(dir, "merged"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		dst := createTenantStreamFile(t, dir, "rotated")
+		cursor, err := RekeyTenantSnapshot(t.Context(), dst, f, "t0", "tenant_docs", auth.Key, auth.DestinationKey, auth.SourceSHA256)
+		if err != nil || cursor.After != 2 {
+			t.Fatal("rotation failed", err)
+		}
+		if err := dst.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	case "tenant-stream-restore":
+		if len(auth.SegmentKey) != 0 || len(auth.DestinationKey) != 0 || auth.Pins != (TenantSegmentPins{}) {
+			t.Fatal("unexpected historical material")
+		}
+		restoreTenantStream(t, tenantFixtureClient(t, args[1], "tenant-worker", auth.Password), dir, auth.Key, auth.SourceSHA256)
+	default:
+		t.Fatal("unknown stream phase")
 	}
 }
 
-func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
+func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key, segmentKey []byte) {
 	ctx := t.Context()
 	base := createTenantStreamFile(t, dir, "base")
 	baseHash := sha256.New()
@@ -487,7 +552,7 @@ func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
 		t.Fatal(err)
 	}
 	segment := createTenantStreamFile(t, dir, "segment")
-	end, err := c.WriteTenantSnapshotSegmentPinned(ctx, segment, base, "t0", "tenant_docs", key, fmt.Sprintf("%x", baseHash.Sum(nil)))
+	end, err := c.WriteTenantSnapshotSegmentPinned(ctx, segment, base, "t0", "tenant_docs", key, segmentKey, fmt.Sprintf("%x", baseHash.Sum(nil)))
 	if err != nil || end.After != 2 {
 		t.Fatal(end, err)
 	}
@@ -513,7 +578,7 @@ func (l *lostTenantRestoreAck) RoundTrip(r *http.Request) (*http.Response, error
 	return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(`{"error":"tenant operation unavailable"}`))}, nil
 }
 
-func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte, pins TenantSegmentPins) {
+func mergeTenantStream(t *testing.T, dir string, key, segmentKey, destinationKey []byte, pins TenantSegmentPins) {
 	ctx := t.Context()
 	base, err := os.Open(filepath.Join(dir, "base"))
 	if err != nil {
@@ -526,12 +591,22 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte, 
 	}
 	defer segment.Close()
 	next := createTenantStreamFile(t, dir, "merged")
-	hash := sha256.New()
-	applied, err := ApplyTenantSnapshotSegmentPinned(ctx, io.MultiWriter(next, hash), base, segment, "t0", "tenant_docs", key, dir, pins)
+	applied, err := ApplyTenantSnapshotSegmentPinned(ctx, next, base, segment, "t0", "tenant_docs", key, segmentKey, destinationKey, dir, pins)
 	if err != nil || applied.After != 2 {
-		t.Fatal(applied, err)
+		t.Fatal("merge failed", err)
 	}
-	pin := fmt.Sprintf("%x", hash.Sum(nil))
+	if err := next.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte, pin string) {
+	ctx := t.Context()
+	next, err := os.Open(filepath.Join(dir, "rotated"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
 	restore := func(r io.ReadSeeker) (int, error) {
 		return c.RestoreTenantSnapshotPinned(ctx, r, "t0", "tenant_docs", "tenant_restore", key, pin)
 	}

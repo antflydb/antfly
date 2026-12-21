@@ -2787,7 +2787,7 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
             _check_large_tenant_restore(cluster, archive, request.node.user_properties)
         else:
             _check_tenant_streamed_snapshot(cluster, archive)
-            expected.add("merged")
+            expected.update(("merged", "rotated"))
         assert len(roots) == 2
         assert {p.name for p in archive.iterdir()} == expected
         assert_no_cleartext(archive, markers)
@@ -3089,20 +3089,24 @@ def _check_large_tenant_restore(cluster, archive, properties):
 
 
 def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
-    key = base64.b64encode(secrets.token_bytes(32)).decode()
+    def fresh_key():
+        return base64.b64encode(secrets.token_bytes(32)).decode()
 
-    pins = {}
+    def digest(name):
+        with (tmp_path / name).open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
 
-    def run(op, url, password):
+    def run(op, url="offline", **payload):
         _run_tenant_probe(
-            "TestTenantPinnedStream",
+            "TestTenantRotatingStream",
             op,
             url,
             str(tmp_path),
-            input=json.dumps({"password": password, "key": key, "pins": pins}),
+            input=json.dumps(payload),
             timeout=90,
         )
 
+    key, segment_key = fresh_key(), fresh_key()
     with recovery_cluster() as source:
         base = _install_document_cluster(
             source,
@@ -3118,10 +3122,14 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
             source, base, ["tenant_docs"], password=password, replication=True
         )
         grant(export_rows=True, raw_changes=True, sql_transactions=True)
-        run("tenant-stream-export", base, password)
-        for filename, field in (("base", "BaseSHA256"), ("segment", "SegmentSHA256")):
-            with (tmp_path / filename).open("rb") as stream:
-                pins[field] = hashlib.file_digest(stream, "sha256").hexdigest()
+        run(
+            "tenant-stream-export",
+            base,
+            password=password,
+            key=key,
+            SegmentKey=segment_key,
+        )
+        pins = {"BaseSHA256": digest("base"), "SegmentSHA256": digest("segment")}
         source.assert_processes_alive()
 
     # Recreate schema and permissions on a fresh cluster. The destination
@@ -3136,7 +3144,27 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
         )
         grant(restore_rows=True)
         sql("SELECT label FROM tenant_docs", expected=403)
-        run("tenant-stream-restore", base, password)
+        merged_key, replacement = fresh_key(), fresh_key()
+        run(
+            "tenant-stream-merge",
+            key=key,
+            SegmentKey=segment_key,
+            DestinationKey=merged_key,
+            pins=pins,
+        )
+        run(
+            "tenant-stream-rekey",
+            key=merged_key,
+            DestinationKey=replacement,
+            SourceSHA256=digest("merged"),
+        )
+        run(
+            "tenant-stream-restore",
+            base,
+            password=password,
+            key=replacement,
+            SourceSHA256=digest("rotated"),
+        )
         labels = [f"added-{i:03d}" for i in range(129)]
         labels.extend(row_label("t0", i) for i in range(9))
         assert sql("SELECT count(*) FROM tenant_restore")["rows"] == [["138"]]

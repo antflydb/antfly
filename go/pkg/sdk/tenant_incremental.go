@@ -60,24 +60,29 @@ func snapshotSegmentBase(ctx context.Context, r io.Reader, aead cipher.AEAD, ten
 // head. Publish the new cursor only after durably storing the entire segment.
 // Discard the output on error. The client requires raw history permission.
 func (c *AntflyClient) WriteTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, key []byte) (TenantLogCursor, error) {
-	return c.writeTenantSnapshotSegment(ctx, dst, base, tenant, source, key, "")
+	return c.writeTenantSnapshotSegment(ctx, dst, base, tenant, source, key, key, "")
 }
 
 // WriteTenantSnapshotSegmentPinned also checks the base against its trusted
 // lowercase SHA-256 hex digest before requesting any log entries or writing
-// the segment. Follow the durability rules of WriteTenantSnapshotSegment.
-func (c *AntflyClient) WriteTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, key []byte, baseSHA256 string) (TenantLogCursor, error) {
+// the segment. The new segment can use an independent 32-byte key.
+// Follow the durability rules of WriteTenantSnapshotSegment.
+func (c *AntflyClient) WriteTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, baseKey, segmentKey []byte, baseSHA256 string) (TenantLogCursor, error) {
 	if !validPublicationDigest(baseSHA256) {
 		return TenantLogCursor{}, errTenantBackup
 	}
-	return c.writeTenantSnapshotSegment(ctx, dst, base, tenant, source, key, baseSHA256)
+	return c.writeTenantSnapshotSegment(ctx, dst, base, tenant, source, baseKey, segmentKey, baseSHA256)
 }
 
-func (c *AntflyClient) writeTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, key []byte, baseSHA256 string) (TenantLogCursor, error) {
+func (c *AntflyClient) writeTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Reader, tenant, source string, baseKey, segmentKey []byte, baseSHA256 string) (TenantLogCursor, error) {
 	if dst == nil || base == nil {
 		return TenantLogCursor{}, errTenantBackup
 	}
-	aead, err := tenantBackupCipher(key)
+	segmentCipher, err := tenantBackupCipher(segmentKey)
+	if err != nil {
+		return TenantLogCursor{}, err
+	}
+	aead, err := tenantBackupCipher(baseKey)
 	if err != nil {
 		return TenantLogCursor{}, err
 	}
@@ -88,7 +93,7 @@ func (c *AntflyClient) writeTenantSnapshotSegment(ctx context.Context, dst io.Wr
 	if baseSHA256 != "" && info.archive != baseSHA256 {
 		return TenantLogCursor{}, errTenantBackup
 	}
-	w := tenantSegmentWriter{w: dst, aead: aead, checksum: checksum}
+	w := tenantSegmentWriter{w: dst, aead: segmentCipher, checksum: checksum}
 	end := meta.Cursor
 	err = c.streamTenantLog(ctx, meta, func(head uint64) error {
 		end.After = head
@@ -112,7 +117,7 @@ func (c *AntflyClient) writeTenantSnapshotSegment(ctx context.Context, dst io.Wr
 // is needed. Keep the previous base and discard dst on error. Flush, close
 // and publish dst before accepting the returned cursor as durable.
 func ApplyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, key []byte, scratchDir string) (TenantLogCursor, error) {
-	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, key, scratchDir, nil)
+	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, key, key, key, scratchDir, nil)
 }
 
 // TenantSegmentPins identifies the exact encrypted inputs approved for one
@@ -123,22 +128,32 @@ type TenantSegmentPins struct {
 }
 
 // ApplyTenantSnapshotSegmentPinned checks both ciphertext digests before
-// writing any output. The logical snapshot binding still applies. When
+// writing any output. The logical snapshot binding still applies.
+// Supply the base, segment and output keys separately. The merged file
+// needs only destinationKey. Retained inputs still require their own keys. When
 // regenerating a base, use the digest recorded for that new ciphertext.
 // Follow the publication and cleanup rules of ApplyTenantSnapshotSegment.
-func ApplyTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, key []byte, scratchDir string, pins TenantSegmentPins) (TenantLogCursor, error) {
+func ApplyTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, baseKey, segmentKey, destinationKey []byte, scratchDir string, pins TenantSegmentPins) (TenantLogCursor, error) {
 	if !validPublicationDigest(pins.BaseSHA256) || !validPublicationDigest(pins.SegmentSHA256) {
 		return TenantLogCursor{}, errTenantBackup
 	}
-	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, key, scratchDir, &pins)
+	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, baseKey, segmentKey, destinationKey, scratchDir, &pins)
 }
 
-func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, key []byte, scratchDir string, pins *TenantSegmentPins) (TenantLogCursor, error) {
+func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, baseKey, segmentKey, destinationKey []byte, scratchDir string, pins *TenantSegmentPins) (TenantLogCursor, error) {
 	var zero TenantLogCursor
 	if base == nil || dst == nil || segment == nil {
 		return zero, errTenantBackup
 	}
-	aead, err := tenantBackupCipher(key)
+	outputCipher, err := tenantBackupCipher(destinationKey)
+	if err != nil {
+		return zero, err
+	}
+	segmentCipher, err := tenantBackupCipher(segmentKey)
+	if err != nil {
+		return zero, err
+	}
+	aead, err := tenantBackupCipher(baseKey)
 	if err != nil {
 		return zero, err
 	}
@@ -160,7 +175,7 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	changes := tenantDeltas{dir: scratchDir}
 	defer changes.close()
 	end := meta.Cursor
-	err = replayTenantSegment(ctx, segment, aead, checksum, meta.Cursor, func(e *TenantLogEntry) error {
+	err = replayTenantSegment(ctx, segment, segmentCipher, checksum, meta.Cursor, func(e *TenantLogEntry) error {
 		if err := meta.validateEntry(e); err != nil {
 			return err
 		}
@@ -180,7 +195,7 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	if _, err := base.Seek(0, io.SeekStart); err != nil {
 		return zero, err
 	}
-	w, err := newTenantStreamWriter(dst, aead, source)
+	w, err := newTenantStreamWriter(dst, outputCipher, source)
 	if err != nil {
 		return zero, err
 	}

@@ -11271,26 +11271,43 @@ For [incremental recovery](../go/pkg/sdk/tenant_incremental.go), record
 the SHA-256 of each encrypted file when publishing it. Keep the trusted
 inventory separate from the archive. Use these digests at three points.
 
-1. Pass the base digest to `WriteTenantSnapshotSegmentPinned`. The SDK
-   verifies the base before requesting the log or writing a segment.
-2. Supply both `BaseSHA256` and `SegmentSHA256` in `TenantSegmentPins`
-   to `ApplyTenantSnapshotSegmentPinned`. The merge reuses the base hash
+1. Pass the base key, segment key and base digest to
+   `WriteTenantSnapshotSegmentPinned`. The SDK verifies the base before
+   requesting the log or writing a segment.
+2. Pass the base, segment and destination keys in that order to
+   `ApplyTenantSnapshotSegmentPinned`. Supply both `BaseSHA256` and
+   `SegmentSHA256` in `TenantSegmentPins`. The merge reuses the base hash
    and hashes the segment during replay. A mismatch returns no cursor and
    writes no output. Encrypted scratch can be used before replay finishes.
 3. Hash the merged ciphertext as it is written, discard partial output on
    any error, and durably publish it before advancing inventory. Use its
-   digest for every restore attempt. Regenerating the same logical base
-   produces new ciphertext and requires a new inventory digest.
+   digest and destination key for every restore attempt.
 
-The SDK tests exercise 10,000 base rows, encrypted scratch cleanup and
-rejection of independently encrypted copies of the same logical inputs.
-They also apply a subsequent segment to a regenerated base with a new pin.
+To rotate a complete snapshot offline, call `RekeyTenantSnapshot` with
+a separate destination, an immutable seekable source, tenant and source
+table, distinct random 32-byte AES-256-GCM keys and the trusted source
+digest. The SDK authenticates and validates the entire snapshot first.
+It then decrypts and reseals one frame at a time, preserving the cursor
+and page boundaries. It checks EOF and the ciphertext digest again before
+writing the terminal frame. Discard the destination on any failure,
+including a failed sync. Publish the durable replacement with its new
+digest before starting a new restore. Resume existing restores with the
+original ciphertext.
 
-The incremental APFS drill with all three pins passed with stripped Debug
-CLI `d3207fca2848` and SDK probe `232bf389ebea`, including the lost acknowledgement, interruption at
-128 rows and two successful 138-row completions. The Go SDK test
-rejects a different inventory digest before any destination request
-on both initial restore and resume.
+The caller must record each key reference and version alongside the
+corresponding digest in trusted inventory. The SDK receives raw keys
+and cannot infer their provider identities. Retain the old keys while
+any retained input, copy or pending restore still depends on them.
+
+The SDK tests cover a 10,000-row base, a 15,001-row merge, empty snapshots,
+encrypted scratch cleanup, interrupted rekey and source changes between
+passes. The incremental encrypted APFS drill used stripped ReleaseFast CLI
+`825e11933b23` and Go probe `ea0ebdc8d7d7` with separate keys for the
+base, segment, merged snapshot and replacement. The restore process had
+only the replacement snapshot key. It reconciled a lost acknowledgement,
+resumed after interruption at 128 rows and completed twice at 138 rows.
+The SDK rejects a different inventory digest before any destination
+request on both initial restore and resume.
 
 The [large restore probe](../go/pkg/sdk/tenant_large_restore_test.go)
 uses a fresh Go process for each phase and each restart check. It exports

@@ -103,6 +103,20 @@ func TestTenantFrameEncodingMatchesArchive(t *testing.T) {
 	}
 }
 
+type changedTenantSnapshot struct {
+	*bytes.Reader
+	replacement []byte
+	seeks       int
+}
+
+func (r *changedTenantSnapshot) Seek(offset int64, whence int) (int64, error) {
+	r.seeks++
+	if r.seeks == 2 {
+		r.Reader.Reset(r.replacement)
+	}
+	return r.Reader.Seek(offset, whence)
+}
+
 func TestTenantSnapshotSegments(t *testing.T) {
 	ctx := t.Context()
 	key := bytes.Repeat([]byte{7}, 32)
@@ -157,9 +171,40 @@ func TestTenantSnapshotSegments(t *testing.T) {
 		return buf.Bytes()
 	}
 	digest := func(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+	t.Run("empty snapshot and second pass identity", func(t *testing.T) {
+		empty := base(0, nil)
+		replacement := bytes.Repeat([]byte{23}, 32)
+		a, err := tenantBackupCipher(replacement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dst bytes.Buffer
+		cursor, err := RekeyTenantSnapshot(ctx, &dst, bytes.NewReader(empty), "t0", "docs", key, replacement, digest(empty))
+		if err != nil || cursor != (TenantLogCursor{Scope: "grant"}) {
+			t.Fatal(cursor, err)
+		}
+		snapshot, err := readTenantSnapshot(ctx, &dst, a, "t0", "docs", nil, nil)
+		if err != nil || snapshot.rows != 0 || snapshot.cursor != cursor {
+			t.Fatal(snapshot, err)
+		}
+		for _, other := range [][]byte{base(0, nil), append(bytes.Clone(empty), 0)} {
+			dst.Reset()
+			input := &changedTenantSnapshot{Reader: bytes.NewReader(empty), replacement: other}
+			got, err := RekeyTenantSnapshot(ctx, &dst, input, "t0", "docs", key, replacement, digest(empty))
+			if err != errTenantBackup || got != (TenantLogCursor{}) || dst.Len() > a.Overhead() {
+				t.Fatal("published terminal frame after changed input", err)
+			}
+		}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		dst.Reset()
+		if _, err := RekeyTenantSnapshot(cancelled, &dst, bytes.NewReader(empty), "t0", "docs", key, replacement, digest(empty)); err != context.Canceled || dst.Len() != 0 {
+			t.Fatal("cancelled rekey", err)
+		}
+	})
 	apply := func(base, seg []byte, after uint64) []byte {
 		var out bytes.Buffer
-		cursor, err := ApplyTenantSnapshotSegmentPinned(ctx, &out, bytes.NewReader(base), bytes.NewReader(seg), "t0", "docs", key, dir, TenantSegmentPins{BaseSHA256: digest(base), SegmentSHA256: digest(seg)})
+		cursor, err := ApplyTenantSnapshotSegmentPinned(ctx, &out, bytes.NewReader(base), bytes.NewReader(seg), "t0", "docs", key, key, key, dir, TenantSegmentPins{BaseSHA256: digest(base), SegmentSHA256: digest(seg)})
 		if err != nil || cursor != (TenantLogCursor{Scope: "grant", After: after}) {
 			t.Fatal(cursor, err)
 		}
@@ -194,7 +239,7 @@ func TestTenantSnapshotSegments(t *testing.T) {
 	// No client transport is needed to refuse an unapproved base.
 	for _, stale := range []string{"", digest(base(n, original))} {
 		var dst bytes.Buffer
-		cursor, err := new(AntflyClient).WriteTenantSnapshotSegmentPinned(ctx, &dst, bytes.NewReader(raw), "t0", "docs", key, stale)
+		cursor, err := new(AntflyClient).WriteTenantSnapshotSegmentPinned(ctx, &dst, bytes.NewReader(raw), "t0", "docs", key, key, stale)
 		if err != errTenantBackup || cursor != (TenantLogCursor{}) || dst.Len() != 0 {
 			t.Fatal("unexpected segment from stale base", cursor, err, dst.Len())
 		}
@@ -209,7 +254,7 @@ func TestTenantSnapshotSegments(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		input := bytes.NewReader(seg)
-		cursor, err := ApplyTenantSnapshotSegmentPinned(ctx, &out, bytes.NewReader(raw), input, "t0", "docs", key, dir, pins)
+		cursor, err := ApplyTenantSnapshotSegmentPinned(ctx, &out, bytes.NewReader(raw), input, "t0", "docs", key, key, key, dir, pins)
 		if err != errTenantBackup || cursor != (TenantLogCursor{}) || out.Len() != 0 {
 			t.Fatal("unexpected pinned merge", cursor, err, out.Len())
 		}
@@ -218,6 +263,45 @@ func TestTenantSnapshotSegments(t *testing.T) {
 		}
 		checkEmpty()
 	}
+	t.Run("independent destination key", func(t *testing.T) {
+		replacement := bytes.Repeat([]byte{31}, 32)
+		reader, err := tenantBackupCipher(replacement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins := TenantSegmentPins{BaseSHA256: digest(raw), SegmentSHA256: digest(seg)}
+		var out bytes.Buffer
+		merge := func(baseKey, segmentKey, destKey []byte) (TenantLogCursor, error) {
+			return ApplyTenantSnapshotSegmentPinned(ctx, &out, bytes.NewReader(raw), bytes.NewReader(seg), "t0", "docs", baseKey, segmentKey, destKey, dir, pins)
+		}
+		for _, keys := range [][3][]byte{{replacement, key, key}, {key, replacement, key}, {key, key, nil}} {
+			if cursor, err := merge(keys[0], keys[1], keys[2]); err == nil || cursor != (TenantLogCursor{}) || out.Len() != 0 {
+				t.Fatal("invalid key produced output")
+			}
+			checkEmpty()
+		}
+		cursor, err := merge(key, key, replacement)
+		if err != nil || cursor.After != end {
+			t.Fatal("merge", err)
+		}
+		checkEmpty()
+		if _, err := readTenantSnapshot(ctx, bytes.NewReader(out.Bytes()), aead, "t0", "docs", nil, nil); err == nil {
+			t.Fatal("source key opened merged output")
+		}
+		merged, _, checksum, err := snapshotSegmentBase(ctx, bytes.NewReader(out.Bytes()), reader, "t0", "docs")
+		if err != nil || merged.rows != 15001 || merged.cursor != cursor {
+			t.Fatal("merged output", err)
+		}
+		var rotated bytes.Buffer
+		rekeyed, err := RekeyTenantSnapshot(ctx, &rotated, bytes.NewReader(out.Bytes()), "t0", "docs", replacement, key, merged.archive)
+		if err != nil || rekeyed != cursor {
+			t.Fatal("rekey", err)
+		}
+		checked, _, after, err := snapshotSegmentBase(ctx, bytes.NewReader(rotated.Bytes()), aead, "t0", "docs")
+		if err != nil || checked.terminal != merged.terminal || after != checksum {
+			t.Fatal("rekey changed logical data", err)
+		}
+	})
 	next := apply(raw, seg, end)
 	checkEmpty()
 	info, err := readTenantSnapshot(ctx, bytes.NewReader(next), aead, "t0", "docs", nil, func(_ int, p *TenantExportPage) error {
