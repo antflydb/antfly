@@ -65,6 +65,32 @@ registration or choose a fresh suffix. Never silently overwrite a partial stage.
    job and retained reader. Remove dependencies in reverse order. No automatic
    deletion or garbage collection runs as part of promotion.
 
+## Startup and missing receipts
+
+A local text or graph consumer may have a published projection but lack the
+current per-source completion records. Startup checks bounded pages of primary
+keys. It skips live rows with current receipts for the index generation, recipe
+and primary revision. Each remaining journal entry names the missing producers
+and their prerequisites. Entries for the same document combine their producer
+sets. An ordinary write still runs the normal plan. Previously queued journal
+entries without this information retain their original behavior.
+
+When a document extraction already exists, receipt recovery checks the source
+and recipe fingerprint, publication identity, saved state and navigation before
+acknowledging it. If it cannot prove reuse locally, it preserves the output and
+records `ExtractionReprocessRequired` in the repair inventory. Compare the
+source and the published text before requesting an explicit reprocess. A
+missing output can still require inference. Strict drains report unresolved
+requests even while a published projection remains available.
+
+A clean, installed full-text projection can continue to serve its published
+cut during local receipt recovery. The checkpoint must belong to this
+configuration and be covered by the resident applied sequence. A new catalog
+build, damaged projection, active rebuild cursor or unvalidated replacement
+cannot use this exception. Queryability requires admission on every shard.
+Completion additionally requires the source and consumer checkpoints to
+converge. Keep the alias pinned until qualification succeeds.
+
 ## Read boundary
 
 Use `hierarchy.children.artifact` for pinned comparisons and

@@ -348,6 +348,17 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
 /// never a stable source of prior OCR output.
 // Rebinding is only safe when the published manifest already attests to
 // these exact bytes. A stable locator or metadata fingerprint is insufficient.
+/// A receipt-only scan must bind the publication itself, in addition to
+/// checking the sidecar state and the navigation index.
+pub fn matchesReceipt(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, fingerprint: []const u8) !bool {
+    var parsed = try parseHeader(a, manifest);
+    defer parsed.deinit();
+    const h = parsed.value;
+    return h.state() == .complete and h.generation > 0 and
+        std.mem.eql(u8, h._parent_doc_key, doc) and std.mem.eql(u8, h._artifact_name, artifact) and
+        fingerprint.len != 0 and std.mem.eql(u8, h.source_fingerprint, fingerprint);
+}
+
 pub fn canRepairPageDigests(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, url: []const u8, fingerprint: []const u8, digest: *const [64]u8) !bool {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();

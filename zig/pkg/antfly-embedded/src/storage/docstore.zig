@@ -117,7 +117,7 @@ fn appendReplayArtifactsForHint(
                 internal_keys.isResolutionArtifactKey(key),
             .promotion => internal_keys.isResolutionArtifactKey(key),
             .full_text, .algebraic => internal_keys.isAssetArtifactKey(key),
-            .enrichment => internal_keys.isAssetReprocessReceiptKey(key),
+            .enrichment => change_journal_mod.isEnrichmentReplayKey(key),
         };
         if (keep) try out.append(alloc, key);
     }

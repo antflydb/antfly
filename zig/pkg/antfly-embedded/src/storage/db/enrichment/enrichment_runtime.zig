@@ -2976,7 +2976,7 @@ const EnrichmentErrorDisposition = enum {
 fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
     // No position in a malformed reader envelope can be trusted. Split
     // multi-page calls below. A malformed singleton is already isolated.
-    if (err == error.InvalidReadResultCount) return .terminal_request;
+    if (err == error.InvalidReadResultCount or err == error.ExtractionReprocessRequired) return .terminal_request;
     if (!@import("antfly_readers").document_failure.fromError(err).retryable) return .terminal_request;
     if (document_extraction_mod.remoteContentErrorIsPermanent(err)) return .terminal_request;
     // These stages describe deterministic failures of the fetched PDF bytes.
@@ -12011,7 +12011,25 @@ fn recordIsolatedRequestErrorGuarded(runtime: *EnrichmentRuntime, window: ?*Gene
         null;
     defer if (owned_indexes) |indexes| freeAffectedIndexes(runtime, indexes);
     const fallback_indexes = [_][]const u8{request.index_name};
-    const indexes: []const []const u8 = if (owned_indexes) |values| values else &fallback_indexes;
+    var indexes: []const []const u8 = if (owned_indexes) |values| values else &fallback_indexes;
+    // This diagnostic belongs to the missing consumer proof. Shared assets
+    // remain valid for consumers whose receipts are already current.
+    var selected = std.ArrayListUnmanaged([]const u8).empty;
+    defer selected.deinit(runtime.alloc);
+    if (std.mem.eql(u8, error_name, @errorName(error.ExtractionReprocessRequired))) {
+        const shared = runtime.shared_pdf_windows orelse return error.EnrichmentSourceChanged;
+        const group = shared.receipt_group orelse return error.EnrichmentSourceChanged;
+        const owners = group.receiptConsumers(enrichment_types.generatedOutputName(request)) orelse return error.EnrichmentSourceChanged;
+        for (indexes) |index| {
+            for (owners) |owner| {
+                if (!std.mem.eql(u8, index, owner)) continue;
+                try selected.append(runtime.alloc, index);
+                break;
+            }
+        }
+        if (selected.items.len == 0) return;
+        indexes = selected.items;
+    }
 
     // Publish durable debt before terminal coverage. Coverage application
     // revalidates this exact identity under the same ledger fence, so a repair
@@ -12795,6 +12813,7 @@ fn runForegroundCatchUpPassOwned(
     var processed_request_count: u64 = 0;
     var due_publication_pending = false;
     if (due.groups.len != 0) {
+        try runtime.replay_source.restoreRetrySelections(runtime.alloc, due.groups);
         var due_pipeline = LanePipeline.init(runtime);
         defer if (due_pipeline.publication_failure) |err| {
             publication_failure.* = err;
@@ -13274,6 +13293,9 @@ test "enrichment runtime graph indexed keys survive rollback bulk append and tra
 /// consumers. Controlled invocations overlap under separate memory grants;
 /// authoritative node admission can force one bounded serial drain/retry.
 const SharedPdfWindowScheduler = struct {
+    // Borrowed for this document only. Explicit jobs and normal writes own
+    // their usual execution policy, including after coalescing with a wake.
+    receipt_group: ?*const enrichment_worker.PendingDocumentGroup = null,
     runtime: *EnrichmentRuntime,
     requests: []const enrichment_types.GeneratedEnrichmentRequest,
     sequence: u64,
@@ -14190,6 +14212,11 @@ const SharedPdfWindowScheduler = struct {
         const source_url = try extractEnrichmentSource(self.runtime, extractAssetSourceValue, alloc, raw, request) orelse return;
         defer alloc.free(source_url);
         consumer.source_identity = PreparedDocumentSourceCache.sourceIdentity(source_url);
+        // Do not pre-execute a receipt check or mark it complete here.
+        // Its ordered owner must validate the manifest and publish the outcome.
+        if (self.receipt_group) |group| {
+            if (group.includesProducer(requestArtifactName(request))) return;
+        }
         switch (try self.textConsumerReuse(request, source_url, outer.config_json, consumer.config)) {
             .complete => {
                 try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
@@ -17101,7 +17128,7 @@ const DocumentPreparationPipeline = struct {
         var checked_scope = false;
         var target: ?[]const u8 = null;
         for (requests) |request| {
-            if (!eligible(request)) continue;
+            if (!eligible(request) or !next.includesProducer(requestArtifactName(request))) continue;
             var cfg = asset_producer_mod.parseProducerConfig(self.runtime.alloc, request.producer_json) catch continue;
             defer cfg.deinit(self.runtime.alloc);
             if (cfg.type != .document_extraction) continue;
@@ -18724,22 +18751,25 @@ fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker
     const targeted = pending.first_target_sequence != 0 or for (requests) |request| {
         if (request.kind == .asset and pending.targets(request.reprocess_generation)) break true;
     } else false;
-    if (!targeted) return requests;
+    if (!targeted and pending.producers == null) return requests;
     var outputs: std.StringHashMapUnmanaged(void) = .empty;
     defer outputs.deinit(runtime.alloc);
     var count: usize = 0;
     for (requests) |request| {
         const dependent = outputs.contains(request.upstream_artifact_name) or (request.input_kind != .document and outputs.contains(request.artifact_name));
         const target = request.kind == .asset and pending.targets(request.reprocess_generation);
-        if (!target and !dependent) {
+        // Receipt discovery already planned the upstream closure. Unlike an
+        // explicit reprocess, it must not fan back out into sibling consumers.
+        const output = enrichment_types.generatedOutputName(request);
+        const selected = pending.producers != null and pending.includesProducer(output);
+        if (!selected and !target and !dependent) {
             const scheduler = runtime.retry_scheduler orelse continue;
             const io = concurrencyIo(runtime);
             scheduler.mutex.lockUncancelable(io);
             defer scheduler.mutex.unlock(io);
             if (!try scheduler.state.hasLogical(runtime.alloc, logicalRequestFingerprint(request))) continue;
         }
-        const output = if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request);
-        if (output.len != 0) try outputs.put(runtime.alloc, output, {});
+        if (output.len != 0 and !selected) try outputs.put(runtime.alloc, output, {});
         requests[count] = request;
         count += 1;
     }
@@ -18773,6 +18803,7 @@ fn processPendingDocumentGroup(
     var shared_windows = SharedPdfWindowScheduler.init(runtime, planned, pending.sequence);
     shared_windows.prepared_sources = prepared_sources;
     shared_windows.delayed_requests = delayed_requests;
+    if (pending.producers != null) shared_windows.receipt_group = &pending;
     defer shared_windows.deinit();
     // Attempt recovery is indexed and runs once per exclusively owned replay
     // pass. Ordinary documents need no shared-PDF transaction or prefix seek.
@@ -19466,7 +19497,8 @@ fn primePrivacyRoots(runtime: *EnrichmentRuntime, pending: []const enrichment_wo
         try guard.check();
         const requests = try getOrCreatePlannedRequests(runtime, group.doc_key, plans);
         for (requests, 0..) |root_template, request_index| {
-            if (root_template.kind != .asset or !@import("../../../privacy/document.zig").isArtifactName(requestArtifactName(root_template))) continue;
+            if (root_template.kind != .asset or !group.includesProducer(requestArtifactName(root_template)) or
+                !@import("../../../privacy/document.zig").isArtifactName(requestArtifactName(root_template))) continue;
             // Independent roots use the ordinary asset lane and its durable
             // replay checkpoints. Priming them would repeatedly traverse the
             // entire replay window before that lane can advance its cursor.
@@ -21906,6 +21938,21 @@ fn processDocumentExtractionAsset(
 
     const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(runtime.alloc, source_url, config_json, config);
     defer if (metadata_fingerprint) |fingerprint| runtime.alloc.free(fingerprint);
+    // Missing consumer receipts do not authorize replacing a publication.
+    // Require the immutable source/recipe, manifest and sidecar to agree
+    // before reusing it. A missing output or an explicit job can still run.
+    const receipt_only = !force_reprocess and (existing_manifest != null or existing_state != null) and
+        if (runtime.shared_pdf_windows) |shared|
+            if (shared.receipt_group) |group| group.includesProducer(artifact_name) else false
+        else
+            false;
+    if (receipt_only and !try @import("document_extraction_completion.zig").matchesReceipt(
+        runtime.alloc,
+        existing_manifest orelse return error.ExtractionReprocessRequired,
+        request.doc_key,
+        artifact_name,
+        metadata_fingerprint orelse return error.ExtractionReprocessRequired,
+    )) return error.ExtractionReprocessRequired;
     // Checksum opt-in must establish verified provenance once. Never accept
     // legacy metadata-only evidence as a digest-verified extraction.
     if (metadata_fingerprint) |fingerprint| {
@@ -21920,6 +21967,8 @@ fn processDocumentExtractionAsset(
             request.execution_json,
         )) return;
     }
+
+    if (receipt_only) return error.ExtractionReprocessRequired;
 
     // Capture the physical source authority before external work. Relational
     // inputs use logical JSON for inference and packed bytes for the write

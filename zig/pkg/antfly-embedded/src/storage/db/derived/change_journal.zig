@@ -207,6 +207,63 @@ fn appendUniqueStringIndexed(alloc: Allocator, list: *std.ArrayListUnmanaged([]c
     try list.append(alloc, owned);
 }
 
+/// Metadata in the existing journal key list, outside the document and
+/// artifact keyspaces. Older workers retain the ordinary document wake.
+/// One entry per planned output bounds decoded scope by the input window.
+const producer_prefix = "\x00\x00__source_replay_v1__:";
+
+pub fn isEnrichmentReplayKey(key: []const u8) bool {
+    return internal_keys.isAssetReprocessReceiptKey(key) or std.mem.startsWith(u8, key, producer_prefix);
+}
+
+pub const ReplayProducer = struct {
+    document: []const u8,
+    name: []const u8,
+    index: []const u8,
+
+    pub fn decode(key: []const u8) !?ReplayProducer {
+        if (!std.mem.startsWith(u8, key, producer_prefix)) return null;
+        const raw = key[producer_prefix.len..];
+        if (raw.len < 8) return error.InvalidBinaryRecord;
+        const doc_size = std.mem.readInt(u32, raw[0..4], .little);
+        const name_size = std.mem.readInt(u32, raw[4..8], .little);
+        if (doc_size >= raw.len - 8 or name_size == 0) return error.InvalidBinaryRecord;
+        const rest = raw[8 + @as(usize, doc_size) ..];
+        if (name_size >= rest.len) return error.InvalidBinaryRecord;
+        return .{ .document = raw[8..][0..doc_size], .name = rest[0..name_size], .index = rest[name_size..] };
+    }
+
+    pub fn encode(self: ReplayProducer, alloc: Allocator) ![]u8 {
+        var sizes: [8]u8 = undefined;
+        std.mem.writeInt(u32, sizes[0..4], std.math.cast(u32, self.document.len) orelse return error.InvalidBatchRequest, .little);
+        std.mem.writeInt(u32, sizes[4..8], std.math.cast(u32, self.name.len) orelse return error.InvalidBatchRequest, .little);
+        if (self.name.len == 0 or self.index.len == 0) return error.InvalidBatchRequest;
+        return std.mem.concat(alloc, u8, &.{ producer_prefix, &sizes, self.document, self.name, self.index });
+    }
+};
+
+/// Encode only the page owner's generated refs. Ordinary writes never pass
+/// through here, so an ordinary journal entry cannot acquire a restricted plan.
+pub fn scopeReceiptReplay(alloc: Allocator, batch: *derived_types.DerivedBatch, index: []const u8) !void {
+    const refs = batch.generated_enrichment_refs;
+    const keys = try alloc.alloc([]const u8, refs.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (keys[0..initialized]) |key| alloc.free(key);
+        alloc.free(keys);
+    }
+    for (refs, keys) |ref, *key| {
+        const producer = ReplayProducer{
+            .document = ref.doc_key,
+            .name = @import("../enrichment/enrichment_types.zig").generatedOutputName(ref),
+            .index = index,
+        };
+        key.* = try producer.encode(alloc);
+        initialized += 1;
+    }
+    batch.changed_artifact_keys = keys;
+}
+
 pub fn recordFromDerivedBatch(alloc: Allocator, batch: derived_types.DerivedBatch, sequence: u64) !Record {
     var changed_doc_keys_seen = std.StringHashMapUnmanaged(void).empty;
     defer changed_doc_keys_seen.deinit(alloc);
@@ -861,7 +918,11 @@ fn decodeSelectedArtifacts(alloc: Allocator, cursor: *BinaryCursor, list: *std.A
     // or graph edge in a large publication. Still validate every encoded key.
     for (0..count) |_| {
         const key = try cursor.readBytes(try cursor.readInt(u32));
-        if (if (fields.receipts_only) internal_keys.isAssetReprocessReceiptKey(key) else internal_keys.isAssetArtifactKey(key)) try list.append(alloc, key);
+        const keep = if (fields.receipts_only)
+            isEnrichmentReplayKey(key)
+        else
+            internal_keys.isAssetArtifactKey(key);
+        if (keep) try list.append(alloc, key);
     }
     return list.items;
 }

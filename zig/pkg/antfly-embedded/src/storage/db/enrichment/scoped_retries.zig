@@ -133,8 +133,7 @@ pub const Due = struct {
     documents: [][]const u8,
     replanned_slots: std.StaticBitSet(max_documents) = .empty,
     pub fn deinit(self: Due, a: A) void {
-        for (self.groups) |group| a.free(group.doc_key);
-        a.free(self.groups);
+        @import("enrichment_worker.zig").freePendingDocumentGroups(a, self.groups);
         a.free(self.tokens);
         for (self.documents) |document| a.free(document);
         a.free(self.documents);

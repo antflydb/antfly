@@ -2336,6 +2336,7 @@ const AggregatedIndexStatus = struct {
     // All observed physical consumers retain their own checkpoint fence;
     // shard-wide producer telemetry cannot establish this proof.
     scoped_checkpoint_complete: bool = true,
+    full_text_admission_blocked: bool = false,
     catch_up_active: bool = false,
     catch_up_phase: db_mod.types.DenseCatchUpStats.Phase = .idle,
     catch_up_applied_sequence: u64 = 0,
@@ -2949,8 +2950,9 @@ fn aggregateIndexStatusIndexed(
                 aggregate.embedding_activity.merge(runtime.group_id, item.embedding_activity);
             }
         }
+        aggregate.full_text_admission_blocked = aggregate.full_text_admission_blocked or fullTextAdmissionBlocked(public_item);
         aggregate.scoped_checkpoint_complete = aggregate.scoped_checkpoint_complete and
-            std.mem.eql(u8, public_item.projection_checkpoint_status, "clean");
+            consumerCheckpointComplete(public_item);
         aggregate.replay_applied_sequence += public_item.replay_applied_sequence;
         aggregate.replay_target_sequence += public_item.replay_target_sequence;
         for (public_item.source_replay) |source| accumulateSourceReplayStatus(&aggregate, source);
@@ -3078,11 +3080,22 @@ fn coverageIdentityMatches(item: anytype, expected_generation: u64, expected_con
     return true;
 }
 
+fn fullTextAdmissionBlocked(item: anytype) bool {
+    const Item = @TypeOf(item);
+    if (@hasField(Item, "full_text_admission_blocked")) return item.full_text_admission_blocked;
+    return @hasField(Item, "index_lifecycle_work_class") and item.kind == .full_text and
+        item.index_lifecycle_work_class == .initial_build and !item.serving_snapshot_ready;
+}
+
 /// Physical checkpoint completion is independent of materialization counts
 /// and producer telemetry. Aggregates carry the conjunction of their shards.
 fn consumerCheckpointComplete(item: anytype) bool {
     const Item = @TypeOf(item);
     if (@hasField(Item, "projection_checkpoint_status") and !std.mem.eql(u8, item.projection_checkpoint_status, "clean")) return false;
+    // Initial materialization deliberately has no public repair status.
+    // Only the resident admission bit can distinguish a published checkpoint
+    // retained during receipt replay from a gated catalog generation.
+    if (fullTextAdmissionBlocked(item)) return false;
     if (@hasField(Item, "scoped_checkpoint_complete") and !item.scoped_checkpoint_complete) return false;
     return true;
 }
@@ -4625,7 +4638,7 @@ fn appendIndexReadinessStatus(
     // revoke an already admitted immutable snapshot. Load/repair failures have
     // their own active-generation fence; enrichment uses the exact serving
     // snapshot proof so threshold waits can still consume published results.
-    const full_text_serviceable = index_type == .full_text and
+    const full_text_serviceable = index_type == .full_text and !fullTextAdmissionBlocked(item) and
         (active_generation_serviceable or
             (observation.observation_available and consumerCheckpointComplete(item) and
                 !repair_blocks_queryable));
@@ -4642,7 +4655,7 @@ fn appendIndexReadinessStatus(
     const coverage_pending = index_type == .embeddings and embeddings_coverage_policy != .external and
         !source_coverage_complete;
     const sources_complete = observation.sources_complete;
-    const stale_generation_serviceable = active_generation_serviceable and incarnation_current and
+    const stale_generation_serviceable = active_generation_serviceable and incarnation_current and !fullTextAdmissionBlocked(item) and
         if (@hasField(Item, "repair_observation_count") and @hasField(Item, "expected_group_count"))
             item.expected_group_count > 0 and item.repair_observation_count == item.expected_group_count
         else
@@ -5433,6 +5446,44 @@ fn consumerTests() type {
                     try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
                     try ant_json.testing.expectSubsetJsonText(a, "{\"readiness\":{\"queryable\":true,\"complete\":false,\"sources\":[{\"artifact\":\"pages\",\"complete\":false}]}}", encoded.items);
                 }
+            }
+            // Receipt replay and the first catalog build share the scheduler.
+            // Only the resident search gate can distinguish their serving states.
+            var replay = item;
+            replay.backfill_active = true;
+            replay.index_lifecycle_work_class = .initial_build;
+            replay.source_replay = &.{};
+            for ([_]bool{ false, true }) |admitted| {
+                replay.serving_snapshot_ready = admitted;
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, replay, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+                try ant_json.testing.expectSubsetJsonText(a, if (admitted)
+                    \\{"readiness":{"state":"queryable_partial","queryable":true,"complete":false}}
+                else
+                    \\{"readiness":{"state":"pending","queryable":false,"complete":false},"milestones":{"queryable":{"reached":false,"blockers":["publication"]}}}
+                , encoded.items);
+                var left = [_]db_mod.types.DBIndexStats{replay};
+                var right = [_]db_mod.types.DBIndexStats{item};
+                const runtimes = [_]runtime_status.LocalTableRuntimeStatus{
+                    .{ .group_id = 1, .metadata = metadata, .stats = .{ .index_count = 1, .indexes = &left } },
+                    .{ .group_id = 2, .metadata = metadata, .stats = .{ .index_count = 1, .indexes = &right } },
+                };
+                const aggregate = aggregateIndexStatusIndexed(&runtimes, "text", &.{ 1, 2 }, 7, 41, null) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(admitted, consumerCheckpointComplete(aggregate));
+
+                // A serviceable shadow repair on another shard cannot
+                // override an initial generation still closed here.
+                right[0].index_lifecycle_work_class = .repair;
+                right[0].index_repair_status = .rebuilding;
+                right[0].index_repair_active_generation_serviceable = true;
+                const mixed = aggregateIndexStatusIndexed(&runtimes, "text", &.{ 1, 2 }, 7, 41, null) orelse return error.TestUnexpectedResult;
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, mixed, 2, .strict, false, 7, 41, .{}, null, null, null, .{}, null, true);
+                try ant_json.testing.expectSubsetJsonText(a, if (admitted)
+                    \\{"milestones":{"queryable":{"reached":true}}}
+                else
+                    \\{"milestones":{"queryable":{"reached":false}}}
+                , encoded.items);
             }
             // Even a failed producer supervisor cannot revoke a readable
             // full-text checkpoint. It does keep source completion failed.
