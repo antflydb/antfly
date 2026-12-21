@@ -19242,9 +19242,11 @@ pub const Node = struct {
         // the model's step lane, and the scheduler hands decode steps of
         // several sequences to one planned forward (`planned_batch.zig`).
         // ANTFLY_INFERENCE_PLANNED_BATCH=0 restores exclusive requests.
-        // On CUDA the scheduled step fails concurrent requests
-        // with InvalidBatchDecodeState, so CUDA keeps its cooperative path.
-        const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and backend_kind == .metal and
+        // CUDA's own cooperative path is the default there; opening this to
+        // CUDA takes an explicit ANTFLY_INFERENCE_PLANNED_BATCH_CUDA=1 for
+        // qualification, so CUDA's default admission is unchanged.
+        const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and
+            (backend_kind == .metal or (backend_kind == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_PLANNED_BATCH_CUDA"))) and
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
             effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
             !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
