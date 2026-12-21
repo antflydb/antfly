@@ -21792,20 +21792,15 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !void {
         db_mod.types.write_stall_trace.phase(db_mod.types.write_stall_trace.batch(group.writes.items), "owner_open");
-        if (comptime control_only_storage_sources) {
-            const local_source = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
-            if ((try local_source.batchGroupLocal(alloc, group.group_id, table_name, req)) == null) {
-                return error.TableNotFound;
-            }
+        if (self.local_write_source) |owner| {
+            const applied = if (req.writes.len == group.writes.items.len and self.documentBatchAdmission(req))
+                try owner.foregroundDocumentBatch(alloc, group.group_id, table_name, req, cancellation)
+            else
+                try owner.batchGroupLocal(alloc, group.group_id, table_name, req);
+            if (applied == null) return error.TableNotFound;
             return;
         }
-        if (self.local_write_source) |source_override| {
-            if ((try source_override.batchGroupLocal(alloc, group.group_id, table_name, req)) == null) {
-                return error.TableNotFound;
-            }
-            return;
-        }
+        if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group.group_id);
         defer alloc.free(path);
         if (self.write_cache) |cache| {
@@ -22003,8 +21998,12 @@ pub const ProvisionedTableWriteSource = struct {
             req.writes.len == 0 or req.sync_level != .write) return false;
         // Only the ordinary public write shape can overlap. New private
         // controls automatically fall back to serialized operation admission.
+        // Single-group HTTP commits set reject_graph_transform_projections
+        // even for plain inserts. Preserve it on the request. Any actual
+        // transforms, graph operations or other controls still disqualify it.
         inline for (comptime std.meta.fieldNames(db_mod.types.BatchRequest)) |name| {
             if (comptime !std.mem.eql(u8, name, "writes") and !std.mem.eql(u8, name, "timestamp_ns") and
+                !std.mem.eql(u8, name, "reject_graph_transform_projections") and
                 !std.mem.eql(u8, name, "sync_level") and !std.mem.eql(u8, name, "row_policy_database") and
                 !std.mem.eql(u8, name, "row_policy_principal_proof") and !std.mem.eql(u8, name, "row_policy_admitted_at_seconds"))
             {
@@ -33697,7 +33696,7 @@ test "cold serving document batch acknowledges during startup preparation" {
                 defer cold_open.end(publication.ptr);
                 try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
                 var open_checks: usize = 0;
-                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
+                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write, .reject_graph_transform_projections = true }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
                 try std.testing.expect(f.acknowledged);
             }
             f.acknowledged = false;
