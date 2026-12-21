@@ -8169,6 +8169,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "issue-lwa-maint-cap derived worker gives up after a persistent OutcomeUnknown",
             "lsm physical usage pins active files across concurrent publication",
             "published text query pins documents during concurrent replacement",
+            "published text query pins documents across filter resolution and partial replay",
             "published text query pins multiple vector lists",
             "published text query pins standalone multiple vector lists",
             "db query capture per-index distances gate votes and grouped evidence before fusion",

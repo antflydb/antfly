@@ -35537,12 +35537,13 @@ test "published text query pins documents across filter resolution and partial r
         .persistent = try persistent_mod.PersistentIndex.open(alloc, .{ .path = path_z.ptr, .main_backend = .lsm_memory }),
     };
     defer entry.persistent.close();
-    const fields = [_]introducer_mod.TextField{.{ .field_name = "body", .text = "alpha" }};
+    // The schema-less exact-term planner targets the keyword companion.
+    const fields = [_]introducer_mod.TextField{.{ .field_name = "body" ++ mapper_mod.schema_less_exact_field_suffix, .text = "alpha" }};
     const docs = [_]introducer_mod.TextDocument{
         .{ .id = "doc:a", .stored_data = "{}", .text_fields = &fields, .doc_ordinal = 101 },
         .{ .id = "doc:b", .stored_data = "{}", .text_fields = &fields, .doc_ordinal = 102 },
     };
-    const segment = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(alloc, &docs, &analysis_mod.default_analyzer, .{}, .{});
+    const segment = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(alloc, &docs, &analysis_mod.keyword_analyzer, .{}, .{});
     defer alloc.free(segment);
     const writer = &entry.persistent.writer;
     try writer.addSegment(segment);
