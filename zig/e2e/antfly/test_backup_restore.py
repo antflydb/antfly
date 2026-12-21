@@ -3961,7 +3961,14 @@ def _assert_protected_text_segments(primary):
 
 
 def _assert_table_protection(
-    cluster, groups, markers, *, full_text=False, selected_nodes=None, inventory=None
+    cluster,
+    groups,
+    markers,
+    *,
+    full_text=False,
+    selected_nodes=None,
+    inventory=None,
+    raft_primary_id="test",
 ):
     if cluster.backend == "quepaxa":
         return _assert_quepaxa_table_protection(
@@ -3986,7 +3993,10 @@ def _assert_table_protection(
     observed = {}
 
     def verify_store(path, owner, keyring):
-        report = _verify_directory_key(cluster.cli_binary, path, owner, keyring, "test")
+        expected_id = raft_primary_id if keyring == ring else "test"
+        report = _verify_directory_key(
+            cluster.cli_binary, path, owner, keyring, expected_id
+        )
         assert owner not in observed
         observed[owner] = report["store_id"]
         if inventory is not None:
@@ -4127,7 +4137,7 @@ def _assert_quepaxa_table_protection(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(protect_quepaxa_replica=True)],
+    [_quepaxa_backend(protect_quepaxa_replica=True, owner_volume=True)],
     indirect=True,
 )
 def test_encrypted_quepaxa_graph_cold_restart(three_by_three_backup_cluster):
@@ -4152,6 +4162,45 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch):
             _exercise_graph_cold_restart(cluster)
         finally:
             cluster.stop()
+
+
+def _rotate_stopped_index_primaries(cluster, inventory, observed):
+    """Move one replicated group to a successor-only primary ring before cold verification."""
+    from test_encrypted_volume_recovery import keyring
+
+    setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
+    ring = Path(cluster.process_env[setting])
+    assert all(process.poll() is not None for process in cluster.data_procs)
+    if ring != cluster.root / "primary-keyring.json":
+        pytest.fail("index rotation requires a fixture-owned primary keyring")
+    primary_id = "index-successor"
+    successor = keyring(cluster.root / "index-successor.json", primary_id)
+    targets = [(path, owner) for path, owner, key in inventory if Path(key) == ring]
+    # Each voter has a session store, a primary and a change journal.
+    assert len(targets) == 3 * len(cluster.data_node_ids)
+    for path, owner in targets:
+        subprocess.run(
+            [
+                cluster.cli_binary,
+                "storage",
+                "rewrap-directory-primary",
+                path,
+                owner,
+                ring,
+                successor,
+            ],
+            check=True,
+            timeout=15,
+            capture_output=True,
+        )
+        _verify_directory_key(cluster.cli_binary, path, owner, ring, None)
+        receipt = _verify_directory_key(
+            cluster.cli_binary, path, owner, successor, primary_id
+        )
+        assert receipt["store_id"] == observed[owner]
+    (cluster.root / "primary-keyring.json").unlink()
+    cluster.process_env[setting] = str(successor)
+    return successor, primary_id
 
 
 def _exercise_graph_cold_restart(cluster):
@@ -4227,8 +4276,11 @@ def _exercise_graph_cold_restart(cluster):
             process.kill()
         for process in cluster.data_procs:
             process.wait(timeout=10)
-        _assert_table_protection(cluster, [group], markers)
-        ring = cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+        inventory = []
+        observed = _assert_table_protection(
+            cluster, [group], markers, inventory=inventory
+        )
+        ring, _ = _rotate_stopped_index_primaries(cluster, inventory, observed)
         for node in cluster.data_node_ids:
             root = cluster.root / f"data-{node}-replicas"
             identity = (root / "root_identity.checkpoint").read_bytes()
@@ -4271,6 +4323,11 @@ def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend, admission):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"{backend}-vectors") as work:
         monkeypatch.setenv("TMPDIR", str(work))
+        # The backfill drill removes its disposable primary key after rewrap.
+        if admission == "backfill":
+            monkeypatch.delenv(
+                f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING", raising=False
+            )
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend=backend,
@@ -4466,7 +4523,9 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                         f"{api} {name} replacement={order != keys} {observations}\n{cluster.debug_logs()}"
                     )
 
-    ring = cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
+    ring = Path(cluster.process_env[setting])
+    primary_id = "test"
     stores = None
     for order in (keys, keys[::-1]):
         if stores is not None:
@@ -4506,7 +4565,14 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             process.kill()
         for process in cluster.data_procs:
             process.wait(timeout=10)
-        observed = _assert_table_protection(cluster, [group], markers)
+        inventory = []
+        observed = _assert_table_protection(
+            cluster, [group], markers, inventory=inventory, raft_primary_id=primary_id
+        )
+        if preexisting and stores is None:
+            ring, primary_id = _rotate_stopped_index_primaries(
+                cluster, inventory, observed
+            )
         if stores is not None:
             assert observed == stores
         stores = observed

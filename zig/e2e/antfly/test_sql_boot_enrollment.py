@@ -22,7 +22,6 @@ import os
 import re
 import signal
 import subprocess
-import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -43,20 +42,6 @@ from test_backup_restore import _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
 three_by_three_backup_cluster = _cluster_fixture
-
-
-@pytest.fixture
-def encrypted_owner_workspace(monkeypatch):
-    from encrypted_volumes import encrypted_image
-
-    with encrypted_image("sql-owner", size_gib=8) as root:
-        # Ensure subprocess and Python temporary state share the cluster disk.
-        monkeypatch.setenv("TMPDIR", str(root))
-        monkeypatch.setattr(tempfile, "tempdir", str(root))
-        for backend in ("RAFT", "QUEPAXA"):
-            for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
-                monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
-        yield root
 
 
 def _close_cleanly(server):

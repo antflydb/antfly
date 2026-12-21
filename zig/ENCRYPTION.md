@@ -11855,6 +11855,24 @@ from waiting indefinitely for a document that the write never creates.
 The test requires the batch response even when document reads could
 otherwise confirm a commit.
 
+The [clustered index rotation drills](e2e/antfly/test_backup_restore.py)
+passed with stripped ReleaseFast CLI `825e11933b23` on encrypted APFS
+for Raft and QuePaxa. Each graph and vector backfill drill stopped all
+three data voters and rewrapped nine envelopes covering each voter's
+session store, table primary and change journal. Every store retained
+its ID and rejected its former keyring. The drills removed the fixture's
+old primary keyring before authenticating the stopped index files and
+restarting the voters.
+
+Graph probes checked outgoing and incoming edges through every data API.
+The vector drills authenticated dense posting controls and segments and
+sparse index storage, then checked both rankings after recovery. Two
+overwrites and a deletion changed the top hits and reduced coverage from
+67 to 66 rows. A second cold restart preserved the new rankings and counts.
+These are offline wrapping-key rotations for one replicated group. The
+consensus WAL and apply keys stayed in place. Online rotation during
+membership changes requires separate qualification.
+
 The embedded library `fdae6ca31d97` passed cold
 reopen and encrypted portable restore with independent keyrings, including
 a plaintext graph source. The interrupted reverse rebuild test recovered

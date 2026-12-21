@@ -2973,6 +2973,20 @@ def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").lower() in {"1", "true", "yes", "on"}
 
 
+@pytest.fixture
+def encrypted_owner_workspace(monkeypatch):
+    from encrypted_volumes import encrypted_image
+
+    with encrypted_image("cluster-owner", size_gib=8) as root:
+        # Ensure subprocess and Python temporary state share the cluster disk.
+        monkeypatch.setenv("TMPDIR", str(root))
+        monkeypatch.setattr(tempfile, "tempdir", str(root))
+        for backend in ("RAFT", "QUEPAXA"):
+            for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
+                monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+        yield root
+
+
 @pytest.fixture(scope="session")
 def serverless_runtime():
     url = os.environ.get("ANTFLY_SERVERLESS_URL")
