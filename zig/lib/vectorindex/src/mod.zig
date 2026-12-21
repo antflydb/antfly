@@ -175,6 +175,25 @@ pub const encodeVecLeafKey = hbc.encodeVecLeafKey;
 pub const encodeVecMetaKey = hbc.encodeVecMetaKey;
 pub const encodeQuantKey = hbc.encodeQuantKey;
 
+test "replay split ranges retain ownership on allocation failure" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var input = PreparedBulkBuildInput{ .vector_id = 1, .vector = &.{}, .transformed = &.{}, .metadata = "b" };
+            var range = try bulk_build.initNodeSplitRangeFromInput(a, input);
+            defer range.deinit(a);
+            input.metadata = "a";
+            try bulk_build.extendNodeSplitRangeFromInput(a, &range, input);
+            input.metadata = "c";
+            try bulk_build.extendNodeSplitRangeFromInput(a, &range, input);
+            var merged = (try bulk_build.mergeNodeSplitRanges(a, range, range)).?;
+            defer merged.deinit(a);
+            try std.testing.expectEqualStrings("a", merged.min_key);
+            try std.testing.expectEqualStrings("c", merged.max_key);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
 test "posting segment stores point and ordered delta values" {
     try posting_segment.testStoresPointAndOrderedDeltaValues();
 }
