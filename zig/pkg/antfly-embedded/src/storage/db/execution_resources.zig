@@ -251,11 +251,11 @@ pub const AsyncContext = struct {
     index_repair_scheduler: IndexRepairSchedulerDirectory = .{},
     text_merge_deferred: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     applied_sequence_mutex: std.atomic.Mutex = .unlocked,
-    /// Serializes the drain-then-commit applied-sequence flush as a whole
+    /// Serializes the capture, commit and acknowledgement of the applied-sequence flush as a whole
     /// (flushPendingAppliedSequencesLocked / flushFinishedDenseAppliedSequenceLocked),
     /// including the durable commit they run, which can yield through Io for
     /// a WAL group-commit wait. applied_sequence_mutex above protects only
-    /// the coalescer's pending map itself (note/drain), a brief critical
+    /// the coalescer's pending map itself (note, capture and acknowledgement), a brief critical
     /// section that never yields -- it must not be held across that commit.
     /// std.Io.Mutex is safe to hold across a cooperative yield: a contending
     /// caller parks through the DB's Io instead of busy-waiting the OS

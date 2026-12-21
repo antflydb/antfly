@@ -259,6 +259,20 @@ and after publication and eventual removal of the partial window.
 Repeat the traced seed and strict 600-replacement gate before accepting
 the changes. The duration of the underlying writer remains unexplained.
 
+Run 900 passed all five apply-fence cases on the checkpoint change
+(`8b379305f5`). The regression covers allocation failure during capture
+and writer contention beyond the optional flush deadline. Reproduce with
+`zig build vopr-runtime-regression-test -Dstrip=true -j1 --summary all -- --test-filter "db apply fences wait through their borrowed runtime"`.
+
+Merge `094ab70f61` incorporates upstream `69297e6023`. Exact term filters,
+exclusions and lazy sorting use the query reader pinned before partial
+replay. Run 901 omitted the new case. Run 902 exposed a fixture that
+used an analyzed field for exact filtering. With the keyword subfield
+and explicit test selection (`11fd4c50dd`), run 903 passed all 29 cases
+without skips or leaks under `zig build statement-admission-test -Dstrip=true -j1`.
+The replay test observes both documents during the unpublished deletion
+and one after publication.
+
 #### Ordered shutdown and managed-host checks
 
 Shutdown owns the same driver mutex as a regular turn. Once closing
