@@ -275,12 +275,16 @@ func (c *AntflyClient) restoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 		return 0, err
 	}
 	var last string
+	var pages uint64
 	confirmed := 0
 	restored, err := frames.readSnapshot(ctx, r, aead, tenant, source, s.header, func(end int, page *TenantExportPage) error {
+		// Each authenticated nonterminal frame commits as exactly one log
+		// event, even when the export RPC was split into smaller frames.
+		pages++
 		defer func() { last = page.Next }()
 		if end <= progress.Rows {
 			if end == progress.Rows {
-				if page.Next != progress.Last {
+				if page.Next != progress.Last || pages != progress.Head {
 					return errTenantDelivery
 				}
 				confirmed = end

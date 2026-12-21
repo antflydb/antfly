@@ -728,6 +728,27 @@ func TestTenantRestoreLostPageResponse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Two one-row frames also fit into one page by row count. Only the
+	// authenticated frame boundaries distinguish the two checkpoints.
+	t.Run("resume head must match frame count", func(t *testing.T) {
+		pin := fmt.Sprintf("%x", sha256.Sum256(snapshot.Bytes()))
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reply := tenantRestoreProgress{Scope: "destination", Total: 2, Archive: pin, Rows: 2, Head: 1, Last: "t/dDA/b"}
+			data, _ := json.Marshal(reply)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": "restore", "type": "string"}}, "rows": [][]string{{string(data)}}})
+		}))
+		defer server.Close()
+		c, err := NewAntflyClient(server.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		n, err := c.RestoreTenantSnapshotPinned(t.Context(), bytes.NewReader(snapshot.Bytes()), "t0", "docs", "dest", key, pin)
+		if n != 0 || err != errTenantDelivery {
+			t.Fatal("inconsistent log head", n, err)
+		}
+	})
 	var progress tenantRestoreProgress
 	var requests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

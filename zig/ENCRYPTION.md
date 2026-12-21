@@ -11297,14 +11297,18 @@ uses a fresh Go process for each phase and each restart check. It exports
 8,193 rows to an encrypted file larger than 32 MiB and syncs the file
 before tearing down the source. The fixture retains its digest outside the
 volume and requires a matching measurement from each subsequent probe
-before accepting its results. The packaged timings below predate this
-additional inventory check. The fixture loads the source through the
+before accepting its results. The SDK compares the last key and the
+number of committed log events with the authenticated frame boundary at
+the reported row count. The restart checks independently enforce the
+same condition. The fixture loads the source through the
 reported shard leader, remounts the encrypted volume and starts a new
 cluster with fresh storage keys. Only the archive key is shared.
 Each SDK process runs with a 32 MiB Go memory target. RSS may be higher.
-Read phases time out after 600 seconds. The two write phases each allow
-1,200 seconds including reconciliation. A prior resume timed out at 600
-seconds with 8,128 confirmed rows.
+Read phases time out after 600 seconds. Each write phase has a fixed
+2,280-second deadline including reconciliation. The budget reserves
+1,200 seconds for writes and three six-minute recovery windows. Further
+unavailable responses consume the same budget. A prior resume timed out
+at 600 seconds with 8,128 confirmed rows.
 
 The fixture starts the restore through the elected metadata leader.
 After complete file verification it interrupts the second read after 64
@@ -11367,6 +11371,30 @@ sequences, so the cause of those specific conflicts remains unconfirmed.
 A 64-row run restored all 8,193 rows but exhausted the shared deadline
 during readback. Separate verification now checks the final checkpoint and
 row digest without sharing the restore process or its time budget.
+
+The installed stripped ReleaseFast CLI `825e11933b23` with Go probe
+`b1fd9280247b` passed both pinned APFS cases on arm64 macOS. The
+incremental case took 78.28 s. The large case took 3,870.29 s including
+cluster setup. Each of the three restarted voters was followed by a
+successful first checkpoint read at 4,096 rows. All six post-export
+processes confirmed the digest of the 34,359,815-byte archive. Final
+readback matched all 8,193 ordered keys and documents.
+
+| Pinned phase | Wall time including probe startup | Peak SDK RSS |
+|---|---:|---:|
+| Export and sync | 62.03 s | 27.41 MiB |
+| Interrupt after 4,096 rows | 1,239.13 s | 29.19 MiB |
+| Check after each voter restart | 2.77 / 1.11 / 0.21 s | 27.19 / 28.66 / 28.23 MiB |
+| Resume remaining 4,097 rows | 2,235.29 s | 29.25 MiB |
+| Independent readback | 69.17 s | 30.08 MiB |
+
+Three write attempts during interruption and seven during resume returned
+unavailable. Resume finished only 44.71 s before its deadline. This run
+confirms recovery correctness with limited timing margin. The earlier
+attempt using cached CLI `01650b121fd0` stopped after 4,096 rows when
+the executable disappeared before the first voter restart. Use the
+installed binary throughout the drill. The historical timings below
+predate the independent inventory checks.
 
 Before adding the SDK checkpoint probe, both APFS cases passed with the stripped
 ReleaseFast CLI `10603cf939da`. In the large run, exporting and syncing

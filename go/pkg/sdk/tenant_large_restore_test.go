@@ -154,7 +154,15 @@ func TestTenantLargeRestore(t *testing.T) {
 		return enc.Encode(fields)
 	}
 	enc := json.NewEncoder(expected)
-	info, err := readTenantSnapshot(ctx, f, aead, "t0", "tenant_docs", nil, func(_ int, page *TenantExportPage) error {
+	// Keep one boundary key per nonterminal frame for read-only probes
+	// after restarts. A matching row count alone cannot confirm the cursor.
+	type boundary struct {
+		head uint64
+		last string
+	}
+	boundaries := map[int]boundary{0: {}}
+	info, err := readTenantSnapshot(ctx, f, aead, "t0", "tenant_docs", nil, func(end int, page *TenantExportPage) error {
+		boundaries[end] = boundary{uint64(len(boundaries)), page.Next}
 		if args[0] != "large-verify" {
 			return nil
 		}
@@ -180,7 +188,8 @@ func TestTenantLargeRestore(t *testing.T) {
 	checkpoint := func() (tenantRestoreProgress, error) {
 		var p tenantRestoreProgress
 		err := c.tenantWork(ctx, "tenant_restore", "RESTORE TENANT DOCUMENTS", "restore", req, &p)
-		if err == nil && !p.validFor(req, tenantRestoreProgress{}) {
+		want, ok := boundaries[p.Rows]
+		if err == nil && (!p.validFor(req, tenantRestoreProgress{}) || !ok || p.Head != want.head || p.Last != want.last) {
 			err = errTenantDelivery
 		}
 		return p, err
