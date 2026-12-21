@@ -27044,6 +27044,13 @@ pub const ApplyStore = struct {
             const body = try @import("../retirement/table/manifest.zig").Owned.parse(a, try txn.get(try table_retirement.key(&buffer, lookup, .effects)));
             // Child physical plans retain the exact old definition and cover.
             // All physical ACKs were independently checked during preflight.
+            // Scope publication releases child reservations itself, bypassing
+            // transferReservations. Keep the same reverse lookup for native
+            // group recovery in the transaction publishing the terminal heads.
+            if (body.value.root.sql_persistence != null) {
+                const current = (try table_retirement.head(txn, lookup)) orelse return error.InvalidScopeRetirement;
+                try @import("../native_group_retirement.zig").stage(txn, current, body.value);
+            }
             try txn.delete(try table_retirement.memberKey(&buffer, group, child.table));
             for (body.value.root_ranges) |range| try txn.delete(try table_retirement.rangeKey(&buffer, group, range.group_id));
             try txn.delete(try table_retirement.key(&buffer, lookup, .active));
