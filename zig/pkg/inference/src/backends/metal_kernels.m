@@ -31652,9 +31652,28 @@ static int antfly_metal_encode_quant_matmul_generic_pair_on_encoder(
     if (!antfly_metal_quant_format_block_layout(descriptor->format, &expected_values_per_block, &expected_bytes_per_block) ||
         descriptor->values_per_block != expected_values_per_block ||
         descriptor->bytes_per_block != expected_bytes_per_block) return failure_code;
+    const size_t second_out_dim = descriptor->second_out_dim != 0 ? descriptor->second_out_dim : descriptor->out_dim;
+    if (descriptor->rows >= 2u && descriptor->rows <= ANTFLY_ROW_GEMV_BATCH_ROWS_MAX &&
+        descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_K &&
+        second_out_dim == descriptor->out_dim &&
+        descriptor->input_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
+        descriptor->output_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
+        !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ROW_GEMV_BATCH"))) {
+        antfly_metal_quant_matmul_descriptor row = *descriptor;
+        row.rows = 1u;
+        if (antfly_metal_quant_row_gemv_pipeline(runtime, ANTFLY_METAL_QUANT_ROW_GEMV_Q4_K_PAIR, &row) != nil) {
+            for (size_t index = 0; index < descriptor->rows; ++index) {
+                row.input_offset = descriptor->input_offset + index * descriptor->in_dim * sizeof(float);
+                row.output_offset = descriptor->output_offset + index * descriptor->out_dim * sizeof(float);
+                row.second_output_offset = descriptor->second_output_offset + index * descriptor->out_dim * sizeof(float);
+                const int status = antfly_metal_encode_quant_matmul_generic_pair_on_encoder(runtime, encoder, &row);
+                if (status != 0) return status;
+            }
+            return 0;
+        }
+    }
     if (antfly_metal_prepare_quant_matmul_accesses(runtime, descriptor, failure_code) != 0) return failure_code;
 
-    const size_t second_out_dim = descriptor->second_out_dim != 0 ? descriptor->second_out_dim : descriptor->out_dim;
     if (runtime->grouped_flash_prefill && descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 &&
         descriptor->input_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
         descriptor->output_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
