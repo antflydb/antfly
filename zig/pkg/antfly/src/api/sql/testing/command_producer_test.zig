@@ -1829,6 +1829,70 @@ const IngressRuntime = struct {
     }
 };
 
+test "SQL command producer native idle renewal during admission grants exactly one command" {
+    const Race = struct {
+        native: *Native,
+        store: *transactions.DurableSessionStore,
+        complete: bool,
+        injected: bool = false,
+        begins: usize = 0,
+        fn call(raw: *anyopaque, alloc: A, input: Call) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.injected and input == .sql_lock_read) {
+                self.injected = true;
+                var idle = (try producer.load(self.store, alloc, connection)).?;
+                defer idle.deinit();
+                try producer.renew(self.store, "alice", idle.value, instance, 3000, try self.native.head(), self.native.nonce(), 2);
+                if (self.complete) try self.native.step(self.store, instance, 2);
+            }
+            if (input == .sql_lock_mutate and input.sql_lock_mutate.operation == .begin) self.begins += 1;
+            return Native.call(self.native, alloc, input);
+        }
+    };
+    for ([_]bool{ false, true }) |complete| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/renew-admission", .{tmp.sub_path});
+        defer a.free(path);
+        var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
+        defer metadata.deinit();
+        var source = transactions.DurableSessionStore.init(a, &metadata.store);
+        var native: Native = .{ .metadata = &metadata };
+        try setup(&metadata, &source, false, &native);
+        try native.until(&source, .idle, 2);
+        var idle = (try producer.load(&source, a, connection)).?;
+        defer idle.deinit();
+        var race = Race{ .native = &native, .store = &source, .complete = complete };
+        var hooks: IngressRuntime = .{ .native = &native };
+        const owner: @import("../session/command_execution.zig").Controller = .{
+            .store = &source,
+            .connection = connection,
+            .principal = "alice",
+            .actor = actor,
+            .instance = instance,
+            .node = 9,
+            .standalone = false,
+            .port = .{ .ptr = &race, .call = Race.call },
+            .runtime = hooks.runtime(),
+        };
+        var loan = try owner.take(a, @splat(42));
+        try std.testing.expect(race.injected);
+        try std.testing.expectEqual(@as(usize, 1), race.begins);
+        try std.testing.expectEqual(@as(u64, 1), loan.ticket.command.sequence);
+        try loan.finish(a);
+        try native.until(&source, .idle, hooks.now_ms);
+        var done = (try producer.load(&source, a, connection)).?;
+        defer done.deinit();
+        try std.testing.expectEqual(@as(u64, 3000), done.value.registration.lease.expires_at_ms);
+        try std.testing.expectEqual(@as(u64, 2), done.value.next_command);
+        var changed = idle.value;
+        changed.revision += 2;
+        changed.registration.lease.expires_at_ms = 3000;
+        changed.instance = id(999);
+        try std.testing.expect(!try producer.idleRenewalOf(a, idle.value, changed));
+    }
+}
+
 test "SQL command producer native cold restart reenrolls an idle durable HTTP connection" {
     const execution = @import("../session/command_execution.zig");
     var tmp = std.testing.tmpDir(.{});

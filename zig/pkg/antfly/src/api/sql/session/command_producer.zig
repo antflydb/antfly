@@ -685,6 +685,24 @@ fn digest(a: A, record: Record) ![32]u8 {
     std.crypto.hash.Blake3.hash(bytes, &result, .{});
     return result;
 }
+/// Only a staged or acknowledged renewal may race idle admission. A changed
+/// executor, generation, transaction control or command must still conflict.
+pub fn idleRenewalOf(a: A, prior: Record, current: Record) !bool {
+    if (prior.phase != .idle or prior.pending != null or prior.recovery) return false;
+    var normalized = current;
+    if (current.pending) |request| {
+        if (request.operation != .renew or current.revision -| prior.revision != 1 or
+            current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
+        normalized.pending = null;
+    } else {
+        if (current.revision -| prior.revision != 2 or
+            current.registration.lease.expires_at_ms <= prior.registration.lease.expires_at_ms) return false;
+        normalized.registration.lease.expires_at_ms = prior.registration.lease.expires_at_ms;
+    }
+    normalized.revision = prior.revision;
+    return std.mem.eql(u8, &try digest(a, normalized), &try digest(a, prior));
+}
+
 fn replace(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next_value: Record) !void {
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
@@ -728,7 +746,7 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     if (prior.phase != .idle or prior.pending != null or prior.recovery or prior.registration.lease.expires_at_ms <= now_ms or command.sequence != prior.next_command) return error.SqlConnectionBusy;
     const ticket: Ticket = .{ .instance = instance, .command = command, .body = body };
     try ticket.validate();
-    var observed = try port.snapshot(a, prior);
+    var observed = try port.snapshotMode(a, prior, .admission);
     defer observed.deinit();
     // The replicated lock scope can retire before the API owner has drained
     // its local connection record. Report the authoritative closed state.
@@ -892,6 +910,9 @@ pub const Port = struct {
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
     pub fn snapshot(self: Port, a: A, value: Record) !std.json.Parsed(authority.Snapshot) {
+        return self.snapshotMode(a, value, .strict);
+    }
+    fn snapshotMode(self: Port, a: A, value: Record, mode: enum { strict, admission }) !std.json.Parsed(authority.Snapshot) {
         const bytes = try self.call(self.ptr, a, .{ .sql_lock_read = .{ .incarnation = value.registration.lease.backend.incarnation, .standalone = value.registration.standalone, .actor = value.actor, .database = value.registration.lease.database, .backend = value.registration.lease.backend, .effect = value.control_effect } });
         defer a.free(bytes);
         if (bytes.len > max_bytes) return error.InvalidSqlBackendResponse;
@@ -902,10 +923,6 @@ pub const Port = struct {
             try scope.validate(.{ .home = .metadata, .group = value.registration.group, .incarnation = parsed.value.incarnation });
             if (!sameRegistration(scope.registration, value.registration)) return error.InvalidSqlBackendResponse;
             if (scope.registration.lease.expires_at_ms < value.registration.lease.expires_at_ms) return error.InvalidSqlBackendResponse;
-            if (scope.registration.lease.expires_at_ms != value.registration.lease.expires_at_ms and !value.recovery) {
-                const pending = value.pending orelse return error.InvalidSqlBackendResponse;
-                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
-            }
             // Recovery is irreversible. A renewal that was already in flight
             // may win after its pending delivery was replaced by closure. Its
             // observed expiry changes no backend identity and cannot strand
@@ -915,6 +932,16 @@ pub const Port = struct {
             if (!std.meta.eql(owner.lease, scope.registration.lease)) return error.InvalidSqlBackendResponse;
         } else if (parsed.value.owner != null) return error.InvalidSqlBackendResponse;
         if (parsed.value.next_work != null) return error.InvalidSqlBackendResponse;
+        if (parsed.value.scope) |scope| {
+            if (scope.registration.lease.expires_at_ms != value.registration.lease.expires_at_ms and !value.recovery) {
+                // A renewal can reach metadata between loading the idle
+                // source and observing its scope. Reject this cut. Admission
+                // must prove the renewal in the source and obtain a new cut.
+                if (mode == .admission) return error.SqlConnectionChanged;
+                const pending = value.pending orelse return error.InvalidSqlBackendResponse;
+                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
+            }
+        }
         return parsed;
     }
     pub fn submit(self: Port, a: A, request: authority.Request) !authority.outcomes.Result {
@@ -1207,6 +1234,16 @@ fn expired(request: authority.Request, head: u64) bool {
 
 pub const WorkPage = struct { ids: [][32]u8, next_after: ?[32]u8 };
 pub fn scanWork(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
+    return scanPage(store, a, after, limit, false);
+}
+
+// The upkeep queue carries hints only. advanceConnection reloads the source
+// and validates ownership before acting. Keep strict scans for drain callers.
+pub fn scanUpkeep(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
+    return scanPage(store, a, after, limit, true);
+}
+
+fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, comptime allow_partial: bool) !WorkPage {
     if (limit > 128) return error.SqlProgramLimitExceeded;
     var ids: std.ArrayListUnmanaged([32]u8) = .empty;
     errdefer ids.deinit(a);
@@ -1225,9 +1262,49 @@ pub fn scanWork(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, 
     };
     var visitor: Visitor = .{ .a = a, .ids = &ids, .limit = limit };
     const start = if (after) |id| key(work_prefix, id) else null;
-    try store.scanPrefixFromWithContext(work_prefix, if (start) |*address| address else null, &visitor, Visitor.run);
-    const next_after = if (ids.items.len == limit) ids.items[ids.items.len - 1] else null;
+    var interrupted = false;
+    store.scanPrefixFromWithContext(work_prefix, if (start) |*address| address else null, &visitor, Visitor.run) catch |err| {
+        if (!allow_partial or err != error.SessionLeaseLost or ids.items.len == 0) return err;
+        interrupted = true;
+    };
+    const next_after = if (interrupted or ids.items.len == limit) ids.items[ids.items.len - 1] else null;
     return .{ .ids = try ids.toOwnedSlice(a), .next_after = next_after };
+}
+
+test "SQL command producer native upkeep resumes after a changed session cut" {
+    const Mock = struct {
+        failure: anyerror = error.SessionLeaseLost,
+        empty: bool = false,
+        fn scanPrefixFromWithContext(self: *@This(), work_keys: []const u8, after: ?[]const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool) anyerror!void {
+            try std.testing.expectEqualStrings(work_prefix, work_keys);
+            const first = key(work_prefix, @splat(1));
+            if (after) |address| {
+                try std.testing.expectEqualSlices(u8, &first, address);
+                _ = try visit(ctx, &key(work_prefix, @splat(2)), "");
+                return;
+            }
+            if (!self.empty) _ = try visit(ctx, &first, "");
+            return self.failure;
+        }
+    };
+    var mock = Mock{};
+    const a = std.testing.allocator;
+    const page = try scanPage(&mock, a, null, 128, true);
+    defer a.free(page.ids);
+    try std.testing.expectEqual(@as(usize, 1), page.ids.len);
+    try std.testing.expectEqual(@as([32]u8, @splat(1)), page.ids[0]);
+    try std.testing.expectEqual(page.ids[0], page.next_after.?);
+    const rest = try scanPage(&mock, a, page.next_after, 128, true);
+    defer a.free(rest.ids);
+    try std.testing.expectEqual(@as(usize, 1), rest.ids.len);
+    try std.testing.expectEqual(@as([32]u8, @splat(2)), rest.ids[0]);
+    try std.testing.expect(rest.next_after == null);
+    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, false));
+    mock.empty = true;
+    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, true));
+    mock.empty = false;
+    mock.failure = error.InvalidSqlConnection;
+    try std.testing.expectError(error.InvalidSqlConnection, scanPage(&mock, a, null, 128, true));
 }
 
 /// Both standalone and routed metadata use the existing authenticated catalog

@@ -153,26 +153,35 @@ pub const Controller = struct {
     pub fn take(self: Controller, a: A, body: [32]u8) !Loan {
         try self.check();
         var relation_owner = try self.validateConnection(a, null);
-        for (0..16) |_| {
+        // Completion remains publishable after request/task cancellation.
+        const finish_nonce = try self.nonce();
+        const ticket = admission_loop: for (0..16) |_| {
+            try self.check();
             var owned = try self.load(a);
             defer owned.deinit();
-            if (owned.value.recovery or owned.value.phase == .retired) return error.SqlConnectionNotFound;
-            if (owned.value.phase == .idle and owned.value.pending == null) break;
-            if (owned.value.phase != .finishing and !(owned.value.phase == .beginning and owned.value.body_skipped) and !(owned.value.phase == .idle and owned.value.pending != null and owned.value.pending.?.operation == .renew)) return error.SqlConnectionBusy;
+            const prior = owned.value;
+            if (prior.recovery or prior.phase == .retired) return error.SqlConnectionNotFound;
+            if (prior.phase == .idle and prior.pending == null) {
+                const command: authority.scopes.Command = .{ .sequence = prior.next_command, .nonce = try self.nonce(), .executor = self.instance };
+                break :admission_loop source.beginObserved(self.store, a, self.principal, prior, self.instance, command, body, try self.nonce(), self.now(), self.port) catch |err| {
+                    // No ticket was installed by a failed CAS. Assist only a
+                    // proven renewal, never retry an unknown result or SQL.
+                    if (err != error.SqlConnectionChanged) return err;
+                    var current = try self.load(a);
+                    defer current.deinit();
+                    if (!try source.idleRenewalOf(a, prior, current.value)) return err;
+                    if (current.value.pending != null) try self.advance(a, current.value);
+                    relation_owner = try self.validateConnection(a, null);
+                    continue;
+                };
+            }
+            if (prior.phase != .finishing and !(prior.phase == .beginning and prior.body_skipped) and !(prior.phase == .idle and prior.pending != null and prior.pending.?.operation == .renew)) return error.SqlConnectionBusy;
             try self.check();
-            try self.advance(a, owned.value);
+            try self.advance(a, prior);
             // Assisting an earlier DISCARD can advance the connection's
             // generation. Its successor command must pin the successor owner.
             relation_owner = try self.validateConnection(a, null);
-        }
-        var prior = try self.load(a);
-        defer prior.deinit();
-        // Completion remains publishable after request/task cancellation.
-        const finish_nonce = try self.nonce();
-        // Executor identifies the API process, including TEMP ownership and
-        // native lock admission. Sequence and nonce identify each command.
-        const command: authority.scopes.Command = .{ .sequence = prior.value.next_command, .nonce = try self.nonce(), .executor = self.instance };
-        const ticket = try source.beginObserved(self.store, a, self.principal, prior.value, self.instance, command, body, try self.nonce(), self.now(), self.port);
+        } else return error.SqlConnectionBusy;
         errdefer self.abandon(a, ticket, finish_nonce) catch {};
         for (0..16) |_| {
             try self.check();

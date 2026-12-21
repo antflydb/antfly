@@ -1219,6 +1219,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_command_producer_audit.addFileArg2(b.path("tools/audit_test_selection.py"), .{ .make_absolute = true });
     for ([_][]const u8{
         "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup",
+        "SQL command producer native idle renewal during admission grants exactly one command",
+        "SQL command producer native upkeep resumes after a changed session cut",
         "SQL command producer native begin observation cannot erase TEMP namespace cleanup ownership",
         "SQL command producer native cold recovery never replays SQL and retires bound scopes incrementally",
         "SQL command producer native shared facades preserve execution ownership lease renewal and admission recovery",
