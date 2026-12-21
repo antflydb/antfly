@@ -91,6 +91,17 @@ fn stepWithCatalog(driver: CatalogDriver, after: u64, context: local.api_operati
     defer arena.deinit();
     const a = arena.allocator();
     const work = retained_work orelse ((try std.json.parseFromSliceLeaky(?scopes.Work, a, try driver.call(driver.source, a, context, .{ .scope_retirement_work = after }), .{})) orelse return 0);
+    const follow = try advance(driver, a, context, leads_metadata, work, if (retained_work != null) physical else null);
+    if (follow) |next| {
+        // Keep the original assignment and deadline. Bound the extra work to
+        // one step so an active TEMP close cannot monopolize the catalog.
+        try context.ensureActive();
+        _ = try advance(driver, a, context, leads_metadata, next, null);
+    }
+    return work.head.sequence;
+}
+
+fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_operation.RequestContext, leads_metadata: bool, work: scopes.Work, physical: ?PhysicalChild) !?scopes.Work {
     const head = work.head;
     try head.validate();
     if (head.lookup.group != driver.group) return error.InvalidScopeRetirement;
@@ -124,7 +135,7 @@ fn stepWithCatalog(driver: CatalogDriver, after: u64, context: local.api_operati
                     // The common lock supervisor owns data/transaction ACK
                     // drainage. Re-fencing a dead owner neither speeds it up
                     // nor grants permission to terminate a privileged owner.
-                    if (source.state != .active) return head.sequence;
+                    if (source.state != .active) return null;
                     const request: locks.Request = .{
                         .scope_retirement = .{ .root = head.lookup, .expected_after = work.source_after },
                         .admission = .{ .nonce = nonce, .head = cut.head },
@@ -137,23 +148,25 @@ fn stepWithCatalog(driver: CatalogDriver, after: u64, context: local.api_operati
                     };
                     const outcome = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, try driver.call(driver.source, a, context, .{ .sql_lock_mutate = request }), .{});
                     _ = try outcome.result();
-                    return head.sequence;
+                    return null;
                 }
             }
             break :blk .{ .drain = .{ .lookup = head.lookup, .expected_revision = head.progress.revision } };
         },
         .retiring_tables => blk: {
             const child = work.child orelse return error.InvalidScopeRetirement;
+            try child.validate();
+            if (!std.meta.eql(child.lookup, head.lookup) or child.ordinal != head.progress.completed_tables) return error.InvalidScopeRetirement;
             const lookup: roots.Lookup = .{ .group = child.lookup.group, .table = child.table, .id = child.id };
             const receipts = @import("../metadata/retirement/table/receipt.zig");
             const expected: receipts.Request = .{ .lookup = lookup, .effect = .{ .scope_admission = child } };
             const admitted = try std.json.parseFromSliceLeaky(receipts.Observation, a, try driver.call(driver.source, a, context, .{ .table_retirement_receipt = expected }), .{});
             try admitted.requireFor(expected);
             if (!admitted.accepted) {
-                if (!leads_metadata) return head.sequence;
+                if (!leads_metadata) return null;
                 const command = try (roots.Command{ .scope_begin = child }).encodeAlloc(a);
                 _ = try driver.call(driver.source, a, context, .{ .table_retirement_submit = command });
-                return head.sequence;
+                return null;
             }
             const bytes = try driver.call(driver.source, a, context, .{ .table_retirement_owner_work = lookup });
             const current = try std.json.parseFromSliceLeaky(roots.Work, a, bytes, .{});
@@ -161,24 +174,51 @@ fn stepWithCatalog(driver: CatalogDriver, after: u64, context: local.api_operati
             if (current.head.phase != .physical_ready) {
                 // A retiring TEMP source can drive its own admitted child
                 // after the ordinary maintenance lane has been joined.
-                if (retained_work != null) {
-                    const owner = physical orelse return error.UnsupportedOperation;
+                if (physical) |owner| {
                     try owner.step(owner.ptr, a, child, current, context);
                 }
-                return head.sequence;
+                return null;
             }
-            if (!leads_metadata) return head.sequence;
+            if (!leads_metadata) return null;
             break :blk .{ .child_ready = .{ .lookup = head.lookup, .expected_revision = head.progress.revision, .ordinal = child.ordinal } };
         },
         .publishing_catalog => .{ .publish = .{ .lookup = head.lookup, .expected_revision = head.progress.revision } },
-        .published, .canceled => return head.sequence,
+        .published, .canceled => return null,
     };
     const response = try std.json.parseFromSliceLeaky(wire.Observation, a, try driver.call(driver.source, a, context, .{ .scope_retirement_submit = .{ .admission = .{ .nonce = nonce, .head = 0 }, .operation = operation } }), .{});
     if (response.outcome) |outcome| if (outcome.result == .rejected) switch (outcome.result.rejected) {
         .ScopeRetirementChanged, .SqlDatabaseInUse, .CatalogGenerationChanged, .CatalogPublicationProofPending => {},
         else => return outcome.result.rejected.toError(),
     };
-    return head.sequence;
+    // A foreground close waits for separate metadata and physical owners.
+    // When the durable reply proves the exact next state, admit the first
+    // child after drain or publish after the last ACK in this same pass.
+    if (!leads_metadata or head.temporary_owner == null or (operation != .drain and operation != .child_ready)) return null;
+    return temporarySuccessor(work, response, nonce);
+}
+
+fn temporarySuccessor(work: scopes.Work, response: wire.Observation, nonce: [16]u8) !?scopes.Work {
+    const outcome = response.outcome orelse return null;
+    if (outcome.result != .accepted) return null;
+    if (!std.mem.eql(u8, &nonce, &outcome.query.nonce)) return error.InvalidScopeRetirement;
+    try response.requireFor(outcome.query);
+    var expected = work.head;
+    const child = switch (expected.progress.phase) {
+        .draining_connections => blk: {
+            expected.progress = try expected.progress.drained();
+            break :blk work.child;
+        },
+        .retiring_tables => blk: {
+            const ordinal = (work.child orelse return error.InvalidScopeRetirement).ordinal;
+            expected.progress = try expected.progress.tablePublished(ordinal);
+            if (expected.progress.phase != .publishing_catalog) return null;
+            break :blk null;
+        },
+        else => return null,
+    };
+    if (!std.meta.eql(expected, outcome.result.accepted)) return error.InvalidScopeRetirement;
+    if (!std.meta.eql(expected, response.current orelse return error.InvalidScopeRetirement)) return null;
+    return .{ .head = expected, .child = child };
 }
 
 test "SQL relation lifetime standalone cleanup keeps metadata leadership and exact retained TEMP ancestor authority" {
@@ -194,6 +234,48 @@ test "SQL relation lifetime standalone cleanup keeps metadata leadership and exa
         .progress = .{ .reference = reference },
     };
     try head.validate();
+    var drained = head;
+    drained.progress = try head.progress.drained();
+    const nonce = @as([16]u8, @splat(9));
+    var response: wire.Observation = .{
+        .current = drained,
+        .outcome = .{ .query = .{ .lookup = head.lookup, .nonce = nonce, .digest = @splat(10) }, .result = .{ .accepted = drained } },
+    };
+    const pending: scopes.Work = .{ .head = head, .child = null };
+    const successor = (try temporarySuccessor(pending, response, nonce)).?;
+    try std.testing.expectEqual(.publishing_catalog, successor.head.progress.phase);
+    try std.testing.expectError(error.InvalidScopeRetirement, temporarySuccessor(pending, response, @splat(11)));
+    var replaced = pending;
+    replaced.head.metadata_incarnation = @splat(12);
+    try std.testing.expectError(error.InvalidScopeRetirement, temporarySuccessor(replaced, response, nonce));
+    response.current.?.progress = try drained.progress.published(7, 6);
+    try std.testing.expect(try temporarySuccessor(pending, response, nonce) == null);
+    var parent = head;
+    parent.lookup.reference.tables = 1;
+    parent.lookup.reference.resources = 1;
+    parent.progress.reference = parent.lookup.reference;
+    const child: scopes.Child = .{
+        .lookup = parent.lookup,
+        .ordinal = 0,
+        .table = 43,
+        .id = try parent.lookup.reference.childId(43),
+        .definition = @splat(13),
+        .ranges = @splat(14),
+    };
+    try child.validate();
+    var ready = parent;
+    ready.progress = try parent.progress.drained();
+    response.current = ready;
+    response.outcome.?.query.lookup = parent.lookup;
+    response.outcome.?.result = .{ .accepted = ready };
+    const admission = (try temporarySuccessor(.{ .head = parent, .child = child }, response, nonce)).?;
+    try std.testing.expectEqualDeep(child, admission.child.?);
+    ready.progress = try ready.progress.tablePublished(0);
+    response.current = ready;
+    response.outcome.?.result = .{ .accepted = ready };
+    const publication = (try temporarySuccessor(admission, response, nonce)).?;
+    try std.testing.expect(publication.child == null);
+    try std.testing.expectEqual(.publishing_catalog, publication.head.progress.phase);
     const Spy = struct {
         calls: usize = 0,
         generation: u64 = 0,

@@ -43724,6 +43724,15 @@ const RemoteMetadataSource = struct {
         const deadline = try requestDeadlineOnClock(request, self.awakeNs(), remote_metadata_snapshot_timeout_ns);
         // Pin the endpoint order for each pass. Concurrent successful calls
         // may change affinity, but must not cause this read to skip a peer.
+        const wire_limit_ms = antfly.public_api.raft_mutation_forwarding.max_remaining_ms;
+        // A close rechecks the boot and the retained TEMP job between physical
+        // steps. Try the other voters promptly before giving a slow replica
+        // the full RPC budget. Later passes still tolerate a slow quorum.
+        const probe = input == .sql_relation_boot_read and
+            (input.sql_relation_boot_read.temporary_retirement != null or
+                input.sql_relation_boot_read.binding_table != null or
+                input.sql_relation_boot_read.temporary_namespaces != null);
+        var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(500, wire_limit_ms) else wire_limit_ms;
         while (true) {
             const first = self.metadataApiIndexForAttempt(0);
             var terminal_error: ?anyerror = null;
@@ -43735,7 +43744,7 @@ const RemoteMetadataSource = struct {
                 var client = self.metadataClient(alloc);
                 var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
                 const attempt_ms: u32 = @intCast(@min(
-                    antfly.public_api.raft_mutation_forwarding.max_remaining_ms,
+                    attempt_limit_ms,
                     @max(1, remaining_ns / std.time.ns_per_ms),
                 ));
                 const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
@@ -43778,6 +43787,7 @@ const RemoteMetadataSource = struct {
                 return read.body;
             }
             if (terminal_error) |err| return err;
+            attempt_limit_ms = @min(wire_limit_ms, attempt_limit_ms *| 2);
             // Reads can safely cross an election, unlike ambiguous mutations.
             // Keep one absolute budget and a short cancellation-bounded pause.
             try request.ensureActive();
@@ -52267,7 +52277,7 @@ fn consumerTests() type {
             const alloc = std.testing.allocator;
             const Http = antfly.common.http;
             const VoprIo = @import("vopr").vopr_io.VoprIo;
-            const Mode = enum { recover, truncated_response, short_deadline, exhausted, late_response, canceled_response };
+            const Mode = enum { recover, boot_probe, truncated_response, short_deadline, exhausted, late_response, canceled_response };
             const Fake = struct {
                 clock: *VoprIo,
                 mode: Mode,
@@ -52279,14 +52289,23 @@ fn consumerTests() type {
                     self.calls += 1;
                     // The wire's per-attempt ceiling must not be raised to
                     // implement an operation's longer retry allowance.
-                    const expected_ms: u32 = if (self.mode == .short_deadline) 3_000 else if (self.mode == .exhausted and self.calls == 3) 2_000 else 5_000;
+                    const expected_ms: u32 = switch (self.mode) {
+                        .boot_probe => 500,
+                        .short_deadline => 3_000,
+                        .exhausted => if (self.calls == 3) 2_000 else 5_000,
+                        else => 5_000,
+                    };
                     try std.testing.expectEqual(expected_ms, request.timeout_ms.?);
-                    if (self.calls == 1 or self.mode == .exhausted) {
+                    if (self.calls == 1 or (self.mode == .boot_probe and self.calls == 2) or self.mode == .exhausted) {
                         try self.clock.advance(@as(u64, expected_ms) * std.time.ns_per_ms);
                         return if (self.mode == .truncated_response) error.InvalidResponse else error.Timeout;
                     }
-                    try std.testing.expectEqual(@as(usize, 2), self.calls);
-                    try self.clock.advance(if (self.mode == .late_response) 8 * std.time.ns_per_s else 1_400 * std.time.ns_per_ms);
+                    try std.testing.expectEqual(@as(usize, if (self.mode == .boot_probe) 3 else 2), self.calls);
+                    try self.clock.advance(switch (self.mode) {
+                        .boot_probe => 100 * std.time.ns_per_ms,
+                        .late_response => 8 * std.time.ns_per_s,
+                        else => 1_400 * std.time.ns_per_ms,
+                    });
                     if (self.mode == .canceled_response) self.cancellation.cancel();
                     const headers = try a.alloc(Http.Header, 2);
                     headers[0] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-group"), .value = try a.dupe(u8, "9") };
@@ -52302,14 +52321,24 @@ fn consumerTests() type {
                 var fake = Fake{ .clock = &clock, .mode = mode, .cancellation = &cancellation };
                 var source = try RemoteMetadataSource.initWithRequestExecutors(alloc, &.{ "http://one.invalid", "http://two.invalid", "http://three.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, io);
                 defer source.deinit();
+                source.setting_authority_secret = "scope-recovery-test-secret";
+                source.setting_authority_issuer = "scope-recovery-test";
+                const budget: u64 = switch (mode) {
+                    .boot_probe => 2 * std.time.ns_per_s,
+                    .short_deadline => 3 * std.time.ns_per_s,
+                    else => remote_metadata_snapshot_timeout_ns,
+                };
                 const context: antfly.public_api.operation.RequestContext = .{
-                    .deadline_ns = source.awakeNs() + (if (mode == .short_deadline) @as(u64, 3 * std.time.ns_per_s) else remote_metadata_snapshot_timeout_ns),
+                    .deadline_ns = source.awakeNs() + budget,
                     .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
                     .cancellation = cancellation.token(),
                 };
-                const result = source.readSystemCatalog(alloc, context, .{ .write_validation = "docs" });
+                const result = source.readSystemCatalog(alloc, context, if (mode == .boot_probe)
+                    .{ .sql_relation_boot_read = .{ .node = 1, .binding_table = 43 } }
+                else
+                    .{ .write_validation = "docs" });
                 switch (mode) {
-                    .recover, .truncated_response => {
+                    .recover, .boot_probe, .truncated_response => {
                         const body = try result;
                         defer alloc.free(body);
                         try std.testing.expectEqualStrings("null", body);
@@ -52317,7 +52346,7 @@ fn consumerTests() type {
                     .short_deadline, .exhausted, .late_response => try std.testing.expectError(error.DeadlineExceeded, result),
                     .canceled_response => try std.testing.expectError(error.Canceled, result),
                 }
-                try std.testing.expectEqual(@as(usize, if (mode == .short_deadline) 1 else if (mode == .exhausted) 3 else 2), fake.calls);
+                try std.testing.expectEqual(@as(usize, if (mode == .short_deadline) 1 else if (mode == .boot_probe or mode == .exhausted) 3 else 2), fake.calls);
             }
         }
 

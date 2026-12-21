@@ -367,7 +367,10 @@ recovery after a cold restart, grouped sources, foreign keys, row policies,
 credential-filtered document projections after revocation and restart,
 schema publication with a lost reply or coordinator crash, SQL extension
 loading, SQL population and lock recovery, catalog lifecycle, temporary
-table isolation after an owner crash, rolling restarts and tenant isolation.
+table isolation after an owner crash, catalog failover during TEMP close,
+rolling restarts and tenant isolation. The changefeed cases check expiry
+after losing the catalog worker and distinguish a delayed quota report
+from confirmed storage pressure.
 The enrichment tests hold a provider response across a worker handoff,
 including a return to the original node under a new term or assignment.
 The tenant scenarios use authenticated data gateways on

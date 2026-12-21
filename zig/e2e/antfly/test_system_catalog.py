@@ -4149,8 +4149,14 @@ def _assert_concurrent_catalog_reads(api, *, cluster=None):
 
 
 def _native_lifecycle_reads(cluster, session, query):
-    body = json.dumps({"sql_relation_boot_read": query}).encode()
-    for origin in cluster.metadata_admin_urls:
+    yield from _lifecycle_catalog_reads(
+        cluster.metadata_admin_urls, session, {"sql_relation_boot_read": query}
+    )
+
+
+def _lifecycle_catalog_reads(origins, session, query):
+    body = json.dumps(query).encode()
+    for origin in origins:
         response = session.post(
             origin + "/internal/v1/system-catalog",
             data=body,
@@ -4271,7 +4277,18 @@ def test_distributed_unlogged_relation_reinitializes_after_owner_crash(
 def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash(
     three_by_three_backup_cluster,
 ):
-    cluster = three_by_three_backup_cluster
+    _temporary_owner_recovery(three_by_three_backup_cluster, lose_catalog_owner=False)
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_distributed_temporary_close_survives_catalog_owner_loss(
+    three_by_three_backup_cluster,
+):
+    _temporary_owner_recovery(three_by_three_backup_cluster, lose_catalog_owner=True)
+
+
+def _temporary_owner_recovery(cluster, *, lose_catalog_owner):
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
@@ -4339,9 +4356,16 @@ def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash
                 cluster.debug_logs(),
             )
 
+        origins = list(cluster.metadata_admin_urls)
+
         def namespaces():
             query = {"temporary_namespaces": {"issuer": node}}
-            page = next(_native_lifecycle_reads(cluster, session, query), None)
+            page = next(
+                _lifecycle_catalog_reads(
+                    origins, session, {"sql_relation_boot_read": query}
+                ),
+                None,
+            )
             if page is None:
                 return None
             assert page.get("next") is None, page
@@ -4390,7 +4414,45 @@ def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash
         )
         execute(successor, f"INSERT INTO {table} VALUES (23)")
         assert execute(successor, select)["rows"] == [["23"]]
-        close(successor)
+        if lose_catalog_owner:
+            worker = cluster.wait_for_metadata_work_owner()
+            owner_origin = origins.pop(worker)
+            with (
+                requests.Session() as observer,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                observer.auth = session.auth
+                closing = pool.submit(close, successor)
+
+                def reserved():
+                    if closing.done():
+                        closing.result()
+                        pytest.fail("TEMP close finished before the owner fault")
+                    job = next(
+                        _lifecycle_catalog_reads(
+                            [owner_origin], observer, {"scope_retirement_work": 0}
+                        ),
+                        None,
+                    )
+                    if not job:
+                        return False
+                    head = job["head"]
+                    return (
+                        head.get("temporary_owner") is not None
+                        and head["lookup"]["reference"]["root"] in replacement
+                    )
+
+                assert wait_until(reserved, timeout_s=15, interval_s=0.05), (
+                    cluster.debug_logs()
+                )
+                assert not closing.done(), "TEMP close finished before the owner fault"
+                cluster.metadata_procs[worker].kill()
+                cluster.metadata_procs[worker].wait(timeout=10)
+                closing.result()
+            assert cluster.wait_for_metadata_work_owner() != worker
+            cluster.assert_processes_alive(offline_metadata=worker)
+        else:
+            close(successor)
         assert wait_until(lambda: namespaces() == set(), timeout_s=30), (
             cluster.debug_logs()
         )
