@@ -1655,6 +1655,9 @@ pub const Backend = struct {
     manifest_pending_mutation_bytes: u64 = 0,
     manifest_reserved_mutation_bytes: u64 = 0,
     manifest_credit_reconciled: bool = false,
+    // Requested capacity only. It is never added to the reserved ledger:
+    // a refused writer has no ticket and owns no WAL sequence.
+    manifest_relief_credit: ?u64 = null,
     // Cached score used by best-effort maintenance scheduling and metrics.
     // A value of 1 can still mean "known debt, exact score not refreshed yet".
     cached_maintenance_hint: CounterU64 = .init(1),
@@ -1733,6 +1736,8 @@ pub const Backend = struct {
     immutable_flush_build_in_flight: bool = false,
     immutable_flush_completion: ImmutableFlushCompletion = .{},
     maintenance_job_in_flight: bool = false,
+    retry_flush_submit: bool = false,
+    retry_maintenance_submit: bool = false,
     manifest_checkpoint_build_in_flight: bool = false,
     manifest_checkpoint_build_id: ?u64 = null,
     manifest_checkpoint_directory: ?*RunDirectory = null,
@@ -3130,6 +3135,7 @@ pub const Backend = struct {
         if (self.retired_run_stores != null or self.store_reclaimer != null) score +|= 1;
         if (self.obsolete_run_count != 0 and (self.obsolete_run_drain_remaining != 0 or self.obsolete_run_pin_epoch != file_pin_release_epoch.load(.acquire))) score +|= 1;
         if (self.manifest_journal.checkpointDue() and self.manifest_journal.sequence != null) score += 1;
+        if (self.manifest_relief_credit != null) score +|= 1;
         const directory = if (!self.run_directory_dirty) self.run_directory else null;
 
         const soft_limit_l0_runs = self.effectiveL0SoftLimitRuns();
@@ -3493,6 +3499,9 @@ pub const Backend = struct {
         else
             null;
         defer self.maintenance_io_budget_remaining = null;
+        if (self.manifest_relief_credit != null and !self.manifestReliefBusy()) {
+            if (try self.relieveManifestCredit()) return true;
+        }
         // Reconciliation has its own fair lane. An unknown SST never means
         // "zero deletes", and a large old run cannot monopolize maintenance.
         self.tombstone_reconcile_turn +%= 1;
@@ -5320,11 +5329,43 @@ pub const Backend = struct {
         if (self.immutable_flush_job_in_flight) return;
         if (!self.background_executor.canRunDetached()) return;
 
-        self.immutable_flush_job_in_flight = true;
-        self.background_executor.submit(.commit_durable, self, runImmutableFlushJob, deinitImmutableFlushJob) catch |err| {
-            self.immutable_flush_job_in_flight = false;
-            if (err == error.BackgroundOwnerClosing or err == error.BackgroundOwnerClosed) return;
-            std.log.warn("lsm immutable flush background scheduling failed root={?s} err={}", .{ self.root_dir, err });
+        self.submitTurnLocked(.flush);
+    }
+
+    const MaintenanceTurn = enum { flush, maintenance };
+
+    // The owner registry already supplies fair, allocation-free retries
+    // and drains callbacks on close. Only submit work here. Never run
+    // storage maintenance or wait for the backend on the reaper thread.
+    fn retryTurnSubmission(ptr: *anyopaque) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (!self.mu.tryLock()) return;
+        defer self.mu.unlock();
+        const executor = self.background_executor;
+        const runtime = executor.probe_runtime orelse return;
+        runtime.disarmOwnerMaintenanceProbe(executor.owner_id);
+        if (self.closing.load(.acquire) or self.optional_merge_stopping.load(.acquire)) return;
+        if (self.retry_flush_submit) self.submitTurnLocked(.flush);
+        if (self.retry_maintenance_submit) self.submitTurnLocked(.maintenance);
+    }
+
+    fn submitTurnLocked(self: *Backend, comptime turn: MaintenanceTurn) void {
+        const flush = turn == .flush;
+        const pending = if (flush) &self.retry_flush_submit else &self.retry_maintenance_submit;
+        const active = if (flush) &self.immutable_flush_job_in_flight else &self.maintenance_job_in_flight;
+        pending.* = false;
+        if (active.*) return;
+        active.* = true;
+        const executor = self.background_executor;
+        executor.submit(if (flush) .commit_durable else .maintenance, self, if (flush) runImmutableFlushJob else runMaintenanceJob, if (flush) deinitImmutableFlushJob else deinitMaintenanceJob) catch |err| {
+            active.* = false;
+            if (err == error.BackgroundOwnerClosing or err == error.BackgroundOwnerClosed or err == error.BackendRuntimeShuttingDown) return;
+            if (executor.probe_runtime) |runtime| {
+                runtime.armOwnerMaintenanceProbe(executor.owner_id, .{ .ptr = self, .run = retryTurnSubmission }) catch return;
+                pending.* = true;
+                return;
+            }
+            std.log.warn("lsm {s} background scheduling failed root={?s} err={}", .{ @tagName(turn), self.root_dir, err });
         };
     }
 
@@ -5338,7 +5379,8 @@ pub const Backend = struct {
             // Yield the lane to other owners. Never spin on a denied budget.
             if (progressed) {
                 self.scheduleImmutableFlushJob();
-                if (self.wal_pressure_blocked and self.wal_checkpoint_pending) self.scheduleMaintenanceJobIfNeededLocked();
+                if (self.manifest_relief_credit != null or (self.wal_pressure_blocked and self.wal_checkpoint_pending))
+                    self.scheduleMaintenanceJobIfNeededLocked();
             }
         }
         if (self.options.backend.read_only or self.closing.load(.acquire)) return;
@@ -5358,7 +5400,7 @@ pub const Backend = struct {
         const pending_memory = @import("lsm_backend/memtable_reclamation.zig").pending(self);
         const ledger_cleanup = after_reclamation and (pending_ledger or pending_memory);
         if (self.options.backend.read_only and !ledger_cleanup) return;
-        if (self.bulkIngestActive() and !ledger_cleanup and self.outputCleanupDelayLocked() == null and self.pending_bulk_plan == null and self.retired_bulk_plans == null and self.tombstoneReconcileDelayLocked() == null and !self.wal_checkpoint_pending and !self.bulkTieredL0MaintenanceDueLocked() and !(self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue())) return;
+        if (self.manifest_relief_credit == null and self.bulkIngestActive() and !ledger_cleanup and self.outputCleanupDelayLocked() == null and self.pending_bulk_plan == null and self.retired_bulk_plans == null and self.tombstoneReconcileDelayLocked() == null and !self.wal_checkpoint_pending and !self.bulkTieredL0MaintenanceDueLocked() and !(self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue())) return;
         const score = self.maintenanceScoreLocked() - @intFromBool(pending_ledger and !after_reclamation) - @intFromBool(pending_memory and !after_reclamation);
         if (self.options.maintenance_waker != null) {
             if (score != 0) self.wakeMaintenanceWorker();
@@ -5367,17 +5409,12 @@ pub const Backend = struct {
         if (self.maintenance_job_in_flight) return;
         if (!self.bulkIngestActive() and !ledger_cleanup) {
             if (self.immutable_flush_job_in_flight or self.immutable_flush_build_in_flight) return;
-            if (self.activeImmutableMemtableCount() > 0) return;
+            if (self.activeImmutableMemtableCount() > 0 and self.manifest_relief_credit == null) return;
         }
         if (!self.background_executor.canRunDetached()) return;
         if (!self.bulkIngestActive() and score == 0 and !self.hasReclaimableObsoletePathsLocked()) return;
 
-        self.maintenance_job_in_flight = true;
-        self.background_executor.submit(.maintenance, self, runMaintenanceJob, deinitMaintenanceJob) catch |err| {
-            self.maintenance_job_in_flight = false;
-            if (err == error.BackgroundOwnerClosing or err == error.BackgroundOwnerClosed) return;
-            std.log.warn("lsm maintenance background scheduling failed root={?s} err={}", .{ self.root_dir, err });
-        };
+        self.submitTurnLocked(.maintenance);
     }
 
     fn runMaintenanceJob(ptr: *anyopaque) !void {
@@ -6192,7 +6229,7 @@ pub const Backend = struct {
     /// Caller owns the backend mutex. The owned ticket follows the commit
     /// across unlocked SST/fsync work and is released on every exit path.
     pub fn admitCommit(self: *Backend, incoming: *const ActiveMemTable, bulk: *const State) !CommitAdmission {
-        return self.admitPreparedCommit(incoming, bulk, try self.prepareManifestCredit(incoming, bulk));
+        return self.admitPreparedCommit(incoming, bulk, try self.prepareManifestCredit(incoming, bulk), false);
     }
 
     pub fn fenceFailedBulkWal(self: *Backend) void {
@@ -6214,11 +6251,19 @@ pub const Backend = struct {
         return @import("lsm_backend/manifest_credit.zig").estimate(self.allocator, self.options, self.root_dir.?.len, incoming, bulk);
     }
 
+    fn manifestCheckpointBytes(self: *const Backend) u64 {
+        return 76 +| self.runs.manifestBytes() +| self.obsolete_paths.manifestBytes();
+    }
+
+    fn manifestLifecycleBytes(self: *const Backend) u64 {
+        return 4096 + 3 * 64 * (self.root_dir.?.len + 128);
+    }
+
     fn manifestCreditFits(self: *const Backend, extra: u64) bool {
         if (self.root_dir == null) return true;
         if (self.manifest_journal.segment_count >= @import("lsm_backend/manifest_set.zig").max_segments - 1) return false;
-        const lifecycle = 4096 + 3 * 64 * (self.root_dir.?.len + 128);
-        const checkpoint = 76 +| self.runs.manifestBytes() +| self.obsolete_paths.manifestBytes();
+        const lifecycle = self.manifestLifecycleBytes();
+        const checkpoint = self.manifestCheckpointBytes();
         const frontier = @max(self.manifest_journal.bytes, checkpoint +| self.manifest_journal.edit_bytes);
         const committed = frontier +| lifecycle +| self.manifest_unpublished_wire_bytes +| self.manifest_pending_mutation_bytes;
         const reserved = self.manifest_admitted_wire_bytes +| self.manifest_reserved_mutation_bytes +| extra;
@@ -6275,7 +6320,61 @@ pub const Backend = struct {
         return .{ .backend = self, .bytes = wire };
     }
 
-    pub fn admitPreparedCommit(self: *Backend, incoming: *const ActiveMemTable, bulk: *const State, wire: u64) !CommitAdmission {
+    fn manifestReliefBusy(self: *const Backend) bool {
+        return self.manifest_admitted_commits != 0 or self.manifest_publish_in_flight or
+            self.manifest_checkpoint_build_in_flight or self.immutable_flush_build_in_flight or
+            self.manifest_reserved_mutation_bytes != 0;
+    }
+
+    const CreditWork = enum { none, flush, publish, checkpoint };
+
+    fn manifestCreditWork(self: *const Backend, credit: u64) CreditWork {
+        if (self.manifestCreditFits(credit)) return .none;
+        // No amount of journal rewriting can fit this request alongside
+        // the current live runs and lifecycle reserve.
+        if (credit +| self.manifestCheckpointBytes() +| self.manifestLifecycleBytes() > repository_mod.maxManifestReadBytes()) return .none;
+        if (self.activeImmutableMemtableCount() != 0 or self.mutable.entryCount() != 0) {
+            const budget = self.options.background_io_budget_bytes;
+            if (budget != 0 and !self.options.background_io_allow_oversized_single_job) {
+                const cost = if (self.activeImmutableMemtableCount() != 0)
+                    estimatedFlushIoBytes(self.activeImmutableMemtables()[0])
+                else
+                    self.mutable.estimatedLogicalBytes() *| 2;
+                if (cost > budget) return .none;
+            }
+            return .flush;
+        }
+        // A checkpoint itself retires descriptor files. Rewriting that
+        // ledger alone would produce new edits and never settle the debt.
+        if (self.manifest_dirty or self.manifest_journal.sequence == null or self.run_directory_dirty or
+            (!self.manifestCoversCurrentRuns() and self.manifest_pending_mutation_bytes != 0)) return .publish;
+        if (self.manifest_journal.descriptor != null and self.manifest_directory != null and
+            (self.manifest_journal.edit_bytes != 0 or self.manifest_journal.segment_count > 1)) return .checkpoint;
+        return .none;
+    }
+
+    fn relieveManifestCredit(self: *Backend) !bool {
+        const credit = self.manifest_relief_credit orelse return false;
+        // Consume the request before dropping mu. A concurrent admission
+        // can install another one. Only extend our own work after progress.
+        self.manifest_relief_credit = null;
+        self.reconcileManifestCredit();
+        switch (self.manifestCreditWork(credit)) {
+            .none => return false,
+            .flush => {
+                if (self.activeImmutableMemtableCount() == 0) try self.rotateMutableToImmutable();
+                if (!try self.flushMaintenanceWindow(true, false)) return false;
+            },
+            .publish => try self.persistManifestLocked(),
+            .checkpoint => if (!try self.manifest_journal.runCheckpoint(self)) return false,
+        }
+        self.reconcileManifestCredit();
+        if (self.manifestCreditWork(credit) != .none)
+            self.manifest_relief_credit = @max(credit, self.manifest_relief_credit orelse 0);
+        return true;
+    }
+
+    pub fn admitPreparedCommit(self: *Backend, incoming: *const ActiveMemTable, bulk: *const State, wire: u64, yieldable: bool) !CommitAdmission {
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         const counted = incoming.entryCount() != 0 or bulk.entryCount() != 0;
         if (!counted) return .{ .backend = self, .bytes = 0, .counted = false };
@@ -6293,6 +6392,13 @@ pub const Backend = struct {
         self.reconcileManifestCredit();
         const credit = std.math.mul(u64, 2, wire) catch return error.ResourceBudgetExceeded;
         if (!self.manifestCreditFits(credit)) {
+            if (yieldable and (self.options.maintenance_waker != null or self.background_executor.canRunDetached())) {
+                if (self.manifestReliefBusy()) return error.WriterLocked;
+                if (self.manifestCreditWork(credit) == .none) return error.ResourceBudgetExceeded;
+                self.manifest_relief_credit = @max(credit, self.manifest_relief_credit orelse 0);
+                self.notePotentialMaintenanceDebtLocked();
+                return error.WriterLocked;
+            }
             // Relieve history and coalesced WAL debt before admitting another
             // mutation. Never wait for this after its WAL has been committed.
             if (self.manifest_admitted_commits != 0 or self.manifest_publish_in_flight or self.manifest_checkpoint_build_in_flight) return error.ResourceBudgetExceeded;
@@ -9356,6 +9462,7 @@ pub const Backend = struct {
         if (self.retired_ledger_snapshots != null and !self.ledger_reclaim_in_flight) return 0;
         if (@import("lsm_backend/memtable_reclamation.zig").pending(self)) return 0;
         if (self.manifest_recovery_required) return null;
+        if (self.manifest_relief_credit != null and !self.manifestReliefBusy()) return 0;
 
         // Keep the advertised deadline consistent with runMaintenanceStepLocked:
         // an open bulk session exposes only resource/durability checkpoints.
@@ -10779,7 +10886,38 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 1), backend.runs.count());
         }
 
+        test "lsm maintenance owner retries refused submission without another foreground write" {
+            const a = std.testing.allocator;
+            var handle = try background_runtime_mod.BackendRuntimeHandle.init(a, .{ .backend = .manual });
+            defer handle.deinit();
+            const runtime = handle.ptr();
+            const owner = try runtime.allocOwnerId();
+            defer runtime.durable_jobs.closeOwner(owner);
+            var lane = WindowFlushLane{};
+            var executor = BackgroundExecutor.initLane(lane.lane(), owner);
+            executor.probe_runtime = runtime;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/turn-retry", .{ .storage = storage.storage(), .background_executor = &executor });
+            defer backend.close();
+            inline for (.{ Backend.MaintenanceTurn.flush, Backend.MaintenanceTurn.maintenance }) |turn| {
+                lane.refusals = 2;
+                backend.submitTurnLocked(turn);
+                try std.testing.expect(lane.submitted_job == null);
+                try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+                try std.testing.expect(lane.submitted_job == null);
+                try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+                const job = lane.submitted_job.?;
+                lane.submitted_job = null;
+                defer job.deinit(job.ptr);
+                try std.testing.expectEqual(0, try runtime.durable_jobs.poll(1));
+                try job.run(job.ptr);
+                try std.testing.expect(!backend.immutable_flush_job_in_flight and !backend.maintenance_job_in_flight);
+            }
+        }
+
         const WindowFlushLane = struct {
+            refusals: usize = 0,
             submitted_job: ?background_runtime_mod.Job = null,
 
             fn lane(self: *@This()) background_runtime_mod.DurableJobLane {
@@ -10791,6 +10929,10 @@ fn implementationTests() type {
 
             fn submit(ptr: *anyopaque, job: background_runtime_mod.Job) !void {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (self.refusals > 0) {
+                    self.refusals -= 1;
+                    return error.ConcurrencyUnavailable;
+                }
                 try std.testing.expect(self.submitted_job == null);
                 self.submitted_job = job;
             }
@@ -24329,6 +24471,64 @@ fn implementationTests() type {
                 try std.testing.expect(encoded.len <= wire);
                 if (mode == 0) try std.testing.expect(wire < 1024);
             }
+        }
+
+        test "lsm manifest pressure yields ordered commits before WAL and waits for worker coverage" {
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/manifest-worker-credit", .{
+                .storage = storage.storage(),
+                .flush_threshold = 10000,
+                .background_io_allow_oversized_single_job = false,
+                .background_io_budget_bytes = 1024 * 1024,
+            });
+            defer backend.close();
+            const Worker = struct {
+                fn wake(ptr: *anyopaque) void {
+                    const calls: *usize = @ptrCast(@alignCast(ptr));
+                    calls.* += 1;
+                }
+            };
+            var calls: usize = 0;
+            backend.options.maintenance_waker = .{ .ptr = &calls, .wake_fn = Worker.wake };
+            defer backend.options.maintenance_waker = null;
+            var bound = try backend.runtimeStore(a, .{ .name = "docs" });
+            defer bound.deinit();
+            const options = backend_types.BatchOptions{ .try_write_gate = true, .write_domain = .ordered_metadata };
+            var first = try bound.beginBatchWithOptions(options);
+            try first.put("a", "value");
+            try first.commit();
+            try std.testing.expect(backend.manifest_unpublished_wire_bytes > 0);
+            const cap = repository_mod.maxManifestReadBytes();
+            backend.manifest_unpublished_wire_bytes = cap;
+            const before = backend.write_stats.wal_append_records;
+            calls = 0;
+            {
+                var next = try bound.beginBatchWithOptions(options);
+                defer next.abort();
+                try next.put("b", "value");
+                try std.testing.expectError(error.WriterLocked, next.commit());
+            }
+            try std.testing.expect(calls > 0 and backend.manifest_relief_credit != null);
+            try std.testing.expectEqual(before, backend.write_stats.wal_append_records);
+            try std.testing.expectEqual(0, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqual(0, backend.manifest_admitted_commits);
+            try std.testing.expectEqual(cap, backend.manifest_unpublished_wire_bytes);
+            for (0..8) |_| {
+                if (backend.manifest_relief_credit == null) break;
+                try std.testing.expect(try backend.runMaintenanceStep());
+            }
+            try std.testing.expect(backend.manifest_relief_credit == null);
+            try std.testing.expectEqual(0, backend.manifest_unpublished_wire_bytes);
+            var retry = try bound.beginBatchWithOptions(options);
+            try retry.put("b", "value");
+            try retry.commit();
+            var incoming: ActiveMemTable = .{};
+            defer incoming.deinit(a);
+            try incoming.upsert(a, .{}, "blocked", "value", false);
+            try std.testing.expectError(error.ResourceBudgetExceeded, backend.admitPreparedCommit(&incoming, &.{}, cap, true));
+            try std.testing.expect(backend.manifest_relief_credit == null);
         }
 
         test "lsm manifest admission retains unflushed WAL debt and clears it only at coverage" {

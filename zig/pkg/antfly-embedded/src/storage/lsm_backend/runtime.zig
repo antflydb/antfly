@@ -4930,7 +4930,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             if (comptime @hasDecl(BackendType, "admitYieldableWrite")) {
                 if (self.batch_options.try_write_gate) try self.backend.admitYieldableWrite(&self.mutable, &self.bulk_appends);
             }
-            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
+            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit, self.batch_options.try_write_gate) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
             defer if (comptime @hasDecl(BackendType, "admitCommit")) {
                 if (comptime @hasDecl(BackendType, "admitPreparedCommit")) {
                     if ((self.mutable.entryCount() == 0 and self.bulk_appends.entryCount() == 0) or
@@ -9533,7 +9533,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             if (comptime @hasDecl(BackendType, "admitYieldableWrite")) {
                 if (self.batch_options.try_write_gate) try self.backend.admitYieldableWrite(&self.mutable, &self.bulk_appends);
             }
-            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
+            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit, self.batch_options.try_write_gate) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
             defer if (comptime @hasDecl(BackendType, "admitCommit")) {
                 if (comptime @hasDecl(BackendType, "admitPreparedCommit")) {
                     if ((self.mutable.entryCount() == 0 and self.bulk_appends.entryCount() == 0) or

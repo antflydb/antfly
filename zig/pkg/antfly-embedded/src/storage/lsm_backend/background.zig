@@ -24,10 +24,12 @@ pub const Executor = struct {
     jobs: ?background_runtime.DurableJobLane = null,
     owner_id: u64,
     detached: bool = false,
+    probe_runtime: ?*background_runtime.BackendRuntime = null,
 
     pub fn init(runtime: *background_runtime.BackendRuntime, owner_id: u64) Executor {
         return .{
             .jobs = runtime.durable_jobs,
+            .probe_runtime = runtime,
             .owner_id = owner_id,
             .detached = runtime.backend != .manual and !runtime.durable_jobs.executesInline(),
         };
