@@ -109,9 +109,9 @@ Repeat with `coalesced 4096`. For 131,072 rows use `global 32768` for four trees
 
 Set `ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=1` at server startup to test the `attached` strategy. Enable `ANTFLY_BENCH_METRICS=1` for `antfly_bench_replay_subtrees` counts. Always check that these counts are nonzero in a treatment run. Remove the experiment variable to use ordinary replay on subsequent writes. Existing published leaves remain readable either way.
 
-The derived worker uses this strategy only for admitted catch-up of an external four-bit cosine HBC index with an exact-vector loader. Each index enters catch-up mode at 32 outstanding source sequence numbers and leaves when the current window reaches the durable target. A coalesced window of at least 4,096 writes is independently eligible, even when its last record reaches that target. These numbers are scheduling heuristics. The source journal and normal index publication still determine visibility.
+The derived worker uses this strategy only for admitted catch-up of an external four-bit cosine HBC index with an exact-vector loader. An index can enter catch-up when at least 32 source sequence numbers remain beyond the current window, or when the current window alone contains at least eight leaves of embedding writes. While behind, windows of at least two leaves remain eligible through the final window. This counts coalesced small writes even when their last record reaches the durable target. These numbers are scheduling heuristics. The source journal and normal index publication still determine visibility.
 
-The empty index uses its normal builder. After ID assignment the worker separates additions from existing members and deletes. Eligible additions use a bounded transformed matrix (32 MiB and 16,384 rows at most, at least two leaves). They produce new leaves, reverse mappings and metadata in the existing transaction. Only routing nodes need to split. Rewrites and removals take the normal mutation paths. There is one searchable tree. Existing posting checkpoints consolidate storage. They do not restore the geometry of a fresh global build.
+The empty index uses its normal builder. After ID assignment the worker separates additions from existing members and deletes. Eligible windows contain at least two leaves. Large windows reuse one transformed matrix (at most 32 MiB and 16,384 rows) across multiple chunks under one transaction. Duplicate detection covers the whole window. They produce new leaves, reverse mappings and metadata in the existing transaction. Only routing nodes need to split. Rewrites and removals take the normal mutation paths. There is one searchable tree. Existing posting checkpoints consolidate storage. They do not restore the geometry of a fresh global build.
 
 Run from `zig/` with the normal repository toolchain.
 
@@ -148,3 +148,26 @@ ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=1 \
 ```
 
 This mode derives row and query counts from the binary files. It uses one cosine index, explicit packed float32 embeddings, `sync_level=write`, top 100 and search effort 0.50. The first batch becomes searchable before further ingestion begins. A separate reader issues two requests per second. Late requests that exceed its single slot count as skipped. Compare acknowledgement and searchable times from the first batch, total applied rows and sequences, probe counts, write latency, read latency, held-out recall and ordered results after a clean restart. Probes run independently of the writer. The serving latency sample holds the most recent 65,536 successful requests. The internal benchmark has no network client, policy service or concurrent text index. It cannot establish the paper workload's tenant or serving guarantees.
+
+### Check small writes and large replay windows
+
+To check whether replay combines small writes into useful runs, generate a second fixture and send 128 rows per write. Use a separate, empty output path for each process.
+
+```sh
+pressure=.zig-cache/replay-128
+uv run --with numpy python tools/hbc_segment_fixture.py "$pressure" \
+    --rows 65536 --dims 768 --queries 128 --seed 591
+ANTFLY_DENSE_FIXTURE_DIR="$pressure" \
+    ANTFLY_DENSE_FIXTURE_OUTPUT="$pressure/control" \
+    ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 \
+    zig-out/bin/dense_stack_bench --dims 768 --batch-size 128
+ANTFLY_DENSE_FIXTURE_DIR="$pressure" \
+    ANTFLY_DENSE_FIXTURE_OUTPUT="$pressure/treatment" \
+    ANTFLY_DENSE_FIXTURE_REQUIRE_ATTACH=1 \
+    ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=1 \
+    zig-out/bin/dense_stack_bench --dims 768 --batch-size 128
+```
+
+Check `attached_rows` and `attached_runs` before comparing timings. A worker that keeps up without coalescing can legitimately see no treatment. Such a run cannot measure the new path. Zero errors and zero missed probes are separate checks. The timing to first verified query after reopening includes a tree-link check and uses a clean shutdown.
+
+The standalone smoke test also submits a single 4,097-row replay transaction at 2,048 dimensions. Its transformed matrix would exceed 32 MiB by one row. It requires all 4,097 rows to take the new path and checks the ordered result after reopening.

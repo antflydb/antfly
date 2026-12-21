@@ -207,6 +207,35 @@ def check(binary: Path, fixture: Path) -> None:
         raise RuntimeError("unexpected rebuild on reopen")
     print("tiered recovery, retirement and consolidated ranking verified")
 
+    # The second transaction exceeds the 32 MiB routing matrix by one row.
+    # It must use the bounded path for all its rows, including the tiny tail.
+    large = fixture / "multi-window"
+    generate(large, rows=8194, dims=2048, queries=4, seed=7)
+    result = subprocess.run(
+        [
+            str(binary),
+            "train.f32",
+            "queries.f32",
+            "truth.u64",
+            "2048",
+            "attached",
+            "4097",
+            "index",
+            "64",
+        ],
+        cwd=large,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if (
+        result.returncode
+        or "attached runs=1 rows=4097" not in result.stderr
+        or "ordered=true" not in result.stderr
+    ):
+        raise RuntimeError(result.stderr)
+    print("one oversize replay transaction verified across bounded matrices")
+
     # Duplicate oracle entries must fail before any index is created.
     truth = np.fromfile(fixture / "truth.u64", dtype=np.uint64)
     truth[1] = truth[0]
