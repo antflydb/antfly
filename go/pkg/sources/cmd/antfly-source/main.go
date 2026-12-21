@@ -127,6 +127,9 @@ func run() error {
 			runner.Profile.DataPlaneTokenEnv = "ANTFLY_TOKEN"
 		}
 	}
+	runner.OnAttachmentDiagnostic = func(id string, d sources.AttachmentDiagnostic) {
+		fmt.Fprintf(os.Stderr, "%s: source %q, file %q, page %d yielded no searchable text after OCR.\n", d.Code, id, d.Name, d.Page)
+	}
 	return runner.Sync(ctx)
 }
 

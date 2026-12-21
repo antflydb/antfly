@@ -33,20 +33,19 @@ pub const PreparedBulkBuildInput = struct {
 };
 
 pub fn initNodeSplitRangeFromInput(alloc: Allocator, input: PreparedBulkBuildInput) !NodeSplitRange {
-    return .{
-        .min_key = try alloc.dupe(u8, input.metadata),
-        .max_key = try alloc.dupe(u8, input.metadata),
-    };
+    return NodeSplitRange.init(alloc, input.metadata, input.metadata);
 }
 
 pub fn extendNodeSplitRangeFromInput(alloc: Allocator, range: *NodeSplitRange, input: PreparedBulkBuildInput) !void {
     if (std.mem.order(u8, input.metadata, range.min_key) == .lt) {
+        const replacement = try alloc.dupe(u8, input.metadata);
         alloc.free(range.min_key);
-        range.min_key = try alloc.dupe(u8, input.metadata);
+        range.min_key = replacement;
     }
     if (std.mem.order(u8, input.metadata, range.max_key) == .gt) {
+        const replacement = try alloc.dupe(u8, input.metadata);
         alloc.free(range.max_key);
-        range.max_key = try alloc.dupe(u8, input.metadata);
+        range.max_key = replacement;
     }
 }
 
@@ -55,16 +54,11 @@ pub fn mergeNodeSplitRanges(alloc: Allocator, left: ?NodeSplitRange, right: ?Nod
     if (left == null) return try right.?.clone(alloc);
     if (right == null) return try left.?.clone(alloc);
 
-    return .{
-        .min_key = if (std.mem.order(u8, left.?.min_key, right.?.min_key) == .lt)
-            try alloc.dupe(u8, left.?.min_key)
-        else
-            try alloc.dupe(u8, right.?.min_key),
-        .max_key = if (std.mem.order(u8, left.?.max_key, right.?.max_key) == .gt)
-            try alloc.dupe(u8, left.?.max_key)
-        else
-            try alloc.dupe(u8, right.?.max_key),
-    };
+    return try NodeSplitRange.init(
+        alloc,
+        if (std.mem.order(u8, left.?.min_key, right.?.min_key) == .lt) left.?.min_key else right.?.min_key,
+        if (std.mem.order(u8, left.?.max_key, right.?.max_key) == .gt) left.?.max_key else right.?.max_key,
+    );
 }
 
 pub fn planBalancedGroupSizes(alloc: Allocator, total: usize, max_group_size: usize) ![]usize {

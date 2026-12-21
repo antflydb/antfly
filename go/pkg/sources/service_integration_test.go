@@ -219,7 +219,10 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 }
 
 func integrationPDF() []byte {
-	stream := "BT /F1 12 Tf 30 700 Td (retry budget. Native acquisition preserves original bytes and source identity. The database extracts this complete text layer into a revision fenced native artifact. Search clients consume those artifacts without exporting or ingesting duplicate pages.) Tj ET"
+	return integrationPDFStream("BT /F1 12 Tf 30 700 Td (retry budget. Native acquisition preserves original bytes and source identity. The database extracts this complete text layer into a revision fenced native artifact. Search clients consume those artifacts without exporting or ingesting duplicate pages.) Tj ET")
+}
+
+func integrationPDFStream(stream string) []byte {
 	objects := []string{
 		"<< /Type /Catalog /Pages 2 0 R >>",
 		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",

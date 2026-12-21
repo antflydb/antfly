@@ -315,6 +315,8 @@ pub const NativeProjectionBuildSource = struct {
 
 pub const WriteProfile = struct {
     bulk_build_store_ns: u64 = 0,
+    appended_run_count: u64 = 0,
+    appended_run_rows: u64 = 0,
     bulk_build_tree_ns: u64 = 0,
     bulk_spool_partition_bytes: u64 = 0,
     bulk_spool_partition_read_bytes: u64 = 0,
@@ -472,6 +474,7 @@ pub const BatchVectorLookup = struct {
 };
 
 pub const BatchInsertOptions = struct {
+    append_replay_subtree: bool = false,
     /// Share one authoritative transformed leaf matrix between centroid and
     /// payload refresh on eager batch deletes. Does not defer either refresh.
     reuse_delete_vectors: bool = false,

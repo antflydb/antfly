@@ -37,7 +37,10 @@ func (c *CollaborationConnector) workspaceSelection(ctx context.Context, r Reque
 	tokens := map[string]string{"config": workspaceSelectionKey(r), "hydration": c.hydrationSelection(r)}
 	config.tokens = tokens
 	baseline := c.Baseline
-	delta := baseline != nil && baseline.Authoritative && baseline.ProviderState["config"] == tokens["config"] && ((!c.NativeAttachments && c.ContentStore == nil) || baseline.ProviderState["hydration"] == tokens["hydration"]) && !r.Preview && len(r.RetrySourceKeys) == 0
+	// Even without a content store, delta reuse pins attachment revisions
+	// and sizes computed by the previous extractor.
+	requiresLayout := config.Attachments || c.NativeAttachments || c.ContentStore != nil
+	delta := baseline != nil && baseline.Authoritative && baseline.ProviderState["config"] == tokens["config"] && (!requiresLayout || baseline.ProviderState["hydration"] == tokens["hydration"]) && !r.Preview && len(r.RetrySourceKeys) == 0
 	removed := map[string]bool{}
 	if delta {
 		var refs []collaborationRef

@@ -556,7 +556,21 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             try server.authorizeIntegrityMutations(request, &.{.{ .table_name = intent.table, .deletes = &.{"resolver_namespace_authorization"} }});
             const plan = try curation.planNamespaceMetadata(a, table.indexes_json, resolver_name, intent);
             const grants = local.api_stored_destination_authorization;
-            const sealed = try grants.sealIndexesJsonForPrincipalAlloc(a, plan.indexes_json, table.name, request.destination_authorization_principal, .{ .manager = server.cfg.user_manager, .auth_enabled = server.cfg.auth_enabled });
+            const http = @import("http_server.zig");
+            var principal = request.destination_authorization_principal;
+            if (request.row_policy_credential) |credential| {
+                const caller: *const ?http.AuthenticatedIdentity = @ptrCast(@alignCast(credential));
+                // A namespace change seals every sibling resolver as well.
+                if (!(http.graphResolverDestinationsAllowedForIdentity(a, caller.*, plan.indexes_json, false) catch |err| switch (err) {
+                    error.StoredDestinationCredentialUnsupported => return error.Forbidden,
+                    else => return err,
+                })) return error.Forbidden;
+                principal = http.destinationGrantPrincipal(caller.*);
+            }
+            const sealed = grants.sealIndexesJsonForPrincipalAlloc(a, plan.indexes_json, table.name, principal, server.cfg.destinationAuthorizer()) catch |err| switch (err) {
+                error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported => return error.Forbidden,
+                else => return err,
+            };
             var replacement = table.*;
             replacement.indexes_json = sealed;
             const next = try findConfig(try configs(a, sealed), resolver_name);

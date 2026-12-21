@@ -125,7 +125,7 @@ func (c *CollaborationConnector) ReuseMicrosoftExtraction(ctx context.Context, r
 	}
 	retained := *c
 	retained.ContentStore = from
-	text, found, err := retained.microsoftRetainedText(ctx, r, current, previous.ContentRef, false)
+	text, found, err := retained.microsoftRetainedText(ctx, r, &current, previous.ContentRef, false)
 	if err != nil || !found {
 		return Item{}, false, err
 	}

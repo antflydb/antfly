@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -661,5 +662,136 @@ func TestGCSProjectedPublicationResumesThroughServiceADC(t *testing.T) {
 	require.Equal(t, 2, backend.contentMerges)
 	for _, row := range backend.records {
 		require.Equal(t, "gs://original/report.pdf?generation=42#page=12", row["source"].(map[string]any)["uri"])
+	}
+}
+
+func TestMixedPDFDriveTextPublication(t *testing.T) {
+	requireDriveTextTools(t)
+	drive := mixedPDFDriveFixture(t)
+	for _, provider := range []string{ProviderGoogleDrive, ProviderGoogleWorkspace} {
+		t.Run(provider, func(t *testing.T) {
+			runner, _, backend := runnerFixture(t)
+			runner.Profile.Connections["docs"] = Connection{Provider: provider, CredentialsEnv: "TEST_DRIVE_CREDENTIALS"}
+			src := &runner.Profile.Sources[0]
+			src.Config = json.RawMessage(`{"folder_id":"folder","resource":"drive","attachments":true}`)
+			src.Publication = "text"
+			runner.Factory = func(context.Context, Connection) (Connector, error) {
+				if provider == ProviderGoogleWorkspace {
+					return &CollaborationConnector{ProviderName: provider, HTTPClient: drive.HTTPClient, DriveBase: drive.APIBase}, nil
+				}
+				return drive, nil
+			}
+			// Seed a row produced by the old text extractor at the same Drive
+			// revision. Existing manifests predate extraction_selection.
+			currentFactory := runner.Factory
+			realConnector, err := currentFactory(t.Context(), runner.Profile.Connections["docs"])
+			require.NoError(t, err)
+			req := Request{Mode: ImportModeSource, SourceNamespace: "job/" + src.ID, Config: src.Config}
+			inv, err := realConnector.Enumerate(t.Context(), req)
+			require.NoError(t, err)
+			require.Len(t, inv.Objects, 1)
+			old := inv.Objects[0]
+			delete(old.Metadata, "extraction_selection")
+			runner.Factory = func(context.Context, Connection) (Connector, error) {
+				return &fixtureConnector{inventory: inv, data: map[string][]byte{old.ID: []byte("ANTFLY attachment check")}}, nil
+			}
+			require.NoError(t, runner.Sync(t.Context()))
+			runner.Factory = currentFactory
+			require.NoError(t, runner.Sync(t.Context()))
+			require.Len(t, backend.records, 1)
+			for _, row := range backend.records {
+				content := row["content"].(map[string]any)
+				requireMixedPages(t, content["text"].(string))
+				if provider == ProviderGoogleWorkspace {
+					require.NotEmpty(t, row["metadata"].(map[string]any)["extraction_selection"])
+				}
+			}
+		})
+	}
+}
+
+func requireDriveTextTools(t *testing.T) {
+	t.Helper()
+	for _, tool := range []string{"pdftotext", "pdftoppm", "tesseract"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s unavailable", tool)
+		}
+	}
+}
+
+func TestDriveTextAndMediaRepresentations(t *testing.T) {
+	requireDriveTextTools(t)
+	raw := mixedPDFDriveFixture(t)
+	selected, err := PublicationConnector(raw, Source{Publication: "text"})
+	require.NoError(t, err)
+	drive := selected.(*GoogleConnector)
+	req := Request{SourceNamespace: "job/" + testSourceID, Mode: ImportModeSource, Config: SourceConfig(`{"folder_id":"folder"}`)}
+	inv, err := drive.Enumerate(t.Context(), req)
+	require.NoError(t, err)
+	require.Len(t, inv.Objects, 1)
+	item := inv.Objects[0]
+	pdf, err := os.ReadFile("testdata/mixed-scan.pdf")
+	require.NoError(t, err)
+	require.EqualValues(t, len(pdf), item.Size, "original representation remains independently pinned")
+	batch, err := drive.ReadBatch(t.Context(), req, inv.Objects)
+	require.NoError(t, err)
+	require.NoError(t, batch[0].ReadError)
+	requireMixedPages(t, string(batch[0].Bytes))
+	require.EqualValues(t, len(batch[0].Bytes), batch[0].Size)
+	read := func(r io.ReadCloser, err error) []byte {
+		t.Helper()
+		require.NoError(t, err)
+		data, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		return data
+	}
+	require.Equal(t, batch[0].Bytes, read(drive.OpenSource(t.Context(), req, item)))
+	require.Equal(t, pdf, read(drive.OpenMedia(t.Context(), req, item, MediaRange{Length: item.Size})))
+	require.Equal(t, pdf, read(raw.OpenSource(t.Context(), req, item)))
+	native, err := PublicationConnector(drive, Source{Publication: "native"})
+	require.NoError(t, err)
+	original, err := native.Read(t.Context(), req, item)
+	require.NoError(t, err)
+	require.Equal(t, pdf, original)
+	item.Size++
+	_, err = drive.Read(t.Context(), req, item)
+	require.ErrorContains(t, err, "length changed")
+}
+
+func TestDrivePDFOmissionInCommittedRun(t *testing.T) {
+	requireDriveTextTools(t)
+	drive := driveFixtureWithPDF(t, pdfWithLastDrawing(t, "50 50 100 100 re f"))
+	for _, provider := range []string{ProviderGoogleDrive, ProviderGoogleWorkspace} {
+		t.Run(provider, func(t *testing.T) {
+			runner, _, backend := runnerFixture(t)
+			runner.Profile.Connections["docs"] = Connection{Provider: provider, CredentialsEnv: "TEST_DRIVE_CREDENTIALS"}
+			src := &runner.Profile.Sources[0]
+			src.Config = json.RawMessage(`{"folder_id":"folder","resource":"drive","attachments":true}`)
+			src.Publication = "text"
+			runner.Factory = func(context.Context, Connection) (Connector, error) {
+				if provider == ProviderGoogleWorkspace {
+					return &CollaborationConnector{ProviderName: provider, HTTPClient: drive.HTTPClient, DriveBase: drive.APIBase}, nil
+				}
+				return drive, nil
+			}
+			var reported []AttachmentDiagnostic
+			runner.OnAttachmentDiagnostic = func(id string, d AttachmentDiagnostic) { require.Equal(t, src.ID, id); reported = append(reported, d) }
+			require.NoError(t, runner.Sync(t.Context()))
+			require.Equal(t, []AttachmentDiagnostic{{Code: "pdf_page_ocr_empty", Name: "mixed.pdf", Page: 15}}, reported)
+			var state runState
+			data, err := os.ReadFile(filepath.Join(runner.StateDir, src.ID+".json"))
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(data, &state))
+			require.Empty(t, state.Published.Diagnostics)
+			require.Equal(t, []int{15}, state.Published.Objects[0].OmittedPDFPages)
+			for _, row := range backend.records {
+				raw, err := json.Marshal(row)
+				require.NoError(t, err)
+				require.Contains(t, string(raw), "Ordinary page 1")
+				require.NotContains(t, string(raw), "pdf_page_ocr_empty")
+				require.NotContains(t, string(raw), "OmittedPDFPages")
+			}
+		})
 	}
 }
