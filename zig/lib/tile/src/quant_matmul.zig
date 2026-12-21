@@ -472,6 +472,342 @@ pub const grouping_contract_header = std.fmt.comptimePrint(
     .{group_tile_rows},
 );
 
+/// A stable, first-use-ordered expert grouping directory for Metal: unlike
+/// `grouping` above (ascending expert index; scatter order within an expert
+/// is not stable), this form ranks each route within its expert in the
+/// order experts are first selected across all routes, and is stable
+/// within an expert (original route order). A downstream combine whose
+/// floating-point summation order follows directory order (for example, a
+/// per-token weighted sum over several selected experts) depends on this
+/// form; `grouping` is sufficient, and faster to build, when the combine
+/// addresses each route's own output independently of directory order.
+///
+/// `experts` doubles as `index_expert_routes`'s per-block route-chunk size
+/// (one thread per route and, in the same kernel, the same threads reused
+/// one-per-expert for the histogram writeback), so it must be a multiple
+/// of 32 (one SIMD group per 32 lanes). The histogram word's 8-bit
+/// count/8-bit-or-more first-lane-rank packing is a fixed scheme assuming
+/// `experts <= 256`, true for every registered caller, so it stays a
+/// literal rather than a property. The eight-route sort network in
+/// `prepare_eight_route_scatter` is a fixed top-8 shape, left as literal
+/// source until a caller needs another top-k width.
+pub const RouteDirectoryConfig = struct {
+    experts: usize,
+    input_width: usize,
+    short_limit: usize = 8,
+};
+
+fn decimal(comptime n: usize) []const u8 {
+    return std.fmt.comptimePrint("{d}", .{n});
+}
+
+pub fn routeDirectoryMetalSource(comptime cfg: RouteDirectoryConfig) []const u8 {
+    comptime {
+        if (cfg.experts == 0 or cfg.experts % 32 != 0)
+            @compileError("routeDirectoryMetalSource: experts must be a positive multiple of 32");
+        const groups = cfg.experts / 32;
+        const e = decimal(cfg.experts);
+        const g = decimal(groups);
+        const w = decimal(cfg.input_width);
+        const sl = decimal(cfg.short_limit);
+
+        const index_expert_routes =
+            \\struct RouteShape { uint rows, experts, top_k, tile_rows; };
+            \\struct ExpertRun { uint start, count, tile_start, tiles; };
+            \\
+            \\// Each route block writes its expert histogram and each route's stable local
+            \\// rank. SIMD-group-local counters avoid contention across the threadgroup.
+            \\kernel void index_expert_routes(device const uint *ids [[buffer(0)]],
+            \\                                device uint *ranks [[buffer(1)]],
+            \\                                device uint *histogram [[buffer(2)]],
+            \\                                constant RouteShape &s [[buffer(3)]],
+            \\                                uint block [[threadgroup_position_in_grid]],
+            \\                                uint tid [[thread_index_in_threadgroup]],
+            \\                                uint lane [[thread_index_in_simdgroup]],
+            \\                                uint simd [[simdgroup_index_in_threadgroup]]) {
+            \\    // The validated shape has 128 experts, four 32-lane SIMD groups per block.
+        ++ "\n    threadgroup atomic_uint counts[" ++ g ++ "][" ++ e ++ "];\n" ++
+            "    threadgroup atomic_uint first_lane[" ++ e ++ "];\n" ++
+            "    atomic_store_explicit(&first_lane[tid], " ++ e ++ "u, memory_order_relaxed);\n" ++
+            "    for (uint group = 0; group < " ++ g ++ "; ++group) atomic_store_explicit(&counts[group][tid], 0u, memory_order_relaxed);\n" ++
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        ++ "\n    const uint route = block * " ++ e ++ "u + tid;\n" ++
+            "    const uint id = route < s.rows * s.top_k ? ids[route] : " ++ e ++ "u;\n" ++
+            "    if (id < " ++ e ++ "u) {\n" ++
+            \\        atomic_fetch_add_explicit(&counts[simd][id], 1u, memory_order_relaxed);
+            \\        atomic_fetch_min_explicit(&first_lane[id], tid, memory_order_relaxed);
+            \\    }
+            \\    uint before = 0;
+            \\    for (ushort j = 0; j < 32; ++j) {
+            \\        const uint peer = simd_shuffle(id, j);
+            \\        before += uint(j < lane && peer == id);
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        ++ "\n    if (id < " ++ e ++ "u) {\n" ++
+            \\        for (uint prior = 0; prior < simd; ++prior) before += atomic_load_explicit(&counts[prior][id], memory_order_relaxed);
+            \\        ranks[route] = before;
+            \\    }
+            \\    uint count = 0;
+        ++ "\n    for (uint group = 0; group < " ++ g ++ "; ++group) count += atomic_load_explicit(&counts[group][tid], memory_order_relaxed);\n" ++
+            "    histogram[block * " ++ e ++ "u + tid] = count | (atomic_load_explicit(&first_lane[tid], memory_order_relaxed) << 8);\n" ++
+            \\}
+            \\
+        ;
+
+        const compact_expert_runs =
+            \\// A lane owns one expert. The request runtime visits active experts in order
+            \\// of first selection. Keep that order through projection and scatter-add.
+            \\kernel void compact_expert_runs(device uint *histogram [[buffer(0)]],
+            \\                                device ExpertRun *runs [[buffer(1)]],
+            \\                                device uint2 *tiles [[buffer(2)]],
+            \\                                constant RouteShape &s [[buffer(3)]],
+            \\                                uint expert [[thread_index_in_threadgroup]]) {
+        ++ "\n    const uint blocks = (s.rows * s.top_k + " ++ decimal(cfg.experts - 1) ++ "u) / " ++ e ++ "u;\n" ++
+            \\    uint count = 0;
+            \\    uint first = s.rows * s.top_k + expert;
+            \\    for (uint block = 0; block < blocks; ++block) {
+        ++ "\n        const uint ix = block * " ++ e ++ "u + expert;\n" ++
+            \\        const uint entry = histogram[ix];
+            \\        const uint n = entry & 255u;
+        ++ "\n        if (n && !count) first = block * " ++ e ++ "u + (entry >> 8);\n" ++
+            \\        histogram[ix] = count;
+            \\        count += n;
+            \\    }
+            \\#if defined(ANTFLY_TILED_SHORT_EXPERT_RUNS)
+            \\    constexpr uint short_limit = 0;
+            \\#else
+        ++ "\n    constexpr uint short_limit = " ++ sl ++ ";\n" ++
+            \\#endif
+            \\    const uint nt = count > short_limit ? (count + s.tile_rows - 1) / s.tile_rows : 0;
+        ++ "\n    threadgroup uint3 contributions[" ++ e ++ "];\n" ++
+            \\    contributions[expert] = uint3(first, count, nt);
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    uint start = 0, tile = 0;
+        ++ "\n    for (uint other = 0; other < " ++ e ++ "; ++other) {\n" ++
+            \\        uint3 peer = contributions[other];
+            \\        if (peer.x < first) { start += peer.y; tile += peer.z; }
+            \\    }
+            \\    runs[expert] = {start, count, tile, nt};
+            \\    for (uint t = 0; t < nt; ++t) tiles[tile+t] = uint2(expert, t*s.tile_rows);
+            \\}
+            \\
+        ;
+
+        const scatter_sorted_routes =
+            \\kernel void scatter_sorted_routes(device const uint *ids [[buffer(0)]],
+            \\                                  device const uint *ranks [[buffer(1)]],
+            \\                                  device const uint *offsets [[buffer(2)]],
+            \\                                  device const ExpertRun *runs [[buffer(3)]],
+            \\                                  device uint *forward [[buffer(4)]],
+            \\                                  device uint *inverse [[buffer(5)]],
+            \\                                  constant RouteShape &s [[buffer(6)]],
+            \\                                  uint route [[thread_position_in_grid]]) {
+            \\    if (route >= s.rows * s.top_k) return;
+            \\    const uint expert = ids[route];
+        ++ "\n    const uint sorted = runs[expert].start + offsets[(route/" ++ e ++ "u)*" ++ e ++ "u + expert] + ranks[route];\n" ++
+            \\    forward[sorted] = route; inverse[route] = sorted;
+            \\}
+            \\
+            \\// Consume the stable order with the actual Gemma 4 A4B FP32 input row width.
+            \\kernel void gather_expert_inputs(device const uint *forward [[buffer(0)]],
+            \\                                 device const uint4 *input [[buffer(1)]],
+            \\                                 device uint4 *packed [[buffer(2)]],
+            \\                                 constant RouteShape &s [[buffer(3)]],
+            \\                                 uint gid [[thread_position_in_grid]]) {
+        ++ "\n    const uint width4 = " ++ w ++ "u / 4u;\n" ++
+            \\    if (gid >= s.rows*s.top_k*width4) return;
+            \\    const uint route = forward[gid/width4];
+            \\    packed[gid] = input[(route/s.top_k)*width4 + gid%width4];
+            \\}
+            \\
+        ;
+
+        const publish_q4_projection_directory =
+            \\// Publish the packed eight-word plane ABI used by q4_0_f32_grouped_projection_32x64.
+            \\// The x/y/z indirect grid is written by the last nonempty run in first-use order.
+            \\inline bool has_q4_half_tile_tail(ExpertRun run) {
+            \\    const uint remainder = run.count % 32u;
+            \\    return run.tiles != 0 && remainder != 0 && remainder <= 16u;
+            \\}
+            \\
+            \\template<bool SplitTails> inline void publish_q4_projection_directory(device const ExpertRun *runs,
+            \\                                          device uint *planes,
+            \\                                          device uint2 *projection_tiles,
+            \\                                          device uint *grid,
+            \\                                          device uint2 *short_rows,
+            \\                                          constant uint4 &shape,
+            \\                                          device uint *down_planes,
+            \\                                          device uint *down_grid,
+            \\                                          device uint2 *tail_tiles, device uint *tail_grid, uint expert) {
+            \\    const ExpertRun run = runs[expert];
+            \\    device uint *plane = planes + 8u * expert;
+            \\    plane[0] = run.count;
+            \\    plane[1] = run.count ? shape.x : 0;
+            \\    plane[2] = run.count ? shape.y : 0;
+            \\    plane[3] = plane[1] / 32u;
+            \\    plane[4] = plane[5] = 0;
+            \\    plane[6] = run.count ? run.start : 0;
+            \\    plane[7] = run.count ? expert : 0;
+            \\    device uint *down = down_planes + 8u * expert;
+            \\    down[0] = plane[0];
+            \\    down[1] = plane[2];
+            \\    down[2] = plane[1];
+            \\    down[3] = plane[2] / 32u;
+            \\    down[4] = down[5] = 0;
+            \\    down[6] = plane[6];
+            \\    down[7] = plane[7];
+            \\    const bool tail = SplitTails && has_q4_half_tile_tail(run);
+            \\    uint preceding_tails = 0;
+            \\    if constexpr (SplitTails) {
+            \\        if (run.count == 0) return;
+        ++ "\n        for (uint i = 0; i < " ++ e ++ "; ++i) {\n" ++
+            \\            const ExpertRun other = runs[i];
+            \\            if (other.start < run.start && has_q4_half_tile_tail(other)) ++preceding_tails;
+            \\        }
+            \\        // Both grids visit the same disjoint row spans as the original 32-row
+            \\        // directory. A tail tile index is expressed in units of 16 rows.
+            \\        if (tail) tail_tiles[preceding_tails] = uint2(expert, 2u * (run.tiles - 1u));
+            \\    }
+            \\    for (uint i = 0; i < run.tiles - uint(tail); ++i)
+            \\        projection_tiles[run.tile_start - preceding_tails + i] = uint2(expert, i);
+            \\    const bool last = run.count && run.start + run.count == shape.z;
+            \\    const bool use_short = run.count && run.tiles == 0;
+            \\    uint short_start = 0;
+            \\    if (last || use_short) {
+        ++ "\n        for (uint i = 0; i < " ++ e ++ "; ++i) {\n" ++
+            \\            const ExpertRun other = runs[i];
+            \\            if (other.tiles == 0 && other.start < run.start) short_start += other.count;
+            \\        }
+            \\        if (use_short) {
+            \\            for (uint row = 0; row < run.count; ++row)
+            \\                short_rows[short_start + row] = uint2(run.start + row, expert);
+            \\        }
+            \\    }
+            \\    if (last) {
+            \\        grid[3] = shape.y / 8u;
+            \\        grid[4] = short_start + (use_short ? run.count : 0);
+            \\        grid[5] = 1;
+            \\        grid[0] = shape.y / 64u;
+            \\        const uint tails = preceding_tails + uint(tail);
+            \\        grid[1] = run.tile_start + run.tiles - tails;
+            \\        grid[2] = 1;
+            \\        if constexpr (SplitTails) {
+            \\            tail_grid[0] = shape.y / 64u;
+            \\            tail_grid[1] = tails;
+            \\            tail_grid[2] = 1;
+            \\            tail_grid[3] = shape.x / 64u;
+            \\            tail_grid[4] = tails;
+            \\            tail_grid[5] = 1;
+            \\        }
+            \\        down_grid[0] = shape.x / 64u;
+            \\        down_grid[1] = grid[1];
+            \\        down_grid[2] = 1;
+            \\        down_grid[3] = shape.x / 8u;
+            \\        down_grid[4] = grid[4];
+            \\        down_grid[5] = 1;
+            \\    }
+            \\}
+            \\
+            \\kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(0)]],
+            \\                                          device uint *planes [[buffer(1)]],
+            \\                                          device uint2 *projection_tiles [[buffer(2)]],
+            \\                                          device uint *grid [[buffer(3)]],
+            \\                                          device uint2 *short_rows [[buffer(4)]],
+            \\                                          constant uint4 &shape [[buffer(5)]],
+            \\                                          device uint *down_planes [[buffer(6)]],
+            \\                                          device uint *down_grid [[buffer(7)]],
+            \\                                          uint expert [[thread_position_in_grid]]) {
+            \\    publish_q4_projection_directory<false>(runs, planes, projection_tiles, grid, short_rows, shape, down_planes, down_grid, nullptr, nullptr, expert);
+            \\}
+            \\
+            \\kernel void write_q4_split_tail_projection_directory(device const ExpertRun *runs [[buffer(0)]],
+            \\                                          device uint *planes [[buffer(1)]],
+            \\                                          device uint2 *projection_tiles [[buffer(2)]],
+            \\                                          device uint *grid [[buffer(3)]],
+            \\                                          device uint2 *short_rows [[buffer(4)]],
+            \\                                          constant uint4 &shape [[buffer(5)]],
+            \\                                          device uint *down_planes [[buffer(6)]],
+            \\                                          device uint *down_grid [[buffer(7)]],
+            \\                                          device uint2 *tail_tiles [[buffer(8)]],
+            \\                                          device uint *tail_grid [[buffer(9)]],
+            \\                                          uint expert [[thread_position_in_grid]]) {
+            \\    publish_q4_projection_directory<true>(runs, planes, projection_tiles, grid, short_rows, shape, down_planes, down_grid, tail_tiles, tail_grid, expert);
+            \\}
+            \\
+            \\kernel void gather_projection_rows(device const uint *forward [[buffer(0)]],
+            \\                                   device const uint4 *input [[buffer(1)]],
+            \\                                   device uint4 *packed [[buffer(2)]],
+            \\                                   constant uint4 &shape [[buffer(3)]],
+            \\                                   uint gid [[thread_position_in_grid]]) {
+            \\    const uint width = shape.x / 4u;
+            \\    if (gid >= shape.z * width) return;
+            \\    const uint source = forward[gid / width] / shape.w;
+            \\    packed[gid] = input[source * width + gid % width];
+            \\}
+            \\
+        ;
+
+        const prepare_eight_route_scatter =
+            \\// In the runtime the scatter table is built by walking the grouped projections
+            \\// in increasing row order. Sorting each token's eight inverse positions gives
+            \\// that same addition order, including when expert IDs are non-monotonic.
+            \\kernel void prepare_eight_route_scatter(device const uint *inverse [[buffer(0)]],
+            \\                                        device const uint *ids [[buffer(1)]],
+            \\                                        device const float *weights [[buffer(2)]],
+            \\                                        device const float *expert_scales [[buffer(3)]],
+            \\                                        device uint *table [[buffer(4)]],
+            \\                                        device float *grouped_weights [[buffer(5)]],
+            \\                                        constant uint &rows [[buffer(6)]],
+            \\                                        uint row [[thread_position_in_grid]]) {
+            \\    if (row >= rows) return;
+            \\    uint sorted[8];
+            \\    for (uint k = 0; k < 8; ++k) {
+            \\        uint slot = 8 * row + k;
+            \\        uint position = inverse[slot];
+            \\        grouped_weights[position] = weights[slot] * expert_scales[ids[slot]];
+            \\        uint i = k;
+            \\        while (i && sorted[i - 1] > position) {
+            \\            sorted[i] = sorted[i - 1];
+            \\            --i;
+            \\        }
+            \\        sorted[i] = position;
+            \\    }
+            \\    table[row] = 8 * row;
+            \\    if (row + 1 == rows) table[rows] = 8 * rows;
+            \\    for (uint k = 0; k < 8; ++k) table[rows + 1 + 8 * row + k] = sorted[k];
+            \\}
+            \\
+        ;
+
+        return index_expert_routes ++ "\n" ++ compact_expert_runs ++ "\n" ++ scatter_sorted_routes ++ "\n" ++
+            publish_q4_projection_directory ++ "\n" ++ prepare_eight_route_scatter;
+    }
+}
+
+test "routeDirectoryMetalSource renders the frozen A4B directory byte-for-byte" {
+    const generated = comptime routeDirectoryMetalSource(.{ .experts = 128, .input_width = 2816, .short_limit = 8 });
+    const apache_header =
+        \\// Copyright 2026 Antfly, Inc.
+        \\// SPDX-License-Identifier: Apache-2.0
+        \\//
+        \\// Licensed under the Apache License, Version 2.0 (the "License");
+        \\// you may not use this file except in compliance with the License.
+        \\// You may obtain a copy of the License at
+        \\//
+        \\//     http://www.apache.org/licenses/LICENSE-2.0
+        \\//
+        \\// Unless required by applicable law or agreed to in writing, software
+        \\// distributed under the License is distributed on an "AS IS" BASIS,
+        \\// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+        \\// See the License for the specific language governing permissions and
+        \\// limitations under the License.
+        \\
+        \\
+    ;
+    const frozen = std.mem.cutPrefix(u8, @embedFile("test_fixtures/grouped_route_directory_frozen.metal"), apache_header).?;
+    try std.testing.expectEqualStrings(frozen, generated);
+}
+
 test "grouped tile bound covers every expert's partial tile" {
     try std.testing.expectEqual(@as(usize, 4096 / 64 + 256), maxTiles(4096, 256));
     try std.testing.expectEqual(@as(usize, 8), maxTiles(8, 256));
