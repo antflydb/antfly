@@ -11712,10 +11712,11 @@ pub const HBCIndex = struct {
         manager: *resource_manager_mod.ResourceManager,
     ) void {
         if (self.search_workspace_reclaimer_identity != 0) return;
-        self.search_workspace_reclaimer_identity = manager.registerReclaimer(
+        self.search_workspace_reclaimer_identity = manager.registerReclaimerWithOptions(
             .dense_search_working_set,
             self,
             reclaimSearchWorkspaceForResourceManager,
+            .{ .trim = trimIdleSearchWorkspace },
         ) catch |err| {
             std.log.err("failed to register HBC search workspace reclaimer: {s}", .{@errorName(err)});
             return;
@@ -11787,9 +11788,29 @@ pub const HBCIndex = struct {
 
     fn reclaimSearchWorkspaceForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
         const self: *HBCIndex = @ptrCast(@alignCast(context));
+        // Admission may already own this or another accounting lock.
+        // A synchronous reclaim must never wait to reacquire it.
         if (target_bytes == 0 or !self.scratch_accounting_mu.tryLock()) return 0;
         defer self.scratch_accounting_mu.unlock();
+        const reclaimed = self.freeSearchWorkspace(target_bytes);
+        if (reclaimed != 0)
+            self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| reclaimed);
+        return reclaimed;
+    }
 
+    fn trimIdleSearchWorkspace(context: *anyopaque, target_bytes: u64) u64 {
+        const self: *HBCIndex = @ptrCast(@alignCast(context));
+        // Yield to a growth already in progress. Idle work runs outside
+        // admission and can debit the latest balance after freeing, just
+        // like an overflow handle. No owner lock spans the allocator work.
+        if (target_bytes == 0 or !self.scratch_accounting_mu.tryLock()) return 0;
+        self.scratch_accounting_mu.unlock();
+        const reclaimed = self.freeSearchWorkspace(target_bytes);
+        if (reclaimed != 0) self.releaseSearchScratchBytes(reclaimed);
+        return reclaimed;
+    }
+
+    fn freeSearchWorkspace(self: *HBCIndex, target_bytes: u64) u64 {
         // Effective geometry is fixed at open. Publication replaces metadata
         // under a separate lock, which idle maintenance must never require.
         const max_candidates: usize = @max(self.config.branching_factor, self.config.leaf_size);
@@ -11805,9 +11826,6 @@ pub const HBCIndex = struct {
             if (bytes == 0) break;
             retired.deinit(self.alloc);
             reclaimed += bytes;
-        }
-        if (reclaimed != 0) {
-            self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| reclaimed);
         }
         return reclaimed;
     }
@@ -30740,10 +30758,24 @@ test "hbc retains a bounded pool of concurrent search scratch" {
     try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
 
     const primary_bytes = idx.cached_scratch.?.bytes();
+    // A foreground search may have to reserve new probe capacity as
+    // soon as it checks out a trimmed slot. Idle frees must not make it
+    // wait for the allocator while holding the accounting lock.
+    resource_manager.post_ingest_reclaim = true;
+    resource_manager.memory.budget.soft_limit_bytes = resource_manager.snapshot().memory.used_bytes - 1;
+    resource_manager.foreground_write_quiet_until_ns.store(1, .release);
+    probe.mutex = &idx.scratch_accounting_mu;
+    const idle_released = resource_manager.trimAfterIngest();
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(primary_bytes, idle_released);
+    try std.testing.expectEqual(allocated, probe.charge_at_free);
+    try std.testing.expectEqual(allocated - idle_released, idx.search_workspace_bytes_accounted);
+    try std.testing.expectEqual(idx.search_workspace_bytes_accounted, resource_manager.sliceStats(.dense_search_working_set).used_bytes);
     {
         try std.testing.expect(idx.scratch_mu.tryLock());
         defer idx.scratch_mu.unlock();
         try std.testing.expectEqual(0, HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated));
+        try std.testing.expectEqual(0, HBCIndex.trimIdleSearchWorkspace(&idx, allocated));
     }
     {
         // A release in progress can hold accounting across allocator work.
@@ -30751,6 +30783,7 @@ test "hbc retains a bounded pool of concurrent search scratch" {
         try std.testing.expect(idx.scratch_accounting_mu.tryLock());
         defer idx.scratch_accounting_mu.unlock();
         try std.testing.expectEqual(0, HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated));
+        try std.testing.expectEqual(0, HBCIndex.trimIdleSearchWorkspace(&idx, allocated));
         var warm = try idx.acquireSearchScratch();
         defer idx.releaseSearchScratch(&warm);
         try std.testing.expect(warm.from_cache);
