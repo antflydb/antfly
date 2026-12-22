@@ -1231,6 +1231,32 @@ pub const Backend = struct {
     };
 
     const AtomicReadStats = struct {
+        // A persisted scan updates these counters for every row. Give
+        // readers independent cache lines and aggregate only on observation.
+        // Threads sharing a stripe still publish exact, live atomic counts.
+        const stripe_count = if (builtin.single_threaded) 1 else 16;
+        const CursorCounters = struct {
+            table_entry_parses: CounterU64 = .init(0),
+            table_entry_parse_ns: CounterU64 = .init(0),
+            cursor_block_reuses: CounterU64 = .init(0),
+            cursor_table_index_hits: CounterU64 = .init(0),
+            cursor_value_borrows: CounterU64 = .init(0),
+        };
+        const CursorStripe = struct {
+            counts: CursorCounters = .{},
+            // Keep the containing Backend at its natural alignment.
+            padding: [if (builtin.single_threaded) 0 else std.atomic.cache_line]u8 = undefined,
+        };
+        var next_stripe = std.atomic.Value(usize).init(0);
+        threadlocal var thread_stripe: usize = stripe_count;
+
+        inline fn cursorStripe(self: *AtomicReadStats) *CursorCounters {
+            if (comptime builtin.single_threaded) return &self.cursor[0].counts;
+            if (thread_stripe == stripe_count) thread_stripe = next_stripe.fetchAdd(1, .monotonic) % stripe_count;
+            return &self.cursor[thread_stripe].counts;
+        }
+
+        cursor: [stripe_count]CursorStripe = @splat(.{}),
         point_gets: CounterU64 = .init(0),
         get_many_sorted_calls: CounterU64 = .init(0),
         get_many_sorted_keys: CounterU64 = .init(0),
@@ -1262,8 +1288,6 @@ pub const Backend = struct {
         read_hint_attempts: CounterU64 = .init(0),
         read_hint_hits: CounterU64 = .init(0),
         read_hint_misses: CounterU64 = .init(0),
-        table_entry_parses: CounterU64 = .init(0),
-        table_entry_parse_ns: CounterU64 = .init(0),
         table_index_loads: CounterU64 = .init(0),
         table_index_load_ns: CounterU64 = .init(0),
         table_index_decodes: CounterU64 = .init(0),
@@ -1275,12 +1299,9 @@ pub const Backend = struct {
         shared_block_cache_misses: CounterU64 = .init(0),
         local_block_cache_hits: CounterU64 = .init(0),
         local_block_cache_misses: CounterU64 = .init(0),
-        cursor_block_reuses: CounterU64 = .init(0),
         cursor_block_loads: CounterU64 = .init(0),
         cursor_block_readaheads: CounterU64 = .init(0),
-        cursor_table_index_hits: CounterU64 = .init(0),
         cursor_table_index_misses: CounterU64 = .init(0),
-        cursor_value_borrows: CounterU64 = .init(0),
         cursor_value_copies: CounterU64 = .init(0),
         point_value_borrows: CounterU64 = .init(0),
         point_value_copies: CounterU64 = .init(0),
@@ -1290,7 +1311,7 @@ pub const Backend = struct {
         run_group_l0_runs: CounterU64 = .init(0),
 
         fn snapshot(self: *const AtomicReadStats) ReadStats {
-            return .{
+            var result: ReadStats = .{
                 .point_gets = self.point_gets.load(.monotonic),
                 .get_many_sorted_calls = self.get_many_sorted_calls.load(.monotonic),
                 .get_many_sorted_keys = self.get_many_sorted_keys.load(.monotonic),
@@ -1322,8 +1343,6 @@ pub const Backend = struct {
                 .read_hint_attempts = self.read_hint_attempts.load(.monotonic),
                 .read_hint_hits = self.read_hint_hits.load(.monotonic),
                 .read_hint_misses = self.read_hint_misses.load(.monotonic),
-                .table_entry_parses = self.table_entry_parses.load(.monotonic),
-                .table_entry_parse_ns = self.table_entry_parse_ns.load(.monotonic),
                 .table_index_loads = self.table_index_loads.load(.monotonic),
                 .table_index_load_ns = self.table_index_load_ns.load(.monotonic),
                 .table_index_decodes = self.table_index_decodes.load(.monotonic),
@@ -1335,12 +1354,9 @@ pub const Backend = struct {
                 .shared_block_cache_misses = self.shared_block_cache_misses.load(.monotonic),
                 .local_block_cache_hits = self.local_block_cache_hits.load(.monotonic),
                 .local_block_cache_misses = self.local_block_cache_misses.load(.monotonic),
-                .cursor_block_reuses = self.cursor_block_reuses.load(.monotonic),
                 .cursor_block_loads = self.cursor_block_loads.load(.monotonic),
                 .cursor_block_readaheads = self.cursor_block_readaheads.load(.monotonic),
-                .cursor_table_index_hits = self.cursor_table_index_hits.load(.monotonic),
                 .cursor_table_index_misses = self.cursor_table_index_misses.load(.monotonic),
-                .cursor_value_borrows = self.cursor_value_borrows.load(.monotonic),
                 .cursor_value_copies = self.cursor_value_copies.load(.monotonic),
                 .point_value_borrows = self.point_value_borrows.load(.monotonic),
                 .point_value_copies = self.point_value_copies.load(.monotonic),
@@ -1349,6 +1365,12 @@ pub const Backend = struct {
                 .run_group_total_runs = self.run_group_total_runs.load(.monotonic),
                 .run_group_l0_runs = self.run_group_l0_runs.load(.monotonic),
             };
+            for (&self.cursor) |*stripe| {
+                inline for (comptime std.meta.fieldNames(CursorCounters)) |field| {
+                    @field(result, field) +%= @field(stripe.counts, field).load(.monotonic);
+                }
+            }
+            return result;
         }
     };
 
@@ -7219,8 +7241,9 @@ pub const Backend = struct {
     }
 
     pub fn recordTableEntryParse(self: *Backend, elapsed_ns: u64) void {
-        _ = self.read_stats.table_entry_parses.fetchAdd(1, .monotonic);
-        _ = self.read_stats.table_entry_parse_ns.fetchAdd(elapsed_ns, .monotonic);
+        const counters = self.read_stats.cursorStripe();
+        _ = counters.table_entry_parses.fetchAdd(1, .monotonic);
+        _ = counters.table_entry_parse_ns.fetchAdd(elapsed_ns, .monotonic);
     }
 
     pub fn recordTableIndexLoad(self: *Backend, elapsed_ns: u64) void {
@@ -7260,7 +7283,7 @@ pub const Backend = struct {
     }
 
     pub fn recordCursorBlockReuse(self: *Backend) void {
-        _ = self.read_stats.cursor_block_reuses.fetchAdd(1, .monotonic);
+        _ = self.read_stats.cursorStripe().cursor_block_reuses.fetchAdd(1, .monotonic);
     }
 
     pub fn recordCursorBlockLoad(self: *Backend) void {
@@ -7272,7 +7295,7 @@ pub const Backend = struct {
     }
 
     pub fn recordCursorTableIndexHit(self: *Backend) void {
-        _ = self.read_stats.cursor_table_index_hits.fetchAdd(1, .monotonic);
+        _ = self.read_stats.cursorStripe().cursor_table_index_hits.fetchAdd(1, .monotonic);
     }
 
     pub fn recordCursorTableIndexMiss(self: *Backend) void {
@@ -7280,7 +7303,7 @@ pub const Backend = struct {
     }
 
     pub fn recordCursorValueBorrow(self: *Backend) void {
-        _ = self.read_stats.cursor_value_borrows.fetchAdd(1, .monotonic);
+        _ = self.read_stats.cursorStripe().cursor_value_borrows.fetchAdd(1, .monotonic);
     }
 
     pub fn recordCursorValueCopy(self: *Backend) void {
@@ -17950,9 +17973,16 @@ fn implementationTests() type {
                 defer cur.close();
 
                 try std.testing.expectEqualStrings("doc:002", (try cur.seekAtOrAfter("doc:002")).?.key);
+                const before_next = backend.snapshotReadStats();
                 try std.testing.expectEqualStrings("doc:003", (try cur.next()).?.key);
                 try std.testing.expectEqualStrings("doc:004", (try cur.next()).?.key);
                 try std.testing.expectEqualStrings("doc:005", (try cur.next()).?.key);
+                // Advancing over this single run already parses each row
+                // to check the namespace. Keep the decoded view, including
+                // across block changes, and expose counts before close.
+                const after_next = backend.snapshotReadStats();
+                try std.testing.expectEqual(3, after_next.table_entry_parses - before_next.table_entry_parses);
+                try std.testing.expectEqual(3, after_next.cursor_value_borrows - before_next.cursor_value_borrows);
                 try std.testing.expect((try cur.next()) == null);
 
                 const after_forward_scan = backend.snapshotReadStats();
@@ -18620,6 +18650,41 @@ fn implementationTests() type {
                 try reopened.sync(true);
                 try std.testing.expect(reopened.next_run_id > next_run_id_after_first_write);
             }
+        }
+
+        test "lsm backend read stats preserve cursor totals across concurrent scans" {
+            if (comptime builtin.single_threaded) return error.SkipZigTest;
+            var backend = Backend.init(std.testing.allocator, .{});
+            defer backend.close();
+            const Reader = struct {
+                const count = 4096;
+                fn run(owner: *Backend) void {
+                    for (0..count) |_| {
+                        owner.recordTableEntryParse(17);
+                        owner.recordCursorTableIndexHit();
+                        owner.recordCursorBlockReuse();
+                        owner.recordCursorValueBorrow();
+                    }
+                }
+            };
+
+            var threads: [8]std.Thread = undefined;
+            {
+                var started: usize = 0;
+                defer for (threads[0..started]) |thread| thread.join();
+                for (&threads) |*thread| {
+                    thread.* = try std.Thread.spawn(.{}, Reader.run, .{&backend});
+                    started += 1;
+                }
+                Reader.run(&backend);
+            }
+            const total = (threads.len + 1) * Reader.count;
+            const stats = backend.snapshotReadStats();
+            try std.testing.expectEqual(total, stats.table_entry_parses);
+            try std.testing.expectEqual(17 * total, stats.table_entry_parse_ns);
+            try std.testing.expectEqual(total, stats.cursor_table_index_hits);
+            try std.testing.expectEqual(total, stats.cursor_block_reuses);
+            try std.testing.expectEqual(total, stats.cursor_value_borrows);
         }
 
         test "lsm backend read stats count point gets and sorted batches" {
