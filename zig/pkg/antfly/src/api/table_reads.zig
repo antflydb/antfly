@@ -6420,7 +6420,9 @@ pub const ProvisionedTableReadSource = struct {
                 if (self.join_statement) |binding| binding.reset();
             }
         }
-        try requireRankedRanges(if (local) &candidate.pins else &candidate, ranges);
+        const cohort = if (local) &candidate.pins else &candidate;
+        try requireRankedRanges(cohort, ranges);
+        try table_catalog.validateStatementTimeline(self.catalog, cohort.read_time != null, cohort.catalog_timeline);
         return candidate;
     }
 

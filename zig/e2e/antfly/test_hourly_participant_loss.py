@@ -17,6 +17,9 @@
 
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import requests
@@ -111,16 +114,95 @@ def test_hourly_committed_participant_loss(debt_cluster, owner_link_fault):
     [{"backend": "quepaxa", "data_node_count": 7}],
     indirect=True,
 )
-def test_disjoint_completion(owner_link_fault, three_by_three_backup_cluster):
+@pytest.mark.parametrize("cut", ["commit", "prepare"])
+def test_disjoint_completion(owner_link_fault, three_by_three_backup_cluster, cut):
     # Install proxies before creating the cluster. Six voters host two
     # disjoint groups. A seventh frontend owns neither participant.
     cluster = three_by_three_backup_cluster
     owner_link_fault.heal()
     cluster._enroll_store_roots()
-    exercise_participant_loss(cluster, owner_link_fault, disjoint=True)
+    exercise_participant_loss(cluster, owner_link_fault, disjoint=True, cut=cut)
 
 
-def exercise_participant_loss(cluster, owner_link_fault, *, disjoint=False):
+def orphan_prepare(cluster, fault, url, docs, voters, frontend, verify_seed):
+    """Lose the submitter before any commit decision reaches the coordinator."""
+    reached = threading.Event()
+    release = threading.Event()
+    coordinator = set()
+
+    def block(index, body):
+        identity = fault.transaction_identity(body)
+        if (
+            identity
+            and body.get("_fault_path", "").endswith("/txn-resolve")
+            and body.get("status") == "committed"
+        ):
+            with fault.lock:
+                assert fault.transaction_coordinators[identity[0]] == identity[1]
+                coordinator.add(int(identity[1]))
+            reached.set()
+            release.wait(timeout=30)
+            return True
+        return False
+
+    def phases():
+        return {
+            (tag, phase)
+            for path in cluster.data_log_paths
+            for tag, phase in re.findall(
+                rb"statement_terminal id=([a-f0-9]{32}) event=(prepare|commit|abort|seal|retire)",
+                path.read_bytes(),
+            )
+        }
+
+    prior = {tag for tag, _ in phases()}
+    original = fault.block
+    fault.block = block
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(
+            requests.post,
+            url + "/batch",
+            json={"inserts": docs, "sync_level": "write"},
+            timeout=45,
+        )
+        try:
+            assert reached.wait(20), fault.transaction_observations
+            (group,) = coordinator
+            stopped = [node - 4 for node in voters[group] | {frontend}]
+            for index in stopped:
+                cluster.data_procs[index].kill()
+            for index in stopped:
+                cluster.data_procs[index].wait(timeout=10)
+        finally:
+            release.set()
+            fault.heal()
+            fault.block = original
+        with pytest.raises(requests.ConnectionError):
+            pending.result(timeout=10)
+    ((debt, phase),) = {(tag, phase) for tag, phase in phases() if tag not in prior}
+    assert phase == b"prepare"
+    for node in sorted(voters[group]):
+        cluster.restart_crashed_node(metadata=False, index=node - 4)
+    (participant,) = set(voters) - {group}
+    deadline = time.monotonic() + 390
+    samples = 0
+    while True:
+        seen = {event for tag, event in phases() if tag == debt}
+        assert b"commit" not in seen
+        if b"retire" in seen:
+            assert {b"abort", b"seal"} <= seen and samples > 0
+            break
+        assert time.monotonic() < deadline, (seen, cluster.debug_logs())
+        verify_seed(min(voters[participant]) - 4)
+        samples += 1
+        time.sleep(5)
+    cluster.restart_crashed_node(metadata=False, index=frontend - 4)
+    print(f"disjoint orphan aborted and retired after {samples} exact reads")
+
+
+def exercise_participant_loss(
+    cluster, owner_link_fault, *, disjoint=False, cut="commit"
+):
     name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
     assert cluster.host == "127.0.0.1"
@@ -193,6 +275,19 @@ def exercise_participant_loss(cluster, owner_link_fault, *, disjoint=False):
             assert wait_until(gate.seed_retired, timeout_s=30, interval_s=0.25), (
                 gate.terminals()
             )
+            if cut == "prepare":
+                orphan_prepare(
+                    cluster,
+                    owner_link_fault,
+                    urls[frontend - 4],
+                    {key: {"at": second} for key in keys},
+                    voters,
+                    frontend,
+                    lambda node: verify(node, first),
+                )
+                for index in range(len(urls)):
+                    assert verify(index, first) >= baseline
+                return
             gate.hold_commit(
                 name,
                 {key: {"at": second} for key in keys},

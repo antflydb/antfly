@@ -703,6 +703,17 @@ test "retained read client search cohort confirms a newer pinned activation agai
     } };
     const lineage = tables[0].statement_timeline.?.lineage;
     {
+        var observed = try RoutingSession.initForRoute(alloc, base, "docs", .all_ranges, null);
+        defer observed.deinit();
+        try validateStatementTimeline(observed.catalog(), false, false);
+        try std.testing.expectError(error.TopologyChanged, validateStatementTimeline(observed.catalog(), true, false));
+        try validateStatementTimeline(observed.catalog(), true, true);
+        cached.retain();
+        var confirmed = cached.session(alloc, base, true);
+        defer confirmed.deinit();
+        try validateStatementTimeline(confirmed.catalog(), true, false);
+    }
+    {
         var activated = try RoutingSession.initForStatement(alloc, base, "docs", 7, lineage, null);
         defer activated.deinit();
         try std.testing.expect(activated.authoritative);
@@ -2220,6 +2231,16 @@ pub fn decisionEpochForAuthority(metadata_group: u64, incarnation: ?metadata_api
     hash.update(&group);
     if (incarnation) |id| hash.update(&id);
     return @max(1, hash.final());
+}
+
+/// Storage may install visibility windows before the activation CAS.
+/// An eventual legacy route cannot distinguish that interval from a
+/// completed cutover. Unwind admission and let the owner refresh the
+/// whole session once. A linearizable legacy route may still be valid.
+pub fn validateStatementTimeline(catalog: CatalogSource, installed: bool, bound: bool) !void {
+    if (!installed or bound) return;
+    if (catalog.vtable == &RoutingSession.vtable and !RoutingSession.cast(catalog.ptr).authoritative)
+        return error.TopologyChanged;
 }
 
 pub fn decisionCatalog(catalog: CatalogSource) CatalogSource {

@@ -143,7 +143,9 @@ unset ANTFLY_HOURLY_CRASH_DECISION
     unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN \
         ANTFLY_E2E_STATEFUL_RAFT ANTFLY_E2E_QUEPAXA
     ANTFLY_E2E_QUEPAXA=1 run_case test_disjoint_hourly_activation disjoint test_mounted_statement
-    ANTFLY_E2E_QUEPAXA=1 run_case 'test_disjoint_completion[three_by_three_backup_cluster0-transaction_resolve]' disjoint-completion test_hourly_participant_loss
+    for cut in commit prepare; do
+        ANTFLY_E2E_QUEPAXA=1 run_case "test_disjoint_completion[$cut-three_by_three_backup_cluster0-transaction_resolve]" "disjoint-$cut" test_hourly_participant_loss
+    done
     for action in owner_replacement restore_forks_timeline catalog_activation; do
         run_case "test_hourly_$action" "$action" test_hourly_failover
     done
