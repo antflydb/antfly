@@ -44,6 +44,9 @@ def main():
         "--size", choices=("small", "medium", "release"), default="small"
     )
     parser.add_argument("--base-ref", default="origin/main")
+    parser.add_argument(
+        "--reuse", type=Path, help="reuse verified binaries for a diagnostic rerun"
+    )
     args = parser.parse_args()
     baseline, output = args.baseline.resolve(), args.output.resolve()
     base = git(ROOT, "rev-parse", args.base_ref)
@@ -77,6 +80,25 @@ def main():
     def save():
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
+    prior = None
+    if args.reuse:
+        if args.size == "release":
+            parser.error("Release qualification requires fresh builds")
+        prior = json.loads((args.reuse / "manifest.json").read_text())
+        if any(
+            prior[key] != manifest[key] for key in ("host", "cpu", "zig", "upstream")
+        ):
+            parser.error("Comparison platform or baseline changed")
+        original = prior.get("built_candidate", prior["candidate"])
+        changed = git(ROOT, "diff", "--name-only", original, candidate, "--")
+        if set(changed.splitlines()) - {
+            "docs/design/published-search-reads.md",
+            "scripts/ci/zig-statement-compare.py",
+            "zig/e2e/antfly/test_hourly_comparison.py",
+        }:
+            parser.error("Candidate sources changed since the comparison build")
+        manifest["built_candidate"] = original
+
     save()
     failed = False
     for arm in ARMS:
@@ -88,21 +110,31 @@ def main():
             cmd.extend(
                 [f"-Dstatement-timeline={arm}", "-Dstatement-ordered-apply=true"]
             )
-        print(arm, *cmd, flush=True)
-        with (dest / "build.log").open("w") as log:
-            proc = subprocess.run(
-                cmd, cwd=source / "zig", env=env, stdout=log, stderr=subprocess.STDOUT
-            )
-        if proc.returncode:
-            print(f"{arm} build failed. See {dest / 'build.log'}", flush=True)
-            failed = True
-            continue
-
         binary = dest / "antfly"
-        shutil.copy2(source / "zig/zig-out/bin/antfly", binary)
+        if prior:
+            shutil.copy2(args.reuse / arm / "antfly", binary)
+        else:
+            print(arm, *cmd, flush=True)
+            with (dest / "build.log").open("w") as log:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=source / "zig",
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+            if proc.returncode:
+                print(f"{arm} build failed. See {dest / 'build.log'}", flush=True)
+                failed = True
+                continue
+
+            shutil.copy2(source / "zig/zig-out/bin/antfly", binary)
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        manifest["binaries"][arm] = dict(sha256=digest, build=cmd)
+        artifact = dict(sha256=digest, build=cmd)
+        if prior and prior["binaries"][arm] != artifact:
+            parser.error(f"{arm} digest or build options changed")
+        manifest["binaries"][arm] = artifact
         save()
     # Never spend a release run on duplicate or missing executables.
     if len({item["sha256"] for item in manifest["binaries"].values()}) != len(ARMS):
