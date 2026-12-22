@@ -471,7 +471,17 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
 def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
     three_by_three_backup_cluster, record_property
 ):
-    cluster = three_by_three_backup_cluster
+    _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=0)
+
+
+@backups._replication_backends(enroll_store_roots=True)
+def test_rolling_restarts_replay_index_backlog(
+    three_by_three_backup_cluster, record_property
+):
+    _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=8)
+
+
+def _rolling_restarts(cluster, record_property, *, backlog):
     table = "rolling_recovery"
     rows = dict(INITIAL_ROWS)
     deleted = DELETED_KEYS
@@ -573,6 +583,29 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
                     f"{role}_{index + 1}_first_write_ack_ms",
                     round((time.monotonic() - stopped_at) * 1000, 1),
                 )
+                # Each missed record has a unique key and an overwrite. A
+                # coalesced replay must keep all the unique keys and only
+                # the last version of the shared key.
+                if not metadata:
+                    for step in range(backlog):
+                        term = "current" if step + 1 == backlog else "superseded"
+                        batch = {
+                            "doc:first": {"title": f"checkpoint {term} {stage} {step}"},
+                            f"doc:lag-{stage}-{step}": {
+                                "title": f"checkpoint backlog {stage} {step}"
+                            },
+                        }
+                        committed = backups._batch_cluster_docs_when_writable(
+                            cluster,
+                            session,
+                            table,
+                            inserts=batch,
+                            offline_data=offline_data,
+                        )
+                        assert committed and committed["status"] == "committed", (
+                            committed
+                        )
+                        inserted.update(batch)
                 ddl = execute_distributed_sql(
                     cluster,
                     session,
@@ -648,12 +681,15 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
                 session, origin, table, table_id, rows=rows, deleted_keys=deleted
             )
             assert_recovery_sql_rows(session, origin, table, rows)
+            expected_hits = {"checkpoint": list(rows), "delete": []}
+            if backlog:
+                expected_hits.update(current=["doc:first"], superseded=[])
             try:
                 assert_recovery_index(
                     session,
                     origin,
                     table,
-                    expected={"checkpoint": list(rows), "delete": []},
+                    expected=expected_hits,
                 )
             except AssertionError as exc:
                 raise AssertionError((voter, origin, cluster.debug_logs())) from exc

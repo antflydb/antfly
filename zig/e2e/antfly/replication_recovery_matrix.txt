@@ -13,6 +13,7 @@ test_relational_integrity_recovery.py::test_schema_rewrite_recovers_dependency_c
 test_relational_integrity_recovery.py::test_schema_rewrite_recovers_dependency_cohort[publication-follower_delivery-{engine}]
 test_relational_integrity_recovery.py::test_truncate_child_retires_external_parent_references[truncate_parent_activation-{engine}]
 test_replication_recovery.py::test_rolling_restarts_preserve_live_writes_and_catalog_receipts[{engine}]
+test_replication_recovery.py::test_rolling_restarts_replay_index_backlog[{engine}]
 test_schema_migration.py::test_distributed_schema_rebuild_across_gateways[{engine}]
 test_sql_population.py::test_population_and_lock_ownership_survive_cold_majorities[{engine}]
 test_sql_population.py::test_repeatable_read_renews_remote_snapshot[{engine}]

@@ -154,11 +154,11 @@ def assert_recovery_index(
                     json={
                         "full_text_index": RECOVERY_INDEX,
                         "full_text_search": {"field": "title", "match": term},
-                        "limit": 10,
+                        "limit": max(10, len(keys) + 1),
                     },
                     timeout=5,
                 )
-                last = (term, query.status_code, query.text)
+                last = (term, query.status_code, query.text, index["status"])
                 if query.status_code in (503, 504):
                     return False
                 assert query.status_code == 200, last
