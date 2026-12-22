@@ -114,6 +114,23 @@ def test_hourly_comparison(stateful_api):
     config, _ = hourly_config(shards, "distributed")
     table = f"/tables/{name}"
     finish_create_table(api, name, api._request("POST", table, config))
+    # All arms must see the new catalog entry before the first query.
+    # Never repeat creation, a failed query, or an ambiguous mutation.
+    started = time.monotonic()
+    missing = 0
+    while True:
+        observed = api._request("GET", table)
+        if observed.status_code != 404:
+            info = api._check(observed)
+            assert (info.get("name") or info.get("table_name")) == name
+            break
+        missing += 1
+        assert time.monotonic() - started < 30, "new table not visible"
+        time.sleep(0.1)
+    ready_ms = round((time.monotonic() - started) * 1000)
+    print(
+        f"table visible after {ready_ms} ms, {missing} absent observations", flush=True
+    )
     url = api.url + table + "/query"
     deadline = time.monotonic() + 90
     while True:
@@ -214,6 +231,8 @@ def test_hourly_comparison(stateful_api):
         shards=shards,
         batches=sum(batches.values()),
         requested=rounds,
+        visibility_ms=ready_ms,
+        catalog_misses=missing,
         stopped=stopped,
         outcomes=outcomes,
         routes=route_counts,
