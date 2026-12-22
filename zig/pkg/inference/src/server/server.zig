@@ -26915,7 +26915,19 @@ pub const Node = struct {
         errdefer transcriber.deinit();
         const model_path = transcriber.model_path orelse return error.ModelNotFound;
         stage.* = .manifest;
-        transcriber.manifest = try self.loadBoundManifest(allocator, model_path, false, control);
+        // A warm single-directory checkpoint carries its generation's
+        // manifest and sessions: clone and reuse them instead of reading the
+        // model directory again on every request. The cached lookup checks
+        // the request's publication like a load does.
+        var warm: ?model_manager_mod.ModelHandle = if (platform.env.getenvBool("ANTFLY_TRANSCRIBER_DISABLE_WARM_RUNTIME"))
+            null
+        else
+            try self.model_manager.acquireCachedFromDirWithControl(model_path, control);
+        defer if (warm) |*handle| handle.release();
+        transcriber.manifest = if (warm) |*handle|
+            try handle.get().manifest.clone(allocator)
+        else
+            try self.loadBoundManifest(allocator, model_path, false, control);
         const manifest = &transcriber.manifest.?;
         stage.* = .contract;
         const executor_contract = try resolvedInferenceExecutorContract(self, "transcribe", manifest);
@@ -26938,7 +26950,12 @@ pub const Node = struct {
             return;
         }
         const enc_dec_mod = @import("../pipelines/encoder_decoder.zig");
-        if (enc_dec_mod.findEncoderDecoderPaths(allocator, model_path)) |paths| {
+        const warm_whisper = if (warm) |*handle| session_factory.getWhisperConfig(handle.get().session) != null else false;
+        if (warm_whisper) {
+            transcriber.model_handle = warm;
+            warm = null;
+            try bindWhisperModel(transcriber, stage);
+        } else if (enc_dec_mod.findEncoderDecoderPaths(allocator, model_path)) |paths| {
             defer allocator.free(paths.encoder);
             defer allocator.free(paths.decoder);
             transcriber.composite_handle = try self.model_manager.acquireCompositeRuntime(
@@ -26956,23 +26973,28 @@ pub const Node = struct {
             transcriber.prompt_cache = if (assets.prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
         } else |_| {
             transcriber.model_handle = try self.model_manager.acquireFromDirWithControl(model_path, control);
-            const model = transcriber.model_handle.?.get();
-            stage.* = .unsupported_model;
-            const whisper_config = session_factory.getWhisperConfig(model.session) orelse return error.UnsupportedTranscriberProvider;
-            transcriber.encoder = model.session;
-            transcriber.decoder = model.session;
-            transcriber.tokenizer = model.getTokenizer();
-            transcriber.decoder_config = .{
-                .max_length = @intCast(whisper_config.max_target_positions),
-                .decoder_start_token_id = whisper_config.decoder_start_token_id,
-                .vocab_size = whisper_config.vocab_size,
-                .eos_token_id = whisper_config.eos_token_id,
-                .pad_token_id = whisper_config.pad_token_id,
-                .n_mels = whisper_config.num_mel_bins,
-            };
-            stage.* = .prompt_cache;
-            transcriber.prompt_cache = if (model.whisper_prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
+            try bindWhisperModel(transcriber, stage);
         }
+    }
+
+    /// Bind the single-directory Whisper checkpoint `model_handle` pins.
+    fn bindWhisperModel(transcriber: *TranscriberRuntime, stage: *TranscriberRuntimeStage) !void {
+        const model = transcriber.model_handle.?.get();
+        stage.* = .unsupported_model;
+        const whisper_config = session_factory.getWhisperConfig(model.session) orelse return error.UnsupportedTranscriberProvider;
+        transcriber.encoder = model.session;
+        transcriber.decoder = model.session;
+        transcriber.tokenizer = model.getTokenizer();
+        transcriber.decoder_config = .{
+            .max_length = @intCast(whisper_config.max_target_positions),
+            .decoder_start_token_id = whisper_config.decoder_start_token_id,
+            .vocab_size = whisper_config.vocab_size,
+            .eos_token_id = whisper_config.eos_token_id,
+            .pad_token_id = whisper_config.pad_token_id,
+            .n_mels = whisper_config.num_mel_bins,
+        };
+        stage.* = .prompt_cache;
+        transcriber.prompt_cache = if (model.whisper_prompt_cache) |*cache| cache else return error.WhisperPromptCacheUnavailable;
     }
 
     fn transcriberRuntimeFailureResponse(ctx: *httpx.Context, stage: TranscriberRuntimeStage, err: anyerror) !httpx.Response {
