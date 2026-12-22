@@ -200,6 +200,13 @@ fn encoderForwardOutput(
     var profile = EncoderProfile{ .enabled = frame.owns and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
     profile.start();
     defer profile.finish();
+    // Inside the scope the projections alias the model slots that
+    // `prepareModelEncoderSlots` published; one it could not publish is
+    // prepared on the request as before.
+    const model_slot: ModelSlot = if (comptime @import("build_options").enable_metal)
+        (if (linear_scope != null and modelEncoderSlotsEnabled()) .reuse else .request)
+    else
+        .request;
 
     var fetcher = WeightFetcher{ .cb = cb, .allocator = allocator, .prefix = "model.encoder.layers" };
     defer fetcher.release(cb);
@@ -220,12 +227,12 @@ fn encoderForwardOutput(
     const conv2_b = try fetcher.fetch("model.encoder.conv2.bias");
     var hidden: CT = undefined;
     var hidden_live = false;
-    if (try convViaIm2col(cb, conv1_w, conv1_b, mel, batch, config.num_mel_bins, d_model, time_steps, 3, 1, 1, false)) |conv1_out| {
+    if (try convViaIm2col(cb, conv1_w, conv1_b, mel, batch, config.num_mel_bins, d_model, time_steps, 3, 1, 1, false, model_slot)) |conv1_out| {
         defer cb.free(conv1_out);
         const conv1_act = try cb.gelu(conv1_out);
         defer cb.free(conv1_act);
         profile.mark(cb, "conv1");
-        if (try convViaIm2col(cb, conv2_w, conv2_b, conv1_act, batch, d_model, d_model, time_steps, 3, 2, 1, true)) |conv2_out| {
+        if (try convViaIm2col(cb, conv2_w, conv2_b, conv1_act, batch, d_model, d_model, time_steps, 3, 2, 1, true, model_slot)) |conv2_out| {
             defer cb.free(conv2_out);
             hidden = try cb.gelu(conv2_out);
             hidden_live = true;
@@ -286,7 +293,13 @@ fn encoderForwardOutput(
         const residual = stream.sum;
         profile.mark(cb, "ln1");
 
-        const proj = try projectEncoderQkv(cb, &w, normed, total, d_model);
+        if (model_slot == .reuse) {
+            // The generic projections below find these aliases by weight.
+            _ = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.o.w, .bias = w.o.b, .in_dim = d_model, .out_dim = d_model, .model_slot = .reuse });
+            _ = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.fc1.w, .bias = w.fc1.b, .in_dim = d_model, .out_dim = ffn_dim, .model_slot = .reuse });
+            _ = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.fc2.w, .bias = w.fc2.b, .in_dim = ffn_dim, .out_dim = d_model, .model_slot = .reuse });
+        }
+        const proj = try projectEncoderQkv(cb, &w, normed, total, d_model, model_slot);
         defer {
             cb.free(proj.q);
             cb.free(proj.k);
@@ -351,13 +364,14 @@ fn convViaIm2col(
     stride: usize,
     padding: usize,
     time_major: bool,
+    model_slot: ModelSlot,
 ) !?CT {
     const trace = whisperMetalProfileEnabled();
     const availability = try cb.conv1dIm2colAvailability(&.{ .batch = batch, .channels = in_channels, .time = time_steps, .kernel = kernel_size, .stride = stride, .padding = padding, .time_major = time_major });
     const certified = availability orelse false;
     if (availability == false) return null;
     const in_dim = in_channels * kernel_size;
-    const request = ops.DecoderRuntimeEnsureLinearSlotRequest{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels };
+    const request = ops.DecoderRuntimeEnsureLinearSlotRequest{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels, .model_slot = model_slot };
     const has_slots = cb.vtable.regions.decoder.ensureLinearSlot != null;
     // Providers with an admission query can decline before unfolding.
     var slot: ?usize = null;
@@ -380,6 +394,55 @@ fn convViaIm2col(
     return out;
 }
 
+const ModelSlot = ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot;
+
+fn modelEncoderSlotsEnabled() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_ENCODER_SLOTS");
+}
+
+/// Publish the encoder's projections and unfolded convolutions as model
+/// slots in the storage the encoder forward runs them in, so a request
+/// aliases them instead of converting and uploading every encoder weight for
+/// each audio window. The model cache charges and evicts them with the
+/// model. Returns the number published; the rest stay request slots.
+pub fn prepareModelEncoderSlots(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !usize {
+    if (comptime !@import("build_options").enable_metal) return 0;
+    if (!modelEncoderSlotsEnabled() or !qualifiedMetalSmall(config)) return 0;
+    const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
+    const scope = MetalCompute.beginDenseLinearScope(cb, platform.env.getenvBoolDefault("ANTFLY_WHISPER_METAL_LOSSLESS_F16_LINEAR", true)) orelse return 0;
+    defer scope.deinit();
+    var fetcher = WeightFetcher{ .cb = cb, .allocator = allocator, .prefix = "model.encoder.layers" };
+    defer fetcher.release(cb);
+    var name: [256]u8 = undefined;
+    const width = config.d_model;
+    const ffn = config.encoder_ffn_dim;
+    var count: usize = 0;
+    const stem = [_]struct { weight: []const u8, bias: []const u8, in_dim: usize }{
+        .{ .weight = "model.encoder.conv1.weight", .bias = "model.encoder.conv1.bias", .in_dim = config.num_mel_bins * 3 },
+        .{ .weight = "model.encoder.conv2.weight", .bias = "model.encoder.conv2.bias", .in_dim = width * 3 },
+    };
+    for (stem) |conv| {
+        const linear = Linear{ .w = try fetcher.fetch(conv.weight), .b = try fetcher.fetch(conv.bias) };
+        if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = conv.in_dim, .out_dim = width, .model_slot = .publish })) != null) count += 1;
+    }
+    for (0..config.encoder_layers) |layer| {
+        const projections = [_]struct { suffix: []const u8, in_dim: usize, out_dim: usize }{
+            .{ .suffix = "self_attn.q_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "self_attn.k_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "self_attn.v_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "self_attn.out_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "fc1", .in_dim = width, .out_dim = ffn },
+            .{ .suffix = "fc2", .in_dim = ffn, .out_dim = width },
+        };
+        for (projections) |projection| {
+            const linear = try fetcher.linear(layer, projection.suffix, &name);
+            if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = projection.in_dim, .out_dim = projection.out_dim, .model_slot = .publish })) == null) return count;
+            count += 1;
+        }
+    }
+    return count;
+}
+
 const EncoderLayerWeights = struct {
     self_ln: Norm,
     q: Linear,
@@ -393,10 +456,10 @@ const EncoderLayerWeights = struct {
 
 /// Q/K/V over all encoder rows from one fused dispatch when the backend has
 /// slots for the three projections, otherwise three linears.
-fn projectEncoderQkv(cb: *const ComputeBackend, w: *const EncoderLayerWeights, normed: CT, rows: usize, d_model: usize) !Projections {
-    if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.q.w, .bias = w.q.b, .in_dim = d_model, .out_dim = d_model })) |q_slot| {
-        if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.k.w, .bias = w.k.b, .in_dim = d_model, .out_dim = d_model })) |k_slot| {
-            if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.v.w, .bias = w.v.b, .in_dim = d_model, .out_dim = d_model })) |v_slot| {
+fn projectEncoderQkv(cb: *const ComputeBackend, w: *const EncoderLayerWeights, normed: CT, rows: usize, d_model: usize, model_slot: ModelSlot) !Projections {
+    if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.q.w, .bias = w.q.b, .in_dim = d_model, .out_dim = d_model, .model_slot = model_slot })) |q_slot| {
+        if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.k.w, .bias = w.k.b, .in_dim = d_model, .out_dim = d_model, .model_slot = model_slot })) |k_slot| {
+            if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.v.w, .bias = w.v.b, .in_dim = d_model, .out_dim = d_model, .model_slot = model_slot })) |v_slot| {
                 if (q_slot != k_slot and q_slot != v_slot and k_slot != v_slot) {
                     if (try cb.decoderRuntimeApplyLinearQkv(&.{
                         .q_slot = q_slot,

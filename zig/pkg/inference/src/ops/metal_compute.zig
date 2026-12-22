@@ -7967,7 +7967,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const bias_bound = device.allocationBytes(bias_bytes, .private) orelse return null;
             // The provider's canonical zero bias is also private, but several
             // slots can refer to it. Charge a full bias bound per reservation.
-            const reserved = try std.math.add(usize, weight_bound, bias_bound);
+            var reserved = try std.math.add(usize, weight_bound, bias_bound);
             cache.reserve(.backend, reserved) catch return null;
             var committed = false;
             defer if (!committed) cache.noteRelease(.backend, reserved);
@@ -7977,8 +7977,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             try provider.embeddinggemma2_linear_cache.ensureUnusedCapacity(allocator, 1);
             defer if (!committed) metal_runtime.clearRawLinearSlot(provider, next);
             if (!try self.prepareLinearWithF32Storage(&.{ .slot = next, .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_dim, .retain_dense_fallback = false }, .private)) return null;
-            const bytes = metal_runtime.antfly_metal_dense_f32_slot_allocated_bytes(raw, next);
+            const f32_bytes = metal_runtime.antfly_metal_dense_f32_slot_allocated_bytes(raw, next);
+            const bytes = if (f32_bytes != 0) f32_bytes else metal_runtime.antfly_metal_dense_slot_allocated_bytes(raw, next);
             if (bytes == 0 or bytes > reserved) return null;
+            if (f32_bytes == 0) {
+                // A slot prepared in a compact exact format holds less than
+                // the F32 bound: charge what it allocated.
+                cache.noteRelease(.backend, reserved - bytes);
+                reserved = bytes;
+            }
             // Same F32 storage and charge; only the multi-row product changes.
             if (many_rows and metal_runtime.antfly_metal_decode_runtime_prefer_linear_mps(raw, next) != 0) return null;
             const owner = try provider.createLinearSlotOwner(next, reserved);
@@ -7986,6 +7993,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             provider.publishLinearCacheAssumeCapacity(owned_name, .{ .slot = next, .in_dim = in_dim, .out_dim = out_dim, .bytes = reserved, .owner = owner, .immutable_sources = sources });
             provider.embeddinggemma2_linear_cache_bytes += reserved;
             committed = true;
+            if (getenvBool("ANTFLY_METAL_TRACE_SLOT_CACHE")) std.log.info("metal_slot_cache: model slot published name={s} slot={d} in={d} out={d} f32={} charged={d} model_total={d}", .{ name, next, in_dim, out_dim, f32_bytes != 0, reserved, provider.embeddinggemma2_linear_cache_bytes });
             break :slot next;
         };
         var alias = CachedPreparedSlot.capture(provider, .linear, slot, 0);

@@ -22137,6 +22137,7 @@ pub extern fn antfly_metal_decode_runtime_linear_view_bytes(
     count: usize,
 ) u64;
 pub extern fn antfly_metal_dense_f32_slot_allocated_bytes(runtime: *RawMetalDecodeRuntime, slot: usize) usize;
+pub extern fn antfly_metal_dense_slot_allocated_bytes(runtime: *RawMetalDecodeRuntime, slot: usize) usize;
 
 pub extern fn antfly_metal_decode_runtime_linear_slot_dtype(
     runtime: ?*RawMetalDecodeRuntime,

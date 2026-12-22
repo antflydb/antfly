@@ -50277,6 +50277,16 @@ size_t antfly_metal_dense_f32_slot_allocated_bytes(antfly_metal_decode_runtime *
     return antfly_metal_size_add(weight.allocatedSize, bias.allocatedSize, &bytes) ? bytes : 0;
 }
 
+// Device bytes a prepared dense slot holds, whatever its weight format.
+size_t antfly_metal_dense_slot_allocated_bytes(antfly_metal_decode_runtime *runtime, size_t slot) {
+    if (!runtime || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || !runtime->linear_slot_prepared[slot]) return 0;
+    id<MTLBuffer> weight = runtime->linear_weight_buffers[slot];
+    id<MTLBuffer> bias = runtime->linear_bias_buffers[slot];
+    if (!weight || !bias) return 0;
+    size_t bytes;
+    return antfly_metal_size_add(weight.allocatedSize, bias.allocatedSize, &bytes) ? bytes : 0;
+}
+
 int antfly_metal_decode_runtime_linear_slot_dtype(
     antfly_metal_decode_runtime *runtime,
     size_t slot
