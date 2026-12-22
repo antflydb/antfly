@@ -8178,9 +8178,10 @@ branches under `OR`. This keeps the key restrictions in expressions like
 with no usable key restriction spans the entire keyspace. Contradictory
 branches contribute no keys. Sparse lists can still scan intervening rows.
 SQL evaluates the full predicate before applying the result limit.
-A positive `starts_with(_id, prefix)` with a literal or bound parameter
-also narrows the scan. The upper bound uses the byte successor of at
-most 1,024 prefix bytes. Empty or negated prefixes impose no bounds.
+A positive `starts_with(_id, prefix)` or `strpos(_id, prefix) = 1` with a
+literal or bound parameter also narrows the scan. Other positions and the
+zero returned for a missing substring impose no bounds. The upper bound
+uses the byte successor of at most 1,024 prefix bytes. Empty or negated prefixes impose no bounds.
 For a positive `_id LIKE $1`, the planner uses the bytes before the
 first `%` or `_` as a prefix. Patterns without wildcards give a closed
 interval. The original pattern still runs before LIMIT. Leading wildcards,
@@ -8196,12 +8197,18 @@ apply.
 Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
 `starts_with`, `strpos`, `replace`, `split_part`, `LIKE`, `ILIKE`,
 `substring` / `substr`, `left`, `right`, `trim` / `btrim`, `ltrim`, `rtrim`,
-`reverse`, `translate`, `char_length` and `character_length`. All operands
-require the corresponding grants, including a protected pattern,
-encoding, delimiter or slice bound inside a conditional.
+`reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`
+and `character_length`. All operands require the corresponding grants,
+including a protected pattern, encoding, delimiter, padding width, fill
+string or slice bound inside a conditional.
 The same checks cover `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`,
 `sqrt`, `power`, `mod`, `concat` and `concat_ws`, including the separator
 and each variadic input.
+
+Stripped Debug CLI `7c9e3c4422d4` passed the six-process range test with
+prepared `strpos` prefixes across a split and a left join with the padding
+width and fill string derived from separate protected columns. Revoking
+either grant blocked the prepared join.
 
 Stripped Debug CLI `1e49aad19346` passed the six-process range test with
 exact and wildcard LIKE parameters across a split. A prepared left join
@@ -10088,6 +10095,12 @@ subgroup. For legacy OpenPGP Ed25519 and ECDSA signing primaries,
 Antfly checks the curve identifier and point framing only. Supported
 ECDSA curves are NIST P-256, P-384 and P-521, secp256k1, and Brainpool
 P256r1, P384r1 and P512r1.
+Recipient selection skips framed OpenPGP comment packets (tag 61),
+including partial-length packets. Bytes inside a comment never select a
+recipient. The RSA-3072 Pgwire test on stripped Debug CLI `7c9e3c4422d4`
+matched PostgreSQL's recipient ID and round-tripped both text and binary
+messages through PostgreSQL with comments around the certificate.
+
 Only the RSA subkey is a recipient. The application must authenticate
 the certificate and check its binding, usage, expiration and revocation
 before passing it to SQL. Antfly parses the supplied key material without
@@ -10695,14 +10708,12 @@ transfer. The drill verifies the new snapshot with both the WAL and
 transfer keys, reopens the recipient and checks its rows before allowing
 the outgoing node to reconcile.
 
-The one-shard Raft replacement drill creates the graph index on an
-empty table, confirms both directions before changing membership, and
-redirects the edge on a recovered majority. Drain and outage passed on
-encrypted APFS with stripped Debug CLIs `051c8cdcb2ed` and `1e49aad19346`.
-Creating the
-index after the first document write intermittently left the reverse
-edge missing before replacement, even with `full_index`. Concurrent
-backfill during index creation remains unqualified.
+The one-shard Raft replacement drill creates the graph index after the
+first document write, confirms both directions before changing membership,
+and redirects the edge on a recovered majority. Stripped Debug CLI
+`309182a96472` passed both drain and outage on encrypted APFS with
+this nonempty table. Earlier runs with an empty table passed with
+`051c8cdcb2ed` and `1e49aad19346`.
 
 Stripped ReleaseFast CLI `825e11933b23` passed the expanded one-shard
 outage drill on encrypted APFS. Serving placement intents can appear
@@ -10757,8 +10768,11 @@ passed with replica-wide plaintext marker scans.
 
 Raft and QuePaxa use the same [journal binding](pkg/antfly/src/storage/replica_protection.zig)
 for encrypted LSM logs. The shared table scope binds the root incarnation,
-group, frozen import and associated change journal. Each backend retains
-its existing owner domains. Snapshot capture carries the backend together
+group, frozen import and associated change journal. Enrollment and
+recovery discovery share a canonical decimal group ID parser. Alternate
+spellings such as `group-07` cannot acquire the `group-7` key binding.
+Each backend retains its existing owner domains. Snapshot capture carries
+the backend together
 with its transfer authority through export, restore and audit.
 Binding requires synchronous writes and a single keyring. Only provisioning can create a missing enrollment. Recovery
 requires an existing enrollment and retained copies open read-only.
@@ -12424,6 +12438,28 @@ requiring a primary row for its source. This prevents the text worker
 from waiting indefinitely for a document that the write never creates.
 The test requires the batch response even when document reads could
 otherwise confirm a commit.
+
+A reverse probe during initial backfill could cache an empty source group
+even after the forward edge became visible. The document generation and
+index incarnation can both survive publication of the repaired projection.
+Traversal, direct edge reads and reverse probes now check repair admission
+under the apply lease. The incoming route cache invalidates earlier hints,
+and single-group frontier expansion goes directly to its sole owner.
+
+An owning replica can rebuild an explicit-edge graph from committed,
+generation-bound edge artifacts without writing to the source. This path
+excludes TTL, producer-backed and mixed field/explicit configurations.
+Field-based DAGs retain their own activation check. Portable edges requiring
+a generation binding still need an authoritative writer.
+
+Stripped Debug CLI `309182a96472` passed the empty and nonempty graph
+cases on encrypted APFS with Raft and QuePaxa. Each checked adjacency
+through all three voters before and after cold restarts and key rotation.
+The nonempty cases also checked the seed row on each voter and scanned
+the stopped stores for plaintext. A separate two-shard table in each
+nonempty case exercised a cross-shard edge and its redirection to the
+source shard. Both destinations remained readable and the former reverse
+edge disappeared. The tests do not force a particular repair interleaving.
 
 The [clustered index rotation drills](e2e/antfly/test_backup_restore.py)
 passed with stripped ReleaseFast CLI `825e11933b23` on encrypted APFS
