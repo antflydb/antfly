@@ -1143,6 +1143,16 @@ attempt and never resubmit an ambiguous stateless batch.
 | Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1142 at `e3a26a38e8` recovered after prepare, commit and seal in 331.12, 20.95 and 23.53 s respectively. |
 | Release | 120,000 rows, 16 shards, 1,200 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1142 passed in 1,175.93 s including idle and resume. All 6,644 reads matched. All 1,224 decisions retired. |
 
+Run 1155 at `da2c9217d7` repeated the 112 component tests and the
+two distributed Raft stress stages. Small passed in 16.26 s with 222
+reads (55 forced), 131 ms read p99 and 9 decisions retired. Medium
+passed in 35.60 s with 105 reads (19 forced), 1,410 ms read p99 and
+35 decisions retired. All hourly buckets and batch versions matched.
+Neither stage reported reader failures, internal waits or pending
+decisions. Medium logged one `TopologyChanged` each in activation
+delivery and hosted attempt. The release workload below predates
+this change. Mounted QuePaxa has component coverage only.
+
 Run 1142 at `e3a26a38e8` had zero failed reads or internal waits.
 The four readers returned 6,335 materialized histograms and 309 forced
 scans at 6.69 reads/s. Up to nine commits completed during a scan.
