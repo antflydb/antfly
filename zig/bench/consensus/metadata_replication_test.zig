@@ -143,6 +143,41 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
 
+test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from every voter" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(49, catalog.application_id, true, fixture.members, null, null, @splat('5'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const Set = struct {
+        fn capability(peer: *fixture.Group, features: u64) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.read_capabilities = features;
+        }
+    };
+    const required = catalog.sql_cast_and_routine_reads;
+    for (&cluster.peers) |*peer| Set.capability(peer, required);
+    const cut = try mounted.readBarrierWithCapabilities(required);
+    for (&cluster.peers) |*peer| {
+        Set.capability(peer, required << 1);
+        try std.testing.expectError(error.ReadCapabilityUnavailable, mounted.readBarrierWithCapabilities(required));
+        try std.testing.expectEqual(cut, try mounted.readBarrier());
+        Set.capability(peer, required);
+        try std.testing.expectEqual(cut, try mounted.readBarrierWithCapabilities(required));
+    }
+    cluster.stop(2);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, mounted.readBarrierWithCapabilities(required));
+    try std.testing.expectEqual(cut, try mounted.readBarrier());
+}
+
 test "QuePaxa HTTP private placement requires every catalog voter to decode it" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

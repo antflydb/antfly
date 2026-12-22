@@ -2402,6 +2402,9 @@ pub const MetadataHttpServer = struct {
             var group_buf: [20]u8 = undefined;
             try ctx.setHeader("x-antfly-catalog-metadata-group", try std.fmt.bufPrint(&group_buf, "{d}", .{after.metadata_group_id}));
             try ctx.setHeader("x-antfly-catalog-metadata-incarnation", &incarnation);
+            // Only acknowledge a completed, identity-stable read. A QuePaxa
+            // owner has checked the complete live membership at this cut.
+            if (input.requiresSqlSnapshotCapability()) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_snapshot_header, "1");
             if (scope_supersession_ready) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_scope_supersession_header, "1");
         }
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_committed);

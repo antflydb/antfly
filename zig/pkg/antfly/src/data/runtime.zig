@@ -35093,6 +35093,7 @@ pub const DataServer = struct {
         remote_metadata.setting_authority_secret = if (setting_authority) |authority| authority.secret else null;
         remote_metadata.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
         remote_metadata.local_node_id = if (cfg.store_registration) |registration| registration.node_id else 0;
+        remote_metadata.require_sql_snapshot_proof = cfg.quepaxa_peer_key != null;
         errdefer remote_metadata.deinit();
 
         var data_raft_store: ?*raft_engine.core.MemoryStorage = null;
@@ -36334,6 +36335,7 @@ const RemoteMetadataSource = struct {
     /// Private restore authority is scoped to the actual registered data node.
     /// It is never inferred from an untrusted restore request body.
     local_node_id: u64 = 0,
+    require_sql_snapshot_proof: bool = false,
     // Mutations discover the current leader by trying every configured
     // endpoint. Keep that authority affinity separate from ordinary reads:
     // a successful read from a reachable-but-lagging follower must not steer
@@ -37440,12 +37442,33 @@ const RemoteMetadataSource = struct {
         return parsed.value;
     }
 
+    // Exercise the actual authorized cast path with a short, independent
+    // budget. The presence of a user-defined cast is immaterial.
+    fn rankedSqlReady(ptr: *anyopaque, a: std.mem.Allocator) !bool {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        const casts = @import("../system_catalog/casts.zig");
+        const request: casts.SnapshotRequest = .{
+            .database = "default",
+            .pair = .{ .source = .{ .scalar = .text }, .target = .{ .scalar = .jsonb } },
+        };
+        const bytes = try self.readSystemCatalog(a, .{
+            .setting_admin = true,
+            .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+        }, .{ .sql_cast_snapshot = request });
+        defer a.free(bytes);
+        const snapshot = try std.json.parseFromSlice(casts.Snapshot, a, bytes, .{});
+        defer snapshot.deinit();
+        try snapshot.value.validate(request);
+        return true;
+    }
+
     fn statusSource(self: *RemoteMetadataSource) antfly.public_api.http_server.StatusSource {
         return .{
             .ptr = self,
             .routing = self.catalogSource().routingSource() catch unreachable,
             .changefeeds = .{ .ptr = self, .read_fn = remoteChangefeedRead, .mutate_fn = remoteChangefeedMutate, .authority_fn = remoteChangefeedAuthority },
             .pg_publications = self.pgPublicationPort(),
+            .ranked_sql_ready = if (self.require_sql_snapshot_proof) rankedSqlReady else null,
             .vtable = &.{
                 .system_catalog = remoteSystemCatalog,
                 .table_record = remoteTableRecord,
@@ -39820,6 +39843,10 @@ const RemoteMetadataSource = struct {
                     @max(1, remaining_ns / std.time.ns_per_ms),
                 ));
                 const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
+                    if (self.require_sql_snapshot_proof and input.requiresSqlSnapshotCapability()) switch (err) {
+                        error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return error.TableTopologyProtocolUpgradeRequired,
+                        else => {},
+                    };
                     // The coordinator can retry this optional selector as a
                     // plain read. Preserve its remaining budget for that read.
                     if (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) switch (err) {
@@ -39854,6 +39881,10 @@ const RemoteMetadataSource = struct {
                     terminal_error = err;
                     continue;
                 };
+                // A predecessor may answer locally without checking its peers.
+                // A successful body alone cannot qualify the read on QuePaxa.
+                if (self.require_sql_snapshot_proof and input.requiresSqlSnapshotCapability() and !read.sql_snapshot_ready)
+                    return error.TableTopologyProtocolUpgradeRequired;
                 self.noteMetadataAuthoritySuccess(index);
                 if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
                 return read.body;

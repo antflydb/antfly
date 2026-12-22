@@ -455,13 +455,42 @@ routine snapshot requests before a linearizable catalog read. A missing
 cast in a validated snapshot permits ordinary conversion. An unavailable
 catalog must never be interpreted as an absent cast.
 
-The earlier QuePaxa catalog cannot supply these snapshots. Keep ranked
-document SQL that casts text to JSONB disabled until every catalog voter
-supports the lookup. The rolling test upgrades the catalog first, checks
-the common document contract while catalog versions differ, then tests
-cosine ordering and denial on all old, mixed and new data ingresses.
-Repeat after catalog and data replacement. Withdraw the feature before
-restoring the old catalog.
+### Live QuePaxa ranked SQL readiness
+
+Gate the catalog operations that implement the feature. Every cast and
+routine snapshot requires the complete QuePaxa catalog membership to
+support both operations, including when a cast resolves to a routine.
+The owner sends a capability mask with the fresh, authenticated read
+challenge and collects bounds from all voters in the same parallel
+round. The reply is bound to that challenge, group and incarnation.
+Only a successful identity-stable snapshot carries the internal
+`X-Antfly-Catalog-SQL-Snapshots: 1` acknowledgement. An upgraded
+QuePaxa ingress requires it even on a successful response from a
+predecessor. No activation record or cached positive result survives
+a change of process or membership.
+
+A voter that cannot attest, including an older or unreachable voter,
+pauses these snapshots even if a majority is available. A capability
+failure returns retryable SQLSTATE `53300` (HTTP 503) without rows.
+Cancellation and request deadlines still apply. Other catalog selectors
+retain majority reads. Raft and the durable QuePaxa command format are
+unchanged. This tradeoff keeps rollback reversible. The check applies
+to every caller of the two selectors, regardless of query spelling.
+
+On an authenticated tenant status response, a QuePaxa ingress reports
+`X-Antfly-Tenant-Ranked-SQL` using a bounded cast snapshot through the
+same path. Require a single `1` from every ingress before promising the
+feature. `pending` means retry later. An omitted header supplies no
+evidence, including on a legacy ingress. The SDK exposes this distinction
+as `TenantGatewayCapabilities.RankedSQL`. Status cannot authorize a later
+read. Withdraw the promise before rollback to an older ingress because
+a pair of older processes cannot enforce the check.
+
+Run `test_tenant_ranked_catalog_readiness` with data first against both
+`bc4c8f9ab3` (no projections) and `b8dc09b438` (projections without a
+membership check). Exercise loss, rollback and restart after full
+readiness. The catalog-first rolling test also checks positive and
+negative grants across mixed data versions. Repeat after replacement.
 
 Preserve the log cursor, prepare a managed reference on the previous
 build, require a mixed quorum to pin and complete it, then read it after

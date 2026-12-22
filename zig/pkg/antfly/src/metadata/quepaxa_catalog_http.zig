@@ -101,11 +101,12 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn read(self: *Group, request: operation.RequestContext) !void {
-            return runRequest(void, self, request, quorum, .{self});
+            return runRequest(void, self, request, quorum, .{ self, 0 });
         }
 
-        fn quorum(self: *Group) !void {
-            _ = self.readBarrier() catch |err| switch (err) {
+        fn quorum(self: *Group, required: u64) !void {
+            _ = self.readBarrierWithCapabilities(required) catch |err| switch (err) {
+                error.ReadCapabilityUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                 error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
                 else => return err,
             };
@@ -909,7 +910,8 @@ fn AdapterFor(comptime Group: type) type {
                 else => {},
             }
             try reads.authorize(request, input);
-            try read(self, request);
+            const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
+            try runRequest(void, self, request, quorum, .{ self, required });
             const cfg = self.peer.log.config;
             return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
         }

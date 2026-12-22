@@ -27,6 +27,8 @@ const placement = @import("initial_placement.zig");
 const successor = @import("quepaxa_successor_plan.zig");
 
 pub const application_id = std.mem.readInt(u64, "AFMCATL1", .big);
+/// Scoped to this catalog application. Casts can resolve to routines.
+pub const sql_cast_and_routine_reads: u64 = 1 << 0;
 /// The catalog application's baseline includes table lifecycle decoding and
 /// lake index catalog cleanup, which every table drop must understand.
 pub const table_topology_version = topology_protocol.lake_index_catalog_version;
@@ -187,9 +189,13 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn readBarrier(self: *Self) !u64 {
+            return self.readBarrierWithCapabilities(0);
+        }
+
+        pub fn readBarrierWithCapabilities(self: *Self, required: u64) !u64 {
             const cfg = self.peer.log.config;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const index = try self.peer.readBarrier(self, entropy.interface(), self.max_entries, self.max_rounds);
+            const index = try self.peer.readBarrierWithCapabilities(self, entropy.interface(), self.max_entries, self.max_rounds, required);
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             return index;
         }
@@ -833,6 +839,7 @@ pub fn Voter(comptime Peer: type) type {
             if (!std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
             if (genesis.pending and log.store.last_lsn != 1) return error.ReplicaAlreadyParticipated;
             self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
+            self.peer.config.read_capabilities = sql_cast_and_routine_reads;
             self.catalog = try Group(Peer).open(&self.peer, store, if (genesis.pending) .enroll else .recover);
             try store.ensureDerivedCatalogIndexes(log.config.group);
         }

@@ -1293,9 +1293,11 @@ pub const MetadataHttpClient = struct {
         );
     }
 
+    pub const sql_snapshot_header = "x-antfly-catalog-sql-snapshots";
     pub const sql_scope_supersession_header = "x-antfly-sql-scope-supersession";
 
     pub const CatalogRead = struct {
+        sql_snapshot_ready: bool = false,
         sql_scope_supersession_ready: bool = false,
         body: []u8,
         metadata_group_id: u64,
@@ -1550,6 +1552,7 @@ pub const MetadataHttpClient = struct {
         return .{
             .metadata_group_id = group_id,
             .metadata_incarnation = incarnation,
+            .sql_snapshot_ready = input.requiresSqlSnapshotCapability() and acknowledgesSqlSnapshots(response),
             .sql_scope_supersession_ready = input == .sql_prepared_read and std.mem.eql(u8, responseHeader(response, sql_scope_supersession_header) orelse "", "1"),
             .body = try self.alloc.dupe(u8, response.body),
         };
@@ -2761,6 +2764,16 @@ pub const MetadataHttpClient = struct {
     fn responseHasHeaderValue(resp: http_common.HttpResponse, name: []const u8, value: []const u8) bool {
         if (resp.status != 503) return false;
         return responseHasHeaderValueAnyStatus(resp, name, value);
+    }
+
+    fn acknowledgesSqlSnapshots(resp: http_common.HttpResponse) bool {
+        var seen = false;
+        for (resp.headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, sql_snapshot_header)) continue;
+            if (seen or !std.mem.eql(u8, std.mem.trim(u8, header.value, " \t"), "1")) return false;
+            seen = true;
+        }
+        return seen;
     }
 
     fn responseHeader(resp: http_common.HttpResponse, name: []const u8) ?[]const u8 {

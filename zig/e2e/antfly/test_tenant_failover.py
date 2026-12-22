@@ -3384,6 +3384,86 @@ def test_tenant_ranked_read(tenant_cluster):
 
 
 @pytest.mark.parametrize(
+    "tenant_cluster", [_quepaxa_case("rolling-quepaxa")], indirect=True
+)
+def test_tenant_ranked_catalog_readiness(tenant_cluster):
+    """An upgraded ingress must see fresh proof even on a successful old reply."""
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 4, documents=True)
+    previous = c.metadata_command_prefix
+    candidate = resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN))
+    )
+
+    def restart(metadata, i):
+        _stop(c, metadata, i)
+        c.restart_crashed_node(metadata=metadata, index=i)
+        assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+
+    def check(url, ready):
+        status = requests.get(
+            url + "/status", auth=("admin", AUTH_BOOTSTRAP_PASSWORD), timeout=10
+        )
+        assert status.status_code == 200, status.text[:200]
+        assert status.headers.get("X-Antfly-Tenant-Ranked-SQL") == (
+            "1" if ready else "pending"
+        )
+        if ready:
+            assert _ranked_access(url)
+            return
+        # The gate is scoped to the missing catalog functionality.
+        for tenant, expected in (("t1", 200), ("ungranted", 403)):
+            result = requests.post(
+                url + "/sql",
+                headers=_headers(tenant, "tenant_docs"),
+                json={"statement": "SELECT label FROM tenant_docs"},
+                timeout=10,
+            )
+            assert result.status_code == expected, result.text[:250]
+            if expected == 200:
+                assert result.json()["rows"] == [["t1"]]
+            else:
+                assert "rows" not in result.json()
+        result = requests.post(
+            url + "/sql",
+            headers=_headers("t1", "tenant_docs"),
+            json={
+                "statement": "SELECT label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') DESC LIMIT 1"
+            },
+            timeout=10,
+        )
+        assert result.status_code == 503, result.text[:250]
+        assert result.json()["code"] == "53300" and result.json()["retryable"]
+        assert "rows" not in result.json()
+
+    # Follow the managed rollout order. The other rolling test covers
+    # catalog first with older data processes.
+    c.data_command_prefix = (candidate, "data")
+    for i, url in enumerate(endpoints):
+        restart(False, i)
+        check(url, False)
+    c.metadata_command_prefix = (candidate, "metadata")
+    for i in range(3):
+        restart(True, i)
+        for url in endpoints:
+            check(url, i == 2)
+
+    # A successful observation cannot survive a lost voter or rollback.
+    _stop(c, True, 2)
+    check(endpoints[0], False)
+    c.metadata_command_prefix = previous
+    c.restart_crashed_node(metadata=True, index=2)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    for url in endpoints:
+        check(url, False)
+    c.metadata_command_prefix = (candidate, "metadata")
+    restart(True, 2)
+    for url in endpoints:
+        check(url, True)
+    c.assert_processes_alive()
+
+
+@pytest.mark.parametrize(
     "tenant_cluster", ["rolling", _quepaxa_case("rolling-quepaxa")], indirect=True
 )
 def test_tenant_rolling_upgrade(tenant_cluster):

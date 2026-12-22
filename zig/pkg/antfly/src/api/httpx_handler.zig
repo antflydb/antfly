@@ -6646,6 +6646,13 @@ pub const AntflyApiHandler = struct {
             }, .{});
             try ctx.setHeader("X-Antfly-Tenant-Gateway", capabilities);
             try ctx.setHeader("X-Antfly-Tenant-Writer", "1");
+            if (self.api_server.source.ranked_sql_ready) |probe| {
+                const ready = probe(self.api_server.source.ptr, alloc) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => false,
+                };
+                try ctx.setHeader("X-Antfly-Tenant-Ranked-SQL", if (ready) "1" else "pending");
+            }
             if (profile.placement.revision) |revision| try ctx.setHeader("X-Antfly-Tenant-Placement", revision);
             try ctx.setHeader("Cache-Control", "no-store");
         }

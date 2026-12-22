@@ -2321,6 +2321,8 @@ pub const AuthenticatedIdentity = struct {
 
 pub const StatusSource = struct {
     ptr: *anyopaque,
+    /// Optional operator observation. SQL admission always takes its own cut.
+    ranked_sql_ready: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!bool = null,
     vtable: *const VTable,
     standalone_hot_standby: ?@import("standalone_hot_standby.zig").Port = null,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
