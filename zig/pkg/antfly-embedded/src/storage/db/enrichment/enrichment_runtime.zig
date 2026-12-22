@@ -17327,6 +17327,13 @@ const DocumentPreparationPipeline = struct {
             const manifest = try storeGetOptionalAllocWithRetry(self.runtime, key);
             defer if (manifest) |v| self.runtime.alloc.free(v);
             if (manifest != null) continue; // Preserve the zero-fetch replay/repair fast paths.
+            // A missing manifest with retained state is an unverifiable
+            // publication. Only the ordered owner may decide how to handle it.
+            if (next.receiptConsumers(requestArtifactName(request)) != null) {
+                const state_key = try assetStateKeyAlloc(self.runtime.alloc, next.doc_key, requestArtifactName(request));
+                defer self.runtime.alloc.free(state_key);
+                if (try hasExtractionEvidence(self.runtime, key, state_key)) continue;
+            }
             if (next.first_target_sequence != 0 and !selected) {
                 const generation = try extractionReceiptSequence(self.runtime, request.doc_key, requestArtifactName(request), request.producer_json);
                 if (!next.targets(generation orelse 0)) continue;
@@ -19845,6 +19852,22 @@ fn runGeneratedCatchUpQuanta(
     return max_seen;
 }
 
+fn receiptRequested(runtime: *EnrichmentRuntime, artifact: []const u8) bool {
+    const shared = runtime.shared_pdf_windows orelse return false;
+    const group = shared.receipt_group orelse return false;
+    return group.receiptConsumers(artifact) != null;
+}
+
+fn hasExtractionEvidence(runtime: *EnrichmentRuntime, manifest: []const u8, state: []const u8) !bool {
+    var read = try runtime.store.beginProbe();
+    defer read.abort();
+    for ([_][]const u8{ manifest, state }) |key| {
+        _ = read.get(key) catch |err| if (err == error.NotFound) continue else return err;
+        return true;
+    }
+    return false;
+}
+
 fn processAsset(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -19992,6 +20015,8 @@ fn processAsset(
         const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
         defer runtime.alloc.free(state_key);
         if (producer_cfg.type == .document_extraction) {
+            if (receiptRequested(runtime, artifact_name) and try hasExtractionEvidence(runtime, key, state_key))
+                return error.ExtractionReprocessRequired;
             deleteDocumentExtractionForRuntime(runtime, request.doc_key, artifact_name, key, state_key, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         } else {
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
@@ -20063,6 +20088,8 @@ fn processAsset(
         const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
         defer runtime.alloc.free(state_key);
         if (producer_cfg.type == .document_extraction) {
+            if (receiptRequested(runtime, artifact_name) and try hasExtractionEvidence(runtime, key, state_key))
+                return error.ExtractionReprocessRequired;
             deleteDocumentExtractionForRuntime(runtime, request.doc_key, artifact_name, key, state_key, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         } else {
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
@@ -22770,17 +22797,15 @@ fn processDocumentExtractionAsset(
     defer if (existing_state) |value| runtime.alloc.free(value);
     const existing_manifest = try storeGetOptionalAllocWithRetry(runtime, manifest_key);
     defer if (existing_manifest) |value| runtime.alloc.free(value);
-    var previous_child_ranges: []types.DocumentArtifactChildRange = &.{};
-    defer freeDocumentArtifactChildRanges(runtime.alloc, previous_child_ranges);
-    if (existing_manifest) |value| {
-        previous_child_ranges = try documentArtifactChildRangesFromManifestJsonAlloc(runtime.alloc, value);
-    }
     const published = if (existing_manifest) |value|
-        try @import("document_extraction_completion.zig").snapshot(runtime.alloc, value)
+        @import("document_extraction_completion.zig").snapshot(runtime.alloc, value) catch |err| {
+            if (err == error.InvalidDocumentExtractionManifest and receiptRequested(runtime, artifact_name))
+                return error.ExtractionReprocessRequired;
+            return err;
+        }
     else
         @import("document_extraction_completion.zig").Snapshot{};
     const from_generation = published.generation;
-    const to_generation = from_generation + 1;
     const reprocess = try runtimeDocumentExtractionReprocess(runtime, request.doc_key, artifact_name, request.producer_json, published);
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
@@ -22805,10 +22830,7 @@ fn processDocumentExtractionAsset(
     // Require the immutable source/recipe, manifest and sidecar to agree
     // before reusing it. A missing output or an explicit job can still run.
     const receipt_only = !force_reprocess and (existing_manifest != null or existing_state != null) and
-        if (runtime.shared_pdf_windows) |shared|
-            if (shared.receipt_group) |group| group.receiptConsumers(artifact_name) != null else false
-        else
-            false;
+        receiptRequested(runtime, artifact_name);
     if (receipt_only and !try @import("document_extraction_completion.zig").matchesReceipt(
         runtime.alloc,
         existing_manifest orelse return error.ExtractionReprocessRequired,
@@ -22830,6 +22852,8 @@ fn processDocumentExtractionAsset(
             request.execution_json,
         )) return;
     }
+
+    if (receipt_only) return error.ExtractionReprocessRequired;
 
     // An extraction accepted from a seed for this same source URL and
     // configuration is reused rather than fetched: a replay cannot recompute
@@ -22870,7 +22894,12 @@ fn processDocumentExtractionAsset(
         partial_pages = try @import("../artifact_seeds.zig").decodeExtractionUnitsAlloc(runtime.alloc, partial_parsed.?.value);
     }
 
-    if (receipt_only) return error.ExtractionReprocessRequired;
+    var previous_child_ranges: []types.DocumentArtifactChildRange = &.{};
+    defer freeDocumentArtifactChildRanges(runtime.alloc, previous_child_ranges);
+    if (existing_manifest) |value| {
+        previous_child_ranges = try documentArtifactChildRangesFromManifestJsonAlloc(runtime.alloc, value);
+    }
+    const to_generation = try std.math.add(u64, from_generation, 1);
 
     // Capture the physical source authority before external work. Relational
     // inputs use logical JSON for inference and packed bytes for the write

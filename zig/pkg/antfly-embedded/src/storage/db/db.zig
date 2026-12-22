@@ -134477,7 +134477,7 @@ test "producer readiness local receipt migration protects unverified extraction 
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
     try db.addIndex(.{ .name = "healthy", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
     const row = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}";
-    try db.batch(.{ .writes = &.{ .{ .key = "verified", .value = row }, .{ .key = "legacy", .value = row } }, .sync_level = .full_index });
+    try db.batch(.{ .writes = &.{ .{ .key = "verified", .value = row }, .{ .key = "legacy", .value = row }, .{ .key = "absent", .value = row }, .{ .key = "empty", .value = row }, .{ .key = "malformed", .value = row } }, .sync_level = .full_index });
     try db.runUntilIdle();
     const readiness = @import("artifact_producer_readiness.zig");
     var plan = try db.core.index_manager.acquireWritePlanSnapshot();
@@ -134487,7 +134487,7 @@ test "producer readiness local receipt migration protects unverified extraction 
     const generation = db.core.index_manager.coverageGenerationForIndex("text").?;
     const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, generation, "produced");
     defer alloc.free(count);
-    for ([_][]const u8{ "verified", "legacy" }) |key| {
+    for ([_][]const u8{ "verified", "legacy", "absent", "empty", "malformed" }) |key| {
         const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, scope, generation, key);
         defer alloc.free(marker);
         const revision = try readiness.localReceiptRevisionKeyAlloc(alloc, marker);
@@ -134505,6 +134505,16 @@ test "producer readiness local receipt migration protects unverified extraction 
     const pos = (std.mem.indexOf(u8, old, prefix) orelse return error.MissingManifestFingerprint) + prefix.len;
     old[pos] = if (old[pos] == 'a') 'b' else 'a';
     try db.core.store.put(key, old);
+    // Simulate restored rows whose source is no longer available, without
+    // adding an ordinary mutation wake that would authorize deletion.
+    for ([_][]const u8{ "absent", "empty" }, [_][]const u8{ "{}", "{\"url\":\"\"}" }) |doc, raw| {
+        const primary = try internal_keys.documentKeyAlloc(alloc, doc);
+        defer alloc.free(primary);
+        try db.core.store.put(primary, raw);
+    }
+    const broken = try internal_keys.artifactNamedPrefixAlloc(alloc, "malformed", "asset", "units");
+    defer alloc.free(broken);
+    try db.core.store.put(broken, "{");
     try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(alloc));
     const id = (try db.indexRepairIdForIndex(alloc, "text")).?;
     _ = try db.advanceIndexRepairIntent(alloc, id, .{});
@@ -134516,8 +134526,15 @@ test "producer readiness local receipt migration protects unverified extraction 
     try std.testing.expectEqualStrings(old, after);
     var issues = try db.listIndexEnrichmentFailures(alloc, "text");
     defer issues.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), issues.issues.len);
-    try std.testing.expectEqualStrings("ExtractionReprocessRequired", issues.issues[0].generation_error);
+    try std.testing.expectEqual(@as(usize, 4), issues.issues.len);
+    for (issues.issues) |issue| try std.testing.expectEqualStrings("ExtractionReprocessRequired", issue.generation_error);
+    for ([_][]const u8{ "absent", "empty", "malformed" }) |doc| {
+        const manifest = try internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", "units");
+        defer alloc.free(manifest);
+        const retained = try db.core.store.get(alloc, manifest);
+        defer alloc.free(retained);
+        try std.testing.expect(retained.len > 0);
+    }
     var healthy = try db.listIndexEnrichmentFailures(alloc, "healthy");
     defer healthy.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), healthy.issues.len);
@@ -134527,7 +134544,7 @@ test "producer readiness local receipt migration protects unverified extraction 
     try std.testing.expect(held.intent.candidate_relative_path == null and held.intent.phase == .detected);
     var search = try db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "silver" } }, .return_mode = .member, .limit = 10 });
     defer search.deinit();
-    try std.testing.expectEqual(@as(usize, 2), search.hits.len);
+    try std.testing.expectEqual(@as(usize, 5), search.hits.len);
     const produced = try db.core.store.get(alloc, count);
     defer alloc.free(produced);
     try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, produced[0..8], .little));
