@@ -9775,6 +9775,10 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("applyOrderedTimestampedMutation", .{ self, request, identity, committed_at_ns, bypass_write_gate });
         if (committed_at_ns <= 0 or request.transaction != null or request.source_producer != .ordinary) return error.InvalidBatchRequest;
         if (request.graph_endpoint_cleanup and !request.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
+        // Replay must skip generated-value preparation, which can contact
+        // external providers even before the apply lock is taken. The locked
+        // receipt check in batchInternal still fences concurrent advances.
+        if (try self.orderedMutationAlreadyApplied(identity)) return;
         try self.batchInternal(request, null, .{
             .validate_range_ownership = false,
             .wait_for_sync_level = false,
@@ -49658,11 +49662,6 @@ pub const DB = struct {
                 )
             else
                 null;
-            if (progressive_queryability == .queryable) {
-                if (persisted_resume) |buf| alloc.free(buf);
-                clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
-                continue;
-            }
             const target_advance_handoff = targetAdvanceMaintenanceDebtPending(
                 self.async_context,
                 entry.config.name,
@@ -49671,6 +49670,21 @@ pub const DB = struct {
                     .generation = projection_checkpoint.generation,
                 },
             );
+            if (progressive_queryability == .queryable) {
+                // A partial serving certificate remains valid while the worker
+                // fills a proven deficit. Recheck the replay fence and current
+                // counters here before admitting any expensive artifact work.
+                const needs_fill = target_advance_handoff and
+                    projection_checkpoint.status == .rebuilding and
+                    applied_sequence >= target_sequence and
+                    (try denseIndexSourceCoverage(self.async_context, entry)) == .complete and
+                    entry.index.stats().active_count < ((try denseTargetCountForDenseEntryContext(self.async_context, entry, .all_sources)) orelse 0);
+                if (!needs_fill) {
+                    if (persisted_resume) |buf| alloc.free(buf);
+                    if (applied_sequence >= target_sequence) clearTargetAdvanceMaintenanceDebt(self.async_context, entry.config.name);
+                    continue;
+                }
+            }
             if (persisted_resume == null and
                 !target_advance_handoff and
                 !generation_repair_pending and
@@ -81803,6 +81817,45 @@ fn clearPendingDenseProjectionFinalization(ctx: *AsyncContext, index_name: []con
     ctx.dense_admission.clearCheckpointLocked(ctx.alloc, index_name);
 }
 
+fn handoffDenseFinalizationDeficit(
+    ctx: *AsyncContext,
+    index_name: []const u8,
+    checkpoint: apply_state.ProjectionCheckpoint,
+    applied_sequence: u64,
+    active_count: u64,
+    expected_count: u64,
+) !void {
+    if (checkpoint.status != .rebuilding or checkpoint.applied_sequence < applied_sequence or active_count >= expected_count) return;
+    try recordTargetAdvanceMaintenanceDebt(ctx, index_name, .{
+        .config_hash = checkpoint.config_hash,
+        .generation = checkpoint.generation,
+    });
+}
+
+test "dense stable tip hands off only a caught up rebuilding deficit" {
+    var apply_mutex: apply_rw_lock_mod.ApplyRwLock = .{};
+    var ctx = AsyncContext{
+        .alloc = std.testing.allocator,
+        .store = undefined,
+        .index_manager = undefined,
+        .apply_mutex = &apply_mutex,
+    };
+    defer ctx.deinit(std.testing.allocator);
+
+    var checkpoint: apply_state.ProjectionCheckpoint = .{ .applied_sequence = 4, .generation = 7, .config_hash = 11 };
+    const identity: TargetAdvanceMaintenanceDebt = .{ .generation = 7, .config_hash = 11 };
+    try handoffDenseFinalizationDeficit(&ctx, "idx", checkpoint, 4, 1, 2);
+    try std.testing.expect(!targetAdvanceMaintenanceDebtPending(&ctx, "idx", identity));
+    checkpoint.status = .rebuilding;
+    try handoffDenseFinalizationDeficit(&ctx, "idx", checkpoint, 5, 1, 2);
+    try handoffDenseFinalizationDeficit(&ctx, "idx", checkpoint, 4, 2, 2);
+    try handoffDenseFinalizationDeficit(&ctx, "idx", checkpoint, 4, 3, 2);
+    try std.testing.expect(!targetAdvanceMaintenanceDebtPending(&ctx, "idx", identity));
+    try handoffDenseFinalizationDeficit(&ctx, "idx", checkpoint, 4, 1, 2);
+    try std.testing.expect(targetAdvanceMaintenanceDebtPending(&ctx, "idx", identity));
+    try std.testing.expect(!targetAdvanceMaintenanceDebtPending(&ctx, "idx", .{ .generation = 8, .config_hash = 11 }));
+}
+
 fn finalizeCoveredDenseProjectionCheckpointClaimed(
     ctx: *AsyncContext,
     index_name: []const u8,
@@ -81825,7 +81878,14 @@ fn finalizeCoveredDenseProjectionCheckpointClaimed(
         .{ index_name, applied_sequence, expected_count },
     );
     const entry = ctx.index_manager.denseIndex(index_name) orelse return false;
-    if (entry.index.stats().active_count != expected_count) return false;
+    const active_count = entry.index.stats().active_count;
+    if (active_count != expected_count) {
+        // Even a fully replayed index may lack a posting. No future producer
+        // event is guaranteed once all documents have terminal outcomes.
+        if (denseIndexIsArtifactBacked(entry) and !entry.external and !entry.managed_direct_field)
+            try handoffDenseFinalizationDeficit(ctx, index_name, checkpoint, applied_sequence, active_count, expected_count);
+        return false;
+    }
 
     std.log.debug(
         "dense projection stable-tip finalization started index={s} sequence={} vectors={}",
@@ -171503,6 +171563,9 @@ test "db ordered artifact inventory chunk reconstruction resumes bounded pages a
                 var value: [8]u8 = undefined;
                 std.mem.writeInt(u64, &value, ordinal, .little);
                 try txn.put(key, &value);
+                const vector = try internal_keys.derivedEmbeddingArtifactKeyAlloc(alloc, key, "dense");
+                defer alloc.free(vector);
+                try txn.put(vector, "excluded from chunk inventory");
                 try expected.append(@intCast(ordinal), &value);
             }
             const other = try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, scope.document, scope.producer, "other", 0);

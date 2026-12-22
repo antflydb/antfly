@@ -512,6 +512,12 @@ def _top_hit(
     return None
 
 
+def _source_id(hit):
+    # Chunk hits have their own artifact IDs. Ranking is checked against
+    # the source document, including for explicit vector queries offline.
+    return hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"]
+
+
 def _semantic_top_hit(
     stateful_api, table_name: str, query: str, index_name: str, expected_id: str
 ) -> dict | None:
@@ -534,7 +540,7 @@ def _semantic_top_hit(
     if not hits:
         return None
     for hit in hits:
-        if hit.get("_id") == expected_id:
+        if _source_id(hit) == expected_id:
             return result
     return None
 
@@ -561,7 +567,7 @@ def _dense_top_hit(
     if not responses:
         return None
     hits = responses[0].get("hits", {}).get("hits", [])
-    return result if any(hit.get("_id") == expected_id for hit in hits) else None
+    return result if any(_source_id(hit) == expected_id for hit in hits) else None
 
 
 def _chunked_doc(
@@ -4576,15 +4582,23 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
     ],
 )
 @e2e_resource("antfly_process")
-@pytest.mark.parametrize("admission", ["resident", "backfill", "immediate"])
-def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend, admission):
+@pytest.mark.parametrize(
+    "admission", ["resident", "backfill", "immediate", "generated", "chunked"]
+)
+def test_encrypted_vector_indexes_cold_restart(
+    request, monkeypatch, backend, admission
+):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"{backend}-vectors") as work:
         monkeypatch.setenv("TMPDIR", str(work))
         # Only rotate keys generated for this disposable cluster.
-        if admission == "backfill":
+        if admission in ("generated", "chunked"):
+            provider = request.getfixturevalue("rate_limited_openai_embedder")
+            provider.allow_all_requests()
+            monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
+        if admission in ("backfill", "generated", "chunked"):
             for role in ("PRIMARY", "DATA", "WAL", "METADATA"):
                 monkeypatch.delenv(
                     f"ANTFLY_{backend.upper()}_{role}_KEYRING", raising=False
@@ -4600,9 +4614,152 @@ def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend, admission):
         )
         try:
             with requests.Session() as session:
-                _exercise_encrypted_vectors(cluster, session, admission)
+                if admission in ("generated", "chunked"):
+                    _exercise_generated_vectors(
+                        cluster, session, provider, chunked=admission == "chunked"
+                    )
+                else:
+                    _exercise_encrypted_vectors(cluster, session, admission)
         finally:
             cluster.stop()
+
+
+def _exercise_generated_vectors(cluster, session, provider, *, chunked):
+    table = f"generated_{time.time_ns()}"
+    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    )
+    assert topology is not None, cluster.debug_logs()
+    (group,) = topology[1]
+    index = {
+        "name": "generated",
+        "type": "embeddings",
+        "field": "content",
+        "dimension": 3,
+        "embedder": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": provider.url,
+        },
+    }
+    if chunked:
+        index["chunker"] = {
+            "provider": "antfly",
+            "model": "fixed-bert-tokenizer",
+            "store_chunks": True,
+            "text": {"target_tokens": 4, "overlap_tokens": 1, "separator": " "},
+        }
+    assert_created_index(
+        _check_response(
+            session.post(
+                f"{cluster.data_api_urls[0]}/tables/{table}/indexes/generated",
+                json=index,
+                timeout=30,
+            )
+        ),
+        "generated",
+        "embeddings",
+    )
+
+    last_status = {}
+
+    def ready(api):
+        response = session.get(f"{api}/tables/{table}/indexes/generated", timeout=5)
+        if response.status_code in (404, 409, 503):
+            return None
+        body = _check_response(response)
+        status = body.get("status") or {}
+        last_status[api] = {
+            name: status.get(name)
+            for name in (
+                "backfill_state",
+                "source_coverage",
+                "publication",
+                "milestones",
+                "query_visibility",
+            )
+        }
+        return ready_index_status(body, until="complete", require_query_fresh=True)
+
+    def check(keys, documents):
+        _assert_group_local_rows(cluster, topology, documents)
+        for api in cluster.data_api_urls:
+            if not wait_until(lambda: ready(api), timeout_s=45):
+                pytest.fail(
+                    f"{api} {provider.stats()} {last_status.get(api)}\n{cluster.debug_logs()}"
+                )
+        _check_vector_probes(
+            cluster,
+            session,
+            table,
+            [
+                ("generated", [1.0, 0.0, 0.0], keys[0]),
+                ("generated", [0.0, 1.0, 0.0], keys[1]),
+            ],
+        )
+        if not chunked:
+            return None
+        observed = {}
+        for api in cluster.data_api_urls:
+            for key in keys:
+                response = session.post(
+                    f"{api}/tables/{table}/documents",
+                    json={
+                        "from": key,
+                        "to": f"{key};",
+                        "inclusive_from": True,
+                        "fields": ["_chunks"],
+                    },
+                    timeout=10,
+                )
+                response.raise_for_status()
+                (row,) = [
+                    json.loads(line)
+                    for line in response.text.splitlines()
+                    if line.strip()
+                ]
+                chunks = row["_chunks"]["generated_chunks"]
+                assert len(chunks) >= 2
+                assert documents[key]["content"].split()[0] in json.dumps(chunks)
+                assert observed.setdefault(key, chunks) == chunks
+        return observed
+
+    def verify(binary, primary, owner, ring):
+        verify_dense_postings(binary, primary, owner, ring, "generated")
+
+    keys = (secrets.token_hex(24), secrets.token_hex(24))
+    markers = _retained_row_markers(dict(enumerate(keys)))
+    for api in cluster.data_api_urls:
+        assert wait_until(lambda: ready(api), timeout_s=45), cluster.debug_logs()
+    previous = None
+    for order in (keys, keys[::-1]):
+        prior_successes = provider.stats()["successful_requests"]
+        provider.allow_all_requests()
+        docs = {
+            key: {
+                "content": (word + " body ") * 5 + word + " tail",
+                "title": secrets.token_hex(24),
+            }
+            for key, word in zip(order, ("alpha", "beta"), strict=True)
+        }
+        for row in docs.values():
+            markers.extend(_retained_row_markers(row))
+        batch = _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=docs, sync_level="write"
+        )
+        assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
+        chunks = check(order, docs)
+        provider.deny_requests()
+        cut = provider.stats()
+        assert cut["successful_requests"] > prior_successes
+        previous = _restart_index_voters(
+            cluster, group, markers, verify, rotate=True, previous=previous
+        )
+        assert check(order, docs) == chunks
+        assert provider.stats() == cut
+        for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
+            assert not contains_marker(log, markers), log
 
 
 def _create_external_index(cluster, session, table, name, settings):
@@ -4650,7 +4807,7 @@ def _check_vector_probes(cluster, session, table, probes):
                 f"unexpected sparse result count or identity ({len(hits)})"
             )
             return False
-        if hits and hits[0]["_id"] == expected:
+        if hits and _source_id(hits[0]) == expected:
             return True
         observations.append("different top hit" if hits else "no hits")
         return False

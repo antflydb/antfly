@@ -49,21 +49,21 @@ pub const Record = struct {
 
 fn decode(raw: []const u8, selected: *const Key, root: u128) !Record {
     if (raw.len < 343 or raw.len > 343 + 2 * checkpoints.max_cursor_bytes + @import("artifact_chunk_scan_position.zig").max_encoded_bytes or
-        !std.mem.eql(u8, raw[0..4], "AVP2") or raw[68] > 1) return error.ArtifactCatalogCorrupt;
+        !std.mem.eql(u8, raw[0..4], "AVP3") or raw[68] > 3) return error.ArtifactCatalogCorrupt;
     var digest: publication.Digest = undefined;
     std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], &digest, .{});
     if (!std.mem.eql(u8, &digest, raw[raw.len - 32 ..])) return error.ArtifactCatalogCorrupt;
     const loaded = try checkpoints.decode(raw[69 .. raw.len - 32]);
     const state = loaded.state;
-    if ((raw[68] == 1 and !state.enumerated) or root == 0 or state.root_incarnation != root or
+    if ((raw[68] & 2 != 0 and state.members == 0) or (raw[68] & 1 != 0 and !state.enumerated) or root == 0 or state.root_incarnation != root or
         !std.mem.eql(u8, selected[0..prefix.len], prefix) or
         !std.mem.eql(u8, selected[prefix.len..][0..24], &state.observation.authority.namespace) or
         std.mem.readInt(u64, selected[prefix.len + 24 ..][0..8], .big) != state.observation.authority.epoch or
         std.mem.readInt(u128, selected[prefix.len + 32 ..][0..16], .big) != root) return error.ArtifactCatalogCorrupt;
     return .{
-        .closed = raw[68] == 1,
+        .closed = raw[68] & 1 != 0,
         .root = root,
-        .progress = .{ .observation = state.observation, .cursor = state.cursor, .scan_cursor = state.scan_cursor, .logical_scan_cursor = state.logical_scan_cursor, .members = state.members, .chain = state.chain, .enumerated = state.enumerated },
+        .progress = .{ .observation = state.observation, .cursor = state.cursor, .scan_cursor = state.scan_cursor, .logical_scan_cursor = state.logical_scan_cursor, .members = state.members, .produced = raw[68] & 2 != 0, .chain = state.chain, .enumerated = state.enumerated },
         .claim = .{ .before = raw[4..36].*, .after = raw[36..68].* },
         .digest = digest,
     };
@@ -90,7 +90,9 @@ pub const Prepared = struct {
     expected: ?publication.Digest,
     record: Record,
     document: []u8,
+    coverage: ?StreamCoverage = null,
     pub fn deinit(self: *Prepared) void {
+        if (self.coverage) |*credit| credit.arena.deinit();
         self.alloc.free(self.encoded);
         self.alloc.free(self.document);
         self.* = undefined;
@@ -726,8 +728,69 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     }
     var request = selected orelse return error.ArtifactCatalogDrift;
     request.doc_key = page.document_key;
-    return (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse error.EnrichmentSourceChanged;
+    var prepared = (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse return error.EnrichmentSourceChanged;
+    errdefer prepared.deinit();
+    if (prepared.record.closed) prepared.coverage = try StreamCoverage.prepareFor(alloc, txn, request, plan, &prepared);
+    return prepared;
 }
+
+// Only the receiver derives source outcomes from its verified streams.
+// Index coverage leaves the document's other obligations intact.
+const StreamCoverage = struct {
+    arena: std.heap.ArenaAllocator,
+    observation: Observation,
+    source: publication.Source,
+    transitions: []const publication.Coverage,
+
+    fn consumes(request: Request, index: []const u8) bool {
+        if (request.consumer_indexes.len == 0) return std.mem.eql(u8, request.index_name, index);
+        for (request.consumer_indexes) |name| if (std.mem.eql(u8, name, index)) return true;
+        return false;
+    }
+
+    fn prepareFor(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *const Plan, page: *const Prepared) !StreamCoverage {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const owned = arena.allocator();
+        var observation = page.record.progress.observation;
+        const namespace = observation.authority.namespace;
+        const source = publication.capturePrimarySource(owned, txn, namespace, page.document) catch |err| switch (err) {
+            error.EnrichmentSourceChanged => try publication.capturePrimaryTombstoneSource(owned, txn, namespace, page.document),
+            else => return err,
+        };
+        var transitions: std.ArrayList(publication.Coverage) = .empty;
+        const fallback = [_][]const u8{request.index_name};
+        const consumers: []const []const u8 = if (request.consumer_indexes.len == 0) &fallback else request.consumer_indexes;
+        consumer: for (consumers) |index| {
+            var produced = page.record.progress.produced;
+            // Every contributing stream must be current at this cut.
+            // A missing or stale sibling will drive its own census later.
+            for (plan.generated_templates) |candidate| {
+                if (candidate.kind != request.kind or !consumes(candidate, index)) continue;
+                if (candidate.input_kind != .materialized_chunks) continue :consumer;
+                var sibling = candidate;
+                sibling.doc_key = page.document;
+                const selected = try key(observation.authority, page.record.root, sibling, plan);
+                if (std.mem.eql(u8, &selected, &page.selected)) continue;
+                const record = (try load(txn, page.record.root, sibling, plan)) orelse continue :consumer;
+                if (!record.closed) continue :consumer;
+                record.progress.observation.requireCurrent(txn, page.document) catch |err| switch (err) {
+                    error.EnrichmentSourceChanged => continue :consumer,
+                    else => return err,
+                };
+                try observation.merge(record.progress.observation);
+                produced = produced or record.progress.produced;
+            }
+            try transitions.append(owned, .{
+                .index_name = try owned.dupe(u8, index),
+                .generation = plan.coverageGeneration(index) orelse return error.ArtifactCatalogDrift,
+                .document_key = page.document,
+                .outcome = if (produced) .produced else .skipped,
+            });
+        }
+        return .{ .arena = arena, .observation = observation, .source = source, .transitions = transitions.items };
+    }
+};
 
 pub fn commandFor(prepared: *const Prepared, request: Request, plan: *const Plan, limits: census.Limits) !publication.Command {
     try limits.validate();
@@ -799,6 +862,7 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Requ
 }
 
 fn encodeAlloc(alloc: std.mem.Allocator, root: u128, progress: census.Progress, claim: census.Claim, closed: bool) ![]u8 {
+    try progress.validate();
     if (closed and !progress.enumerated) return error.InvalidBatchRequest;
     const state: checkpoints.State = .{
         .root_incarnation = root,
@@ -813,10 +877,10 @@ fn encodeAlloc(alloc: std.mem.Allocator, root: u128, progress: census.Progress, 
     const encoded_state = try state.encodeAlloc(alloc);
     defer alloc.free(encoded_state);
     const raw = try alloc.alloc(u8, 101 + encoded_state.len);
-    @memcpy(raw[0..4], "AVP2");
+    @memcpy(raw[0..4], "AVP3");
     @memcpy(raw[4..36], &claim.before);
     @memcpy(raw[36..68], &claim.after);
-    raw[68] = @intFromBool(closed);
+    raw[68] = @as(u8, @intFromBool(closed)) | (@as(u8, @intFromBool(progress.produced)) << 1);
     @memcpy(raw[69 .. raw.len - 32], encoded_state);
     std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
     return raw;
@@ -841,6 +905,10 @@ pub fn stage(txn: anytype, root: u128, prepared: *const Prepared) !bool {
         if (std.mem.eql(u8, &previous.digest, &prepared.record.digest)) return false;
         if (prepared.expected == null or !std.mem.eql(u8, &previous.digest, &prepared.expected.?)) return error.EnrichmentSourceChanged;
     } else if (prepared.expected != null) return error.EnrichmentSourceChanged;
+    if (prepared.coverage) |credit| {
+        try credit.observation.requireCurrent(txn, prepared.document);
+        try publication.stageCoverageForSources(prepared.alloc, txn, credit.observation.authority, &.{credit.source}, &.{}, credit.transitions);
+    }
     try txn.put(&prepared.selected, prepared.encoded);
     return true;
 }
@@ -887,6 +955,14 @@ test "ordered artifact inventory verified census records authenticate root ident
             const closed = try encodeAlloc(alloc, 17, closed_progress, claim, true);
             defer alloc.free(closed);
             try std.testing.expect((try decode(closed, &identity, 17)).closed);
+            var vector = closed_progress;
+            vector.produced = true;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeAlloc(alloc, 17, vector, claim, true));
+            vector.cursor = "chunk";
+            vector.members = 1;
+            const produced = try encodeAlloc(alloc, 17, vector, claim, true);
+            defer alloc.free(produced);
+            try std.testing.expectEqualDeep(vector, (try decode(produced, &identity, 17)).progress);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ selected, observation });

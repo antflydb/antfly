@@ -34,11 +34,12 @@ pub const Progress = struct {
     scan_cursor: []const u8 = "",
     logical_scan_cursor: []const u8 = "",
     members: u64 = 0,
+    produced: bool = false,
     chain: publication.Digest = @splat(0),
     enumerated: bool = false,
 
     pub fn validate(self: Progress) !void {
-        if ((self.members == 0) != (self.cursor.len == 0) or
+        if ((self.produced and self.members == 0) or (self.members == 0) != (self.cursor.len == 0) or
             (self.members == 0 and !std.mem.allEqual(u8, &self.chain, 0)) or
             self.cursor.len > checkpoints.max_cursor_bytes or self.scan_cursor.len > checkpoints.max_cursor_bytes or
             (self.enumerated and (self.scan_cursor.len != 0 or self.logical_scan_cursor.len != 0))) return error.InvalidBatchRequest;
@@ -57,7 +58,7 @@ pub const Progress = struct {
     }
     pub fn digest(self: Progress) !publication.Digest {
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly:verified-stream-census:v1:");
+        hash.update("antfly:verified-stream-census:v2:");
         hash.update(&self.observation.authority.namespace);
         number(&hash, self.observation.authority.epoch);
         hash.update(&self.observation.authority.catalog_digest);
@@ -74,7 +75,7 @@ pub const Progress = struct {
         }
         number(&hash, self.members);
         hash.update(&self.chain);
-        hash.update(&.{@intFromBool(self.enumerated)});
+        hash.update(&.{ @intFromBool(self.enumerated), @intFromBool(self.produced) });
         var result: publication.Digest = undefined;
         hash.final(&result);
         return result;
@@ -190,6 +191,13 @@ pub fn scan(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *con
             };
             defer accepted.deinit();
             try result.observation.observeProof(request.doc_key, accepted.owned.proof);
+            // An accepted deletion is a visited member without an output.
+            for (accepted.owned.proof.effects) |effect| {
+                if (effect.family == .derived_vector and effect.value_digest != null) {
+                    result.produced = true;
+                    break;
+                }
+            }
             try result.append(try owned.dupe(u8, key), accepted.owned.proof.publication_digest);
             result.logical_scan_cursor = try cursor.checkpointLogicalAlloc(owned);
             if (budget.exhausted()) break;
@@ -229,6 +237,9 @@ test "ordered artifact inventory census claims bind causal epochs and framed pro
     try progress.append("scope\x00", @splat(4));
     try progress.validate();
     const one = try progress.digest();
+    progress.produced = true;
+    try std.testing.expect(!std.mem.eql(u8, &one, &try progress.digest()));
+    progress.produced = false;
     progress.enumerated = true;
     try std.testing.expect(!std.mem.eql(u8, &one, &try progress.digest()));
     try std.testing.expectError(error.InvalidBatchRequest, progress.append("tail", @splat(5)));

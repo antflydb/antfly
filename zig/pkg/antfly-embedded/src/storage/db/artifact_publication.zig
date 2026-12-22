@@ -1901,13 +1901,16 @@ pub fn prepareBaseVectors(alloc: std.mem.Allocator, command: Command, catalogs: 
 /// an admission/baseline responsibility: apply never starts a legacy full
 /// scan, nor fabricates a zero counter over possibly existing markers.
 pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, coverage: []const Coverage) !void {
+    return stageCoverageForSources(alloc, txn, @import("artifact_coverage_epoch.zig").forCommand(command), command.sources, command.mutations, coverage);
+}
+
+pub fn stageCoverageForSources(alloc: std.mem.Allocator, txn: anytype, scope: Authority, sources: []const Source, mutations: []const Mutation, coverage: []const Coverage) !void {
     const epoch = @import("artifact_coverage_epoch.zig");
-    const scope = epoch.forCommand(command);
     const outcomes = [_][]const u8{ "produced", "skipped", "terminal_failed" };
     for (coverage) |item| {
         var produced = false;
         for (item.artifact_keys) |key| {
-            const present = for (command.mutations) |effect| {
+            const present = for (mutations) |effect| {
                 if (std.mem.eql(u8, effect.key, key)) break effect.value != null;
             } else try @import("artifact_producer_provenance.zig").currentArtifactProduced(alloc, txn, key);
             if (present) {
@@ -1918,7 +1921,7 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
         for (item.artifact_names) |name| {
             const key = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, item.document_key, name);
             defer alloc.free(key);
-            const present = for (command.mutations) |effect| {
+            const present = for (mutations) |effect| {
                 if (std.mem.eql(u8, effect.key, key)) break effect.value != null;
             } else blk: {
                 _ = txn.get(key) catch |err| switch (err) {
@@ -1932,7 +1935,7 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
                 break;
             }
         }
-        const target: ?usize = if (tombstonedSource(command.sources, item.document_key)) null else if (item.outcome) |outcome| switch (outcome) {
+        const target: ?usize = if (tombstonedSource(sources, item.document_key)) null else if (item.outcome) |outcome| switch (outcome) {
             .produced => 0,
             .skipped => 1,
             .terminal_failed => 2,

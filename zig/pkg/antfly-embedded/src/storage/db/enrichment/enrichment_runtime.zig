@@ -4341,8 +4341,8 @@ const ScopedReplay = struct {
                 }
                 return err;
             };
-            for (self.retry_events.items) |event| std.log.info("extraction reprocess deferred doc_key={s} artifact={s} accepted_sequence={d} retry_at_ms={d} stage={s} error={s}", .{
-                event.document.slice(),                                        event.artifact.slice(), event.sequence, event.observation.retry_at_ms, @tagName(event.observation.stage orelse .enrichment),
+            for (self.retry_events.items) |event| std.log.info("extraction reprocess deferred doc_key_bytes={d} artifact={s} accepted_sequence={d} retry_at_ms={d} stage={s} error={s}", .{
+                event.document.slice().len,                                    event.artifact.slice(), event.sequence, event.observation.retry_at_ms, @tagName(event.observation.stage orelse .enrichment),
                 if (event.observation.error_code) |code| code.slice() else "",
             });
             clearReprocessRetryEvents(runtime.alloc, &self.retry_events);
@@ -12196,7 +12196,7 @@ fn recordIsolatedRequestErrorNamed(runtime: *EnrichmentRuntime, window: ?*Genera
 }
 
 fn recordIsolatedRequestErrorGuarded(runtime: *EnrichmentRuntime, window: ?*GeneratedReplayWindow, request: enrichment_types.GeneratedEnrichmentRequest, error_name: []const u8, attempt_number: u64, proof: ?MediaFailureProof) !void {
-    std.log.warn("enrichment request failed index={s} artifact={s} doc_key={s} doc_key_bytes={d}: {s}", .{ request.index_name, requestEmbeddingName(request), request.doc_key[0..@min(request.doc_key.len, 256)], request.doc_key.len, error_name });
+    std.log.warn("enrichment request failed index={s} artifact={s} doc_key_bytes={d}: {s}", .{ request.index_name, requestEmbeddingName(request), request.doc_key.len, error_name });
     const owned_indexes = if (runtime.coverage_apply_mutex != null)
         try affectedIndexesForRequestAlloc(runtime, request)
     else
@@ -22882,8 +22882,8 @@ fn processDocumentExtractionAsset(
     // change triggered zero of these, the same way skip_by_hash_count
     // confirms the skip path did fire, without adding a new stats field to
     // the table status aggregation pipeline for a one-off verification.
-    std.log.info("document extraction fetching source: doc_key={s} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d}", .{
-        request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence,
+    std.log.info("document extraction fetching source: doc_key_bytes={d} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d}", .{
+        request.doc_key.len, artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence,
     });
     var resource_tracker = RuntimeDocumentExtractionResourceTracker.init(runtime);
     defer resource_tracker.deinit();
@@ -23665,8 +23665,8 @@ fn processDocumentExtractionAsset(
     };
     publication_result catch |err| {
         if (reprocess.sequence != 0)
-            std.log.warn("extraction reprocess publication interrupted doc_key={s} artifact={s} accepted_sequence={d} replay_sequence={d} error={s}", .{
-                request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, reprocess.sequence, request.sequence, @errorName(err),
+            std.log.warn("extraction reprocess publication interrupted doc_key_bytes={d} artifact={s} accepted_sequence={d} replay_sequence={d} error={s}", .{
+                request.doc_key.len, artifact_name, reprocess.sequence, request.sequence, @errorName(err),
             });
         return err;
     };
@@ -33849,6 +33849,7 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
         break :capture selected;
     };
     defer input.deinit();
+    input.token.work_token = try acquireChunkWork(runtime);
     var desired: []chunker_mod.Chunk = &.{};
     defer chunker_mod.freeChunks(alloc, desired);
     var identity = (try @import("../artifact_ids.zig").decodeArtifactRefAlloc(alloc, unit_key)) orelse return error.InvalidDocumentExtractionManifest;
@@ -36860,11 +36861,14 @@ fn driveOrderedChunkVectorCensus(runtime: *EnrichmentRuntime, alloc: Allocator, 
     }
     // Release the pinned read, immutable plan and ownership/apply fence before
     // touching the dispatcher. Queue refusal leaves durable progress unchanged.
-    const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    var dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    dispatcher.work_token = try dispatcher.acquireWork();
     if (flight) |witness|
         try runtime.publication_flights.submit(runtime, dispatcher, witness, encoded.?, null)
-    else
-        try dispatcher.submit(namespace, encoded.?);
+    else if (dispatcher.work_token != null) {
+        var receipt = try dispatcher.submitTracked(namespace, encoded.?);
+        receipt.release();
+    } else try dispatcher.submit(namespace, encoded.?);
     publication.dispatched();
     return .pending;
 }
@@ -37712,6 +37716,12 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
             // resume from member OR ignored-tail progress without holding an
             // LSM snapshot or monopolizing the replay worker for a full scan.
             if (!exhausted) return error.ArtifactPublicationPending;
+        }
+        // The pinned read is closed. Bind the assignment once per page
+        // before executing providers or handing inputs to the shared batch.
+        if (items.items.len != 0) {
+            const work = try acquireChunkWork(runtime);
+            for (items.items) |*item| item.input.token.work_token = work;
         }
         if (runtime.artifact_store) |store| {
             var payload_read: ?docstore_mod.DocStore.Txn = null;
@@ -40409,6 +40419,13 @@ const PdfEmbeddingWindowPrefetch = struct {
 
 /// Returns false only for the legacy authority. Ordered producers never fall
 /// back to owner-local artifact writes when inventory or admission is pending.
+// Acquire after releasing storage and apply leases, only when publishing
+// new work. Followers can still consume accepted receipts without ownership.
+fn acquireChunkWork(runtime: *EnrichmentRuntime) !?ordered_publication.WorkToken {
+    const dispatcher = runtime.artifact_publication_dispatcher orelse return null;
+    return dispatcher.acquireWork();
+}
+
 fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, cache: *std.ArrayListUnmanaged(WorkerChunkCacheEntry), prepared_sources: ?*PreparedDocumentSourceCache) !bool {
     if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const inventory = @import("../artifact_chunk_manifest.zig");
@@ -40484,6 +40501,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         try pruneOrderedChunkGenerations(runtime, &captured.token, captured.manifest_key);
         return true;
     }
+    captured.token.work_token = try acquireChunkWork(runtime);
     // Provider calls hold no storage snapshot or apply lock. Reusing a cached
     // chunk result still requires the exact logical primary sampled above.
     const source = try getOrCreateRequestChunksWithProbe(runtime, request, cache, null, prepared_sources);
@@ -40551,6 +40569,7 @@ fn pruneOrderedChunkGenerations(runtime: *EnrichmentRuntime, token: *@import("..
     defer page.deinit();
     for (page.states) |state| {
         if (page.selected) |selected| if (std.mem.eql(u8, &selected, &state.spec.id())) continue;
+        token.work_token = try acquireChunkWork(runtime);
         var command = try token.command(&.{});
         command.mode = .prune_chunks;
         command.chunk_generation = .{ .spec = state.spec.encode(), .retired_through = state.retired_through };
@@ -40677,7 +40696,8 @@ fn driveOrderedChunkInventoryScoped(runtime: *EnrichmentRuntime, request: enrich
     if (prepared) |publication| {
         defer alloc.free(publication.bytes);
         defer alloc.free(publication.manifest);
-        const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+        var dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+        dispatcher.work_token = try dispatcher.acquireWork();
         runtime.publication_flights.submit(runtime, dispatcher, publication.flight, publication.bytes, if (budget) |*tracked| tracked else null) catch |err|
             return if (err == error.PublicationEncoderAdmissionDenied) publicationAdmissionOutcome(runtime, owner) else err;
     }
@@ -51053,6 +51073,16 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return @splat(self.generation);
         }
+        fn acquire(_: *anyopaque, token: *ordered_publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
+            token.* = @splat(17);
+            return .ok;
+        }
+        fn enqueueOwned(ptr: *anyopaque, namespace: *const ordered_publication.Namespace, bytes: [*]const u8, len: usize, token: *const ordered_publication.WorkToken, receipt: *ordered_publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
+            if (!std.mem.allEqual(u8, token, 17)) return @import("kernel_error_identity").statusFromError(error.NotLeader);
+            enqueue(ptr, namespace.*, bytes[0..len]) catch |err| return @import("kernel_error_identity").statusFromError(err);
+            receipt.* = .{};
+            return .ok;
+        }
         fn enqueue(ptr: *anyopaque, _: ordered_publication.Namespace, bytes: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const copy = try self.alloc.dupe(u8, bytes);
@@ -51149,7 +51179,12 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
         .table_storage = .{ .dense_embeddings = if (vector_store) .vector_store else .primary_lsm },
         .start_index_workers = false,
         .start_optional_runtimes = false,
-        .artifact_publication_dispatcher = .{ .ptr = &harness, .enqueue = Harness.enqueue },
+        // The batched case must carry ownership through both chunk creation
+        // and deferred vector submission. No unowned fallback is available.
+        .artifact_publication_dispatcher = if (batching == .items)
+            .{ .ptr = &harness, .acquire_work_status = Harness.acquire, .enqueue_owned_status = Harness.enqueueOwned }
+        else
+            .{ .ptr = &harness, .enqueue = Harness.enqueue },
     });
     defer db.close();
     try db.setSchemaJson(alloc, if (batching == .relational_retry)
@@ -52730,6 +52765,14 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     defer queued.deinit();
                     try std.testing.expectEqualDeep(try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 }), queued.command);
                 }
+                const command_page = try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 });
+                var receiver = blk: {
+                    var snapshot = try db.core.store.beginReadTxn();
+                    defer snapshot.abort();
+                    break :blk try stream_progress.prepareCommand(alloc, &snapshot, db.root_incarnation, command_page, plan.plan());
+                };
+                defer receiver.deinit();
+                try std.testing.expectEqual(receiver.record.closed, receiver.coverage != null);
                 var competing: ?stream_progress.Prepared = null;
                 defer if (competing) |*value| value.deinit();
                 if (pass == 0 and committed_pages == 0) {
@@ -52743,16 +52786,16 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                 {
                     var writer = try db.core.store.beginWriteTxn();
                     defer writer.abort();
-                    try std.testing.expectError(error.DurableRootIncarnationUnavailable, stream_progress.stage(&writer, 0, &prepared));
-                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &prepared));
+                    try std.testing.expectError(error.DurableRootIncarnationUnavailable, stream_progress.stage(&writer, 0, &receiver));
+                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &receiver));
                 }
                 const replay = db.core.store.lastReplaySequence(0);
                 {
                     var writer = try db.core.store.beginWriteTxn();
                     errdefer writer.abort();
                     const pending = (try @import("../artifact_producer_obligations.zig").load(&writer)).?.pending_documents;
-                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &prepared));
-                    try std.testing.expect(!try stream_progress.stage(&writer, db.root_incarnation, &prepared));
+                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &receiver));
+                    try std.testing.expect(!try stream_progress.stage(&writer, db.root_incarnation, &receiver));
                     if (competing) |*value| try std.testing.expectError(error.EnrichmentSourceChanged, stream_progress.stage(&writer, db.root_incarnation, value));
                     try std.testing.expectEqual(pending, (try @import("../artifact_producer_obligations.zig").load(&writer)).?.pending_documents);
                     try writer.commit();
@@ -52764,6 +52807,18 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     const stored = (try stream_progress.load(&snapshot, db.root_incarnation, vector_request, plan.plan())).?;
                     try std.testing.expectEqualDeep(prepared.record.claim, stored.claim);
                     try std.testing.expectEqual(stored.progress.enumerated, stored.closed);
+                    if (stored.closed) {
+                        try std.testing.expectEqual(pass == 0, stored.progress.produced);
+                        const epoch = @import("../artifact_coverage_epoch.zig");
+                        const marker = try epoch.marker(alloc, stored.progress.observation.authority, "sparse", command_page.producer_generation, "doc");
+                        defer alloc.free(marker);
+                        try std.testing.expectEqualStrings(if (pass == 0) "produced" else "skipped", try snapshot.get(marker));
+                        for ([_][]const u8{ "produced", "skipped", "terminal_failed" }, 0..) |name, ordinal| {
+                            const counter = try epoch.counter(alloc, stored.progress.observation.authority, "sparse", command_page.producer_generation, name);
+                            defer alloc.free(counter);
+                            try std.testing.expectEqual(@as(u64, @intFromBool(ordinal == pass)), try internal_keys.decodeDerivedCoverageOutcomeCount(try snapshot.get(counter)));
+                        }
+                    }
                     if (!stored.progress.enumerated) try std.testing.expectError(error.ArtifactPublicationPending, stream_progress.prepareClosure(alloc, &snapshot, db.root_incarnation, vector_request, plan.plan()));
                     // Lost-reply duplicate reuses only the receiver's verified
                     // record, not the requester's private scan checkpoint.

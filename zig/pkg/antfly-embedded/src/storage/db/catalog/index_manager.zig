@@ -17659,7 +17659,7 @@ pub const IndexManager = struct {
 
             if (try parseDenseGeneratorConfig(alloc, entry.config.config_json)) |generator| {
                 defer generator.deinit(alloc);
-                const input_kind = embeddingInputKind(self, generator);
+                const input_kind = try plannedEmbeddingInputKind(alloc, self, generator, entry.leann_transient);
                 const chunk_cfg = resolveChunkGenerator(self, generator);
                 const embedding_name = entry.embedding_name orelse entry.config.name;
                 const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
@@ -17769,7 +17769,7 @@ pub const IndexManager = struct {
             if (try parseSparseGeneratorConfig(alloc, entry.config.config_json)) |generator| {
                 defer generator.deinit(alloc);
                 const chunk_cfg = resolveChunkGenerator(self, generator);
-                const input_kind = embeddingInputKind(self, generator);
+                const input_kind = try plannedEmbeddingInputKind(alloc, self, generator, false);
                 const embedding_name = if (chunk_cfg.embedding_name) |name| name else entry.config.name;
                 const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
                 if (generatorHasChunking(chunk_cfg) and !hasGeneratedChunkRequest(requests.items, doc_key, chunk_cfg.source_field, chunk_cfg.source_template, chunk_cfg.artifact_name)) {
@@ -41190,8 +41190,43 @@ fn embeddingInputKind(self: *const IndexManager, generator: GeneratorConfig) enr
     return .document;
 }
 
+/// A stored text chunk is a durable producer output even when its source
+/// is a document field. Bind the worker and ordered completion plan to
+/// that stream. Transient LEANN recovery re-chunks the document itself.
+fn plannedEmbeddingInputKind(alloc: Allocator, self: *const IndexManager, generator: GeneratorConfig, transient: bool) !enrichment_types.EmbeddingInputKind {
+    const kind = embeddingInputKind(self, generator);
+    if (kind != .inline_chunks or transient or generator.embedding_input != .text or generator.artifact_name.len == 0) return kind;
+    const chunk = self.getEnrichment(.chunk, generator.artifact_name) orelse return kind;
+    if (chunk.chunker_json.len != 0 and try chunking_types.parseStoreChunksFromSlice(alloc, chunk.chunker_json)) return .materialized_chunks;
+    return kind;
+}
+
 fn embeddingInputKindForChunkEnrichment(cfg: *const enrichment_catalog.EnrichmentConfig) enrichment_types.EmbeddingInputKind {
     return if (cfg.source_artifact_name.len > 0) .materialized_chunks else .inline_chunks;
+}
+
+test "stored text chunk plans bind the producer stream and preserve transient rechunking" {
+    const alloc = std.testing.allocator;
+    var manager = try IndexManager.init(alloc, ".");
+    defer manager.deinit();
+    for ([_]bool{ true, false }) |stored| {
+        const name: []const u8 = if (stored) "stored" else "inline";
+        const config: []const u8 = if (stored)
+            \\{"provider":"antfly","model":"fixed-bert-tokenizer","store_chunks":true,"text":{"target_tokens":128}}
+        else
+            \\{"provider":"antfly","model":"fixed-bert-tokenizer","store_chunks":false,"text":{"target_tokens":128}}
+        ;
+        try std.testing.expect(try manager.ensureChunkEnrichment(.{
+            .name = name,
+            .kind = .chunk,
+            .source_field = "body",
+            .chunker_json = config,
+        }));
+        const generator: GeneratorConfig = .{ .source_field = @constCast("body"), .artifact_name = @constCast(name) };
+        const expected: enrichment_types.EmbeddingInputKind = if (stored) .materialized_chunks else .inline_chunks;
+        try std.testing.expectEqual(expected, try plannedEmbeddingInputKind(alloc, &manager, generator, false));
+        try std.testing.expectEqual(enrichment_types.EmbeddingInputKind.inline_chunks, try plannedEmbeddingInputKind(alloc, &manager, generator, true));
+    }
 }
 
 test "embedding input kind is explicit at the catalog boundary" {
