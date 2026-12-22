@@ -8209,3 +8209,56 @@ cgroup device's major and minor numbers separated by a colon and run
 `refill`. The fixture verifies identical scores, order and scan charges
 after evicting its own synced file. Planned read calls and device reads
 are separate measurements.
+
+### Dense filter mappings on a pinned snapshot
+
+The detached query obtains vector IDs from the primary transaction it
+captured with its search generation. It cannot substitute an ordinal
+mapping published after capture. Each storage permit covers up to 256
+ordinals. `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=1` allows a cursor
+on a full, strictly increasing batch spanning at most 512 ordinal
+positions. The lookup copies only requested values before moving the
+cursor. Missing mappings still trigger the ordinary primary lookup.
+Invalid selected values still fail validation. Partial, duplicate and
+more scattered batches keep the existing point lookups.
+
+Run the focused comparison from `zig/`.
+
+```sh
+ANTFLY_BENCH_ORDINAL_RANGE=1 zig build antfly-cold-split-test -- \
+  --test-filter "dense bulk-ingest populates primary ordinal"
+```
+
+The `snapshot_ordinal_range` rows force both strategies, including
+densities excluded by the selector. Each trial reads 32,768 mappings in
+batches of 256 from one document read transaction. At stride two it
+visits the odd ordinals followed by the even ones. Every stride covers
+all residue classes. Each mapping is checked against the same expected
+ID. The following local Debug medians in milliseconds use three samples
+per method during concurrent compilation.
+
+| Stride | Point | Cursor |
+| ---: | ---: | ---: |
+| 1 | 328 | 74 |
+| 2 | 321 | 141 |
+| 4 | 324 | 286 |
+| 8 | 323 | 560 |
+
+The shared passage loader interleaves tenant and public copies. A
+consecutive-only test can overstate the benefit. This fixture measures
+mapping cost in isolation. It does not establish the distribution of
+authorized ordinals, physical I/O, or HTTP latency on the retained corpus.
+The selector remains off by default. Keep it off during the separate
+posting refill and memory reclamation trial.
+
+A second local check ran both PR trees under heavier concurrent
+compilation. The following medians use the same method. At stride four
+the direction changed across runs. These measurements motivate the
+two-position cap for controlled testing. They do not compare branches.
+
+| Stride | Main point (ms) | Main cursor (ms) | v0.3.x point (ms) | v0.3.x cursor (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 928 | 162 | 1,107 | 254 |
+| 2 | 906 | 452 | 1,327 | 867 |
+| 4 | 848 | 640 | 1,542 | 1,801 |
+| 8 | 1,042 | 1,705 | 881 | 1,676 |
