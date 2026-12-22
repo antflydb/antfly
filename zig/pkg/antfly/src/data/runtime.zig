@@ -14942,8 +14942,8 @@ pub const DataServer = struct {
             .enqueue_fn = enqueueArtifactPublication,
             .enqueue_tracked_fn = enqueueTrackedArtifactPublication,
             .applied_fn = artifactPublicationApplied,
-            .acquire_work_fn = if (self.quepaxa_shards != null) acquireArtifactWork else null,
-            .enqueue_owned_fn = if (self.quepaxa_shards != null) enqueueOwnedArtifactPublication else null,
+            .acquire_work_fn = acquireArtifactWork,
+            .enqueue_owned_fn = enqueueOwnedArtifactPublication,
         };
     }
 
@@ -14959,9 +14959,16 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        const host = self.quepaxa_shards orelse return null;
-        const mounted = switch (host.route(group_id)) {
-            .raft => return null,
+        const route = if (self.quepaxa_shards) |host| host.route(group_id) else .raft;
+        const mounted = switch (route) {
+            .raft => {
+                // A learner replaying a source row can be behind the already
+                // committed embedding receipt. Observe that receipt locally
+                // instead of dispatching inference on every replica. Check
+                // leadership again at enqueue after the provider returns.
+                try self.requireRaftArtifactLeader(group_id);
+                return null;
+            },
             .unavailable => return error.NotLeader,
             .mounted => |value| value,
         };
@@ -15249,6 +15256,12 @@ pub const DataServer = struct {
         try enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, token);
     }
 
+    fn requireRaftArtifactLeader(self: *DataServer, group_id: u64) !void {
+        if (self.group_leadership_source) |leadership| {
+            if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
+        }
+    }
+
     fn enqueueArtifactPublicationObserved(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: ?*artifact_publication_dispatch.Receipt, authored_work: ?@import("quepaxa_table.zig").WorkToken) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
@@ -15261,9 +15274,7 @@ pub const DataServer = struct {
         switch (route) {
             .raft => {
                 if (authored_work != null) return error.NotLeader;
-                if (self.group_leadership_source) |leadership| {
-                    if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
-                }
+                try self.requireRaftArtifactLeader(group_id);
             },
             .unavailable => return error.NotLeader,
             .mounted => {},

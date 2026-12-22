@@ -4624,14 +4624,7 @@ def test_encrypted_vector_indexes_cold_restart(
             cluster.stop()
 
 
-def _exercise_generated_vectors(cluster, session, provider, *, chunked):
-    table = f"generated_{time.time_ns()}"
-    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
-    topology = wait_until(
-        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
-    )
-    assert topology is not None, cluster.debug_logs()
-    (group,) = topology[1]
+def _create_generated_index(session, api, table, provider, *, chunked):
     index = {
         "name": "generated",
         "type": "embeddings",
@@ -4653,7 +4646,7 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
     assert_created_index(
         _check_response(
             session.post(
-                f"{cluster.data_api_urls[0]}/tables/{table}/indexes/generated",
+                f"{api}/tables/{table}/indexes/generated",
                 json=index,
                 timeout=30,
             )
@@ -4662,6 +4655,43 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
         "embeddings",
     )
 
+
+def _generated_chunks(session, apis, table, keys, documents):
+    observed = {}
+    for api in apis:
+        for key in keys:
+            response = session.post(
+                f"{api}/tables/{table}/documents",
+                json={
+                    "from": key,
+                    "to": f"{key};",
+                    "inclusive_from": True,
+                    "fields": ["_chunks"],
+                },
+                timeout=10,
+            )
+            response.raise_for_status()
+            (row,) = [
+                json.loads(line) for line in response.text.splitlines() if line.strip()
+            ]
+            chunks = row["_chunks"]["generated_chunks"]
+            assert len(chunks) >= 2
+            assert documents[key]["content"].split()[0] in json.dumps(chunks)
+            assert observed.setdefault(key, chunks) == chunks
+    return observed
+
+
+def _exercise_generated_vectors(cluster, session, provider, *, chunked):
+    table = f"generated_{time.time_ns()}"
+    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    )
+    assert topology is not None, cluster.debug_logs()
+    (group,) = topology[1]
+    _create_generated_index(
+        session, cluster.data_api_urls[0], table, provider, chunked=chunked
+    )
     last_status = {}
 
     def ready(api):
@@ -4716,30 +4746,7 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
         )
         if not chunked:
             return None
-        observed = {}
-        for api in cluster.data_api_urls:
-            for key in keys:
-                response = session.post(
-                    f"{api}/tables/{table}/documents",
-                    json={
-                        "from": key,
-                        "to": f"{key};",
-                        "inclusive_from": True,
-                        "fields": ["_chunks"],
-                    },
-                    timeout=10,
-                )
-                response.raise_for_status()
-                (row,) = [
-                    json.loads(line)
-                    for line in response.text.splitlines()
-                    if line.strip()
-                ]
-                chunks = row["_chunks"]["generated_chunks"]
-                assert len(chunks) >= 2
-                assert documents[key]["content"].split()[0] in json.dumps(chunks)
-                assert observed.setdefault(key, chunks) == chunks
-        return observed
+        return _generated_chunks(session, cluster.data_api_urls, table, keys, documents)
 
     def verify(binary, primary, owner, ring):
         verify_dense_postings(binary, primary, owner, ring, "generated")
@@ -4801,7 +4808,7 @@ def _create_external_index(cluster, session, table, name, settings):
     )
 
 
-def _check_vector_probes(cluster, session, table, probes):
+def _check_vector_probes(cluster, session, table, probes, *, apis=None):
     def matches(api, name, vector, expected, observations):
         try:
             response = session.post(
@@ -4832,7 +4839,9 @@ def _check_vector_probes(cluster, session, table, probes):
         observations.append("different top hit" if hits else "no hits")
         return False
 
-    for api in cluster.data_api_urls:
+    if apis is None:
+        apis = cluster.data_api_urls
+    for api in apis:
         for name, vector, expected in probes:
             observations = []
             if not wait_until(
@@ -5942,6 +5951,185 @@ def _rotate_transfer_ring(work, transfer):
 @pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
 @pytest.mark.parametrize("shards", [1, 2])
 def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
+    _exercise_raft_replacement(request, monkeypatch, outage, shards)
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("chunked", [False, True], ids=["generated", "chunked"])
+@pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
+def test_encrypted_raft_generated_replacement(
+    request, monkeypatch, rate_limited_openai_embedder, outage, chunked
+):
+    provider = rate_limited_openai_embedder
+    provider.allow_all_requests()
+    monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
+    _exercise_raft_replacement(
+        request, monkeypatch, outage, 1, provider=provider, chunked=chunked
+    )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+@pytest.mark.parametrize("chunked", [False, True], ids=["generated", "chunked"])
+def test_encrypted_quepaxa_generated_replacement(
+    request, monkeypatch, rate_limited_openai_embedder, chunked
+):
+    from encrypted_volumes import encrypted_image
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    provider = rate_limited_openai_embedder
+    provider.allow_all_requests()
+    monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
+    for role in ("PRIMARY", "DATA", "WAL", "METADATA"):
+        monkeypatch.delenv(f"ANTFLY_QUEPAXA_{role}_KEYRING", raising=False)
+    with encrypted_image("quepaxa-vectors") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        cluster = ThreeByThreeBackupCluster(
+            binary,
+            backend="quepaxa",
+            root_parent=work,
+            protect_primary=True,
+            protect_quepaxa_replica=True,
+            data_voters=4,
+            repair_placements=True,
+            auth_enabled=True,
+        )
+        try:
+            with requests.Session() as session:
+                session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+                cut = _replace_quepaxa_vector_voter(cluster, session, provider, chunked)
+        finally:
+            cluster.stop()
+        assert provider.stats() == cut
+    record_volume_evidence(request)
+
+
+def _replace_quepaxa_vector_voter(cluster, session, provider, chunked):
+    cluster._enroll_store_roots()
+    cluster._enroll_store_roots(prepare_pq=True)
+    table = f"vectors_{time.time_ns()}"
+    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(
+            table, shard_count=1, replica_count=3
+        ),
+        timeout_s=90,
+    )
+    assert topology, cluster.debug_logs()
+    (group,) = topology[1]
+
+    def roster(snapshot):
+        return {
+            int(intent["record"]["local_node_id"])
+            for intent in snapshot["placement_intents"]
+            if int(intent["record"]["group_id"]) == group
+        }
+
+    original = roster(cluster.last_metadata_snapshots[0])
+    (incoming,) = set(cluster.data_node_ids) - original
+    outgoing = max(original)
+    successors = original - {outgoing} | {incoming}
+    writer = cluster.data_api_urls[incoming - 4]
+    _create_generated_index(session, writer, table, provider, chunked=chunked)
+    keys = (secrets.token_hex(24), secrets.token_hex(24))
+    docs = {
+        key: {"content": (word + " body ") * 5 + word + " tail"}
+        for key, word in zip(keys, ("alpha", "beta"), strict=True)
+    }
+    probes = [
+        ("generated", [1.0, 0.0, 0.0], keys[0]),
+        ("generated", [0.0, 1.0, 0.0], keys[1]),
+    ]
+
+    def check(voters, expected):
+        apis = [cluster.data_api_urls[n - 4] for n in voters]
+        _assert_local_rows_at(
+            cluster,
+            cluster.last_metadata_snapshots[0],
+            [cluster.data_urls[n - 4] for n in voters],
+            topology,
+            expected,
+        )
+        _check_vector_probes(cluster, session, table, probes, apis=apis)
+        if chunked:
+            return _generated_chunks(session, apis, table, keys, docs)
+
+    _batch_cluster_docs_when_writable(cluster, session, table, inserts=docs)
+    chunks = check(original, docs)
+    provider.deny_requests()
+    cut = provider.stats()
+    assert cut["successful_requests"] > 0
+    # QuePaxa accepts the request at a catalog coordinator.
+    url = f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{outgoing}/shutdown"
+    response = requests.put(
+        url,
+        headers=internal_service_headers(),
+        json={"type": "remove", "reason": "e2e"},
+        timeout=10,
+    )
+    assert response.status_code == 202, response.text
+
+    def admitted():
+        cluster.assert_processes_alive()
+        if not all(s and roster(s) == successors for s in cluster.metadata_snapshots()):
+            return False
+        if not all(
+            (
+                cluster.root
+                / f"data-{n}-replicas"
+                / f"quepaxa-data-admitted-{group}-epoch-2"
+            ).is_file()
+            for n in successors
+        ):
+            return False
+        status = requests.get(url, headers=internal_service_headers(), timeout=5)
+        if status.status_code == 503:
+            return False
+        return _check_response(status)["safe_to_terminate"]
+
+    if not wait_until(admitted, timeout_s=90):
+        status = requests.get(url, headers=internal_service_headers(), timeout=5)
+        observed = [roster(s) if s else None for s in cluster.metadata_snapshots()]
+        pytest.fail(
+            f"expected {successors}, observed {observed}, shutdown={status.text[:600]}\n"
+            f"{cluster.debug_logs()}"
+        )
+    assert check(successors, docs) == chunks
+    assert provider.stats() == cut
+    for proc in cluster.data_procs:
+        proc.kill()
+        proc.wait(timeout=10)
+    ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
+    markers = _retained_row_markers(dict(enumerate(keys)))
+    for row in docs.values():
+        markers.extend(_retained_row_markers(row))
+    for node in successors:
+        replica = cluster.root / f"data-{node}-replicas"
+        identity = (replica / "root_identity.checkpoint").read_bytes()
+        primary, owner = _table_directory_stores(replica, group, identity)[0]
+        verify_dense_postings(cluster.cli_binary, primary, owner, ring, "generated")
+        _assert_markers_absent(replica, markers)
+    majority = {incoming, min(original)}
+    cluster.restart_crashed_nodes(metadata=False, indices=[n - 4 for n in majority])
+    fresh = {"after": {"body": secrets.token_hex(24)}}
+    _batch_cluster_docs_when_writable(
+        cluster,
+        session,
+        table,
+        inserts=fresh,
+        api_url=writer,
+        offline_data=tuple(n - 4 for n in cluster.data_node_ids if n not in majority),
+    )
+    assert check(majority, docs | fresh) == chunks
+    return cut
+
+
+def _exercise_raft_replacement(
+    request, monkeypatch, outage, shards, *, provider=None, chunked=False
+):
     from encrypted_volumes import encrypted_image
     from test_scaling import (
         MultiNodeScalingCluster,
@@ -5956,7 +6144,7 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
     with encrypted_image("raft-drain") as work:
         monkeypatch.setenv("TMPDIR", str(work))
         monkeypatch.setenv("ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
-        transfer = outage and shards == 1
+        transfer = outage and shards == 1 and provider is None
         if transfer:
             monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
         rotate = outage and shards == 2
@@ -6003,12 +6191,27 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
             initial = documents("seed")
             fresh = documents("new")
             # Transfer both row-derived and explicit adjacency to the new voter.
-            graph = shards == 1
+            graph = shards == 1 and provider is None
             if graph:
                 source, destination, redirect = (
                     secrets.token_hex(24) for _ in range(3)
                 )
                 initial["0:seed"]["parent_id"] = destination
+            if provider:
+                _create_generated_index(
+                    requests,
+                    cluster.live_data_api_urls[0],
+                    table,
+                    provider,
+                    chunked=chunked,
+                )
+                initial.update(documents("second"))
+                for row, word in zip(initial.values(), ("alpha", "beta"), strict=True):
+                    row["content"] = (word + " body ") * 5 + word + " tail"
+                probes = [
+                    ("generated", [1.0, 0.0, 0.0], "0:seed"),
+                    ("generated", [0.0, 1.0, 0.0], "0:second"),
+                ]
             _insert_docs(cluster, table, initial)
             if graph:
                 _create_graph_index(
@@ -6126,7 +6329,36 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                         f"{cluster.debug_logs()}"
                     )
 
+            initial_chunks = {}
+
+            def check_generated(voters):
+                apis = [cluster.data_api_url_for_node(nodes[node]) for node in voters]
+                _check_vector_probes(cluster, requests, table, probes, apis=apis)
+                if chunked:
+                    observed = _generated_chunks(
+                        requests, apis, table, ("0:seed", "0:second"), initial
+                    )
+                    if not initial_chunks:
+                        initial_chunks.update(observed)
+                    assert observed == initial_chunks
+
             check_local(before, initial)
+            if provider:
+                for node in before:
+                    api = cluster.data_api_url_for_node(nodes[node])
+                    url = f"{api}/tables/{table}/indexes/generated"
+                    assert wait_until(
+                        lambda: ready_index_status(
+                            _check_response(requests.get(url, timeout=5)),
+                            until="complete",
+                            require_query_fresh=True,
+                        ),
+                        timeout_s=45,
+                    ), cluster.debug_logs()
+                check_generated(before)
+                provider.deny_requests()
+                provider_cut = provider.stats()
+                assert provider_cut["successful_requests"] > 0
             if outage:
                 # Establish a committed cut the lost voter cannot supply.
                 proc = cluster.data_proc_by_node_id[outgoing]
@@ -6182,6 +6414,9 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                 )
 
             assert wait_until(replacement_applied, timeout_s=60), cluster.debug_logs()
+            if provider:
+                check_generated(after)
+                assert provider.stats() == provider_cut, "replacement"
             # Force the replacement to participate in quorum. One survivor
             # alone cannot recover the new roster or admit a fresh append.
             for node in after:
@@ -6198,6 +6433,9 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
             _assert_docs_readable(
                 cluster, table, initial | fresh | tail, consistency="read_index"
             )
+            if provider:
+                check_generated(majority)
+                assert provider.stats() == provider_cut, "cold"
             if graph:
                 check_edge(majority, original_edge)
                 write_edge(majority, moved_edge)
@@ -6299,6 +6537,10 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                         }
                     )
                 )
+            if provider:
+                for row in initial.values():
+                    if "content" in row:
+                        markers.extend(_retained_row_markers(row))
             stores = set()
             stores_per_node = 2 + 4 * shards
 
@@ -6334,6 +6576,14 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                         replica, graph_group, identity, "raft"
                     )[0]
                     verify_graph_files(binary, primary, owner, rings["PRIMARY"])
+                if provider:
+                    (group,) = groups
+                    primary, owner = _table_directory_stores(
+                        replica, group, identity, "raft"
+                    )[0]
+                    verify_dense_postings(
+                        binary, primary, owner, rings["PRIMARY"], "generated"
+                    )
                 _assert_markers_absent(replica, markers)
 
             if outage:
@@ -6586,10 +6836,15 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     cluster.debug_logs()
                 )
                 check_local(after, initial | fresh | tail)
+            if provider:
+                check_generated(after if outage else majority)
+                assert provider.stats() == provider_cut
             if graph:
                 check_edge(after if outage else majority, moved_edge)
             for node in after:
                 cluster.stop_data_node(node)
+            if provider:
+                assert provider.stats() == provider_cut, "shutdown"
             if not rotate:
                 for node in after:
                     verify_replica(node)

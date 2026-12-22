@@ -163,6 +163,13 @@ FOCUSED = {
                 "2-drain",
                 "2-outage",
             ),
+            "test_encrypted_quepaxa_generated_replacement": ("generated", "chunked"),
+            "test_encrypted_raft_generated_replacement": (
+                "drain-generated",
+                "drain-chunked",
+                "outage-generated",
+                "outage-chunked",
+            ),
             "test_encrypted_replica_handoff": (
                 "document-raft-quepaxa",
                 "document-quepaxa-raft",

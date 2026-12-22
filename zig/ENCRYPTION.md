@@ -11609,7 +11609,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 23-case recovery check from the repository root with the E2E
+Run the 31-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -12536,7 +12536,32 @@ generated QuePaxa cold restarts on fresh encrypted clusters. A separate
 six-case run passed generated and chunked recovery under both consensus
 protocols and standalone native and portable chunked restore. These
 checks cover finite writes and cold restarts on encrypted APFS.
-Generated vectors across membership changes remain unqualified.
+
+Stripped macOS Debug CLI `d545080a1114` passed the same six cases
+and four Raft voter replacements. A planned drain and an abrupt outage
+each covered whole-document and chunked embeddings. The test denies
+provider requests after initial publication and checks the request count
+through shutdown. Before this change a learner could invoke the provider
+while replaying a row ahead of its receipt. Raft now checks local leadership
+before provider execution and again when submitting results. Followers
+can still verify a matching receipt. A leadership change during an
+in-flight request can still cost a provider call.
+
+Each replacement checks the two rankings and, for chunked embeddings,
+the materialized chunks. The test restarts a majority that requires the
+incoming voter, commits a new row, and authenticates dense posting files
+on the stopped successor replicas. The outage case also audits the removed
+voter's disk. These are single-shard tests on encrypted APFS.
+
+The same CLI passed planned QuePaxa replacement for both embedding
+layouts. Enroll each physical root and its ML-DSA verifier before
+requesting removal. The fixture waits for every catalog replica to
+report the successor roster, all three epoch-two admission files and
+a safe shutdown verdict. After stopping every data node it authenticates
+the successor postings, then restarts only the incoming voter and one
+survivor. Both must read the new write and preserve the original rankings
+and stored chunks with the provider disabled. Abrupt QuePaxa voter loss
+during generated index replacement remains unqualified.
 
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
