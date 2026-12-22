@@ -1222,7 +1222,13 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
                     "SELECT armor(%s)", (public,)
                 ).fetchone()[0]
             expected = reference.execute("SELECT pgp_key_id(%s)", (public,)).fetchone()
-            fragmented = _fragment_rsa_subkey(public, width)
+            # PostgreSQL skips tag-61 comments, including a fragmented
+            # prefix. The selected recipient must remain unchanged.
+            fragmented = (
+                bytes.fromhex("fde141420143")
+                + _fragment_rsa_subkey(public, width)
+                + bytes.fromhex("fd03414243")
+            )
             for db in (reference, antfly):
                 assert (
                     db.execute(

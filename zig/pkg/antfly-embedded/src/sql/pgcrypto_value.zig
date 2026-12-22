@@ -876,7 +876,9 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
     while (input.len != 0) {
         const header = (try consume(&input, 1))[0];
         const tag = packetTag(header) orelse return error.InvalidPgpMessage;
-        if (!primary and tag != 6 and tag != 10) return error.InvalidPgpMessage;
+        // PostgreSQL permits private comment packets (tag 61) before and
+        // within the certificate. Skip their framed bytes just as keyId does.
+        if (!primary and tag != 6 and tag != 10 and tag != 61) return error.InvalidPgpMessage;
         const length = try packetLength(&input, header);
         switch (tag) {
             6 => {
@@ -894,7 +896,7 @@ fn publicRecipient(key: []const u8, work: *Context) !Recipient {
                 result = .{ .width = modulus.len, .algorithm = body[5], .id = (try encryptionSubkey(body, work)) orelse return error.InvalidPgpMessage };
                 @memcpy(result.?.modulus[0..modulus.len], modulus);
             },
-            2, 10, 12, 13, 17 => _ = try publicPacketBody(&input, length, &.{}, .prefix, work),
+            2, 10, 12, 13, 17, 61 => _ = try publicPacketBody(&input, length, &.{}, .prefix, work),
             else => return error.InvalidPgpMessage,
         }
     }
@@ -1806,6 +1808,16 @@ test "pgcrypto public sessions require one canonical encryption subkey and bound
     const signing = [_]u8{ 0x99, 1, 176 } ++ dsa;
     const signing_subkey = [_]u8{ 0xb9, 1, 176 } ++ dsa;
     const rsa = try publicRecipient(&cert, &work);
+    // A comment can be fragmented and contain packet-looking bytes. It
+    // cannot supply a recipient or obscure a duplicate encryption subkey.
+    const comment = [_]u8{ 0xfd, 225, 0xce, 0x00, 1, 0xff };
+    const commented = comment ++ primary ++ comment ++ subkey ++ comment;
+    try std.testing.expectEqual(rsa.id, (try publicRecipient(&commented, &work)).id);
+    try std.testing.expectEqualStrings(&expected, try keyId(&commented, &actual, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(commented ++ subkey), &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(primary ++ [_]u8{ 0xfd, 255, 0, 0, 1, 144 } ++ subkey), &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(commented[0 .. commented.len - 1], &work));
+    try std.testing.expectError(error.InvalidPgpMessage, publicRecipient(&(cert ++ [_]u8{ 0xfc, 0 }), &work));
     const ed = [_]u8{ 0x98, 51, 4, 0, 0, 0, 1, 22, 9, 0x2b, 6, 1, 4, 1, 0xda, 0x47, 15, 1 } ++
         [_]u8{ 1, 7, 0x40 } ++ @as([32]u8, @splat(1));
     try std.testing.expectEqual(rsa.id, (try publicRecipient(&(ed ++ subkey), &work)).id);
