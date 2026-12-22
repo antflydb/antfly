@@ -6995,10 +6995,7 @@ pub const ProvisionedTableReadSource = struct {
         }
         var attempt: usize = 0;
         while (attempt < topology_read_attempt_limit) : (attempt += 1) {
-            var routing_session = if (requiresAuthoritativeRoutingSession(req))
-                try table_catalog.RoutingSession.init(alloc, self.catalog, queryRoutingDeadline(self.catalog, req))
-            else
-                try table_catalog.RoutingSession.initForRoute(alloc, self.catalog, table_name, .all_ranges, queryRoutingDeadline(self.catalog, req));
+            var routing_session = try queryRoutingSession(alloc, self.catalog, table_name, req, 0);
             defer routing_session.deinit();
             var routed_source = self.*;
             routed_source.catalog = routing_session.catalog();
@@ -9766,10 +9763,7 @@ pub const HostedProvisionedTableReadSource = struct {
         max_work: u32,
     ) !?db_mod.RuntimePreflightSummary {
         const hosted: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        var routing_session = if (requiresAuthoritativeRoutingSession(req))
-            try table_catalog.RoutingSession.init(alloc, hosted.catalog, queryRoutingDeadline(hosted.catalog, req))
-        else
-            try table_catalog.RoutingSession.initForRoute(alloc, hosted.catalog, table_name, .all_ranges, queryRoutingDeadline(hosted.catalog, req));
+        var routing_session = try queryRoutingSession(alloc, hosted.catalog, table_name, req, 0);
         defer routing_session.deinit();
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
@@ -13420,6 +13414,8 @@ fn queryRoutingSession(
     const deadline = queryRoutingDeadline(catalog, req);
     if (attempt != 0 or requiresAuthoritativeRoutingSession(req))
         return table_catalog.RoutingSession.init(alloc, catalog, deadline);
+    if (req.minimum_statement) |floor|
+        return table_catalog.RoutingSession.initForStatement(alloc, catalog, table_name, floor.table_id, floor.lineage, deadline);
     return table_catalog.RoutingSession.initForRoute(alloc, catalog, table_name, .all_ranges, deadline);
 }
 

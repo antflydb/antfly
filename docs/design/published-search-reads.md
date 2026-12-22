@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1169 at `719511ab8a` returned 12,246 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1165 and 1169 passed internal and public deadline gates. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1169 retired 1,224 decisions. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1241 at `fd1028fac8` returned 11,137 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1241 reported no internal waits or public failures. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1241 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
@@ -75,6 +75,57 @@ child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
+### Mounted activation and revision floors on main
+
+- [x] At `56f8977259`, owner acquisition and prefix conflict delays use
+  separate backoffs within one deadline. Both quorum observations receive
+  the original cancellation token.
+- [x] QuePaxa runs 1250–1259. Require five single-attempt writes across three ranges, each returning
+  HTTP 201 with nine committed inserts. Check exact hourly counts and logical
+  revision floors through all three coordinators. Restart the catalog voters
+  in turn and kill all three data voters together. The first cold read must
+  honor the last token before any subsequent mutation. Physical sequences
+  from different replicas are diagnostic only.
+- [ ] Runs 1243–1247 passed. Run 1248 returned HTTP 400 on the second
+  coordinator with the first token. A pre-activation catalog cache can
+  resolve every shard yet lack the token's timeline. Confirm a mismatched
+  cached route once against authoritative metadata under the original
+  deadline. Keep matching routes local and reject foreign tokens against
+  the final pinned span. Require deterministic cache coverage and repeat
+  the mounted test without HTTP retries.
+  Run 1249 passed 133 targeted executions. All ten subsequent fresh
+  clusters passed, including 50 writes and 160 reads. This establishes
+  behavior under the regression, not the exact catalog state of run 1248.
+- [x] Shared routing for hosted and provisioned preflight and execution.
+  Run 1260 passed 180 component executions and eight distributed cases.
+  A nested session cannot upgrade its parent in place. Both small and
+  medium retired all decisions with zero internal waits and zero failed
+  reads (189 reads in the 19.61 s case and 99 in the 35.73 s case).
+  A separate activation probe observed a topology change and recovered.
+  QuePaxa passed the restart case on this build. Runs 1261–1263 passed
+  the same case on Raft. Require both cases in every isolation run.
+
+### Main release workload at `fd1028fac8`
+
+- [x] Run 1241, `scripts/ci/zig-statement-ladder.sh release`. The build
+  used migration and terminal tracing with `-Dstrip=true -j1`. All 180
+  component executions and 12 distributed cases passed. After killing
+  the coordinator at prepare, 61 reads completed before abort and
+  retirement. Prepare, commit and seal recovered without resubmission
+  in 332.53, 24.38 and 22.90 s respectively.
+- [x] On 16 shards with four readers, 120,000 documents and 1,200
+  replacements, 11,137 reads returned exact results with no statement
+  failures or internal waits. Materialized p99 was 1,397 ms (10,677
+  reads), forced scan p99 4,794 ms (460 reads), batch p99 3,892 ms.
+  Throughput was 7.12 reads/s. Seven commits overlapped one scan.
+  All 1,224 decisions retired and the first resumed read passed after
+  a minute idle. Combined resident memory peaked at 1,404,480 KiB
+  and fell to 394,912 KiB at resume. Combined disk peaked at 593,808 KiB.
+- [ ] This workload predates separate cold-owner backoff, propagation
+  of cancellation to both quorum observations and single-attempt
+  mounted batches. Repeat on the final revision and v0.3.x. The
+  release workload alone does not authorize default activation.
+
 ### December 22 physical admission and placement
 
 - [x] Main `221cc4dc31`, run 1166. The three QuePaxa placement tests
@@ -113,7 +164,8 @@ and the actual leader path. Keep the gate open until both pass.
   did not establish whether the results were mixed because that assertion
   ran before checking the histogram. Compare every batch on all three
   coordinators, require strictly increasing logical time on replacement
-  and check local revision progress against the same observer.
+  and verify key coverage against the actual shard boundaries. A single
+  coordinator can still route to different replicas.
 - [ ] Resolve the isolated HTTP 400 from run 1220 and the uncertain
   post-restart BEGIN from run 1228. The latter logged
   `StorageReadTemporarilyUnavailable`. Do not infer non-dispatch

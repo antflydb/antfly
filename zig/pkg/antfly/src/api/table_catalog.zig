@@ -701,6 +701,34 @@ test "retained read client search cohort confirms a newer pinned activation agai
         .free_routing_snapshot = Fixture.free,
         .acquire_routing_generation = Fixture.acquire,
     } };
+    const lineage = tables[0].statement_timeline.?.lineage;
+    {
+        var activated = try RoutingSession.initForStatement(alloc, base, "docs", 7, lineage, null);
+        defer activated.deinit();
+        try std.testing.expect(activated.authoritative);
+        try std.testing.expectEqualDeep(lineage, activated.snapshot.value.tables[0].statement_timeline.?.lineage);
+        fixture.cached = live;
+        var matching = try RoutingSession.initForStatement(alloc, base, "docs", 7, lineage, null);
+        defer matching.deinit();
+        try std.testing.expect(!matching.authoritative);
+        try std.testing.expectEqual(1, fixture.confirmations);
+        var foreign = try RoutingSession.initForStatement(alloc, base, "docs", 8, lineage, null);
+        defer foreign.deinit();
+        try std.testing.expect(foreign.authoritative);
+        try std.testing.expectEqual(7, foreign.snapshot.value.tables[0].table_id);
+        var next = lineage;
+        next[0] ^= 1;
+        var nested = try RoutingSession.initForStatement(alloc, activated.catalog(), "docs", 7, next, null);
+        defer nested.deinit();
+        try std.testing.expect(nested.authoritative);
+        try std.testing.expectEqualDeep(lineage, nested.snapshot.value.tables[0].statement_timeline.?.lineage);
+        // Only the owner of an eventual projection may refresh it. A
+        // child cannot combine new routes with its parent's older fence.
+        try std.testing.expectError(error.CatalogProjectionRefreshRequired, RoutingSession.initForStatement(alloc, matching.catalog(), "docs", 7, next, null));
+        try std.testing.expectEqual(2, fixture.confirmations);
+    }
+    fixture.cached = cached;
+    fixture.confirmations = 0;
     live.retain();
     var session = live.session(alloc, base, true);
     defer session.deinit();
@@ -836,6 +864,35 @@ pub const RoutingSession = struct {
         if (found) return session;
         session.deinit();
         return try init(alloc, base, deadline_ns);
+    }
+
+    /// Activation can change a table's timeline without changing its ranges.
+    /// A cached route can establish a match, but cannot reject a newer token.
+    /// The statement still validates the token against the final pinned span.
+    pub fn initForStatement(
+        alloc: std.mem.Allocator,
+        base: CatalogSource,
+        table_name: []const u8,
+        table_id: u64,
+        lineage: [16]u8,
+        deadline_ns: ?u64,
+    ) !RoutingSession {
+        // An authoritative parent already chose the immutable catalog.
+        // Clone it once, even when the requested lineage is foreign.
+        if (base.vtable == &vtable and cast(base.ptr).authoritative)
+            return init(alloc, base, deadline_ns);
+        var session = try initForRoute(alloc, base, table_name, .all_ranges, deadline_ns);
+        if (session.authoritative) return session;
+        if (session.table_indexes.get(table_name)) |index| {
+            const table = session.snapshot.value.tables[index];
+            if (table.table_id == table_id) {
+                if (table.statement_timeline) |timeline| {
+                    if (std.meta.eql(timeline.lineage, lineage)) return session;
+                }
+            }
+        }
+        session.deinit();
+        return init(alloc, base, deadline_ns);
     }
 
     fn initOwned(

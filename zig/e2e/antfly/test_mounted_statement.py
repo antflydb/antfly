@@ -40,9 +40,24 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
     "three_by_three_backup_cluster", [{"backend": "quepaxa"}], indirect=True
 )
 def test_mounted_hourly_activation(three_by_three_backup_cluster):
+    three_by_three_backup_cluster._enroll_store_roots()
+    _exercise_hourly_activation(three_by_three_backup_cluster)
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "migrate",
+    reason="requires a disposable Raft cluster and a timeline migration build",
+)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [{"backend": "raft"}], indirect=True
+)
+def test_raft_hourly_activation(three_by_three_backup_cluster):
+    # Raft automatically enrolls each store root at fixture startup.
+    _exercise_hourly_activation(three_by_three_backup_cluster)
+
+
+def _exercise_hourly_activation(cluster):
     """Three catalog voters and three data voters must agree on a single cut."""
-    cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     name = "hourly_mounted"
     config, _ = hourly_config(3, "distributed")
     with requests.Session() as session:
@@ -84,10 +99,19 @@ def test_mounted_hourly_activation(three_by_three_backup_cluster):
         # Exercise every group and require the preceding token on a different
         # data coordinator. No retries are permitted for the measured reads.
         prefixes = "*7KTyÖѐ愛𐌰"
-        token, instant, previous = None, 0, {}
+        # Prove the workload changes every shard from its actual routing
+        # bounds, independent of the replica selected for the next read.
+        routes = cluster.last_metadata_snapshots[0]["ranges"]
+        keys = [f"{prefix}:doc".encode() for prefix in prefixes]
+        for group in groups:
+            (route,) = (r for r in routes if int(r["group_id"]) == group)
+            start = bytes.fromhex(route["start_key"])
+            end = bytes.fromhex(route["end_key"] or "")
+            assert any(start <= key and (not end or key < end) for key in keys)
+        token, instant = None, 0
         observations = []
 
-        def check_read(coordinator, hour, *, unchanged=False, fresh=False):
+        def check_read(coordinator, hour, *, fresh=False):
             nonlocal token, instant
             if token:
                 query["consistency"] = {
@@ -128,18 +152,29 @@ def test_mounted_hourly_activation(three_by_three_backup_cluster):
                     "h", result["aggregations"]["h"]["buckets"], {hour: len(prefixes)}
                 )
             ), observations
-            if coordinator in previous:
-                before = previous[coordinator]
-                if unchanged:
-                    assert cut == before, observations
-                else:
-                    assert all(cut[g] > before[g] for g in before), observations
-            previous[coordinator] = cut
+            # Physical sequences belong to the chosen replica, which
+            # can change even through one coordinator. Every coordinator
+            # must honor the logical floor and the exact batch contents.
 
         def replace(version):
             hour = f"2026-12-01T{version:02}:00:00Z"
             docs = {f"{prefix}:doc": {"at": hour, "other": hour} for prefix in prefixes}
-            backups._seed_cluster_docs_when_writable(cluster, session, name, docs)
+            # Exactly one request. Neither explicit aborts nor ambiguous
+            # outcomes confirmed later by point reads pass this gate.
+            batch = session.post(
+                f"{cluster.data_api_urls[0]}/tables/{name}/batch",
+                json={"sync_level": "write", "inserts": docs},
+                timeout=30,
+                allow_redirects=False,
+            )
+            if batch.status_code != 201:
+                pytest.fail(
+                    f"batch {version} HTTP {batch.status_code} {batch.text[:400]}\n"
+                    f"{cluster.debug_logs()}"
+                )
+            committed = backups._check_response(batch)
+            assert committed["status"] == "committed", committed
+            assert committed["inserted"] == len(docs), committed
             for offset in range(len(cluster.data_api_urls)):
                 check_read(
                     (offset + version) % len(cluster.data_api_urls),
@@ -163,12 +198,14 @@ def test_mounted_hourly_activation(three_by_three_backup_cluster):
             process.wait(timeout=10)
         for index in range(len(cluster.data_procs)):
             cluster.restart_crashed_node(metadata=False, index=index)
+        # Registration is durable. It does not prove remount readiness.
+        # Issue the first read without warming a shard or polling queries.
         assert backups.wait_until(
             cluster.all_data_nodes_registered, timeout_s=60, interval_s=0.5
         ), cluster.debug_logs()
 
         # A fresh mutation must not be needed to make the old cut visible.
-        check_read(2, last_hour, unchanged=True)
+        check_read(2, last_hour)
         replace(4)
         for hour in {row[0] for row in observations}:
             cuts = [row[3] for row in observations if row[0] == hour]

@@ -41,6 +41,7 @@ zig build "${targets[@]}" \
 for required in \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "rejects an advanced physical interval before apply" \
+    "retained read client search cohort confirms a newer pinned activation against the same authority" \
     "retained read client search cohort rediscovers missing leaders only before capture" \
     "retained read client search cohort bounds cold admission without retrying ambiguous writes" \
     "retained read client admission retries require an exact unpublished owner rejection" \
@@ -114,11 +115,13 @@ ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isol
 run_profile activation-0-4-0
 run_profile activation_paced-0-4-0
 run_profile restart_indexed-960-4-8
-# Require a real mounted cluster using the same executable for every role.
+# Run identical cross-coordinator token and cold-read checks on both engines.
 # Keep Raft-only fixture settings out of the QuePaxa subprocesses.
 (
     unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN \
         ANTFLY_E2E_STATEFUL_RAFT ANTFLY_HOURLY_TIMELINE_TABLE
+    unset ANTFLY_E2E_QUEPAXA
+    run_case test_raft_hourly_activation raft-voters test_mounted_statement
     ANTFLY_E2E_QUEPAXA=1 run_case test_mounted_hourly_activation mounted test_mounted_statement
 )
 [[ "$stage" != isolation ]] || exit 0
