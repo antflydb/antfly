@@ -88,6 +88,8 @@ pub const SourceSpecs = struct {
     items: []SpecBinding,
     union_fields: []const []const u8,
     fields_digest: Digest,
+    /// Stable through an in-flight page even if the host replaces its arena.
+    table_id: []const u8 = "",
     /// Generated artifacts read by any spec (sorted, unique).
     artifact_names: []const []const u8 = &.{},
     /// Some graph spec traverses field-derived or generated edges.
@@ -137,6 +139,11 @@ pub fn buildSourceSpecs(alloc: Allocator, own_table_id: []const u8, declared: []
     defer fields.deinit(alloc);
     for (configs.items, owners.items) |*config, declared_index| {
         const d = declared[declared_index];
+        // The parsed declarations outlive the catalog lease that supplied
+        // their labels. Copy each pair once into its config's arena.
+        const labels = config.arena.allocator();
+        const dependent = try labels.dupe(u8, d.dependent_table_id);
+        const artifact = try labels.dupe(u8, d.artifact);
         for (config.sources) |*source| {
             const targets_this = if (source.table_id.len == 0)
                 d.dependent_table_id.len == 0 or std.mem.eql(u8, d.dependent_table_id, own_table_id)
@@ -146,8 +153,8 @@ pub fn buildSourceSpecs(alloc: Allocator, own_table_id: []const u8, declared: []
             // is never invalidated by row changes.
             if (!targets_this or !source.isLive() or source.kind == .search) continue;
             try items.append(alloc, .{
-                .dependent_table_id = d.dependent_table_id,
-                .artifact = d.artifact,
+                .dependent_table_id = dependent,
+                .artifact = artifact,
                 .source = source,
                 .spec = source.specDigest(),
                 .refresh = config.refresh,
@@ -194,13 +201,21 @@ pub fn buildSourceSpecs(alloc: Allocator, own_table_id: []const u8, declared: []
             return std.mem.lessThan(u8, l, r);
         }
     }.lt);
+    const table_id = if (configs.items.len == 0) "" else try configs.items[0].arena.allocator().dupe(u8, own_table_id);
+    const bindings = try items.toOwnedSlice(alloc);
+    errdefer alloc.free(bindings);
+    const union_fields = try unique.toOwnedSlice(alloc);
+    errdefer alloc.free(union_fields);
+    const names = try artifacts.toOwnedSlice(alloc);
+    errdefer alloc.free(names);
     return .{
         .alloc = alloc,
         .configs = try configs.toOwnedSlice(alloc),
-        .items = try items.toOwnedSlice(alloc),
-        .union_fields = try unique.toOwnedSlice(alloc),
+        .table_id = table_id,
+        .items = bindings,
+        .union_fields = union_fields,
         .fields_digest = digest,
-        .artifact_names = try artifacts.toOwnedSlice(alloc),
+        .artifact_names = names,
         .generated_edges = generated_edges,
     };
 }
@@ -298,6 +313,7 @@ pub fn planPutOutbox(alloc: Allocator, plan: *store.Plan, outbox_key: [16]u8, va
 /// Index keys of outbox entries being deleted (keys with their values).
 pub fn outboxIndexKeysAlloc(alloc: Allocator, keys: []const []const u8, values: []const []const u8) ![][outbox_index_key_len]u8 {
     const out = try alloc.alloc([outbox_index_key_len]u8, keys.len);
+    errdefer alloc.free(out);
     for (keys, values, out) |k, v, *o| o.* = outboxIndexKey(try stableIdentity(alloc, v), k);
     return out;
 }
@@ -340,11 +356,18 @@ pub const DecodedNotice = struct {
     }
 };
 
+fn parseNoticeValue(a: Allocator, raw: []const u8) !?std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+}
+
 pub fn decodeNoticeAlloc(alloc: Allocator, raw: []const u8) !DecodedNotice {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return error.InvalidContextNotice;
+    const value = try parseNoticeValue(a, raw) orelse return error.InvalidContextNotice;
     if (value != .object) return error.InvalidContextNotice;
     const o = value.object;
     const str = struct {
@@ -449,11 +472,15 @@ pub fn planStageNotices(
             .deleted => null,
             .untouched => try reader.get(a, skey),
         };
+        const next = if (change.next) |raw| try ctx.readShadowRow(a, raw, specs.union_fields) else null;
+        const next_projection = if (next) |row| try ctx.canonicalValueAlloc(a, row) else null;
         var previous: ?std.json.Value = null;
         var previous_unknown = false;
         if (previous_raw) |raw| {
             if (raw.len >= 32 and std.mem.eql(u8, raw[0..32], &specs.fields_digest)) {
-                previous = std.json.parseFromSliceLeaky(std.json.Value, a, raw[32..], .{}) catch null;
+                // Unchanged consumed fields need no old tree or notices.
+                if (next_projection) |projection| if (std.mem.eql(u8, raw[32..], projection)) continue;
+                previous = try parseNoticeValue(a, raw[32..]);
                 if (previous == null) previous_unknown = true;
             } else previous_unknown = true;
         } else if (!shadows_complete) {
@@ -461,18 +488,7 @@ pub fn planStageNotices(
             // contribution is unknown, so notify spec-wide.
             previous_unknown = true;
         }
-        var next: ?std.json.Value = null;
-        var next_projection: ?[]u8 = null;
-        if (change.next) |raw| {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch null;
-            if (parsed) |row| if (row == .object) {
-                next_projection = try ctx.projectTreeAlloc(a, row, specs.union_fields);
-                next = try std.json.parseFromSliceLeaky(std.json.Value, a, next_projection.?, .{});
-            };
-        }
         if (!previous_unknown and previous == null and next == null) continue;
-        if (!previous_unknown and previous != null and next_projection != null and previous_raw != null and
-            std.mem.eql(u8, previous_raw.?[32..], next_projection.?)) continue;
 
         for (specs.items) |binding| {
             const residual = binding.source.hasResidual();
@@ -578,7 +594,7 @@ pub const EdgeChange = struct {
     source: []const u8,
     target: []const u8,
     edge_type: []const u8,
-    /// Generated (artifact-derived) edges never reach live graph context.
+    /// Generated edges only reach graph sources with include_generated.
     artifact_derived: bool = false,
 };
 
@@ -611,6 +627,17 @@ pub fn planStageEdgeNotices(alloc: Allocator, plan: *store.Plan, specs: *const S
     return result;
 }
 
+/// An interrupted record can change adjacency without changing any row
+/// shadow. Its endpoint list is no longer available, so revisit only graph
+/// subscriptions that consume generated edges, once on the final page.
+pub fn planRecoverGeneratedEdges(alloc: Allocator, plan: *store.Plan, specs: *const SourceSpecs, sequence: u64, first_ordinal: u32) !void {
+    var result = StageResult{ .next_ordinal = first_ordinal };
+    for (specs.items) |binding| {
+        if (binding.source.kind != .graph or !binding.source.graph.include_generated) continue;
+        try stage(alloc, plan, binding, specs.table_id, "", @splat(0), true, .edge_changed, sequence, &result);
+    }
+}
+
 pub const BackfillResult = struct {
     rows: usize,
     resume_after: ?[]u8,
@@ -632,9 +659,8 @@ pub fn planBackfillShadows(alloc: Allocator, reader: store.Reader, plan: *store.
         if (try reader.get(a, skey)) |existing| {
             if (existing.len >= 32 and std.mem.eql(u8, existing[0..32], &specs.fields_digest)) continue;
         }
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch continue;
-        if (parsed != .object) continue;
-        const projection = try ctx.projectTreeAlloc(a, parsed, specs.union_fields);
+        const parsed = try ctx.readShadowRow(a, raw, specs.union_fields) orelse continue;
+        const projection = try ctx.canonicalValueAlloc(a, parsed);
         {
             const shadow = try encodeShadowAlloc(alloc, specs.fields_digest, projection);
             errdefer alloc.free(shadow);
@@ -740,8 +766,8 @@ pub fn planApplyNoticeWithSources(
             .sources = lookup,
             .notice = notice,
             .prev_unknown = std.mem.eql(u8, notice.prev_row, "?"),
-            .prev = if (notice.prev_row.len == 0 or std.mem.eql(u8, notice.prev_row, "?")) null else std.json.parseFromSliceLeaky(std.json.Value, ra, notice.prev_row, .{}) catch null,
-            .next = if (notice.next_row.len == 0) null else std.json.parseFromSliceLeaky(std.json.Value, ra, notice.next_row, .{}) catch null,
+            .prev = if (notice.prev_row.len == 0 or std.mem.eql(u8, notice.prev_row, "?")) null else try parseNoticeValue(ra, notice.prev_row),
+            .next = if (notice.next_row.len == 0) null else try parseNoticeValue(ra, notice.next_row),
         };
         relevance = .{ .ptr = &relevance_ctx, .relevant_fn = RelevanceContext.relevant };
     };
@@ -901,9 +927,10 @@ pub fn readOutboxAlloc(alloc: Allocator, reader: store.Reader, limit: usize) ![]
         limit: usize,
         fn visit(p: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(p));
+            try self.out.ensureUnusedCapacity(self.alloc, 1);
             const k = try self.alloc.dupe(u8, key);
             errdefer self.alloc.free(k);
-            try self.out.append(self.alloc, .{ .key = k, .value = try self.alloc.dupe(u8, value) });
+            self.out.appendAssumeCapacity(.{ .key = k, .value = try self.alloc.dupe(u8, value) });
             return self.out.items.len < self.limit;
         }
     };
@@ -940,6 +967,53 @@ fn stageOne(alloc: Allocator, s: *store.MemoryStore, specs: *const SourceSpecs, 
     const r = try planStageNotices(alloc, s.reader(), &plan, specs, table, seq, 0, &.{.{ .key = key, .next = next }}, true);
     try s.apply(&plan);
     return r.notices;
+}
+
+test "source spec construction releases all owned slices on allocation failure" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            var specs = try buildSourceSpecs(a, "tp", &.{.{ .dependent_table_id = "td", .artifact = "summary", .stored_json = policies_config }});
+            defer specs.deinit();
+            try testing.expectEqual(@as(usize, 1), specs.items.len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(testing.allocator, Case.run, .{});
+}
+
+test "context shadows never turn allocation failure into a deletion or skipped backfill" {
+    const alloc = testing.allocator;
+    var specs = try buildSourceSpecs(alloc, "tp", &.{.{ .dependent_table_id = "td", .artifact = "summary", .stored_json = policies_config }});
+    defer specs.deinit();
+    var source = store.MemoryStore{ .alloc = alloc };
+    defer source.deinit();
+    const large = "{\"org\":\"o\",\"status\":\"approved\",\"text\":\"x\",\"extra\":\"" ++ &@as([4096]u8, @splat('X')) ++ "\"}";
+    try testing.expectEqual(@as(usize, 1), try stageOne(alloc, &source, &specs, "tp", 1, "k", large));
+    const Case = struct {
+        fn stageSame(a: Allocator, db: store.Reader, s: *const SourceSpecs) !void {
+            var plan = store.Plan.init(a);
+            defer plan.deinit();
+            const result = try planStageNotices(a, db, &plan, s, "tp", 2, 0, &.{.{ .key = "k", .next = large }}, true);
+            try testing.expectEqual(@as(usize, 0), result.notices);
+            try testing.expect(plan.isEmpty());
+        }
+        fn backfill(a: Allocator, db: store.Reader, s: *const SourceSpecs) !void {
+            var plan = store.Plan.init(a);
+            defer plan.deinit();
+            try testing.expectEqual(@as(usize, 1), try planBackfillShadows(a, db, &plan, s, &.{.{ .key = "k2", .next = large }}));
+            try testing.expectEqualStrings("{\"org\":\"o\",\"status\":\"approved\",\"text\":\"x\"}", plan.puts.values()[0][32..]);
+        }
+        fn outbox(a: Allocator, db: store.Reader) !void {
+            const entries = try readOutboxAlloc(a, db, 1);
+            defer freeOutbox(a, entries);
+            try testing.expectEqual(@as(usize, 1), entries.len);
+            var notice = try decodeNoticeAlloc(a, entries[0].value);
+            defer notice.deinit();
+        }
+    };
+    const check = @import("antfly_platform").allocator.checkAllAllocationFailures;
+    try check(alloc, Case.stageSame, .{ source.reader(), &specs });
+    try check(alloc, Case.backfill, .{ source.reader(), &specs });
+    try check(alloc, Case.outbox, .{source.reader()});
 }
 
 test "source specs select only sources targeting this table" {
