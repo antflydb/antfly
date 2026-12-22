@@ -1007,15 +1007,38 @@ pub const State = struct {
     }
 
     pub fn retireSuperseded(self: *State, a: A, group: Group, encoded: []const u8, source_digest: ?[32]u8) void {
+        // A full plan can replace earlier selections after its lanes drain.
+        // Identical overwrites still need a receipt at the latest sequence.
+        // Coalesce only clocks that actually made it into that new ticket.
+        const replacement: []const Budget = if (group.producers == null and group.first_target_sequence == 0) blk: {
+            for (self.tickets.items) |ticket| {
+                if (ticket.sequence == group.sequence and std.mem.eql(u8, ticket.document, encoded) and
+                    std.meta.eql(ticket.source_digest, source_digest)) break :blk ticket.budgets.items;
+            }
+            break :blk &.{};
+        } else &.{};
         var i: usize = 0;
         while (i < self.tickets.items.len) {
             const ticket = &self.tickets.items[i];
-            if (ticket.sequence < group.sequence and std.mem.eql(u8, ticket.document, encoded) and !std.meta.eql(ticket.source_digest, source_digest)) {
-                self.invalidateBudgetIndex();
+            if (ticket.sequence < group.sequence and std.mem.eql(u8, ticket.document, encoded) and
+                (!std.meta.eql(ticket.source_digest, source_digest) or budgetsTransferred(ticket.budgets.items, replacement)))
+            {
                 self.removeTicket(a, i);
             } else i += 1;
         }
     }
+
+    fn budgetsTransferred(previous: []const Budget, replacement: []const Budget) bool {
+        if (replacement.len < previous.len) return false;
+        for (previous) |old| {
+            for (replacement) |new| {
+                if (new.fingerprint == old.fingerprint and new.logical_fingerprint == old.logical_fingerprint and
+                    new.deadline_ms >= old.deadline_ms and new.failures >= old.failures and new.waits >= old.waits) break;
+            } else return false;
+        }
+        return true;
+    }
+
     pub fn retire(self: *State, a: A, tokens: []const Token) void {
         for (tokens) |token| {
             for (self.tickets.items, 0..) |*ticket, i| {
