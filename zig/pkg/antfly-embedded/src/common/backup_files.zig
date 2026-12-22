@@ -277,7 +277,8 @@ pub const DirectoryIndexWal = struct {
     keyring: []const u8,
     kind: Kind,
     generation: u64,
-    committed_bytes: usize,
+    /// null is a physical audit with no claim of committed membership.
+    committed_bytes: ?usize,
     index_name: ?[]const u8 = null,
 };
 
@@ -314,7 +315,7 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
     };
     try artifact.recheck(io, request);
     return artifact.dependency.reportJson(alloc, .directory, .{
-        .format = "directory_index_wal",
+        .format = if (request.committed_bytes != null) "directory_index_wal" else "directory_index_wal_frames",
         .kind = request.kind,
         .generation = request.generation,
         .committed_bytes = request.committed_bytes,

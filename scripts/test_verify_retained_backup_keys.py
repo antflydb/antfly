@@ -1166,6 +1166,7 @@ def test_directory_source_control_requires_original_name(
         ("empty_active", None),
         ("missing_active", "index_control_extent_mismatch"),
         ("wrong_length", "index_control_extent_mismatch"),
+        ("frames_only", "index_control_extent_mismatch"),
         ("wrong_store", "index_control_extent_mismatch"),
         ("wrong_wal_cipher", "index_control_extent_mismatch"),
         ("wrong_segment_cipher", "index_control_segment_mismatch"),
@@ -1332,6 +1333,10 @@ def test_index_control_requires_authenticated_member_inventory(
                 committed_bytes=copy["committed_bytes"],
                 aes256_gcm_records=1,
             )
+            if mode == "frames_only":
+                # A physical scan cannot establish a control boundary,
+                # even if a caller attaches the expected logical length.
+                report["format"] = "directory_index_wal_frames"
             if mode == "changed_control":
                 control.write_bytes(b"changed control")
         if index and source not in segment_copies:

@@ -12579,6 +12579,17 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("aes256_gcm_records").?.integer);
                 try std.testing.expect(!parsed.value.object.contains("xchacha20_poly1305_records"));
 
+                var physical = request;
+                physical.committed_bytes = null;
+                const physical_report = try backups.verifyDirectoryIndexWal(a, io, physical, 4096);
+                defer a.free(physical_report);
+                const audit = try std.json.parseFromSlice(std.json.Value, a, physical_report, .{});
+                defer audit.deinit();
+                try std.testing.expectEqualStrings("directory_index_wal_frames", audit.value.object.get("format").?.string);
+                try std.testing.expect(!audit.value.object.contains("committed_bytes"));
+                try std.testing.expectEqualStrings(parsed.value.object.get("sha256").?.string, audit.value.object.get("sha256").?.string);
+                try std.testing.expectEqual(@as(i64, 2), audit.value.object.get("aes256_gcm_records").?.integer);
+
                 const vectorindex = @import("antfly_vectorindex");
                 const control_wire = if (is_posting) block: {
                     var control: vectorindex.posting_wal.Checkpoint = .{ .segment_generation = 1, .segment_checksum = 0, .wal_generation = generation + 1, .wal_committed_bytes = first.len + 2 * second.len, .covered_source_sequence = 0, .sealed_wal_count = 1 };
@@ -12641,13 +12652,14 @@ fn implementationTests() type {
                 request.generation = generation;
                 request.committed_bytes = first.len;
                 try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, request, 4096));
-                request.committed_bytes += second.len;
+                request.committed_bytes = first.len + second.len;
                 if (is_posting) {
                     request.index_name = "wrong-index";
                     try std.testing.expectError(error.AuthenticationFailed, backups.verifyDirectoryIndexWal(a, io, request, 4096));
                     request.index_name = "profiles";
                 }
                 try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = wire[0 .. wire.len - 1] });
+                try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, physical, 4096));
                 try std.testing.expectError(error.InvalidVectorWalExtent, backups.verifyDirectoryIndexWal(a, io, request, 4096));
             }
         }

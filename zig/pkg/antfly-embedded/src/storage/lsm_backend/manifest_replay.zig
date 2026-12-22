@@ -524,7 +524,7 @@ test "lsm publication snapshot distinguishes missing inputs from damaged complet
         try set.createSegment(allocator, storage, root, 1, 1);
         try storage.appendFileAbsolute(allocator, segment, edit, true);
         var diagnostic: set.Diagnostic = .{};
-        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 4096, &diagnostic));
+        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 4096, null, &diagnostic));
         try std.testing.expectEqualStrings(expected, diagnostic.check);
         try std.testing.expectEqual(@as(u64, set.header_len), diagnostic.offset);
         edit[28] ^= 1;
@@ -661,7 +661,7 @@ test "streaming replay ignores only a torn final frame and never applies part of
     std.mem.writeInt(u32, payload[payload.len - 4 ..][0..4], Crc32.hash(body), .little);
     std.mem.writeInt(u32, collision[collision.len - 4 ..][0..4], Crc32.hash(payload), .little);
     try Tail.write(allocator, storage, segment, committed, &.{collision});
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
     try std.testing.expectEqualStrings("frame_run_metadata", diagnostic.check);
 
     // A complete frame is authoritative even when it ends at EOF.
@@ -670,14 +670,14 @@ test "streaming replay ignores only a torn final frame and never applies part of
     for ([_]usize{ 24, damaged.len / 2, damaged.len - 1 }) |offset| {
         damaged[offset] ^= 0x40;
         try Tail.write(allocator, storage, segment, committed, &.{damaged});
-        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
         try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
         try std.testing.expectEqual(@as(u64, committed.len), diagnostic.offset);
         damaged[offset] ^= 0x40;
     }
     const zeros: [96]u8 = @splat(0);
     try Tail.write(allocator, storage, segment, committed, &.{&zeros});
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
     try std.testing.expectEqualStrings("frame_header_checksum", diagnostic.check);
 
     // Committed bytes after a damaged frame make it corruption, not a tail.
@@ -685,34 +685,34 @@ test "streaming replay ignores only a torn final frame and never applies part of
     const third = try manifest.encodeJournalFrameAlloc(allocator, 3, false, &.{}, &.{}, .{ .next_run_id = 5, .runs = &.{} });
     defer allocator.free(third);
     try Tail.write(allocator, storage, segment, committed, &.{ damaged, third });
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
     try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
     try std.testing.expectEqual(@as(u64, committed.len), diagnostic.offset);
     // Invalid headers cannot establish the size of an incomplete append.
     var garbage = zeros;
     garbage[3] = 1;
     try Tail.write(allocator, storage, segment, committed, &.{&garbage});
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
     try std.testing.expectEqualStrings("frame_header_checksum", diagnostic.check);
     garbage = zeros;
     garbage[zeros.len - 1] = 1;
     try Tail.write(allocator, storage, segment, committed, &.{&garbage});
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
     // A frame whose checksum holds but whose records do not apply was written
     // wrong; it is reported as such and is not a tail.
     const unknown = try manifest.encodeJournalFrameAlloc(allocator, 2, false, &.{99}, &.{}, .{ .next_run_id = 5, .runs = &.{} });
     defer allocator.free(unknown);
     try Tail.write(allocator, storage, segment, committed, &.{unknown});
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
     try std.testing.expectEqualStrings("frame_removed_runs", diagnostic.check);
 
     // Once sealed, a segment has no tail to forgive.
     try Tail.write(allocator, storage, segment, committed, &.{damaged});
     try set.rotate(allocator, storage, root, 4, 5, 2);
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
     try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
     try Tail.write(allocator, storage, segment, committed, &.{&zeros});
-    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, null, &diagnostic));
 }
 
 test "streaming manifest replay churn benchmark" {

@@ -100,10 +100,15 @@ pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u
 }
 
 /// Verify a complete immutable extent without materializing its plaintext.
-pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: usize, comptime magic: *const [4]u8) !Verification {
+/// A missing commit boundary authorizes only a physical frame audit.
+pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: ?usize, comptime magic: *const [4]u8) !Verification {
     var audit: Audit = .{};
-    const result = try readBacking(a, scope, .{ .file = file }, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
+    const mode: ReadMode = if (committed_bytes) |limit| .{ .exact = limit } else .{ .recover = std.math.maxInt(usize) };
+    const result = try readBacking(a, scope, .{ .file = file }, size, generation, mode, false, magic, &audit);
     defer a.free(result.bytes);
+    // The recovery reader can stop before an incomplete append. An audit
+    // must authenticate the entire file, including the last frame.
+    if (result.wire_bytes != size or size == 0) return error.InvalidVectorWalExtent;
     return .{
         .sha256 = audit.hash.?.finalResult(),
         .aes256_gcm_records = audit.counts.aes256_gcm_records,

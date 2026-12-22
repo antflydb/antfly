@@ -861,6 +861,17 @@ The verifier authenticates every frame at its
 logical offset and requires the entire file to end at the supplied
 commit length. A torn or extra tail fails verification.
 
+For a stopped repair directory where the original control is unavailable,
+replace `<committed-bytes>` with `--frames-only` to inspect a nonempty
+extent. The verifier authenticates each frame with its generation,
+logical offset and index identity, checks that the last frame ends at
+EOF, and reports the ciphertext digest and AES-256-GCM record count.
+It returns `directory_index_wal_frames` without `committed_bytes`.
+A file ending at an earlier complete frame can still pass this check.
+Keep the copy unverified for recovery and retirement until you can
+verify the trusted commit length. A physical report cannot substitute
+for a `directory_index_wal` entry.
+
 For a retained source-vector maintenance control, run
 `antfly storage verify-directory-source-control <file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE>`.
 Use the original control name even if the backup stores the file under a
