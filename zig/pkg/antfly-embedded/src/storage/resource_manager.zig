@@ -1495,7 +1495,7 @@ pub const ResourceManager = struct {
     dense_driver_admission: DenseWorkAdmission.Queue = .{},
     dense_aggregate_admission: bool = false,
     dense_scan_rotation: bool = false,
-    post_ingest_reclaim: bool = false,
+    post_ingest_reclaim: bool = true,
     trim_lock: std.atomic.Mutex = .unlocked,
     trimmed_write_epoch: u64 = 0,
     dense_timed_scan_rotation: bool = false,
@@ -1559,7 +1559,7 @@ pub const ResourceManager = struct {
     conservative_exact: bool = false,
     hybrid_query_snapshot: bool = false,
     dense_scoped_query_snapshot: bool = true,
-    dense_snapshot_ordinal_ranges: bool = false,
+    dense_snapshot_ordinal_ranges: bool = true,
     dense_query_snapshot_native_only: bool = false,
     dense_replay_subtrees: bool = true,
     dense_configured_bulk_build: bool = false,
@@ -1649,7 +1649,7 @@ pub const ResourceManager = struct {
             .hybrid_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_HYBRID_SNAPSHOT"),
             .dense_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT"),
             .dense_append_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_APPEND_SNAPSHOT"),
-            .dense_snapshot_ordinal_ranges = dense_perf.enabled("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES"),
+            .dense_snapshot_ordinal_ranges = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES", true),
             .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
             .dense_query_snapshot_native_only = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY"),
             .dense_replay_subtrees = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES", true),
@@ -1658,7 +1658,7 @@ pub const ResourceManager = struct {
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
-            .post_ingest_reclaim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM"),
+            .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
             .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
@@ -6389,6 +6389,13 @@ test "adaptive HBC benefit retains miss cost through all-hit samples" {
     });
     const after = manager.hbc_cache_benefit[@backingInt(HbcCacheClass.vector)].score;
     try std.testing.expect(after >= before);
+}
+
+test "post-ingest trimming and snapshot ranges default on with independent overrides" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM") orelse true, manager.post_ingest_reclaim);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES") orelse true, manager.dense_snapshot_ordinal_ranges);
 }
 
 test "post-ingest trim respects active leases and aggregate soft limits across owners" {
