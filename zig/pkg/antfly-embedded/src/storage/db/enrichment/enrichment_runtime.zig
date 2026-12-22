@@ -803,6 +803,10 @@ const NeighborRefKey = struct {
 
 const GeneratedReplayWindow = struct {
     alloc: Allocator,
+    // Only synchronous extraction can publish several selected children.
+    // Concurrent leaf lanes have their own window and never borrow the
+    // scanner's stack or its next document's selection.
+    receipt_group: ?*const enrichment_worker.PendingDocumentGroup = null,
     documents: std.ArrayListUnmanaged(derived_types.DerivedDocument) = .empty,
     deleted_keys: std.ArrayListUnmanaged([]u8) = .empty,
     artifact_delete_keys: std.ArrayListUnmanaged([]u8) = .empty,
@@ -12238,12 +12242,12 @@ fn recordIsolatedRequestErrorGuarded(runtime: *EnrichmentRuntime, window: ?*Gene
     // remain valid for consumers whose receipts are already current.
     var selected = std.ArrayListUnmanaged([]const u8).empty;
     defer selected.deinit(runtime.alloc);
-    if (std.mem.eql(u8, error_name, @errorName(error.ExtractionReprocessRequired)) and
-        (details.unpublished_children.len == 0 or receiptRequested(runtime, requestArtifactName(request))))
-    {
-        const shared = runtime.shared_pdf_windows orelse return error.EnrichmentSourceChanged;
-        const group = shared.receipt_group orelse return error.EnrichmentSourceChanged;
-        const owners = group.receiptConsumers(enrichment_types.generatedOutputName(request)) orelse return error.EnrichmentSourceChanged;
+    const group = if (window) |pending| pending.receipt_group else null;
+    const consumers = if (group != null and std.mem.eql(u8, error_name, @errorName(error.ExtractionReprocessRequired)))
+        group.?.receiptConsumers(enrichment_types.generatedOutputName(request))
+    else
+        null;
+    if (consumers) |owners| {
         for (indexes) |index| {
             for (owners) |owner| {
                 if (!std.mem.eql(u8, index, owner)) continue;
@@ -19110,6 +19114,8 @@ fn processPendingDocumentGroup(
     shared_windows.delayed_requests = delayed_requests;
     if (pending.producers != null) shared_windows.receipt_group = &pending;
     defer shared_windows.deinit();
+    window.receipt_group = shared_windows.receipt_group;
+    defer window.receipt_group = null;
     // Attempt recovery is indexed and runs once per exclusively owned replay
     // pass. Ordinary documents need no shared-PDF transaction or prefix seek.
     const previous_shared_windows = runtime.shared_pdf_windows;
@@ -19128,32 +19134,36 @@ fn processPendingDocumentGroup(
         if (window.hasDerivedItems()) try flushGeneratedReplayWindow(runtime, window);
         try guard.check();
         processed_request_count.* += 1;
-        if (std.mem.indexOfScalar(u64, delayed_requests, logicalRequestFingerprint(request)) != null) {
-            try delayed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), {});
+        // A materialized embedding names both the parent extraction and
+        // the exact child it consumes. A retained parent may be healthy
+        // even when its new chunker failed or is waiting for a retry.
+        const output = enrichment_types.generatedOutputName(request);
+        const parent = request.upstream_artifact_name;
+        const input = if (request.input_kind != .document) request.artifact_name else "";
+        if ((delayed_requests.len != 0 and std.mem.indexOfScalar(u64, delayed_requests, logicalRequestFingerprint(request)) != null) or
+            (delayed_artifacts.count() != 0 and (delayed_artifacts.contains(parent) or delayed_artifacts.contains(input))))
+        {
+            // The owner ticket re-plans the document. Delay all dependents
+            // without charging them terminal coverage or retry attempts.
+            try delayed_artifacts.put(runtime.alloc, output, {});
             continue;
         }
-        const input_name = if (request.upstream_artifact_name.len != 0) request.upstream_artifact_name else if (request.input_kind != .document) request.artifact_name else "";
-        if (delayed_artifacts.contains(input_name)) {
-            // Its owner ticket re-plans this entire document when due. A
-            // temporary dependency is never a terminal coverage outcome.
-            try delayed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), {});
-            continue;
-        }
-        if (failed_artifacts.get(input_name)) |err| {
-            try recordIsolatedRequestError(runtime, window, request, err);
-            if (request.kind == .asset or request.kind == .chunk_text)
-                try failed_artifacts.put(runtime.alloc, requestArtifactName(request), err);
-            continue;
+        if (failed_artifacts.count() != 0) {
+            if (failed_artifacts.getPtr(parent) orelse failed_artifacts.getPtr(input)) |cause| {
+                const err = cause.*;
+                try recordIsolatedRequestError(runtime, window, request, err);
+                try failed_artifacts.put(runtime.alloc, output, err);
+                continue;
+            }
         }
         if (try resumePersistedDocumentRequestFailure(runtime, window, request)) {
-            if (request.kind == .asset or request.kind == .chunk_text)
-                try failed_artifacts.put(runtime.alloc, requestArtifactName(request), error.ArtifactDependencyFailed);
+            try failed_artifacts.put(runtime.alloc, output, error.ArtifactDependencyFailed);
             continue;
         }
         enrichment_types.validateGeneratedEmbeddingInput(request) catch |err| {
             setActiveFailureFingerprint(runtime, requestFailureFingerprint(request));
             try recordIsolatedRequestError(runtime, window, request, err);
-            try failed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), err);
+            try failed_artifacts.put(runtime.alloc, output, err);
             continue;
         };
         if (shared_windows.completed(request_index)) continue;
@@ -19163,7 +19173,7 @@ fn processPendingDocumentGroup(
                 scheduler.rememberSource(runtime, requestFailureFingerprint(request), failure.primary_digest);
             setActiveFailureFingerprint(runtime, requestFailureFingerprint(request));
             if (try scheduleScannerRetry(runtime, request, err)) {
-                try delayed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), {});
+                try delayed_artifacts.put(runtime.alloc, output, {});
                 continue;
             }
             if ((runtime.retry_scheduler == null or isEnrichmentControlError(err) or enrichmentErrorDisposition(err) != .retryable_request) and
@@ -19172,8 +19182,7 @@ fn processPendingDocumentGroup(
             // debt. Reuse the cached failed preparation through processAsset;
             // sibling consumers can record dependency failure immediately.
             if (request.kind != .asset) {
-                if (request.kind == .chunk_text)
-                    try failed_artifacts.put(runtime.alloc, requestArtifactName(request), err);
+                try failed_artifacts.put(runtime.alloc, output, err);
                 try recordIsolatedRequestError(runtime, window, request, err);
                 continue;
             }
@@ -19203,7 +19212,7 @@ fn processPendingDocumentGroup(
                     // Do not reinstall the document owner on the scoped retry path.
                     if (runtime.active_failure_fingerprint == 0) return err;
                     const children = shared_windows.unpublished_children.items[child_start..];
-                    const missing: []const []const u8 = if (children.len != 0) children else &.{requestArtifactName(request)};
+                    const missing: []const []const u8 = if (children.len != 0) children else &.{output};
                     if (try scheduleScannerRetry(runtime, request, err)) {
                         for (missing) |name| try delayed_artifacts.put(runtime.alloc, name, {});
                         continue;
@@ -19214,16 +19223,16 @@ fn processPendingDocumentGroup(
                     try recordIsolatedRequestErrorGuarded(runtime, window, request, @errorName(err), requestAttemptNumber(runtime), .{ .unpublished_children = children });
                     continue;
                 };
-                if (!succeeded) try failed_artifacts.put(runtime.alloc, requestArtifactName(request), error.ArtifactDependencyFailed);
+                if (!succeeded) try failed_artifacts.put(runtime.alloc, output, error.ArtifactDependencyFailed);
             },
             .chunk_text => processChunkText(runtime, request, chunk_cache, window, prepared_sources) catch |err| {
                 if (try scheduleScannerRetry(runtime, request, err)) {
-                    try delayed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), {});
+                    try delayed_artifacts.put(runtime.alloc, output, {});
                     continue;
                 }
                 if ((runtime.retry_scheduler == null or isEnrichmentControlError(err) or enrichmentErrorDisposition(err) != .retryable_request) and
                     shouldYieldRequestErrorFor(runtime, requestFailureFingerprint(request), err)) return err;
-                try failed_artifacts.put(runtime.alloc, requestArtifactName(request), err);
+                try failed_artifacts.put(runtime.alloc, output, err);
                 try recordIsolatedRequestError(runtime, window, request, err);
                 continue;
             },
@@ -19231,11 +19240,12 @@ fn processPendingDocumentGroup(
                 var media_selection: ?MediaEmbeddingSelection = null;
                 processDenseEmbedding(runtime, request, chunk_cache, prepared_sources, window, &media_selection) catch |err| {
                     if (try scheduleScannerRetry(runtime, request, err)) {
-                        try delayed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), {});
+                        try delayed_artifacts.put(runtime.alloc, output, {});
                         continue;
                     }
                     if ((runtime.retry_scheduler == null or isEnrichmentControlError(err) or enrichmentErrorDisposition(err) != .retryable_request) and
                         shouldYieldRequestErrorFor(runtime, requestFailureFingerprint(request), err)) return err;
+                    try failed_artifacts.put(runtime.alloc, output, err);
                     try recordIsolatedRequestError(runtime, window, request, err);
                     continue;
                 };
@@ -19246,11 +19256,12 @@ fn processPendingDocumentGroup(
             },
             .sparse_embedding => processSparseEmbedding(runtime, request, chunk_cache, window) catch |err| {
                 if (try scheduleScannerRetry(runtime, request, err)) {
-                    try delayed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), {});
+                    try delayed_artifacts.put(runtime.alloc, output, {});
                     continue;
                 }
                 if ((runtime.retry_scheduler == null or isEnrichmentControlError(err) or enrichmentErrorDisposition(err) != .retryable_request) and
                     shouldYieldRequestErrorFor(runtime, requestFailureFingerprint(request), err)) return err;
+                try failed_artifacts.put(runtime.alloc, output, err);
                 try recordIsolatedRequestError(runtime, window, request, err);
                 continue;
             },
@@ -44534,48 +44545,23 @@ fn queueArtifactCoverageOutcomeForPlan(
     extraction_generation: ?u64,
 ) !void {
     const manager = runtime.index_manager;
-    const indexes = try affectedIndexesForRequestAlloc(runtime, request);
-    defer freeAffectedIndexes(runtime, indexes);
-    // A promotion can succeed just before a catalog replacement. Only the
-    // generation that supplied the chunkers can be credited for those bytes.
+    // A promotion may finish just before a catalog replacement. Use one
+    // immutable generation for provider, direct consumers and receipt keys.
     var pinned = try manager.acquireWritePlanSnapshot();
     defer pinned.release();
+    if (pinned.generation() != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
     if (extraction_generation) |generation| if (generation != pinned.generation()) return error.EnrichmentSourceChanged;
-    const readiness = @import("../artifact_producer_readiness.zig");
-    for (indexes) |index_name| {
-        const sources, const generation = blk: {
-            manager.catalog_mutex.lockShared();
-            defer manager.catalog_mutex.unlockShared();
-            if (pinned.generation() != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
-            if (manager.graphIndex(index_name) == null) {
-                for (manager.text_indexes.items) |entry| {
-                    if (std.mem.eql(u8, entry.config.name, index_name)) break;
-                } else continue;
-            }
-            const requirements = if (pinned.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-            _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
-            // Bind the outcome to the same live index as the recipe.
-            // Drop/recreate after this unlock is fenced at application.
-            const current = manager.coverageGenerationForIndex(index_name) orelse continue;
-            break :blk .{ try manager.artifactSourceNamesForIndexAlloc(runtime.alloc, index_name), current };
-        };
-        defer freeAffectedIndexes(runtime, sources);
-        const selection = if (runtime.shared_pdf_windows) |shared| shared.receipt_group else null;
-        if (selection) |group| {
-            if (sources.len != 0) {
-                for (sources) |source| {
-                    if (group.includesProducer(source)) break;
-                } else continue;
-            }
+    const plan = pinned.plan();
+    const targets = try plan.local_coverage.targetsFor(plan, request);
+    var aggregate: ?[]const u8 = null;
+    for (targets) |target| {
+        if (window.receipt_group) |group| if (!group.includesProducer(target.source)) continue;
+        if (aggregate == null or !std.mem.eql(u8, aggregate.?, target.index)) {
+            try queueDerivedCoverageOutcomeForScope(runtime, window, target.index, target.generation, null, request, outcome);
+            aggregate = target.index;
         }
-        try queueDerivedCoverageOutcomeForScope(runtime, window, index_name, generation, null, request, outcome);
-        for (sources) |source| {
-            if (selection) |group| if (!group.includesProducer(source)) continue;
-            if (!readiness.localSourceProduced(pinned.plan(), requestArtifactName(request), source)) continue;
-            const scope = try readiness.localScopeAlloc(runtime.alloc, index_name, source, pinned.plan());
-            defer runtime.alloc.free(scope);
-            try queueDerivedCoverageOutcomeForScope(runtime, window, index_name, generation, scope, request, outcome);
-        }
+        if (target.scope) |scope|
+            try queueDerivedCoverageOutcomeForScope(runtime, window, target.index, target.generation, scope, request, outcome);
     }
 }
 
@@ -46670,13 +46656,20 @@ fn deinitCoverageOutcomeTransition(alloc: Allocator, transition: CoverageOutcome
     clearCoverageFailureGuards(alloc, &failure_guards);
 }
 
+fn currentCoverageGeneration(runtime: *EnrichmentRuntime, index_name: []const u8) ?u64 {
+    const manager = runtime.index_manager;
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    return manager.coverageGenerationForIndex(index_name);
+}
+
 fn markDerivedCoverageOutcomeForIndex(
     runtime: *EnrichmentRuntime,
     index_name: []const u8,
     request: enrichment_types.GeneratedEnrichmentRequest,
     outcome: CoverageOutcome,
 ) !void {
-    const generation = runtime.index_manager.coverageGenerationForIndex(index_name) orelse return;
+    const generation = currentCoverageGeneration(runtime, index_name) orelse return;
     var transition = try initCoverageOutcomeTransition(runtime, index_name, generation, request.doc_key, request.sequence, outcome);
     defer deinitCoverageOutcomeTransition(runtime.alloc, transition);
     if (outcome == .terminal_failed) {
@@ -46755,7 +46748,7 @@ fn queueDerivedCoverageOutcomeForIndex(
     request: enrichment_types.GeneratedEnrichmentRequest,
     outcome: CoverageOutcome,
 ) !void {
-    const generation = runtime.index_manager.coverageGenerationForIndex(index_name) orelse return;
+    const generation = currentCoverageGeneration(runtime, index_name) orelse return;
     return queueDerivedCoverageOutcomeForScope(runtime, window, index_name, generation, null, request, outcome);
 }
 
@@ -47182,6 +47175,132 @@ test "terminal coverage revalidates durable debt under the failure fence" {
     try std.testing.expect(!still_pending);
     try std.testing.expectEqual(@as(usize, 1), failure_state.checks);
     try std.testing.expect(!failure_state.fence_held);
+}
+
+test "producer readiness local receipt migration isolates deferred assets from the scanner" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/deferred", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false }, .enrichment = .{ .enable_without_producers = true } });
+    defer db.close();
+    const manager = db.core.index_manager;
+    try manager.addEnrichment(db.core.store, .{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" });
+    try manager.addEnrichment(db.core.store, .{ .name = "copy", .kind = .asset, .source_artifact_name = "summary", .producer_json = "{\"type\":\"copy\"}" });
+    try manager.addAllNoBackfill(db.core.store, &.{
+        .{ .name = "direct", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"summary\"}]}" },
+        .{ .name = "downstream", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" },
+    });
+    const runtime = db.enrichment_runtime.?;
+    var pending = std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRequest).empty;
+    defer pending.deinit(a);
+    var prepared: ?*PreparedDocumentSourceCache = null;
+    const lane = blk: {
+        var pin = try manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        var request = for (pin.plan().generated_templates) |candidate| {
+            if (std.mem.eql(u8, candidate.artifact_name, "summary")) break candidate;
+        } else return error.TestUnexpectedResult;
+        request.doc_key = "prior";
+        request.sequence = 7;
+        try pending.append(a, request);
+        break :blk try prepareAssetLane(runtime, &pending, 0, null, &prepared);
+    };
+    defer runtime.alloc.destroy(lane);
+    defer lane.deinitOwned();
+
+    // The scanner can already be executing the next document when a
+    // provider completes. Neither interleaving can credit the copy.
+    var next = enrichment_worker.PendingDocumentGroup{ .doc_key = "other", .sequence = 8, .producers = .empty };
+    defer next.producers.?.deinit(a);
+    try next.producers.?.put(a, "unrelated", .empty);
+    var scanner = SharedPdfWindowScheduler.init(runtime, &.{}, 8);
+    defer scanner.deinit();
+    scanner.receipt_group = &next;
+    for ([_]?*SharedPdfWindowScheduler{ &scanner, null }) |active| {
+        runtime.shared_pdf_windows = active;
+        defer runtime.shared_pdf_windows = null;
+        try queueArtifactCoverageOutcomeForRequest(runtime, &lane.window, lane.requests[0], .produced);
+        const transitions = lane.window.coverage_transitions.items;
+        try std.testing.expectEqual(@as(usize, 2), transitions.len);
+        try std.testing.expect(transitions[0].source_specific != transitions[1].source_specific);
+        for (transitions) |transition| try std.testing.expectEqualStrings("direct", transition.index_name);
+        clearQueuedCoverageTransitions(runtime.alloc, &lane.window.coverage_transitions, &lane.window.coverage_transition_keys);
+    }
+
+    // Compiling the direct edge must preserve existing persisted keys.
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const expected = try @import("../artifact_producer_readiness.zig").localScopeAlloc(a, "direct", "summary", pin.plan());
+    defer a.free(expected);
+    const targets = try pin.plan().local_coverage.targetsFor(pin.plan(), lane.requests[0]);
+    try std.testing.expectEqual(@as(usize, 1), targets.len);
+    try std.testing.expectEqualStrings(expected, targets[0].scope.?);
+    try std.testing.expectEqual(manager.coverageGenerationForIndex("direct").?, targets[0].generation);
+
+    var stale = lane.requests[0];
+    stale.source_field = "replacement";
+    try std.testing.expectError(error.EnrichmentSourceChanged, queueArtifactCoverageOutcomeForRequest(runtime, &lane.window, stale, .produced));
+    try std.testing.expect(lane.window.isEmpty());
+}
+
+test "producer readiness local receipt migration blocks embeddings of a failed inline chunker" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dependencies", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false }, .enrichment = .{ .enable_without_producers = true } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"version_field\":\"version\",\"content_type_field\":\"mime\"}}}" });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    try manager.addEnrichment(db.core.store, .{ .name = "broken", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"model\":\"fixed\",\"store_chunks\":true}" });
+    try manager.addEnrichment(db.core.store, .{ .name = "vectors", .kind = .embedding, .field = "text", .source_artifact_name = "broken", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"model\"}" });
+    try manager.addAllNoBackfill(db.core.store, &.{.{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"vectors\"}]}" }});
+    const Probe = struct {
+        calls: usize = 0,
+        fn fail(raw: *anyopaque, _: Allocator, _: []const u8, _: @import("inference_chunker").Input, _: chunking_types_mod.Config, _: inference_request_context.RequestContext) ![]@import("inference_chunker").Chunk {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return error.BadUnitInput;
+        }
+    };
+    var probe = Probe{};
+    const runtime = db.enrichment_runtime.?;
+    const prior = runtime.config.chunk_provider;
+    runtime.config.chunk_provider = .{ .ptr = &probe, .boundary_dispatch = @import("../../../chunking/provider.zig").CallbackBoundary.local_dispatch, .chunk_input_with_context_callback = @ptrCast(&Probe.fail) };
+    defer runtime.config.chunk_provider = prior;
+    var prepared = PreparedDocumentSourceCache.init(runtime);
+    defer prepared.deinit();
+    var chunks = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(runtime.alloc, &chunks);
+    var plans = std.ArrayListUnmanaged(RequestPlanCacheEntry).empty;
+    defer freeRequestPlanCache(runtime.alloc, &plans);
+    var plain = std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRequest).empty;
+    defer plain.deinit(runtime.alloc);
+    var vectors = std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRequest).empty;
+    defer vectors.deinit(runtime.alloc);
+    var assets = std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRequest).empty;
+    defer assets.deinit(runtime.alloc);
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    var count: u64 = 0;
+    try processPendingDocumentGroup(runtime, .{ .doc_key = "early", .sequence = db.core.nextDerivedSequence() }, &chunks, &plans, &plain, &vectors, &assets, &window, &count, .{}, &prepared);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(u64, 2), count);
+    try std.testing.expectEqual(@as(usize, 0), vectors.items.len);
+    try std.testing.expectEqual(@as(usize, 0), plain.items.len);
+    try std.testing.expect(window.receipt_group == null);
+    for (window.coverage_transitions.items) |transition| {
+        try std.testing.expectEqualStrings("semantic", transition.index_name);
+        try std.testing.expectEqual(CoverageOutcome.terminal_failed, transition.outcome);
+    }
 }
 
 test "producer readiness local receipt migration keeps one outcome per source and generation" {

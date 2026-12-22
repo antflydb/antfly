@@ -2703,58 +2703,41 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             outcome: DerivedCoverageOutcome,
             children_complete: bool,
         ) !void {
-            // `indexesDependingOnArtifact` and `derivedCoverageAppliesToIndex` both
-            // walk live `enrichments`/`dense_indexes`/`sparse_indexes`/`graph_indexes`/
-            // `text_indexes` arrays on the IndexManager. This runs from the pre-lock
-            // precompute path (no exclusive apply lock held), so take the catalog's
-            // own shared lock for this short, allocation-only scan -- never held
-            // across chunking, rendering, or model inference -- instead of reading
-            // those arrays while a concurrent catalog publish could replace or free
-            // them.
+            // Keep foreground preparation and replay on the same direct
+            // consumer paths. No mutable catalog borrow survives the pin.
             var pinned = try S.ownerField(db, "core").*.index_manager.acquireWritePlanSnapshot();
             defer pinned.release();
-            const requirements = if (pinned.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-            _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
-            S.ownerField(db, "core").*.index_manager.catalog_mutex.lockShared();
-            defer S.ownerField(db, "core").*.index_manager.catalog_mutex.unlockShared();
-            const consumers = try S.ownerField(db, "core").*.index_manager.indexesDependingOnArtifact(alloc, requestArtifactName(request));
-            defer {
-                for (consumers) |name| alloc.free(name);
-                alloc.free(consumers);
+            const plan = pinned.plan();
+            const targets = try plan.local_coverage.targetsFor(plan, request);
+            if (targets.len == 0) {
+                // Standalone producers still need a current definition for
+                // the foreground commit even when they have no receipts.
+                const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+                _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
+                return;
             }
-            for (consumers) |index_name| {
-                // A produced artifact says nothing about its dense/sparse
-                // consumers, whose embedding lanes settle their own outcomes; only
-                // graph and full_text consumers are settled by the producer.
-                const applies = db.derivedCoverageAppliesToIndex(.graph, index_name) or
-                    db.derivedCoverageAppliesToIndex(.full_text, index_name);
-                if (!applies) continue;
-                const readiness = @import("artifact_producer_readiness.zig");
-                const sources = try S.ownerField(db, "core").*.index_manager.artifactSourceNamesForIndexAlloc(alloc, index_name);
-                defer {
-                    for (sources) |source| alloc.free(source);
-                    alloc.free(sources);
+            const artifact = requestArtifactName(request);
+            var aggregate: ?[]const u8 = null;
+            for (targets) |target| {
+                // Default text indexes are covered by the primary write.
+                const scope = target.scope orelse continue;
+                if (!children_complete and !std.mem.eql(u8, target.source, artifact)) continue;
+                if ((children_complete or !target.multiple_sources) and
+                    (aggregate == null or !std.mem.eql(u8, aggregate.?, target.index)))
+                {
+                    try appendArtifactOutcome(alloc, out, target.index, request.doc_key, outcome);
+                    aggregate = target.index;
                 }
-                const all_sources_complete = children_complete or for (sources) |source| {
-                    if (!std.mem.eql(u8, source, requestArtifactName(request))) break false;
-                } else true;
-                if (all_sources_complete) {
-                    const owned_index_name = try alloc.dupe(u8, index_name);
-                    errdefer alloc.free(owned_index_name);
-                    const owned_doc_key = try alloc.dupe(u8, request.doc_key);
-                    errdefer alloc.free(owned_doc_key);
-                    try out.append(alloc, .{ .index_name = owned_index_name, .doc_key = owned_doc_key, .outcome = outcome });
-                }
-                for (sources) |source| {
-                    if (!children_complete and !std.mem.eql(u8, source, requestArtifactName(request))) continue;
-                    if (!readiness.localSourceProduced(pinned.plan(), requestArtifactName(request), source)) continue;
-                    const scope = try readiness.localScopeAlloc(alloc, index_name, source, pinned.plan());
-                    errdefer alloc.free(scope);
-                    const document = try alloc.dupe(u8, request.doc_key);
-                    errdefer alloc.free(document);
-                    try out.append(alloc, .{ .index_name = scope, .doc_key = document, .outcome = outcome });
-                }
+                try appendArtifactOutcome(alloc, out, scope, request.doc_key, outcome);
             }
+        }
+
+        fn appendArtifactOutcome(alloc: Allocator, out: *std.ArrayListUnmanaged(PrecomputedCoverageOutcome), index: []const u8, document: []const u8, outcome: DerivedCoverageOutcome) !void {
+            const name = try alloc.dupe(u8, index);
+            errdefer alloc.free(name);
+            const doc = try alloc.dupe(u8, document);
+            errdefer alloc.free(doc);
+            try out.append(alloc, .{ .index_name = name, .doc_key = doc, .outcome = outcome });
         }
 
         pub fn appendPrecomputedCoverageCandidate(

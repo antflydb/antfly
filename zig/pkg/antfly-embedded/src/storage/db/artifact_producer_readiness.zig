@@ -553,8 +553,12 @@ pub fn localScopeAlloc(alloc: std.mem.Allocator, index: []const u8, artifact: []
 /// Traverse each dependency edge once. Hash selected requirement IDs in their
 /// original plan order so existing v2 coverage receipts remain valid.
 pub fn localScopeAllocWithBudget(alloc: std.mem.Allocator, index: []const u8, artifact: []const u8, plan: *const Manager.WritePlanSnapshot, budget: ?*@import("artifact_scan_budget.zig").Budget) ![]u8 {
-    if (budget) |b| try b.consume(index.len +| artifact.len);
     const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+    return localScopeForRequirements(alloc, index, artifact, requirements, budget);
+}
+
+fn localScopeForRequirements(alloc: std.mem.Allocator, index: []const u8, artifact: []const u8, requirements: *const @import("artifact_completion_plan.zig").Plan, budget: ?*@import("artifact_scan_budget.zig").Budget) ![]u8 {
+    if (budget) |b| try b.consume(index.len +| artifact.len);
     if (budget) |b| if (requirements.nodes.len > b.max_visits -| b.visits) return error.ResourceBudgetExceeded;
     var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer arena.deinit();
@@ -611,15 +615,85 @@ pub const LocalReceiptCheck = struct {
     }
 };
 
-pub fn localSourceProduced(plan: *const Manager.WritePlanSnapshot, artifact: []const u8, source: []const u8) bool {
-    if (std.mem.eql(u8, artifact, source)) return true;
-    const requirements = if (plan.completion_plan) |*value| value else return false;
-    for (requirements.nodes) |node| {
-        if (node.kind != .unit_children or !std.mem.eql(u8, node.artifact, source)) continue;
-        const ordinal = node.parent_template orelse continue;
-        if (ordinal < plan.generated_templates.len and std.mem.eql(u8, plan.generated_templates[ordinal].artifact_name, artifact)) return true;
+/// Direct consumers of each published output, compiled with the provider
+/// definitions. A parent publishes its inline chunkers, but a downstream
+/// generator or embedding must settle its own output. All retained bytes
+/// belong to the immutable completion plan's arena.
+pub const LocalCoverage = struct {
+    const Plan = @import("artifact_completion_plan.zig").Plan;
+    pub const Target = struct {
+        index: []const u8,
+        generation: u64,
+        source: []const u8,
+        scope: ?[]const u8,
+        multiple_sources: bool,
+    };
+    const Route = struct {
+        ordinal: ?u32 = null,
+        targets: std.ArrayList(Target) = .empty,
+    };
+    by_producer: std.StringHashMapUnmanaged(Route) = .empty,
+
+    pub fn targetsFor(self: *const @This(), plan: *const Manager.WritePlanSnapshot, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) ![]const Target {
+        const name = @import("enrichment/enrichment_types.zig").requestArtifactName(request);
+        const route = self.by_producer.getPtr(name) orelse return &.{};
+        // Check the actual recipe on every publication. Usually there is
+        // one candidate. If several definitions share an output, fall back
+        // to the plan's canonical lookup.
+        if (route.ordinal) |ordinal| {
+            if (@import("artifact_producer_input.zig").sameDefinition(request, plan.generated_templates[ordinal])) return route.targets.items;
+        }
+        const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+        _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
+        return route.targets.items;
     }
-    return false;
+
+    pub fn init(manager: *const Manager, plan: *Plan) !@This() {
+        var result: @This() = .{};
+        if (plan.providers.len == 0) return result;
+        for (manager.text_indexes.items) |entry| {
+            if (entry.source_artifact_names.len != 0) {
+                for (entry.source_artifact_names) |source|
+                    try result.add(plan, entry.config, source, entry.source_artifact_names.len);
+            } else if (entry.chunk_name) |source| {
+                try result.add(plan, entry.config, source, 1);
+            } else {
+                // Legacy default full-text indexes have only an aggregate.
+                for (manager.enrichments.items) |producer| if (producer.full_text_index)
+                    try result.add(plan, entry.config, producer.name, 0);
+            }
+        }
+        for (manager.graph_indexes.items) |entry| {
+            for (entry.artifact_sources) |source|
+                try result.add(plan, entry.config, source.artifact_name, entry.artifact_sources.len);
+        }
+        for (plan.nodes) |node| {
+            if (node.kind != .generated or (node.generated_kind != .asset and node.generated_kind != .chunk_text)) continue;
+            if (result.by_producer.getPtr(node.artifact)) |route| route.ordinal = node.template;
+        }
+        return result;
+    }
+
+    fn add(self: *@This(), plan: *Plan, config: @import("types.zig").IndexConfig, name: []const u8, count_sources: usize) !void {
+        const a = plan.arena.allocator();
+        const source = try a.dupe(u8, name);
+        const entry = try self.by_producer.getOrPut(a, localSourceOwner(plan, source));
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const scope = if (count_sources != 0) try localScopeForRequirements(a, config.name, source, plan, null) else null;
+        try entry.value_ptr.targets.append(a, .{
+            .index = if (scope) |value| value[0..config.name.len] else try a.dupe(u8, config.name),
+            .generation = keys.derivedCoverageGenerationForConfig(config.coverage_generation, config.config_json),
+            .source = source,
+            .scope = scope,
+            .multiple_sources = count_sources > 1,
+        });
+    }
+};
+
+fn localSourceOwner(plan: *const @import("artifact_completion_plan.zig").Plan, source: []const u8) []const u8 {
+    const index = plan.unit_children.get(source) orelse return source;
+    const child = plan.nodes[index];
+    return if (child.parent_template != null) child.upstream else source;
 }
 
 const TestStore = struct {
@@ -746,11 +820,10 @@ test "privacy producer readiness local source receipts exclude upstream and sibl
     };
     var completion_plan: @import("artifact_completion_plan.zig").Plan = .{ .arena = std.heap.ArenaAllocator.init(alloc), .catalog = @splat(2), .digest = @splat(3), .nodes = &nodes, .providers = &.{}, .definitions = .empty };
     defer completion_plan.arena.deinit();
+    try completion_plan.unit_children.put(completion_plan.arena.allocator(), "chunks", 0);
     plan.completion_plan = completion_plan;
-    try std.testing.expect(localSourceProduced(&plan, "units", "chunks"));
-    try std.testing.expect(localSourceProduced(&plan, "relations", "relations"));
-    try std.testing.expect(!localSourceProduced(&plan, "units", "relations"));
-    try std.testing.expect(!localSourceProduced(&plan, "relations", "chunks"));
+    try std.testing.expectEqualStrings("units", localSourceOwner(&completion_plan, "chunks"));
+    try std.testing.expectEqualStrings("relations", localSourceOwner(&completion_plan, "relations"));
     const text = try localScopeAlloc(alloc, "search", "chunks", &plan);
     defer alloc.free(text);
     const graph = try localScopeAlloc(alloc, "search", "relations", &plan);

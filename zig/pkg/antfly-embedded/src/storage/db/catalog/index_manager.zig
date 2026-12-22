@@ -6753,6 +6753,7 @@ pub const IndexManager = struct {
         /// Catalog-wide completion requirements include projections and
         /// resolver/promotion work that never appears in the provider queue.
         completion_plan: ?@import("../artifact_completion_plan.zig").Plan = null,
+        local_coverage: @import("../artifact_producer_readiness.zig").LocalCoverage = .{},
         group_sources: ?@import("../group_source_mutations.zig").Plan = null,
         /// For each chunk template, indexes of embedding templates consuming
         /// its artifact. Compiling this adjacency once avoids an all-template
@@ -7374,6 +7375,7 @@ pub const IndexManager = struct {
         errdefer alloc.free(catalog_resolvers);
         var completion_plan = try @import("../artifact_completion_plan.zig").Plan.init(alloc, .{ .indexes = catalog_indexes, .enrichments = catalog_enrichments, .resolvers = catalog_resolvers }, generated_templates);
         errdefer completion_plan.deinit();
+        const local_coverage = try @import("../artifact_producer_readiness.zig").LocalCoverage.init(self, &completion_plan);
         // Compile admission identities once per immutable catalog generation.
         var external_spaces: std.StringHashMapUnmanaged([]u8) = .empty;
         errdefer {
@@ -7439,6 +7441,7 @@ pub const IndexManager = struct {
             .pdf_page_outputs = pdf_page_outputs,
             .group_sources = group_sources,
             .completion_plan = completion_plan,
+            .local_coverage = local_coverage,
             .chunk_dependents = chunk_dependents,
             .text_requires_root = text_requires_root,
             .text_fields = try text_fields.toOwnedSlice(alloc),
