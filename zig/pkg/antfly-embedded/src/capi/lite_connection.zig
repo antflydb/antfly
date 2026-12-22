@@ -375,6 +375,10 @@ pub const PreparedPublication = struct {
         // Namespace and catalog are stable under the owner fence. The native
         // writer validates the captured source digests/incarnations and lease
         // inside its live transaction, preserving unrelated primary commits.
+        if (batch.local_chunks != null) {
+            if (guards.len != 1 or guards[0].local_chunks == null) return error.InvalidGeneratedSourceGuard;
+            try self.guardDocument(database, guards[0].local_chunks.?.source.doc_key);
+        }
         const result = database.publishPreparedGeneratedBatch(batch, promotions, deletes, guards, fence) catch |err| switch (err) {
             error.EnrichmentSourceChanged, error.EnrichmentLeaseFenceLost => return error.EnrichmentWaitCanceled,
             else => return err,

@@ -816,7 +816,13 @@ pub const LocalCoverage = struct {
 
     pub fn projectionFor(self: *const @This(), plan: *const Manager.WritePlanSnapshot, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !Projection {
         const name = @import("enrichment/enrichment_types.zig").requestArtifactName(request);
-        const route = self.by_producer.getPtr(name) orelse return error.EnrichmentSourceChanged;
+        const route = self.by_producer.getPtr(name) orelse {
+            // A standalone asset can run without any projection. Its local
+            // writer checks the producer recipe in the storage transaction.
+            // Chunks require a live plan entry even for vector-only cleanup.
+            if (request.kind == .asset) return .{};
+            return error.EnrichmentSourceChanged;
+        };
         // Check the actual recipe on every publication. Usually there is
         // one candidate. If several definitions share an output, fall back
         // to the plan's canonical lookup.
@@ -872,9 +878,11 @@ pub const LocalCoverage = struct {
             // A vector-only chunker can still withdraw stored rows. Keep a
             // definition even when there is no text or graph receipt.
             const name = @import("enrichment/enrichment_types.zig").requestArtifactName(templates[ordinal]);
-            const route = try result.by_producer.getOrPut(plan.arena.allocator(), name);
-            if (!route.found_existing) route.value_ptr.* = .{};
-            route.value_ptr.ordinal = ordinal;
+            if (result.by_producer.getPtr(name)) |route| {
+                route.ordinal = ordinal;
+            } else if (node.generated_kind == .chunk_text or templates[ordinal].consumer_indexes.len != 0) {
+                try result.by_producer.putNoClobber(plan.arena.allocator(), name, .{ .ordinal = ordinal });
+            }
         }
         return result;
     }

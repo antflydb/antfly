@@ -8327,8 +8327,18 @@ const RuntimeStore = struct {
         const io = store.file.runtime();
         if (!store.generation_lock.tryLockShared(io)) return error.WouldBlock;
         defer store.generation_lock.unlockShared(io);
-        var file = try native.NativeFile.openWithIo(store.allocator, io, store.file.path, .{ .read_only = true });
+        // Recovery treats an unreadable checkpoint slot or manifest as a
+        // reason to try the older slot. Don't let that fallback consume a
+        // cancellation and certify a stale replay cut. Deliver cancellation
+        // at the boundaries of the short, nonblocking reader open instead.
+        try io.checkCancel();
+        var file = open: {
+            const previous = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(previous);
+            break :open try native.NativeFile.openWithIo(store.allocator, io, store.file.path, .{ .read_only = true });
+        };
         errdefer file.close();
+        try io.checkCancel();
         // An independently restored path can reuse a replay generation. Its
         // checkpoint cannot certify visibility for the retained namespace.
         if (!file.sameDataFile(&store.file)) return error.EnrichmentSourceChanged;

@@ -11819,6 +11819,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             index_ref: index_manager_mod.ManagedIndexRef,
             changed_embedding_names: ?*std.StringHashMapUnmanaged(void),
         ) ManagedIndexBatchApplicability {
+            // Match the targeted journal record on the inline path too.
+            // The embedding publisher retires its own rows after success.
+            if (batch.local_chunks != null and index_ref.kind != .full_text and index_ref.kind != .graph)
+                return .irrelevant;
             switch (index_ref.kind) {
                 .full_text, .algebraic => {
                     if (managedIndexDeleteKeysAffectProjection(index_manager, index_ref, batch.deleted_keys) or
