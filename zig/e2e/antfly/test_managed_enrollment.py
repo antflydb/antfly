@@ -7110,6 +7110,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_numeric_label():
+            # Only the separator and the divisor depend on private inputs.
+            return reads.execute(
+                "SELECT concat_ws(CASE WHEN l.notes = %s THEN '-' ELSE '/' END, "
+                "concat('row', 's'), mod(abs(-7), "
+                "CASE WHEN r.notes = %s THEN 4 ELSE 2 END)) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker, rows[0][2]),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def conditional_values():
             return reads.execute(
                 "SELECT r._id, coalesce(nullif(l.notes, %s), r.notes), "
@@ -7551,6 +7564,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ("ab", "ba"),
                 ("ab", "ba"),
             ]
+            assert protected_numeric_label() == [("rows-3",), ("rows/1",), ("rows/1",)]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
                 (split_key, rows[1][2], rows[1][2], rows[1][2]),
@@ -7764,6 +7778,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text,
             protected_text_part,
             protected_text_slice,
+            protected_numeric_label,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -7881,6 +7896,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text,
             protected_text_part,
             protected_text_slice,
+            protected_numeric_label,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -7995,6 +8011,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             ]
 
         for operator, pattern, expected in (
+            ("LIKE", "0-lower", rows[:1]),
+            ("LIKE", "z-upper", rows[-1:]),
+            ("LIKE", "missing", []),
             ("LIKE", "0-%", rows[:1]),
             ("LIKE", "z-%", rows[-1:]),
             ("LIKE", "z-__per", rows[-1:]),
@@ -8585,6 +8604,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text,
             protected_text_part,
             protected_text_slice,
+            protected_numeric_label,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,

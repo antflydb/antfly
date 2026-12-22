@@ -74,11 +74,14 @@ const ScalarInputs = struct {
         if (std.mem.eql(u8, name, "btrim")) return .trim;
         if (std.mem.eql(u8, name, "char_length") or std.mem.eql(u8, name, "character_length")) return .length;
         for ([_]local.sql_scalar.Function{
-            .length,   .octet_length, .bit_length,   .lower,      .upper,
-            .nullif,   .digest,       .convert_from, .convert_to, .starts_with,
-            .strpos,   .hmac,         .replace,      .split_part, .coalesce,
-            .greatest, .least,        .substring,    .left,       .right,
-            .trim,     .ltrim,        .rtrim,        .reverse,    .translate,
+            .length,    .octet_length, .bit_length,   .lower,      .upper,
+            .nullif,    .digest,       .convert_from, .convert_to, .starts_with,
+            .strpos,    .hmac,         .replace,      .split_part, .coalesce,
+            .greatest,  .least,        .substring,    .left,       .right,
+            .trim,      .ltrim,        .rtrim,        .reverse,    .translate,
+            .abs,       .ceil,         .floor,        .round,      .trunc,
+            .sign,      .sqrt,         .power,        .mod,        .concat,
+            .concat_ws,
         }) |builtin| {
             if (std.mem.eql(u8, name, @tagName(builtin))) return builtin;
         }
@@ -1599,5 +1602,32 @@ test "managed text slices bind optional width and trim inputs before execution" 
     try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2) and selected.isSet(3));
     try std.testing.expect(!directAggregate(&trimmed));
     const malformed: Scalar = .{ .call = .{ .name = "substring", .args = &.{ &text, &start, &width, &chars } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+}
+
+test "managed numeric and variadic expressions bind hidden arguments and reject nested aggregates" {
+    const Scalar = local.sql_ast.Scalar;
+    const separator: Scalar = .{ .column = "separator" };
+    const number: Scalar = .{ .column = "number" };
+    const divisor: Scalar = .{ .column = "divisor" };
+    const label: Scalar = .{ .literal = .{ .string = "result" } };
+    const magnitude: Scalar = .{ .call = .{ .name = "abs", .args = &.{&number} } };
+    const remainder: Scalar = .{ .call = .{ .name = "mod", .args = &.{ &magnitude, &divisor } } };
+    const formatted: Scalar = .{ .call = .{ .name = "concat_ws", .args = &.{ &separator, &label, &remainder } } };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "number", "unused", "divisor", "separator" },
+        .selected = &selected,
+    };
+    try ScalarInputs.visitProjection(inputs, &formatted);
+    try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2) and selected.isSet(3));
+    try std.testing.expect(!directAggregate(&formatted));
+    const aggregate: Scalar = .{ .call = .{ .name = "sum", .args = &.{&remainder} } };
+    try std.testing.expect(directAggregate(&aggregate));
+    const nested: Scalar = .{ .call = .{ .name = "round", .args = &.{ &aggregate, &divisor } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
+    const malformed: Scalar = .{ .call = .{ .name = "concat_ws", .args = &.{&separator} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }

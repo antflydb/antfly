@@ -1271,7 +1271,21 @@ pub const Context = struct {
                 check.narrowPrimaryInterval(.gte, point);
                 check.narrowPrimaryInterval(.lte, point);
             }
-            if (KeyInterval.contradictory(check.managed_primary_bounds)) conditions_out.empty = true;
+            const bounds = check.managed_primary_bounds;
+            if (KeyInterval.contradictory(bounds)) {
+                conditions_out.empty = true;
+            } else if (!conditions_out.empty and conditions_out.primary_key == null and bounds.lower != null and bounds.upper != null) {
+                // A closed singleton can use the same authorized point path
+                // as equality. An interval is a superset (e.g. IN with holes),
+                // so keep the residual and its original completeness flag.
+                const key = bounds.lower.?.key;
+                if (std.mem.eql(u8, key, bounds.upper.?.key) and key.len != 0 and key.len <= 1024 and
+                    key[0] != 0 and std.unicode.utf8ValidateSlice(key))
+                {
+                    conditions_out.primary_key = key;
+                    conditions_out.managed_primary_bounds = .{};
+                }
+            }
         }
         // The bound program, including casts and parameter identities, is the
         // authority for exact operands. JSON-only AST lowering cannot prove
@@ -7699,6 +7713,23 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         defer empty.deinit();
         try std.testing.expectEqual(pages, fixture.pages);
         try std.testing.expectEqual(@as(usize, 0), empty.output.rows.len);
+    }
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = TestBackend.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+    for ([_][]const u8{
+        "SELECT _id FROM things WHERE _id >= '2' AND _id <= '2'",
+        "SELECT _id FROM things WHERE _id IN ('2', NULL, '2')",
+        "SELECT _id FROM things WHERE _id LIKE $1",
+        "SELECT _id FROM things WHERE _id IN ('1','3') AND _id >= '2' AND _id <= '2'",
+    }, 0..) |sql, index| {
+        var prepared = try compiler.compile(a, sql, .{});
+        defer prepared.deinit();
+        const args: []const Json = if (index == 2) &.{.{ .string = "2" }} else &.{};
+        const reads = fixture.point_reads;
+        var matching = try execute(a, backend, &prepared, args, .{});
+        defer matching.deinit();
+        try std.testing.expectEqual(reads + 1, fixture.point_reads);
+        try std.testing.expectEqual(@as(usize, if (index == 3) 0 else 1), matching.output.rows.len);
+        if (index != 3) try std.testing.expectEqualStrings("2", matching.output.rows[0][0].string);
     }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
