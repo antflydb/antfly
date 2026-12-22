@@ -148,9 +148,20 @@ pub const Module = struct {
     }
 
     pub fn expand(self: *Module, ctx: *Context, r: Request, direction: Direction) !Prepared {
+        if (r.rows == 0) return error.InvalidShape;
+        try self.decodeRequest(ctx, r, direction);
+        return .{ .request = r, .direction = direction };
+    }
+
+    /// Materialize an immutable training base without scheduling a projection.
+    pub fn decode(self: *Module, ctx: *Context, geometry: Geometry, bank: projection.PackedWeights, expert: u32, dst: Buffer) !void {
+        try self.decodeRequest(ctx, .{ .geometry = geometry, .weight = bank, .expert = expert, .expansion = dst, .rows = 0, .input = .{}, .output = .{}, .workspace = .{} }, .forward);
+    }
+
+    fn decodeRequest(self: *Module, ctx: *Context, r: Request, direction: Direction) !void {
         const g = r.geometry;
         const elements = try g.elements();
-        if (r.weight.interleaved or r.expert >= g.experts or r.rows == 0) return error.InvalidShape;
+        if (r.weight.interleaved or r.expert >= g.experts) return error.InvalidShape;
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         const nvfp4 = g.format == .nvfp4;
         const value_stride: usize = if (nvfp4) elements / 2 else elements;
@@ -182,7 +193,5 @@ pub const Module = struct {
             var fp4_args = args[0..3].* ++ [_]?*anyopaque{ &pointers[3], &pointers[4] } ++ args[3..].*;
             try self.program.launch(ctx, .nvfp4, grid, 1, threads, &fp4_args);
         } else try self.program.launch(ctx, .mxfp8, grid, 1, threads, &args);
-
-        return .{ .request = r, .direction = direction };
     }
 };

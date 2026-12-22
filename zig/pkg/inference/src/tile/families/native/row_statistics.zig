@@ -179,3 +179,47 @@ pub const cuda_ragged_shuffle = struct {
     pub const source_0 = (CudaShuffle{ .value = "v", .offset = "d", .loop = "for (int d=16; d; d>>=1) ", .operation = .sum }).native();
     pub const source_1 = (CudaShuffle{ .value = "v", .offset = "d", .loop = "for (int d=16; d; d>>=1) ", .operation = .maximum, .maximum = "max" }).native();
 };
+
+// Keep one bounded score row in registers across the maximum and sum.
+// The warp finish preserves the pairwise order of the 256-thread tree.
+pub const register_softmax = struct {
+    pub const source_0 = emit(4096) ++ emit(8192);
+
+    fn emit(comptime columns: usize) []const u8 {
+        const fmt = @import("std").fmt.comptimePrint;
+        return @import("../../native_program.zig").render(
+            \\extern "C" __global__ void antfly_softmax_strided_f16_{{columns}}(
+            \\    half* out,const float* scores,unsigned keys,unsigned stride,float scale) {
+            \\    const unsigned base=blockIdx.x*stride, lane=threadIdx.x;
+            \\    __shared__ float partial[256];
+            \\    float* const planes[]={partial};
+            \\    float x[{{items}}],v[]={-3.402823466e38f};
+            \\    #pragma unroll
+            \\    for(unsigned j=0;j<{{items}};j++){
+            \\        const unsigned col=lane+256*j;
+            \\        x[j]=col<keys?scores[base+col]*scale:-3.402823466e38f;
+            \\        v[0]=fmaxf(v[0],x[j]);
+            \\    }
+            \\    antfly_row_warp_finish_256<1,true>(v,planes);
+            \\    const float maximum=partial[0];
+            \\    __syncthreads();
+            \\    v[0]=0.f;
+            \\    #pragma unroll
+            \\    for(unsigned j=0;j<{{items}};j++){
+            \\        x[j]=lane+256*j<keys?expf(x[j]-maximum):0.f;
+            \\        v[0]+=x[j];
+            \\    }
+            \\    antfly_row_warp_finish_256<1>(v,planes);
+            \\    #pragma unroll
+            \\    for(unsigned j=0;j<{{items}};j++){
+            \\        const unsigned col=lane+256*j;
+            \\        if(col<stride)out[base+col]=col<keys?__float2half_rn(x[j]/partial[0]):__float2half_rn(0.f);
+            \\    }
+            \\}
+            \\
+        , .{
+            .columns = fmt("{d}", .{columns}),
+            .items = fmt("{d}", .{columns / 256}),
+        });
+    }
+};

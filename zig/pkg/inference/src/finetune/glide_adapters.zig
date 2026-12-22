@@ -45,7 +45,7 @@ const Tail = struct {
 
     fn init(a: A, cb: *ops.ComputeBackend, head: *const glide.Head, shape: TailShape, options: u32, reduction: ReductionDevice) !Tail {
         const encoder = head.config.backbone == .encoder;
-        const prefix = if (encoder) "model" else "model.language_model";
+        const prefix = if (encoder) "model" else if (head.config.joint) "language_model" else "model.language_model";
         const layer = try std.fmt.allocPrint(a, "{s}.layers.{d}", .{ prefix, shape.layer });
         const suffixes: []const []const u8 = if (encoder) &.{ "Wi", "Wo" } else &.{ "gate_proj", "up_proj", "down_proj" };
         const names = try a.alloc([]const u8, suffixes.len);
@@ -57,7 +57,7 @@ const Tail = struct {
             .options = options,
             .projections = names,
             .pre_norm = try std.fmt.allocPrint(a, "{s}.{s}.weight", .{ layer, if (encoder) "mlp_norm" else "post_attention_layernorm" }),
-            .final_norm = if (encoder) "model.final_norm.weight" else "model.language_model.norm.weight",
+            .final_norm = if (encoder) "model.final_norm.weight" else try std.fmt.allocPrint(a, "{s}.norm.weight", .{prefix}),
             .frozen = std.StringHashMap(CT).init(a),
         };
         errdefer tail.deinit(cb);
@@ -355,7 +355,7 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     if (collective) |group| if (group.world.rank != 0) return;
     try saveSnapshot(a, cb, &trainer, stage.path, "adapter_model.safetensors", &.{});
     const final_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
-    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .backbone = head.config.backbone, .target_weights = tail.projections, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .backbone = head.config.backbone, .target_weights = tail.projections, .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });

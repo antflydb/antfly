@@ -400,6 +400,8 @@ pub fn merge(gpa: Allocator, io: std.Io, base_path: []const u8, run_path: []cons
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
             if (shards.contains(name) or std.mem.eql(u8, name, index_name)) continue;
+            // A publisher's checksums no longer describe the merged tensors.
+            if (initial.contains(glide.joint_config_file) and std.mem.eql(u8, name, "release-manifest.json")) continue;
             if (consolidated and std.mem.startsWith(u8, name, "model-") and std.mem.endsWith(u8, name, ".safetensors")) continue;
             if (entry.value_ptr.kind == .directory) {
                 try stage.createDirPath(io, name);
@@ -485,11 +487,15 @@ test "consolidated GLiDE merge repairs stale index and preserves nested sidecars
     const f = try Fixture.init(a, tmp.dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "base/" ++ index_name, .data = "obsolete" });
     try tmp.dir.writeFile(io, .{ .sub_path = "base/model-stale.safetensors", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "base/joint_config.json", .data = "protocol" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "base/release-manifest.json", .data = "publisher hashes" });
     try merge(testing.allocator, io, f.base, f.run, try std.mem.concat(a, u8, &.{ f.output, "/" }));
     try testing.expectError(error.PathAlreadyExists, f.execute());
     const out = try Dir.cwd().openDir(io, f.output, .{});
     defer out.close(io);
     try testing.expectError(error.FileNotFound, out.access(io, "model-stale.safetensors", .{}));
+    try testing.expectError(error.FileNotFound, out.access(io, "release-manifest.json", .{}));
+    try testing.expectEqualStrings("protocol", try out.readFileAlloc(io, "joint_config.json", a, .limited(64)));
     try testing.expectError(error.FileNotFound, out.access(io, "export", .{}));
     try testing.expectEqualStrings("asset", try out.readFileAlloc(io, "assets/test", a, .limited(64)));
     try testing.expectEqualStrings("readout", try out.readFileAlloc(io, "readout.safetensors", a, .limited(64)));

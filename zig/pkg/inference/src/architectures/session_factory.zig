@@ -184,6 +184,7 @@ pub const glideDecoderResidentLoadAmounts = implementation.glideDecoderResidentL
 pub const glideTrainingFfnInputs = implementation.glideTrainingFfnInputs;
 pub const glideTrainingFeatureRows = implementation.glideTrainingFeatureRows;
 pub const glideTrainingFeatures = implementation.glideTrainingFeatures;
+pub const createGlideTrainingSession = implementation.createGlideTrainingSession;
 pub const createGlideNf4TrainingSession = implementation.createGlideNf4TrainingSession;
 pub const glideTailShape = implementation.glideTailShape;
 pub const GlideTailShape = implementation.GlideTailShape;

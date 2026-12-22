@@ -27,8 +27,11 @@ const tensor_store_mod = @import("models/tensor_store.zig");
 const qwen4 = @import("architectures/qwen4_ops.zig");
 const qwen4_session = @import("architectures/qwen4_session.zig");
 const qwen4_vision = @import("architectures/qwen4_vision.zig");
+const qwen4_nvfp4_weights = @import("architectures/qwen4_nvfp4_weights.zig");
 const generation = @import("pipelines/generation.zig");
 const gguf_meta = @import("gguf/root.zig").metadata;
+const platform = @import("antfly_platform");
+const metal_runtime_mod = @import("backends/metal_runtime.zig");
 const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
 const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
 
@@ -39,6 +42,10 @@ const Opened = struct {
     native_store: ?*native.WeightStore = null,
     cuda_compute: if (build_options.enable_cuda) ?*CudaCompute else void = if (build_options.enable_cuda) null else {},
     metal_store: if (build_options.enable_metal) ?*MetalWeights else void = if (build_options.enable_metal) null else {},
+    /// Set only by `openNvfp4`; owns the checkpoint adapter's host tensors
+    /// (`native_store.?.lazy_weights` describes them by name, but the
+    /// bytes themselves live here, not in a mapped checkpoint file).
+    nvfp4_weights: ?*qwen4_nvfp4_weights.Weights = null,
 
     fn close(self: *Opened, allocator: std.mem.Allocator) void {
         if (comptime build_options.enable_cuda) {
@@ -49,6 +56,10 @@ const Opened = struct {
             allocator.destroy(store);
         }
         if (comptime build_options.enable_metal) if (self.metal_store) |store| compute_factory.closeMetalWeights(allocator, store);
+        if (self.nvfp4_weights) |weights| {
+            weights.deinit();
+            allocator.destroy(weights);
+        }
     }
 };
 
@@ -104,6 +115,38 @@ fn open(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8, backend
             return .{ .cb = cb, .metal_store = store };
         },
     }
+}
+
+/// RadixArk's Qwen4-35B-A3B ModelOpt NVFP4 safetensors checkpoint
+/// (`architectures/qwen4_nvfp4_weights.zig`), CUDA only: the routed
+/// experts' block-scaled projection is a CUDA kernel family with no Metal
+/// or native-CPU counterpart.
+fn openNvfp4(allocator: std.mem.Allocator, index_path: []const u8, backend: Backend) !Opened {
+    if (backend != .cuda) return error.BackendNotSupportedForNvfp4;
+    if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+    const weights = try allocator.create(qwen4_nvfp4_weights.Weights);
+    errdefer allocator.destroy(weights);
+    weights.* = try qwen4_nvfp4_weights.load(allocator, index_path);
+    errdefer weights.deinit();
+    const source = weights.tensorStore();
+    const store = try allocator.create(native.WeightStore);
+    errdefer allocator.destroy(store);
+    store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
+    store.tensor_store = source;
+    errdefer store.deinitOwned();
+    var it = weights.tensors.keyIterator();
+    while (it.next()) |name_ptr| {
+        const name = name_ptr.*;
+        var ref = try source.describeTensor(allocator, name);
+        errdefer ref.deinit(allocator);
+        const key = try allocator.dupe(u8, name);
+        errdefer allocator.free(key);
+        try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
+    }
+    const compute = try compute_factory.createCuda(allocator, .{}, .causal_transformer, .{}, .dynamic);
+    errdefer compute_factory.closeCuda(allocator, compute);
+    try compute.attachLazyHostStore(store);
+    return .{ .cb = try compute_factory.acquireCuda(compute, null), .native_store = store, .cuda_compute = compute, .nvfp4_weights = weights };
 }
 
 /// With `packed_view`, a packed tensor's own key is a packed-expert view
@@ -196,7 +239,7 @@ fn findProjectorGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-load-warmup 1]\n", .{});
+        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-load-warmup 1] [--prefill-chunk N] [--warm-prefill 1]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
@@ -217,12 +260,17 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var load_warmup = true;
     // `--prefill-chunk N`: run the prompt through `qwen4.prefill` in chunks
     // of up to N rows through one forward pass each, instead of one
-    // `qwen4.step` per prompt token. 64 tokens ids-identical to the old
-    // per-token path on both a short and a 1025-token prompt on CUDA
-    // (also forcing the host MoE and host gated-delta fallbacks once, to
-    // exercise them too), while prefill is 3.6-4.4x faster; --prefill-chunk
-    // 1 restores the old per-token path byte for byte.
-    var prefill_chunk: usize = 64;
+    // `qwen4.step` per prompt token. Chunks of 1, 64 and 512 rows give the
+    // same ids on CUDA (904-token prompt) and on Metal (523-token prompt);
+    // 512 rows prefill 2.2x faster than one row on CUDA and 6x faster than
+    // 16 rows on Metal. --prefill-chunk 1 restores the per-token path byte
+    // for byte.
+    var prefill_chunk: usize = 512;
+    // `--warm-prefill 1`: the load warmup runs the whole prompt once on a
+    // throwaway sequence, so the timed prefill is the steady-state cost a
+    // resident server pays (every routed expert already touched) rather
+    // than a first prefill in a fresh process.
+    var warm_prefill = false;
     var image_path: ?[]const u8 = null;
     var i: usize = 2;
     while (i + 1 < args.len) : (i += 2) {
@@ -236,18 +284,35 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             load_warmup = (try std.fmt.parseInt(u8, args[i + 1], 10)) == 0;
         } else if (std.mem.eql(u8, args[i], "--prefill-chunk")) {
             prefill_chunk = try std.fmt.parseInt(usize, args[i + 1], 10);
+        } else if (std.mem.eql(u8, args[i], "--warm-prefill")) {
+            warm_prefill = (try std.fmt.parseInt(u8, args[i + 1], 10)) != 0;
         } else if (std.mem.eql(u8, args[i], "--image")) {
             image_path = args[i + 1];
         } else return error.InvalidArguments;
     }
     if (prefill_chunk > 1 and one_step != 0) return error.InvalidArguments;
     if (image_path != null and one_step != 0) return error.InvalidArguments;
-    const gguf_path = try findGguf(allocator, io, dir);
-    defer allocator.free(gguf_path);
-    // The compatibility `tokenizer.json` when the directory has one, else the
-    // tokenizer embedded in the GGUF, which is all a pull of the GGUF
-    // repository provides.
-    const hf = try @import("models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromDirOrGguf(allocator, dir, gguf_path);
+    // RadixArk's ModelOpt NVFP4 safetensors export has no `.gguf` file at
+    // all; `model.safetensors.index.json` is how `qwen4_nvfp4_weights.zig`
+    // (and the hand-built `qwen4_nvfp4.zig`) finds its shards.
+    const nvfp4_index_path = try std.fs.path.join(allocator, &.{ dir, "model.safetensors.index.json" });
+    defer allocator.free(nvfp4_index_path);
+    const is_nvfp4 = !std.meta.isError(std.Io.Dir.cwd().access(io, nvfp4_index_path, .{}));
+    const gguf_path = if (is_nvfp4) null else try findGguf(allocator, io, dir);
+    defer if (gguf_path) |p| allocator.free(p);
+    // The compatibility `tokenizer.json` when the directory has one
+    // directly or under `tokenizer-compat/` (the ModelOpt export's
+    // convention; see `models/manifest.zig`), else the tokenizer embedded
+    // in the GGUF, which is all a pull of the GGUF repository provides.
+    const hf = if (is_nvfp4) blk: {
+        if (@import("models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromDirOrGguf(allocator, dir, null)) |loaded| {
+            break :blk loaded;
+        } else |_| {
+            const compat_dir = try std.fs.path.join(allocator, &.{ dir, "tokenizer-compat" });
+            defer allocator.free(compat_dir);
+            break :blk try @import("models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromDirOrGguf(allocator, compat_dir, null);
+        }
+    } else try @import("models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromDirOrGguf(allocator, dir, gguf_path.?);
     defer hf.deinitSelf();
     const tokenizer = hf.tokenizer();
 
@@ -267,17 +332,27 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer if (prepared_image == null) allocator.free(prompt_ids);
     if (prepared_image != null) prefill_chunk = prompt_ids.len;
 
-    const cfg = try pleConfig(gguf_path, allocator);
-    var opened = try open(allocator, io, gguf_path, backend);
+    var opened = if (is_nvfp4) try openNvfp4(allocator, nvfp4_index_path, backend) else try open(allocator, io, gguf_path.?, backend);
     defer opened.close(allocator);
     const cb = &opened.cb;
-    const ple_table = try pleTable(allocator, gguf_path);
-    defer ple_table.store.tensorStore().deinit();
-    const ple_table_format = qwen4.pleTableFormatFromTensorType(ple_table.tensor_type) catch |err| {
-        std.log.err("qwen4 ops: unsupported per_layer_token_embd.weight quantization: {s}", .{@errorName(err)});
-        return err;
-    };
-    var constants = qwen4.loadConstants(cb, allocator, cfg, ple_table.bytes, ple_table_format) catch |err| {
+    // The NVFP4 adapter already read its PLE table/scale/config while
+    // building `opened.nvfp4_weights` (`qwen4_nvfp4_weights.load`); the
+    // GGUF path reads them here instead, from a separate mapped tensor.
+    var gguf_ple_table_store: ?*tensor_store_mod.GgufStore = null;
+    defer if (gguf_ple_table_store) |store| store.tensorStore().deinit();
+    var constants = (if (is_nvfp4) blk: {
+        const weights = opened.nvfp4_weights.?;
+        break :blk qwen4.loadConstants(cb, allocator, weights.ple_scale.cfg, weights.ple_table, .e4m3, weights.ple_scale.value);
+    } else blk: {
+        const cfg = try pleConfig(gguf_path.?, allocator);
+        const ple_table = try pleTable(allocator, gguf_path.?);
+        gguf_ple_table_store = ple_table.store;
+        const ple_table_format = qwen4.pleTableFormatFromTensorType(ple_table.tensor_type) catch |err| {
+            std.log.err("qwen4 ops: unsupported per_layer_token_embd.weight quantization: {s}", .{@errorName(err)});
+            return err;
+        };
+        break :blk qwen4.loadConstants(cb, allocator, cfg, ple_table.bytes, ple_table_format, 1.0);
+    }) catch |err| {
         std.log.err("qwen4 ops: loading constants failed: {s}", .{@errorName(err)});
         return err;
     };
@@ -286,9 +361,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         std.log.err("qwen4 ops: sequence state failed: {s}", .{@errorName(err)});
         return err;
     };
-    seq.packed_experts = backend != .native and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_PER_EXPERT");
+    seq.nvfp4_experts = is_nvfp4;
+    seq.packed_experts = !is_nvfp4 and backend != .native and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_PER_EXPERT");
     // Frames: 3.3 -> 13.3 tok/s on an M4 Max, same tokens.
     seq.frames = !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_NO_FRAMES");
+    // The NVFP4 routed-experts op reads top-8 ids/weights already selected
+    // on the host (`moeSeparateGateUp`); there is no device-side route
+    // selection for its plain-softmax (not sigmoid-biased) scoring.
     seq.device_routes = seq.packed_experts and !@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_HOST_ROUTES");
     defer seq.deinit(cb);
     if (prepared_image) |prepared| {
@@ -313,19 +392,32 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         // residency cost itself, it only labels it correctly as load/residency
         // time rather than prompt compute. Time to first token for a cold
         // model is unchanged.
-        var warm_seq = qwen4.Sequence.init(cb, allocator, 1) catch |err| {
+        const warm_rows: usize = if (warm_prefill and prefill_chunk > 1 and prepared_image == null) prompt_ids.len else 1;
+        var warm_seq = qwen4.Sequence.init(cb, allocator, warm_rows) catch |err| {
             std.log.err("qwen4 ops: load warmup sequence failed: {s}", .{@errorName(err)});
             return err;
         };
         defer warm_seq.deinit(cb);
         warm_seq.packed_experts = seq.packed_experts;
-        warm_seq.frames = false;
+        warm_seq.frames = warm_rows > 1 and seq.frames;
         warm_seq.device_routes = seq.device_routes;
-        const warm_logits = qwen4.step(cb, allocator, &constants, &warm_seq, prompt_ids[0]) catch |err| {
-            std.log.err("qwen4 ops: load warmup step failed: {s}", .{@errorName(err)});
-            return err;
-        };
-        cb.free(warm_logits);
+        warm_seq.nvfp4_experts = seq.nvfp4_experts;
+        if (warm_rows > 1) {
+            const wide_ids = try allocator.alloc(i64, prompt_ids.len);
+            defer allocator.free(wide_ids);
+            for (wide_ids, prompt_ids) |*wide, id| wide.* = id;
+            const warm_logits = qwen4.prefill(cb, allocator, &constants, &warm_seq, wide_ids, prefill_chunk) catch |err| {
+                std.log.err("qwen4 ops: warm prefill failed: {s}", .{@errorName(err)});
+                return err;
+            };
+            cb.free(warm_logits);
+        } else {
+            const warm_logits = qwen4.step(cb, allocator, &constants, &warm_seq, prompt_ids[0]) catch |err| {
+                std.log.err("qwen4 ops: load warmup step failed: {s}", .{@errorName(err)});
+                return err;
+            };
+            cb.free(warm_logits);
+        }
     }
     const load_ns = now() - load_started;
     // The CUDA lazy-weight path already separates host read (dequant, for a
@@ -350,6 +442,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     const started = now();
     var next: u32 = 0;
+    // ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY: same two-line telemetry snapshot
+    // `pipelines/generation.zig`'s prefill takes, around this op's own
+    // `qwen4.prefill` call (this CLI bypasses the generation pipeline, so
+    // that trace point never fires for it otherwise).
+    const trace_prefill_gpu_busy = comptime build_options.enable_metal;
+    var prefill_gpu_busy_snapshot_before: [if (trace_prefill_gpu_busy) metal_runtime_mod.metal_telemetry_count else 0]u64 = undefined;
+    const trace_prefill_gpu_busy_on = trace_prefill_gpu_busy and platform.env.getenvBool("ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY");
+    if (trace_prefill_gpu_busy_on) metal_runtime_mod.antfly_metal_telemetry_snapshot(&prefill_gpu_busy_snapshot_before);
     if (prefill_chunk > 1 and prompt_ids.len > 0) {
         const wide_ids = try allocator.alloc(i64, prompt_ids.len);
         defer allocator.free(wide_ids);
@@ -366,7 +466,52 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     if (one_step != 0) return;
     const prefilled = now();
+    if (trace_prefill_gpu_busy_on) {
+        var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
+        metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
+        std.debug.print(
+            "metal_prefill_gpu_busy: wall_ms={d} gpu_busy_ms={d} command_buffers_completed={d} command_buffers_failed={d} gpu_timestamp_missing={d}\n",
+            .{
+                @divTrunc(prefilled - started, std.time.ns_per_ms),
+                @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_ms),
+                after[metal_runtime_mod.metal_telemetry_command_completed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_completed_index],
+                after[metal_runtime_mod.metal_telemetry_command_failed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_failed_index],
+                after[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index],
+            },
+        );
+    }
     const prefill_ns = prefilled - started;
+    // `ANTFLY_QWEN4_OPS_TEACHER_IDS=<comma-separated ids>`: a reference
+    // greedy id list (e.g. the hand-built session's own dump) to feed back
+    // in verbatim at every decode step instead of this backend's own
+    // prediction, so a divergence can be separated into "the model agrees
+    // once it sees the right history" (teacher-forced top-1 still matches)
+    // from "the model itself would have picked differently even given the
+    // correct context" (a real remaining bug past the first disagreement).
+    if (@import("antfly_platform").env.getenv("ANTFLY_QWEN4_OPS_TEACHER_IDS")) |raw| {
+        var forced: std.ArrayList(u32) = .empty;
+        defer forced.deinit(allocator);
+        var it = std.mem.tokenizeAny(u8, raw, ", \t\n");
+        while (it.next()) |tok| try forced.append(allocator, try std.fmt.parseInt(u32, tok, 10));
+        if (forced.items.len < 2) return error.InvalidArguments;
+        var agree: usize = 0;
+        var total: usize = 0;
+        std.debug.print("qwen4 trace: teacher_forced step=0 predicted={d} reference={d} match={}\n", .{ next, forced.items[0], next == forced.items[0] });
+        if (next == forced.items[0]) agree += 1;
+        total += 1;
+        var forced_index: usize = 1;
+        while (forced_index < forced.items.len) : (forced_index += 1) {
+            const logits = try qwen4.step(cb, allocator, &constants, &seq, forced.items[forced_index - 1]);
+            defer cb.free(logits);
+            const predicted = try qwen4.greedy(cb, allocator, logits);
+            const match = predicted == forced.items[forced_index];
+            std.debug.print("qwen4 trace: teacher_forced step={d} predicted={d} reference={d} match={}\n", .{ forced_index, predicted, forced.items[forced_index], match });
+            if (match) agree += 1;
+            total += 1;
+        }
+        std.debug.print("qwen4-ops: teacher-forced top-1 agreement {d}/{d}\n", .{ agree, total });
+        return;
+    }
     var out: std.ArrayList(u32) = .empty;
     defer out.deinit(allocator);
     while (out.items.len < max_tokens) {

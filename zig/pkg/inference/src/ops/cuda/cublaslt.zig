@@ -655,6 +655,10 @@ pub const CublasLt = struct {
         _ = try self.matmulWeightOutResidual(ctx, dst, input, weight, workspace, rows, in_dim, out_dim, CUDA_R_16BF, CUDA_R_32F, .{}, .dense, null, residual);
     }
 
+    pub fn matmulF16WeightResidualF32Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, residual: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
+        _ = try self.matmulWeightOutResidual(ctx, dst, input, weight, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense, null, residual);
+    }
+
     fn matmulWeightOutResidual(
         self: *CublasLt,
         ctx: *context_mod.CudaContext,
@@ -700,7 +704,7 @@ pub const CublasLt = struct {
         errdefer if (canonical_decode) {
             self.canonical_f16_declines += 1;
         };
-        if (residual != null and (tuning.enabled or bias != null or kind != .dense or input_type != CUDA_R_16BF or output_type != CUDA_R_32F)) return error.CublasLtUnsupported;
+        if (residual != null and (tuning.enabled or bias != null or kind != .dense or (input_type != CUDA_R_16BF and input_type != CUDA_R_16F) or output_type != CUDA_R_32F)) return error.CublasLtUnsupported;
         if (bias != null) {
             if ((input_type != CUDA_R_32F and input_type != CUDA_R_16F and input_type != CUDA_R_16BF) or (output_type != CUDA_R_32F and !(input_type == CUDA_R_16BF and output_type == CUDA_R_16BF)) or (tuning.enabled and input_type != CUDA_R_16BF)) return error.CublasLtUnsupported;
             spinLock(&self.bias_submission_mutex);
@@ -1285,6 +1289,36 @@ pub const CublasLt = struct {
         errdefer lease.deinit(self);
         try checkRawBytes(invocation.workspace, lease.plan.workspace_size);
         return .{ .owner = self, .lease = lease, .invocation = invocation, .canonical_decode = canonical_decode, .output_type = request.output_precision.native(), .tuning = request.tuning.normalized() };
+    }
+
+    /// Borrow one cache lease for a sequence of independent dense projections.
+    /// Weight and output addresses may change, but every binding must retain
+    /// the exact layout, alignment and workspace of the first invocation.
+    pub const DenseSeries = struct {
+        owner: *CublasLt,
+        lease: TensorCorePlanLease,
+        key: TensorCorePlanKey,
+        precision: DensePrecision,
+
+        pub fn deinit(self: *DenseSeries) void {
+            self.lease.deinit(self.owner);
+            self.* = undefined;
+        }
+
+        pub fn submit(self: *DenseSeries, ctx: *context_mod.CudaContext, invocation: TensorCoreInvocation) Error!void {
+            // The lease owns the descriptors. Use the prepared path's exact
+            // binding checks without cloning descriptors or probing again.
+            var binding = PreparedDense{ .owner = self.owner, .plan = self.lease.plan, .key = self.key, .precision = self.precision, .tuning = .{}, .with_bias = false };
+            _ = try binding.submit(ctx, invocation);
+            _ = self.lease.publish(self.owner);
+        }
+    };
+
+    pub fn borrowDenseSeries(self: *CublasLt, ctx: *context_mod.CudaContext, request: DenseRequest, first: TensorCoreInvocation) Error!DenseSeries {
+        if (request.with_bias or request.input_gradient or !std.meta.eql(request.tuning, MatmulTuning{})) return error.CublasLtUnsupported;
+        const dispatch = try self.preflightUntunedDense(ctx, request, first);
+        const key = self.tensorCoreKey(.dense, request.precision.native(), request.output_precision.native(), 1, request.rows, request.in_dim, request.out_dim, first.workspace.len, .{}, first);
+        return .{ .owner = self, .lease = dispatch.lease, .key = key, .precision = request.precision };
     }
 
     const DeferredTuning = struct {
@@ -3162,6 +3196,37 @@ test "BF16 deferred grouped vendor timing publishes once then warm dispatch allo
     try warm.submit(&ctx);
     try std.testing.expect(!failing.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 7), VendorDispatchTestContext.submissions);
+}
+
+test "CUDA gated projection dense series rebinds equally aligned storage under one lease" {
+    const a = std.testing.allocator;
+    VendorTestSdk.reset(0);
+    var ctx = VendorDispatchTestContext.context();
+    var blas = VendorDispatchTestContext.owner(a);
+    defer VendorDispatchTestContext.close(&blas, a);
+    const first = VendorDispatchTestContext.invocation;
+    const request = CublasLt.DenseRequest{ .precision = .f16, .rows = 3, .in_dim = 32, .out_dim = 16 };
+    try std.testing.expectError(error.CublasLtUnsupported, blas.borrowDenseSeries(&ctx, VendorDispatchTestContext.request, first));
+    var series = try blas.borrowDenseSeries(&ctx, request, first);
+    defer series.deinit();
+    try std.testing.expectEqual(@as(usize, 0), blas.tensor_core_plans.count());
+    try series.submit(&ctx, first);
+    var next = first;
+    next.weight.ptr += first.weight.len;
+    next.dst.ptr += 256;
+    try series.submit(&ctx, next);
+    try std.testing.expectEqual(@as(usize, 1), blas.tensor_core_plans.count());
+    try std.testing.expectEqual(@as(usize, 1), blas.tensor_core_plans.get(series.key).?.borrowers);
+    next.weight.ptr += 2;
+    try std.testing.expectError(error.CublasLtUnsupported, series.submit(&ctx, next));
+    next = first;
+    next.dst.ptr = next.input.ptr;
+    try std.testing.expectError(error.CublasLtUnsupported, series.submit(&ctx, next));
+    next = first;
+    next.workspace.len = 0;
+    try std.testing.expectError(error.CublasLtUnsupported, series.submit(&ctx, next));
+    try std.testing.expectEqual(@as(usize, 2), VendorDispatchTestContext.submissions);
+    try std.testing.expectEqual(@as(usize, 0), VendorDispatchTestContext.events);
 }
 
 test "BF16 deferred tuning SDK failure drains retains unpublished ownership and refuses replay" {

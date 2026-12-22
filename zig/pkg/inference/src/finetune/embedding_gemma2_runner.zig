@@ -42,6 +42,8 @@ pub const Options = struct {
     pause_requested: ?*const fn (?*anyopaque) bool = null,
 };
 pub const Result = struct {
+    qat: ?@import("qat_codec.zig").Schedule = null,
+    qat_updates: u64 = 0,
     optimizer_steps: u64,
     total_steps: u64,
     paused: bool,
@@ -156,6 +158,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     const dataset_digest = std.fmt.bytesToHex(dataset.manifest_sha256, .lower);
     const steps_per_epoch = try std.math.divCeil(u64, manifest.train_records, c.logical_batch_size);
     const total_steps = try std.math.mul(u64, steps_per_epoch, c.epochs);
+    if (c.qat) |schedule| try schedule.check(total_steps);
     if (options.dry_run) {
         try event(io, .{ .event = "admission", .estimate = estimate, .job_fingerprint = &fingerprint, .total_steps = total_steps });
         return .{ .optimizer_steps = 0, .total_steps = total_steps, .paused = false, .tracked_peak_device_bytes = 0, .tracked_peak_host_bytes = budget.peak + external_host_reserve };
@@ -183,9 +186,19 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     compute.capability_profile = .embedding_gemma2;
     compute.resident_training_cache = true;
     try loadTextWeights(a, &compute, c.model_dir);
-    const limits = @import("embedding_gemma2_cuda.zig").Limits{ .max_device_bytes = @intCast(c.max_device_bytes), .max_host_bytes = @intCast(c.max_host_bytes), .resident_base_bytes = compute.ctx.device_allocations.snapshot().live };
+    const limits = @import("embedding_gemma2_cuda.zig").Limits{ .max_device_bytes = @intCast(c.max_device_bytes), .max_host_bytes = @intCast(c.max_host_bytes), .resident_base_bytes = compute.ctx.device_allocations.snapshot().live + try job.qatBytes(c) };
     var adapters = try session.ResidentAdapterState.init(a, &compute, config, train_plan, c.microbatch_size, @max(c.query_max_tokens, c.document_max_tokens), limits, c.seed);
     defer adapters.deinit();
+    const qat_cuda = @import("qat_cuda.zig");
+    var qat_arena = std.heap.ArenaAllocator.init(a);
+    defer qat_arena.deinit();
+    var names: [@import("embedding_gemma2_adapter_state.zig").adapter_count][]const u8 = undefined;
+    var matrices = if (c.qat != null) try adapters.qatMatrices(qat_arena.allocator(), c.lora.alpha, &names) else undefined;
+    if (c.qat) |schedule| {
+        for (&matrices) |*m| m.format = schedule.format;
+    }
+    var simulation = if (c.qat != null) try qat_cuda.Resident.init(a, &compute.ctx, &matrices) else null;
+    defer if (simulation) |*resident| resident.deinit(a);
     const objective_plan = try graph.regions.retrieval(a, true);
     var encoder = try encoder_mod.Encoder.init(a, &compute, config, train_plan, &adapters, limits);
     defer encoder.deinit();
@@ -254,6 +267,13 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             defer objective.deinit();
             try compute.synchronizeEmbeddingGemma2Training();
             const started = clock.monotonicNs();
+            if (simulation) |*resident| {
+                if (c.qat.?.active(adapters.optimizer_step)) {
+                    try refreshFactors(&adapters, &matrices);
+                    try resident.refresh(&matrices);
+                    adapters.merged_weights = resident.weights;
+                }
+            }
             try adapters.beginLogicalBatch(adapters.optimizer_step, adapters.microbatch_step);
             errdefer adapters.abortLogicalBatch();
             var region = ObjectiveRegion{
@@ -295,8 +315,12 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
         if (world.rank == 0)
             try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
     }
-    const result = Result{ .optimizer_steps = adapters.optimizer_step, .total_steps = total_steps, .paused = paused, .tracked_peak_device_bytes = compute.ctx.device_allocations.snapshot().peak, .tracked_peak_host_bytes = budget.peak + external_host_reserve };
+    const result = Result{ .qat = c.qat, .qat_updates = if (c.qat) |schedule| schedule.count(adapters.optimizer_step) else 0, .optimizer_steps = adapters.optimizer_step, .total_steps = total_steps, .paused = paused, .tracked_peak_device_bytes = compute.ctx.device_allocations.snapshot().peak, .tracked_peak_host_bytes = budget.peak + external_host_reserve };
     if (world.rank != 0) return result;
+    if (simulation) |*resident| {
+        try refreshFactors(&adapters, &matrices);
+        try resident.save(a, io, c.output_dir, &matrices, &names);
+    }
     const report_path = try std.fs.path.join(a, &.{ c.output_dir, "result.json" });
     defer a.free(report_path);
     const report = try std.Io.Dir.cwd().createFile(io, report_path, .{ .exclusive = true });
@@ -308,6 +332,15 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     try writer.interface.flush();
     try report.sync(io);
     return result;
+}
+
+// Optimizer commits and resume can replace the master allocation.
+fn refreshFactors(adapters: *session.ResidentAdapterState, matrices: []@import("qat_cuda.zig").Matrix) !void {
+    for (matrices, 0..) |*matrix, i| {
+        const pair = try adapters.adapterSlice(i);
+        matrix.a = pair.a_master;
+        matrix.b = pair.b_master;
+    }
 }
 
 fn input(a: std.mem.Allocator, sequences: []const batch_mod.Sequence, maximum: u32) !encoder_mod.PaddedInput {

@@ -722,6 +722,18 @@ fn streamLocalTurn(io: std.Io, ansi: bool, history: *ChatHistory, printer: *Stre
         printDim(ansi, "(the model produced {d} private thought-channel tokens and no public reply)", .{result.tokens_used});
     }
     print("\n", .{});
+    // `ANTFLY_QWEN4_OPS_DUMP_IDS=1`: print the exact greedy token ids this
+    // turn produced, so `qwen4-ops`'s ids can be diffed against the
+    // hand-built session's instead of comparing decoded text (which hides a
+    // divergence that still decodes to the same bytes, or masks one that
+    // doesn't).
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_DUMP_IDS")) {
+        if (result.token_ids) |ids| {
+            print("[ids]", .{});
+            for (ids) |id| print(" {d}", .{id});
+            print("\n", .{});
+        }
+    }
 
     const interrupted = chat_interrupt.load(.acquire);
     const ttft_ms: ?u64 = if (printer.first_token_at) |at| durationMillis(turn_started_at, at) else null;

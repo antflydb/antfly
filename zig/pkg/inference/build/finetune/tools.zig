@@ -57,14 +57,14 @@ pub const specs = [_]common.CommandSpec{
     .{
         .name = "merge-glide",
         .root_source_file = "src/finetune/tools/merge_glide.zig",
-        .description = "Merge GLiDE LoRA or QLoRA into a standalone checkpoint on CPU",
+        .description = "Merge GLiDE or Decider LoRA or QLoRA into a standalone checkpoint on CPU",
         .imports = &.{.inference_internal},
         .link_libc = true,
     },
     .{
         .name = "train-glide",
         .root_source_file = "src/finetune/train/train_glide.zig",
-        .description = "Fine-tune the GLiDE decision readout or feed-forward adapters on CUDA",
+        .description = "Train GLiDE or Decider readouts and feed-forward adapters on CUDA",
         .imports = &.{ .build_options, .inference_internal },
         .native_link = .default,
         .link_libc = true,

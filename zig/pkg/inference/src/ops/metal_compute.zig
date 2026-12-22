@@ -33427,6 +33427,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn gatedFfnNoBiasOp(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
+        if (request.pre_norm_residual != null) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const lighton = self.lightonocr3_projections and request.rows >= 1 and request.rows <= 64 and
             ((request.hidden_size == 2560 and request.intermediate_size == 9216) or

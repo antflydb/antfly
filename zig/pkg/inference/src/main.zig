@@ -356,6 +356,8 @@ pub fn runFromArgs(
         try inference.native_gguf_merge.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "inkling2-ops")) {
         try inference.native_inkling2_ops.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "diffusiongemma-ops")) {
+        try inference.native_diffusiongemma_ops.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "diarize")) {
         try inference.native_nemotron3_diarization.diarizeMain(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "shots")) {

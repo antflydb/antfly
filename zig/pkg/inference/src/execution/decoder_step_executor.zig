@@ -1855,7 +1855,36 @@ pub const Executor = struct {
         try preparation.prepare_fn(preparation.ptr, self.context.cb, &phase, self.context.execution_control orelse .{});
     }
 
+    /// A step of prefill rows alone runs as one command frame where the
+    /// backend has frames: its per-layer dispatches otherwise commit and
+    /// wait one command buffer each (1,156 for a 3,000-token Qwen3 prompt,
+    /// with the device idle half the time). Inner frame scopes join an
+    /// active frame (`submission.zig`), so model-specific framing nests
+    /// under this one. `ANTFLY_METAL_PREFILL_FRAME=0` turns it off.
     pub fn forward(
+        self: *Executor,
+        claimed: []const runtime.scheduler.native_generate.StepItem,
+    ) !StepForwardResult {
+        var prefill_only = claimed.len != 0;
+        for (claimed) |item| prefill_only = prefill_only and item.phase == .prefill;
+        const cb = self.context.cb;
+        const framed = prefill_only and cb.traits().command_frames and
+            platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_FRAME", true) and
+            (cb.decoderRuntimeBeginFrame() catch false);
+        if (!framed) return self.forwardStep(claimed);
+        cb.decoderRuntimeSetActiveFrameRegime(.prefill) catch {};
+        var result = self.forwardStep(claimed) catch |err| {
+            cb.decoderRuntimeCancelFrame() catch {};
+            return err;
+        };
+        cb.decoderRuntimeSubmitAndWaitFrame() catch |err| {
+            result.deinit(self.context.allocator);
+            return err;
+        };
+        return result;
+    }
+
+    fn forwardStep(
         self: *Executor,
         claimed: []const runtime.scheduler.native_generate.StepItem,
     ) !StepForwardResult {

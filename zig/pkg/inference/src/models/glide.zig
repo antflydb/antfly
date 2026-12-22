@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fastino GLiDE decision checkpoints.
+//! Fastino GLiDE and Perplexity Decider v1.2 decision checkpoints.
+//!
+//! Decider uses the same head at Q inline markers per sequence. Its CUDA
+//! session accepts [B,Q] readout_index and returns [B*Q,255] logits.
 //!
 //! A GLiDE directory is an ordinary backbone checkpoint (ModernBERT encoder for
 //! `backbone: "encoder"`, Qwen3.5 text model otherwise) plus two sidecars:
@@ -35,9 +38,15 @@ const safetensors = @import("safetensors.zig");
 const tensor_mod = @import("../backends/tensor.zig");
 const c_file = @import("../util/c_file.zig");
 
+/// Opt-in host-resident NF4 projections for joint CUDA inference.
+pub fn deciderNf4Enabled(joint: bool) bool {
+    return joint and @import("antfly_platform").env.getenvBool("ANTFLY_DECIDER_CUDA_NF4");
+}
+
 /// CUDA packing and QLoRA export must select the same decoder matrices.
 pub fn isProjectionWeight(name: []const u8, rank: usize) bool {
     return rank == 2 and (std.mem.startsWith(u8, name, "model.layers.") or
+        std.mem.startsWith(u8, name, "language_model.layers.") or
         std.mem.startsWith(u8, name, "model.language_model.layers.")) and std.mem.endsWith(u8, name, ".weight");
 }
 
@@ -68,6 +77,10 @@ pub const trace = struct {
 };
 
 pub const decision_config_file = "decision_config.json";
+pub const joint_config_file = "joint_config.json";
+pub const marker = "<|fim_suffix|>";
+pub const marker_id = 248062;
+pub const readout_weight = "decision_readout.weight";
 pub const readout_file = "readout.safetensors";
 pub const metadata_budget_bytes = 2 * 1024 * 1024;
 pub const metadata_budget_tensors = 8192;
@@ -81,6 +94,9 @@ pub const DecisionConfig = struct {
     backbone: Backbone,
     pooling: Pooling,
     midloop: bool = false,
+    /// Perplexity v1.2. Each marker selects a separate row of the same head.
+    joint: bool = false,
+    code_ids: ?[max_options]i32 = null,
     /// Maximum tokens per question prompt (special tokens included).
     max_len: usize,
     /// Encoder truncation keeps this many head tokens plus the tail.
@@ -101,6 +117,7 @@ pub const DecisionConfig = struct {
     /// included). Encoder prompts end in [SEP]; the readout reads the final
     /// "(" before it. Decoder prompts end in the "(" itself.
     pub fn readoutIndex(self: DecisionConfig, len: usize) !usize {
+        if (self.joint) return error.InvalidGlideReadoutIndex;
         return switch (self.pooling) {
             .cls => 0,
             .last => switch (self.backbone) {
@@ -162,6 +179,29 @@ fn supportedMidloop(value: std.json.Value) bool {
 }
 
 pub fn parseDecisionConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !DecisionConfig {
+    return parseDecisionSidecars(allocator, json_bytes, null);
+}
+
+pub fn parseDecisionSidecars(allocator: std.mem.Allocator, json_bytes: []const u8, joint_bytes: ?[]const u8) !DecisionConfig {
+    if (joint_bytes) |bytes| {
+        // All fields are mandatory. In particular, zero offset means the marker itself.
+        const Protocol = struct {
+            version: u32,
+            template: []const u8,
+            marker: []const u8,
+            readout_offset: i32,
+            max_questions: ?usize,
+            max_length: ?usize,
+            usage: []const u8,
+        };
+        const parsed_joint = std.json.parseFromSlice(Protocol, allocator, bytes, .{}) catch return error.UnsupportedGlideDecisionConfig;
+        defer parsed_joint.deinit();
+        const p = parsed_joint.value;
+        if (p.version != 3 or p.readout_offset != 0 or p.max_questions != null or p.max_length != null or
+            !std.mem.eql(u8, p.template, "joint-question-inline-readout-v1") or !std.mem.eql(u8, p.marker, marker) or
+            !std.mem.eql(u8, p.usage, "nonpadding_joint_sequence_including_template_and_image_positions"))
+            return error.UnsupportedGlideDecisionConfig;
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return error.InvalidGlideDecisionConfig;
     defer parsed.deinit();
     const obj = switch (parsed.value) {
@@ -169,7 +209,21 @@ pub fn parseDecisionConfig(allocator: std.mem.Allocator, json_bytes: []const u8)
         else => return error.InvalidGlideDecisionConfig,
     };
     const version = jsonUsize(obj.get("format_version") orelse return error.InvalidGlideDecisionConfig) orelse return error.InvalidGlideDecisionConfig;
-    if (version != 1) return error.UnsupportedGlideDecisionConfig;
+    const joint = joint_bytes != null;
+    if (version != @as(usize, if (joint) 2 else 1)) return error.UnsupportedGlideDecisionConfig;
+    var code_ids: ?[max_options]i32 = null;
+    if (joint) {
+        if (!obj.contains("attention_mode") or !obj.contains("temperature") or obj.contains("midloop") or
+            obj.contains("prompt_format") or obj.contains("prompt_layout")) return error.UnsupportedGlideDecisionConfig;
+        const ids = obj.get("token_ids") orelse return error.InvalidGlideDecisionConfig;
+        if (ids != .array or ids.array.items.len != max_options) return error.InvalidGlideDecisionConfig;
+        var expected: [max_options]i32 = undefined;
+        for (&expected, ids.array.items) |*id, value| {
+            const n = jsonUsize(value) orelse return error.InvalidGlideDecisionConfig;
+            id.* = std.math.cast(i32, n) orelse return error.InvalidGlideDecisionConfig;
+        }
+        code_ids = expected;
+    }
 
     const backbone: Backbone = if (obj.get("backbone")) |v| switch (v) {
         .string => |s| if (std.mem.eql(u8, s, "encoder")) .encoder else if (std.mem.eql(u8, s, "decoder")) .decoder else return error.UnsupportedGlideBackbone,
@@ -179,6 +233,7 @@ pub fn parseDecisionConfig(allocator: std.mem.Allocator, json_bytes: []const u8)
         .string => |s| if (std.mem.eql(u8, s, "last")) .last else if (std.mem.eql(u8, s, "cls")) .cls else return error.UnsupportedGlidePooling,
         else => return error.InvalidGlideDecisionConfig,
     } else .last;
+    if (joint and backbone != .decoder) return error.UnsupportedGlideBackbone;
     if (pooling == .cls and backbone != .encoder) return error.UnsupportedGlidePooling;
     if (obj.get("prompt_format")) |v| switch (v) {
         .string => |s| {
@@ -242,6 +297,8 @@ pub fn parseDecisionConfig(allocator: std.mem.Allocator, json_bytes: []const u8)
         .backbone = backbone,
         .pooling = pooling,
         .midloop = midloop,
+        .joint = joint,
+        .code_ids = code_ids,
         .max_len = max_len,
         .trunc_head = trunc_head,
         .temperature = temperature,
@@ -255,7 +312,11 @@ pub fn loadDecisionConfig(allocator: std.mem.Allocator, model_dir: []const u8) !
     if (!c_file.fileExists(allocator, path)) return error.GlideDecisionConfigNotFound;
     const bytes = try c_file.readFileMax(allocator, path, 1 << 20);
     defer allocator.free(bytes);
-    return parseDecisionConfig(allocator, bytes);
+    const joint_path = try std.fs.path.join(allocator, &.{ model_dir, joint_config_file });
+    defer allocator.free(joint_path);
+    const joint = if (c_file.fileExists(allocator, joint_path)) try c_file.readFileMax(allocator, joint_path, 1 << 16) else null;
+    defer if (joint) |data| allocator.free(data);
+    return parseDecisionSidecars(allocator, bytes, joint);
 }
 
 /// Session-resident decision head: the decision config plus the readout
@@ -311,7 +372,11 @@ pub fn loadHead(allocator: std.mem.Allocator, model_dir: []const u8, hidden_size
 
 /// Load the same readout used by native sessions from browser-provided bytes.
 pub fn loadHeadBytes(allocator: std.mem.Allocator, config_json: []const u8, readout_bytes: []const u8, hidden_size: usize) !*Head {
-    var config = try parseDecisionConfig(allocator, config_json);
+    return loadHeadSidecars(allocator, config_json, null, readout_bytes, hidden_size);
+}
+
+pub fn loadHeadSidecars(allocator: std.mem.Allocator, config_json: []const u8, joint_json: ?[]const u8, readout_bytes: []const u8, hidden_size: usize) !*Head {
+    var config = try parseDecisionSidecars(allocator, config_json, joint_json);
     errdefer config.deinit(allocator);
     var reader = try safetensors.MMapReader.fromBorrowedBytesLimited(allocator, readout_bytes, 64 * 1024);
     defer reader.deinit();
@@ -367,6 +432,27 @@ test "GLiDE decision config parses encoder and decoder checkpoints" {
     }
     try codes_json.appendSlice(allocator, "]");
 
+    const joint =
+        \\{"version":3,"template":"joint-question-inline-readout-v1","marker":"<|fim_suffix|>","readout_offset":0,
+        \\"max_questions":null,"max_length":null,"usage":"nonpadding_joint_sequence_including_template_and_image_positions"}
+    ;
+    var ids: [max_options]i32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i + 32);
+    const token_ids = try std.json.Stringify.valueAlloc(allocator, ids, .{});
+    defer allocator.free(token_ids);
+    const joint_decision = try std.fmt.allocPrint(allocator,
+        \\{{"format_version":2,"attention_mode":"noncausal_full_attention","pooling":"last","temperature":1.55,"codes":{s},"token_ids":{s}}}
+    , .{ codes_json.items, token_ids });
+    defer allocator.free(joint_decision);
+    var config = try parseDecisionSidecars(allocator, joint_decision, joint);
+    defer config.deinit(allocator);
+    try std.testing.expect(config.joint and !config.midloop);
+    try std.testing.expectEqualSlices(i32, &ids, &config.code_ids.?);
+    try std.testing.expectError(error.InvalidGlideReadoutIndex, config.readoutIndex(100));
+    try std.testing.expectError(error.UnsupportedGlideDecisionConfig, parseDecisionConfig(allocator, joint_decision));
+    const wrong = try std.mem.replaceOwned(u8, allocator, joint, "offset\":0", "offset\":1");
+    defer allocator.free(wrong);
+    try std.testing.expectError(error.UnsupportedGlideDecisionConfig, parseDecisionSidecars(allocator, joint_decision, wrong));
     const encoder_json = try std.fmt.allocPrint(allocator,
         \\{{"format_version": 1, "backbone": "encoder", "attention_mode": "noncausal_bidirectional_encoder", "pooling": "last",
         \\ "max_len": 7999, "trunc_head": 1024, "render_tokenizer": "render_tokenizer", "prompt_format": "quick-empty-think-medium-v1",

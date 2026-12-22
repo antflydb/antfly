@@ -251,6 +251,13 @@ pub const Decoder = struct {
         self.blas.deinit();
     }
 
+    /// Include inactive padding rows when exporting a complete matrix.
+    pub fn paddedTrainingHead(self: *const Decoder) !DeviceBuffer {
+        const head = self.weight(.unembed);
+        if (head.ptr == 0) return error.InvalidInkling2TrainingHead;
+        return head;
+    }
+
     /// Raw, frozen BF16 vocabulary projection for supervised training.
     /// Load with retain_raw_head and borrow only the unpadded vocabulary rows.
     pub fn trainingHead(self: *const Decoder) !DeviceBuffer {
@@ -1296,14 +1303,24 @@ pub const Request = struct {
         const next = self.histories(ordinal, 1 - self.history_side);
         const trace = if (self.attention_trace != null and self.attention_trace.?.visit == ordinal) self.attention_trace else null;
         const tape = self.training_tape;
-        try m.attn.run(ctx, &m.blas, text, &layer.attn, .{
+        // A merged training binding must bypass packed inference caches
+        // and the split LoRA branch, including single-token requests.
+        const merged = if (tape) |active| active.adapters[i][0].merged != null else false;
+        var effective: attention.Layer = undefined;
+        if (merged) {
+            effective = layer.attn;
+            for (tape.?.adapters[i], @import("inkling2_attention_weights.zig").lora_projection_weights) |binding, key|
+                effective.weights[@backingInt(key)] = binding.merged orelse return error.InvalidInkling2TrainingState;
+        }
+        try m.attn.run(ctx, &m.blas, text, if (merged) &effective else &layer.attn, .{
             .training_capture = if (tape) |active| active.visits[ordinal].attention else if (trace) |capture| capture.capture else null,
-            .training_adapters = if (tape) |active| active.attention_backward.forwardAdapters(active.adapters[i]) else if (trace) |capture| capture.adapters else null,
+            .merged_output_scratch = if (merged) tape.?.attention_backward.get(.d_projection) else null,
+            .training_adapters = if (merged) null else if (tape) |active| active.attention_backward.forwardAdapters(active.adapters[i]) else if (trace) |capture| capture.adapters else null,
             .training_attention = if (tape) |active| if (active.attention_backward.tape.bf16_probability_context) .{
                 .module = &active.attention_backward.gqa,
                 .tape = &active.attention_backward.tape,
             } else null else null,
-            .matvec = if (self.use_dense) &m.matvec else null,
+            .matvec = if (self.use_dense and !merged) &m.matvec else null,
             .use_packed = self.use_packed_weights,
             .decode_projections = self.record_history and self.draft == null,
             .use_native_prefill = self.use_native_prefill and self.workspace.rows >= native_prefill_min_rows,

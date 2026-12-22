@@ -72,7 +72,9 @@ def is_projection(name, value):
     return (
         value.ndim == 2
         and name.endswith(".weight")
-        and name.startswith(("model.layers.", "model.language_model.layers."))
+        and name.startswith(
+            ("model.layers.", "model.language_model.layers.", "language_model.layers.")
+        )
     )
 
 
@@ -172,6 +174,11 @@ def merge(base, run, output):
         index_path = base / "model.safetensors.index.json"
         weight_files = shards | {index_path.name}
         for path in sources:
+            if (
+                path.name == "release-manifest.json"
+                and (base / "joint_config.json").is_file()
+            ):
+                continue
             # Old publisher shards can each be several GB. Preserve all
             # sidecars regardless of the contents of an obsolete index.
             if shards == {"model.safetensors"} and path.match("model-*.safetensors"):

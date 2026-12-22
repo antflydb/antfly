@@ -21,13 +21,9 @@
 #include "../kernels/quantize_bf16_nvfp4.cuh"
 #include "../kernels/quantize_bf16_mxfp8.cuh"
 #include "../kernels/routed_swiglu.cuh"
+#include "../kernels/routed_block_scaled_dot.cuh"
 
 namespace {
-
-using antfly_nvfp4::e4m3;
-using antfly_nvfp4::e2m1_twice;
-
-using antfly_mxfp8::e8m0;
 
 __device__ uint8_t e4m3_block(uint8_t* encoded, const __nv_bfloat16* source) {
     float maximum = 0.0f;
@@ -44,71 +40,6 @@ __device__ uint8_t e4m3_block(uint8_t* encoded, const __nv_bfloat16* source) {
 
 __device__ float stable_log_sigmoid(float x) {
     return fminf(x, 0.0f) - log1pf(expf(-fabsf(x)));
-}
-
-template <bool FP4>
-__device__ void project(
-    __nv_bfloat16* output,
-    const uint8_t* act,
-    const uint8_t* act_scales,
-    const uint8_t* weights,
-    const uint8_t* weight_scales,
-    const uint32_t* experts,
-    const float* outer_scale,
-    uint32_t k,
-    uint32_t n,
-    uint32_t expert_count
-) {
-    constexpr unsigned block_values = FP4 ? 16 : 32;
-    const unsigned lane = threadIdx.x & 31u;
-    const unsigned column = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
-    if (column >= n) return;
-    const unsigned row = blockIdx.y;
-    const unsigned expert = experts[row];
-    if (expert >= expert_count) {
-        if (lane == 0) output[(size_t)row * n + column] = __float2bfloat16_rn(0);
-        return;
-    }
-
-    const size_t packed_k = FP4 ? k / 2 : k;
-    const unsigned group_count = k / block_values;
-    const size_t weight_row = (size_t)expert * n + column;
-    const uint8_t* a = act + (size_t)row * packed_k;
-    const uint8_t* w = weights + weight_row * packed_k;
-    const uint8_t* sa = act_scales + (size_t)row * group_count;
-    const uint8_t* sw = weight_scales + weight_row * group_count;
-    float sum = 0.0f;
-    for (unsigned group = lane; group < group_count; group += 32u) {
-        if (FP4) {
-            int dot = 0;
-            #pragma unroll
-            for (unsigned j = 0; j < 8u; ++j) {
-                const uint32_t ai = a[group * 8u + j];
-                const uint32_t wi = w[group * 8u + j];
-                dot += e2m1_twice(ai) * e2m1_twice(wi);
-                dot += e2m1_twice(ai >> 4) * e2m1_twice(wi >> 4);
-            }
-            const float scale = e4m3(sa[group]) * e4m3(sw[group]);
-            sum = __fmaf_rn((float)dot * 0.25f, scale, sum);
-        } else {
-            const float input_scale = e8m0(sa[group]);
-            const float weight_scale = e8m0(sw[group]);
-            #pragma unroll
-            for (unsigned j = 0; j < 32u; ++j) {
-                const unsigned index = group * 32u + j;
-                const float av = __bfloat162float(__float2bfloat16_rn(e4m3(a[index]) * input_scale));
-                const float wv = __bfloat162float(__float2bfloat16_rn(e4m3(w[index]) * weight_scale));
-                sum = __fmaf_rn(av, wv, sum);
-            }
-        }
-    }
-    #pragma unroll
-    for (int stride = 16; stride > 0; stride >>= 1)
-        sum += __shfl_down_sync(0xffffffffu, sum, stride);
-    if (lane == 0) {
-        if (FP4) sum *= outer_scale[row];
-        output[(size_t)row * n + column] = __float2bfloat16_rn(sum);
-    }
 }
 
 } // namespace
@@ -207,6 +138,32 @@ extern "C" __global__ void antfly_weighted_softcapped_swiglu_interleaved_bf16(
     output[index] = antfly_routed_swiglu::weighted(gate_up[2 * index], gate_up[2 * index + 1], route_weights[row], gate_cap, up_cap);
 }
 
+// Plain SwiGLU (`gate * sigmoid(gate) * up`) over two independent gate/up
+// buffers, for checkpoints that calibrate and store those projections as
+// separate matrices instead of one interleaved or column-split operand.
+// `gate_cap`/`up_cap` do not apply: there is no softcap to skip. Unweighted:
+// the route weight is applied after the down projection instead (see
+// `antfly_reduce_weighted_routed_rows_bf16`), because a per-expert
+// *calibrated* NVFP4 quantizer (fixed, checkpoint-exported scale, not the
+// row's own peak magnitude) assumes the down projection's input carries the
+// unweighted SwiGLU magnitude the checkpoint was calibrated against;
+// pre-multiplying by a route weight well below 1 here shrinks that input
+// below the calibrated scale's useful range before it is quantized, losing
+// most of the signal to FP4 underflow.
+extern "C" __global__ void antfly_routed_swiglu_separate_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+    uint32_t columns, uint32_t rows
+) {
+    const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned row = blockIdx.y;
+    if (column >= columns || row >= rows) return;
+    const size_t index = (size_t)row * columns + column;
+    const float g = __bfloat162float(gate[index]);
+    const float u = __bfloat162float(up[index]);
+    const float value = g * antfly_routed_swiglu::sigmoid(g) * u;
+    output[index] = __float2bfloat16_rn(value);
+}
+
 extern "C" __global__ void antfly_reduce_routed_rows_bf16(
     __nv_bfloat16* output, const __nv_bfloat16* input,
     uint32_t columns, uint32_t rows, uint32_t route_count
@@ -221,6 +178,29 @@ extern "C" __global__ void antfly_reduce_routed_rows_bf16(
     output[(size_t)row * columns + column] = __float2bfloat16_rn(sum);
 }
 
+// Same per-row-contiguous route layout as `antfly_reduce_routed_rows_bf16`,
+// weighting each route before the sum instead of after a pre-weighted
+// activation: `route_weights` uses the same `[row * route_count + i]`
+// layout the separate-gate/up activation kernels already take, since a
+// routed row's routes are contiguous. The down projection must run on the
+// unweighted activation (see `antfly_routed_swiglu_separate_bf16`) for calibrated
+// NVFP4 quantization to see the magnitude it was calibrated against; this
+// kernel applies the weight after that projection instead, matching the
+// hand-built ModelOpt NVFP4 graph's `combine_routed_bf16`.
+extern "C" __global__ void antfly_reduce_weighted_routed_rows_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, const float* route_weights,
+    uint32_t columns, uint32_t rows, uint32_t route_count
+) {
+    const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned row = blockIdx.y;
+    if (column >= columns || row >= rows) return;
+    const size_t base = (size_t)row * route_count * columns + column;
+    float sum = 0.0f;
+    for (unsigned i = 0; i < route_count; ++i)
+        sum += __bfloat162float(input[base + (size_t)i * columns]) * route_weights[(size_t)row * route_count + i];
+    output[(size_t)row * columns + column] = __float2bfloat16_rn(sum);
+}
+
 extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
@@ -228,6 +208,17 @@ extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3(
 ) {
     antfly_nvfp4::quantize_nvfp4_rows<false>(values, scales, outer, input, ids, weight_amax,
                                               weight_denominator, width, repeat, expert_count);
+}
+
+// ModelOpt NVFP4 checkpoints (Qwen4's routed experts) calibrate one scale
+// per expert per projection instead of deriving it from each row's data.
+extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3_calibrated(
+    uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
+    const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
+    uint32_t width, uint32_t repeat, uint32_t expert_count, const float* calibrated_scale
+) {
+    antfly_nvfp4::quantize_nvfp4_rows<false>(values, scales, outer, input, ids, weight_amax,
+                                              weight_denominator, width, repeat, expert_count, calibrated_scale);
 }
 
 extern "C" __global__ void antfly_quantize_bf16_rows_e4m3_e8m0(
@@ -243,23 +234,6 @@ extern "C" __global__ void antfly_quantize_bf16_rows_e4m3_e8m0(
         scales[(size_t)row * group_count + group] = e4m3_block(dst, source + group * 32u);
     }
 }
-
-extern "C" __global__ void antfly_routed_e2m1_e4m3_projection_bf16(
-    __nv_bfloat16* out, const uint8_t* a, const uint8_t* as,
-    const uint8_t* w, const uint8_t* ws, const uint32_t* ids,
-    const float* scale, uint32_t k, uint32_t n, uint32_t expert_count
-) {
-    project<true>(out, a, as, w, ws, ids, scale, k, n, expert_count);
-}
-
-extern "C" __global__ void antfly_routed_e4m3_e8m0_projection_bf16(
-    __nv_bfloat16* out, const uint8_t* a, const uint8_t* as,
-    const uint8_t* w, const uint8_t* ws, const uint32_t* ids,
-    const float* scale, uint32_t k, uint32_t n, uint32_t expert_count
-) {
-    project<false>(out, a, as, w, ws, ids, scale, k, n, expert_count);
-}
-
 
 // Grouped training matrices preserve the original route index in order[].
 extern "C" __global__ void antfly_pack_routed_input_and_adjoint_bf16(

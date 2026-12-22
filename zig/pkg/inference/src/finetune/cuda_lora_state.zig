@@ -48,12 +48,13 @@ pub fn headSlots(trainer: *frozen.Trainer) [6]cuda.DeviceBuffer {
 
 pub const History = @import("training_controls.zig").Monitor.Snapshot;
 
-fn Layout(comptime n: usize, comptime history: bool) type {
+fn Layout(comptime n: usize, comptime history_bytes: usize) type {
+    const history = history_bytes != 0;
     if (n != 6 and n != 9) @compileError("unexpected LoRA slot count");
     return struct {
         const names = all_names[all_names.len - n ..];
-        const version: f32 = if (history) 3 else if (n == 6) 2 else 1;
-        const prefix = if (history) 34 + @sizeOf(History) else 34;
+        const version: f32 = if (history_bytes > @sizeOf(History)) 4 else if (history) 3 else if (n == 6) 2 else 1;
+        const prefix = 34 + history_bytes;
         const Metadata = [if (n == 6 or history) prefix + 32 else 34]f32;
     };
 }
@@ -80,7 +81,7 @@ pub fn save(a: std.mem.Allocator, io: std.Io, output: []const u8, ctx: *Context,
 
 pub fn saveProgress(a: std.mem.Allocator, io: std.Io, output: []const u8, ctx: *Context, buffers: anytype, steps: u32, digest: Digest, history: anytype) !void {
     const with_history = @TypeOf(history) != @TypeOf(null);
-    const L = Layout(buffers.len, with_history);
+    const L = Layout(buffers.len, if (with_history) @sizeOf(@TypeOf(history.*)) else 0);
     const names = L.names;
     var bytes: usize = 0;
     for (buffers) |device| bytes = try std.math.add(usize, bytes, device.len);
@@ -147,7 +148,7 @@ pub fn restoreProgress(a: std.mem.Allocator, io: std.Io, path: []const u8, ctx: 
     const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
     defer a.free(absolute);
     const with_history = @TypeOf(history) != @TypeOf(null);
-    const L = Layout(buffers.len, with_history);
+    const L = Layout(buffers.len, if (with_history) @sizeOf(@TypeOf(history.*)) else 0);
     const names = L.names;
     var file_limit: usize = 8192;
     for (buffers) |device| file_limit = try std.math.add(usize, file_limit, device.len);
@@ -155,6 +156,13 @@ pub fn restoreProgress(a: std.mem.Allocator, io: std.Io, path: []const u8, ctx: 
     defer reader.deinit();
     try safetensors.validateReader(a, &reader);
     if (reader.header.tensors.count() != names.len + 1) return error.InvalidLoraTrainingState;
+    if (L.version == 4) {
+        // Pre-coverage Inkling states carry either no history or only validation.
+        // The caller reopens these with their original layout and checksum rules.
+        const meta = reader.header.tensors.get("trainer") orelse return error.InvalidLoraTrainingState;
+        if (meta.shape.len == 1 and (meta.shape[0] == 34 or meta.shape[0] == 66 + @sizeOf(History)))
+            return error.MissingExpertHistory;
+    }
     const metadata = try readValues(&reader, "trainer", @typeInfo(L.Metadata).array.len);
     const steps = metadata[1];
     if (metadata[0] != L.version or !std.math.isFinite(steps) or steps < 1 or steps >= @as(f32, @floatFromInt(total_steps)) or @trunc(steps) != steps)

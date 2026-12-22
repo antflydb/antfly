@@ -47,6 +47,7 @@ const backends = @import("../backends/backends.zig");
 const decoder_tail_runtime = @import("../backends/decoder_tail_runtime.zig");
 const runtime = @import("../runtime/root.zig");
 const session_factory = @import("../architectures/session_factory.zig");
+const metal_runtime_mod = @import("../backends/metal_runtime.zig");
 const jinja = @import("jinja");
 const grammar_mod = @import("grammar.zig");
 const gemma3_mm = @import("gemma3_multimodal.zig");
@@ -3723,6 +3724,8 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_incomplete: pipeline={d}\n", .{@intFromPtr(self)});
         };
         if (native_checkpoint) try decoder_checkpoint.validateAppendCapacity(seq_len, max_tokens);
+        var prefill_parallel_rows = false;
+        errdefer if (prefill_parallel_rows) self.cb.decoderRuntimeSetParallelRowKernels(false);
         // Qwen3 text prompts take Metal's chunked flash prefill and its
         // multi-row Q4_K/Q6_K matrix kernels: release runs at 3.6k and 14.4k
         // tokens kept the tokens and prefilled several times faster.
@@ -3731,6 +3734,11 @@ pub const NativeGenerationPipeline = struct {
             if (self.gpt_config.family == .qwen3 and Metal.owns(&self.cb)) {
                 _ = Metal.setPrefillSgAttention(&self.cb, true);
                 _ = Metal.setHighRowQuantMatmul(&self.cb, true);
+                // Prefill's many-row RMS norm takes the SIMD-group
+                // reduction (`norm.RowRmsSchedule`); decode keeps its own
+                // row policy, so the request ends when prefill does.
+                prefill_parallel_rows = true;
+                self.cb.decoderRuntimeSetParallelRowKernels(true);
             }
         }
         debugGenerationStage(
@@ -3761,6 +3769,13 @@ pub const NativeGenerationPipeline = struct {
         };
         const prefill_started_at = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else std.Io.Timestamp.zero;
         if (self.failure_trace) |trace| trace.mark(.prefill);
+        // ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY: device-busy time and command
+        // buffer count of this prefill against its wall time.
+        const trace_prefill_gpu_busy = comptime build_options.enable_metal;
+        var prefill_gpu_busy_snapshot_before: [if (trace_prefill_gpu_busy) metal_runtime_mod.metal_telemetry_count else 0]u64 = undefined;
+        if (trace_prefill_gpu_busy and getenvBool("ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY")) {
+            metal_runtime_mod.antfly_metal_telemetry_snapshot(&prefill_gpu_busy_snapshot_before);
+        }
         if (runtime_prepared) {
             debugGenerationStage(
                 "prepared compiled generation runtime prompt_token_count={d} token_hint={d}",
@@ -3833,6 +3848,10 @@ pub const NativeGenerationPipeline = struct {
             try self.executePreparedMultimodalPrefill(prepared, seq_len, decode_state, capture_mtp_prefill_hidden, config)
         else
             try self.executePrefill(prefill_ids, seq_len, cached_prompt_tokens, decode_state, config, allow_prefill_greedy_token, capture_mtp_prefill_hidden);
+        if (prefill_parallel_rows) {
+            self.cb.decoderRuntimeSetParallelRowKernels(false);
+            prefill_parallel_rows = false;
+        }
         if (self.compiled_decoder) |decoder| {
             self.resident_prefill_steps = decoder.prefill_steps;
             self.resident_prefill_head_skips = decoder.prefill_head_skips;
@@ -3846,6 +3865,20 @@ pub const NativeGenerationPipeline = struct {
         const prefill_last_hidden = prefill_output.last_hidden;
         const prefill_last_hidden_rows = prefill_output.last_hidden_rows;
         const finished_prefill_at = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else std.Io.Timestamp.zero;
+        if (trace_prefill_gpu_busy and getenvBool("ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY")) {
+            var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
+            metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
+            std.debug.print(
+                "metal_prefill_gpu_busy: wall_ms={d} gpu_busy_ms={d} command_buffers_completed={d} command_buffers_failed={d} gpu_timestamp_missing={d}\n",
+                .{
+                    timestampDurationMillis(prefill_started_at, finished_prefill_at),
+                    @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_ms),
+                    after[metal_runtime_mod.metal_telemetry_command_completed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_completed_index],
+                    after[metal_runtime_mod.metal_telemetry_command_failed_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_command_failed_index],
+                    after[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index] -| prefill_gpu_busy_snapshot_before[metal_runtime_mod.metal_telemetry_gpu_timestamp_missing_index],
+                },
+            );
+        }
         if (self.failure_trace) |trace| trace.mark(.decode);
         if (self.memory_trace_plan) |plan| if (self.session) |session|
             session_factory.traceCudaMemoryPhase(session, std.hash.Wyhash.hash(0, self.model_dir orelse ""), .decode, plan);

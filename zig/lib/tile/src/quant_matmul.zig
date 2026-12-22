@@ -19,8 +19,11 @@
 //! simdgroup owns a 32x32 quarter as 4x4 8x8 accumulators. The K loop walks
 //! 32 values at a time: the format stages a 32x64 weight tile (dequantized
 //! once per threadgroup) and the input stages a 64x32 row tile, both in
-//! threadgroup memory as `Tile` (half for Q4_0/Q4_K, float for Q6_K), then
-//! each simdgroup multiplies 4x4 fragments.
+//! threadgroup memory as `Tile` (half for every format: Apple GPU
+//! `simdgroup_matrix` throughput for half is well above float, and parity
+//! against a float Q6_K tile measured bit-identical token ids on every
+//! model whose weights reach this kernel — see plan-2106), then each
+//! simdgroup multiplies 4x4 fragments.
 //!
 //! The dense form reads input rows `first_r ..` and writes output rows in
 //! place (a full tile stores straight from the accumulators, a partial one
@@ -34,7 +37,7 @@
 //!
 //! Launch contract: threads 128; grid `(ceil(out_dim / 64), ceil(rows /
 //! 64))` dense, `(ceil(out_dim / 64), max_tiles)` grouped. Threadgroup
-//! memory is static (2048 floats for half tiles, 4096 for float tiles).
+//! memory is static (2048 floats, sized for half tiles).
 
 const std = @import("std");
 const template = @import("source_template.zig");
@@ -59,11 +62,21 @@ pub const Format = enum {
             .q4_k, .q6_k => 256,
         };
     }
-    fn stager(f: Format, grouped: bool) []const u8 {
+    fn stager(f: Format) []const u8 {
         return switch (f) {
             .q4_0 => "antfly_qmm_q4_0",
             .q4_k => "antfly_qmm_q4_k",
-            .q6_k => if (grouped) "antfly_qmm_q6_k_half" else "antfly_qmm_q6_k",
+            .q6_k => "antfly_qmm_q6_k",
+        };
+    }
+    /// A 64-thread/2-simdgroup stager for a 32-row tile (see `narrow` on
+    /// `Matmul`): only the format whose grouped host occupancy was measured
+    /// sparse (plan-2106) has one, so this errors for the rest rather than
+    /// generating an unverified kernel no caller asked for.
+    fn narrowStager(f: Format) []const u8 {
+        return switch (f) {
+            .q4_k => "antfly_qmm_q4_k_narrow",
+            .q4_0, .q6_k => @compileError("no narrow stager rendered for this format yet"),
         };
     }
 };
@@ -75,6 +88,12 @@ pub const Matmul = struct {
     format: Format,
     input: Input = .f32,
     grouped: bool = false,
+    /// Renders a 32-row-tile, 64-thread/2-simdgroup variant instead of the
+    /// 64-row/128-thread one. Grouped-only: a dense tile always starts at
+    /// row 0 of a 64-row threadgroup, so there is no dense use for a
+    /// smaller tile. See `antfly_qmm_tile_narrow` for why this halves the
+    /// per-tile work rather than just relabeling it.
+    narrow: bool = false,
 };
 
 pub const helpers =
@@ -115,6 +134,34 @@ pub const helpers =
     \\        }
     \\    }
     \\};
+    \\// Narrow (32-row) weight stager: the same dequantization as
+    \\// antfly_qmm_q4_k, but one thread (col = tid, 64 threads) covers both
+    \\// K-halves instead of thread bit 6 selecting one. `block`, `sc`/`mn`,
+    \\// `d`, `m` and `hi` don't depend on khalf, so hoisting them out of the
+    \\// loop changes no value computed, only how many threads compute it
+    \\// (plan-2106: the output this stages into is read back bit-identically
+    \\// by the same simdgroup_multiply_accumulate sequence as the wide
+    \\// kernel's first two simdgroups already run for any tile <=32 rows).
+    \\struct antfly_qmm_q4_k_narrow {
+    \\    typedef half Tile;
+    \\    static void stage(threadgroup half *wt, device const uchar *weight, uint first_o, uint out_dim, uint in_dim, uint k0, uint tid) {
+    \\        const uint col = tid;
+    \\        device const uchar *block = weight + (min(first_o + col, out_dim - 1u) * (in_dim >> 8) + (k0 >> 8)) * 144u;
+    \\        const uint sub = (k0 & 255u) >> 5;
+    \\        float sc, mn; antfly_qmm_q4_k_scale_min(block + 4u, sub, sc, mn);
+    \\        const float d = antfly_qmm_half(block) * sc;
+    \\        const float m = antfly_qmm_half(block + 2u) * mn;
+    \\        const bool hi = (sub & 1u) != 0u;
+    \\        for (uint khalf = 0; khalf < 2u; ++khalf) {
+    \\            device const uchar *qs = block + 16u + (sub >> 1) * 32u + khalf * 16u;
+    \\            for (uint j = 0; j < 16u; ++j) {
+    \\                const uchar b = qs[j];
+    \\                const float q = float(hi ? (b >> 4) : (b & 15u));
+    \\                wt[(khalf * 16u + j) * 64u + col] = half(d * q - m);
+    \\            }
+    \\        }
+    \\    }
+    \\};
     \\template<typename T> struct antfly_qmm_q6_k_tile {
     \\    typedef T Tile;
     \\    // Thread (col, khalf): sixteen consecutive values of one quarter, so
@@ -134,10 +181,10 @@ pub const helpers =
     \\        }
     \\    }
     \\};
-    \\// Dense Q6_K keeps F32 tiles (its qualified token histories); routed
-    \\// experts stage half tiles like the 4-bit formats.
-    \\typedef antfly_qmm_q6_k_tile<float> antfly_qmm_q6_k;
-    \\typedef antfly_qmm_q6_k_tile<half> antfly_qmm_q6_k_half;
+    \\// Q6_K stages half tiles, like the 4-bit formats (plan-2106: parity
+    \\// against a float tile measured bit-identical token ids on every
+    \\// model whose weights reach this kernel).
+    \\typedef antfly_qmm_q6_k_tile<half> antfly_qmm_q6_k;
     \\// One 64x64 tile. `row_of(r)` gives local row r's input row or ~0u past
     \\// the tile's rows; `out_row(r)` its output row.
     \\template<typename F, typename Input, bool Grouped>
@@ -189,13 +236,77 @@ pub const helpers =
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\}
+    \\// A 32-row, 64-thread/2-simdgroup grouped tile: each simdgroup covers
+    \\// all 32 rows times one 32-column half, exactly what simdgroups 0 and
+    \\// 1 of antfly_qmm_tile already compute for a <=32-row tile (the other
+    \\// two simdgroups there only ever computed rows 32-63, discarded by the
+    \\// `r < rows` guard for such a tile). Grouped-only: rows always start
+    \\// at local row 0 of the tile, so there is no `first_r`.
+    \\template<typename F, typename Input>
+    \\inline void antfly_qmm_tile_narrow(device const Input *input, device const uchar *weight, device float *output, uint in_dim, uint out_dim,
+    \\        uint first_o, uint rows, device const uint *routes, uint start, uint routes_per_input,
+    \\        uint tid, ushort sg, threadgroup float *shared_f) {
+    \\    typedef typename F::Tile Tile;
+    \\    threadgroup Tile *wt = (threadgroup Tile *)shared_f;
+    \\    threadgroup Tile *xt = wt + 32 * 64;
+    \\    simdgroup_matrix<float, 8, 8> acc[4][4];
+    \\    for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    \\    const uint sg_n = uint(sg) * 32u;
+    \\    for (uint k0 = 0; k0 < in_dim; k0 += 32u) {
+    \\        F::stage(wt, weight, first_o, out_dim, in_dim, k0, tid);
+    \\        for (uint i = 0; i < 4u; ++i) {
+    \\            const uint idx = tid + i * 64u; const uint r = idx >> 3; const uint k4 = (idx & 7u) * 4u;
+    \\            vec<Input, 4> v = vec<Input, 4>(0);
+    \\            if (r < rows) {
+    \\                const uint in_row = routes_per_input != 0u ? routes[start + r] / routes_per_input : routes[start + r];
+    \\                v = *reinterpret_cast<device const vec<Input, 4> *>(input + ulong(in_row) * in_dim + k0 + k4);
+    \\            }
+    \\            *reinterpret_cast<threadgroup vec<Tile, 4> *>(xt + r * 32u + k4) = vec<Tile, 4>(v);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for (uint kk = 0; kk < 32u; kk += 8u) {
+    \\            simdgroup_matrix<Tile, 8, 8> a[4], b[4];
+    \\            for (uint i = 0; i < 4u; ++i) simdgroup_load(a[i], xt + (i * 8u) * 32u + kk, 32u);
+    \\            for (uint j = 0; j < 4u; ++j) simdgroup_load(b[j], wt + kk * 64u + sg_n + j * 8u, 64u);
+    \\            for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    for (uint s = 0; s < 2u; ++s) {
+    \\        if (uint(sg) == s) for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) simdgroup_store(acc[i][j], shared_f + i * 8u * 32u + j * 8u, 32u);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const uint c0 = s * 32u;
+    \\        for (uint e = tid; e < 1024u; e += 64u) {
+    \\            const uint r = e >> 5, c = c0 + (e & 31u);
+    \\            if (r < rows && first_o + c < out_dim) {
+    \\                const uint out_row = routes[start + r];
+    \\                output[ulong(out_row) * out_dim + first_o + c] = shared_f[e];
+    \\            }
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\}
     \\struct antfly_qmm_grouped_params { uint in_dim, out_dim, source_out_dim, row_offset, routes_per_input, max_tiles; };
     \\
 ;
 
 pub fn renderEntry(comptime desc: Matmul) []const u8 {
     const input = if (desc.input == .f16) "half" else "float";
-    const shared = if (desc.format == .q6_k and !desc.grouped) "4096" else "2048";
+    const shared = "2048";
+    if (desc.narrow) {
+        if (!desc.grouped) @compileError("narrow matmul entries are grouped-only");
+        return fmt(
+            \\kernel void {0s}(device const {1s} *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *routes [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant antfly_qmm_grouped_params &p [[buffer(5)]], device const uint *tile_count [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {{
+            \\    threadgroup float shared_f[{2s}];
+            \\    if (group_pos.y >= tile_count[0] || group_pos.x * 64u >= p.out_dim) return;
+            \\    const uint4 tile = tiles[group_pos.y];
+            \\    const ulong row_bytes = ulong(p.in_dim / {3d}u) * {5d}u;
+            \\    device const uchar *expert_weight = weight + (ulong(tile.x) * p.source_out_dim + p.row_offset) * row_bytes;
+            \\    antfly_qmm_tile_narrow<{4s}, {1s}>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);
+            \\}}
+            \\
+        , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.narrowStager(), desc.format.blockBytes() });
+    }
     if (!desc.grouped) return fmt(
         \\kernel void {0s}(device const {1s} *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {{
         \\    threadgroup float shared_f[{2s}];
@@ -204,7 +315,7 @@ pub fn renderEntry(comptime desc: Matmul) []const u8 {
         \\    antfly_qmm_tile<{4s}, {1s}, false>(input, weight, output, uint(in_dim), uint(out_dim), first_o, first_r, uint(rows), nullptr, 0u, 0u, thread_pos.x, simdgroup_id, shared_f);
         \\}}
         \\
-    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager(desc.grouped) });
+    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager() });
     return fmt(
         \\kernel void {0s}(device const {1s} *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *routes [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant antfly_qmm_grouped_params &p [[buffer(5)]], device const uint *tile_count [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {{
         \\    threadgroup float shared_f[{2s}];
@@ -215,7 +326,7 @@ pub fn renderEntry(comptime desc: Matmul) []const u8 {
         \\    antfly_qmm_tile<{4s}, {1s}, true>(input, expert_weight, output, p.in_dim, p.out_dim, group_pos.x * 64u, 0u, tile.z, routes, tile.y, p.routes_per_input, thread_pos.x, simdgroup_id, shared_f);
         \\}}
         \\
-    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager(desc.grouped), desc.format.blockBytes() });
+    , .{ desc.name, input, shared, desc.format.blockValues(), desc.format.stager(), desc.format.blockBytes() });
 }
 
 pub fn renderFamily(comptime descs: []const Matmul) []const u8 {
@@ -427,25 +538,44 @@ pub fn renderCudaPlaneSource(comptime descs: []const Plane) []const u8 {
 }
 
 /// Expert grouping for the grouped form (`route_group` kernels rendered with
-/// it): count routes per expert, lay out each expert's tiles of up to 64
-/// rows, and scatter route indices into expert order.
+/// it): count routes per expert, lay out each expert's tiles of up to
+/// `p.tile_rows` rows, and scatter route indices into expert order. The
+/// layout kernel also writes an indirect-dispatch triple (`tile_count[1..3]`,
+/// contiguous so it can be bound directly as
+/// `dispatchThreadgroupsWithIndirectBuffer`'s argument) sized to the tiles
+/// it actually built, `grid_x` by `n` by one, so the grouped product
+/// kernel's grid need not cover `max_tiles`' worst case: real routing is
+/// usually far sparser than one route per expert per tile, so most of that
+/// worst case would otherwise dispatch threadgroups that do no work beyond
+/// an immediate bounds-check return.
+///
+/// `tile_rows` is a runtime property, not a literal, so one host launcher
+/// can route sparse calls (few routes per expert) to a product kernel built
+/// for a smaller tile instead of always paying for `max_group_tile_rows`'
+/// worth of mostly-padding simdgroup-matrix work; see
+/// `routeGroupTileRowsFor` for how a caller should choose it from its own
+/// `routes`/`experts` counts (generated, not a model name).
 pub const grouping =
-    \\struct antfly_route_group_params { uint routes, experts, max_tiles; };
+    \\struct antfly_route_group_params { uint routes, experts, max_tiles, grid_x, tile_rows; };
     \\kernel void antfly_route_group_count(device const uint *ids [[buffer(0)]], device atomic_uint *counts [[buffer(1)]], constant antfly_route_group_params &p [[buffer(2)]], uint r [[thread_position_in_grid]]) {
     \\    if (r < p.routes && ids[r] < p.experts) atomic_fetch_add_explicit(&counts[ids[r]], 1u, memory_order_relaxed);
     \\}
-    \\// One thread: offsets, cursors and the tile list (expert, start, rows).
+    \\// One thread: offsets, cursors, the tile list (expert, start, rows) and
+    \\// the indirect dispatch triple for the product kernel's real tile count.
     \\kernel void antfly_route_group_layout(device uint *counts [[buffer(0)]], device uint *cursors [[buffer(1)]], device uint4 *tiles [[buffer(2)]], device uint *tile_count [[buffer(3)]], constant antfly_route_group_params &p [[buffer(4)]], uint t [[thread_position_in_grid]]) {
     \\    if (t != 0u) return;
     \\    uint offset = 0u, n = 0u;
     \\    for (uint e = 0u; e < p.experts; ++e) {
     \\        const uint c = counts[e];
     \\        cursors[e] = offset;
-    \\        for (uint s = 0u; s < c && n < p.max_tiles; s += 64u) tiles[n++] = uint4(e, offset + s, min(64u, c - s), 0u);
+    \\        for (uint s = 0u; s < c && n < p.max_tiles; s += p.tile_rows) tiles[n++] = uint4(e, offset + s, min(p.tile_rows, c - s), 0u);
     \\        offset += c;
     \\        counts[e] = 0u;
     \\    }
     \\    tile_count[0] = n;
+    \\    tile_count[1] = p.grid_x;
+    \\    tile_count[2] = n;
+    \\    tile_count[3] = 1u;
     \\}
     \\kernel void antfly_route_group_scatter(device const uint *ids [[buffer(0)]], device atomic_uint *cursors [[buffer(1)]], device uint *routes [[buffer(2)]], constant antfly_route_group_params &p [[buffer(3)]], uint r [[thread_position_in_grid]]) {
     \\    if (r < p.routes && ids[r] < p.experts) routes[atomic_fetch_add_explicit(&cursors[ids[r]], 1u, memory_order_relaxed)] = r;
@@ -453,9 +583,403 @@ pub const grouping =
     \\
 ;
 
-/// Tiles a grouped launch must cover: every expert's partial tile.
-pub fn maxTiles(routes: usize, experts: usize) usize {
-    return routes / 64 + @min(routes, experts);
+/// The largest tile row count any registered product kernel supports
+/// (`routeDirectoryMetalSource`-style descriptions are free to add smaller
+/// ones; this caps `maxTiles`' worst case and the tile list's row-capacity
+/// field, not any one kernel's actual tile size).
+pub const max_group_tile_rows = 64;
+
+/// A call with this few routes per expert (on average, across all experts,
+/// not just the ones actually used) is sparse enough that even a 32-row
+/// product kernel tile is mostly padding past that point; below it, pick
+/// the smaller tile. Measured on Qwen4 prefill (512-row chunk, 256 experts,
+/// top-k 16): 4096 routes / 256 experts = 16, actual mean routes per used
+/// expert 25.76 of a 64-row tile (36% full) -- well under this threshold.
+pub const narrow_tile_threshold_routes_per_expert = 32;
+
+/// Tile rows a host launcher should request for the given call shape,
+/// generated so no caller needs to special-case a model to get the right
+/// pick. `narrow_tile_rows` is the smaller tile size the caller has a
+/// product kernel for (32 where only a 32-row variant of a format is
+/// registered); callers without one should just pass `max_group_tile_rows`
+/// for both arguments to always get the wide tile.
+pub fn routeGroupTileRowsFor(routes: usize, experts: usize, narrow_tile_rows: usize) usize {
+    if (experts == 0) return max_group_tile_rows;
+    return if (routes <= experts * narrow_tile_threshold_routes_per_expert) narrow_tile_rows else max_group_tile_rows;
+}
+
+/// Tiles a grouped launch must cover: every expert's partial tile, at the
+/// given tile row count (the worst case, one route past a boundary per
+/// expert, is largest at `max_group_tile_rows`; a caller dispatching at a
+/// smaller `tile_rows` needs this recomputed for that size).
+pub fn maxTiles(routes: usize, experts: usize, tile_rows: usize) usize {
+    return routes / tile_rows + @min(routes, experts);
+}
+
+/// Host launchers size the tile list (at the widest tile rows any call
+/// might request) and compute each call's own tile_rows and max_tiles from
+/// this. `ANTFLY_ROUTE_GROUP_TILE_ROWS_FOR` mirrors `routeGroupTileRowsFor`
+/// above exactly; keep them in sync.
+pub const grouping_contract_header = std.fmt.comptimePrint(
+    "#define ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS {d}u\n" ++
+        "#define ANTFLY_ROUTE_GROUP_NARROW_THRESHOLD {d}u\n" ++
+        "#define ANTFLY_ROUTE_GROUP_TILE_ROWS_FOR(routes, experts, narrow_tile_rows) ((experts) == 0u ? ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS : ((routes) <= (experts) * ANTFLY_ROUTE_GROUP_NARROW_THRESHOLD ? (narrow_tile_rows) : ANTFLY_ROUTE_GROUP_MAX_GROUP_TILE_ROWS))\n" ++
+        "#define ANTFLY_ROUTE_GROUP_MAX_TILES(routes, experts, tile_rows) ((routes) / (tile_rows) + ((routes) < (experts) ? (routes) : (experts)))\n",
+    .{ max_group_tile_rows, narrow_tile_threshold_routes_per_expert },
+);
+
+/// A stable, first-use-ordered expert grouping directory for Metal: unlike
+/// `grouping` above (ascending expert index; scatter order within an expert
+/// is not stable), this form ranks each route within its expert in the
+/// order experts are first selected across all routes, and is stable
+/// within an expert (original route order). A downstream combine whose
+/// floating-point summation order follows directory order (for example, a
+/// per-token weighted sum over several selected experts) depends on this
+/// form; `grouping` is sufficient, and faster to build, when the combine
+/// addresses each route's own output independently of directory order.
+///
+/// `experts` doubles as `index_expert_routes`'s per-block route-chunk size
+/// (one thread per route and, in the same kernel, the same threads reused
+/// one-per-expert for the histogram writeback), so it must be a multiple
+/// of 32 (one SIMD group per 32 lanes). The histogram word's 8-bit
+/// count/8-bit-or-more first-lane-rank packing is a fixed scheme assuming
+/// `experts <= 256`, true for every registered caller, so it stays a
+/// literal rather than a property. The eight-route sort network in
+/// `prepare_eight_route_scatter` is a fixed top-8 shape, left as literal
+/// source until a caller needs another top-k width.
+pub const RouteDirectoryConfig = struct {
+    experts: usize,
+    input_width: usize,
+    short_limit: usize = 8,
+};
+
+fn decimal(comptime n: usize) []const u8 {
+    return std.fmt.comptimePrint("{d}", .{n});
+}
+
+pub fn routeDirectoryMetalSource(comptime cfg: RouteDirectoryConfig) []const u8 {
+    comptime {
+        if (cfg.experts == 0 or cfg.experts % 32 != 0)
+            @compileError("routeDirectoryMetalSource: experts must be a positive multiple of 32");
+        const groups = cfg.experts / 32;
+        const e = decimal(cfg.experts);
+        const g = decimal(groups);
+        const w = decimal(cfg.input_width);
+        const sl = decimal(cfg.short_limit);
+
+        const index_expert_routes =
+            \\struct RouteShape { uint rows, experts, top_k, tile_rows; };
+            \\struct ExpertRun { uint start, count, tile_start, tiles; };
+            \\
+            \\// Each route block writes its expert histogram and each route's stable local
+            \\// rank. SIMD-group-local counters avoid contention across the threadgroup.
+            \\kernel void index_expert_routes(device const uint *ids [[buffer(0)]],
+            \\                                device uint *ranks [[buffer(1)]],
+            \\                                device uint *histogram [[buffer(2)]],
+            \\                                constant RouteShape &s [[buffer(3)]],
+            \\                                uint block [[threadgroup_position_in_grid]],
+            \\                                uint tid [[thread_index_in_threadgroup]],
+            \\                                uint lane [[thread_index_in_simdgroup]],
+            \\                                uint simd [[simdgroup_index_in_threadgroup]]) {
+            \\    // The validated shape has 128 experts, four 32-lane SIMD groups per block.
+        ++ "\n    threadgroup atomic_uint counts[" ++ g ++ "][" ++ e ++ "];\n" ++
+            "    threadgroup atomic_uint first_lane[" ++ e ++ "];\n" ++
+            "    atomic_store_explicit(&first_lane[tid], " ++ e ++ "u, memory_order_relaxed);\n" ++
+            "    for (uint group = 0; group < " ++ g ++ "; ++group) atomic_store_explicit(&counts[group][tid], 0u, memory_order_relaxed);\n" ++
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        ++ "\n    const uint route = block * " ++ e ++ "u + tid;\n" ++
+            "    const uint id = route < s.rows * s.top_k ? ids[route] : " ++ e ++ "u;\n" ++
+            "    if (id < " ++ e ++ "u) {\n" ++
+            \\        atomic_fetch_add_explicit(&counts[simd][id], 1u, memory_order_relaxed);
+            \\        atomic_fetch_min_explicit(&first_lane[id], tid, memory_order_relaxed);
+            \\    }
+            \\    uint before = 0;
+            \\    for (ushort j = 0; j < 32; ++j) {
+            \\        const uint peer = simd_shuffle(id, j);
+            \\        before += uint(j < lane && peer == id);
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        ++ "\n    if (id < " ++ e ++ "u) {\n" ++
+            \\        for (uint prior = 0; prior < simd; ++prior) before += atomic_load_explicit(&counts[prior][id], memory_order_relaxed);
+            \\        ranks[route] = before;
+            \\    }
+            \\    uint count = 0;
+        ++ "\n    for (uint group = 0; group < " ++ g ++ "; ++group) count += atomic_load_explicit(&counts[group][tid], memory_order_relaxed);\n" ++
+            "    histogram[block * " ++ e ++ "u + tid] = count | (atomic_load_explicit(&first_lane[tid], memory_order_relaxed) << 8);\n" ++
+            \\}
+            \\
+        ;
+
+        const compact_expert_runs =
+            \\// A lane owns one expert. The request runtime visits active experts in order
+            \\// of first selection. Keep that order through projection and scatter-add.
+            \\kernel void compact_expert_runs(device uint *histogram [[buffer(0)]],
+            \\                                device ExpertRun *runs [[buffer(1)]],
+            \\                                device uint2 *tiles [[buffer(2)]],
+            \\                                constant RouteShape &s [[buffer(3)]],
+            \\                                uint expert [[thread_index_in_threadgroup]]) {
+        ++ "\n    const uint blocks = (s.rows * s.top_k + " ++ decimal(cfg.experts - 1) ++ "u) / " ++ e ++ "u;\n" ++
+            \\    uint count = 0;
+            \\    uint first = s.rows * s.top_k + expert;
+            \\    for (uint block = 0; block < blocks; ++block) {
+        ++ "\n        const uint ix = block * " ++ e ++ "u + expert;\n" ++
+            \\        const uint entry = histogram[ix];
+            \\        const uint n = entry & 255u;
+        ++ "\n        if (n && !count) first = block * " ++ e ++ "u + (entry >> 8);\n" ++
+            \\        histogram[ix] = count;
+            \\        count += n;
+            \\    }
+            \\#if defined(ANTFLY_TILED_SHORT_EXPERT_RUNS)
+            \\    constexpr uint short_limit = 0;
+            \\#else
+        ++ "\n    constexpr uint short_limit = " ++ sl ++ ";\n" ++
+            \\#endif
+            \\    const uint nt = count > short_limit ? (count + s.tile_rows - 1) / s.tile_rows : 0;
+        ++ "\n    threadgroup uint3 contributions[" ++ e ++ "];\n" ++
+            \\    contributions[expert] = uint3(first, count, nt);
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    uint start = 0, tile = 0;
+        ++ "\n    for (uint other = 0; other < " ++ e ++ "; ++other) {\n" ++
+            \\        uint3 peer = contributions[other];
+            \\        if (peer.x < first) { start += peer.y; tile += peer.z; }
+            \\    }
+            \\    runs[expert] = {start, count, tile, nt};
+            \\    for (uint t = 0; t < nt; ++t) tiles[tile+t] = uint2(expert, t*s.tile_rows);
+            \\}
+            \\
+        ;
+
+        const scatter_sorted_routes =
+            \\kernel void scatter_sorted_routes(device const uint *ids [[buffer(0)]],
+            \\                                  device const uint *ranks [[buffer(1)]],
+            \\                                  device const uint *offsets [[buffer(2)]],
+            \\                                  device const ExpertRun *runs [[buffer(3)]],
+            \\                                  device uint *forward [[buffer(4)]],
+            \\                                  device uint *inverse [[buffer(5)]],
+            \\                                  constant RouteShape &s [[buffer(6)]],
+            \\                                  uint route [[thread_position_in_grid]]) {
+            \\    if (route >= s.rows * s.top_k) return;
+            \\    const uint expert = ids[route];
+        ++ "\n    const uint sorted = runs[expert].start + offsets[(route/" ++ e ++ "u)*" ++ e ++ "u + expert] + ranks[route];\n" ++
+            \\    forward[sorted] = route; inverse[route] = sorted;
+            \\}
+            \\
+            \\// Consume the stable order with the actual Gemma 4 A4B FP32 input row width.
+            \\kernel void gather_expert_inputs(device const uint *forward [[buffer(0)]],
+            \\                                 device const uint4 *input [[buffer(1)]],
+            \\                                 device uint4 *packed [[buffer(2)]],
+            \\                                 constant RouteShape &s [[buffer(3)]],
+            \\                                 uint gid [[thread_position_in_grid]]) {
+        ++ "\n    const uint width4 = " ++ w ++ "u / 4u;\n" ++
+            \\    if (gid >= s.rows*s.top_k*width4) return;
+            \\    const uint route = forward[gid/width4];
+            \\    packed[gid] = input[(route/s.top_k)*width4 + gid%width4];
+            \\}
+            \\
+        ;
+
+        const publish_q4_projection_directory =
+            \\// Publish the packed eight-word plane ABI used by q4_0_f32_grouped_projection_32x64.
+            \\// The x/y/z indirect grid is written by the last nonempty run in first-use order.
+            \\inline bool has_q4_half_tile_tail(ExpertRun run) {
+            \\    const uint remainder = run.count % 32u;
+            \\    return run.tiles != 0 && remainder != 0 && remainder <= 16u;
+            \\}
+            \\
+            \\template<bool SplitTails> inline void publish_q4_projection_directory(device const ExpertRun *runs,
+            \\                                          device uint *planes,
+            \\                                          device uint2 *projection_tiles,
+            \\                                          device uint *grid,
+            \\                                          device uint2 *short_rows,
+            \\                                          constant uint4 &shape,
+            \\                                          device uint *down_planes,
+            \\                                          device uint *down_grid,
+            \\                                          device uint2 *tail_tiles, device uint *tail_grid, uint expert) {
+            \\    const ExpertRun run = runs[expert];
+            \\    device uint *plane = planes + 8u * expert;
+            \\    plane[0] = run.count;
+            \\    plane[1] = run.count ? shape.x : 0;
+            \\    plane[2] = run.count ? shape.y : 0;
+            \\    plane[3] = plane[1] / 32u;
+            \\    plane[4] = plane[5] = 0;
+            \\    plane[6] = run.count ? run.start : 0;
+            \\    plane[7] = run.count ? expert : 0;
+            \\    device uint *down = down_planes + 8u * expert;
+            \\    down[0] = plane[0];
+            \\    down[1] = plane[2];
+            \\    down[2] = plane[1];
+            \\    down[3] = plane[2] / 32u;
+            \\    down[4] = down[5] = 0;
+            \\    down[6] = plane[6];
+            \\    down[7] = plane[7];
+            \\    const bool tail = SplitTails && has_q4_half_tile_tail(run);
+            \\    uint preceding_tails = 0;
+            \\    if constexpr (SplitTails) {
+            \\        if (run.count == 0) return;
+        ++ "\n        for (uint i = 0; i < " ++ e ++ "; ++i) {\n" ++
+            \\            const ExpertRun other = runs[i];
+            \\            if (other.start < run.start && has_q4_half_tile_tail(other)) ++preceding_tails;
+            \\        }
+            \\        // Both grids visit the same disjoint row spans as the original 32-row
+            \\        // directory. A tail tile index is expressed in units of 16 rows.
+            \\        if (tail) tail_tiles[preceding_tails] = uint2(expert, 2u * (run.tiles - 1u));
+            \\    }
+            \\    for (uint i = 0; i < run.tiles - uint(tail); ++i)
+            \\        projection_tiles[run.tile_start - preceding_tails + i] = uint2(expert, i);
+            \\    const bool last = run.count && run.start + run.count == shape.z;
+            \\    const bool use_short = run.count && run.tiles == 0;
+            \\    uint short_start = 0;
+            \\    if (last || use_short) {
+        ++ "\n        for (uint i = 0; i < " ++ e ++ "; ++i) {\n" ++
+            \\            const ExpertRun other = runs[i];
+            \\            if (other.tiles == 0 && other.start < run.start) short_start += other.count;
+            \\        }
+            \\        if (use_short) {
+            \\            for (uint row = 0; row < run.count; ++row)
+            \\                short_rows[short_start + row] = uint2(run.start + row, expert);
+            \\        }
+            \\    }
+            \\    if (last) {
+            \\        grid[3] = shape.y / 8u;
+            \\        grid[4] = short_start + (use_short ? run.count : 0);
+            \\        grid[5] = 1;
+            \\        grid[0] = shape.y / 64u;
+            \\        const uint tails = preceding_tails + uint(tail);
+            \\        grid[1] = run.tile_start + run.tiles - tails;
+            \\        grid[2] = 1;
+            \\        if constexpr (SplitTails) {
+            \\            tail_grid[0] = shape.y / 64u;
+            \\            tail_grid[1] = tails;
+            \\            tail_grid[2] = 1;
+            \\            tail_grid[3] = shape.x / 64u;
+            \\            tail_grid[4] = tails;
+            \\            tail_grid[5] = 1;
+            \\        }
+            \\        down_grid[0] = shape.x / 64u;
+            \\        down_grid[1] = grid[1];
+            \\        down_grid[2] = 1;
+            \\        down_grid[3] = shape.x / 8u;
+            \\        down_grid[4] = grid[4];
+            \\        down_grid[5] = 1;
+            \\    }
+            \\}
+            \\
+            \\kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(0)]],
+            \\                                          device uint *planes [[buffer(1)]],
+            \\                                          device uint2 *projection_tiles [[buffer(2)]],
+            \\                                          device uint *grid [[buffer(3)]],
+            \\                                          device uint2 *short_rows [[buffer(4)]],
+            \\                                          constant uint4 &shape [[buffer(5)]],
+            \\                                          device uint *down_planes [[buffer(6)]],
+            \\                                          device uint *down_grid [[buffer(7)]],
+            \\                                          uint expert [[thread_position_in_grid]]) {
+            \\    publish_q4_projection_directory<false>(runs, planes, projection_tiles, grid, short_rows, shape, down_planes, down_grid, nullptr, nullptr, expert);
+            \\}
+            \\
+            \\kernel void write_q4_split_tail_projection_directory(device const ExpertRun *runs [[buffer(0)]],
+            \\                                          device uint *planes [[buffer(1)]],
+            \\                                          device uint2 *projection_tiles [[buffer(2)]],
+            \\                                          device uint *grid [[buffer(3)]],
+            \\                                          device uint2 *short_rows [[buffer(4)]],
+            \\                                          constant uint4 &shape [[buffer(5)]],
+            \\                                          device uint *down_planes [[buffer(6)]],
+            \\                                          device uint *down_grid [[buffer(7)]],
+            \\                                          device uint2 *tail_tiles [[buffer(8)]],
+            \\                                          device uint *tail_grid [[buffer(9)]],
+            \\                                          uint expert [[thread_position_in_grid]]) {
+            \\    publish_q4_projection_directory<true>(runs, planes, projection_tiles, grid, short_rows, shape, down_planes, down_grid, tail_tiles, tail_grid, expert);
+            \\}
+            \\
+            \\kernel void gather_projection_rows(device const uint *forward [[buffer(0)]],
+            \\                                   device const uint4 *input [[buffer(1)]],
+            \\                                   device uint4 *packed [[buffer(2)]],
+            \\                                   constant uint4 &shape [[buffer(3)]],
+            \\                                   uint gid [[thread_position_in_grid]]) {
+            \\    const uint width = shape.x / 4u;
+            \\    if (gid >= shape.z * width) return;
+            \\    const uint source = forward[gid / width] / shape.w;
+            \\    packed[gid] = input[source * width + gid % width];
+            \\}
+            \\
+        ;
+
+        const prepare_eight_route_scatter =
+            \\// In the runtime the scatter table is built by walking the grouped projections
+            \\// in increasing row order. Sorting each token's eight inverse positions gives
+            \\// that same addition order, including when expert IDs are non-monotonic.
+            \\kernel void prepare_eight_route_scatter(device const uint *inverse [[buffer(0)]],
+            \\                                        device const uint *ids [[buffer(1)]],
+            \\                                        device const float *weights [[buffer(2)]],
+            \\                                        device const float *expert_scales [[buffer(3)]],
+            \\                                        device uint *table [[buffer(4)]],
+            \\                                        device float *grouped_weights [[buffer(5)]],
+            \\                                        constant uint &rows [[buffer(6)]],
+            \\                                        uint row [[thread_position_in_grid]]) {
+            \\    if (row >= rows) return;
+            \\    uint sorted[8];
+            \\    for (uint k = 0; k < 8; ++k) {
+            \\        uint slot = 8 * row + k;
+            \\        uint position = inverse[slot];
+            \\        grouped_weights[position] = weights[slot] * expert_scales[ids[slot]];
+            \\        uint i = k;
+            \\        while (i && sorted[i - 1] > position) {
+            \\            sorted[i] = sorted[i - 1];
+            \\            --i;
+            \\        }
+            \\        sorted[i] = position;
+            \\    }
+            \\    table[row] = 8 * row;
+            \\    if (row + 1 == rows) table[rows] = 8 * rows;
+            \\    for (uint k = 0; k < 8; ++k) table[rows + 1 + 8 * row + k] = sorted[k];
+            \\}
+            \\
+        ;
+
+        return index_expert_routes ++ "\n" ++ compact_expert_runs ++ "\n" ++ scatter_sorted_routes ++ "\n" ++
+            publish_q4_projection_directory ++ "\n" ++ prepare_eight_route_scatter;
+    }
+}
+
+test "routeDirectoryMetalSource renders the frozen A4B directory byte-for-byte" {
+    const generated = comptime routeDirectoryMetalSource(.{ .experts = 128, .input_width = 2816, .short_limit = 8 });
+    const apache_header =
+        \\// Copyright 2026 Antfly, Inc.
+        \\// SPDX-License-Identifier: Apache-2.0
+        \\//
+        \\// Licensed under the Apache License, Version 2.0 (the "License");
+        \\// you may not use this file except in compliance with the License.
+        \\// You may obtain a copy of the License at
+        \\//
+        \\//     http://www.apache.org/licenses/LICENSE-2.0
+        \\//
+        \\// Unless required by applicable law or agreed to in writing, software
+        \\// distributed under the License is distributed on an "AS IS" BASIS,
+        \\// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+        \\// See the License for the specific language governing permissions and
+        \\// limitations under the License.
+        \\
+        \\
+    ;
+    const frozen = std.mem.cutPrefix(u8, @embedFile("test_fixtures/grouped_route_directory_frozen.metal"), apache_header).?;
+    try std.testing.expectEqualStrings(frozen, generated);
+}
+
+test "grouped tile bound covers every expert's partial tile" {
+    try std.testing.expectEqual(@as(usize, 4096 / 64 + 256), maxTiles(4096, 256, 64));
+    try std.testing.expectEqual(@as(usize, 8), maxTiles(8, 256, 64));
+    try std.testing.expectEqual(@as(usize, 4096 / 32 + 256), maxTiles(4096, 256, 32));
+}
+
+test "routeGroupTileRowsFor picks the narrow tile only when sparse" {
+    // 4096 routes over 256 experts (16/expert) is the measured Qwen4 shape:
+    // sparse, picks narrow.
+    try std.testing.expectEqual(@as(usize, 32), routeGroupTileRowsFor(4096, 256, 32));
+    // Dense: every expert near a full 64-row tile on average, picks wide.
+    try std.testing.expectEqual(@as(usize, 64), routeGroupTileRowsFor(4096, 4, 32));
+    // No narrow kernel registered for this caller: always wide.
+    try std.testing.expectEqual(@as(usize, 64), routeGroupTileRowsFor(4096, 256, 64));
+    // No experts: degenerate, defined as wide.
+    try std.testing.expectEqual(@as(usize, 64), routeGroupTileRowsFor(0, 0, 32));
 }
 
 test "quant matmul renders dense and grouped entries" {
@@ -466,9 +990,18 @@ test "quant matmul renders dense and grouped entries" {
     };
     const source = comptime renderFamily(&descs);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q4_k, float, false>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q6_k_half, float, true>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q6_k, float, true>") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile<antfly_qmm_q4_0, half, false>") != null);
-    try std.testing.expectEqual(@as(usize, 2 + 4), maxTiles(130, 4));
+    try std.testing.expectEqual(@as(usize, 2 + 4), maxTiles(130, 4, 64));
+}
+
+test "quant matmul renders a narrow grouped entry over the narrow stager" {
+    const descs = [_]Matmul{
+        .{ .name = "antfly_q4_k_grouped_mm_32", .format = .q4_k, .grouped = true, .narrow = true },
+    };
+    const source = comptime renderFamily(&descs);
+    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_tile_narrow<antfly_qmm_q4_k_narrow, float>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "kernel void antfly_q4_k_grouped_mm_32(") != null);
 }
 
 test "quant matmul renders plane entries over the tile stagers" {

@@ -2997,7 +2997,12 @@ const Raster = @import("antfly_image").BorrowedRasterAttachment;
 const ComputeBackend = @import("../ops/ops.zig").ComputeBackend;
 const BatchExecution = @import("batch_execution.zig");
 pub const RasterBatchResult = struct { vectors: [][]f32, execution: BatchExecution.Execution };
-const raster_max_batch = 4;
+// The vision tower (`gemma4_projector.encodePreparedImageBatchResident`)
+// accepts up to 8 images in one Metal/CUDA forward pass; this cohort limit
+// used to sit at 4, leaving half that capacity unused for every multi-image
+// request. Raising it keeps the existing per-cohort padding/singleton-tail
+// policy below but lets more images share a single device dispatch.
+const raster_max_batch = 8;
 const raster_max_sequence = 512;
 const raster_max_padded_tokens = raster_max_batch * raster_max_sequence;
 
@@ -3025,7 +3030,7 @@ fn rasterBatchCount(lengths: []const usize, remaining: usize) usize {
         total += length;
         count += 1;
     }
-    if (count == 4 and remaining == 5) count = 3;
+    if (count == raster_max_batch and remaining == raster_max_batch + 1) count = raster_max_batch - 1;
     return @max(@as(usize, 1), count);
 }
 
@@ -4599,11 +4604,16 @@ test "embeddinggemma2 grouped tokenization rejects overflow without truncating" 
 }
 
 test "embeddinggemma2 raster batches bound padding and avoid singleton tails" {
-    try std.testing.expectEqual(@as(usize, 3), rasterBatchCount(&.{ 284, 284, 284, 284, 284 }, 5));
+    // Five uniform images fit a single cohort at the raised 8-wide cap;
+    // there is no tail to avoid.
+    try std.testing.expectEqual(@as(usize, 5), rasterBatchCount(&.{ 284, 284, 284, 284, 284 }, 5));
     try std.testing.expectEqual(@as(usize, 2), rasterBatchCount(&.{ 284, 284 }, 2));
-    try std.testing.expectEqual(@as(usize, 4), rasterBatchCount(&.{ 280, 284, 272, 284, 280, 284 }, 6));
+    try std.testing.expectEqual(@as(usize, 6), rasterBatchCount(&.{ 280, 284, 272, 284, 280, 284 }, 6));
     try std.testing.expectEqual(@as(usize, 1), rasterBatchCount(&.{ 8, 284, 284 }, 3));
     try std.testing.expectEqual(@as(usize, 1), rasterBatchCount(&.{ 284, 8, 284 }, 3));
+    // Nine uniform images would otherwise fill the 8-wide cap and leave a
+    // singleton ninth cohort; the tail-avoidance rule splits 7 + 2 instead.
+    try std.testing.expectEqual(@as(usize, 7), rasterBatchCount(&.{ 284, 284, 284, 284, 284, 284, 284, 284, 284 }, 9));
 }
 
 test "embeddinggemma2 raster batch packing and pooling isolate rows padding and allocation failures" {

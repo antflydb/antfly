@@ -23,6 +23,13 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     const file = args.next() orelse return usage();
     if (std.mem.eql(u8, file, "--help") or std.mem.eql(u8, file, "-h")) return help();
+    if (std.mem.eql(u8, file, "--teacher")) {
+        const model = args.next() orelse return usage();
+        const input = args.next() orelse return usage();
+        const output = args.next() orelse return usage();
+        if (args.next() != null) return usage();
+        return job.exportTeacher(init.gpa, init.io, model, input, output);
+    }
     if (args.next() != null) return usage();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, file, init.gpa, .limited(1024 * 1024));
     defer init.gpa.free(bytes);
@@ -39,6 +46,8 @@ fn usage() error{InvalidArguments} {
 fn help() void {
     std.debug.print(
         \\usage: antfly inference finetune train glide <job.json>
+        \\       antfly inference finetune train glide --teacher <decider-dir> <input.jsonl> <output-dir>
+        \\Perplexity Decider uses text and a questions array with target and/or teacher_probs.
         \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
         \\GLiDE-27B examples can include image_paths alongside text.
         \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.

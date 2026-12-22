@@ -53,6 +53,7 @@ pub const Config = struct {
     output_dir: []const u8,
     device_id: u32 = 0,
     lora: Lora = .{},
+    qat: ?@import("qat_codec.zig").Schedule = null,
     optimizer: Optimizer = .{},
     logical_batch_size: u32 = 64,
     microbatch_size: u32 = 2,
@@ -196,6 +197,13 @@ pub fn fingerprint(c: Config, identity: Identity) ![32]u8 {
     var writer = std.Io.Writer.fixed(&buffer);
     try std.json.Stringify.value(semantic, .{}, &writer);
     hash.update(writer.buffered());
+    if (c.qat) |schedule| {
+        hash.update(if (schedule.format == .q8_0) "merged-bf16-q8_0-v1" else "merged-bf16-q4_k-v1");
+        hash.update(&.{@backingInt(schedule.mode)});
+        var step: [8]u8 = undefined;
+        std.mem.writeInt(u64, &step, schedule.start_step, .little);
+        hash.update(&step);
+    }
     return hash.finalResult();
 }
 
@@ -208,6 +216,17 @@ pub const Estimate = struct {
     measured: bool = false,
 };
 
+/// All selected BF16 weights, plus bounded packed export scratch and status.
+pub fn qatBytes(c: Config) !u64 {
+    if (c.qat == null) return 0;
+    const training = @import("embedding_gemma2_training.zig");
+    var n: u64 = 512 * 768;
+    for (0..24) |layer| {
+        for (try training.projectionSpecs(@intCast(layer))) |p| n += @as(u64, p.input_dim) * p.output_dim;
+    }
+    return n * 2 + @import("qat_cuda.zig").chunk_bytes + 4;
+}
+
 pub fn estimate(c: Config, records: u64) !Estimate {
     try validate(c);
     if (records == 0 or records > 100_000_000) return error.InvalidTrainingRecordCount;
@@ -217,7 +236,7 @@ pub fn estimate(c: Config, records: u64) !Estimate {
     const attention = @as(u64, c.microbatch_size) * 4 * @as(u64, c.document_max_tokens) * c.document_max_tokens * 4 * 6;
     // Ten FP32 adapter payloads covers masters, gradients, moments, and private
     // update replacements/mirrors. Two live blocks plus checkpoint boundaries.
-    const device = 271_002_624 * 2 + adapter_parameters * 4 * 10 +
+    const device = try qatBytes(c) + 271_002_624 * 2 + adapter_parameters * 4 * 10 +
         tokens * (512 * 12 + 2048 * 8) * 4 * 2 + tokens * 512 * 2 * 12 +
         attention + candidates * 768 * 4 * 8 +
         @as(u64, c.logical_batch_size) * candidates * 4 * 6 + 1536 * 1024 * 1024;
@@ -298,6 +317,18 @@ test "EG2 resume fingerprint allows relocation but locks training semantics" {
     c.checkpoint_every_steps = 1;
     c.max_device_bytes += 1024;
     try std.testing.expectEqualSlices(u8, &original, &(try fingerprint(c, identity)));
+    c.qat = .{ .format = .q8_0 };
+    const simulated = try fingerprint(c, identity);
+    try std.testing.expect(!std.mem.eql(u8, &original, &simulated));
+    try std.testing.expect(try qatBytes(c) > 0);
+    c.qat.?.format = .q4_k;
+    try std.testing.expect(!std.mem.eql(u8, &simulated, &(try fingerprint(c, identity))));
+    c.qat.?.format = .q8_0;
+    c.qat.?.start_step = 1;
+    try std.testing.expect(!std.mem.eql(u8, &simulated, &(try fingerprint(c, identity))));
+    c.qat = .{ .format = .q8_0, .mode = .ptq };
+    try std.testing.expect(!std.mem.eql(u8, &simulated, &(try fingerprint(c, identity))));
+    c.qat = null;
     c.seed += 1;
     try std.testing.expect(!std.mem.eql(u8, &original, &(try fingerprint(c, identity))));
 }

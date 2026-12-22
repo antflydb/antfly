@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! GLiDE decision execution (Fastino `glide/model.py`, `decide_batch`).
+//! GLiDE and Perplexity Decider execution. Decider packs a state's questions
+//! together, bisecting only at question boundaries to meet an input limit.
+//! Rows with equal marker counts batch together. The description below
+//! applies to the original one-question GLiDE protocol.
 //!
 //! Every (state, question) pair is one prompt (glide_prompt.zig). All prompts
 //! of a request are rendered and tokenized before any execution permit is
@@ -43,6 +46,8 @@ pub const trace = glide.trace;
 
 pub const Options = struct {
     token_budget: usize = default_token_budget,
+    /// Training and teacher export require all questions to see one another.
+    split_joint: bool = true,
     /// One patch tensor per image for each state, borrowed for the prepared plan.
     images: []const []const Tensor = &.{},
     /// Per-prompt token ceiling from the resolved executor contract. As for
@@ -77,6 +82,10 @@ const Prepared = struct {
     images: []const Tensor,
     /// Zero groups ordinary text; every image state owns its own group.
     image_group: usize,
+    /// Joint prompts can be bisected to meet the input limit. Keep the
+    /// original flat result offset when sorting and packing chunks.
+    result_start: usize,
+    markers: usize = 0,
 };
 
 /// Rendered and tokenized prompts, length-ordered for micro-batching. The
@@ -115,6 +124,12 @@ pub fn retainedHostBytes(config: *const glide.DecisionConfig, states: []const []
     var retained: usize = total *| (@sizeOf(Prepared) + 2 * @sizeOf(usize) + @sizeOf([]const f64));
     retained +|= states.len *| @sizeOf(usize);
     for (states) |state| for (questions) |question| {
+        if (config.joint) {
+            // Worst case: every question requires its own copy of the state.
+            retained +|= @min(prompt.jointBytes(state, &.{question}), config.max_len) *| @sizeOf(i32);
+            retained +|= question.options.len *| @sizeOf(f64);
+            continue;
+        }
         retained +|= @min(promptBytes(config.codes, state, question) + 2, config.max_len) *| @sizeOf(i32);
         retained +|= question.options.len *| @sizeOf(f64);
     };
@@ -161,9 +176,14 @@ pub fn prepare(
     // temporaries at a time.
     const retained = retainedHostBytes(config, states, questions);
     var largest_text: usize = 0;
-    for (states) |state| for (questions) |question| {
-        largest_text = @max(largest_text, promptBytes(config.codes, state, question));
-    };
+    if (config.joint and options.images.len != 0) return error.UnsupportedGlideImages;
+    for (states) |state| {
+        if (config.joint) {
+            largest_text = @max(largest_text, prompt.jointBytes(state, questions));
+        } else for (questions) |question| {
+            largest_text = @max(largest_text, promptBytes(config.codes, state, question));
+        }
+    }
     var permit = try session.admitHostPreprocess(retained +| largest_text *| 6);
     errdefer permit.deinit();
     trace.mark("pipeline host admission");
@@ -194,13 +214,19 @@ pub fn prepare(
 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(scratch);
-    for (states, 0..) |state, item| for (questions) |question| {
+    if (config.joint) {
+        try prompt.validateJointTokenizer(scratch, tok, config);
+        const limit = @min(config.max_len, options.max_input_tokens orelse config.max_len);
+        for (states, 0..) |state, item| {
+            try prepareJoint(&plan, &text, tok, config, state, item, questions, item * questions.len, limit, options.split_joint, control);
+        }
+    } else for (states, 0..) |state, item| for (questions) |question| {
         if (control) |active| try active.check();
         text.clearRetainingCapacity();
         try prompt.renderInto(scratch, &text, config.codes, state, question);
         const ids = try prompt.encode(scratch, tok, config, text.items);
         const images: []const Tensor = if (options.images.len > 0) options.images[item] else &.{};
-        plan.prepared[plan.prepared_count] = .{ .ids = ids, .images = images, .image_group = if (images.len > 0) item + 1 else 0 };
+        plan.prepared[plan.prepared_count] = .{ .ids = ids, .result_start = plan.prepared_count, .images = images, .image_group = if (images.len > 0) item + 1 else 0 };
         plan.prepared_count += 1;
         if (options.max_input_tokens) |limit| if (ids.len > limit) return error.InferenceInputTokensExceeded;
         item_tokens[item] += ids.len;
@@ -210,15 +236,38 @@ pub fn prepare(
     trace.mark("render+tokenize");
 
     // Stable ascending length order for budgeted micro-batches.
-    for (order, 0..) |*index, i| index.* = i;
-    std.sort.pdq(usize, order, @as([]const Prepared, prepared), struct {
+    const active_order = order[0..plan.prepared_count];
+    for (active_order, 0..) |*index, i| index.* = i;
+    std.sort.pdq(usize, active_order, @as([]const Prepared, prepared), struct {
         fn less(rows: []const Prepared, l: usize, r: usize) bool {
             if (rows[l].image_group != rows[r].image_group) return rows[l].image_group < rows[r].image_group;
+            if (rows[l].markers != rows[r].markers) return rows[l].markers < rows[r].markers;
             return if (rows[l].ids.len == rows[r].ids.len) l < r else rows[l].ids.len < rows[r].ids.len;
         }
     }.less);
-    for (lengths, order) |*len, row| len.* = prepared[row].ids.len;
+    for (lengths[0..active_order.len], active_order) |*len, row| len.* = prepared[row].ids.len;
     return plan;
+}
+
+fn prepareJoint(plan: *Plan, text: *std.ArrayList(u8), tok: Tokenizer, config: *const glide.DecisionConfig, state: []const u8, item: usize, questions: []const prompt.Question, result_start: usize, limit: usize, split_joint: bool, control: ?Control) !void {
+    if (control) |active| try active.check();
+    const a = plan.scratch;
+    text.clearRetainingCapacity();
+    try prompt.renderJoint(a, text, config.codes, state, questions);
+    const ids = try tok.encode(a, text.items);
+    if (ids.len > limit) {
+        a.free(ids);
+        if (!split_joint or questions.len == 1) return if (limit < config.max_len) error.InferenceInputTokensExceeded else error.GlidePromptTooLong;
+        const middle = questions.len / 2;
+        try prepareJoint(plan, text, tok, config, state, item, questions[0..middle], result_start, limit, split_joint, control);
+        return prepareJoint(plan, text, tok, config, state, item, questions[middle..], result_start + middle, limit, split_joint, control);
+    }
+    errdefer a.free(ids);
+    if (std.mem.countScalar(i32, ids, glide.marker_id) != questions.len) return error.InvalidGlideTokenizer;
+    plan.prepared[plan.prepared_count] = .{ .ids = ids, .images = &.{}, .image_group = 0, .result_start = result_start, .markers = questions.len };
+    plan.prepared_count += 1;
+    plan.item_tokens[item] += ids.len;
+    plan.prompt_tokens += ids.len;
 }
 
 /// Run a prepared plan's micro-batches. Callers serialize this on the model.
@@ -233,12 +282,12 @@ pub fn run(
     options: Options,
 ) !Result {
     const prepared = plan.prepared[0..plan.prepared_count];
-    const order = plan.order;
-    const lengths = plan.lengths;
+    const order = plan.order[0..prepared.len];
+    const lengths = plan.lengths[0..prepared.len];
     const retained = plan.retained;
     const total = prepared.len;
 
-    const probabilities = try a.alloc([]const f64, total);
+    const probabilities = try a.alloc([]const f64, plan.item_tokens.len * questions.len);
     @memset(probabilities, &.{});
     errdefer {
         for (probabilities) |values| if (values.len != 0) a.free(values);
@@ -251,7 +300,7 @@ pub fn run(
         if (control) |active| try active.check();
         const group = prepared[order[start]].image_group;
         var group_end = start + 1;
-        while (group_end < total and prepared[order[group_end]].image_group == group and group_end - start < max_batch_rows) group_end += 1;
+        while (group_end < total and prepared[order[group_end]].image_group == group and prepared[order[group_end]].markers == prepared[order[start]].markers and group_end - start < max_batch_rows) group_end += 1;
         const end = prompt.microBatchEnd(lengths[0..group_end], start, options.token_budget, max_batch_rows);
         trace.mark("chunk plan");
         var admitted = try admitChunk(session, prepared, order[start..end], retained, options.max_workspace_bytes);
@@ -283,11 +332,12 @@ fn chunkPlan(session: Session, prepared: []const Prepared, rows: []const usize, 
     if (images.len > image_names.len) return error.InvalidInputShape;
     var shapes: [3 + image_names.len]@import("../backends/tensor.zig").TensorInfo = undefined;
     const ids_shape: [2]i64 = .{ batch, sequence };
-    const index_shape: [1]i64 = .{batch};
+    const markers = prepared[rows[0]].markers;
+    const index_shape: [2]i64 = .{ batch, @intCast(markers) };
     shapes[0..3].* = .{
         .{ .name = "input_ids", .dtype = .i64, .shape = &ids_shape },
         .{ .name = "attention_mask", .dtype = .i64, .shape = &ids_shape },
-        .{ .name = "readout_index", .dtype = .i64, .shape = &index_shape },
+        .{ .name = "readout_index", .dtype = .i64, .shape = index_shape[0..if (markers == 0) @as(usize, 1) else 2] },
     };
     var image_bytes: usize = 0;
     for (images, 0..) |image, i| {
@@ -347,9 +397,14 @@ fn runChunk(
     const seq = prepared[rows[batch - 1]].ids.len;
     const ids = try chunk.alloc(i64, batch * seq);
     const mask = try chunk.alloc(i64, ids.len);
-    const readout = try chunk.alloc(i64, batch);
+    const count = @max(1, prepared[rows[0]].markers);
+    const readout = try chunk.alloc(i64, batch * count);
     for (rows, 0..) |row, b| {
-        readout[b] = try prompt.packReadoutRow(config, prepared[row].ids, pad, ids[b * seq ..][0..seq], mask[b * seq ..][0..seq]);
+        const tokens = prepared[row].ids;
+        const row_ids = ids[b * seq ..][0..seq];
+        const row_mask = mask[b * seq ..][0..seq];
+        try prompt.packRow(config, tokens, pad, row_ids, row_mask);
+        try prompt.readoutIndices(config, tokens, readout[b * count ..][0..count]);
     }
     var inputs: [3 + @import("../architectures/glide_decoder.zig").image_names.len]Tensor = undefined;
     var initialized: usize = 0;
@@ -358,7 +413,7 @@ fn runChunk(
     initialized += 1;
     inputs[1] = try Tensor.initInt64(chunk, "attention_mask", &.{ @intCast(batch), @intCast(seq) }, mask);
     initialized += 1;
-    inputs[2] = try Tensor.initInt64(chunk, "readout_index", &.{@intCast(batch)}, readout);
+    inputs[2] = try Tensor.initInt64(chunk, "readout_index", if (config.joint) &.{ @intCast(batch), @intCast(count) } else &.{@intCast(batch)}, readout);
     initialized += 1;
     trace.mark("batch tensors");
     const images = prepared[rows[0]].images;
@@ -371,8 +426,9 @@ fn runChunk(
     }
     if (outputs.len != 1 or outputs[0].dtype != .f32) return error.UnexpectedOutputShape;
     const logits = outputs[0].asFloat32();
-    if (logits.len != batch * glide.max_options) return error.UnexpectedOutputShape;
-    for (rows, 0..) |row, b| {
+    if (logits.len != readout.len * glide.max_options) return error.UnexpectedOutputShape;
+    for (0..readout.len) |b| {
+        const row = prepared[rows[b / count]].result_start + b % count;
         const question = questions[row % questions.len];
         const n = question.options.len;
         const values = logits[b * glide.max_options ..][0..glide.max_options];
@@ -380,6 +436,7 @@ fn runChunk(
         const out = try a.alloc(f64, n);
         errdefer a.free(out);
         try glide.optionProbabilities(values, n, config.temperature, out);
+        if (config.joint and question.kind == .noul) std.mem.reverse(f64, out);
         probabilities[row] = out;
     }
     trace.mark("softmax");

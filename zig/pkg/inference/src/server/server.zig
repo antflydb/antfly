@@ -3319,6 +3319,7 @@ fn addCompatibilityManifestFacts(
         @intFromBool(man.glide_declared),
         @intFromBool(man.glide_unsupported),
         @intFromBool(man.glide_midloop),
+        @intFromBool(man.decider_joint),
         @backingInt(man.glide_backbone),
     });
 }
@@ -9606,7 +9607,7 @@ pub const Node = struct {
             "ANTFLY_LIGHTONOCR3_BATCH_WINDOW",
             "ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US",
             "ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES",
+            "ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY",
             "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE",
             "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS",
             "ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_SLOT_REUSE",
@@ -19239,15 +19240,15 @@ pub const Node = struct {
         // Metal: admission is shared, setup, steps and cleanup take
         // the model's step lane, and the scheduler hands decode steps of
         // several sequences to one planned forward (`planned_batch.zig`).
-        // Opt-in (ANTFLY_INFERENCE_PLANNED_BATCH=1); exclusive requests
-        // otherwise. On CUDA the scheduled step fails concurrent requests
+        // ANTFLY_INFERENCE_PLANNED_BATCH=0 restores exclusive requests.
+        // On CUDA the scheduled step fails concurrent requests
         // with InvalidBatchDecodeState, so CUDA keeps its cooperative path.
         const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and backend_kind == .metal and
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
             effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
             !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
             @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", false);
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", true);
         const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });
@@ -50678,6 +50679,58 @@ test "embeddinggemma2 ordered media matches official F32 oracle" {
     try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
 }
 
+test "embeddinggemma2 audio reaches the real HTTP /embed handler and matches the direct pipeline call" {
+    // The CLI (native_embed.zig / grouped.embed) has always exercised audio
+    // for EmbeddingGemma 2. Nothing previously sent raw audio bytes through
+    // the actual HTTP handler (node.createEmbedding) against a real model:
+    // this pins that path end to end, rather than only the request parsing
+    // helpers exercised by "EmbeddingGemma2 ordered audio preserves MIME
+    // hints through HTTP native and broker admission".
+    const model = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
+    const audio_path = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_AUDIO_TEST_CLIP") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .models_dir = std.fs.path.dirname(model).?, .allow_unknown_models = true, .process_termination_available = true, .generation_budget_overrides = .{ .host_limit_bytes = 6 * 1024 * 1024 * 1024, .backend_limit_bytes = 12 * 1024 * 1024 * 1024, .combined_limit_bytes = 18 * 1024 * 1024 * 1024, .scratch_limit_bytes = 8 * 1024 * 1024 * 1024 } });
+    defer node.deinit();
+    try node.attachIo(std.testing.io);
+    node.model_manager.session_manager.required_backend = if (platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL")) .metal else .native;
+    var handle = try node.model_manager.acquireFromDirWithControl(model, node.extractionExecutionControl(null));
+    defer handle.release();
+    const loaded = handle.get();
+    const file = @import("../util/c_file.zig");
+    const audio_bytes = try file.readFile(a, audio_path);
+    defer a.free(audio_bytes);
+
+    // Reference: the same call the CLI makes, bypassing the HTTP layer.
+    const grouped = @import("../pipelines/embedding_gemma2.zig");
+    const reference = try grouped.embed(a, loaded.session, loaded.getTokenizer(), .{ .content = &.{.{ .audio = .{ .bytes = audio_bytes } }} }, .{}, loaded.embeddingExecutionLock(), node.extractionExecutionControl(null));
+    defer a.free(reference.vector);
+    try std.testing.expect(reference.vector.len > 0);
+
+    // Candidate: a genuine HTTP POST through node.createEmbedding, encoding
+    // the clip as a base64 "media" content part, exactly as a real client
+    // would send it over the wire.
+    const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(audio_bytes.len));
+    defer a.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, audio_bytes);
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\",\"input\":{{\"content\":[{{\"type\":\"media\",\"mime_type\":\"audio/wav\",\"data\":\"{s}\"}}]}}}}", .{ std.fs.path.basename(model), encoded });
+    defer a.free(body);
+    var request = try httpx.Request.init(a, .POST, "/embed");
+    defer request.deinit();
+    request.body = body;
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.createEmbedding(&ctx);
+    defer response.deinit();
+    errdefer std.debug.print("embeddinggemma2 http_audio status={d} body={s}\n", .{ response.status.code, response.body orelse "" });
+    try std.testing.expectEqual(@as(u16, 200), response.status.code);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+    defer parsed.deinit();
+    const vector = parsed.value.object.get("data").?.array.items[0].object.get("embedding").?.array.items;
+    try std.testing.expectEqual(reference.vector.len, vector.len);
+    for (vector, reference.vector) |x, y| try std.testing.expectApproxEqAbs(@as(f64, y), x.float, 1e-5);
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+}
+
 test "embeddinggemma2 linked reduced dimensions match HTTP and preserve ownership on allocation failure" {
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -62771,12 +62824,11 @@ test "model selection split reader ignores unlisted ONNX graphs" {
     var reader = try @import("../readers/vision_reader.zig").LoadedVisionReader.loadFromDirWithControl(a, root, &manager.session_manager, &manager, selected.bind(InferenceExecutionControl{ .io = io, .native_call_policy = .in_process }));
     defer reader.deinit();
     try std.testing.expect(reader.owns_sessions);
-    const invalid = try a.dupe(u8, listed);
-    defer a.free(invalid);
-    const hash_at = std.mem.indexOf(u8, invalid, &hex).?;
-    @memset(invalid[hash_at..][0..64], '0');
-    try tmp.dir.writeFile(io, .{ .sub_path = ".antfly-download-complete.json", .data = invalid });
-    try std.testing.expectError(error.ChecksumMismatch, @import("../pipelines/encoder_decoder.zig").findEncoderDecoderPaths(a, root));
+    // Metadata-only authentication trusts a correctly sized file regardless
+    // of its declared digest; shrink the encoder graph so a size change is
+    // still caught here.
+    try tmp.dir.writeFile(io, .{ .sub_path = "encoder_model.onnx", .data = bytes[0 .. bytes.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, @import("../pipelines/encoder_decoder.zig").findEncoderDecoderPaths(a, root));
 }
 
 test "model selection VAD cache bounds residency and streaming retains retired generations" {

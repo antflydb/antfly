@@ -48,8 +48,8 @@ pub fn forConverted(backend: *const ops.ComputeBackend) []const Rewrite {
     // node's ordinary, unmirrored call) wherever the backend lacks
     // `applyLinearQkv`, so it is always offered alongside the single-linear
     // rules rather than adding its own runtime-conditional rule set.
-    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
-    if (norms) return &(layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (norms) return &(layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
     if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
     if (slots) return &(resident_linear_rules ++ resident_linear_triple_rules);
     return forBackend(backend);
@@ -131,6 +131,30 @@ fn applyLinearLayerNorm(match: *const Match) anyerror!?ops.CT {
         .in_dim = in_dim,
         .hidden_size = hidden,
         .eps = norm[5],
+    });
+}
+
+/// A layer norm with no preceding linear in its own chain (BERT's embedding
+/// `layerNorm(word + position + token_type)`): the backend's resident norm
+/// slot directly, as `applyLinearLayerNorm`'s own norm half uses. Declared
+/// after `layer_norm_rules` so a longer chain still claims a `layerNorm`
+/// root first; this is only reached when none of those match.
+const resident_layer_norm_rules = [_]Rewrite{.{
+    .name = "resident-layer-norm",
+    .pattern = &.{.{ .op = .layerNorm }},
+    .apply = applyResidentLayerNorm,
+}};
+
+fn applyResidentLayerNorm(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.layerNorm, 0);
+    const hidden: usize = args[4];
+    const backend = match.backend();
+    const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = args[2], .bias = args[3], .hidden_size = hidden })) orelse return null;
+    return backend.decoderRuntimeApplyLayerNorm(&.{
+        .slot = norm_slot,
+        .input = args[1],
+        .hidden_size = hidden,
+        .eps = args[5],
     });
 }
 

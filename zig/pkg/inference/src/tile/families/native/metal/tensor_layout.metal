@@ -13,9 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry antfly_lightonocr3_copy16
-// native-program:indent 8
-kernel void antfly_lightonocr3_copy16(device const uint4 *x [[buffer(0)]], device uint4 *y [[buffer(1)]], constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) y[i] = x[i]; }
 // native-program:entry vision_pack_half
 // native-program:indent 8
 kernel void vision_pack_half(device const float*q[[buffer(0)]],device const float*k[[buffer(1)]],device const float*v[[buffer(2)]],device half*out[[buffer(3)]],constant VisionParams&p[[buffer(4)]],uint i[[thread_position_in_grid]]){
@@ -93,8 +90,7 @@ kernel void antfly_slice_last_dim_f32_2d(device const float *src [[buffer(0)]], 
 // native-program:entry antfly_copy_bytes
 // native-program:indent 11
 kernel void antfly_copy_bytes(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant uint &count [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
-    if (gid < count) dst[gid] = src[gid];
-}
+{{word_copy}}}
 // native-program:entry antfly_gather_axis0_f32_2d
 // native-program:indent 11
 kernel void antfly_gather_axis0_f32_2d(device const float *input [[buffer(0)]], device const float *indices [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_gather_axis0_f32_2d_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {

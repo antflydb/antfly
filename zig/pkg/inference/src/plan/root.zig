@@ -76,6 +76,10 @@ pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
     return .{
         .frames = segments or (backend_traits.command_frames and (!backend_traits.frames_hold_buffers or holdingFrames())),
         .rewrites = rewrites.forBackend(backend),
+        // `ANTFLY_INFERENCE_PLAN_STATS=1` already pays for a request's
+        // bookkeeping; timing each entry under the same flag turns `logStats`
+        // into a per-op ns breakdown instead of counts alone.
+        .profile = stats_requested(),
     };
 }
 
@@ -301,6 +305,10 @@ pub fn logStats(plan: *const PlanCompute) void {
     for (plan.eager_by_op, 0..) |calls, at| {
         if (calls != 0) std.log.info("plan: segment break {s} x{d}", .{ @tagName(@as(compute.Op, @fromBackingInt(@intCast(at)))), calls });
     }
+    if (plan.profile(plan.allocator)) |entries| {
+        defer plan.allocator.free(entries);
+        for (entries) |entry| std.log.info("plan: op {s} x{d} {d}ns", .{ @tagName(entry.op), entry.calls, entry.ns });
+    } else |_| {}
 }
 
 pub fn key(tag: []const u8, dims: []const usize) u64 {

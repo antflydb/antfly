@@ -32,7 +32,10 @@ def main():
     headers = [
         "__device__ __forceinline__ unsigned short antfly_f32_to_bf16(",
         "template<bool Weighted, bool Residual, bool Bf16, int ScaleStage>\n__device__ __forceinline__ void antfly_rms_norm_impl(",
+        "__device__ __forceinline__ float antfly_rms_sum_tree_256_f32(float value, float* partial) {",
+        "template <unsigned Op>\n__device__ __forceinline__ void antfly_rms_register_2560_f32(",
         'extern "C" __global__ void antfly_rms_norm_f32(',
+        'extern "C" __global__ void antfly_f32_to_f16(',
         'extern "C" __global__ void antfly_add_scalar_f32(',
         'extern "C" __global__ void antfly_f32_to_bf16(',
         "__device__ __forceinline__ float antfly_decoder_activation_precise_f32(",

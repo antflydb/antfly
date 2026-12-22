@@ -103,21 +103,34 @@ template<bool Native>
 __device__ inline void quantize_nvfp4_rows(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
-    uint32_t width, uint32_t repeat, uint32_t expert_count
+    uint32_t width, uint32_t repeat, uint32_t expert_count,
+    // A fixed per-expert checkpoint scale (ModelOpt NVFP4 exports ship this
+    // as the projection's `input_scale`) in place of the row's own peak
+    // magnitude. e2m1_block's `amax` and the final outer scale both already
+    // divide by 1536 at the point they would otherwise multiply by the
+    // dynamic `maximum`, so scaling the calibrated value up by 1536 here
+    // reuses every line below unchanged.
+    const float* calibrated_scale = nullptr
 ) {
     const unsigned row = blockIdx.x;
     const unsigned tid = threadIdx.x;
     const __nv_bfloat16* source = input + (size_t)(row / repeat) * width;
-    __shared__ float warp_maxima[8];
-    const unsigned lane = tid % 32;
-    float maximum = 0.0f;
-    for (unsigned i = tid; i < width; i += blockDim.x)
-        maximum = fmaxf(maximum, fabsf(__bfloat162float(source[i])));
-    maximum = antfly_row_warp_max(maximum);
-    if (lane == 0) warp_maxima[tid / 32] = maximum;
-    __syncthreads();
-    maximum = antfly_row_warp_max(lane < blockDim.x / 32 ? warp_maxima[lane] : 0.0f);
-    maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    float maximum;
+    if (calibrated_scale != nullptr) {
+        const uint32_t calibrated_expert = ids[row];
+        maximum = calibrated_expert < expert_count ? calibrated_scale[calibrated_expert] * 1536.0f : 0.0f;
+    } else {
+        __shared__ float warp_maxima[8];
+        const unsigned lane = tid % 32;
+        maximum = 0.0f;
+        for (unsigned i = tid; i < width; i += blockDim.x)
+            maximum = fmaxf(maximum, fabsf(__bfloat162float(source[i])));
+        maximum = antfly_row_warp_max(maximum);
+        if (lane == 0) warp_maxima[tid / 32] = maximum;
+        __syncthreads();
+        maximum = antfly_row_warp_max(lane < blockDim.x / 32 ? warp_maxima[lane] : 0.0f);
+        maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    }
     const unsigned group_count = width / 16u;
     for (unsigned group = tid; group < group_count; group += blockDim.x) {
         uint8_t* dst = values + (size_t)row * (width / 2u) + group * 8u;

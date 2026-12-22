@@ -34,6 +34,7 @@ from check_readout_training import (
     publisher_request,
     records,
     serving_prompts,
+    training_records,
 )
 from merge_reference import checkpoint_index, merge, nf4_base
 
@@ -165,6 +166,10 @@ def check(
     eps = config["layer_norm_eps" if encoder else "rms_norm_eps"]
     layer = config["num_hidden_layers"] - 1
     prefix = "model" if encoder else "model.language_model"
+    if (base / "joint_config.json").is_file():
+        if benchmark or publisher or decisions:
+            raise ValueError("Decider supports replay on captured features only")
+        prefix = "language_model"
     layer_prefix = f"{prefix}.layers.{layer}"
     modules = ("Wi", "Wo") if encoder else ("gate_proj", "up_proj", "down_proj")
     targets = [f"{layer_prefix}.mlp.{m}.weight" for m in modules]
@@ -209,7 +214,7 @@ def check(
         "temperature", 1
     )
     features = load_file(run / "features.safetensors", device=device)
-    train, valid = records(job["train_file"]), records(job["eval_file"])
+    train, valid = training_records(job, "train"), training_records(job, "eval")
     active_options = max(len(row["options"]) for row in train + valid)
     params = {
         n: v.requires_grad_()

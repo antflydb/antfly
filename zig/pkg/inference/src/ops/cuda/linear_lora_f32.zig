@@ -146,6 +146,50 @@ pub const Lowering = struct {
     }
 };
 
+/// Shared STE for a merged BF16 projection. The dense input VJP is already
+/// handled by the projection using its decoded weights. Only factor gradients
+/// are needed here. Accumulate over all visits to a tied parameter.
+pub const MergedBackward = struct {
+    const Temp = enum { x, dy, z, dz, da, db };
+    storage: Buffer = .{},
+    temps: std.EnumArray(Temp, Buffer) = undefined,
+
+    pub fn init(ctx: *Context, s: Shape) !MergedBackward {
+        const layout = try buffer.WorkspaceLayout(Temp).init(std.EnumArray(Temp, usize).init(.{
+            .x = try matrixBytes(s.rows, s.input_width),
+            .dy = try matrixBytes(s.rows, s.output_width),
+            .z = try matrixBytes(s.rows, s.rank),
+            .dz = try matrixBytes(s.rows, s.rank),
+            .da = try matrixBytes(s.rank, s.input_width),
+            .db = try matrixBytes(s.rank, s.output_width),
+        }));
+        var storage = try Buffer.alloc(ctx, layout.bytes);
+        errdefer storage.free(ctx);
+        return .{ .storage = storage, .temps = try layout.bindNamed(storage) };
+    }
+
+    pub fn run(self: *const MergedBackward, ctx: *Context, blas: *Blas, math: *Math, workspace: Buffer, s: Shape, input: Buffer, upstream: Buffer, factors: Factors, total: ParameterGradients) !void {
+        const x = self.temps.get(.x);
+        const dy = self.temps.get(.dy);
+        const z = self.temps.get(.z);
+        const da = self.temps.get(.da);
+        const db = self.temps.get(.db);
+        try math.convertBf16(ctx, x, input, try std.math.mul(u32, s.rows, s.input_width));
+        try math.convertBf16(ctx, dy, upstream, try std.math.mul(u32, s.rows, s.output_width));
+        try blas.matmulF32WeightF32OutWithWorkspace(ctx, z, x, factors.a, workspace, s.rows, s.input_width, s.rank);
+        try backward(ctx, blas, .{
+            .shape = s,
+            .state = .{ .input = x, .rank_values = z, .a = factors.a, .b = factors.b },
+            .upstream = dy,
+            .rank_gradient = self.temps.get(.dz),
+            .workspace = workspace,
+            .weights = .{ .a = da, .b = db },
+        });
+        try math.accumulateF32(ctx, total.a, da, try std.math.mul(u32, s.input_width, s.rank));
+        try math.accumulateF32(ctx, total.b, db, try std.math.mul(u32, s.output_width, s.rank));
+    }
+};
+
 fn matrixBytes(rows: u32, columns: u32) !usize {
     return std.math.mul(usize, @as(usize, rows) * columns, @sizeOf(f32));
 }

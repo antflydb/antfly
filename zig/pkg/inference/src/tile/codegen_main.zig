@@ -32,7 +32,7 @@ const File = struct { path: []const u8, data: []const u8 };
 
 pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/relative_score_softmax_f32.cu", .data = gpu.license_header ++ @import("families/native/relative_score_softmax.zig").cuda_source },
-    .{ .path = "src/backends/generated_kernel_contracts.h", .data = gpu.license_header ++ @import("antfly_tile").native_layout.transpose_contract_header ++ @import("antfly_tile").native_attention.RelativeRow64.header ++ @import("antfly_tile").native_attention.PackedVisionQkv.header ++ @import("antfly_tile").native_audio.Fft512.header ++ @import("antfly_tile").native_convolution.Stencil3x3Stride2Tile16.header ++ @import("antfly_tile").native_statistics.Bf16ScoreSoftmax.header },
+    .{ .path = "src/backends/generated_kernel_contracts.h", .data = gpu.license_header ++ @import("antfly_tile").native_layout.transpose_contract_header ++ @import("antfly_tile").native_attention.RelativeRow64.header ++ @import("antfly_tile").native_attention.PackedVisionQkv.header ++ @import("antfly_tile").native_audio.Fft512.header ++ @import("antfly_tile").native_convolution.Stencil3x3Stride2Tile16.header ++ @import("antfly_tile").native_statistics.Bf16ScoreSoftmax.header ++ @import("antfly_tile").native_layout.frame_copy_contract_header ++ @import("antfly_tile").quant_matmul.grouping_contract_header ++ @import("antfly_tile").norm.RowRmsSchedule.contract_header ++ @import("antfly_tile").row_gemv.batch_contract_header },
     .{ .path = "../../lib/vectorindex/src/kmeans_distance.msl.h", .data = gpu.sourceMacro("ANTFLY_TILE_DISTANCE_MSL", @import("antfly_tile").scoring.metal_distance) },
     .{ .path = "src/ops/metal/generated/tile_whisper_logits_partials.metal", .data = gpu.renderMetal(whisper.kernel) },
     .{ .path = "src/ops/metal/generated/tile_whisper_logits_partials.msl.h", .data = gpu.renderMetalHeader(whisper.kernel, "antfly_tile_whisper_logits_partials_msl") },
@@ -45,6 +45,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/kernels/quantize_bf16_nvfp4.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_nvfp4_header },
     .{ .path = "src/ops/cuda/kernels/quantize_bf16_mxfp8.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_mxfp8_header },
     .{ .path = "src/ops/cuda/kernels/routed_swiglu.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_swiglu_header },
+    .{ .path = "src/ops/cuda/kernels/routed_block_scaled_dot.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_routed_dot_header },
     .{ .path = "src/ops/cuda/prototypes/residual_block_mix_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").residual.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/paged_causal_prefill_f16_m128n64.cu", .data = gpu.license_header ++ @import("antfly_tile").prefill_attention.renderCudaPagedCausalSource(&.{ .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d128, .head_dim = 128 }, .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d256, .head_dim = 256 } }) },
     .{ .path = "src/ops/cuda/prototypes/quant_plane_f16.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").plane_source },

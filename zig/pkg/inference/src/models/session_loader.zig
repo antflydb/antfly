@@ -51,7 +51,6 @@ pub const ModelLoadPreflight = struct {
     check: *const fn (*anyopaque, []const u8, *const manifest_mod.ModelManifest, backends.BackendType, ?@import("../graph/backend_contracts.zig").A4bInferenceRequest) anyerror!ModelLoadAdmission,
 };
 pub const Host = struct {
-    verification_cache: ?*@import("../registry/published_artifacts.zig").VerificationCache = null,
     preflight: ?ModelLoadPreflight = null,
     context: *anyopaque,
     admission_enabled: bool,
@@ -247,7 +246,6 @@ fn loadPreferredWithArtifactsImpl(
         borrowed,
     );
     defer proof.deinit();
-    if (proof.owned != null) proof.artifacts().verification_cache = host.verification_cache;
     proof.load_inkling2_draft = source_session_manager.load_inkling2_draft;
     const construction_root = try proof.artifacts().constructionPath(model_dir);
     defer proof.artifacts().allocator.free(construction_root);
@@ -308,6 +306,10 @@ fn loadPreferredWithArtifactsImpl(
         }
         // GLiDE decoders require Metal or CUDA. Skip CPU backends before artifact
         // verification and load admission reserve their weights.
+        if (man.decider_joint and backend != .cuda) {
+            rememberPreferredLoadError(&first_err, error.UnsupportedGlideBackend);
+            continue;
+        }
         if (man.glide_midloop and backend != .cuda) {
             rememberPreferredLoadError(&first_err, error.UnsupportedGlideLoopedCheckpoint);
             continue;
@@ -550,7 +552,6 @@ fn loadComponentImpl(
     const io = if (control) |active| active.io orelse source_session_manager.io orelse std.Options.debug_io else source_session_manager.io orelse std.Options.debug_io;
     var construction_proof = try ComponentConstruction.init(allocator, io, selected, control, borrowed);
     defer construction_proof.deinit();
-    if (construction_proof.owned != null) construction_proof.artifacts().verification_cache = host.verification_cache;
     construction_proof.load_inkling2_draft = source_session_manager.load_inkling2_draft;
     var bound = try BoundModelSource.init(&construction_proof, model_path, ModelSource.kindForPath(model_path), null, null);
     defer bound.deinit();
@@ -762,7 +763,8 @@ pub const ComponentConstruction = struct {
         if (adapter) |selected| try self.artifacts().verifyPath(selected.weights);
         if (man.glide_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
             const glide_mod = @import("glide.zig");
-            for ([_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file }) |name| {
+            const files = [_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file, glide_mod.joint_config_file };
+            for (files[0..if (man.decider_joint) @as(usize, 3) else 2]) |name| {
                 const path = try std.fs.path.join(self.artifacts().allocator, &.{ root, name });
                 defer self.artifacts().allocator.free(path);
                 try self.artifacts().verifyPath(path);

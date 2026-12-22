@@ -187,6 +187,14 @@ fn populateGliner2Weights(allocator: std.mem.Allocator, store: *WeightStore, rng
 // ── The test ──────────────────────────────────────────────────────────
 
 test "GLiNER2 integration: loss decreases over training steps" {
+    try trainFixture(false);
+}
+
+test "QAT GLiNER2 native graph LoRA updates" {
+    try trainFixture(true);
+}
+
+fn trainFixture(simulate: bool) !void {
     const allocator = std.testing.allocator;
 
     // 1. Populate weight store with random DeBERTa + classifier parameters.
@@ -224,6 +232,7 @@ test "GLiNER2 integration: loss decreases over training steps" {
         allocator,
         &cb,
         .{
+            .qat = if (simulate) .{ .schedule = .{ .format = .q8_0, .start_step = 1 } } else null,
             .lora = .{
                 .rank = 4,
                 .alpha = 1.0,
@@ -234,7 +243,7 @@ test "GLiNER2 integration: loss decreases over training steps" {
             .grad_accum_steps = 1,
             .lora_a_init_std = 0.02,
             .seed = 42,
-            .regular_trainable_params = &regular_trainable_params,
+            .regular_trainable_params = if (simulate) &.{} else &regular_trainable_params,
         },
     );
     defer trainer.deinit();
@@ -279,8 +288,11 @@ test "GLiNER2 integration: loss decreases over training steps" {
             SEQ_LEN,
         );
         const result = try trainer.step(trainer_input);
+        try std.testing.expect(std.math.isFinite(result.loss));
+        try std.testing.expectEqual(if (simulate) step_i * (trainer.lora_params.items.len / 2) else 0, trainer.qat_bindings);
         losses[step_i] = result.loss;
     }
+    if (simulate) try real_autodiff.checkQatExport(&trainer);
 
     // 6. Assert loss decreased: final < initial.
     const initial_loss = losses[0];
@@ -316,6 +328,10 @@ test "GLiNER2 integration: loss decreases over training steps" {
         return error.LoraWeightsNotUpdated;
     }
 
+    if (simulate) {
+        try std.testing.expectEqual(@as(usize, 0), trainer.regular_params.items.len);
+        return;
+    }
     try std.testing.expectEqual(@as(usize, 2), trainer.regular_params.items.len);
     var classifier_head_updated = false;
     for (trainer.regular_params.items) |slot| {
