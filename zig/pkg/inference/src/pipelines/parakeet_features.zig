@@ -213,12 +213,14 @@ pub const LogMelPlan = struct {
     };
 
     /// Frames a worker must have before a range is split.
-    const frames_per_worker = 256;
+    const frames_per_worker = 128;
 
     /// Workers for a range of `count` frames: up to
-    /// `ANTFLY_LOG_MEL_THREADS` (default 4; 1 computes every range serially).
+    /// `ANTFLY_LOG_MEL_THREADS` (default 8; 1 computes every range serially).
+    /// A 1024-frame analysis step is a millisecond or two of transforms on
+    /// one core, during which the device waits for its input.
     fn workers(count: usize) usize {
-        const limit = if (platform.env.getenv("ANTFLY_LOG_MEL_THREADS")) |value| std.fmt.parseInt(usize, value, 10) catch 4 else 4;
+        const limit = if (platform.env.getenv("ANTFLY_LOG_MEL_THREADS")) |value| std.fmt.parseInt(usize, value, 10) catch 8 else 8;
         return @max(1, @min(@min(limit, 16), count / frames_per_worker));
     }
 

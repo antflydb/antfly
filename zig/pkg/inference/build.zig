@@ -2337,7 +2337,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = link_libc,
         }),
-        .filters = &.{"Whisper"},
+        .filters = &.{ "Whisper", "tabled forward transform" },
     });
     @import("antfly_media").support.attach(b, frontend_fft_tests.root_module, b.path(b.fmt("{s}/lib/media", .{shared_lib_root})));
     const run_frontend_fft = b.addRunArtifact(frontend_fft_tests);
