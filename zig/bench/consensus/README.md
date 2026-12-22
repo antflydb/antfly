@@ -731,6 +731,74 @@ offline voter. The totals exclude process logs and symlinks. They measure
 retained files at that cut. Use the sampled disk counters below for live
 traffic. Filesystem allocation and time spent in fsync need separate measurements.
 
+#### Ordered counter batching on macOS arm64, December 21
+
+The [four QuePaxa trials](results/hosted-counter-batching-2026-12-21-macos-arm64.jsonl)
+used the contended profile above with one indexed document and 16 clients.
+Every run checked 400 increments, 400 strong reads, the contribution of
+each writer, the read history, the recovered index and 17 catalog receipts.
+Both executables were stripped ReleaseFast builds on a shared development host.
+The earlier build began before the transaction-session retry change. The
+digests identify the exact binaries compared.
+
+| Order | QuePaxa build | Mixed ops/s | Write p99 (ms) | Read p99 (ms) | CPU (s) | Peak RSS (MiB) | Disk writes (MiB) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | Earlier | 172.81 | 241.2 | 60.0 | 17.6 | 1765.4 | 171.1 |
+| 2 | Batched | 546.80 | 74.7 | 55.1 | 6.4 | 2345.8 | 41.1 |
+| 3 | Batched | 340.41 | 428.8 | 168.0 | 8.0 | 991.7 | 43.3 |
+| 4 | Earlier | 157.82 | 392.5 | 80.7 | 16.9 | 1301.3 | 167.4 |
+
+The batched build sustained 3.16× and 2.16× the throughput in the two
+pairings. Sampled disk writes fell 76% and 74%. Tail latency varied.
+In the second pairing the batched build had higher write and read p99.
+
+* Earlier SHA-256 `99f6744cfccd40049fa4f0df8ee19b419e60bc6ad9b3212dc54f88ceaca06607`
+* Batched SHA-256 `269c7c14fa04ef8be1bb1aba3778cb64c504a93657d7503d3989c71df1bffe0f`
+
+#### Matched Raft comparison with counter batching, December 21
+
+All [16 trials](results/hosted-paired-failover-2026-12-21-counters-macos-arm64.jsonl)
+passed cold verification with the batched executable above on macOS arm64.
+Both engines used that same binary for metadata and data. Round 1 ran Raft
+first and round 2 ran QuePaxa first. The table gives round 1 / round 2.
+Throughput counts mixed operations except in the data failure trials, which
+count acknowledged writes. Resource samples cover all voter processes.
+
+| Workload | Engine | Ops/s | Write p99 (ms) | Strong read p99 (ms) | CPU (s) | Peak RSS (MiB) | Disk writes (MiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Independent | Raft | 562.2 / 460.1 | 67.0 / 85.0 | 55.2 / 83.4 | 8.9 / 9.2 | 1575.5 / 1560.1 | 85.2 / 82.6 |
+| Independent | QuePaxa | 688.5 / 622.4 | 47.3 / 51.8 | 70.1 / 39.1 | 5.6 / 6.5 | 2521.8 / 2464.7 | 40.0 / 39.3 |
+| Shared key | Raft | 572.4 / 437.5 | 70.0 / 88.9 | 63.7 / 282.5 | 8.8 / 9.2 | 1531.7 / 1551.8 | 88.1 / 86.1 |
+| Shared key | QuePaxa | 714.2 / 648.5 | 84.5 / 46.0 | 55.3 / 53.6 | 6.5 / 5.9 | 2501.8 / 2319.1 | 44.2 / 39.9 |
+| Metadata failure | Raft | 166.6 / 140.3 | 3516.4 / 60.0 | 3426.7 / 4405.8 | 8.1 / 8.0 | 1471.6 / 1445.5 | 81.3 / 80.3 |
+| Metadata failure | QuePaxa | 817.3 / 374.0 | 38.0 / 408.1 | 56.7 / 378.5 | 4.8 / 6.4 | 2179.3 / 2267.5 | 38.2 / 42.2 |
+| Data failure | Raft | 75.2 / 61.6 | 373.1 / 764.1 | 3568.2 / 4594.8 | 13.0 / 14.0 | 1430.0 / 1470.1 | 64.4 / 67.1 |
+| Data failure | QuePaxa | 337.6 / 383.6 | 112.9 / 62.5 | 46.2 / 26.9 | 5.0 / 4.6 | 2016.1 / 1871.7 | 30.1 / 27.6 |
+
+| Interruption (ms) | Raft | QuePaxa |
+|---|---:|---:|
+| Metadata loss to first new catalog commit | 3422.9 / 4308.5 | 29.4 / 20.7 |
+| Data loss to first new write acknowledgment | 3539.5 / 4547.9 | 27.4 / 26.3 |
+| Longest gap between write acknowledgments during data loss | 3539.4 / 4548.0 | 26.9 / 26.0 |
+
+QuePaxa led by 25% and 48% on the shared key, with about half the sampled
+disk writes. Its sampled peak resident memory was 63% and 49% higher.
+Its shared-key write p99 was higher in round 1 and lower in round 2.
+Independent throughput was 22% and 35% higher. These shared-host measurements
+do not establish multi-host capacity.
+
+Two earlier attempts stopped. During Raft metadata loss, a write returned
+HTTP 503 with no proof of non-admission. The driver stopped without retrying
+the increment. Another Raft setup observed only the first of three placement
+intents. The fixture now waits within the original setup deadline for all
+three, rejecting inconsistent groups, voter sets and duplicate placements
+immediately. The timed workload and failure checks are unchanged.
+
+Both engines passed [rolling restarts](../../e2e/antfly/test_replication_recovery.py)
+from the indexed restore executable below to the batched executable. Each
+metadata and data voter reopened its own disk, with live writes and catalog
+receipt checks throughout. These are two development builds.
+
 #### Indexed restore follow-up on macOS arm64, December 21
 
 All [16 matched trials](results/hosted-paired-failover-2026-12-21-restore-macos-arm64.jsonl)

@@ -5,11 +5,37 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hosted_catalog_recovery import ContendedCounter, check_counter_history
+from hosted_catalog_recovery import (
+    ContendedCounter,
+    check_counter_history,
+    placement_intents_complete,
+)
 from hosted_failover_comparison import PROFILES, arguments, retained_storage, verify
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_partial_placement_waits_only_for_missing_intents(self):
+        ids = [100, 101, 102]
+
+        def intent(member, group=1, peers=None):
+            return {
+                "record": {"local_node_id": member, "group_id": group},
+                "peer_node_ids": peers if peers is not None else [100, 102, 101],
+            }
+
+        ready = [intent(i) for i in ids]
+        for count in range(3):
+            self.assertFalse(placement_intents_complete(ready[:count], ids))
+        self.assertTrue(placement_intents_complete(ready, ids))
+        for invalid in (
+            intent(100),
+            intent(103),
+            intent(101, group=2),
+            intent(101, peers=[100, 101]),
+        ):
+            with self.assertRaises(AssertionError):
+                placement_intents_complete([ready[0], invalid], ids)
+
     def test_retained_storage_counts_offline_voters_and_excludes_process_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

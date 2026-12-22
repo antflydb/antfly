@@ -4803,6 +4803,20 @@ def check_register_history(operations):
         raise AssertionError(("no legal register write order", err.args[1])) from err
 
 
+def placement_intents_complete(intents, ids):
+    """Accept only a complete, consistent voter set before starting the workload."""
+    if not intents:
+        return False
+    members = {intent["record"]["local_node_id"] for intent in intents}
+    expected = set(ids)
+    assert len(members) == len(intents) and members <= expected, intents
+    assert len({intent["record"]["group_id"] for intent in intents}) == 1, intents
+    for intent in intents:
+        peers = intent["peer_node_ids"]
+        assert len(peers) == len(expected) and set(peers) == expected, intent
+    return members == expected
+
+
 def assert_initial_placement(
     cluster,
     binary,
@@ -9810,21 +9824,16 @@ def assert_initial_placement(
                 )
                 assert_grouped_source_publication(cluster, shards)
                 return intents
-            if intents:
+            # Raft can publish the first placement intent before its peers.
+            # Poll within the existing setup deadline, outside timed work.
+            if placement_intents_complete(intents, ids):
                 if mixed_profile != "custom_schema":
                     placed = next(t for t in last["tables"] if t["name"] == "placed")
                     indexes = json.loads(placed["indexes_json"])
                     expected = set(MIXED_FULL_TEXT_INDEXES.get(mixed_profile, ()))
                     assert set(indexes) == expected, placed
                 assert len(intents) == data_voters, intents
-                assert {intent["record"]["local_node_id"] for intent in intents} == set(
-                    ids
-                )
-                assert all(
-                    set(intent["peer_node_ids"]) == set(ids) for intent in intents
-                )
                 groups = {intent["record"]["group_id"] for intent in intents}
-                assert len(groups) == 1, intents
                 if quepaxa_data:
                     assert all(
                         intent["record"]["bootstrap_mode"] == "quepaxa_genesis"

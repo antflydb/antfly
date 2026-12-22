@@ -1568,6 +1568,19 @@ The fixtures include the relocation and CDC corrections through `2ff07092ab`.
 | [Mounted table](../../pkg/antfly/build/tests.zig) | All 25 linked tests passed, including expired result compaction, retained rejection recovery and dual ownership checks on rewrite donors. |
 | WAL and process recovery | 14 WAL tests and six storage owner tests passed. The process tests passed with three voters and all ten cold five-voter majorities. Device failure tests model the loss of unsynced writes. Physical power interruption remains unverified. |
 
+The December 21 stripped Debug matrix at `7ec2d20e14` passed 232 of 234
+cases. QuePaxa returned a metadata authority error during a cross-gateway
+transaction and timed out during SQL PREPARE. Both scenarios passed on both
+engines at `9cc01a39ab` with the original timeouts. The session adapter
+retains the same compare and deadline for one more discovery pass only when
+the authority rejects the request before submission. The PREPARE timeout
+remains unexplained. The rerun supplies separate evidence for the six
+transaction routes missing from the first report.
+
+The [counter batching comparison](../../bench/consensus/README.md#matched-raft-comparison-with-counter-batching-december-21)
+verified 16 matched ReleaseFast trials and both rolling restart scenarios.
+QuePaxa led shared-key throughput in both rounds and used more peak memory.
+
 The [stripped ReleaseFast comparison](../../bench/consensus/README.md#routing-snapshot-follow-up-on-macos-arm64-december-21)
 records two interrupted runs and one complete run. The measured executable
 also passed both rolling restart cases and nine [backup and recovery cases](../../e2e/antfly/test_backup_restore.py)
@@ -2208,10 +2221,22 @@ for the full transaction history. Recovery under sustained placement churn
 at deployment scale remains a release gate.
 [Cross-shard replacement](../../bench/consensus/README.md#quepaxa-voter-replacement)
 
-The routed writer can coalesce distinct ordinary document mutations on
-default-schema tables with uncustomized full-text indexes, including
-user-created ones. The
-queue owner caches this admission check for the observed catalog revision.
+The routed writer can batch ordinary document mutations on default-schema
+tables with uncustomized full-text indexes, including user-created indexes.
+The queue caches this eligibility check for the observed catalog revision.
+
+Concurrent counter updates to one key can share a decision when each request
+contains one non-upserting transform with a top-level `$inc` and optionally
+other top-level `$inc` or `$set` operations. The queue retains each transform
+in arrival order. Storage resolves each against the previous result and
+publishes one final document revision and index update for the batch. There
+is no separately observable intermediate revision for those concurrent calls.
+A conflicting insert, delete, or ineligible transform stops collection.
+Identified requests, fenced worker commands and requests that wait for index
+visibility run separately. The queue uses the earliest deadline and never
+replays an uncertain batch as individual requests.
+[Queue and ordering tests](../../pkg/antfly/src/data/quepaxa_table.zig) ·
+[Storage coalescing](../../BATCH.md#intra-batch-semantics) ·
 [Named full-text workload](../../bench/consensus/README.md#indexed-document-lifecycles)
 
 The shared public recovery workload verifies a named full-text index and its
