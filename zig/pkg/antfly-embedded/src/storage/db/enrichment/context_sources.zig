@@ -2215,9 +2215,9 @@ pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
 }
 
 pub fn appendJsonString(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
-    const encoded = try std.json.Stringify.valueAlloc(alloc, s, .{});
-    defer alloc.free(encoded);
-    try out.appendSlice(alloc, encoded);
+    var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
+    defer out.* = writer.toArrayList();
+    std.json.Stringify.value(s, .{}, &writer.writer) catch return error.OutOfMemory;
 }
 
 fn hashField(h: *Sha256, bytes: []const u8) void {
@@ -2315,6 +2315,42 @@ pub const SubscriptionTuple = struct {
 
     pub fn eql(l: SubscriptionTuple, r: SubscriptionTuple) bool {
         return std.mem.eql(u8, &l.spec, &r.spec) and std.mem.eql(u8, &l.tuple, &r.tuple);
+    }
+};
+
+/// Both inputs use the canonical order from sortUniqueTuples. The
+/// pre-read registration keeps its permissive residual on equal keys.
+/// The returned array borrows its inputs' residuals and pivot vectors.
+pub fn unionTuplesAlloc(a: Allocator, registered: []const SubscriptionTuple, needed: []const SubscriptionTuple) ![]SubscriptionTuple {
+    var list = try std.ArrayList(SubscriptionTuple).initCapacity(a, registered.len + needed.len);
+    errdefer list.deinit(a);
+    var rest = registered;
+    for (needed) |t| {
+        while (rest.len != 0 and SubscriptionTuple.lessThan({}, rest[0], t)) {
+            list.appendAssumeCapacity(rest[0]);
+            rest = rest[1..];
+        }
+        if (rest.len == 0 or !rest[0].eql(t)) list.appendAssumeCapacity(t);
+    }
+    list.appendSliceAssumeCapacity(rest);
+    return list.toOwnedSlice(a);
+}
+
+/// Membership checks run in order over both sorted subscription sets.
+pub const TupleCursor = struct {
+    remaining: []const SubscriptionTuple,
+
+    pub fn contains(self: *@This(), t: SubscriptionTuple) bool {
+        while (self.remaining.len != 0 and SubscriptionTuple.lessThan({}, self.remaining[0], t))
+            self.remaining = self.remaining[1..];
+        return self.remaining.len != 0 and self.remaining[0].eql(t);
+    }
+
+    pub fn covers(registered: []const SubscriptionTuple, needed: []const SubscriptionTuple) bool {
+        if (needed.len > registered.len) return false;
+        var cursor = TupleCursor{ .remaining = registered };
+        for (needed) |t| if (!cursor.contains(t)) return false;
+        return true;
     }
 };
 

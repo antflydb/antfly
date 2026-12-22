@@ -20453,7 +20453,11 @@ fn processAsset(
                 .fingerprint = publish.resolution.rendered.fingerprint,
             });
         }
-        const block = try enrichment_context_sources.producerBlockAlloc(runtime.alloc, &context_publish.?.resolution.rendered);
+        const rendered = &context_publish.?.resolution.rendered;
+        const block = try enrichment_context_sources.producerBlockAlloc(runtime.alloc, rendered);
+        // Only the fingerprint survives composition of the provider input.
+        runtime.alloc.free(rendered.json);
+        rendered.json = &.{};
         defer runtime.alloc.free(block);
         const combined = try std.mem.join(runtime.alloc, "\n", &.{ source_text, block });
         runtime.alloc.free(@constCast(source_text));
@@ -20665,11 +20669,9 @@ const ContextPublish = struct {
     local_parent: [96]u8 = undefined,
     resolution: context_resolution.Resolution,
     capture: context_dependency_store.Capture,
-    tuples: []enrichment_context_sources.SubscriptionTuple,
 
     fn destroy(self: *ContextPublish, alloc: Allocator) void {
         self.resolution.deinit(alloc);
-        alloc.free(self.tuples);
         alloc.destroy(self);
     }
 };
@@ -20732,7 +20734,7 @@ fn captureContextSources(
         else => return err,
     };
     defer bindings.deinit();
-    var tuples = try bindings.allTuplesAlloc(alloc);
+    const tuples = try bindings.allTuplesAlloc(alloc);
     defer alloc.free(tuples);
     var capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
     const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
@@ -20753,44 +20755,30 @@ fn captureContextSources(
         };
         var resolution_owned = true;
         defer if (resolution_owned) resolution.deinit(alloc);
-        if (!contextTuplesCovered(tuples, resolution.tuples)) {
+        const covered = enrichment_context_sources.TupleCursor.covers;
+        if (!covered(tuples, resolution.tuples)) {
             if (attempt >= 3) return error.ContextSourceUnstable;
-            const merged = try mergeContextTuplesAlloc(alloc, tuples, resolution.tuples);
-            alloc.free(tuples);
-            tuples = merged;
-            capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
+            // The store unions registrations. Only borrow discovered residuals
+            // while this resolution lives, even if validation forces a retry.
+            const merged = try enrichment_context_sources.unionTuplesAlloc(alloc, tuples, resolution.tuples);
+            defer alloc.free(merged);
+            capture = registerContextDependencies(runtime, request.doc_key, artifact_name, merged, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
             var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
                 error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding => continue,
                 else => return err,
             };
             defer validation.deinit(alloc);
-            if (!std.mem.eql(u8, &validation.rendered.fingerprint, &resolution.rendered.fingerprint)) continue;
+            // A filtered graph node can change without changing the prompt.
+            // Publish the post-registration boundary, membership and frontier.
+            if (!std.mem.eql(u8, &validation.rendered.fingerprint, &resolution.rendered.fingerprint) or
+                !covered(merged, validation.tuples)) continue;
+            std.mem.swap(context_resolution.Resolution, &resolution, &validation);
         }
         const publish = try alloc.create(ContextPublish);
-        errdefer alloc.destroy(publish);
-        const final_tuples = try alloc.dupe(enrichment_context_sources.SubscriptionTuple, resolution.tuples);
-        publish.* = .{ .resolution = resolution, .capture = capture, .tuples = final_tuples, .binding_digest = bindings.digest() };
+        publish.* = .{ .resolution = resolution, .capture = capture, .binding_digest = bindings.digest() };
         resolution_owned = false;
         return publish;
     }
-}
-
-fn contextTuplesCovered(registered: []const enrichment_context_sources.SubscriptionTuple, needed: []const enrichment_context_sources.SubscriptionTuple) bool {
-    outer: for (needed) |n| {
-        for (registered) |r| if (r.eql(n)) continue :outer;
-        return false;
-    }
-    return true;
-}
-
-fn mergeContextTuplesAlloc(alloc: Allocator, a: []const enrichment_context_sources.SubscriptionTuple, b: []const enrichment_context_sources.SubscriptionTuple) ![]enrichment_context_sources.SubscriptionTuple {
-    var list = std.ArrayListUnmanaged(enrichment_context_sources.SubscriptionTuple).empty;
-    errdefer list.deinit(alloc);
-    // Registration-time values are the permissive (pre-boundary) residuals.
-    try list.appendSlice(alloc, a);
-    try list.appendSlice(alloc, b);
-    enrichment_context_sources.sortUniqueTuples(&list);
-    return list.toOwnedSlice(alloc);
 }
 
 /// Plan against, and commit through, a fenced runtime write batch.
@@ -20828,7 +20816,7 @@ fn commitContextDependencyPlan(
     var plan = context_dependency_store.Plan.init(runtime.alloc);
     defer plan.deinit();
     const result = try @call(.auto, planFn, .{ runtime.alloc, txn_reader.reader(), &plan } ++ args);
-    if (plan.puts.items.len == 0 and plan.deletes.items.len == 0) {
+    if (plan.isEmpty()) {
         batch.abort();
         return result;
     }
@@ -20878,7 +20866,7 @@ fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: 
     const recipe = if (dependency.producer_recipe) |r| std.fmt.bufPrint(&recipe_hex, "{x}", .{&r}) catch unreachable else "";
     _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), &plan, doc_key, dependency.artifact, .{
         .capture = dependency.publish.capture,
-        .tuples = dependency.publish.tuples,
+        .tuples = resolution.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
         .producer_recipe = recipe,
@@ -20904,7 +20892,7 @@ fn publishRetainedContextOutput(runtime: *EnrichmentRuntime, doc_key: []const u8
     const now_ms: u64 = @intCast(@divTrunc(runtime.clock.nowRealtimeNs(), std.time.ns_per_ms));
     const input: context_dependency_store.PublishInput = .{
         .capture = publish.capture,
-        .tuples = publish.tuples,
+        .tuples = resolution.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
         .published_at_ms = @intCast(now_ms),
@@ -20940,7 +20928,7 @@ fn recordContextPublishIntent(runtime: *EnrichmentRuntime, doc_key: []const u8, 
     };
     var pass = Pass{ .doc_key = doc_key, .artifact = artifact, .digest = output_digest, .input = .{
         .capture = publish.capture,
-        .tuples = publish.tuples,
+        .tuples = resolution.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
         .published_at_ms = @intCast(now_ms),
@@ -21184,6 +21172,12 @@ const PreparedAssetBatch = struct {
 fn assetProducerRetainedBytes(item: AssetProducerBatchItem) usize {
     var bytes = assetProducerBatchItemBytes(item);
     if (item.producer_context) |value| bytes = addUsizeSaturating(bytes, value.arena.queryCapacity());
+    if (item.context_publish) |publish| {
+        bytes = addUsizeSaturating(bytes, @sizeOf(ContextPublish));
+        bytes = addUsizeSaturating(bytes, publish.resolution.arena.queryCapacity());
+        bytes = addUsizeSaturating(bytes, publish.resolution.rendered.json.len);
+    }
+    if (item.retained_output) |output| bytes = addUsizeSaturating(bytes, output.len);
     if (item.prior_receipt != null) bytes = addUsizeSaturating(bytes, @sizeOf(PriorReceipt));
     for ([_][]const u8{ item.raw_doc, item.artifact_key, item.state_key, item.state_value }) |part|
         bytes = addUsizeSaturating(bytes, part.len);
@@ -62742,6 +62736,91 @@ test "generic scalar chunks reject stale upstream and fence seed replacements" {
     try std.testing.expectError(error.EnrichmentSourceChanged, storePutBatchGuarded(&runtime, &.{}, &.{}, .{ .doc_key = "doc", .digest = accepted.source_record_digest, .upstream_name = "units", .upstream_digest = accepted.upstream_digest }));
     // Cache reuse must validate the receipt again, not reuse the old proof.
     try std.testing.expectError(error.EnrichmentSourceChanged, getOrCreateRequestChunksWithProbe(&runtime, request, &cache, null, null));
+}
+
+test "context receipt capture follows changed graph subscriptions with identical rendered text" {
+    const Probe = struct {
+        reads: u32 = 0,
+        fn lookup(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8) !?[]u8 {
+            return try a.dupe(u8, "{\"status\":\"draft\"}");
+        }
+        fn query(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: u32, _: u32) !context_resolution.Page {
+            return error.UnexpectedQuery;
+        }
+        fn edges(raw: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: []const u8, _: []const []const u8, _: enrichment_context_sources.GraphSpec.Direction, _: context_resolution.EdgeOptions) ![]context_resolution.Edge {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            const out = try a.alloc(context_resolution.Edge, 1);
+            errdefer a.free(out);
+            const target = try a.dupe(u8, if (self.reads == 1) "old" else "new");
+            errdefer a.free(target);
+            out[0] = .{ .neighbor = target, .edge_type = try a.dupe(u8, "cites"), .outgoing = true };
+            return out;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    const runtime = db.enrichment_runtime.?;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    var config = try enrichment_context_sources.parsePublicJson(a,
+        \\{"cited":{"query":{"graph_queries":{"g":{"index":"refs","traverse":{"edge_types":["cites"],"max_depth":1}}},
+        \\ "filter_query":{"field":"status","term":"published"}},"fields":["title"],"max_documents":10}}
+    , "");
+    defer config.deinit();
+    const declaration = try config.canonicalJsonAlloc(a);
+    defer a.free(declaration);
+    const request = enrichment_types.GeneratedEnrichmentRequest{ .kind = .asset, .doc_key = "doc", .index_name = "summary", .artifact_name = "summary", .source_field = "body", .context_sources_json = declaration };
+    var probe = Probe{};
+    const original = runtime.config.context_source_reader;
+    defer runtime.config.context_source_reader = original;
+    runtime.config.context_source_reader = .{ .ptr = &probe, .lookup_fn = Probe.lookup, .query_fn = Probe.query, .edges_fn = Probe.edges };
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    var scope = FailureScope{};
+    scope.enterRequest(request);
+    const pub_data = (try captureContextSources(runtime, request, "summary", "{}", null, &window, &scope)) orelse return error.ExpectedCapture;
+    defer pub_data.destroy(runtime.alloc);
+    try std.testing.expectEqual(@as(usize, 0), pub_data.resolution.inputs.len);
+    // Both rows failed the filter. The newly reached row still has to
+    // invalidate this publication if it later becomes a member.
+    const spec = config.sources[0].specDigest();
+    const expected = enrichment_context_sources.documentTuple(spec, "new");
+    const old = enrichment_context_sources.documentTuple(spec, "old");
+    var found = false;
+    for (pub_data.resolution.tuples) |t| {
+        try std.testing.expect(!std.mem.eql(u8, &t.tuple, &old));
+        if (std.mem.eql(u8, &t.tuple, &expected)) found = true;
+    }
+    try std.testing.expect(found);
+    const key = try context_dependency_store.subscriptionKeyAlloc(a, spec, expected, "summary", "doc");
+    defer a.free(key);
+    var read = try runtime.store.beginProbe();
+    defer read.abort();
+    try std.testing.expect(try read.contains(key));
+}
+
+test "context receipt preparation accounts for retained output and dependency storage" {
+    var publish: ContextPublish = undefined;
+    publish.resolution.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer publish.resolution.arena.deinit();
+    _ = try publish.resolution.arena.allocator().alloc(u8, 16384);
+    publish.resolution.rendered.json = &.{};
+    const item = AssetProducerBatchItem{
+        .request = undefined,
+        .producer_type = .generator,
+        .config_json = &.{},
+        .raw_doc = &.{},
+        .source_text = "hello",
+        .artifact_key = &.{},
+        .state_key = &.{},
+        .state_value = &.{},
+        .context_publish = &publish,
+        .retained_output = @constCast("retained"),
+    };
+    try std.testing.expectEqual("hello".len + "retained".len + @sizeOf(ContextPublish) + publish.resolution.arena.queryCapacity(), assetProducerRetainedBytes(item));
 }
 
 test "generic scalar chunks reject stale upstream context at cache lookup and commit" {

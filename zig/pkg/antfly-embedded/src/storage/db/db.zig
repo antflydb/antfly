@@ -213,9 +213,9 @@ fn copyContextDependencyHints(alloc: Allocator, source: *docstore_mod.DocStore, 
     var plan = context_dependency_store.Plan.init(alloc);
     defer plan.deinit();
     if (try context_dependency_store.copyHintsForRange(alloc, reader.reader(), &plan, lower, upper) == 0) return;
-    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.items.len);
+    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.count());
     defer alloc.free(writes);
-    for (plan.puts.items, writes) |e, *w| w.* = .{ .key = e.key, .value = e.value };
+    for (plan.puts.keys(), plan.puts.values(), writes) |key, value, *w| w.* = .{ .key = key, .value = value };
     try dest.putBatch(writes, &.{});
 }
 
@@ -291,7 +291,7 @@ pub fn copyContextMergeState(alloc: Allocator, donor: *docstore_mod.DocStore, re
     defer reader.deinit();
     var plan = context_dependency_store.Plan.init(a);
     _ = try context_dependency_store.copyHintsForRange(a, reader.reader(), &plan, byte_range.start, byte_range.end);
-    for (plan.puts.items) |e| try writes.append(a, .{ .key = e.key, .value = e.value });
+    for (plan.puts.keys(), plan.puts.values()) |key, value| try writes.append(a, .{ .key = key, .value = value });
     const rebuild_intents = context_dependency_store.familyPrefix(@import("enrichment/context_dependency_command.zig").rebuild_family);
     for ([_][]const u8{ &rebuild_intents, context_dependency_db.pending_prefix }) |prefix| {
         for (try donor.scanPrefix(a, prefix)) |row| try writes.append(a, .{ .key = row.key, .value = row.value });

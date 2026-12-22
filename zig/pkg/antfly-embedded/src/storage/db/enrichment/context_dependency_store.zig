@@ -130,7 +130,7 @@ fn appendDocPrefix(list: *std.ArrayListUnmanaged(u8), alloc: Allocator, doc_key:
 }
 
 pub fn stateKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
+    var list = try std.ArrayListUnmanaged(u8).initCapacity(alloc, 6 + doc_key.len + artifact.len);
     errdefer list.deinit(alloc);
     try appendDocPrefix(&list, alloc, doc_key);
     try list.append(alloc, state_kind);
@@ -148,7 +148,7 @@ pub fn historyPrefixAlloc(alloc: Allocator, doc_key: []const u8, artifact: []con
 }
 
 pub fn historyKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact: []const u8, version: u64) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
+    var list = try std.ArrayListUnmanaged(u8).initCapacity(alloc, 6 + doc_key.len + artifact.len + 8);
     errdefer list.deinit(alloc);
     try appendDocPrefix(&list, alloc, doc_key);
     try list.append(alloc, history_kind);
@@ -250,7 +250,11 @@ pub fn expandPivotTuplesAlloc(arena: Allocator, reader: Reader, plan: *Plan, tup
         if ((best == null or best_d > pq.radius) and pivots.items.len < ctx.max_pivots and same_dims) {
             try pivots.append(arena, pq.unit);
             const key = pivotKey(t.spec);
-            try plan.putOwned(try plan.alloc.dupe(u8, &key), try encodePivotsAlloc(plan.alloc, pivots.items));
+            const encoded = try encodePivotsAlloc(plan.alloc, pivots.items);
+            errdefer plan.alloc.free(encoded);
+            const owned_key = try plan.alloc.dupe(u8, &key);
+            errdefer plan.alloc.free(owned_key);
+            try plan.putOwned(owned_key, encoded);
             best = pivots.items.len - 1;
             best_d = 0;
         }
@@ -269,7 +273,7 @@ pub fn subscriptionSpecPrefix(spec: Digest) [4 + 32]u8 {
 }
 
 pub fn subscriptionKeyAlloc(alloc: Allocator, spec: Digest, tuple: Digest, artifact: []const u8, doc_key: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
+    var list = try std.ArrayListUnmanaged(u8).initCapacity(alloc, 68 + 4 + artifact.len + doc_key.len);
     errdefer list.deinit(alloc);
     try list.appendSlice(alloc, &subscriptionTuplePrefix(spec, tuple));
     try appendComponent(&list, alloc, artifact);
@@ -532,7 +536,12 @@ fn writeBytes(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, bytes: []const
 }
 
 pub fn encodeStateAlloc(alloc: Allocator, state: State) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
+    // Fixed fields, two string lengths, tuple and reason counts. Reserve
+    // the whole record so even a wide subscription set is copied once.
+    const fixed_size = 1 + 3 * 8 + 2 + 64 + 2 * 4 + 2 * 4 + 4 + 8;
+    var size = fixed_size + state.frontier.len + state.failure.len + 64 * state.tuples.len;
+    for (state.reasons) |r| size += 3 * 4 + 1 + r.source.len + r.table_id.len + r.key.len;
+    var out = try std.ArrayListUnmanaged(u8).initCapacity(alloc, size);
     errdefer out.deinit(alloc);
     try out.append(alloc, state_format);
     try writeU64(&out, alloc, state.generation);
@@ -687,7 +696,10 @@ pub const Manifest = struct {
 };
 
 pub fn encodeManifestAlloc(alloc: Allocator, m: Manifest) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
+    // Cover the fixed JSON fields and hashes without repeated growth.
+    const estimate = 384 + m.producer_recipe.len + m.frontier.len +
+        128 * (m.inputs.len + m.absent.len) + 256 * m.queries.len;
+    var out = try std.ArrayListUnmanaged(u8).initCapacity(alloc, estimate);
     errdefer out.deinit(alloc);
     try out.print(alloc, "{{\"format\":{d},\"version\":{d},\"generation\":{d},\"input_fingerprint\":\"sha256:{x}\",\"config_digest\":\"sha256:{x}\",\"published_at_ms\":{d},\"producer_recipe\":", .{
         manifest_format, m.version, m.generation, &m.input_fingerprint, &m.config_digest, m.published_at_ms,
@@ -864,11 +876,11 @@ pub fn TxnReader(comptime Txn: type) type {
 
 /// Apply a plan to a write transaction/batch with `put` and `delete`.
 pub fn applyPlanToTxn(txn: anytype, plan: *const Plan) !void {
-    for (plan.deletes.items) |key| txn.delete(key) catch |err| switch (err) {
+    for (plan.deletes.keys()) |key| txn.delete(key) catch |err| switch (err) {
         error.NotFound => {},
         else => return err,
     };
-    for (plan.puts.items) |e| try txn.put(e.key, e.value);
+    for (plan.puts.keys(), plan.puts.values()) |key, value| try txn.put(key, value);
 }
 
 pub fn prefixUpperAlloc(alloc: Allocator, prefix: []const u8) ![]u8 {
@@ -889,78 +901,76 @@ pub fn prefixUpperAlloc(alloc: Allocator, prefix: []const u8) ![]u8 {
 /// key win, so planners may be composed within one plan.
 pub const Plan = struct {
     alloc: Allocator,
-    puts: std.ArrayListUnmanaged(Entry) = .empty,
-    deletes: std.ArrayListUnmanaged([]const u8) = .empty,
+    // Preserve proposal order. Small plans stay linear and allocate no
+    // index. Larger fan-outs use the array maps' key indexes.
+    puts: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    deletes: std.StringArrayHashMapUnmanaged(void) = .empty,
 
     pub fn init(alloc: Allocator) Plan {
         return .{ .alloc = alloc };
     }
 
     pub fn deinit(self: *Plan) void {
-        for (self.puts.items) |e| {
-            self.alloc.free(e.key);
-            self.alloc.free(e.value);
+        for (self.puts.keys(), self.puts.values()) |key, value| {
+            self.alloc.free(key);
+            self.alloc.free(value);
         }
         self.puts.deinit(self.alloc);
-        for (self.deletes.items) |k| self.alloc.free(k);
+        for (self.deletes.keys()) |k| self.alloc.free(k);
         self.deletes.deinit(self.alloc);
         self.* = undefined;
     }
 
-    /// Takes ownership of key and value.
+    pub fn isEmpty(self: *const Plan) bool {
+        return self.puts.count() == 0 and self.deletes.count() == 0;
+    }
+
+    /// Transfer both allocations only on success. Reserve the new entry
+    /// before removing an earlier mutation so a failed plan remains valid.
     pub fn putOwned(self: *Plan, key: []u8, value: []u8) !void {
-        self.dropDelete(key);
-        for (self.puts.items) |*e| if (std.mem.eql(u8, e.key, key)) {
-            self.alloc.free(e.value);
+        const entry = try self.puts.getOrPut(self.alloc, key);
+        if (entry.found_existing) {
+            self.alloc.free(entry.value_ptr.*);
             self.alloc.free(key);
-            e.value = value;
-            return;
-        };
-        try self.puts.append(self.alloc, .{ .key = key, .value = value });
+        } else if (self.deletes.count() != 0) {
+            if (self.deletes.fetchSwapRemove(key)) |removed| self.alloc.free(removed.key);
+        }
+        entry.value_ptr.* = value;
+    }
+
+    /// Consume an allocated key and copy the borrowed value.
+    pub fn putOwnedKey(self: *Plan, key: []u8, value: []const u8) !void {
+        errdefer self.alloc.free(key);
+        const bytes = try self.alloc.dupe(u8, value);
+        errdefer self.alloc.free(bytes);
+        try self.putOwned(key, bytes);
     }
 
     pub fn put(self: *Plan, key: []const u8, value: []const u8) !void {
-        const k = try self.alloc.dupe(u8, key);
-        errdefer self.alloc.free(k);
-        const v = try self.alloc.dupe(u8, value);
-        errdefer self.alloc.free(v);
-        try self.putOwned(k, v);
+        try self.putOwnedKey(try self.alloc.dupe(u8, key), value);
     }
 
     pub fn deleteOwned(self: *Plan, key: []u8) !void {
-        var i: usize = 0;
-        while (i < self.puts.items.len) {
-            if (std.mem.eql(u8, self.puts.items[i].key, key)) {
-                const e = self.puts.swapRemove(i);
-                self.alloc.free(e.key);
-                self.alloc.free(e.value);
-            } else i += 1;
-        }
-        for (self.deletes.items) |k| if (std.mem.eql(u8, k, key)) {
+        errdefer self.alloc.free(key);
+        const entry = try self.deletes.getOrPut(self.alloc, key);
+        if (entry.found_existing) {
             self.alloc.free(key);
-            return;
-        };
-        try self.deletes.append(self.alloc, key);
+        } else if (self.puts.fetchSwapRemove(key)) |removed| {
+            self.alloc.free(removed.key);
+            self.alloc.free(removed.value);
+        }
     }
 
     pub fn delete(self: *Plan, key: []const u8) !void {
         try self.deleteOwned(try self.alloc.dupe(u8, key));
     }
 
-    fn dropDelete(self: *Plan, key: []const u8) void {
-        var i: usize = 0;
-        while (i < self.deletes.items.len) {
-            if (std.mem.eql(u8, self.deletes.items[i], key)) {
-                self.alloc.free(self.deletes.swapRemove(i));
-            } else i += 1;
-        }
-    }
-
-    /// Pending value of `key` within this plan: `.put` bytes, `.deleted`, or
-    /// `.untouched` (read through to storage).
+    /// Pending value of a key within this plan, falling through to storage
+    /// only when no mutation has been staged for it.
     pub fn pending(self: *const Plan, key: []const u8) union(enum) { put: []const u8, deleted, untouched } {
-        for (self.puts.items) |e| if (std.mem.eql(u8, e.key, key)) return .{ .put = e.value };
-        for (self.deletes.items) |k| if (std.mem.eql(u8, k, key)) return .deleted;
+        if (self.isEmpty()) return .untouched;
+        if (self.puts.get(key)) |value| return .{ .put = value };
+        if (self.deletes.contains(key)) return .deleted;
         return .untouched;
     }
 };
@@ -981,7 +991,9 @@ pub fn loadState(alloc: Allocator, reader: Reader, plan: ?*const Plan, doc_key: 
 fn storeState(plan: *Plan, doc_key: []const u8, artifact: []const u8, state: State) !void {
     const key = try stateKeyAlloc(plan.alloc, doc_key, artifact);
     errdefer plan.alloc.free(key);
-    try plan.putOwned(key, try encodeStateAlloc(plan.alloc, state));
+    const value = try encodeStateAlloc(plan.alloc, state);
+    errdefer plan.alloc.free(value);
+    try plan.putOwned(key, value);
 }
 
 // ---------------------------------------------------------------------------
@@ -992,6 +1004,22 @@ pub const Capture = struct {
     generation: u64,
     config_digest: Digest,
 };
+
+// Resolution and pivot expansion already supply sorted unique tuples.
+// Normalize ad hoc and older replicated inputs only when necessary.
+fn canonicalTuples(arena: Allocator, tuples: []const ctx.SubscriptionTuple, comptime keep: enum { first, last }) ![]const ctx.SubscriptionTuple {
+    if (tuples.len < 2) return tuples;
+    for (tuples[1..], 0..) |t, i| {
+        if (ctx.SubscriptionTuple.lessThan({}, tuples[i], t)) continue;
+        // Registration stages hints in order (last value wins). Publication
+        // historically sorts and deduplicates first, keeping the first value.
+        var sorted = std.ArrayList(ctx.SubscriptionTuple).fromOwnedSlice(try arena.dupe(ctx.SubscriptionTuple, tuples));
+        if (keep == .last) std.mem.reverse(ctx.SubscriptionTuple, sorted.items);
+        ctx.sortUniqueTuples(&sorted);
+        return sorted.items;
+    }
+    return tuples;
+}
 
 /// Register `tuples` for `(doc, artifact)` before its context is read and
 /// capture the dependency generation used to fence publication. Tuples
@@ -1010,28 +1038,25 @@ pub fn planRegister(
 ) !Capture {
     var pivot_arena = std.heap.ArenaAllocator.init(alloc);
     defer pivot_arena.deinit();
-    const tuples = try expandPivotTuplesAlloc(pivot_arena.allocator(), reader, plan, raw_tuples);
+    const scratch = pivot_arena.allocator();
+    const tuples = try canonicalTuples(scratch, try expandPivotTuplesAlloc(scratch, reader, plan, raw_tuples), .last);
     const existing = try loadState(alloc, reader, plan, doc_key, artifact);
     const loaded = existing != null;
     // Zero-length default slices make `deinit` safe for a fresh state too.
     var state = existing orelse State{};
     defer state.deinit(alloc);
-    var union_list = std.ArrayListUnmanaged(ctx.SubscriptionTuple).empty;
-    defer union_list.deinit(alloc);
-    try union_list.appendSlice(alloc, state.tuples);
+    if (!loaded) try plan.puts.ensureUnusedCapacity(plan.alloc, tuples.len + 1);
+    var existing_tuples = ctx.TupleCursor{ .remaining = state.tuples };
     var changed = false;
     for (tuples) |t| {
-        if (state.hasTuple(t)) {
+        if (existing_tuples.contains(t)) {
             try putSubscriptionValue(alloc, reader, plan, t, artifact, doc_key);
-            continue;
+        } else {
+            const key = try subscriptionKeyAlloc(alloc, t.spec, t.tuple, artifact, doc_key);
+            try plan.putOwnedKey(key, t.residual);
+            changed = true;
         }
-        try union_list.append(alloc, t);
-        const key = try subscriptionKeyAlloc(alloc, t.spec, t.tuple, artifact, doc_key);
-        errdefer alloc.free(key);
-        try plan.putOwned(key, try alloc.dupe(u8, t.residual));
-        changed = true;
     }
-    ctx.sortUniqueTuples(&union_list);
     const config_changed = !std.mem.eql(u8, &state.config_digest, &config_digest);
     if (config_changed and state.published_generation != 0) {
         state.generation += 1;
@@ -1040,7 +1065,7 @@ pub fn planRegister(
     state.config_digest = config_digest;
     if (changed or config_changed or !loaded) {
         const previous_tuples = state.tuples;
-        state.tuples = union_list.items;
+        if (changed) state.tuples = if (previous_tuples.len == 0) tuples else try ctx.unionTuplesAlloc(scratch, previous_tuples, tuples);
         defer state.tuples = previous_tuples;
         try storeState(plan, doc_key, artifact, state);
     }
@@ -1086,7 +1111,7 @@ fn putSubscriptionValue(alloc: Allocator, reader: Reader, plan: *Plan, t: ctx.Su
     };
     if (current) |v| if (std.mem.eql(u8, v, t.residual)) return;
     key_owned = false;
-    try plan.putOwned(key, try alloc.dupe(u8, t.residual));
+    try plan.putOwnedKey(key, t.residual);
 }
 
 /// Publish intents (replicated owners): the leader records the dependency
@@ -1192,7 +1217,9 @@ pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     };
     const encoded = try std.json.Stringify.valueAlloc(plan.alloc, intent, .{});
     errdefer plan.alloc.free(encoded);
-    try plan.putOwned(try intentKeyAlloc(plan.alloc, doc_key, artifact), encoded);
+    const key = try intentKeyAlloc(plan.alloc, doc_key, artifact);
+    errdefer plan.alloc.free(key);
+    try plan.putOwned(key, encoded);
 }
 
 /// Promote the intent for `(doc_key, artifact)` when it was recorded for
@@ -1256,52 +1283,46 @@ pub fn planPublish(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []con
     var pivot_arena = std.heap.ArenaAllocator.init(alloc);
     defer pivot_arena.deinit();
     var input = raw_input;
-    input.tuples = try expandPivotTuplesAlloc(pivot_arena.allocator(), reader, plan, raw_input.tuples);
+    const scratch = pivot_arena.allocator();
+    input.tuples = try canonicalTuples(scratch, try expandPivotTuplesAlloc(scratch, reader, plan, raw_input.tuples), .first);
     var state = (try loadState(alloc, reader, plan, doc_key, artifact)) orelse return error.DependencyGenerationSuperseded;
     defer state.deinit(alloc);
     if (state.generation != input.capture.generation or
         !std.mem.eql(u8, &state.config_digest, &input.capture.config_digest))
         return error.DependencyGenerationSuperseded;
 
-    // Remove subscriptions no longer bound.
+    // Both sets are sorted. Visit each subscription at most once.
+    var current = ctx.TupleCursor{ .remaining = input.tuples };
     for (state.tuples) |old| {
-        var still = false;
-        for (input.tuples) |t| if (t.eql(old)) {
-            still = true;
-            break;
-        };
-        if (still) continue;
+        if (current.contains(old)) continue;
         try plan.deleteOwned(try subscriptionKeyAlloc(alloc, old.spec, old.tuple, artifact, doc_key));
     }
-    var sorted = std.ArrayListUnmanaged(ctx.SubscriptionTuple).empty;
-    defer sorted.deinit(alloc);
-    try sorted.appendSlice(alloc, input.tuples);
-    ctx.sortUniqueTuples(&sorted);
-    for (sorted.items) |t| try putSubscriptionValue(alloc, reader, plan, t, artifact, doc_key);
+    for (input.tuples) |t| try putSubscriptionValue(alloc, reader, plan, t, artifact, doc_key);
 
     var version = state.published_version;
     if (input.new_version or version == 0) {
         version += 1;
-        const manifest = try encodeManifestAlloc(alloc, .{
-            .version = version,
-            .generation = state.generation,
-            .input_fingerprint = input.input_fingerprint,
-            .config_digest = input.capture.config_digest,
-            .producer_recipe = input.producer_recipe,
-            .frontier = input.frontier,
-            .published_at_ms = input.published_at_ms,
-            .inputs = input.inputs,
-            .queries = input.queries,
-            .absent = input.absent,
-        });
-        errdefer alloc.free(manifest);
-        const hkey = try historyKeyAlloc(alloc, doc_key, artifact, version);
-        errdefer alloc.free(hkey);
-        try plan.putOwned(hkey, manifest);
+        {
+            const manifest = try encodeManifestAlloc(alloc, .{
+                .version = version,
+                .generation = state.generation,
+                .input_fingerprint = input.input_fingerprint,
+                .config_digest = input.capture.config_digest,
+                .producer_recipe = input.producer_recipe,
+                .frontier = input.frontier,
+                .published_at_ms = input.published_at_ms,
+                .inputs = input.inputs,
+                .queries = input.queries,
+                .absent = input.absent,
+            });
+            errdefer alloc.free(manifest);
+            const hkey = try historyKeyAlloc(alloc, doc_key, artifact, version);
+            errdefer alloc.free(hkey);
+            try plan.putOwned(hkey, manifest);
+        }
         for (input.inputs) |in| {
             const ikey = try impactKeyAlloc(alloc, in.table_id, in.key, in.revision, artifact, doc_key, version);
-            errdefer alloc.free(ikey);
-            try plan.putOwned(ikey, try alloc.dupe(u8, ""));
+            try plan.putOwnedKey(ikey, "");
         }
         const retain = @max(input.retain_versions, 1);
         if (version > retain) try planDropVersion(alloc, reader, plan, doc_key, artifact, version - retain);
@@ -1318,7 +1339,7 @@ pub fn planPublish(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []con
         .input_fingerprint = input.input_fingerprint,
         .config_digest = input.capture.config_digest,
         .frontier = input.frontier,
-        .tuples = sorted.items,
+        .tuples = input.tuples,
     };
     try storeState(plan, doc_key, artifact, next);
     return .{ .version = version };
@@ -1832,9 +1853,7 @@ pub fn copyHintsForRange(alloc: Allocator, source: Reader, plan: *Plan, lower: [
 // ---------------------------------------------------------------------------
 
 pub fn planQueueDebounced(plan: *Plan, due_ms: u64, artifact: []const u8, doc_key: []const u8) !void {
-    const key = try debounceKeyAlloc(plan.alloc, due_ms, artifact, doc_key);
-    errdefer plan.alloc.free(key);
-    try plan.putOwned(key, try plan.alloc.dupe(u8, ""));
+    try plan.putOwnedKey(try debounceKeyAlloc(plan.alloc, due_ms, artifact, doc_key), "");
 }
 
 /// Pop up to `limit` debounced refreshes due at or before `now_ms`.
@@ -1980,7 +1999,7 @@ pub const MemoryStore = struct {
     }
 
     pub fn apply(self: *MemoryStore, plan: *const Plan) !void {
-        for (plan.deletes.items) |key| {
+        for (plan.deletes.keys()) |key| {
             const at = self.find(key);
             if (at.found) {
                 const e = self.map.orderedRemove(at.index);
@@ -1988,14 +2007,17 @@ pub const MemoryStore = struct {
                 self.alloc.free(e.value);
             }
         }
-        for (plan.puts.items) |e| {
-            const at = self.find(e.key);
-            const value = try self.alloc.dupe(u8, e.value);
+        for (plan.puts.keys(), plan.puts.values()) |key, bytes| {
+            const at = self.find(key);
+            const value = try self.alloc.dupe(u8, bytes);
+            errdefer self.alloc.free(value);
             if (at.found) {
                 self.alloc.free(self.map.items[at.index].value);
                 self.map.items[at.index].value = value;
             } else {
-                try self.map.insert(self.alloc, at.index, .{ .key = try self.alloc.dupe(u8, e.key), .value = value });
+                const owned = try self.alloc.dupe(u8, key);
+                errdefer self.alloc.free(owned);
+                try self.map.insert(self.alloc, at.index, .{ .key = owned, .value = value });
             }
         }
     }
@@ -2069,6 +2091,86 @@ test "state record round trips" {
     try testing.checkAllAllocationFailures(alloc, Decode.run, .{raw});
 }
 
+test "context receipt subscriptions preserve legacy filters for repeated bindings" {
+    const a = testing.allocator;
+    var store = MemoryStore{ .alloc = a };
+    defer store.deinit();
+    var plan = Plan.init(a);
+    defer plan.deinit();
+    var updated = testTuple(2);
+    updated.residual = "last";
+    const tuples = [_]ctx.SubscriptionTuple{ testTuple(2), testTuple(1), updated };
+    const capture = try planRegister(a, store.reader(), &plan, "doc\x00", "x", &tuples, @splat(1));
+    const key = try subscriptionKeyAlloc(a, updated.spec, updated.tuple, "x", "doc\x00");
+    defer a.free(key);
+    try testing.expectEqualStrings("last", plan.pending(key).put);
+    _ = try planPublish(a, store.reader(), &plan, "doc\x00", "x", .{
+        .capture = capture,
+        .tuples = &tuples,
+        .input_fingerprint = @splat(1),
+    });
+    try testing.expectEqualStrings(tuples[0].residual, plan.pending(key).put);
+    var state = (try loadState(a, store.reader(), &plan, "doc\x00", "x")).?;
+    defer state.deinit(a);
+    try testing.expectEqual(@as(usize, 2), state.tuples.len);
+    try testing.expect(state.tuples[0].eql(testTuple(1)));
+    try testing.expect(state.tuples[1].eql(testTuple(2)));
+}
+
+test "context receipt planning handles growth and replacement on allocation failure" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            var plan = Plan.init(a);
+            defer plan.deinit();
+            for (0..20) |i| try plan.put(&.{@intCast(i)}, "a");
+            for (0..20) |i| try plan.delete(&.{@intCast(i)});
+            try testing.expectEqual(@as(usize, 0), plan.puts.count());
+            try testing.expectEqual(@as(usize, 20), plan.deletes.count());
+            for (0..20) |i| {
+                const key = [_]u8{@intCast(i)};
+                try testing.expect(plan.pending(&key) == .deleted);
+                try plan.put(&key, "b");
+                try plan.put(&key, "c");
+                try testing.expectEqualStrings("c", plan.pending(&key).put);
+            }
+            try testing.expectEqual(@as(usize, 0), plan.deletes.count());
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
+}
+
+test "context receipt planning releases every mutation on allocation failure" {
+    const Case = struct {
+        fn run(a: Allocator, reader: Reader) !void {
+            var plan = Plan.init(a);
+            defer plan.deinit();
+            var updated = testTuple(1);
+            updated.residual = "new filter";
+            const tuples = [_]ctx.SubscriptionTuple{ updated, testTuple(2), testTuple(3) };
+            const capture = try planRegister(a, reader, &plan, "doc", "x", &tuples, @splat(1));
+            const inputs = [_]ManifestInput{.{ .source = "policies", .table_id = "policy", .key = "a", .revision = @splat(3) }};
+            const input = PublishInput{
+                .capture = capture,
+                .tuples = tuples[0..2],
+                .input_fingerprint = @splat(2),
+                .inputs = &inputs,
+                .refresh_due_ms = 3,
+            };
+            try planPublishIntent(a, reader, &plan, "doc", "x", @splat(4), input);
+            _ = try planPublish(a, reader, &plan, "doc", "x", input);
+            try testing.expectEqual(@as(usize, 1), plan.deletes.count());
+        }
+    };
+    const a = testing.allocator;
+    var store = MemoryStore{ .alloc = a };
+    defer store.deinit();
+    var seed = Plan.init(a);
+    defer seed.deinit();
+    _ = try planRegister(a, store.reader(), &seed, "doc", "x", &.{testTuple(1)}, @splat(1));
+    try store.apply(&seed);
+    try testing.checkAllAllocationFailures(a, Case.run, .{store.reader()});
+}
+
 test "register, invalidate, and fence publication on dependency generation" {
     const alloc = testing.allocator;
     var store = MemoryStore{ .alloc = alloc };
@@ -2135,7 +2237,7 @@ test "rebinding keeps old subscriptions until publication replaces them" {
     try testing.expectEqual(@as(usize, 1), store.countPrefix(&subscriptionTuplePrefix(new_t.spec, new_t.tuple)));
 
     // A stale hint (left behind by a crash or split) is verified and collected.
-    try plan.putOwned(try subscriptionKeyAlloc(alloc, old_t.spec, old_t.tuple, "a", "doc"), try alloc.dupe(u8, ""));
+    try plan.putOwnedKey(try subscriptionKeyAlloc(alloc, old_t.spec, old_t.tuple, "a", "doc"), "");
     try commit(&store, &plan);
     var page = try planInvalidateTuple(alloc, store.reader(), &plan, old_t.spec, old_t.tuple, .{ .source = "s", .change = .member_changed, .table_id = "t", .key = "k" });
     defer page.deinit(alloc);
@@ -2237,7 +2339,7 @@ test "versioned manifests are retained, pruned with their impact hints, and conf
     try testing.expectEqual(Freshness.stale, rest.rows.items[0].freshness);
 
     // A fabricated impact hint without a confirming manifest is ignored.
-    try plan.putOwned(try impactKeyAlloc(alloc, "t7", "p-1", @splat(0x99), "summary", "doc", 2), try alloc.dupe(u8, ""));
+    try plan.putOwnedKey(try impactKeyAlloc(alloc, "t7", "p-1", @splat(0x99), "summary", "doc", 2), "");
     try commit(&store, &plan);
     var fabricated = try queryImpact(alloc, store.reader(), "t7", "p-1", @as(Digest, @splat(0x99)), "", 100, "", "");
     defer fabricated.deinit(alloc);
