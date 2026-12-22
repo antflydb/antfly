@@ -17,6 +17,7 @@
 
 import json
 import os
+import shutil
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +39,24 @@ from test_hourly_statement import (
     hourly_resources,
     percentile_99_ms,
 )
+
+
+def require_disk_headroom(root):
+    # The default proportional disk safety floor is capped at 16 GiB.
+    # Leave four additional GiB for growth and competing processes.
+    free = shutil.disk_usage(root).free
+    assert free >= 20 << 30, f"Insufficient fixture disk headroom ({free} bytes)"
+    return free
+
+
+def test_comparison_rejects_disk_pressure(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda path: SimpleNamespace(free=15 << 30)
+    )
+    with pytest.raises(AssertionError, match="disk headroom"):
+        require_disk_headroom(".")
 
 
 def check_read(response, expected, active, exact, routes=None):
@@ -110,6 +129,7 @@ def test_hourly_comparison(stateful_api):
     expected = Counter({h: rows // 24 for h in hours})
     active = arm == "migrate"
     api.s.headers["Connection"] = "keep-alive"
+    require_disk_headroom(api._server.root)
     enroll_local_owner(api)
     config, _ = hourly_config(shards, "distributed")
     table = f"/tables/{name}"
@@ -132,11 +152,19 @@ def test_hourly_comparison(stateful_api):
         f"table visible after {ready_ms} ms, {missing} absent observations", flush=True
     )
     url = api.url + table + "/query"
+    startup_failure = None
     deadline = time.monotonic() + 90
     while True:
         response = api.s.post(
             url, json=hourly_query(hours, "h", 0, False, False), timeout=10
         )
+        # A legacy server may lack an empty-shard query path. Preserve
+        # that failure without repeating the query. Separate the measured
+        # traffic on populated shards from this setup diagnostic.
+        if not active and response.status_code == 404:
+            startup_failure = "empty_query_404"
+            print(startup_failure, flush=True)
+            break
         state = activated_read(response, shards)
         if state == ("active" if active else "legacy"):
             break
@@ -175,12 +203,13 @@ def test_hourly_comparison(stateful_api):
         return times, outcomes, routes
 
     def sample(batch):
+        available.append(require_disk_headroom(api._server.root))
         usage = hourly_resources(api._server, batch)
         loads.append(os.getloadavg()[0])
         rss.append(usage["metadata_rss"] + usage["data_rss"])
         disk.append(usage["metadata_disk"] + usage["data_disk"])
 
-    loads, rss, disk = [], [], []
+    loads, rss, disk, available = [], [], [], []
     sample(0)
     batches = Counter()
     stopped = None
@@ -231,6 +260,7 @@ def test_hourly_comparison(stateful_api):
         shards=shards,
         batches=sum(batches.values()),
         requested=rounds,
+        startup_failure=startup_failure,
         visibility_ms=ready_ms,
         catalog_misses=missing,
         stopped=stopped,
@@ -246,9 +276,10 @@ def test_hourly_comparison(stateful_api):
         load1=loads,
         peak_rss_kib=max(rss),
         peak_disk_kib=max(disk),
+        min_free_bytes=min(available),
     )
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)
     )
-    assert stopped is None and all(route_counts), report
+    assert startup_failure is None and stopped is None and all(route_counts), report
     assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report

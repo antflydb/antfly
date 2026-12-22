@@ -139,9 +139,10 @@ activation, then off to migrate for the incremental timeline cost.
 
 The common workload uses the same authenticated local Raft fixture,
 table, seed, request bodies, full-index writes, alternating 24/120-row
-rotations, three ordinary readers and one forced scan. The release size
+rotations, three ordinary readers and one forced scan. The medium and release runs reverse the order after one pass. The release size
 is 120,000 rows, 16 shards and 1,200 rotations in forward and reverse
-build order. Require all six measurements. Inspect `manifest.json` for
+build order. Require all six measurements. Reserve at least 20 GiB free on the
+fixture volume before each run and at each ten-batch sample. Inspect `manifest.json` for
 commit and binary identity, route counts, HTTP and histogram failures,
 correct reads/s, write and per-path read p99, sampled RSS, allocated disk
 and load. A missing baseline, invalid activation, mixed bin or incomplete
@@ -152,6 +153,49 @@ Review load during the runs separately. Compare both orders, flag changes
 in query plan or competing activity, and repeat on a dedicated host if
 conditions differ. The native proof and retirement checks in the release
 ladder remain independently required.
+
+#### Diagnostic evidence, December 22
+
+- [x] Run 1350 passed both descriptor tests. Run 1355 passed both
+  `test_hourly_split_copy_overtaken` cases on the merged candidate with
+  ordered workers and terminal tracing disabled. The original owner and
+  the elected replacement both rolled back after the source advanced.
+  This covers the failure window in 1348. The earlier log did not
+  identify the phase that produced the stale descriptor.
+- [ ] Unmodified main `2e43c68246` failed to compile in run 1352.
+  Its relational scan accesses the unavailable `session.reader` field
+  at `db.zig:54997`. Integrated run 1351 failed at the corresponding
+  `db.zig:55856`. Commit `9bcbde0f1b` uses the shared session page and
+  schema methods. Both candidate binaries then compiled. Keep the
+  current-main comparison open until upstream builds unchanged.
+- [ ] Diagnostic control `15490c0932` is the unmodified parent of that
+  main commit. It returned HTTP 503 confirming a pending batch in 1353.
+  In 1354 and 1356 the empty-table query returned 404, even after a
+  successful catalog GET in 1356. In 1357 the initial probe passed,
+  followed by HTTP 503 during the first replacement. No successful
+  upstream write percentile exists. Never replay a failed mutation.
+- [x] Candidate `6f8e40db00`, then harness-only commits `9092f75503`
+  and `a90ce61a75`. SHA-256 prefixes for upstream, off and migrate were
+  respectively `b140bee07e`, `475cd3aad6`, `a964eb87e4` across all three
+  builds. Both candidate configurations completed without read errors.
+  These results are diagnostics on a shared host. One-minute pre-run
+  load ranged from 8.0 to 11.3 on 14 logical CPUs, above the release
+  screening limit. The two medium runs used 100 rotations on 16 shards.
+
+| Run | Timeline | Correct reads/s | Write p99 ms | Ordinary p99 ms | Scan p99 ms |
+|---|---|---:|---:|---:|---:|
+| 1353 small | off | 24.21 | 290 | 505 | 412 |
+| 1353 small | migrate | 67.02 | 431 | 142 | 139 |
+| 1354 medium | off | 6.39 | 572 | 2378 | 4583 |
+| 1354 medium | migrate | 5.13 | 1006 | 1946 | 2215 |
+| 1356 medium | off | 6.81 | 410 | 1543 | 2092 |
+| 1356 medium | migrate | 4.96 | 946 | 1304 | 1413 |
+
+- [ ] Exclude diagnostic 1358 from comparisons. The reverse-order
+  control hit the storage capacity guard with 15 GiB free (16 GiB
+  maximum default floor). All 16,195 control queries returned 503.
+  Reclaimed 122 GiB of disposable compilation cache. Retain the
+  production floor and check fixture headroom independently.
 
 ### Coordinator decision qualification
 

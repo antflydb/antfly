@@ -23,6 +23,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +48,10 @@ def main():
     baseline, output = args.baseline.resolve(), args.output.resolve()
     base = git(ROOT, "rev-parse", args.base_ref)
     candidate = git(ROOT, "rev-parse", "HEAD")
+    if args.size == "release" and base != git(ROOT, "rev-parse", "origin/main"):
+        parser.error("Release controls must match upstream main")
+    if baseline == ROOT or candidate == base:
+        parser.error("Use separate upstream and candidate revisions")
     if git(baseline, "rev-parse", "HEAD") != base or git(
         baseline, "status", "--porcelain"
     ):
@@ -99,15 +104,27 @@ def main():
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest["binaries"][arm] = dict(sha256=digest, build=cmd)
         save()
+    # Never spend a release run on duplicate or missing executables.
+    if len({item["sha256"] for item in manifest["binaries"].values()}) != len(ARMS):
+        failed = True
+        if args.size == "release":
+            manifest["complete"] = False
+            save()
+            return 1
     # Mirror the order to expose cache warming and host drift. Never overlap
     # compilers and measured requests or share a database between arms.
-    order = ARMS + ARMS[::-1] if args.size == "release" else ARMS
+    order = ARMS + ARMS[::-1] if args.size in ("medium", "release") else ARMS
     for index, arm in enumerate(order):
         if arm not in manifest["binaries"]:
             continue
         dest = output / arm
         report = dest / f"{index}.json"
         run = dict(arm=arm, index=index, pre_load=os.getloadavg())
+        run["free_bytes"] = shutil.disk_usage(tempfile.gettempdir()).free
+        if run["free_bytes"] < 20 << 30:
+            print("Insufficient fixture disk headroom before", arm, flush=True)
+            failed = True
+            break
         if args.size == "release" and run["pre_load"][0] > os.cpu_count() / 2:
             print("Host busy before", arm, run["pre_load"], flush=True)
             failed = True
@@ -150,9 +167,15 @@ def main():
         if max(loads) - min(loads) > os.cpu_count() / 4:
             print("Pre-run load varied too much to attribute performance")
             failed = True
-    manifest["complete"] = not failed
+    for path, expected in ((baseline, base), (ROOT, candidate)):
+        if git(path, "rev-parse", "HEAD") != expected or git(
+            path, "status", "--porcelain"
+        ):
+            print("Checkout changed during comparison", path)
+            failed = True
+    manifest["complete"] = not failed and len(manifest["runs"]) == len(order)
     save()
-    return int(failed)
+    return int(not manifest["complete"])
 
 
 if __name__ == "__main__":
