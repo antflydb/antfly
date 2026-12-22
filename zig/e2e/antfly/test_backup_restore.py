@@ -6525,7 +6525,14 @@ def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
     return reference
 
 
-def _encrypted_frozen_cluster(binary, monkeypatch, work, *, data_voters=3):
+def _encrypted_frozen_cluster(
+    binary,
+    monkeypatch,
+    work,
+    *,
+    data_voters=3,
+    cluster_type=MetadataPgwireRecoveryCluster,
+):
     from test_encrypted_volume_recovery import keyring
 
     monkeypatch.setenv("TMPDIR", str(work))
@@ -6534,7 +6541,7 @@ def _encrypted_frozen_cluster(binary, monkeypatch, work, *, data_voters=3):
     for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
         rings[role] = keyring(work / f"{role}.json", role)
         monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(rings[role]))
-    cluster = MetadataPgwireRecoveryCluster(
+    cluster = cluster_type(
         binary,
         data_voters=data_voters,
         backend="raft",
@@ -6565,6 +6572,15 @@ def _quepaxa_session_keys(monkeypatch, work):
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 def test_encrypted_quepaxa_session_expiry(monkeypatch, request):
+    _check_encrypted_session_expiry(monkeypatch, request, "quepaxa")
+
+
+@e2e_resource("antfly_process")
+def test_encrypted_raft_session_expiry(monkeypatch, request):
+    _check_encrypted_session_expiry(monkeypatch, request, "raft")
+
+
+def _check_encrypted_session_expiry(monkeypatch, request, backend):
     from encrypted_volumes import encrypted_image
 
     psycopg = pytest.importorskip("psycopg")
@@ -6572,17 +6588,29 @@ def test_encrypted_quepaxa_session_expiry(monkeypatch, request):
     class LimitedCluster(MetadataPgwireRecoveryCluster):
         session_limits = dict(ttl_seconds=60, cleanup_interval_seconds=1, max_count=1)
 
+        def current_issuer(self):
+            if self.backend == "quepaxa":
+                return self.quepaxa_metadata_work_owner_once()
+            leader = self.metadata_stable_leader_id(timeout_s=30)
+            assert leader is not None, self.debug_logs()
+            return leader - 1
+
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    with encrypted_image("quepaxa-session-expiry") as work:
-        _quepaxa_session_keys(monkeypatch, work)
-        cluster = LimitedCluster(binary, backend="quepaxa", root_parent=work)
+    with encrypted_image(f"{backend}-session-expiry") as work:
+        if backend == "raft":
+            cluster, _ = _encrypted_frozen_cluster(
+                binary, monkeypatch, work, cluster_type=LimitedCluster
+            )
+        else:
+            _quepaxa_session_keys(monkeypatch, work)
+            cluster = LimitedCluster(binary, backend="quepaxa", root_parent=work)
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             abandoned = cluster.connect()
             try:
                 started = time.monotonic()
                 abandoned.execute("BEGIN")
-                owner = cluster.quepaxa_metadata_work_owner_once()
+                owner = cluster.current_issuer()
                 assert owner is not None
 
                 def begin_if_available():
@@ -6602,8 +6630,11 @@ def test_encrypted_quepaxa_session_expiry(monkeypatch, request):
             finally:
                 abandoned.close()
             assert not begin_if_available(), "cold restart lost the occupied slot"
-            assert cluster.quepaxa_metadata_work_owner_once() != owner
-            assert wait_until(begin_if_available, timeout_s=90, interval_s=2), (
+            assert cluster.current_issuer() != owner
+            # Native connection expiry can publish an abort decision that
+            # must itself be retained for a full transaction lifetime.
+            timeout = 150 if backend == "raft" else 90
+            assert wait_until(begin_if_available, timeout_s=timeout, interval_s=2), (
                 cluster.debug_logs()
             )
             assert time.monotonic() - started >= 60, "slot released before expiry"

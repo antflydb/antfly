@@ -3541,7 +3541,7 @@ const Credential = struct {
         if (!server.source.vtable.supports_sql_command_ownership) return null;
         if (self.native_connection) |id| {
             const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            try @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
+            try @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns);
             return id;
         }
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
@@ -3555,7 +3555,7 @@ const Credential = struct {
             .id = id,
             .principal = principal,
             .owner_node_id = server.localSessionNodeId(),
-            .expires_at_ms = now_ms +| @import("../session/connection_record.zig").ttl_ms,
+            .expires_at_ms = now_ms +| @import("../session/connections.zig").wireTtlMs(server.cfg.session_ttl_ns),
             .wire_epoch = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io),
             .database = request.database orelse "default",
             .namespace = request.namespace orelse "public",

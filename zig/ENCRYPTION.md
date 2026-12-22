@@ -11334,11 +11334,19 @@ the absence of the expired pair, the expiry index and the replicated count.
 Deletion here means removal from the live projection. Retained encrypted
 WALs and checkpoints can still contain historical records.
 
-The encrypted volume case `test_encrypted_quepaxa_session_expiry` sets
-a single available slot, a 60-second TTL and a one-second cleanup interval.
-A second pgwire connection must be denied before and after crashing all
+The encrypted volume tests `test_encrypted_quepaxa_session_expiry` and
+`test_encrypted_raft_session_expiry` set a single available slot, a
+60-second TTL and a one-second cleanup interval. A second pgwire client
+must receive SQLSTATE `53300` on BEGIN before and after crashing all
 metadata voters. The replacement quorum excludes the original issuer and
-must admit a new transaction after expiry without an operator intervention.
+must admit a new transaction after expiry without operator intervention.
+
+A pgwire connection with native command ownership pins its active transaction.
+Creation and renewal use the shorter of the configured transaction TTL and
+the one-hour connection limit. An existing lease keeps its recorded deadline
+until renewal. Raft can retain an abort decision for another transaction
+TTL after detachment. Capacity planning must include that interval and the
+cleanup cadence. Unresolved commits still require recovery before removal.
 
 The cluster case `test_encrypted_quepaxa_metadata_sessions` rolls back one
 insert, commits another and reads a third private insert through pgwire.

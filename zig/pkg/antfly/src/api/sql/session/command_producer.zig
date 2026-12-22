@@ -1460,7 +1460,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
                 try requestRecovery(store, prior.principal, prior);
                 return;
             }
-            if (!value.value.durable_http and prior.phase == .idle) try @import("connections.zig").keepWireAlive(store, a, connection_id, prior.principal, prior.registration.lease.node, instance, now_ms);
+            if (!value.value.durable_http and prior.phase == .idle) try @import("connections.zig").keepWireAlive(store, a, connection_id, prior.principal, prior.registration.lease.node, instance, now_ms, server.cfg.session_ttl_ns);
         };
     }
     const live: ?Liveness = if (!due or !std.mem.eql(u8, &prior.instance, &instance) or prior.recovery or (prior.pending != null and prior.pending.?.operation == .renew)) null else switch (prior.phase) {
