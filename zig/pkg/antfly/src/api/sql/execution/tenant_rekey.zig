@@ -77,7 +77,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const task = attempt.task orelse return error.Forbidden;
     const a = x.a;
     const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
-    if (!task.migration or task.writer_version != 1 or cut.writer_version != task.writer_version or !cut.portable or !cut.whole_tenant or !try http.tablePermissionCurrentlyAllowed(x.caller, task.source, .write)) return error.Forbidden;
+    if (!task.migration or task.writer_version != 1 or cut.writer_version != task.writer_version or !cut.portable or !cut.whole_tenant or !try http.tablePermissionCurrentlyAllowed(x.caller.*, task.source, .write)) return error.Forbidden;
     if (task.schema != 0 and (task.schema != cut.schema or task.policy != cut.generation or task.epoch != cut.epoch)) return error.CatalogGenerationChanged;
     task.schema = cut.schema;
     task.policy = cut.generation;
@@ -174,7 +174,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         _ = try state.publishNative(a, prepared, batch, predicates, tx);
     } else {
         try cuts.validate(adapter);
-        try x.grant.recheck(try grants.capture(a, x.server, x.caller, x.context));
+        try x.grant.recheck(try grants.capture(a, x.server, x.caller.*, x.context));
         try tx.commitControl(a, x.server, x.context, table);
     }
     return .{ .body = "{}" };

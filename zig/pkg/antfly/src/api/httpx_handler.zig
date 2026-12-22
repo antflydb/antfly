@@ -1616,14 +1616,19 @@ pub const AntflyApiHandler = struct {
 
     const tenant_docs = @import("sql/execution/tenant_documents.zig");
 
+    fn tenantDocumentBudget(self: *AntflyApiHandler, ctx: *httpx.Context, identity: *const ?AuthenticatedIdentity) !?SQLMemoryBudget {
+        const profile = self.api_server.tenantProfile() orelse return null;
+        const caller = identity.* orelse return null;
+        const tenant = try usermgr.row_policy_authority.tenantFromMetadata(ctx.allocator, caller.metadata_json) orelse return null;
+        defer ctx.allocator.free(tenant);
+        const limits = profile.placement.forTenant(tenant).limits;
+        if (limits.timeout_ms) |ms| @import("../request_deadline.zig").tighten(ctx, ms);
+        return .{ .backing = std.heap.page_allocator, .limit = limits.documentMemory() };
+    }
+
     fn serveTenantDocuments(self: *AntflyApiHandler, ctx: *httpx.Context, identity: *?AuthenticatedIdentity, route: tenant_docs.Route, body: []const u8) !httpx.Response {
         if (ctx.application_deadline_invalid or ctx.header("Idempotency-Key") != null) return jsonErrorResponse(ctx, 400, "invalid deadline or unsupported replay key");
-        var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
-        if (identity.*) |caller| if (self.api_server.tenantProfile()) |profile| {
-            const tenant = try usermgr.row_policy_authority.tenantFromMetadata(ctx.allocator, caller.metadata_json) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
-            defer ctx.allocator.free(tenant);
-            if (profile.placement.forTenant(tenant).limits.memory_bytes) |n| budget.limit = @min(budget.limit, n);
-        };
+        var budget = try self.tenantDocumentBudget(ctx, identity) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
         var region = std.heap.ArenaAllocator.init(budget.allocator());
         defer region.deinit();
         const context = if (route.maintenance() or route.op == .batch or route.op == .reindex or route.op == .changes or route.sqlWrite()) tableMutationContext(ctx, identity) else tableReadContext(ctx, identity);
@@ -1701,7 +1706,7 @@ pub const AntflyApiHandler = struct {
         }
         const body = (try ctx.body()) orelse "";
         if (body.len > 2 << 20) return jsonErrorResponse(ctx, 413, "tenant tool request too large");
-        var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        var budget = try self.tenantDocumentBudget(ctx, identity) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
         var region = std.heap.ArenaAllocator.init(budget.allocator());
         defer region.deinit();
         const reply = tools.execute(region.allocator(), self.api_server, identity, tableReadContext(ctx, identity), tableMutationContext(ctx, identity), body) catch |err| {

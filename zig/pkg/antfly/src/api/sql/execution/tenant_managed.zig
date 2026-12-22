@@ -96,12 +96,12 @@ pub const Task = struct {
             !eq(u8, self.worker, x.caller.credential_principal) or x.caller.gateway_policy != null or x.filter != null) return error.Forbidden;
         const name = (x.table.scope orelse return error.Forbidden).name;
         self.stage = .privilege;
-        if (!try http.tablePermissionCurrentlyAllowed(x.caller, name, .replicate)) return error.Forbidden;
+        if (!try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .replicate)) return error.Forbidden;
         self.stage = .grant;
         if (self.migration) {
             if (self.writer_version != 1 or !x.entry.online_rekey or self.root != self.target or !x.grant.rekey or !eq(u8, self.source, name)) return error.Forbidden;
         } else if (!x.grant.replicate or x.entry.replica_source != self.root or
-            !try http.tablePermissionCurrentlyAllowed(x.caller, self.source, .replicate)) return error.Forbidden;
+            !try http.tablePermissionCurrentlyAllowed(x.caller.*, self.source, .replicate)) return error.Forbidden;
         const inc = try std.fmt.allocPrint(x.a, "{x}", .{&(x.caller.user_instance_id orelse return error.Forbidden)});
         const digest = try std.fmt.allocPrint(x.a, "{x}", .{&(x.grant.grant_digest orelse return error.Forbidden)});
         if (self.instance.len != 0 and (!eq(u8, self.instance, inc) or self.grant_version != x.grant.version or !eq(u8, self.grant_digest, digest))) return error.Forbidden;
@@ -142,7 +142,7 @@ pub fn parse(a: A, row: Row) !Task {
     return task;
 }
 
-pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S, row: Row) !void {
+pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S, row: Row, budget: *local.sql_memory_budget) !void {
     var task = try parse(a, row);
     if (!task.active()) return;
     const profile = server.tenantProfile() orelse return error.Forbidden;
@@ -202,10 +202,11 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
     _ = docs.execute(a, server, &identity, context, route, "", body) catch |err| {
         // Report bounded categories only. CAS on the original ticket keeps a
         // late failure from replacing a newer plan or advancing a cursor.
-        const reason: Reason = switch (err) {
+        const oversized = err == error.SqlProgramLimitExceeded or (err == error.OutOfMemory and budget.allocationFailureIsLocal());
+        const reason: Reason = if (oversized) .capacity else switch (err) {
             error.Forbidden, error.RowPolicyDenied, error.TransactionPrepareAbortedRowPolicyDenied => .authorization,
             error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict => .conflict,
-            error.TenantOverloaded, error.Backpressured, error.SqlProgramLimitExceeded => .capacity,
+            error.TenantOverloaded, error.Backpressured => .capacity,
             error.CatalogGenerationChanged, error.PreparedGenerationChanged => .schema,
             error.InvalidConfig, error.UnsupportedSqlExecution => .incompatible,
             else => .unavailable,
@@ -213,7 +214,7 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
         Process.record(.retries, 1);
         if (reason == .capacity) {
             Process.record(.throttled, 1);
-            governor.finish(turn, monotonicNs(), if (err == error.SqlProgramLimitExceeded) .oversized else .busy);
+            governor.finish(turn, monotonicNs(), if (oversized) .oversized else .busy);
         }
         var original = try parse(a, row);
         if (original.reason != reason or original.stage != task.stage) {

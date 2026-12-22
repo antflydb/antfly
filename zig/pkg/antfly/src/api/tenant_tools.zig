@@ -82,7 +82,10 @@ pub fn execute(a: A, server: *http.ApiHttpServer, identity: *?http.Authenticated
     if (caller.tenant_session.len == 0) return error.Forbidden;
     const grant = try grants.capture(a, server, caller, read);
     if (!grant.tenant_tools) return error.Forbidden;
-    const req = std.json.parseFromSliceLeaky(Request, a, body, .{ .parse_numbers = false }) catch return try failure(a, .null, -32600, "Invalid request");
+    const req = std.json.parseFromSliceLeaky(Request, a, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return try failure(a, .null, -32600, "Invalid request"),
+    };
     if (!std.mem.eql(u8, req.jsonrpc, "2.0")) return try failure(a, .null, -32600, "Invalid request");
     const id = req.id orelse {
         if (std.mem.eql(u8, req.method, "notifications/initialized")) return null;
@@ -93,7 +96,10 @@ pub fn execute(a: A, server: *http.ApiHttpServer, identity: *?http.Authenticated
     if (std.mem.eql(u8, req.method, "ping")) return try success(a, id, .{});
     if (std.mem.eql(u8, req.method, "tools/list")) return try list(a, id, grant.tenant_tool_writes);
     if (!std.mem.eql(u8, req.method, "tools/call")) return try failure(a, id, -32601, "Method not found");
-    const call = plan(a, req.params orelse .null, grant) catch return try failure(a, id, -32602, "Invalid tool or arguments");
+    const call = plan(a, req.params orelse .null, grant) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return try failure(a, id, -32602, "Invalid tool or arguments"),
+    };
     const result = docs.execute(a, server, identity, if (call.route.op == .batch) write else read, call.route, "", call.body) catch |err| switch (err) {
         error.TenantOverloaded, error.OutOfMemory => return err,
         else => return try content(a, id, true, "Tenant operation unavailable"),

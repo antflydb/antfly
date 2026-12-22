@@ -140,7 +140,7 @@ pub const Attempt = struct {
     }
 };
 
-fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
+fn authorize(x: *const docs.Access, adapter: *Adapter, record: *Record) !void {
     const input = record.input;
     if (input.task != .sql and (input.statement.len != 0 or input.parameters.len != 0 or input.read_tables.len != 0)) return error.InvalidQueryRequest;
     if (input.task != .index and input.task != .wasm and input.keys.len != 0) return error.InvalidQueryRequest;
@@ -155,9 +155,8 @@ fn authorize(x: *docs.Access, adapter: *Adapter, record: *Record) !void {
             const ids = try x.a.alloc(u64, input.read_tables.len);
             for (input.read_tables, 0..) |table, i| {
                 _ = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = table });
-                if (!try http.tablePermissionCurrentlyAllowed(x.caller, table, .read)) return error.Forbidden;
+                if (!try http.tablePermissionCurrentlyAllowed(x.caller.*, table, .read)) return error.Forbidden;
                 const resolved = try adapter.resolveMany(x.a, &.{.{ .database = "default", .namespace = "public", .table = table }}, .read);
-                x.caller = adapter.identity.* orelse return error.Forbidden;
                 if (resolved.len != 1 or resolved[0].storage_mode != .document or resolved[0].id == x.table.id or
                     std.mem.indexOfScalar(u64, ids[0..i], resolved[0].id) != null) return error.Forbidden;
                 const entry = try x.server.tenantProfile().?.lookup(resolved[0].id);
@@ -233,8 +232,7 @@ pub fn applyPatches(x: docs.Access, data: *docs.Batch, patches: []const std.json
     }
 }
 
-pub fn command(access: docs.Access, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
-    var x = access;
+pub fn command(x: docs.Access, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
     const input = std.json.parseFromSliceLeaky(Input, x.a, body, job_json) catch return error.InvalidQueryRequest;
     const id = try key(x, input.id);
     const stream = try docs.Stream.open(x);
@@ -395,21 +393,23 @@ const Work = struct {
     }
     fn run(ptr: *anyopaque) anyerror!void {
         const self: *Work = @ptrCast(@alignCast(ptr));
-        var budget: local.sql_memory_budget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        const profile = self.server.tenantProfile() orelse return;
+        const limit = profile.placement.forTenant(self.tenant).limits.documentMemory();
+        var budget: local.sql_memory_budget = .{ .backing = std.heap.page_allocator, .limit = limit };
         var arena = std.heap.ArenaAllocator.init(budget.allocator());
         defer arena.deinit();
-        self.perform(arena.allocator()) catch |err| {
+        self.perform(arena.allocator(), &budget) catch |err| {
             std.log.warn("tenant job attempt deferred err={s}", .{@errorName(err)});
         };
     }
-    fn perform(self: *Work, a: A) !void {
+    fn perform(self: *Work, a: A, budget: *local.sql_memory_budget) !void {
         const server = self.server;
         const profile = server.tenantProfile() orelse return error.Forbidden;
         const manager = server.cfg.user_manager orelse return error.Forbidden;
         var ctx: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s };
         const name = try grants.controlTable(a, server, ctx, profile.grants_table_id orelse return error.Forbidden);
         const row = (try (server.table_reads orelse return error.ReadUnavailable).lookup(a, name, self.id, .{ .include_primary_digest = true, .preserve_json_numbers = true, .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns }, .read_index)) orelse return error.ReadUnavailable;
-        if (managed.managed(self.id)) return managed.perform(a, server, ctx, name, self.id, self.tenant, row);
+        if (managed.managed(self.id)) return managed.perform(a, server, ctx, name, self.id, self.tenant, row, budget);
         var record = try std.json.parseFromSliceLeaky(Record, a, row.json, job_json);
         if (record.status != .pending) return;
         const revision = manager.authorization_revision.load(.acquire);

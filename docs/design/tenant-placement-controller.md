@@ -120,7 +120,10 @@ identity for each attempt. A successful page pins the account incarnation,
 grant version and digest. Revocation fences writes through a predicate
 in the data transaction. A worker on another ingress without the account
 cannot substitute administrator privileges. Give a replacement its own
-account and explicitly authorize a new generation. Worker failures record
+account and explicitly authorize a new generation. A replacement on a
+catalog pair starts a fresh merge of both prefixes, guarded by its grant,
+the new intent and the prior checkpoint. A secondary must catch up under
+the approved worker before it can serve candidates. Worker failures record
 a bounded stage and category conditional on the previously read ticket.
 A missing worker may leave a queued request waiting for its ingress.
 
@@ -476,6 +479,9 @@ between reads.
 In live mode an older or unreachable voter pauses these snapshots
 even if a majority is available. A capability
 failure returns retryable SQLSTATE `53300` (HTTP 503) without rows.
+The SQL error reports an unavailable consistent statement read. A
+compatible catalog snapshot requires voter readiness and, in quorum
+mode, an active generation. Check both before retrying.
 Cancellation and request deadlines still apply. Other catalog selectors
 retain majority reads. Raft and the durable QuePaxa command format are
 unchanged. This tradeoff keeps rollback reversible. The check applies
@@ -737,6 +743,13 @@ After replaying at least 16 deltas the measured decode rate can lower
 the next record limit toward a 25 ms target with a floor of 64. This is a
 local estimate of decode cost. It excludes storage latency and image load.
 Snapshot publication and clean shutdown retain explicit durability barriers.
+
+Before copying any retained log payload, the owner measures the encoded
+header, entry descriptors, payload lengths and asynchronous task storage.
+A deferred checkpoint or compaction reports that full charge to the host
+without allocating the tail or starting I/O. An admitted operation copies
+the retained entries directly into one immutable buffer. Snapshot payload
+lifetime stays with the caller until persistence joins.
 
 On reopen, first locate the newest checkpoint and check transfer fences.
 Then decode that image and its contiguous tail using borrowed WAL entries.

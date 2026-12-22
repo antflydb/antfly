@@ -56,8 +56,10 @@ pub const Pin = struct {
 
 pub const Request = Profile.placement_types.control.Request;
 
+pub const max_request_bytes = 4096;
+
 pub fn parseRequest(a: A, raw: S, entry: Profile.Table) !Request {
-    if (raw.len > 4096) return error.Forbidden;
+    if (raw.len > max_request_bytes) return error.Forbidden;
     const request = std.json.parseFromSliceLeaky(Request, a, raw, .{}) catch return error.Forbidden;
     const part = entry.partition orelse return error.Forbidden;
     try request.validate(entry.replica_source orelse return error.Forbidden, entry.table_id, part.generation);

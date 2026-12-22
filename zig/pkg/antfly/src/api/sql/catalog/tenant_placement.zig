@@ -67,8 +67,11 @@ const Catalog = struct {
     }
 
     fn recheck(self: Catalog, a: A, tx: docs.Control) !void {
+        var scratch = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
+        defer scratch.deinit();
         for (tx.guards.items) |guard| {
-            const row = try self.read(a, guard.key);
+            defer _ = scratch.reset(.retain_capacity);
+            const row = try self.read(scratch.allocator(), guard.key);
             if (row) |doc| {
                 if (guard.unique_absence or doc.version != guard.expected_version or
                     !std.meta.eql(doc.expected_content_digest, guard.expected_content_digest)) return error.VersionConflict;
@@ -437,20 +440,36 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
     var tx = docs.Control{};
     if (command.migration != null) return migration(a, catalog, identity, command, prefix, if (command.lookup_key or command.mappings) if (params[1] == .string) params[1].string else return error.InvalidSqlParameters else null);
     const mode = if (command.mode) |name| try Mode.parse(name) else null;
+    // As in partitionFor, an exact slot (even a non-catalog one) shadows
+    // the pool for that root. Index the matches once for sparse profiles.
+    var exact: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer exact.deinit(a);
+    for (profile.tables) |entry| {
+        const part = entry.partition orelse continue;
+        if (!part.pooled and std.mem.eql(u8, part.tenant_id, tenant))
+            try exact.put(a, entry.replica_source orelse return error.Forbidden, {});
+    }
+    var scratch = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
+    defer scratch.deinit();
     var buffer: [8]Pair = undefined;
     var count: usize = 0;
     for (profile.tables) |entry| {
         const part = entry.partition orelse continue;
         if (part.mode != .catalog or (!part.pooled and !std.mem.eql(u8, part.tenant_id, tenant))) continue;
         const root = entry.replica_source orelse return error.Forbidden;
-        if (part.pooled and (profile.partitionFor(root, tenant) orelse return error.Forbidden).table_id != entry.table_id) continue;
-        if (count == buffer.len) return error.SqlProgramLimitExceeded;
+        if (part.pooled and exact.contains(root)) continue;
         const key = try std.fmt.allocPrint(a, "c1/{d}/{s}placement", .{ root, prefix });
-        const row = try catalog.read(a, key);
+        defer _ = scratch.reset(.retain_capacity);
+        const row = try catalog.read(scratch.allocator(), key);
         try tx.observe(a, key, row);
-        // Exact slots carry an approved principal in the profile. Pools
-        // require explicit per-tenant enrollment by the deployment owner.
-        const request = if (row) |doc| try routing.parseRequest(a, doc.json, entry) else control.Request{
+        // Missing pooled rows are templates, not enrollments. Keep their
+        // absence in the read set so concurrent provisioning conflicts.
+        if (part.pooled and row == null) continue;
+        if (count == buffer.len) return error.SqlProgramLimitExceeded;
+        const request = if (row) |doc| blk: {
+            if (doc.json.len > routing.max_request_bytes) return error.Forbidden;
+            break :blk try routing.parseRequest(a, try a.dupe(u8, doc.json), entry);
+        } else control.Request{
             .root = root,
             .target = entry.table_id,
             .generation = 0,

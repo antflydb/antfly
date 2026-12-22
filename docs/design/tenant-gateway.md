@@ -82,8 +82,9 @@ For a [partitioned table](tenant-placement.md#online-owner-changes), issue
 only the logical name and its original table ID. Keep the destination
 name out of tenant memberships. Antfly checks the active owner record,
 the destination name and ID, both policy publications and the schema
-before projecting this grant. Write proofs name only the current physical
-table. A token naming the copy's ID cannot write through the logical name.
+before projecting this grant. The gateway signs the logical root ID.
+Antfly binds its storage proof to the current physical table. A token
+naming the copy's ID cannot write through the logical name.
 Keep partition bindings in membership fingerprints. Treat changes to
 mode, generation, thresholds and resource isolation as placement rollouts.
 The server applies each relation's policy and checks the grant before

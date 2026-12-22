@@ -95,7 +95,7 @@ pub fn page(x: Access, after: S, limit: u8) ![]const S {
     // An owner may advance past filtered rows without returning any keys.
     for (0..4096) |_| {
         try x.context.ensureActive();
-        var chunk = try view.next(x.server.owner_alloc, limit);
+        var chunk = try view.next(x.scratchAllocator(), limit);
         defer chunk.deinit();
         if (chunk.rows.len > limit) return error.InvalidSqlBackendResponse;
         for (chunk.rows) |row| {
@@ -140,23 +140,21 @@ fn replay(x: Access, origin: Stream, pos: *Position) ![]const S {
     return std.mem.concat(x.a, S, &.{ event.keys, event.deleted orelse &.{} });
 }
 
-pub fn sourceAccess(x: *Access, adapter: *Adapter, source: S, id: u64) !Access {
+pub fn sourceAccess(x: *const Access, adapter: *Adapter, source: S, id: u64) !Access {
     const delegated = if (x.entry.replica_principal) |principal| eq(principal, x.caller.credential_principal) else x.grant.replicate;
-    if (!delegated or !try http.tablePermissionCurrentlyAllowed(x.caller, source, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller, source, .write)) return error.Forbidden;
+    if (!delegated or !try http.tablePermissionCurrentlyAllowed(x.caller.*, source, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller.*, source, .write)) return error.Forbidden;
     if (x.entry.partition != null) adapter.copying_root = id;
     defer adapter.copying_root = null;
     const tables = try adapter.resolveMany(x.a, &.{.{ .database = "default", .namespace = "public", .table = source }}, .read);
-    // Resolution can install aliases and replace the permissions array.
-    x.caller = adapter.identity.* orelse return error.Forbidden;
     if (tables.len != 1 or tables[0].id != id or tables[0].storage_mode != .document) return error.Forbidden;
     var src = x.*;
     src.table = tables[0];
     src.entry = try x.server.tenantProfile().?.lookup(id);
     if (!src.entry.durable_changes or src.entry.replica_source != null or !eq(src.entry.tenant_column, x.entry.tenant_column)) return error.Forbidden;
     if (x.entry.partition != null and (!src.entry.partitioned or !eq(src.table.schema_json, x.table.schema_json))) return error.Forbidden;
-    if (try http.resolveEffectiveRowFilterJson(x.a, x.caller, src.table.physical_name) != null) return error.Forbidden;
+    if (try http.resolveEffectiveRowFilterJson(x.a, x.caller.*, src.table.physical_name) != null) return error.Forbidden;
     try adapter.verify(x.a, src.table);
-    src.proof = try x.server.rowPolicyReadProof(x.a, &x.caller, x.context, id, src.table.physical_name, "default", src.table.schema_version) orelse return error.Forbidden;
+    src.proof = try x.server.rowPolicyReadProof(x.a, x.caller, x.context, id, src.table.physical_name, "default", src.table.schema_version) orelse return error.Forbidden;
     return src;
 }
 
@@ -304,15 +302,14 @@ fn pinIntent(x: Access, stream: Stream, fence: S, rule: placement.Partition, req
     try tx.observe(a, key, row);
 }
 
-pub fn checkPool(x: Access, rule: placement.Partition) !void {
-    if (rule.pooled) return;
+pub fn checkPool(x: Access) !void {
     const profile = x.server.tenantProfile() orelse return error.Forbidden;
-    const pool = profile.placement.forTenant(rule.tenant_id);
+    const pool = profile.placement.forTenant(x.tenant);
     if (pool.consensus_groups != .partition) return;
     var targets: std.ArrayList(u64) = .empty;
     for (profile.tables) |t| {
         const p = t.partition orelse continue;
-        if (eq(p.tenant_id, rule.tenant_id)) try targets.append(x.a, t.table_id);
+        if (eq(p.tenant_id, x.tenant)) try targets.append(x.a, t.table_id);
     }
     var snapshot = try x.server.source.linearizableSnapshot(x.context) orelse return error.ReadUnavailable;
     defer x.server.source.freeAdminSnapshot(&snapshot);
@@ -415,7 +412,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const from = cuts.cuts.get(src.table.id) orelse return error.Forbidden;
     const to = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
     if (!from.whole_tenant or !to.whole_tenant) return error.Forbidden;
-    var pos = if (prior) |row| try std.json.parseFromSliceLeaky(Position, a, row.json, .{}) else Position{
+    const initial = Position{
         .source = src.table.id,
         .principal = x.grant.grant_key,
         .source_generation = from.generation,
@@ -427,9 +424,18 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         .sequence = origin.state.sequence,
         .applied = dest.state.sequence,
     };
-    if (pos.source != src.table.id or !eq(pos.principal, x.grant.grant_key) or pos.source_generation != from.generation or pos.target_generation != to.generation or
-        pos.source_epoch != from.epoch or pos.target_epoch != to.epoch or pos.source_schema != from.schema or pos.target_schema != to.schema) return error.Forbidden;
+    var pos = if (prior) |row| try std.json.parseFromSliceLeaky(Position, a, row.json, .{}) else initial;
+    if (pos.source != src.table.id) return error.Forbidden;
     if (pos.applied != dest.state.sequence or pos.sequence > origin.state.sequence) return error.VersionConflict;
+    if (!eq(pos.principal, x.grant.grant_key)) {
+        // A catalog replacement has pinned the newly authorized request,
+        // worker intent and previous checkpoint in this transaction. Start
+        // the union scan over. Never inherit the prior worker's progress.
+        if (request == null) return error.Forbidden;
+        pos = initial;
+    }
+    if (pos.source_generation != from.generation or pos.target_generation != to.generation or
+        pos.source_epoch != from.epoch or pos.target_epoch != to.epoch or pos.source_schema != from.schema or pos.target_schema != to.schema) return error.Forbidden;
     const previous = pos;
     phase.* = if (pos.copied) "replay" else "baseline";
     const keys = if (!pos.copied) try baseline(x, src, &pos, limit) else replay(x, origin, &pos) catch |err| blk: {
@@ -469,7 +475,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         if (grouped) try controller.group(job_access, request.?, route, input.source, &tx, cuts, adapter);
         try tx.pin(a, origin);
         if (managed) |rule| {
-            if (x.table.id == route.partition) try checkPool(x, rule);
+            if (!grouped and !rule.pooled and x.table.id == route.partition) try checkPool(x);
             route.epoch = try std.math.add(u64, route.epoch, 1);
             route.target = x.table.id;
             route.moved_ms = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_ms));

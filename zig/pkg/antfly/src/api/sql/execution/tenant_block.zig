@@ -75,7 +75,7 @@ pub const Block = struct {
     pub fn checkAccess(x: docs.Access) !void {
         if (!x.entry.sql_transactions or !x.grant.sql_transactions or !x.entry.tenant_keys or x.filter != null or
             (!x.entry.native_sql_writes and !x.entry.sql_set_writes) or
-            !try http.tablePermissionCurrentlyAllowed(x.caller, (x.table.scope orelse return error.Forbidden).name, .write)) return error.Forbidden;
+            !try http.tablePermissionCurrentlyAllowed(x.caller.*, (x.table.scope orelse return error.Forbidden).name, .write)) return error.Forbidden;
     }
 
     pub fn track(self: *Block, x: docs.Access, stream: ?docs.Stream) !void {
@@ -117,8 +117,6 @@ pub const Commit = struct {
             try Block.checkAccess(x.*);
             if (x.table.id != target.id or !std.mem.eql(u8, x.table.physical_name, target.physical)) return error.Forbidden;
         }
-        // Catalog projection can replace the permission slice on the identity.
-        for (self.bound) |*x| x.caller = root.identity.*.?;
         try self.block.absorb(root.tenant_policies.?);
         try self.block.validate(root, a);
     }

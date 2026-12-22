@@ -147,6 +147,11 @@ pub const Limits = struct {
     posting_bytes: ?u64 = null,
     timeout_ms: ?u32 = null,
 
+    pub fn documentMemory(self: Limits) usize {
+        const ceiling = 128 << 20;
+        return @min(ceiling, self.memory_bytes orelse ceiling);
+    }
+
     pub fn tighten(self: Limits, sql: anytype) void {
         if (self.memory_bytes) |n| sql.retained_bytes = @min(n, sql.retained_bytes);
         if (self.scan_rows) |n| sql.scan_rows = @min(n, sql.scan_rows);
@@ -277,6 +282,12 @@ pub const Policy = struct {
 };
 
 pub const control = @import("tenant_control.zig");
+
+test "document, tool and worker memory limits only tighten the local ceiling" {
+    try std.testing.expectEqual(128 << 20, (Limits{}).documentMemory());
+    try std.testing.expectEqual(128 << 20, (Limits{ .memory_bytes = 256 << 20 }).documentMemory());
+    try std.testing.expectEqual(8 << 20, (Limits{ .memory_bytes = 8 << 20 }).documentMemory());
+}
 
 test "serving clone retains transfer limits and metering" {
     const policy = Policy{ .automatic_slots = 3, .document_units = 9, .transfers = .{ .concurrent = 2, .page_rows = 4, .meter_reads = true } };

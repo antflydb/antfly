@@ -104,6 +104,7 @@ pub fn sameGroup(plan: control.Request, other: control.Request) bool {
 pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source: S, tx: *docs.Control, cuts: *Adapter.TenantPolicies, adapter: *Adapter) !void {
     const a = job.a;
     const profile = job.server.tenantProfile() orelse return error.Forbidden;
+    var has_exact = !job.entry.partition.?.pooled;
     for (plan.members) |member| {
         if (member.root == plan.root) {
             if (!eq(u8, member.source, source)) return error.Forbidden;
@@ -133,7 +134,8 @@ pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source:
         if (dedicated) {
             std.mem.swap(Access, &child, &root);
             std.mem.swap(Stream, &origin, &dest);
-        } else try replica.checkPool(child, rule);
+        }
+        has_exact = has_exact or !rule.pooled;
         const key = try std.fmt.allocPrint(a, "{s}partition/{d}", .{ dest.prefix, route.epoch });
         const checkpoint = try Stream.read(child, dest.name, key) orelse return error.ReadUnavailable;
         const pos = try std.json.parseFromSliceLeaky(replica.Position, a, checkpoint.json, .{});
@@ -147,6 +149,9 @@ pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source:
         route.moved_ms = now(job);
         try tx.put(a, fence, route);
     }
+    // A tenant has one voter pool covering all its exact targets. Qualify
+    // the entire family on one fresh cut, after every checkpoint is ready.
+    if (has_exact and owner.target != owner.partition) try replica.checkPool(job);
 }
 
 fn ready(cuts: *Adapter.TenantPolicies, root: Access, child: Access, origin: Stream, dest: Stream, pos: replica.Position) bool {
@@ -245,7 +250,8 @@ pub fn secondary(x: Access, adapter: *Adapter, origin: Stream, text: bool) !?Sec
         return null;
     };
     const pos = try std.json.parseFromSliceLeaky(replica.Position, a, checkpoint.json, .{});
-    if (!ready(cuts, x, child, origin, dest, pos)) {
+    const worker = try @import("tenant_grant.zig").keyAlloc(a, x.tenant, r.worker);
+    if (!eq(u8, pos.principal, worker) or !ready(cuts, x, child, origin, dest, pos)) {
         if (text and x.entry.native_text_index == null) return error.VersionConflict;
         return null;
     }

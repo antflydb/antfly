@@ -170,7 +170,7 @@ pub fn prepare(x: Access, stream: Stream, tx: *docs.Control, data: docs.Batch, s
     var state = stream.state.search orelse layout.State{ .generation = sequence, .schema = x.table.schema_version };
     if (state.schema != x.table.schema_version) state = .{ .generation = sequence, .schema = x.table.schema_version };
     var budget: Budget = .{};
-    var scratch = std.heap.ArenaAllocator.init(x.server.owner_alloc);
+    var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
     defer scratch.deinit();
     var deletes: std.ArrayList(S) = .empty;
     const store = Store{ .a = scratch.allocator(), .x = x, .stream = stream, .writes = &tx.writes, .deletes = &deletes, .budget = &budget };
@@ -268,7 +268,7 @@ fn native(x: Access, q: engine.Query) !engine.Terms {
     var work: usize = 0;
     while (true) {
         try x.context.ensureActive();
-        var page = try view.next(x.server.owner_alloc, 256);
+        var page = try view.next(x.scratchAllocator(), 256);
         defer page.deinit();
         work += 1;
         if (work > 4096 or page.rows.len > 256) return error.SqlProgramLimitExceeded;
@@ -283,7 +283,7 @@ fn native(x: Access, q: engine.Query) !engine.Terms {
 
 fn candidates(x: Access, stream: Stream, q: engine.Query, budget: *Budget) !engine.Terms {
     var sink = Sink{ .x = x };
-    var scratch = std.heap.ArenaAllocator.init(x.server.owner_alloc);
+    var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
     defer scratch.deinit();
     const store = Store{ .a = scratch.allocator(), .x = x, .stream = stream, .budget = budget };
     const terms = try engine.terms(x.a, q.text, q.vector);
@@ -298,7 +298,19 @@ fn candidates(x: Access, stream: Stream, q: engine.Query, budget: *Budget) !engi
 // point lookups. A short page cannot prove a miss. Only use the scan if
 // it actually contains every candidate, otherwise fall back to points.
 fn denseRows(x: Access, ids: engine.Terms) !?S {
-    var scratch = std.heap.ArenaAllocator.init(x.server.owner_alloc);
+    // This scan is speculative. Leave room for the retained response.
+    // If unrelated rows fill this local allowance, retry with point reads.
+    const backing = x.scratchAllocator();
+    const free = local.sql_memory_budget.headroom(backing) orelse std.math.maxInt(usize);
+    var budget: local.sql_memory_budget = .{ .backing = backing, .limit = @min(free / 2, 2 * layout.max_bytes) };
+    return denseRowsWithin(x, ids, budget.allocator()) catch |err| {
+        if (err == error.OutOfMemory and budget.allocationFailureIsLocal()) return null;
+        return err;
+    };
+}
+
+fn denseRowsWithin(x: Access, ids: engine.Terms, allocator: A) !?S {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     var scoped = x;
     scoped.a = scratch.allocator();
@@ -353,7 +365,7 @@ pub fn query(x: Access, input: engine.Input, name: S, whole: bool, adapter: *@im
         layout.Plan.scan;
     var budget: Budget = .{};
     var ids: engine.Terms = .empty;
-    const secondary = if (whole and (q.full_text != null or (q.vector != null and plan != .scan)))
+    var secondary = if (whole and (q.full_text != null or (q.vector != null and plan != .scan)))
         try @import("tenant_controller.zig").secondary(x, adapter, stream, q.full_text != null)
     else
         null;
@@ -381,7 +393,11 @@ pub fn query(x: Access, input: engine.Input, name: S, whole: bool, adapter: *@im
             }
             ids = unioned.ids;
             plan = if (q.text != null) .hbc_hybrid else .hbc;
-        } else ids = try candidates(x, stream, q, &budget);
+        } else {
+            // The angular fallback uses only the primary's postings.
+            secondary = null;
+            ids = try candidates(x, stream, q, &budget);
+        }
     }
     const dense = if (whole and ids.count() >= 64 and state.documents <= 512 and ids.count() * 2 >= state.documents)
         try denseRows(x, ids)

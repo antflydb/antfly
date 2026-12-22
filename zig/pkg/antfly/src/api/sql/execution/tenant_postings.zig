@@ -105,7 +105,7 @@ pub fn candidates(x: Access, query: engine.Query) !S {
 
 pub fn hydrate(x: Access, keys: []const S) !S {
     var rows: std.ArrayList(u8) = .empty;
-    var scratch = std.heap.ArenaAllocator.init(x.server.owner_alloc);
+    var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
     defer scratch.deinit();
     var scoped = x;
     scoped.a = scratch.allocator();

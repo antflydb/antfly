@@ -1101,9 +1101,13 @@ before key encoding. Omitted tenants retain the normal defaults.
   asynchronous. A configured target alone cannot guarantee exclusivity.
 * `limits` overrides local request concurrency and can cap maintenance,
   request time, SQL scanned rows, working memory and spill. Zero disables
-  spill. Other limits must be positive. `result_bytes` caps document read
-  and retrieval payloads. `posting_bytes` caps logical posting growth per
-  table and tenant. Deletes and non-growing updates remain possible.
+  spill. Other limits must be positive. `memory_bytes` tightens the SQL
+  retained memory limit and the 128 MiB working limit for each document
+  request, MCP tool request or background job attempt. Temporary pages
+  share that allowance and release it when the page closes.
+  `result_bytes` caps document read and retrieval payloads. `posting_bytes`
+  caps logical posting growth per table and tenant. Deletes and non-growing
+  updates remain possible.
 * With `cluster_quota` configured, `cluster_concurrency` and
   `requests_per_minute` can tighten its replicated ledger limits for
   this tenant across all ingress nodes. Changes preserve active slots
@@ -1242,8 +1246,9 @@ loaded profile. Keep exactly one publisher for desired placement.
 A dedicated local account needs a tenant claim, read, write and replicate
 on each approved source and destination and an enabled grant with
 `replicate` set to true. Use `CreateTenantWorker` with the exact table
-map to create a fresh account or enroll an authorized existing worker
-in the plan. No customer or administrator password goes into a plan.
+map to create a fresh account. The method refuses existing accounts and
+grants. If you already have an authorized worker, name it directly in
+the plan. No customer or administrator password goes into a plan.
 
 The intent and queue markers commit together. The runtime schedules
 bounded pages, resumes interrupted work and removes the marker for
@@ -1286,8 +1291,10 @@ reissuing the mode with the observed generation.
 An exact catalog pair with a configured principal can start at generation
 zero. Pooled pairs and groups require an initial SDK plan. SQL addresses
 the complete matching enrollment, either one pair or a declared group of
-two to eight pairs. All members must agree on generation, worker, mode
-and membership. Use `observe` to collect measurements without moving, or
+two to eight pairs. A pool with no plan for this tenant is outside the
+enrollment. SQL checks that it stays unassigned during the command.
+All members must agree on generation, worker, mode and membership.
+Use `observe` to collect measurements without moving, or
 `automatic` for pressure-driven ownership. On a single pair with a shared
 owner use `text`, `vector` or `indexes` for the corresponding secondaries
 or `retire` to remove an inactive copy. A dedicated owner in a pool can

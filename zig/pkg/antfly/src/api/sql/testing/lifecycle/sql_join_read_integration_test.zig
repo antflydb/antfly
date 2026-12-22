@@ -1260,8 +1260,27 @@ const DocumentsCampaign = struct {
             \\{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"campaign","statement":"UPDATE tenant_docs SET label=upper(label) WHERE label=$1 AND $2::numeric <> '9007199254740993.1200'::numeric","parameters":["visible",9007199254740993.1200]},"tenant_docs"]}
         ;
         try check(&reader, sql, submit, 403, null);
+        if (self.adaptive) {
+            // Submission and execution share the one maintenance slot.
+            const server = if (ctx.data.http_server) |*d| d else return error.MissingDataApi;
+            const busy = try server.tenant_maintenance.acquire(server.owner_alloc, "alpha", 1);
+            defer busy.release();
+            try check(&writer, sql, submit, 429, "tenant capacity unavailable");
+        }
         try check(&writer, sql, submit, 200, "pending");
-        try check(&writer, sql, submit, 409, null);
+        // The worker may already own that slot. Once admitted, a retry
+        // must conflict even if the job has already completed.
+        for (0..80) |_| {
+            var duplicate = try fixture.request(ctx.alloc, writer.transport, writer.reader_headers, writer.base, sql, .POST, submit);
+            defer duplicate.deinit(ctx.alloc);
+            if (self.adaptive and duplicate.status == 429) {
+                try std.testing.expect(std.mem.indexOf(u8, duplicate.body, "tenant capacity unavailable") != null);
+                try ctx.io.sleep(.fromMilliseconds(30), .awake);
+                continue;
+            }
+            try std.testing.expectEqual(@as(u16, 409), duplicate.status);
+            break;
+        } else return error.TenantJobAdmissionTimedOut;
         const status =
             \\{"statement":"TENANT JOB STATUS $1 ON $2","parameters":[{"id":"campaign"},"tenant_docs"]}
         ;
@@ -1617,6 +1636,49 @@ const TenantRelationalCampaign = struct {
         try std.testing.expectEqual(0, parsed.value.rows.len);
     }
 };
+
+test "mounted SQL original joins tenant scratch shares admission and releases its pages" {
+    const Access = @import("../../execution/tenant_documents.zig").Access;
+    var budget: local.sql_memory_budget = .{ .backing = std.testing.allocator, .limit = 64 << 10 };
+    var region = std.heap.ArenaAllocator.init(budget.allocator());
+    defer region.deinit();
+    var access: Access = undefined;
+    access.a = region.allocator();
+    _ = try access.a.alloc(u8, 4096);
+    const backing = access.scratchAllocator();
+    const remaining = local.sql_memory_budget.headroom(backing).?;
+    try std.testing.expect(remaining < budget.limit);
+    {
+        var scratch = std.heap.ArenaAllocator.init(backing);
+        defer scratch.deinit();
+        _ = try scratch.allocator().alloc(u8, 8192);
+        try std.testing.expect(local.sql_memory_budget.headroom(backing).? < remaining);
+        try std.testing.expectError(error.OutOfMemory, scratch.allocator().alloc(u8, remaining));
+        try std.testing.expect(budget.allocationFailureIsLocal());
+    }
+    try std.testing.expectEqual(remaining, local.sql_memory_budget.headroom(backing).?);
+}
+
+test "mounted SQL original joins keep early tenant bindings live across later projections" {
+    const http = @import("../../../http_server.zig");
+    const Access = @import("../../execution/tenant_documents.zig").Access;
+    const a = std.testing.allocator;
+    var permission = try @import("../../../../usermgr/mod.zig").Permission.initOwned(a, .table, "second", .read);
+    defer permission.deinit(a);
+    var identity = (try http.cloneCatalogIdentity(a, .{ .username = @constCast("reader"), .permissions = (&permission)[0..1] })).?;
+    defer identity.deinit(a);
+    try http.projectCatalogIdentity(a, &identity, "first", "table:11111111111111111111111111111111");
+    // Workers and index hydration retain copies of the first binding across
+    // this second projection. Both arrays on the owner are replaced here.
+    var first: Access = undefined;
+    first.caller = &identity;
+    const retained = first;
+    const physical = "table:22222222222222222222222222222222";
+    try http.projectCatalogIdentity(a, &identity, "second", physical);
+    try std.testing.expectEqualStrings("second", retained.caller.logicalTableName(physical));
+    try std.testing.expect(try http.tablePermissionCurrentlyAllowed(retained.caller.*, physical, .read));
+    try std.testing.expect(!try http.tablePermissionCurrentlyAllowed(retained.caller.*, physical, .write));
+}
 
 test "mounted SQL original joins tenant relational index scopes both sides and keeps contradictory predicates" {
     var config = try local.common_config.Config.parseFromSlice(std.testing.allocator, "{\"enable_auth\":true}");

@@ -4204,7 +4204,7 @@ const Job = struct {
             const x = try docs.bindAccess(self.alloc, &native_adapter, route, grant.?, tenant, try scope.Range.init(self.alloc, tenant, null), name);
             if ((!x.entry.native_sql_writes and !x.entry.sql_set_writes) or
                 x.filter != null or
-                !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+                !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write)) return error.Forbidden;
             write_state = try tenant_set.State.open(x, &tenant_policies, &native_adapter, route);
             write_state.?.binding = .{ .ptr = &guarded, .check = GuardedCatalog.tenantBinding };
             if (block) |active| {

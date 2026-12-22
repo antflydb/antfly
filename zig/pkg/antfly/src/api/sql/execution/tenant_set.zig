@@ -90,10 +90,9 @@ pub const State = struct {
             if (action != .read) return error.Forbidden;
             if (self.route.attempt) |attempt| try attempt.source(name.table, null);
             const http = @import("../../http_server.zig");
-            if (!try http.tablePermissionCurrentlyAllowed(self.access.caller, name.table, .read)) return error.Forbidden;
+            if (!try http.tablePermissionCurrentlyAllowed(self.access.caller.*, name.table, .read)) return error.Forbidden;
             const a = self.access.a;
             const resolved = try self.adapter.resolveMany(a, &.{.{ .database = "default", .namespace = "public", .table = name.table }}, .read);
-            self.access.caller = self.adapter.identity.* orelse return error.Forbidden;
             if (resolved.len != 1 or resolved[0].storage_mode != .document or resolved[0].read_authority != null or resolved[0].id == self.access.table.id) return error.Forbidden;
             if (self.route.attempt) |attempt| try attempt.source(name.table, resolved[0].id);
             var src = self.access;
@@ -229,7 +228,7 @@ pub const State = struct {
         try authorizeNative(self.adapter, x, self.route.op);
         if (checkpoint != null) try authorizeNative(self.adapter, x, .delete);
         try self.cuts.validate(self.adapter);
-        try x.grant.recheck(try grants.capture(a, x.server, x.caller, x.context));
+        try x.grant.recheck(try grants.capture(a, x.server, x.caller.*, x.context));
         try x.context.ensureActive();
         const writer = x.server.table_writes orelse return error.ReadUnavailable;
         const receipt = try writer.commitTransactionWithCancellation(a, &.{

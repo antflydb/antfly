@@ -92,7 +92,9 @@ pub fn route(path: S, post: bool) ?Route {
 pub const Access = struct {
     a: A,
     server: *Server,
-    caller: http.AuthenticatedIdentity,
+    // All accesses in a statement borrow its identity. Projecting another
+    // table can replace both the permissions and the catalog alias slices.
+    caller: *const http.AuthenticatedIdentity,
     context: Context,
     tenant: S,
     bounds: scope.Range,
@@ -102,6 +104,12 @@ pub const Access = struct {
     grant: grants.Cut,
     filter: ?S,
     owner_pin: ?@import("tenant_routing.zig").Pin = null,
+
+    /// Temporary pages must be reclaimable between reads while sharing
+    /// admission with the request's retained rows and commit buffers.
+    pub fn scratchAllocator(self: *const Access) A {
+        return local.sql_memory_budget.reclaimingAllocator(self.a);
+    }
 
     pub fn rule(self: Access) profile.placement_types.Rule {
         return self.server.tenantProfile().?.placement.forTenant(self.tenant);
@@ -118,7 +126,7 @@ pub const Access = struct {
         options.preserve_json_numbers = true;
         options.row_policy_principal_proof = self.proof;
         options.row_policy_database = "default";
-        const row = (try self.server.lookupVisibleDocument(self.a, self.server.table_reads orelse return error.ReadUnavailable, self.table.physical_name, id, options, .read_index, self.context, self.caller)) orelse return .{ .body = "{\"error\":\"not found\"}", .status = 404 };
+        const row = (try self.server.lookupVisibleDocument(self.a, self.server.table_reads orelse return error.ReadUnavailable, self.table.physical_name, id, options, .read_index, self.context, self.caller.*)) orelse return .{ .body = "{\"error\":\"not found\"}", .status = 404 };
         return .{ .body = row.json, .version = row.version };
     }
 
@@ -182,7 +190,7 @@ pub fn bindAccess(a: A, adapter: *sql.Adapter, req: Route, before: grants.Cut, t
     }
     const proof = try server.rowPolicyReadProof(a, caller, active, table.id, table.physical_name, "default", table.schema_version) orelse return error.Forbidden;
     if (pin != null and (req.sqlWrite() or req.op == .batch) and !try http.tablePermissionCurrentlyAllowed(caller.*, name, .write)) return error.Forbidden;
-    return Access{ .a = a, .server = server, .context = active, .caller = caller.*, .tenant = tenant, .bounds = bounds, .table = table, .entry = entry, .proof = proof, .grant = before, .filter = try http.resolveEffectiveRowFilterJson(a, caller.*, table.physical_name), .owner_pin = pin };
+    return Access{ .a = a, .server = server, .context = active, .caller = caller, .tenant = tenant, .bounds = bounds, .table = table, .entry = entry, .proof = proof, .grant = before, .filter = try http.resolveEffectiveRowFilterJson(a, caller.*, table.physical_name), .owner_pin = pin };
 }
 
 pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, context: Context, req: Route, query: S, body: S) !Response {
@@ -230,7 +238,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     if (held) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);
     var cuts: sql.Adapter.TenantPolicies = .{ .allocator = a };
     var adapter: sql.Adapter = .{ .server = server, .identity = identity, .context = active, .tenant_policies = &cuts };
-    var access = try bindAccess(a, &adapter, req, before, tenant, bounds, name);
+    const access = try bindAccess(a, &adapter, req, before, tenant, bounds, name);
     const table = access.table;
     const start = @import("antfly_platform").time.monotonicNs();
     // Reserve before execution. This independent gate can shed expensive
@@ -279,7 +287,6 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
         work.reads = 1;
         work.read_bytes = response.body.len;
         work.service_us = (@import("antfly_platform").time.monotonicNs() -| start) / std.time.ns_per_us;
-        access.caller = adapter.identity.* orelse return error.Forbidden;
         @import("tenant_controller.zig").record(access, work) catch {};
     };
     if (held) |q| {
@@ -371,7 +378,7 @@ pub fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch 
             .row_policy_database = "default",
             .include_primary_digest = true,
             .preserve_json_numbers = true,
-        }, .read_index, x.context, x.caller)) orelse return null;
+        }, .read_index, x.context, x.caller.*)) orelse return null;
         guard.expected_version = row.version;
         guard.expected_content_digest = row.expected_content_digest orelse return error.Forbidden;
         if (req.op == .delete) {
@@ -415,12 +422,12 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
         return @import("tenant_rekey.zig").advance(x, cuts, adapter, attempt);
     }
     if (x.entry.native_sql_writes and req.sqlWrite()) {
-        if (x.filter != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+        if (x.filter != null or !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write)) return error.Forbidden;
         var route_sql = req;
         route_sql.program = req.program orelse req.point_program orelse return error.Forbidden;
         return @import("tenant_set.zig").execute(x, cuts, adapter, route_sql);
     }
-    if (!x.entry.document_writes or x.filter != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+    if (!x.entry.document_writes or x.filter != null or !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write)) return error.Forbidden;
     if (req.attempt) |attempt| try attempt.check(x);
     switch (req.op) {
         .transaction => return @import("tenant_transaction.zig").execute(x, cuts, adapter, req.table, body),
@@ -491,7 +498,7 @@ pub const Control = struct {
         try self.writes.append(a, .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, value, .{}) });
     }
     pub fn commit(self: Control, x: Access, stream: Stream) !void {
-        try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
+        try x.grant.recheck(try grants.capture(x.a, x.server, x.caller.*, x.context));
         return self.commitControl(x.a, x.server, x.context, stream.name);
     }
     pub fn commitControl(self: Control, a: A, server: *Server, context: Context, name: S) !void {
@@ -518,7 +525,7 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
     const target = try prepareParticipant(x, cuts, req, data, guards, stream, prepared, tx);
     const n = data.inserts.object.count();
     try cuts.validate(adapter);
-    try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
+    try x.grant.recheck(try grants.capture(x.a, x.server, x.caller.*, x.context));
     try x.context.ensureActive();
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     const result = try writer.commitTransactionWithCancellation(x.a, &.{
@@ -627,7 +634,7 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
     const ack = poll.ack orelse return pos;
     try ack.validate(stamp.*.?, pos, stream.state.sequence);
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
-    try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
+    try x.grant.recheck(try grants.capture(x.a, x.server, x.caller.*, x.context));
     const result = try writer.commitTransactionWithCancellation(x.a, &.{.{
         .table_name = stream.name,
         .writes = &.{.{ .key = key, .value = try std.json.Stringify.valueAlloc(x.a, .{ .cursor = ack.through }, .{}) }},

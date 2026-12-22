@@ -42,7 +42,7 @@ const Participant = struct {
 fn authorize(x: docs.Access, name: S) !void {
     if (!x.entry.sql_transactions or !x.grant.sql_transactions or x.caller.gateway_policy != null or x.filter != null or
         x.table.storage_mode != .document or x.table.read_authority != null or x.table.has_triggers or x.table.has_incoming_foreign_keys or
-        !try http.tablePermissionCurrentlyAllowed(x.caller, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write))
+        !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write))
         return error.Forbidden;
 }
 
@@ -63,7 +63,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const plans = try a.alloc(dml.Plan, input.statements.len);
     var parts: std.StringArrayHashMapUnmanaged(Participant) = .empty;
     // Retain only the bound plan, never thousands of compiler arenas.
-    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
     defer scratch.deinit();
     for (input.statements, plans, 0..) |statement, *plan, i| {
         try x.context.ensureActive();
@@ -86,7 +86,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     // Resolve all targets in one catalog cut before reading any primaries.
     const targets = try a.alloc(local.system_catalog_domain.Target, parts.count());
     for (parts.keys(), targets) |name, *target| {
-        if (!try http.tablePermissionCurrentlyAllowed(x.caller, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+        if (!try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller.*, name, .write)) return error.Forbidden;
         target.* = .{ .database = "default", .namespace = "public", .table = name };
     }
     const tables = try adapter.resolveMany(a, targets, .read);
@@ -98,7 +98,6 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         if ((try seen_ids.getOrPut(a, table.id)).found_existing) return error.Forbidden;
         try adapter.verify(a, table);
         part.x.table = table;
-        part.x.caller = caller;
         part.x.entry = try x.server.tenantProfile().?.lookup(table.id);
         part.x.filter = try http.resolveEffectiveRowFilterJson(a, caller, table.physical_name);
         try authorize(part.x, part.name);
