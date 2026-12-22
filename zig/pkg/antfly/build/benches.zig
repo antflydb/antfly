@@ -264,6 +264,11 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .target = target,
         .optimize = optimize,
     });
+    lsm_write_bench_root_mod.addOptions("build_options", makeRootBuildOptions(b, false, false, true, false, false));
+    lsm_write_bench_root_mod.link_libc = true;
+    antfly_imports.configureRuntimeContracts(lsm_write_bench_root_mod);
+    antfly_imports.storage_boundary.configureSources(lsm_write_bench_root_mod, false, false);
+    @import("../../../build_support/embedded/source_owner.zig").registerStorageIndependent(lsm_write_bench_root_mod);
     lsm_write_bench_root_mod.addImport("bloom", bloom_mod);
     lsm_write_bench_root_mod.addImport("antfly_platform", platform_mod);
     lsm_write_bench_root_mod.addImport("antfly_hash", hash_mod);

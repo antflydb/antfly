@@ -409,8 +409,14 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         const io = self.ioContext();
         self.beginShutdown();
 
+        // An in-flight dispatch can still scan every worker to compute the
+        // journal watermark. Keep the entire roster alive until all callbacks
+        // have returned, and never hold the runtime mutex while joining.
         for (self.workers.items) |worker| {
             if (worker.future) |*future| _ = future.await(io);
+            worker.future = null;
+        }
+        for (self.workers.items) |worker| {
             _ = closeWorkerCatchUpState(self, worker, null, true) catch |err| {
                 std.log.warn("derived worker final catch-up close failed worker={s}: {s}", .{ worker.name, @errorName(err) });
             };
@@ -420,6 +426,8 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
                     break :failed false;
                 };
             }
+        }
+        for (self.workers.items) |worker| {
             self.alloc.free(worker.name);
             self.alloc.destroy(worker);
         }
@@ -1875,6 +1883,41 @@ fn stopAndJoinWorker(runtime: *DerivedRuntime, worker: *Worker, io: Io) void {
     runtime.signalWorkers(io);
     runtime.mutex.unlock(io);
     if (worker.future) |*future| _ = future.await(io);
+}
+
+test "derived shutdown joins all workers before final persistence" {
+    const Probe = struct {
+        peer: *Worker = undefined,
+        peer_joined: bool = false,
+
+        fn apply(_: *anyopaque, _: derived_types.DerivedBatch, _: index_manager_mod.ManagedIndexRef, _: CatchUpSessionToken) !bool {
+            unreachable;
+        }
+
+        fn truncate(_: *anyopaque, _: u64) !void {
+            unreachable;
+        }
+
+        fn persist(raw: *anyopaque, _: []const u8, _: u64, force: bool) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (force) self.peer_joined = self.peer.future == null;
+            return true;
+        }
+    };
+    var probe = Probe{};
+    {
+        var runtime = try DerivedRuntime.init(std.testing.allocator, undefined, &probe, Probe.apply, Probe.persist, Probe.truncate, null, null, null, null, null);
+        defer runtime.deinit();
+        try runtime.addWorker("text", .{ .name = "text", .kind = .full_text }, 0);
+        try runtime.addWorker("peer", .{ .name = "peer", .kind = .graph }, 0);
+        runtime.beginShutdown();
+        const io = runtime.ioContext();
+        runtime.mutex.lockUncancelable(io);
+        defer runtime.mutex.unlock(io);
+        probe.peer = runtime.workers.items[1];
+        runtime.workers.items[0].applied_sequence = 1;
+    }
+    try std.testing.expect(probe.peer_joined);
 }
 
 const TestThreadedRuntimeCapture = struct {

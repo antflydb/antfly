@@ -117,7 +117,10 @@ pub const Parser = struct {
                 const header = try Header.decode(&self.header);
                 self.payload = try self.a.alloc(u8, @as(usize, header.metadata_len) + header.body_len);
             }
-            const payload = self.payload.?;
+            // A previous feed consumed the header but failed to decode it or
+            // allocate its payload. We cannot tell how much input the caller
+            // discarded on error, so reject further bytes on this stream.
+            const payload = self.payload orelse return error.InvalidDocumentCheckpoint;
             const count = @min(payload.len - self.used, bytes.len);
             @memcpy(payload[self.used..][0..count], bytes[0..count]);
             self.used += count;
@@ -438,6 +441,30 @@ test "document duplex framing preserves raw payloads across arbitrary fragmentat
     try std.testing.expectError(error.InvalidDocumentCheckpoint, Header.decode(&corrupt));
     corrupt[4] = 2;
     try std.testing.expectError(error.InvalidDocumentCheckpoint, Header.decode(&corrupt));
+}
+
+test "document duplex parser rejects further input after payload allocation or header failure" {
+    const Capture = struct {
+        fn unexpected(_: void, _: Frame) !void {
+            return error.UnexpectedFrame;
+        }
+    };
+    const header = try (Header{ .kind = .rpc, .body_len = 1 }).encode();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var parser = Parser{ .a = failing.allocator() };
+    defer parser.deinit();
+    try parser.feed(header[0..31], {}, Capture.unexpected);
+    try std.testing.expectError(error.OutOfMemory, parser.feed(header[31..], {}, Capture.unexpected));
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, parser.feed("x", {}, Capture.unexpected));
+    try std.testing.expect(!parser.complete());
+
+    var invalid = Parser{ .a = std.testing.allocator };
+    defer invalid.deinit();
+    var corrupt = header;
+    corrupt[0] = 0;
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, invalid.feed(&corrupt, {}, Capture.unexpected));
+    try std.testing.expectError(error.InvalidDocumentCheckpoint, invalid.feed(&header, {}, Capture.unexpected));
+    try std.testing.expect(!invalid.complete());
 }
 
 test "document duplex remote persistence calls retain independent response ownership and drain on close" {
