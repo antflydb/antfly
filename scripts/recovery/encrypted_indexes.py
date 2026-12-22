@@ -24,21 +24,26 @@ from functools import partial
 
 @dataclass(frozen=True)
 class GraphEdge:
-    """One live edge and all its former destinations, which remain readable."""
+    """Probe a redirected or cleared edge while former destinations remain readable."""
 
     source: str
-    target: str
+    target: str | None
     previous: tuple[str, ...] = ()
 
     def documents(self):
+        if self.target is None:
+            raise ValueError("a cleared edge cannot supply a destination document")
         return {
             self.source: {"_edges": {"links": {"cites": [{"target": self.target}]}}},
             self.target: {"title": "destination"},
         }
 
     def probes(self):
-        yield "forward", "out", self.source, [self.target]
-        yield "reverse", "in", self.target, [self.source]
+        if self.target is None:
+            yield "forward", "out", self.source, []
+        else:
+            yield "forward", "out", self.source, [self.target]
+            yield "reverse", "in", self.target, [self.source]
         for i, old in enumerate(self.previous):
             yield f"previous{i}", "in", old, []
 

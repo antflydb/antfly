@@ -4419,10 +4419,11 @@ def _check_graph_edge(session, cluster, apis, table, edge, *, edge_type="cites")
         return False
 
     for api in apis:
-        assert wait_until(lambda: visible(api), timeout_s=45), (
-            last,
-            cluster.debug_logs(),
-        )
+        if not wait_until(lambda: visible(api), timeout_s=45):
+            pytest.fail(
+                f"Graph {edge_type} did not converge on {cluster.backend} at {api}: {last!r}\n"
+                f"{cluster.debug_logs()}"
+            )
 
 
 def _exercise_graph_split_routes(cluster):
@@ -4435,36 +4436,54 @@ def _exercise_graph_split_routes(cluster):
             timeout_s=90,
         )
         assert topology is not None, cluster.debug_logs()
+        source = "0:" + secrets.token_hex(24)
+        target = "z:" + secrets.token_hex(24)
+        redirected = "0:" + secrets.token_hex(24)
+        seed_row = {"body": secrets.token_hex(32)}
         seed = _batch_cluster_docs_when_writable(
             cluster,
             session,
             table,
-            inserts={f"{p}:seed": {"body": secrets.token_hex(32)} for p in "0z"},
+            inserts={
+                "0:seed": {**seed_row, "parent_id": [target, target]},
+                "z:seed": {"body": secrets.token_hex(32)},
+            },
             sync_level="full_index",
         )
         assert seed is not None and seed["inserted"] == 2
-        _create_graph_index(session, cluster.data_api_urls[0], table)
-        source = "0:" + secrets.token_hex(24)
-        target = "z:" + secrets.token_hex(24)
-        redirected = "0:" + secrets.token_hex(24)
+        _create_graph_index(session, cluster.data_api_urls[0], table, with_field=True)
         for edge in (
             GraphEdge(source, target),
             GraphEdge(source, redirected, (target,)),
         ):
+            docs = edge.documents()
+            if edge.previous:
+                # Clear the backfilled field with no replacement artifact.
+                # The old destination still exists on the other shard.
+                docs["0:seed"] = seed_row
             response = _batch_cluster_docs_when_writable(
                 cluster,
                 session,
                 table,
-                inserts=edge.documents(),
+                inserts=docs,
                 sync_level="full_index",
             )
-            assert response is not None and response["inserted"] == 2
+            assert response is not None and response["inserted"] == len(docs)
             _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
+            _check_graph_edge(
+                session,
+                cluster,
+                cluster.data_api_urls,
+                table,
+                GraphEdge("0:seed", None if edge.previous else target, edge.previous),
+                edge_type="parent",
+            )
         # The two destinations must actually occupy different groups.
         _assert_group_local_rows(
             cluster,
             topology,
-            {key: {"title": "destination"} for key in (target, redirected)},
+            {key: {"title": "destination"} for key in (target, redirected)}
+            | {"0:seed": seed_row},
         )
 
 
@@ -5793,11 +5812,18 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
 
             initial = documents("seed")
             fresh = documents("new")
-            _insert_docs(cluster, table, initial)
-            # Exercise backfill before transferring the live graph generation.
+            # Transfer both row-derived and explicit adjacency to the new voter.
             graph = shards == 1
             if graph:
-                _create_graph_index(requests, cluster.live_data_api_urls[0], table)
+                source, destination, redirect = (
+                    secrets.token_hex(24) for _ in range(3)
+                )
+                initial["0:seed"]["parent_id"] = destination
+            _insert_docs(cluster, table, initial)
+            if graph:
+                _create_graph_index(
+                    requests, cluster.live_data_api_urls[0], table, with_field=True
+                )
 
             def roster():
                 snapshots = _all_metadata_snapshots(cluster)
@@ -5846,20 +5872,21 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
             # Keep edges in the same group. Cross-shard traversal has a
             # separate routing contract from replacement of a single voter.
             if graph:
-                source, destination, redirect = (
-                    secrets.token_hex(24) for _ in range(3)
-                )
-
                 original_edge = GraphEdge(source, destination)
                 moved_edge = GraphEdge(source, redirect, (destination,))
 
                 def check_edge(voters, edge):
+                    apis = [
+                        cluster.data_api_url_for_node(nodes[node]) for node in voters
+                    ]
+                    _check_graph_edge(requests, cluster, apis, table, edge)
                     _check_graph_edge(
                         requests,
                         cluster,
-                        [cluster.data_api_url_for_node(nodes[node]) for node in voters],
+                        apis,
                         table,
-                        edge,
+                        GraphEdge("0:seed", edge.target, edge.previous),
+                        edge_type="parent",
                     )
                     check_local(
                         voters,
@@ -5873,15 +5900,41 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                     # A write acknowledgment alone does not establish the
                     # pre-replacement index cut, especially during repair.
                     api = cluster.data_api_url_for_node(nodes[min(voters)])
+                    docs = edge.documents()
+                    if edge.previous:
+                        initial["0:seed"]["parent_id"] = edge.target
+                        docs["0:seed"] = initial["0:seed"]
                     response = requests.post(
                         f"{api}/tables/{table}/batch",
-                        json={"inserts": edge.documents(), "sync_level": "full_index"},
+                        json={"inserts": docs, "sync_level": "full_index"},
                         timeout=35,
                     )
-                    assert _check_response(response)["inserted"] == 2
+                    assert _check_response(response)["inserted"] == len(docs)
 
                 write_edge(before, original_edge)
                 check_edge(before, original_edge)
+
+                # The explicit source contains only _edges. It contributes
+                # a graph node, while only the seed and destination are rows.
+                # Wait for this distinction to reach placement before drain.
+                observed_counts = {}
+
+                def primary_counts_ready():
+                    nonlocal observed_counts
+                    snap = cluster.metadata_snapshot()
+                    observed_counts = {
+                        store["store_id"]: report["doc_count"]
+                        for store in snap["stores"]
+                        for report in store.get("group_statuses", ())
+                        if report["group_id"] in groups and store["store_id"] in before
+                    }
+                    return observed_counts == dict.fromkeys(before, 2)
+
+                if not wait_until(primary_counts_ready, timeout_s=30):
+                    pytest.fail(
+                        f"Expected two primary rows on each voter, observed {observed_counts!r}\n"
+                        f"{cluster.debug_logs()}"
+                    )
 
             check_local(before, initial)
             if outage:
@@ -5899,10 +5952,25 @@ def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
                 complete, status = _wait_node_shutdown_phase(
                     cluster, outgoing, "complete", timeout_s=90
                 )
-                assert complete and complete["safe_to_terminate"], (
-                    status,
-                    cluster.debug_logs(),
-                )
+                if not complete or not complete["safe_to_terminate"]:
+                    view = cluster.metadata_snapshot()
+                    placements = [
+                        (item["record"]["local_node_id"], item["serving_state"])
+                        for item in view["placement_intents"]
+                        if item["record"]["group_id"] in groups
+                    ]
+                    progress = [
+                        (store["store_id"], report)
+                        for store in view["stores"]
+                        for report in store.get("group_statuses", ())
+                        if report["group_id"] in groups
+                    ]
+                    pytest.fail(
+                        f"Raft drain incomplete for voter {outgoing}: {status!r}\n"
+                        f"expected roster {expected!r}, placements {placements!r}\n"
+                        f"replication progress {progress!r}\n"
+                        f"{cluster.debug_logs()}"
+                    )
                 cluster.stop_data_node(outgoing)
                 cluster.finalize_node_shutdown(outgoing)
 
@@ -11190,6 +11258,7 @@ def test_encrypted_replica_handoff(
             True,
             storage_mode,
             offline,
+            graph_handoff=storage_mode == "document",
             raft_recipient=target_backend == "raft",
             protect_raft_replica=target_backend == "raft",
         )
@@ -11900,6 +11969,7 @@ def _cross_backend_table_recovery(
     storage_mode,
     volume_offline,
     *,
+    graph_handoff=False,
     raft_recipient=False,
     protect_raft_replica=False,
     evolve_index=False,
@@ -11945,9 +12015,67 @@ def _cross_backend_table_recovery(
     ) and not source_encrypted
     shard_count = 3 if encrypted_export else 1
     keys = ("0:first", "8:middle", "z:last") if encrypted_export else ("retained",)
+    if graph_handoff:
+        keys = tuple(f"{prefix}:{secrets.token_hex(24)}" for prefix in "08z")
     documents = {
         key: {"body": "beforemigration" + secrets.token_hex(24)} for key in keys
     }
+    if graph_handoff:
+        assert encrypted_export and storage_mode == "document"
+        field_source, explicit_source, destination = keys
+        documents[field_source]["parent_id"] = destination
+        # Give every range outgoing adjacency so a stopped voter must have
+        # authenticated payloads in both graph directions for every primary.
+        stable_edge = GraphEdge(destination, field_source)
+        graph_markers = _retained_row_markers(dict(enumerate(keys)))
+
+        def audit_graph(cluster, groups):
+            ring = Path(
+                cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+            )
+            for node in cluster.data_node_ids:
+                root = cluster.root / f"data-{node}-replicas"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                for group in groups:
+                    primary, owner = _table_directory_stores(
+                        root, group, identity, cluster.backend
+                    )[0]
+                    verify_graph_files(binary, primary, owner, ring)
+
+        def check_graph(cluster, edge):
+            _check_graph_edge(
+                session, cluster, cluster.data_api_urls, table, stable_edge
+            )
+            for key, kind in ((field_source, "parent"), (explicit_source, "cites")):
+                _check_graph_edge(
+                    session,
+                    cluster,
+                    cluster.data_api_urls,
+                    table,
+                    GraphEdge(key, edge.target, edge.previous),
+                    edge_type=kind,
+                )
+
+        def write_graph(cluster, edge):
+            documents[field_source]["parent_id"] = edge.target
+            inserts = {
+                explicit_source: documents[explicit_source]
+                | edge.documents()[explicit_source],
+            }
+            if edge.previous:
+                inserts[field_source] = documents[field_source]
+            else:
+                inserts[destination] = (
+                    documents[destination] | stable_edge.documents()[destination]
+                )
+            result = _batch_cluster_docs_when_writable(
+                cluster, session, table, inserts=inserts, sync_level="full_index"
+            )
+            assert result is not None and result["inserted"] == len(inserts)
+            check_graph(cluster, edge)
+
+        original_edge = GraphEdge(explicit_source, destination)
+        redirected = GraphEdge(explicit_source, "new", (destination,))
     later_document = {"body": "aftermigration" + secrets.token_hex(24)}
     backup_dir = work / "repository"
     backup_dir.mkdir()
@@ -12024,6 +12152,11 @@ def _cross_backend_table_recovery(
                 )
                 assert source_topology, source.debug_logs()
                 _seed_cluster_docs_when_writable(source, session, table, documents)
+                if graph_handoff:
+                    _create_graph_index(
+                        session, source.data_api_urls[0], table, with_field=True
+                    )
+                    write_graph(source, original_edge)
             if lose_source_volume:
                 _assert_group_local_rows(source, source_topology, documents)
                 if source_backend == "quepaxa":
@@ -12155,6 +12288,9 @@ def _cross_backend_table_recovery(
                             proc.kill()
                     for proc in source.data_procs:
                         proc.wait(timeout=10)
+                    if graph_handoff:
+                        markers.extend(graph_markers)
+                        audit_graph(source, source_topology[1])
                     source_stores = _assert_table_protection(
                         source,
                         source_topology[1],
@@ -12315,6 +12451,9 @@ def _cross_backend_table_recovery(
                 target, session, table, inserts={"new": later_document}
             )
 
+            if graph_handoff:
+                check_graph(target, original_edge)
+                write_graph(target, redirected)
             post_restore_index = None
             if evolve_index:
                 post_restore_index = "after_restore"
@@ -12381,6 +12520,9 @@ def _cross_backend_table_recovery(
                 )
             ]
             markers = values + [base64.b64encode(value) for value in values]
+            if graph_handoff:
+                markers.extend(graph_markers)
+                audit_graph(target, topology[1])
             if target_backend == "quepaxa":
                 # Verify consensus WAL and apply keys as well as the table
                 # stores before trusting the recovered cluster.
@@ -12481,6 +12623,8 @@ def _cross_backend_table_recovery(
                 == topology
             ), target.debug_logs()
 
+            if graph_handoff:
+                check_graph(target, redirected)
             if plaintext_migration or encrypted_handoff:
                 _assert_group_local_rows(
                     target,

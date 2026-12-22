@@ -151,3 +151,26 @@ def test_replacement_graph_rejects_stale_reverse_entries():
         nodes.append({"key": "source"})
         assert not edge.matches(body)
         nodes.clear()
+
+
+def test_cleared_field_requires_empty_forward_and_reverse_probes():
+    edge = encrypted_indexes.GraphEdge("seed", None, ("other-shard",))
+    queries = edge.query(edge_type="parent")["graph_queries"]
+    assert set(queries) == {"forward", "previous0"}
+    for name, direction, key in (
+        ("forward", "out", "seed"),
+        ("previous0", "in", "other-shard"),
+    ):
+        traversal = queries[name]["traverse"]
+        assert traversal["direction"] == direction
+        assert traversal["start"]["keys"] == [key]
+        assert traversal["edge_types"] == ["parent"]
+    results = {name: {"nodes": []} for name in queries}
+    body = {"responses": [{"graph_results": results}]}
+    assert edge.matches(body)
+    for name, key in (("forward", "other-shard"), ("previous0", "seed")):
+        results[name]["nodes"].append({"key": key})
+        assert not edge.matches(body)
+        results[name]["nodes"].clear()
+    with pytest.raises(ValueError):
+        edge.documents()
