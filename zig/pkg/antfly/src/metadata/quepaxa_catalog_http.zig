@@ -1244,6 +1244,7 @@ fn AdapterFor(comptime Group: type) type {
                     .table_topology_protocol_version = Catalog.table_topology_version,
                     .runtime_status_protocol_ready_version = runtime_status_protocol.current_record_version,
                     .runtime_status_graph_relation_drops_supported = true,
+                    .runtime_status_index_capacity_supported = true,
                     .metrics = .{},
                 },
             };

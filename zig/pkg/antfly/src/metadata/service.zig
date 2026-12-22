@@ -14319,6 +14319,7 @@ pub const MetadataHttpService = struct {
             self.denseNativeStorageProtocolActivationVersion();
         snapshot.runtime_status_protocol_ready_version = self.runtimeStatusProtocolReadyVersion();
         snapshot.runtime_status_graph_relation_drops_supported = true;
+        snapshot.runtime_status_index_capacity_supported = true;
         if (snapshot.runtime_status_protocol_activated_version ==
             metadata_runtime_status_protocol.current_record_version)
         {

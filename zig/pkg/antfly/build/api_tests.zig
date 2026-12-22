@@ -1398,6 +1398,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
             "global lists rebuild",
+            "remote group query",
             "requiresCoordinatorFusion gates",
             "graphRetrieverFusionRequest widens",
             "union requests keep the coordinator window",

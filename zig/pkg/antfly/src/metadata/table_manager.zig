@@ -1362,8 +1362,15 @@ pub const RuntimeIndexStatusReport = struct {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
             // Released sparse-report JSON readers reject unknown fields.
-            const is_graph_drops = comptime std.mem.eql(u8, name, "graph_relation_drops");
-            if (!is_graph_drops or self.graph_relation_drops.any()) {
+            const include = if (comptime std.mem.eql(u8, name, "graph_relation_drops"))
+                self.graph_relation_drops.any()
+            else if (comptime std.mem.eql(u8, name, "capacity_blocked"))
+                self.capacity_blocked
+            else if (comptime std.mem.eql(u8, name, "floor_shortfall_bytes"))
+                self.floor_shortfall_bytes != null
+            else
+                true;
+            if (include) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
             }
@@ -1421,6 +1428,34 @@ pub const RuntimeIndexStatusReport = struct {
     /// Missing proof is deliberately false so mixed-version reports fail closed.
     repair_active_generation_serviceable: bool = false,
 };
+
+test "metadata runtime index status projects capacity observations for released peers" {
+    const protocol = @import("runtime_status_protocol.zig");
+    const a = std.testing.allocator;
+    const idle = try std.json.Stringify.valueAlloc(a, RuntimeIndexStatusReport{}, .{});
+    defer a.free(idle);
+    try std.testing.expect(std.mem.indexOf(u8, idle, "capacity_blocked") == null);
+    try std.testing.expect(std.mem.indexOf(u8, idle, "floor_shortfall_bytes") == null);
+
+    for ([_]u64{ 0, 4096 }) |shortfall| {
+        var indexes = [_]RuntimeIndexStatusReport{.{ .capacity_blocked = true, .floor_shortfall_bytes = shortfall }};
+        var statuses = [_]RuntimeGroupStatusReport{.{ .group_id = 7, .indexes = &indexes }};
+        try std.testing.expect(protocol.requiresFramedIndexStatus(&statuses));
+        protocol.projectIndexCapacity(&statuses, true, protocol.framed_index_status_record_version);
+        const wire = try std.json.Stringify.valueAlloc(a, indexes[0], .{});
+        defer a.free(wire);
+        const received = try std.json.parseFromSlice(RuntimeIndexStatusReport, a, wire, .{});
+        defer received.deinit();
+        try std.testing.expect(received.value.capacity_blocked);
+        try std.testing.expectEqual(shortfall, received.value.floor_shortfall_bytes.?);
+        for ([_]bool{ false, true }) |supported| {
+            indexes[0] = received.value;
+            protocol.projectIndexCapacity(&statuses, supported, if (supported) protocol.positional_record_version else protocol.current_record_version);
+            try std.testing.expect(!protocol.requiresFramedIndexStatus(&statuses));
+            try std.testing.expectEqual(@as(?u64, null), indexes[0].floor_shortfall_bytes);
+        }
+    }
+}
 
 /// V15 is one atomic runtime-status profile. Keep profile selection next to the
 /// domain record so transport negotiation and durable encoding cannot evolve

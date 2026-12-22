@@ -28763,6 +28763,11 @@ pub const DataServer = struct {
             snapshot.status.runtime_status_graph_relation_drops_supported,
             snapshot.status.runtime_status_protocol_ready_version,
         );
+        metadata_runtime_status_protocol.projectIndexCapacity(
+            runtime_statuses,
+            snapshot.status.runtime_status_index_capacity_supported,
+            snapshot.status.runtime_status_protocol_ready_version,
+        );
         overlayLiveRuntimeGroupFacts(group_statuses, runtime_statuses);
         try self.annotateLocalPlacementStatus(
             group_statuses,
