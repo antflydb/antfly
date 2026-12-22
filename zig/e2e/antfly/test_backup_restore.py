@@ -6320,7 +6320,9 @@ def _audit_snapshot_keys(
     required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
     assert required == {refs[path] for path in old_paths}
 
-    _check_snapshot_fleet(inventory, roots, report, scope, "test", expected)
+    _check_voter_fleet(
+        inventory, roots, report, ["test"], expected, transfer_scope=scope
+    )
 
     # Audit the WAL and snapshot frames independently after rewrapping.
     algorithms = ("aes256-gcm",)
@@ -6398,15 +6400,19 @@ def _audit_snapshot_keys(
         report = audit(copies, expected, key_id)
         required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
         assert required == dependencies
-        _check_snapshot_fleet(inventory, roots, report, scope, key_id, expected)
+        _check_voter_fleet(
+            inventory, roots, report, [key_id], expected, transfer_scope=scope
+        )
 
 
-def _check_snapshot_fleet(inventory, roots, report, scope, retiring, expected):
+def _check_voter_fleet(
+    inventory, roots, report, retiring, expected, *, transfer_scope=None
+):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
-    audit_file = inventory.parent / "snapshot-audit.json"
+    audit_file = inventory.parent / f"{inventory.stem}-audit.json"
     audit_file.write_text(json.dumps(report))
-    plan = inventory.parent / "snapshot-plan.json"
+    plan = inventory.parent / f"{inventory.stem}-plan.json"
     plan.write_text(
         json.dumps(
             {
@@ -6415,13 +6421,17 @@ def _check_snapshot_fleet(inventory, roots, report, scope, retiring, expected):
                 "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
                 ),
-                "fleet_retiring_keys": [retiring],
+                "fleet_retiring_keys": retiring,
                 "scopes": [
                     {
                         "id": "voter",
                         "audit": "retained-backup-keys",
                         "key_dependency_version": 1,
-                        "raft_snapshot_transfer_scopes": [scope],
+                        **(
+                            {"raft_snapshot_transfer_scopes": [transfer_scope]}
+                            if transfer_scope
+                            else {}
+                        ),
                         "scope": {
                             "repository_roots": [],
                             "directory_envelope_roots": list(map(str, roots)),
@@ -6431,7 +6441,7 @@ def _check_snapshot_fleet(inventory, roots, report, scope, retiring, expected):
                             inventory.read_bytes()
                         ).hexdigest(),
                         "report": audit_file.name,
-                        "retiring_keys": [retiring],
+                        "retiring_keys": retiring,
                         "retiring_archive_ciphers": [],
                     }
                 ],
@@ -6444,12 +6454,21 @@ def _check_snapshot_fleet(inventory, roots, report, scope, retiring, expected):
             "-B",
             REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
             plan,
+            "--dependency-manifest",
         ],
         check=False,
         capture_output=True,
         timeout=30,
     )
     assert fleet.returncode == expected, (fleet.stderr, fleet.stdout)
+    dependencies = json.loads(fleet.stdout)["dependency_manifest"]
+    assert dependencies["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
+    (scope,) = dependencies["scopes"]
+    assert (
+        scope["inventory_sha256"] == hashlib.sha256(inventory.read_bytes()).hexdigest()
+    )
+    assert scope["report_sha256"] == hashlib.sha256(audit_file.read_bytes()).hexdigest()
+    return dependencies
 
 
 def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
@@ -6694,7 +6713,28 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
         return json.loads(result.stdout)
 
     def check_dependencies():
-        full = audit(1 if pending else 0)
+        expected = 1 if pending else 0
+        full = audit(expected)
+        dependencies = _check_voter_fleet(
+            manifest, [*roots.values(), retained], full, ["WAL", "METADATA"], expected
+        )
+        resources = dependencies["scopes"][0]["resources"]
+        assert len(resources) == len(receipts)
+        # Each catalog envelope occupies one resource even when a copy shares
+        # its owner and store ID with a live voter.
+        indexed = {}
+        for key in dependencies["key_index"]:
+            for use in key["resources"]:
+                assert use["scope_id"] == "voter"
+                assert use["component_indices"] == [0]
+                resource = resources[use["resource_index"]]
+                ref = resource["resource"]["ref"]
+                assert ref not in indexed
+                indexed[ref] = key["key_reference"], resource["sha256"]
+        assert indexed == {
+            row["ref"]: (row["recovery_profile"], row["sha256"])
+            for row in json.loads(manifest.read_bytes())["copies"]
+        }
         assert {
             item["ref"] for item in full["copies"] if item["status"] == "requires_key"
         } == {f"retained-0/node-{issuer}/{role}" for role in pending}

@@ -11357,7 +11357,9 @@ and rewraps the six live envelopes. The local retirement audit requires
 both historical keys and rejects either missing inventory entry. Rewrapping
 the retained WAL clears only the WAL dependency. Rewrapping the retained
 projection clears the remaining dependency. All other retained files must
-match their original hashes.
+match their original hashes. At each stage the fleet verifier must agree
+with the local decision, bind the plan, inventory and audit digests and
+index each of the eight envelopes separately under its observed key.
 
 The first cold quorum uses successor keys and excludes the original
 issuer. It must return only the committed row and accept a replacement
