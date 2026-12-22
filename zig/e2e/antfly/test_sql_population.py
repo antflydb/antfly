@@ -461,8 +461,31 @@ def test_repeatable_read_renews_remote_snapshot(three_by_three_backup_cluster):
         assert current and current["rows"] == [["later"]], cluster.debug_logs()
         # A read-committed query needs no transaction-wide snapshot, but
         # switching isolation after returning its rows must still fail.
-        statement("BEGIN ISOLATION LEVEL READ COMMITTED")
-        assert statement(read)["rows"] == [["later"]]
+        # A leader change can refuse initial snapshot capture. Only this
+        # fresh transaction with one SELECT may restart, after a confirmed
+        # rollback. Never replace the repeatable-read cut tested above.
+        for attempt in range(2):
+            statement("BEGIN ISOLATION LEVEL READ COMMITTED")
+            result = session.post(
+                gateway + "/sql",
+                json={"statement": read, "connection_id": connection},
+                timeout=30,
+            )
+            if attempt == 0 and result.status_code == 409:
+                problem = result.json()
+                if (
+                    problem.get("code") == "40001"
+                    and problem.get("transaction_status") == "failed"
+                    and problem.get("retryable") is True
+                    and problem.get("message", "").startswith(
+                        "The retained read snapshot is no longer available."
+                    )
+                ):
+                    statement("ROLLBACK")
+                    continue
+            assert result.status_code == 200, (result.text, cluster.debug_logs())
+            assert result.json()["rows"] == [["later"]]
+            break
         rejected = session.post(
             gateway + "/sql",
             json={
