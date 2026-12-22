@@ -5092,7 +5092,11 @@ pub const Backend = struct {
     fn drainImmutableForDirectIngest(self: *Backend) !bool {
         // The disk builder can release the lock. Leave the shared maintenance
         // budget untouched, including when another builder owns the FIFO head.
-        while (try self.flushImmutableMemtableWindowWithAdmission(true, false)) {}
+        const start = self.immutable_published;
+        const required = self.activeImmutableMemtableCount();
+        while (self.immutable_published -% start < required) {
+            if (!try self.flushImmutableMemtableWindowWithAdmission(true, false)) return false;
+        }
         return self.activeImmutableMemtableCount() == 0;
     }
 
@@ -6186,23 +6190,32 @@ pub const Backend = struct {
     }
 
     pub fn appendWalForMutable(self: *Backend, state: anytype) !void {
-        try self.appendWalWithPreparation(state, null);
+        _ = try self.appendWalWithPreparation(state, null, false);
+    }
+
+    pub fn tryAppendDirectBulkWal(self: *Backend, state: anytype) !bool {
+        return self.appendWalWithPreparation(state, null, true);
     }
 
     pub fn prepareAndAppendWalForMutable(self: *Backend, state: *const ActiveMemTable) !ActiveMemTable {
         var prepared: ActiveMemTable = .{};
         errdefer prepared.deinit(self.allocator);
-        try self.appendWalWithPreparation(state, &prepared);
+        _ = try self.appendWalWithPreparation(state, &prepared, false);
         return prepared;
     }
 
-    fn appendWalWithPreparation(self: *Backend, state: anytype, prepared: ?*ActiveMemTable) !void {
+    fn appendWalWithPreparation(self: *Backend, state: anytype, prepared: ?*ActiveMemTable, comptime direct_bulk: bool) !bool {
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         const wal_enabled = self.options.wal_enabled and self.root_dir != null and !self.options.backend.read_only and state.entryCount() != 0;
 
-        const encoded_bytes: u64 = @intCast(wal_mod.encodedStateRecordLen(state));
+        const encoded_bytes = if (wal_enabled) wal_mod.encodedStateRecordLen(state) else 0;
         if (wal_enabled) try self.prepareWalAppendForPressureLocked(encoded_bytes);
         if (self.manifest_recovery_required) return error.RecoveryRequired;
+        // Both memory and WAL admission can drop the lock. A writer may
+        // have populated a newer memtable since direct ingest was selected.
+        // Fall back before appending, with the transaction still intact.
+        if (direct_bulk and (self.mutable.entryCount() != 0 or
+            (self.activeImmutableMemtableCount() != 0 and !self.canQueueDirectBulkStateWithPendingImmutable()))) return false;
         // Pressure relief can flush and unlock the backend. Pin/build the
         // successor only after that work, at the final serialized boundary.
         if (comptime @TypeOf(state.*) == ActiveMemTable) {
@@ -6215,7 +6228,7 @@ pub const Backend = struct {
                 }
             }
         } else std.debug.assert(prepared == null);
-        if (!wal_enabled) return;
+        if (!wal_enabled) return true;
         if (self.options.wal_sync_on_commit) try self.syncRootParents();
 
         const start_ns = self.writeStatsNowNs();
@@ -6257,7 +6270,12 @@ pub const Backend = struct {
             self.root_dir.?,
             state,
             self.options.wal_sync_on_commit,
-            .{ .segment_bytes = self.options.wal_segment_bytes, .unrepaired_tail = &self.wal_unrepaired_tail, .proven_unwritten = &proven_unwritten },
+            .{
+                .segment_bytes = self.options.wal_segment_bytes,
+                .admitted_record_bytes = encoded_bytes,
+                .unrepaired_tail = &self.wal_unrepaired_tail,
+                .proven_unwritten = &proven_unwritten,
+            },
             self.writeStatsNowNs(),
         );
         @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_appended");
@@ -6277,6 +6295,7 @@ pub const Backend = struct {
             self.write_stats.wal_sync_records += 1;
             self.write_stats.wal_sync_ns += append_ns;
         }
+        return true;
     }
 
     pub fn replayWalIntoMutable(self: *Backend) !void {
@@ -15928,6 +15947,69 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u64, 0), backend.compaction_stats.compactions);
             try std.testing.expectEqualStrings("A", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings("B", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:b"));
+        }
+
+        test "lsm backend rechecks direct bulk admission after an unlocked WAL checkpoint" {
+            if (builtin.os.tag == .freestanding) return;
+            const Hook = struct {
+                fn write(raw: *anyopaque) !void {
+                    repository_mod.publication_test_hook = null;
+                    const target: *Backend = @ptrCast(@alignCast(raw));
+                    var txn = try target.beginWrite();
+                    errdefer txn.abort();
+                    try txn.put(.{}, "key", "concurrent");
+                    try txn.commit();
+                }
+            };
+            inline for (.{ false, true }) |bound| for ([_]bool{ false, true }) |append| {
+                const alloc = std.testing.allocator;
+                var storage = storage_io.MemoryStorage.init(alloc);
+                defer storage.deinit();
+                var backend = try Backend.open(alloc, "/bulk-admission", .{
+                    .storage = storage.storage(),
+                    .flush_threshold = 1000,
+                    .direct_bulk_ingest_min_bytes = 1,
+                    .immutable_flush_window_bytes = 1024 * 1024,
+                    .wal_segment_bytes = 512,
+                    .wal_hard_limit_bytes = 1024,
+                });
+                defer backend.close();
+                try backend.beginBulkIngestSession();
+                errdefer if (backend.bulkIngestActive()) backend.abortBulkIngestSession();
+                const value: [640]u8 = @splat('v');
+                {
+                    var first = try backend.beginWrite();
+                    errdefer first.abort();
+                    try first.put(.{}, "base", &value);
+                    try first.commit();
+                }
+                // Leave an unpublished SST and its WAL, with no pending
+                // memtables, so both transaction paths select direct ingest.
+                try std.testing.expect(try backend.directIngestMutableIfPossible());
+                try std.testing.expect(backend.manifest_dirty);
+                repository_mod.publication_test_hook = .{ .context = &backend, .run = Hook.write };
+                defer repository_mod.publication_test_hook = null;
+                {
+                    const options: backend_types.BatchOptions = .{ .mode = .bulk_ingest };
+                    var bulk = if (bound) try Backend.BoundWriteTxn.openWithOptions(&backend, .{}, options) else try backend.beginBatchWithOptions(options);
+                    errdefer bulk.abort();
+                    if (bound) {
+                        if (append) try bulk.appendPut("key", &value) else try bulk.put("key", &value);
+                    } else {
+                        if (append) try bulk.appendPut(.{}, "key", &value) else try bulk.put(.{}, "key", &value);
+                    }
+                    try bulk.commit();
+                }
+                try std.testing.expect(repository_mod.publication_test_hook == null);
+                try std.testing.expectEqual(@as(u64, 1), if (append)
+                    backend.write_stats.bulk_append_fallback_backend_pending
+                else
+                    backend.write_stats.direct_bulk_ingest_fallback_backend_mutable);
+                try std.testing.expectEqual(@as(u64, 3), backend.write_stats.wal_append_records);
+                try std.testing.expectEqualStrings(&value, try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+                try backend.finishBulkIngestSessionWithOptions(.{ .flush = true, .compact = false });
+                try std.testing.expectEqualStrings(&value, try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+            };
         }
 
         test "lsm backend bulk fallback behind an active builder appends the WAL once" {
