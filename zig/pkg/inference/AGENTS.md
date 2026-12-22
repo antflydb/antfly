@@ -30,10 +30,11 @@ ports to the ops path and for performance work:
 - Gemma 4, including DiffusionGemma
 - Inkling 2
 
-Each must be at least as fast as `main` and, where llama.cpp or whisper.cpp
-runs the model, at least as fast as that, with matching outputs. Measure
-before other models' work is taken on, and record the figures in the design
-doc.
+Each must be at least as fast as `main` and as the fastest of llama.cpp,
+whisper.cpp, vLLM and PyTorch that runs the model on that hardware, with
+matching outputs. Measure every reference that runs the model and compare
+against the fastest. Do this before other models' work is taken on, and
+record the figures in the design doc.
 
 ## Tier 2 models
 
