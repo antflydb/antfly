@@ -17,6 +17,61 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 
+/// Manifests normally number unit ranges followed by chunk ranges, with
+/// hundreds of payloads sharing each route. Keep the current ID inline and
+/// look up dense inventories by ordinal. Older sparse or reordered inventories
+/// still use the first matching (ID, kind, producer).
+pub const Cursor = struct {
+    const Range = types.DocumentArtifactChildRange;
+    const Entry = struct {
+        id: []const u8,
+        previous: ?*const Range,
+    };
+
+    ranges: []const Range,
+    kind: []const u8,
+    producer: []const u8,
+    dense: bool,
+    index: ?usize = null,
+    buffer: [32]u8 = undefined,
+    len: usize = 0,
+    previous: ?*const Range = null,
+
+    fn format(buffer: *[32]u8, index: usize) []const u8 {
+        return std.fmt.bufPrint(buffer, "range:{d:0>6}", .{index}) catch unreachable;
+    }
+
+    pub fn init(ranges: []const Range, kind: []const u8, producer: []const u8) Cursor {
+        var buffer: [32]u8 = undefined;
+        const dense = for (ranges, 0..) |range, i| {
+            if (!std.mem.eql(u8, range.range_id, format(&buffer, i))) break false;
+        } else true;
+        return .{ .ranges = ranges, .kind = kind, .producer = producer, .dense = dense };
+    }
+
+    /// Returned IDs are borrowed until the next change of ordinal.
+    pub fn at(self: *Cursor, index: usize) Entry {
+        if (self.index != index) {
+            self.index = index;
+            const id = format(&self.buffer, index);
+            self.len = id.len;
+            const candidates = if (!self.dense) self.ranges else if (index < self.ranges.len) self.ranges[index..][0..1] else &.{};
+            self.previous = for (candidates) |*candidate| {
+                if ((self.dense or std.mem.eql(u8, candidate.range_id, id)) and
+                    std.mem.eql(u8, candidate.range_kind, self.kind) and
+                    std.mem.eql(u8, candidate.artifact_name, self.producer)) break candidate;
+            } else null;
+        }
+        return .{ .id = self.buffer[0..self.len], .previous = self.previous };
+    }
+
+    pub fn route(self: *Cursor, index: usize) @import("enrichment/document_unit_payload.zig").Route {
+        const entry = self.at(index);
+        const range = entry.previous orelse return .{ .range_id = entry.id };
+        return .{ .range_id = entry.id, .route_status = range.route_status orelse "local_committed", .owner_group_id = range.owner_group_id orelse 0 };
+    }
+};
+
 pub fn jsonObjectStringDup(alloc: Allocator, object: std.json.ObjectMap, field_name: []const u8) ![]u8 {
     const value = object.get(field_name) orelse return "";
     if (value != .string) return "";

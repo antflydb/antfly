@@ -1703,35 +1703,36 @@ pub fn mediaWindowParent(key: []const u8) []const u8 {
 }
 
 pub fn documentUnitChunkArtifactKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit_id: []const u8, chunk_id: u32) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-
-    try appendDocumentPrefix(&list, alloc, doc_key);
-    try list.append(alloc, artifact_kind);
-    try appendEncodedComponent(&list, alloc, "chunk");
-    try appendEncodedComponent(&list, alloc, artifact_name);
-    try list.append(alloc, document_unit_record_kind);
-    try appendEncodedComponent(&list, alloc, unit_id);
-
-    const be = std.mem.nativeToBig(u32, chunk_id);
-    try list.append(alloc, chunk_record_kind);
-    try list.appendSlice(alloc, std.mem.asBytes(&be));
-
-    return try list.toOwnedSlice(alloc);
+    return documentUnitKeyAlloc(alloc, doc_key, artifact_name, unit_id, chunk_id);
 }
 
 pub fn documentUnitArtifactKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit_id: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
+    return documentUnitKeyAlloc(alloc, doc_key, artifact_name, unit_id, null);
+}
 
-    try appendDocumentPrefix(&list, alloc, doc_key);
-    try list.append(alloc, artifact_kind);
-    try appendEncodedComponent(&list, alloc, "asset");
-    try appendEncodedComponent(&list, alloc, artifact_name);
-    try list.append(alloc, document_unit_record_kind);
-    try appendEncodedComponent(&list, alloc, unit_id);
+pub fn documentUnitIdOffset(doc_key: []const u8, kind: []const u8, artifact_name: []const u8) usize {
+    return 1 + encodedComponentLen(doc_key) + 1 + encodedComponentLen(kind) + encodedComponentLen(artifact_name) + 1;
+}
 
-    return try list.toOwnedSlice(alloc);
+fn documentUnitKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit_id: []const u8, chunk_id: ?u32) ![]u8 {
+    const kind = if (chunk_id == null) "asset" else "chunk";
+    const len = documentUnitIdOffset(doc_key, kind, artifact_name) + encodedComponentLen(unit_id);
+    const key = try alloc.alloc(u8, if (chunk_id != null) len + 5 else len);
+    key[0] = user_namespace;
+    var offset = 1 + encodeComponent(key[1..], doc_key);
+    key[offset] = artifact_kind;
+    offset += 1;
+    offset += encodeComponent(key[offset..], kind);
+    offset += encodeComponent(key[offset..], artifact_name);
+    key[offset] = document_unit_record_kind;
+    offset += 1;
+    offset += encodeComponent(key[offset..], unit_id);
+    std.debug.assert(offset == len);
+    if (chunk_id) |id| {
+        key[offset] = chunk_record_kind;
+        std.mem.writeInt(u32, key[offset + 1 ..][0..4], id, .big);
+    }
+    return key;
 }
 
 pub fn embeddingArtifactKeyForDocumentAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) ![]u8 {
