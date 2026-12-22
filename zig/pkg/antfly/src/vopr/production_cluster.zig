@@ -433,6 +433,8 @@ pub const Fixture = struct {
     write_outcome_unknowns: [3]u64 = .{ 0, 0, 0 },
     request_lifecycle_counts: [std.meta.fieldNames(data_runtime.DataRequestLifecyclePhase).len]u64 =
         @splat(0),
+    row_failure_phase: ?data_runtime.DataRequestLifecyclePhase = null,
+    row_failures: usize = 0,
     last_request_lifecycle_group: u64 = 0,
     last_request_lifecycle_index: u64 = 0,
     last_request_lifecycle_phase: data_runtime.DataRequestLifecyclePhase = .routing_started,
@@ -1893,6 +1895,10 @@ pub const Fixture = struct {
         self.last_request_lifecycle_group = event.group_id;
         self.last_request_lifecycle_index = event.log_index;
         self.last_request_lifecycle_phase = event.phase;
+        if (self.row_failure_phase == event.phase and std.mem.eql(u8, event.table_name, "docs")) {
+            self.row_failures += 1;
+            return error.LeaderUnavailable;
+        }
         if (event.phase == .query_result_assembled and
             std.mem.eql(u8, event.operation_id, "public.global.multi_query"))
         {
@@ -4906,15 +4912,49 @@ pub const Fixture = struct {
             std.mem.indexOf(u8, body, "doc:k") == null;
     }
 
+    // Inject the same failure on either side of the real Raft proposal.
+    // Every pre-dispatch attempt must fail. Once accepted, the gateway must
+    // report uncertainty without submitting a second time.
+    fn checkRowDispatch(self: *Fixture, phase: data_runtime.DataRequestLifecyclePhase) !void {
+        const proposals = &self.request_lifecycle_counts[@backingInt(data_runtime.DataRequestLifecyclePhase.proposal_accepted)];
+        const before = proposals.*;
+        self.row_failures = 0;
+        self.row_failure_phase = phase;
+        defer self.row_failure_phase = null;
+        const probe =
+            \\{"inserts":{"pressure:dispatch":{"title":"dispatch","body":"accepted-before-interruption"}},"sync_level":"write"}
+        ;
+        var reply = try self.client.fetchBatchResponse(self.data_api_uris[0], "docs", probe);
+        defer reply.deinit(self.alloc);
+        self.row_failure_phase = null;
+        if (self.row_failures == 0) return error.RowDispatchFaultNotReached;
+        if (phase == .routing_started) {
+            if (proposals.* != before or reply.status != 503) return error.UnsafeRowAdmissionRefusal;
+            const rejection = try std.json.parseFromSlice(struct { status: []const u8, code: []const u8, retryable: bool }, self.alloc, reply.body, .{ .ignore_unknown_fields = true });
+            defer rejection.deinit();
+            if (!rejection.value.retryable or !std.mem.eql(u8, rejection.value.status, "aborted") or !std.mem.eql(u8, rejection.value.code, "transaction_precommit_aborted"))
+                return error.UnsafeRowAdmissionRefusal;
+        } else {
+            if (proposals.* != before + 1 or self.row_failures != 1 or reply.status != 409 or !std.mem.eql(u8, reply.body, "write outcome unknown"))
+                return error.UnsafeRowAdmissionReplay;
+            if (!try self.lookupContains("docs", "pressure:dispatch", "accepted-before-interruption"))
+                return error.AcceptedRowNotRecovered;
+        }
+    }
+
     /// Consume every remaining byte in each real DataServer process envelope,
     /// then drive the ordinary public write path while the metadata-owned
     /// split is durably nonterminal. Pressure may reject before proposal with
-    /// a retryable 503 or cross the proposal boundary and return an explicit
+    /// a capacity refusal or cross the proposal boundary and return an explicit
     /// 409 outcome-unknown. The latter is always resolved by a read before the
     /// known-idempotent fixed-ID upsert may be retried. Recovery is not
     /// complete until the value is publicly visible; the caller separately
     /// verifies it again after split publication.
     fn runResourcePressureDuringSplit(self: *Fixture) !void {
+        if (self.fault_mode == .resource_pressure) {
+            try self.checkRowDispatch(.routing_started);
+            try self.checkRowDispatch(.proposal_accepted);
+        }
         try self.saturateNodeMemory();
         defer self.releaseNodeMemory();
         self.resource_pressure_observed = self.allNodeMemorySaturated();
@@ -4934,15 +4974,21 @@ pub const Fixture = struct {
         self.resource_denial_body_digest = std.hash.Wyhash.hash(0, denied.body);
         self.resource_proposals_after = self.request_lifecycle_counts[proposal_phase];
         const body = std.mem.trim(u8, denied.body, " \t\r\n");
-        self.resource_preproposal_denial = denied.status == 503 and
-            std.mem.eql(u8, body, "write unavailable") and
+        const backpressure =
+            \\{"code":"table_backpressured","message":"write capacity is temporarily exhausted","retryable":true,"retry_after_ms":1000}
+        ;
+        self.resource_preproposal_denial =
+            ((denied.status == 429 and std.mem.eql(u8, body, backpressure)) or
+                (denied.status == 503 and std.mem.eql(u8, body, "write unavailable"))) and
             self.resource_proposals_after == self.resource_proposals_before;
         self.resource_outcome_unknown = denied.status == 409 and
             std.mem.eql(u8, body, "write outcome unknown") and
             self.resource_proposals_after > self.resource_proposals_before;
         self.resource_denial_sound = self.resource_preproposal_denial or self.resource_outcome_unknown;
-        if (!self.resource_denial_sound)
+        if (!self.resource_denial_sound) {
+            std.log.err("resource probe status={} body={s}", .{ denied.status, body });
             return error.ProductionDataResourcePressureDidNotFailSafe;
+        }
 
         self.releaseNodeMemory();
         self.resource_read_before_retry = true;

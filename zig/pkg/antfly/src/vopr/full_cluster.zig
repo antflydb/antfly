@@ -2946,7 +2946,7 @@ pub const Scenario = struct {
                 !cluster.?.split_graph_inflight_rejected and cluster.?.split_graph_inflight_ok and
                 cluster.?.resource_pressure_observed and cluster.?.resource_denial_ok and
                 cluster.?.resource_read_before_retry and
-                ((cluster.?.resource_preproposal_denial and cluster.?.resource_denial_status == 503 and
+                ((cluster.?.resource_preproposal_denial and (cluster.?.resource_denial_status == 429 or cluster.?.resource_denial_status == 503) and
                     cluster.?.resource_proposals_after == cluster.?.resource_proposals_before) or
                     (cluster.?.resource_outcome_unknown and cluster.?.resource_denial_status == 409 and
                         cluster.?.resource_proposals_after > cluster.?.resource_proposals_before)) and
@@ -3094,7 +3094,7 @@ pub const Scenario = struct {
                 cluster.?.graph_partial_rejected_sound and
                 cluster.?.resource_pressure_observed and cluster.?.resource_denial_ok and
                 cluster.?.resource_read_before_retry and
-                ((cluster.?.resource_preproposal_denial and cluster.?.resource_denial_status == 503 and
+                ((cluster.?.resource_preproposal_denial and (cluster.?.resource_denial_status == 429 or cluster.?.resource_denial_status == 503) and
                     cluster.?.resource_proposals_after == cluster.?.resource_proposals_before) or
                     (cluster.?.resource_outcome_unknown and cluster.?.resource_denial_status == 409 and
                         cluster.?.resource_proposals_after > cluster.?.resource_proposals_before)) and

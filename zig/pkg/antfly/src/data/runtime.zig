@@ -457,7 +457,43 @@ const IndexOwnerPermission = struct {
     audited_installation: ?@import("antfly_local_sources").storage_db_relational_index_validation.InstallCommand = null,
 };
 
+// Local to one fresh, anonymous row batch. Only an explicit refusal or
+// proven non-delivery can return a forwarded attempt to preparation.
+const RowDispatch = enum {
+    preparing,
+    submitted,
+
+    fn ordinary(req: antfly.db.types.BatchRequest) bool {
+        // Public HTTP installs this local result sink even for a plain counter.
+        var rows = req;
+        rows.seed_report = null;
+        return rows.hasOnlyOrdinaryDocumentEffects();
+    }
+
+    fn forwardedFailure(self: RowDispatch, err: anyerror) anyerror {
+        // Only a leader refusal before dispatch permits another hop.
+        if (self == .preparing and (err == error.LeaderUnavailable or err == error.GroupLeaderUnavailable)) return err;
+        const classified = self.failure(err);
+        return if (classified == error.PreDispatchDecisionAdmissionUnavailable) error.StorageReadTemporarilyUnavailable else classified;
+    }
+
+    fn failure(self: RowDispatch, err: anyerror) anyerror {
+        const refusal = switch (err) {
+            error.StorageBusy, error.GenerationTransitionActive, error.ReadIndexTimeout => error.PreDispatchDecisionAdmissionUnavailable,
+            else => antfly.public_api.distributed_txn.preDispatchRoutingError(err, .{}),
+        };
+        if (self == .preparing) return refusal;
+        if (err == error.Timeout or err == error.DeadlineExceeded or err == error.Canceled or err == error.Cancelled)
+            return error.RaftBatchWriteOutcomeUnknown;
+        if (refusal == err) return err;
+        if (refusal == error.PreDispatchDecisionAdmissionUnavailable or refusal == error.PreDispatchCatalogGenerationChanged)
+            return error.RaftBatchWriteOutcomeUnknown;
+        return err;
+    }
+};
+
 const DataRaftBatchRoute = struct {
+    row_dispatch: ?*RowDispatch = null,
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
     /// Captured before local background work reads or plans an effect.
@@ -21091,15 +21127,18 @@ pub const DataServer = struct {
     ) !void {
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
-        try self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
+        var dispatch: RowDispatch = .preparing;
+        const fresh_rows = local_work == null and RowDispatch.ordinary(req);
+        self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
             .admission_deadline_ns = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io }),
+            .row_dispatch = if (fresh_rows) &dispatch else null,
             .discovery = .catalog,
             .required_local_work = local_work,
             .allow_remote_forward = local_work == null,
             .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
-        });
+        }) catch |err| return if (fresh_rows) dispatch.failure(err) else err;
     }
 
     fn batchGroupIdentified(
@@ -21769,13 +21808,16 @@ pub const DataServer = struct {
         // A local SQL gateway can originate a lock for a group it does not
         // host. Only the receiver of a forwarded request must avoid blind hops.
         const origin_lock = authority == .transaction and req.sql_lock != null and forwarding.locally_originated;
-        try self.proposeRaftBatchGroupWithLeaderWait(
+        const fresh_rows = write_route_fence != null and RowDispatch.ordinary(req);
+        var dispatch: RowDispatch = .preparing;
+        self.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             group_id,
             table_name,
             req,
             .{
                 .admission_deadline_ns = received_at +| remaining,
+                .row_dispatch = if (fresh_rows) &dispatch else null,
                 .discovery = if (origin_lock) .catalog else .cached,
                 .received_forwarded_request = !origin_lock,
                 .campaign_allowed = forwarding.campaign_allowed,
@@ -21785,7 +21827,12 @@ pub const DataServer = struct {
                 .write_route_fence = write_route_fence,
             },
             leader_wait_ns,
-        );
+        ) catch |err| {
+            if (!fresh_rows) return err;
+            // The internal HTTP route must never emit not-proposed for a
+            // leader or deadline failure after a possible submission.
+            return dispatch.forwardedFailure(err);
+        };
         return {};
     }
 
@@ -23936,6 +23983,8 @@ pub const DataServer = struct {
         }
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
+                // A concurrent mount is outside this Raft dispatch proof.
+                if (route.row_dispatch) |state| state.* = .submitted;
                 if (route.required_local_work != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
                 const source = self.write_source.catalog;
                 var budget = source.budget(null);
@@ -24562,6 +24611,7 @@ pub const DataServer = struct {
                             null;
                         const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
                         defer alloc.free(encoded);
+                        if (route.row_dispatch) |state| state.* = .submitted;
                         const receipt = if (route.write_identity) |identity| identified: {
                             const requests = @import("../replication/request_identity.zig");
                             const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
@@ -24851,6 +24901,7 @@ pub const DataServer = struct {
                                     .target_node_id = target_node_id,
                                     .table_name = table_name,
                                 });
+                                if (route.row_dispatch) |state| state.* = .submitted;
                                 var response = client.fetchGroupBatchForwarded(
                                     base_uri,
                                     group_id,
@@ -24862,8 +24913,13 @@ pub const DataServer = struct {
                                     encoded_route_fence,
                                     if (route.write_identity) |identity| identity.id else null,
                                 ) catch |err| {
+                                    // The forwarding client requires an explicit not-proposed
+                                    // marker before returning an owner admission refusal.
+                                    if (route.row_dispatch != null and err == error.StorageReadTemporarilyUnavailable)
+                                        return error.PreDispatchDecisionAdmissionUnavailable;
                                     switch (classifyDataRaftForwardError(err)) {
                                         .safe_to_retry => {
+                                            if (route.row_dispatch) |state| state.* = .preparing;
                                             failed_known_leader_node_id = target_node_id;
                                             last_placement_target_node_id = target_node_id;
                                             if (self.dataRaftMonotonicNs() >= deadline_ns) {
@@ -25128,7 +25184,7 @@ pub const DataServer = struct {
             .clock = clock,
             .cancellation = if (route.cancellation) |signal| signal.token() else cancellation,
         };
-        const fresh_rows = identity == null and req.hasOnlyOrdinaryDocumentEffects();
+        const fresh_rows = identity == null and RowDispatch.ordinary(req);
         const classify = antfly.public_api.distributed_txn.preDispatchRoutingError;
         var peers = remote.acquireControlReadGeneration(budget) catch |err|
             return if (fresh_rows) classify(err, .{}) else err;
@@ -25253,6 +25309,7 @@ pub const DataServer = struct {
             .target_node_id = target_node_id,
             .table_name = table_name,
         });
+        if (route.row_dispatch) |state| state.* = .submitted;
         var response = client.fetchGroupBatchWithIdentity(
             base_uri,
             group_id,
@@ -25264,8 +25321,13 @@ pub const DataServer = struct {
             encoded_route_fence,
             identity,
         ) catch |err| {
+            // The forwarding client requires an explicit not-proposed
+            // marker before returning an owner admission refusal.
+            if (route.row_dispatch != null and err == error.StorageReadTemporarilyUnavailable)
+                return error.PreDispatchDecisionAdmissionUnavailable;
             switch (classifyDataRaftForwardError(err)) {
                 .safe_to_retry => {
+                    if (route.row_dispatch) |state| state.* = .preparing;
                     if (self.dataRaftMonotonicNs() >= deadline_ns) {
                         self.logRaftBatchForwardTimeout(
                             group_id,
@@ -68696,6 +68758,25 @@ fn consumerTests() type {
         }
 
         test "data raft forwarding distinguishes safe retries from ambiguous outcomes" {
+            var sink: u8 = 0;
+            var rows: antfly.db.types.BatchRequest = .{ .deletes = &.{"row"}, .seed_report = .{ .ptr = &sink, .report = struct {
+                fn report(_: *anyopaque, _: []const u8) void {}
+            }.report } };
+            try std.testing.expect(RowDispatch.ordinary(rows));
+            rows.activate_range_tracking = true;
+            try std.testing.expect(!RowDispatch.ordinary(rows));
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.failure(error.DeadlineExceeded));
+            try std.testing.expectEqual(error.LeaderUnavailable, RowDispatch.preparing.forwardedFailure(error.LeaderUnavailable));
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.forwardedFailure(error.LeaderUnavailable));
+            try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, RowDispatch.submitted.forwardedFailure(error.PreDispatchDecisionAdmissionUnavailable));
+            for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.CatalogRoutingUnavailable, error.StorageBusy, error.ReadIndexTimeout, error.StorageReadTemporarilyUnavailable }) |err| {
+                try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, RowDispatch.preparing.failure(err));
+                try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.failure(err));
+            }
+            for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.VersionConflict, error.EnrichmentWorkerFailed }) |err| {
+                try std.testing.expectEqual(err, RowDispatch.preparing.failure(err));
+                try std.testing.expectEqual(err, RowDispatch.submitted.failure(err));
+            }
             try std.testing.expectEqual(.safe_to_retry, DataServer.classifyDataRaftForwardError(error.LeaderUnavailable));
             try std.testing.expectEqual(.safe_to_retry, DataServer.classifyDataRaftForwardError(error.ConnectionRefused));
             try std.testing.expectEqual(.safe_to_retry, DataServer.classifyDataRaftForwardError(error.RaftBatchForwardingUnsupported));

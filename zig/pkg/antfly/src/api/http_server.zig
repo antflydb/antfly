@@ -17753,7 +17753,12 @@ pub const ApiHttpServer = struct {
     ) !?distributed_txn.CommitOutcome {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
-        const signed = self.signRowPolicyMutationParticipants(arena_state.allocator(), tables, catalog_tables, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.sign, err);
+        const signed = self.signRowPolicyMutationParticipants(arena_state.allocator(), tables, catalog_tables, request) catch |err| {
+            const failure = @import("sql/triggers/raw.zig").captureFailure(.sign, err);
+            // No writer has been contacted. An identified retry can still
+            // have a durable outcome from an earlier invocation.
+            return if (request.batch_identity == null) precommitIntegrityPreparationError(failure) else failure;
+        };
         return self.commitPreparedPublicBatch(alloc, source, signed, sync_level, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.commit, err);
     }
 
@@ -19970,7 +19975,10 @@ pub const ApiHttpServer = struct {
                     req.defer_stored_projection = false;
                     continue;
                 },
-                error.IndexGenerationMismatch => {
+                // Ownership handoff can leave the new range visible before
+                // its graph reader opens. Refresh the whole query under the
+                // same generation retry budget, including mixed failures.
+                error.GraphMaintenanceInProgress, error.IndexGenerationMismatch => {
                     // Release the failed query's entire snapshot before one
                     // fresh attempt. Never retry just a reverse-edge probe:
                     // its base scan and cached negative routes share identity.
@@ -39867,6 +39875,7 @@ test "api http index generation retry refreshes once and preserves readiness can
     const FakeReads = struct {
         attempts: usize = 0,
         fail_count: usize = 1,
+        failure: anyerror = error.IndexGenerationMismatch,
         cancel: ?*std.atomic.Value(bool) = null,
         cancel_at: usize = 1,
 
@@ -39883,7 +39892,7 @@ test "api http index generation retry refreshes once and preserves readiness can
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.attempts += 1;
             if (self.cancel) |cancel| if (self.attempts == self.cancel_at) cancel.store(true, .release);
-            if (self.attempts <= self.fail_count) return error.IndexGenerationMismatch;
+            if (self.attempts <= self.fail_count) return self.failure;
             return .{ .json = try alloc.dupe(u8, "{\"responses\":[]}") };
         }
     };
@@ -39894,6 +39903,14 @@ test "api http index generation retry refreshes once and preserves readiness can
     try std.testing.expectEqual(@as(usize, 2), reads.attempts);
 
     reads = .{ .fail_count = 100 };
+    try std.testing.expectError(error.IndexRebuilding, ApiHttpServer.queryWithTransientReadRetry(alloc, null, reads.source(), "docs", .{}, .read_index, .none));
+    try std.testing.expectEqual(@as(usize, 2), reads.attempts);
+
+    reads = .{ .failure = error.GraphMaintenanceInProgress };
+    var refreshed = (try ApiHttpServer.queryWithTransientReadRetry(alloc, null, reads.source(), "docs", .{}, .read_index, .none)).?;
+    defer refreshed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), reads.attempts);
+    reads = .{ .failure = error.GraphMaintenanceInProgress, .fail_count = 100 };
     try std.testing.expectError(error.IndexRebuilding, ApiHttpServer.queryWithTransientReadRetry(alloc, null, reads.source(), "docs", .{}, .read_index, .none));
     try std.testing.expectEqual(@as(usize, 2), reads.attempts);
 
