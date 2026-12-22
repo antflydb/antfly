@@ -5178,6 +5178,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "adaptive HBC benefit retains miss cost through all-hit samples",
         "resource manager apportions reclaim across weighted cache owners",
         "resource manager invokes reclaimers without holding registry mutex",
+        "resource manager grows optional cache reservations",
         "post-ingest trim",
         "foreground admission reclaims cache bytes and retries atomically",
         "classified batch chooses foreground requester when cache slice is first",

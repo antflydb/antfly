@@ -38170,36 +38170,29 @@ pub const IndexManager = struct {
 
         const Pages = resource_manager_mod.ProjectionPageCache.Cache;
         const page_ordinals = 5 * snapshot_ordinal_batch;
-        const Context = struct {
-            cache: *Pages,
-            source: []const u8,
-            base: u64,
-        };
 
         // Dense ordinal values are inline primary metadata. Sharing the
         // decoded bytes requires a proof of the complete pinned backend
         // view. Neither a live ordinal map nor the replay number suffices.
-        fn cacheContext(self: *@This(), rm: *resource_manager_mod.ResourceManager, first: u32, dst: []u8) ?Context {
+        fn cacheContext(self: *@This(), rm: *resource_manager_mod.ResourceManager, ordinals: []const u32, dst: []u8) ?Pages.MappingScan {
             const txn = if (self.txn.read) |*t| t else return null;
             const version = txn.snapshotCacheKey(dst[2..]) orelse return null;
             if (self.index_name.len > dst.len - 2 - version.len) return null;
             std.mem.writeInt(u16, dst[0..2], @intCast(version.len), .little);
             const source = dst[0 .. 2 + version.len + self.index_name.len];
             @memcpy(source[2 + version.len ..], self.index_name);
-            return .{
-                .cache = rm.snapshotOrdinalCache() orelse return null,
-                .source = source,
-                .base = std.hash.Wyhash.hash(first, source),
-            };
+            const cache = rm.snapshotOrdinalCache() orelse return null;
+            return cache.mappingScan(source, ordinals);
         }
 
         fn readAll(self: *@This(), ordinals: []const u32, ids: []u64, allow_ranges: bool, rm: ?*resource_manager_mod.ResourceManager, io: ?std.Io) !void {
             const StorageIo = resource_manager_mod.StorageIo;
             var source: [512]u8 = undefined;
-            const cached = if (allow_ranges and rm != null and ordinals.len >= snapshot_ordinal_batch and snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch]))
-                self.cacheContext(rm.?, ordinals[0], &source)
+            var cached = if (allow_ranges and rm != null and ordinals.len >= snapshot_ordinal_batch and snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch]))
+                self.cacheContext(rm.?, ordinals, &source)
             else
                 null;
+            defer if (cached) |*scan| scan.finish();
             var start: usize = 0;
             while (start < ids.len) {
                 // A single cache page holds up to five complete batches.
@@ -38209,15 +38202,14 @@ pub const IndexManager = struct {
                 const end = start + if (full != 0) full else requested;
                 const pos = start;
                 var admit: ?Pages.Mapping = null;
-                if (cached) |ctx| if (full != 0) {
-                    const key: Pages.Mapping = .{ .hash = ctx.base +% (start / page_ordinals), .source = ctx.source, .ordinals = ordinals[start..end] };
-                    switch (ctx.cache.copyMapping(key, ids[start..end])) {
+                if (cached) |*scan| if (full != 0) {
+                    switch (scan.copy(start / page_ordinals, ordinals[start..end], ids[start..end])) {
                         .hit => {
                             try StorageIo.checkCurrent();
                             start = end;
                             continue;
                         },
-                        .admit => admit = key,
+                        .admit => |key| admit = key,
                         .miss => {},
                     }
                 };
@@ -49405,12 +49397,18 @@ test "dense bulk-ingest populates primary ordinal pages for identical pinned sou
         const saved = StorageIo.request;
         defer StorageIo.request = saved;
         StorageIo.request = .{ .deadline_ns = 0 };
+        const hits = pages.hits.load(.monotonic);
         try std.testing.expectError(error.Canceled, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
+        try std.testing.expectEqual(hits + 1, pages.hits.load(.monotonic));
     }
-    // Same first ordinal and placement, different last selected key.
+    // Keep the placement sample unchanged. Alter the last key of
+    // the second page, immediately before the uncacheable tail.
+    const before_change = pages.hits.load(.monotonic);
     ordinals[n - 1] += 1;
-    try reader.readAll(ordinals[0..n], ids[0..n], true, &resources, std.testing.io);
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(before_change + 1, pages.hits.load(.monotonic));
     try std.testing.expectEqual(n + 100, ids[n - 1]);
+    try std.testing.expectEqual(n + 100, ids[n]);
     ordinals[n - 1] -= 1;
     const old_hits = pages.hits.load(.monotonic);
     try reader.readAll(ordinals, ids, false, &resources, std.testing.io);
@@ -49436,7 +49434,9 @@ test "dense bulk-ingest populates primary ordinal pages for identical pinned sou
         defer txn.abort();
         var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
         defer fresh.close();
+        const misses = pages.misses.load(.monotonic);
         try std.testing.expectError(error.InvalidDenseVectorMetadata, fresh.readAll(ordinals, ids, true, &resources, std.testing.io));
+        try std.testing.expectEqual(misses + 1, pages.misses.load(.monotonic));
         try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
         try std.testing.expectEqual(100, ids[0]);
     }
@@ -58858,17 +58858,52 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
     if (with_scope) {
         // Exercise the production scoped default with the broad experiment off.
         resources.dense_query_snapshot = false;
+        if (text_scope) {
+            // Exercise the actual wire defaults, including the result mode
+            // and the borrowed parsed predicate supplied by the decoder.
+            const contract = @import("../../../api/query_contract.zig");
+            var wire = try contract.parsePublicQueryRequest(alloc, null, "docs",
+                \\{"embeddings":{"dense_idx":[1,2]},"indexes":["dense_idx"],"limit":1,"fields":["tenant"],"filter_query":{"field":"tenant","term":"alpha"}}
+            );
+            defer wire.deinit(alloc);
+            var request = wire.req;
+            request.primary_text_index_name = "text";
+            var result = try db.searchWithDenseProfile(alloc, request);
+            defer result.result.deinit();
+            try std.testing.expectEqualStrings(expected_route, result.dense_profile.?.search_route);
+            try std.testing.expectEqual(1, result.result.hits.len);
+            try std.testing.expectEqualStrings("doc:a", result.result.hits[0].id);
+            try std.testing.expectEqualStrings("{\"tenant\":\"alpha\",\"body\":\"original\"}", result.result.hits[0].stored_data.?);
+        }
         var scoped: types.SearchRequest = .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .filter_doc_ids = &.{"doc:a"}, .filter_doc_ids_positive = true };
         if (projected) {
             scoped.include_stored = true;
             scoped.include_all_fields = false;
             scoped.defer_stored_projection = mode == .deferred;
             if (mode == .deferred) {
+                scoped.return_mode = .member;
                 scoped.privacy_policy_version = @splat(0);
                 scoped.response_table_name = "docs";
                 scoped.graph_owning_table = "docs";
             }
             scoped.fields = &.{"tenant"};
+        }
+        if (text_scope) {
+            // Member results are only interchangeable with parent results
+            // for a plain document index. Probe the catalog checks before
+            // the positive snapshot and concurrent publication below.
+            var names = [_][]u8{@constCast("other")};
+            defer entry.embedding_names = &.{};
+            defer entry.has_pdf_page_members = false;
+            defer entry.chunk_name = null;
+            entry.chunk_name = @constCast("chunks");
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
+            entry.chunk_name = null;
+            entry.has_pdf_page_members = true;
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
+            entry.has_pdf_page_members = false;
+            entry.embedding_names = &names;
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
         }
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
         defer allowed.profiled.result.deinit();

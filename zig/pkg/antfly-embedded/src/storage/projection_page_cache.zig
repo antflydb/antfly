@@ -15,7 +15,8 @@
 
 //! Node-wide optional clean-page cache. Keys identify an immutable open file
 //! or the exact pinned sources and keys of a decoded projection. Readers
-//! copy under a short stripe lock; no I/O or resource admission holds that lock.
+//! can copy the same page concurrently. A fill or eviction claims an idle
+//! slot exclusively. Neither readers nor writers wait for a busy slot.
 const std = @import("std");
 const resources = @import("resource_manager.zig");
 pub const page_size = 16 * 1024;
@@ -23,7 +24,11 @@ const slot_count = 2048; // 32 MiB maximum; pages are admitted lazily on reuse.
 
 pub const Cache = struct {
     const Entry = struct {
-        mutex: std.atomic.Mutex = .unlocked,
+        // A shared pin covers both borrowed file slices and short copies.
+        // The exclusive sentinel also elects one allocator for a cold fill.
+        // No waiter can be held up by a page fault, credit return or I/O.
+        const exclusive = std.math.maxInt(usize);
+        users: std.atomic.Value(usize) = .init(0),
         file: u64 = 0,
         offset: usize = 0,
         // A nonzero length distinguishes decoded mappings from file bytes.
@@ -34,8 +39,33 @@ pub const Cache = struct {
         bytes: ?[]u8 = null,
         valid: usize = 0,
         reservation: ?resources.Reservation = null,
-        borrowers: usize = 0,
-        filling: bool = false,
+        exact_hit: std.atomic.Value(bool) = .init(false),
+
+        fn contains(slot: *const Entry, file: u64, offset: usize, within: usize, len: usize) bool {
+            return slot.source_len == 0 and slot.file == file and slot.offset == offset and within <= slot.valid and len <= slot.valid - within;
+        }
+
+        fn tryPin(slot: *Entry) bool {
+            var n = slot.users.load(.monotonic);
+            while (n < exclusive - 1) {
+                n = slot.users.cmpxchgWeak(n, n + 1, .acquire, .monotonic) orelse return true;
+            }
+            return false;
+        }
+
+        fn unpin(slot: *Entry) void {
+            const previous = slot.users.fetchSub(1, .release);
+            std.debug.assert(previous != 0 and previous != exclusive);
+        }
+
+        // A miss can upgrade its own pin only if it is the last reader.
+        fn tryClaim(slot: *Entry, comptime held: u1) bool {
+            return slot.users.cmpxchgStrong(held, exclusive, .acquire, .monotonic) == null;
+        }
+
+        fn publish(slot: *Entry) void {
+            slot.users.store(0, .release);
+        }
     };
     manager: *resources.ResourceManager,
     metadata: resources.Reservation,
@@ -82,10 +112,7 @@ pub const Cache = struct {
         bytes: []const u8,
 
         pub fn deinit(self: *Lease) void {
-            while (!self.slot.mutex.tryLock()) std.atomic.spinLoopHint();
-            std.debug.assert(self.slot.borrowers != 0);
-            self.slot.borrowers -= 1;
-            self.slot.mutex.unlock();
+            self.slot.unpin();
             self.* = undefined;
         }
     };
@@ -94,14 +121,17 @@ pub const Cache = struct {
     /// its last use of the bytes. Pinned slots cannot be overwritten/reclaimed.
     pub fn borrow(self: *Cache, file: u64, offset: usize, within: usize, len: usize) ?Lease {
         const slot = self.entry(file, offset);
-        if (!slot.mutex.tryLock()) return null;
-        defer slot.mutex.unlock();
-        const bytes = slot.bytes orelse return null;
-        if (slot.source_len != 0 or slot.file != file or slot.offset != offset or within > slot.valid or len > slot.valid - within) return null;
-        slot.borrowers += 1;
-        _ = self.hits.fetchAdd(1, .monotonic);
-        return .{ .slot = slot, .bytes = bytes[within..][0..len] };
+        if (!slot.tryPin()) return null;
+        if (slot.bytes) |bytes| {
+            if (slot.contains(file, offset, within, len)) {
+                _ = self.hits.fetchAdd(1, .monotonic);
+                return .{ .slot = slot, .bytes = bytes[within..][0..len] };
+            }
+        }
+        slot.unpin();
+        return null;
     }
+
     pub fn copy(self: *Cache, file: u64, offset: usize, within: usize, out: []u8) Lookup {
         return self.lookup(file, offset, within, out, false, null);
     }
@@ -117,6 +147,14 @@ pub const Cache = struct {
         source: []const u8,
         ordinals: []const u32,
 
+        // Sample the whole filter once so common first ordinals don't
+        // alias every page. Consecutive pages use consecutive slots.
+        fn placement(source: []const u8, ordinals: []const u32) u64 {
+            std.debug.assert(ordinals.len >= 2);
+            const sample = [_]u32{ ordinals[0], ordinals[1], ordinals[ordinals.len / 2], ordinals[ordinals.len - 1] };
+            return std.hash.Wyhash.hash(std.hash.Wyhash.hash(ordinals.len, std.mem.asBytes(&sample)), source);
+        }
+
         fn matches(self: Mapping, slot: *const Entry, bytes: []const u8, out: []u8) bool {
             const selection = std.mem.sliceAsBytes(self.ordinals);
             if (slot.source_len != self.source.len or slot.valid != self.source.len + selection.len + out.len) return false;
@@ -127,7 +165,41 @@ pub const Cache = struct {
         }
     };
 
-    pub fn copyMapping(self: *Cache, key: Mapping, ids: []u64) Lookup {
+    /// One scan borrows the snapshot key and tracks reuse locally. A
+    /// multi-page filter should update the shared counters only once.
+    pub const MappingScan = struct {
+        cache: *Cache,
+        source: []const u8,
+        base: u64,
+        hits: u64 = 0,
+        misses: u64 = 0,
+
+        pub fn copy(self: *MappingScan, page: usize, ordinals: []const u32, ids: []u64) union(enum) { hit, miss, admit: Mapping } {
+            // Visit each slot at most once. Wrapping can evict the scan's
+            // own probation history before the next access.
+            if (page >= slot_count) return .miss;
+            const key: Mapping = .{ .hash = self.base +% page, .source = self.source, .ordinals = ordinals };
+            const found = self.cache.copyMapping(key, ids);
+            if (found == .hit) {
+                self.hits += 1;
+                return .hit;
+            }
+            self.misses += 1;
+            return if (found == .admit) .{ .admit = key } else .miss;
+        }
+
+        pub fn finish(self: *MappingScan) void {
+            if (self.hits != 0) _ = self.cache.hits.fetchAdd(self.hits, .monotonic);
+            if (self.misses != 0) _ = self.cache.misses.fetchAdd(self.misses, .monotonic);
+            self.* = undefined;
+        }
+    };
+
+    pub fn mappingScan(self: *Cache, source: []const u8, ordinals: []const u32) MappingScan {
+        return .{ .cache = self, .source = source, .base = Mapping.placement(source, ordinals) };
+    }
+
+    fn copyMapping(self: *Cache, key: Mapping, ids: []u64) Lookup {
         std.debug.assert(key.source.len != 0 and key.ordinals.len == ids.len);
         return self.lookup(0, 0, 0, std.mem.sliceAsBytes(ids), true, key);
     }
@@ -136,24 +208,40 @@ pub const Cache = struct {
         const mapping = @TypeOf(key) == Mapping;
         const hash = if (mapping) key.hash else fingerprint(file, offset);
         const slot = &self.entries[@intCast(hash & (slot_count - 1))];
-        if (!slot.mutex.tryLock()) return .miss;
-        defer slot.mutex.unlock();
+        if (!slot.tryPin()) return .miss;
         if (slot.bytes) |bytes| {
-            const hit = if (mapping) key.matches(slot, bytes, out) else slot.source_len == 0 and slot.file == file and slot.offset == offset and within <= slot.valid and out.len <= slot.valid - within;
+            const hit = if (mapping) key.matches(slot, bytes, out) else slot.contains(file, offset, within, out.len);
             if (hit) {
                 if (!mapping) @memcpy(out, bytes[within..][0..out.len]);
-                if (exact) slot.exact_history = @splat(0);
-                _ = self.hits.fetchAdd(1, .monotonic);
+                // Defer history reset to the next exclusive miss so hot
+                // readers need no write to the page or its probation list.
+                if (exact and slot.exact_history[0] != 0) slot.exact_hit.store(true, .monotonic);
+                slot.unpin();
+                if (!mapping) _ = self.hits.fetchAdd(1, .monotonic);
                 return .hit;
             }
         }
-        _ = self.misses.fetchAdd(1, .monotonic);
+        if (!mapping) _ = self.misses.fetchAdd(1, .monotonic);
+        // Different page keys can share a placement sample. Count repeat
+        // accesses to the same key only, and hash the page only on misses.
+        const cold_hash = if (mapping)
+            std.hash.Wyhash.hash(std.hash.Wyhash.hash(hash, key.source), std.mem.sliceAsBytes(key.ordinals))
+        else
+            hash;
+        if (!slot.tryClaim(1)) {
+            slot.unpin();
+            return .miss;
+        }
+        defer slot.publish();
         if (exact) {
+            if (slot.exact_hit.load(.monotonic)) {
+                slot.exact_history = @splat(0);
+                slot.exact_hit.store(false, .monotonic);
+            }
             // A single probation key never admits alternating offsets. Remember
             // a short miss history until a hit protects the resident payload.
-            // A hash collision can only invite a fill. A hit still needs the
-            // immutable file identity, offset, length and caller's checksum.
-            const tag = if (hash == 0) 1 else hash;
+            // A hash collision can only invite a fill.
+            const tag = if (cold_hash == 0) 1 else cold_hash;
             const repeated = std.mem.indexOfScalar(u64, &slot.exact_history, tag) != null;
             if (repeated) {
                 slot.exact_history = @splat(0);
@@ -207,52 +295,35 @@ pub const Cache = struct {
     fn putSized(self: *Cache, file: u64, offset: usize, bytes: []const u8, capacity: usize, key: anytype) void {
         std.debug.assert(bytes.len <= capacity);
         if (capacity > page_size or std.heap.pageSize() > page_size) return;
-        const slot = if (@TypeOf(key) == Mapping) &self.entries[@intCast(key.hash & (slot_count - 1))] else self.entry(file, offset);
-        if (!slot.mutex.tryLock()) return;
-        if (slot.borrowers != 0 or slot.filling) {
-            slot.mutex.unlock();
-            return;
-        }
-        if (slot.bytes) |destination| {
-            const needed = if (@TypeOf(key) == Mapping) capacity else bytes.len;
-            if (destination.len >= needed) {
-                fill(slot, destination, file, offset, bytes, key);
-                slot.mutex.unlock();
-                return;
+        const mapping = @TypeOf(key) == Mapping;
+        const slot = if (mapping) &self.entries[@intCast(key.hash & (slot_count - 1))] else self.entry(file, offset);
+        if (!slot.tryClaim(0)) return;
+        defer slot.publish();
+        var reservation: resources.Reservation = undefined;
+        if (slot.bytes) |old| {
+            const needed = if (mapping) capacity else bytes.len;
+            if (old.len >= needed) return fill(slot, old, file, offset, bytes, key);
+            // Keep a smaller page if we cannot charge the difference.
+            // Free it before allocating its replacement to bound residency.
+            reservation = slot.reservation.?;
+            if (mapping) {
+                if (!reservation.tryGrowOptional(capacity - old.len)) return;
+            } else {
+                reservation.growBoundedOversized(capacity - old.len, 1) catch return;
             }
+            std.heap.page_allocator.free(old);
+            slot.bytes = null;
+            slot.reservation = null;
+            _ = self.resident.fetchSub(old.len, .monotonic);
+        } else if (mapping) {
+            reservation = self.manager.tryReserveOptional(.hbc_node_metadata_cache, capacity) orelse return;
+        } else {
+            reservation = self.manager.reserveImmediate(.hbc_node_metadata_cache, capacity) catch return;
         }
-        // One allocator per slot, even when concurrent queries observe the
-        // same miss. A full projection page can replace a smaller vector.
-        slot.filling = true;
-        const old = slot.bytes;
-        var previous = slot.reservation;
-        slot.bytes = null;
-        slot.reservation = null;
-        slot.mutex.unlock();
-        defer {
-            while (!slot.mutex.tryLock()) std.atomic.spinLoopHint();
-            slot.filling = false;
-            slot.mutex.unlock();
-        }
-        if (old) |owned| {
-            std.heap.page_allocator.free(owned);
-            previous.?.release();
-            _ = self.resident.fetchSub(owned.len, .monotonic);
-        }
-        var reservation = if (@TypeOf(key) == Mapping)
-            self.manager.tryReserveOptional(.hbc_node_metadata_cache, capacity) orelse return
-        else
-            self.manager.reserveImmediate(.hbc_node_metadata_cache, capacity) catch return;
         const destination = std.heap.page_allocator.alloc(u8, capacity) catch {
             reservation.release();
             return;
         };
-        if (!slot.mutex.tryLock()) {
-            std.heap.page_allocator.free(destination);
-            reservation.release();
-            return;
-        }
-        defer slot.mutex.unlock();
         fill(slot, destination, file, offset, bytes, key);
         slot.bytes = destination;
         slot.reservation = reservation;
@@ -277,9 +348,9 @@ pub const Cache = struct {
         var visited: usize = 0;
         while (visited < slot_count and freed < target) : (visited += 1) {
             const slot = &self.entries[(start + visited) % slot_count];
-            if (!slot.mutex.tryLock()) continue;
-            if (slot.borrowers != 0 or (idle and slot.bytes == null)) {
-                slot.mutex.unlock();
+            if (!slot.tryClaim(0)) continue;
+            if (idle and slot.bytes == null) {
+                slot.publish();
                 continue;
             }
             const bytes = slot.bytes;
@@ -288,7 +359,8 @@ pub const Cache = struct {
             slot.reservation = null;
             slot.probation_file = 0;
             slot.exact_history = @splat(0);
-            slot.mutex.unlock();
+            slot.exact_hit.store(false, .monotonic);
+            slot.publish();
             if (bytes) |owned| {
                 std.heap.page_allocator.free(owned);
                 reservation.?.release();
@@ -359,6 +431,128 @@ test "projection page cache checks the whole mapping key across collisions and f
     cache.put(0, 0, "next");
     try std.testing.expectEqual(.hit, cache.copyExact(0, 0, &bytes));
     try std.testing.expectEqualStrings("next", &bytes);
+}
+
+test "projection page cache shares a pinned mapping and skips busy replacements" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    const key: Cache.Mapping = .{ .hash = 7, .source = "one", .ordinals = &.{ 1, 3 } };
+    cache.putMapping(key, &.{ 51, 53 });
+    const slot = &cache.entries[7];
+    var ids: [2]u64 = undefined;
+    {
+        // Hold the same pin as a copy paused inside matches().
+        try std.testing.expect(slot.tryPin());
+        defer slot.unpin();
+        try std.testing.expectEqual(.hit, cache.copyMapping(key, &ids));
+        try std.testing.expectEqualSlices(u64, &.{ 51, 53 }, &ids);
+        cache.putMapping(key, &.{ 61, 63 });
+        try std.testing.expectEqual(0, Cache.reclaim(cache, page_size));
+        try std.testing.expectEqual(0, Cache.trimIdle(cache, page_size));
+    }
+    try std.testing.expectEqual(.hit, cache.copyMapping(key, &ids));
+    try std.testing.expectEqualSlices(u64, &.{ 51, 53 }, &ids);
+    {
+        try std.testing.expect(slot.tryClaim(0));
+        defer slot.publish();
+        try std.testing.expectEqual(.miss, cache.copyMapping(key, &ids));
+        try std.testing.expectEqual(0, Cache.reclaim(cache, page_size));
+    }
+    try std.testing.expectEqual(std.heap.pageSize(), Cache.reclaim(cache, page_size));
+    var full: Cache.Entry = .{};
+    full.users.store(Cache.Entry.exclusive - 1, .monotonic);
+    try std.testing.expect(!full.tryPin());
+    try std.testing.expectEqual(Cache.Entry.exclusive - 1, full.users.load(.monotonic));
+}
+
+test "projection page cache separates mapping probation for colliding dense selections" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    const ordinals = [_]u32{ 1, 2, 3, 6, 7, 8 };
+    const key: Cache.Mapping = .{ .hash = Cache.Mapping.placement("one", &ordinals), .source = "one", .ordinals = &ordinals };
+    var other = key;
+    other.ordinals = &.{ 1, 3, 4, 6, 7, 8 };
+    try std.testing.expect(Cache.Mapping.placement(other.source, other.ordinals) != key.hash);
+    // Same placement sample with a different interior key.
+    other.ordinals = &.{ 1, 2, 4, 6, 7, 8 };
+    try std.testing.expectEqual(key.hash, Cache.Mapping.placement(other.source, other.ordinals));
+    var source = key;
+    source.source = "two";
+    var ids: [6]u64 = undefined;
+    try std.testing.expectEqual(.miss, cache.copyMapping(key, &ids));
+    try std.testing.expectEqual(.miss, cache.copyMapping(other, &ids));
+    try std.testing.expectEqual(.miss, cache.copyMapping(source, &ids));
+    try std.testing.expectEqual(.admit, cache.copyMapping(key, &ids));
+    cache.putMapping(key, &.{ 11, 12, 13, 16, 17, 18 });
+    for (0..3) |_| {
+        try std.testing.expectEqual(.miss, cache.copyMapping(other, &ids));
+        try std.testing.expectEqual(.hit, cache.copyMapping(key, &ids));
+    }
+    try std.testing.expectEqual(.miss, cache.copyMapping(other, &ids));
+    try std.testing.expectEqual(.admit, cache.copyMapping(other, &ids));
+}
+
+test "projection page cache preserves a small page when optional growth is declined" {
+    const small = std.heap.pageSize();
+    if (small >= page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = @sizeOf(Cache) + page_size } });
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    const small_key: Cache.Mapping = .{ .hash = 2, .source = "small", .ordinals = &.{1} };
+    cache.putMapping(small_key, &.{7});
+    const identity = cache.entries[2].reservation.?.identity;
+    const ordinals: [1280]u32 = @splat(1);
+    const ids: [1280]u64 = @splat(77);
+    const large_key: Cache.Mapping = .{ .hash = 2, .source = "large", .ordinals = &ordinals };
+    var workspace = try manager.reserve(.dense_search_working_set, 1);
+    defer workspace.release();
+    cache.putMapping(large_key, &ids);
+    try std.testing.expectEqual(small, cache.resident.load(.monotonic));
+    workspace.release();
+    {
+        try std.testing.expect(manager.mutex.tryLock());
+        defer manager.mutex.unlock();
+        cache.putMapping(large_key, &ids);
+    }
+    var out: [ids.len]u64 = undefined;
+    try std.testing.expectEqual(.hit, cache.copyMapping(small_key, out[0..1]));
+    try std.testing.expectEqual(7, out[0]);
+    cache.putMapping(large_key, &ids);
+    try std.testing.expectEqual(identity, cache.entries[2].reservation.?.identity);
+    try std.testing.expectEqual(.hit, cache.copyMapping(large_key, &out));
+    try std.testing.expectEqualSlices(u64, &ids, &out);
+    try std.testing.expectEqual(page_size, Cache.reclaim(cache, 1));
+    try std.testing.expectEqual(@sizeOf(Cache), manager.snapshot().memory.used_bytes);
+    try std.testing.expectEqual(0, manager.snapshot().memory.accounting_errors);
+}
+
+test "projection page cache batches mapping counts and skips pages past capacity" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    const ordinals = [_]u32{ 1, 3, 5, 7 };
+    var scan = cache.mappingScan("source", &ordinals);
+    var ids: [2]u64 = undefined;
+    const key: Cache.Mapping = .{ .hash = scan.base, .source = scan.source, .ordinals = ordinals[0..2] };
+    cache.putMapping(key, &.{ 11, 13 });
+    try std.testing.expect(scan.copy(0, ordinals[0..2], &ids) == .hit);
+    try std.testing.expectEqualSlices(u64, &.{ 11, 13 }, &ids);
+    try std.testing.expect(scan.copy(1, ordinals[2..], &ids) == .miss);
+    try std.testing.expect(scan.copy(slot_count, ordinals[0..2], &ids) == .miss);
+    try std.testing.expectEqual(0, cache.hits.load(.monotonic));
+    try std.testing.expectEqual(0, cache.misses.load(.monotonic));
+    scan.finish();
+    try std.testing.expectEqual(1, cache.hits.load(.monotonic));
+    try std.testing.expectEqual(1, cache.misses.load(.monotonic));
 }
 
 test "projection page cache mapping admission stays below soft pressure without waiting" {

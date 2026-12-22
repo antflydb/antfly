@@ -60985,6 +60985,12 @@ pub const DB = struct {
         remaining.parsed_filter = null;
         remaining.parsed_exclusion = null;
         remaining.parsed_filters = null;
+        // Plain HTTP searches default to member results. They have the
+        // same row identity as parent results on a document-only index.
+        // beginSearchRead rejects chunk, page and multi-source indexes
+        // under apply before capture. Preserve the actual request mode.
+        if (req.return_mode == .member and req.document_authority_mode == .none)
+            remaining.return_mode = .parent;
         // Retained HTTP requests explicitly bind the unprotected serving
         // version. Never normalize a real policy digest (including ASCII 0).
         if (req.privacy_policy_version) |version| {
@@ -164526,6 +164532,18 @@ test "query snapshot eligibility declines residual and future request features" 
     try std.testing.expectEqualStrings("graph_index_complete_snapshot", DB.snapshotDenseRequestBlocker(decoded).?);
     decoded.graph_index_complete_snapshot = false;
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.return_mode = .member;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.document_authority_mode = .candidates;
+    decoded.document_authority_group = 1;
+    try std.testing.expectEqualStrings("return_mode", DB.snapshotDenseRequestBlocker(decoded).?);
+    decoded.document_authority_mode = .none;
+    decoded.document_authority_group = 0;
+    for ([_]types.ReturnMode{ .chunk, .unit, .parent_with_chunks, .unit_with_chunks }) |mode| {
+        decoded.return_mode = mode;
+        try std.testing.expectEqualStrings("return_mode", DB.snapshotDenseRequestBlocker(decoded).?);
+    }
+    decoded.return_mode = .parent;
     decoded.privacy_policy_version = @splat('0');
     try std.testing.expectEqualStrings("privacy_policy_version", DB.snapshotDenseRequestBlocker(decoded).?);
     var changed = req;

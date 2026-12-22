@@ -8239,10 +8239,13 @@ use the guarded path.
 Repeated selections can reuse up to five full batches per page in
 the existing 32 MiB projection cache. A hit requires the same pinned
 LSM run version, mutable snapshot, ordered immutable memtables,
-namespace, index and every selected ordinal. A hit checks cancellation
-without taking a storage permit. A busy slot or a backend without a
-stable snapshot key falls back to the pinned read. New pages require
-space within the resource manager's soft limits.
+namespace, index and every selected ordinal. A few samples choose
+placement only. Each selection can use at most 2,048 consecutive slots.
+Readers can pin the same page concurrently. Filling and eviction skip
+pinned slots. A hit checks cancellation without taking a storage permit.
+An exclusive fill, eviction or missing snapshot key falls back to the
+pinned read. New mapping pages and growth need room within the soft
+limits and skip admission when the accounting lock is busy.
 
 Set `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` to disable both
 range reads and decoded mapping reuse. Restart after changing the setting.
