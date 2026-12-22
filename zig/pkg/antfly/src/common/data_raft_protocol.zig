@@ -121,7 +121,13 @@ pub const batch_ocr_recovery_protocol_version: u16 = 83;
 pub const batch_visual_description_protocol_version: u16 = 84;
 pub const batch_caption_selection_protocol_version: u16 = batch_visual_description_protocol_version + 1;
 pub const batch_content_aware_ocr_protocol_version: u16 = batch_caption_selection_protocol_version + 1;
-pub const batch_protocol_version: u16 = batch_content_aware_ocr_protocol_version;
+// Mounted baseline preparation must survive process downgrade. The ordered
+// barrier precedes the drain, so a predecessor cannot mount the projection
+// or replay the drain after losing the transient voter probe.
+pub const mounted_timeline_batch_floor: u16 = batch_content_aware_ocr_protocol_version + 1;
+pub const mounted_timeline_profile: u16 = 14;
+pub const advertised_mounted_timeline: u16 = if (statement_v1_ready) mounted_timeline_profile else 0;
+pub const batch_protocol_version: u16 = mounted_timeline_batch_floor;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

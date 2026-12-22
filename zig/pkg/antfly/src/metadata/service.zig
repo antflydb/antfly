@@ -11958,7 +11958,7 @@ pub const MetadataHttpService = struct {
             const next = try plan.rebind(a, observations) orelse return false;
             try self.checkpoint();
             const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
-            try self.submit(.{ .prepare_statement_timeline = bytes });
+            try self.submit(timelineCommand(next, .prepare, bytes));
             const saved = try store.getStatementPreparationWithBudget(a, group, plan.table, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation }) orelse return error.InvalidTableTransitionFence;
             const accepted = try TimelineActivation.decode(a, TimelineActivation.Intent, saved);
             if (!std.meta.eql(try accepted.digest(a), try next.digest(a))) return error.InvalidTableTransitionFence;
@@ -12131,6 +12131,16 @@ pub const MetadataHttpService = struct {
             }
             _ = try intent.digest(a);
             return intent;
+        }
+
+        // Select from the complete durable cover on every round. The
+        // current leader may have no memory of the initial proposal.
+        fn timelineCommand(plan: TimelineActivation.Intent, phase: enum { prepare, activate }, bytes: []const u8) metadata_storage.TransitionCommand {
+            const mounted = plan.usesQuePaxa();
+            return switch (phase) {
+                .prepare => if (mounted) .{ .prepare_mounted_timeline = bytes } else .{ .prepare_statement_timeline = bytes },
+                .activate => if (mounted) .{ .activate_mounted_timeline = bytes } else .{ .activate_statement_timeline = bytes },
+            };
         }
 
         fn submit(self: *const @This(), command: metadata_storage.TransitionCommand) !void {
@@ -12597,11 +12607,8 @@ pub const MetadataHttpService = struct {
             const expected = initial orelse return error.MissingStatementPreparation;
             const intent = try driver.captureOwners(a, table_id, current.name, expected.incarnation, budget, null);
             try expected.check(intent);
-            // Match the replicated gate. Discovery is read-only until all
-            // voters support mounted mutations, closes and recovery.
-            if (intent.usesQuePaxa()) return error.UnsupportedRaftBatchProtocolVersion;
             const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
-            try driver.submit(.{ .prepare_statement_timeline = encoded });
+            try driver.submit(StatementActivationDriver.timelineCommand(intent, .prepare, encoded));
             pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
             const actual = try TimelineActivation.decode(a, TimelineActivation.Intent, pending orelse return error.InvalidTableTransitionFence);
             if (!std.meta.eql(try actual.digest(a), try intent.digest(a))) return error.InvalidTableTransitionFence;
@@ -12609,9 +12616,13 @@ pub const MetadataHttpService = struct {
         const bytes = pending orelse return error.MissingStatementPreparation;
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
         if (initial) |expected| try expected.check(plan);
+        // A replacement leader must support the mounted command before
+        // draining anyone, even when the initial CAS is already durable.
+        if (plan.usesQuePaxa() and !metadata_api.mounted_timeline_decoder_ready)
+            return error.TableTopologyProtocolUpgradeRequired;
         try driver.drainOwners(a, plan);
         const command = try TimelineActivation.collect(a, group, table_id, bytes, &driver);
-        try driver.submit(.{ .activate_statement_timeline = command });
+        try driver.submit(StatementActivationDriver.timelineCommand(plan, .activate, command));
         // Both proposals use compare-and-swap. An applied log index alone
         // does not imply that metadata accepted this exact transition.
         if (try store.getStatementPreparationWithBudget(a, group, table_id, budget) != null) return error.InvalidTableTransitionFence;
@@ -23914,6 +23925,48 @@ test "statement recovery cursor owns its catalog binding across the projection w
     var invalid = page.scan;
     invalid.table.len = invalid.table.bytes.len + 1;
     try std.testing.expectError(error.InvalidCatalogName, invalid.candidate());
+}
+
+test "statement recovery selects mounted commands from the entire durable cover" {
+    const Driver = MetadataHttpService.StatementActivationDriver;
+    const activation = MetadataHttpService.TimelineActivation;
+    var routes: [2]activation.Range = @splat(.{
+        .group = 1,
+        .shard = 1,
+        .range = 1,
+        .bounds = @splat(2),
+        .primary_root = 3,
+        .placement = .{ .node = 1, .store = 1, .replica = 1, .version = 1, .root = 1 },
+    });
+    routes[1].group = 2;
+    routes[1].shard = 2;
+    routes[1].range = 2;
+    const plan = activation.Intent{
+        .ranges = &routes,
+        .metadata_group = 7,
+        .incarnation = @splat(1),
+        .table = 9,
+        .definition = @splat(2),
+        .generation = 1,
+        .baseline = 5,
+    };
+    try std.testing.expect(Driver.timelineCommand(plan, .prepare, "p") == .prepare_statement_timeline);
+    try std.testing.expect(Driver.timelineCommand(plan, .activate, "a") == .activate_statement_timeline);
+    routes[1].quepaxa = try activation.QuePaxaConfig.init(1, 8, &.{ 1, 2, 3 });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
+    const recovered = try activation.decode(a, activation.Intent, bytes);
+    const prepare = Driver.timelineCommand(recovered, .prepare, bytes);
+    const activate = Driver.timelineCommand(recovered, .activate, "ack");
+    try std.testing.expectEqualStrings(bytes, prepare.prepare_mounted_timeline);
+    try std.testing.expectEqualStrings("ack", activate.activate_mounted_timeline);
+    for ([_]metadata_storage.TransitionCommand{ prepare, activate }) |cmd| {
+        var need: metadata_api.StatementDecoders = .{};
+        requireStatementDecoder(&need, std.meta.activeTag(cmd));
+        try std.testing.expect(need.timeline and need.split and need.mounted);
+    }
 }
 
 test "statement recovery skips a departing serving replica before successor delivery" {

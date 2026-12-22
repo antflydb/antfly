@@ -205,7 +205,7 @@ pub const Host = struct {
             .max_frame_bytes = 16 * 1024 * 1024,
             .request_timeout_ms = 1000,
             .decoder_version = table.decoder_version,
-            .statement_profile = @import("../common/data_raft_protocol.zig").advertised_statement_v1,
+            .statement_profile = @import("../common/data_raft_protocol.zig").advertised_mounted_timeline,
             .statement_install_format = @import("../common/data_raft_protocol.zig").statement_install_format,
         };
     }

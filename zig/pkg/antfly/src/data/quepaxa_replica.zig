@@ -496,6 +496,15 @@ pub fn Replica(comptime voters: usize) type {
                 if (try self.checkpoint.appliedIndex(config.group) < cut) return error.ApplyBudgetExhausted;
                 try self.validateProjection(options.projection);
             }
+            // Check the restored projection before exposing a peer or
+            // publishing the local admission marker, including successors.
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const active = try options.projection.raftBatchProtocolVersionForRequest(config.group);
+            if (active >= protocol.mounted_timeline_batch_floor and
+                (active > table.decoder_version or active > peer_config.decoder_version or
+                    peer_config.statement_profile != protocol.mounted_timeline_profile or
+                    peer_config.statement_install_format != protocol.statement_install_format))
+                return error.ApplicationDecoderUnavailable;
             try self.genesis.finish(&self.log, &self.checkpoint);
             if (admission_dir) |dir| {
                 const file = try dir.createFile(io, marker, .{ .truncate = false });

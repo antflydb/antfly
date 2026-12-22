@@ -1156,7 +1156,9 @@ pub const OwnerProof = struct {
         if (self.term != 0 or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
         var hash = std.crypto.hash.Blake3.init(.{});
         if (self.replacement and self.drained) return error.InvalidTimelineOwner;
-        hash.update(if (self.replacement) "antfly/statement-quepaxa-replacement/v1" else if (self.drained) "antfly/statement-quepaxa-drained/v1" else "antfly/statement-quepaxa-owner/v1");
+        // Bind discovery to owners that probe the mounted voter profile.
+        // A predecessor can collect unanimous replies for the older profile.
+        hash.update(if (self.replacement) "antfly/statement-quepaxa-replacement/v2" else if (self.drained) "antfly/statement-quepaxa-drained/v2" else "antfly/statement-quepaxa-owner/v2");
         hash.update(&challenge);
         try prefix.bind(&hash);
         try self.bindOwner(&hash, table, group);

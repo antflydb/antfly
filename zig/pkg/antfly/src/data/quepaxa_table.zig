@@ -97,7 +97,9 @@ const linked_storage = @import("storage_source_options").control_only;
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
-pub const decoder_version = protocol.batch_ocr_recovery_protocol_version;
+pub const decoder_version = protocol.mounted_timeline_batch_floor;
+// A newer ordered control barrier does not extend the mounted row language.
+const row_decoder_version = protocol.batch_ocr_recovery_protocol_version;
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 
@@ -364,7 +366,7 @@ pub const TableHost = struct {
         try self.requireBaselinePlan(read, initial, plan, accepted);
         const verifier = read.owner.statementVerifier(route.group, read.table, read.descriptor, read.deadline_ns);
         try verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);
-        const ready = if (initial.batch_protocol >= protocol.statement_v1_batch_floor) initial else try self.ensureBaselineProtocol(read, initial);
+        const ready = if (initial.batch_protocol >= protocol.mounted_timeline_batch_floor) initial else try self.ensureBaselineProtocol(read, initial);
         _ = try self.drainBaseline(read, ready, plan, accepted);
         return self.proveDrainedOwner(read, plan, accepted, signer);
     }
@@ -394,7 +396,7 @@ pub const TableHost = struct {
         const logical = plan.logicalDigest();
         const cut = try observe(entry.work.ptr, &read, logical);
         if (cut.authority != .drain or !std.meta.eql(cut.authority.drain, logical) or
-            cut.batch_protocol < protocol.statement_v1_batch_floor) return error.InvalidTimelineOwner;
+            cut.batch_protocol < protocol.mounted_timeline_batch_floor) return error.InvalidTimelineOwner;
         mounted_range.placement = cut.placement;
         mounted_range.primary_root = cut.primary_root;
         mounted_range.quepaxa = cut.config;
@@ -1238,7 +1240,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var current = try self.captureBaseline(read, &prefix, null);
             current.mount_generation = expected.mount_generation;
             if (!std.meta.eql(current, expected)) return error.PrefixChanged;
-            const floor = protocol.statement_v1_batch_floor;
+            const floor = protocol.mounted_timeline_batch_floor;
             if (drain == null and current.batch_protocol >= floor) return current;
             if (drain != null and current.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
 
@@ -1315,7 +1317,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const quorum = try self.statementWait(read);
-            try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.statement_v1_batch_floor, protocol.statement_v1_profile, protocol.statement_install_format });
+            try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_timeline_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
             var prefix: Peer.AppliedPrefix = undefined;
             var current = try self.captureBaseline(read, &prefix, plan.logicalDigest());
             current.mount_generation = expected.mount_generation;
@@ -1356,11 +1358,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // authority and cannot authorize a protocol proposal.
             if (drain != null) {
                 const capability = self.peer.config;
-                if (capability.decoder_version < protocol.statement_v1_batch_floor or
-                    capability.statement_profile != protocol.statement_v1_profile or
+                if (capability.decoder_version < protocol.mounted_timeline_batch_floor or
+                    capability.statement_profile != protocol.mounted_timeline_profile or
                     capability.statement_install_format != protocol.statement_install_format)
                     return error.ApplicationDecoderUnavailable;
-            } else try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.statement_v1_batch_floor, protocol.statement_v1_profile, protocol.statement_install_format });
+            } else try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_timeline_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             var initial: WorkObservation = .{ .mount = self, .prefix_only = drain != null };
             const index = try quorum.run(.admission, observeWork, .{ self, &initial, entropy.interface() });
@@ -1386,7 +1388,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (held.applied_index != index or held.installed() or held.receiver != null or held.source_scope != null)
                 return error.InvalidTimelinePosition;
             if (!std.meta.eql(held.statement_drain, drain)) return error.InvalidTableTransitionFence;
-            if (drain != null and active < protocol.statement_v1_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
+            if (drain != null and active < protocol.mounted_timeline_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
             // Cold recovery may briefly own the apply latch. Only retry
             // contention within the original observation budget. Each
             // attempt releases its native lease before yielding. The final
@@ -1447,7 +1449,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (member.node != config.node or !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, try Activation.QuePaxaConfig.init(config.epoch, config.application, &config.members))) return error.InvalidTimelineOwner;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = try projection.raftBatchProtocolVersionForRequest(group);
-            if (active < protocol.statement_v1_batch_floor or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+            if (active < protocol.mounted_timeline_batch_floor or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
             const commands = @import("statement_entry.zig");
             const admission = @import("statement_close.zig");
             const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
@@ -2451,7 +2453,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else try requireRows(req);
             const minimum = try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req);
             const required_protocol = if (merge != null) @max(row_protocol, minimum) else writeProtocol(req);
-            if (required_protocol > decoder_version or minimum > required_protocol)
+            if (required_protocol > row_decoder_version or minimum > required_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
 
