@@ -1036,6 +1036,16 @@ Implementation and qualification are tracked separately.
 
 #### Contention qualification ladder
 
+From the repository root run `scripts/ci/zig-statement-ladder.sh` to
+build the migration candidate and run through medium. Pass `component`
+or `small` to stop earlier. Only `release` adds the 600-rotation
+120,000-row gate. The runner builds serially with `-Dstrip=true -j1`,
+uses fresh local Raft processes, clears external URLs and stress
+overrides, and checks one executed JUnit case per profile under
+`zig/.zig-cache/statement-ladder.*`. Set `ANTFLY_TEST_PYTHON` to the
+absolute path of a prepared e2e interpreter to use it instead of uv.
+Durations exclude compilation and are targets, not deadline extensions.
+
 Run the next stage only after the preceding one passes on the same build.
 A public success with an internal read-index timeout, ambiguous apply or
 callback failure fails qualification. Keep commit evidence from a failed
@@ -1088,6 +1098,12 @@ decisions. All 5,560 indexed and 387 exact reads matched. One fence
 reported `TopologyChanged` on a static topology and the hosted query
 recovered. No internal waits were recorded. This does not establish
 the cause of the public 503 in 1111.
+
+Run 1120 exercised the default runner at cb48aeaffa. All 79 component
+tests passed. Small completed 200 reads in a 9.95 s fixture and retired
+9 decisions. Medium completed 75 reads in a 35.68 s fixture and retired
+35 decisions. Three commits overlapped one exact scan. Both reported
+empty failure and wait counters with zero pending decisions.
 
 Worker build 1107 passed 143 steps and 79 tests. A first attempt
 (1106) exposed a simulated clock race. Exercise the wake and expiry

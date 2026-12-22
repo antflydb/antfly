@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Exercise one disposable local build through progressively more expensive gates.
+set -euo pipefail
+stage=${1:-medium}
+if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|release)$ ]]; then
+    echo "usage: $0 [component|small|medium|release]" >&2
+    exit 2
+fi
+cd "$(dirname "$0")/../../zig"
+zig build antfly-data-runtime-test antfly-api-ranked-cohort-test antfly \
+    -Dtest-filter="data raft read safety barrier" \
+    -Dtest-filter="data raft immutable image prefix" \
+    -Dtest-filter="apply rw lock VOPR ordered worker" \
+    -Dtest-filter="lsm backend ordered late publication" \
+    -Dstatement-timeline=migrate -Dstatement-terminal-trace=true -Dstrip=true -j1
+[[ "$stage" != component ]] || exit 0
+
+unset ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
+    ANTFLY_BENCH_WRITE_STALL_TRACE ANTFLY_HOURLY_STRESS_REPEAT \
+    ANTFLY_HOURLY_STRESS_READERS ANTFLY_HOURLY_CRASH_DECISION \
+    ANTFLY_HOURLY_BATCHES ANTFLY_HOURLY_PENDING ANTFLY_HOURLY_RESOURCES
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TEST_ORDERED_APPLY=1 \
+    ANTFLY_E2E_STATEFUL_RAFT=1 ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 \
+    ANTFLY_HOURLY_ACTIVATION_SCAN=migrate ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
+    ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1
+[[ -x "$ANTFLY_BIN" ]]
+reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
+echo "JUnit reports in $reports"
+runner=(uv run --project e2e/antfly python)
+if [[ -n "${ANTFLY_TEST_PYTHON:-}" ]]; then
+    runner=("$ANTFLY_TEST_PYTHON")
+fi
+run_profile() {
+    local report="$reports/$1.xml"
+    "${runner[@]}" -m pytest -qs --junitxml="$report" \
+        "e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[$1]"
+    "${runner[@]}" - "$report" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+cases = ET.parse(sys.argv[1]).findall(".//testcase")
+if len(cases) != 1 or cases[0].find("skipped") is not None:
+    sys.exit("Expected exactly one executed workload")
+PY
+}
+run_profile stress-small
+[[ "$stage" != small ]] || exit 0
+run_profile stress-medium
+[[ "$stage" == release ]] || exit 0
+export ANTFLY_HOURLY_BATCHES=600 ANTFLY_HOURLY_RESOURCES=1
+run_profile distributed-120000-16-20
