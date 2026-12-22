@@ -75,6 +75,7 @@ BACKUP_CONNECTION = "e2e-backups"
 
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from recovery.quepaxa import Shard as QuePaxaShard
     from recovery.encrypted_indexes import (
         GraphEdge,
         verify_dense_postings,
@@ -4043,6 +4044,7 @@ def _assert_table_protection(
     selected_nodes=None,
     inventory=None,
     raft_key_ids=None,
+    quepaxa_epoch=1,
 ):
     if cluster.backend == "quepaxa":
         return _assert_quepaxa_table_protection(
@@ -4052,6 +4054,7 @@ def _assert_table_protection(
             full_text=full_text,
             selected_nodes=selected_nodes,
             inventory=inventory,
+            epoch=quepaxa_epoch,
         )
     assert cluster.backend == "raft"
     # Raft always requires host volume protection. Check both ranges on
@@ -4133,6 +4136,7 @@ def _assert_quepaxa_table_protection(
     selected_nodes=None,
     inventory=None,
     rosters=None,
+    epoch=1,
 ):
     keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     key_id = json.loads(keyring.read_text())["active"]
@@ -4177,11 +4181,10 @@ def _assert_quepaxa_table_protection(
                 verify_store(path, owner, keyring, key_id)
             if full_text:
                 verify_text_segments(cluster.cli_binary, *table_stores[0], keyring)
-            journal = root / f"group-{group}" / f"node-{node}" / "wal"
+            # Resolve the expected generation from membership, never by
+            # selecting whichever predecessor or successor file is present.
+            journal = root / QuePaxaShard.wal_path(group, node, epoch)
             assert (journal / "wal.protection").is_file()
-            # These drills keep the original membership at epoch one. Bind
-            # the WAL to that roster and require the same routed application
-            # on every voter, including any that were offline for the write.
             cursor = (journal.parent / "quepaxa-applied.v1").read_bytes()
             assert len(cursor) == 92 and cursor[:4] == b"QPC2", journal
             assert int.from_bytes(cursor[4:12], "little") == group, journal
@@ -4192,7 +4195,7 @@ def _assert_quepaxa_table_protection(
             )
             verify_store(
                 journal,
-                f"quepaxa-wal/{incarnation}/{application}/{group}/1/{node}",
+                QuePaxaShard(group, application, epoch).wal_owner(node, incarnation),
                 journal_keyring,
                 journal_key_id,
             )
@@ -5986,22 +5989,75 @@ def test_encrypted_raft_generated_replacement(
 def test_encrypted_quepaxa_generated_replacement(
     request, monkeypatch, rate_limited_openai_embedder, chunked, outage
 ):
+    _run_vector_replacement(
+        request, monkeypatch, rate_limited_openai_embedder, "quepaxa", chunked, outage
+    )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("chunked", [False, True], ids=["generated", "chunked"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "raft",
+        pytest.param(
+            "quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+)
+def test_encrypted_vector_lost_volume(
+    request, monkeypatch, rate_limited_openai_embedder, backend, chunked
+):
+    _run_vector_replacement(
+        request,
+        monkeypatch,
+        rate_limited_openai_embedder,
+        backend,
+        chunked,
+        outage=True,
+        lose_volume=True,
+    )
+
+
+def _run_vector_replacement(
+    request, monkeypatch, provider, backend, chunked, outage, *, lose_volume=False
+):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    provider = rate_limited_openai_embedder
     provider.allow_all_requests()
     monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
-    for role in ("PRIMARY", "DATA", "WAL", "METADATA"):
-        monkeypatch.delenv(f"ANTFLY_QUEPAXA_{role}_KEYRING", raising=False)
-    with encrypted_image("quepaxa-vectors") as work:
+    for role in ("PRIMARY", "DATA", "WAL", "METADATA", "DATA_SNAPSHOT"):
+        monkeypatch.delenv(f"ANTFLY_{backend.upper()}_{role}_KEYRING", raising=False)
+    with encrypted_image(f"{backend}-vectors") as work, ExitStack() as mounts:
+        disks = {}
+        volumes = [None] * 4
+        if lose_volume:
+            # Any three of four voters include at least one of the last two.
+            # Isolate both before placement so the failed voter can disappear
+            # without taking a survivor or the replacement with it.
+            devices = {work.stat().st_dev}
+            for node in (6, 7):
+                disk = mounts.enter_context(ExitStack())
+                home = disk.enter_context(encrypted_image(f"vector-voter-{node}"))
+                assert home.is_mount() and home.stat().st_dev not in devices
+                devices.add(home.stat().st_dev)
+                disks[node] = disk
+                volumes[node - 4] = home
         monkeypatch.setenv("TMPDIR", str(work))
         cluster = ThreeByThreeBackupCluster(
             binary,
-            backend="quepaxa",
+            backend=backend,
+            data_volumes=tuple(volumes),
             root_parent=work,
             protect_primary=True,
-            protect_quepaxa_replica=True,
+            protect_quepaxa_replica=backend == "quepaxa",
+            protect_raft_transfer=backend == "raft",
+            protect_raft_wal=backend == "raft",
             data_voters=4,
             repair_placements=True,
             repair_failed_stores=outage,
@@ -6010,8 +6066,8 @@ def test_encrypted_quepaxa_generated_replacement(
         try:
             with requests.Session() as session:
                 session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-                cut = _replace_quepaxa_vector_voter(
-                    cluster, session, provider, chunked, outage
+                cut = _replace_vector_voter(
+                    cluster, session, provider, chunked, outage, disks
                 )
         finally:
             cluster.stop()
@@ -6019,9 +6075,10 @@ def test_encrypted_quepaxa_generated_replacement(
     record_volume_evidence(request)
 
 
-def _replace_quepaxa_vector_voter(cluster, session, provider, chunked, outage):
-    cluster._enroll_store_roots()
-    cluster._enroll_store_roots(prepare_pq=True)
+def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+        cluster._enroll_store_roots(prepare_pq=True)
     table = f"vectors_{time.time_ns()}"
     _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
     topology = wait_until(
@@ -6074,13 +6131,45 @@ def _replace_quepaxa_vector_voter(cluster, session, provider, chunked, outage):
     provider.deny_requests()
     cut = provider.stats()
     assert cut["successful_requests"] > 0
-    # QuePaxa accepts the request at a catalog coordinator.
-    url = f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{outgoing}/shutdown"
+    ring = Path(
+        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    )
+    markers = _retained_row_markers(dict(enumerate(keys)))
+    for row in docs.values():
+        markers.extend(_retained_row_markers(row))
+
+    def audit(node):
+        replica = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+        identity = (replica / "root_identity.checkpoint").read_bytes()
+        primary, owner = _table_directory_stores(
+            replica, group, identity, cluster.backend
+        )[0]
+        verify_dense_postings(cluster.cli_binary, primary, owner, ring, "generated")
+        _assert_markers_absent(replica, markers)
+
+    coordinator = (
+        1
+        if cluster.backend == "quepaxa"
+        else cluster.metadata_stable_leader_id(timeout_s=30)
+    )
+    assert coordinator
+    url = f"{cluster.metadata_admin_urls[coordinator - 1]}/internal/v1/nodes/{outgoing}/shutdown"
     if outage:
         lost = cluster.data_procs[outgoing - 4]
         lost.kill()
         lost.wait(timeout=10)
-    else:
+        if disks:
+            audit(outgoing)
+            directories = []
+            stores = _assert_table_protection(
+                cluster,
+                topology[1],
+                markers,
+                selected_nodes=(outgoing,),
+                inventory=directories,
+            )
+            _lose_voter_volume(cluster, outgoing, disks[outgoing], stores, directories)
+    if not outage or cluster.backend == "raft":
         response = requests.put(
             url,
             headers=internal_service_headers(),
@@ -6091,11 +6180,14 @@ def _replace_quepaxa_vector_voter(cluster, session, provider, chunked, outage):
 
     def admitted():
         cluster.assert_processes_alive(offline_data=(outgoing - 4,) if outage else ())
-        if not all(s and roster(s) == successors for s in cluster.metadata_snapshots()):
+        snapshots = cluster.metadata_snapshots()
+        if not all(s and roster(s) == successors for s in snapshots):
             return False
+        if cluster.backend == "raft":
+            return all(_raft_roster_applied(s, {group: successors}) for s in snapshots)
         if not all(
             (
-                cluster.root
+                cluster.data_volumes[n - 4]
                 / f"data-{n}-replicas"
                 / f"quepaxa-data-admitted-{group}-epoch-2"
             ).is_file()
@@ -6122,18 +6214,23 @@ def _replace_quepaxa_vector_voter(cluster, session, provider, chunked, outage):
     for proc in cluster.data_procs:
         proc.kill()
         proc.wait(timeout=10)
-    ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
-    markers = _retained_row_markers(dict(enumerate(keys)))
-    for row in docs.values():
-        markers.extend(_retained_row_markers(row))
-    for node in successors | {outgoing} if outage else successors:
-        replica = cluster.root / f"data-{node}-replicas"
-        identity = (replica / "root_identity.checkpoint").read_bytes()
-        primary, owner = _table_directory_stores(replica, group, identity)[0]
-        verify_dense_postings(cluster.cli_binary, primary, owner, ring, "generated")
-        _assert_markers_absent(replica, markers)
+    for node in successors:
+        audit(node)
+    if disks:
+        active = _assert_table_protection(
+            cluster,
+            topology[1],
+            markers,
+            selected_nodes=successors,
+            quepaxa_epoch=2,
+        )
+        assert stores.keys().isdisjoint(active)
+        assert set(stores.values()).isdisjoint(active.values())
+    if outage and not disks:
+        audit(outgoing)
     majority = {incoming, min(original)}
     cluster.restart_crashed_nodes(metadata=False, indices=[n - 4 for n in majority])
+    offline = tuple(n - 4 for n in cluster.data_node_ids if n not in majority)
     fresh = {"after": {"body": secrets.token_hex(24)}}
     _batch_cluster_docs_when_writable(
         cluster,
@@ -6141,9 +6238,55 @@ def _replace_quepaxa_vector_voter(cluster, session, provider, chunked, outage):
         table,
         inserts=fresh,
         api_url=writer,
-        offline_data=tuple(n - 4 for n in cluster.data_node_ids if n not in majority),
+        offline_data=offline,
     )
     assert check(majority, docs | fresh) == chunks
+    if disks:
+        assert not cluster.data_volumes[outgoing - 4].exists()
+        assert provider.stats() == cut
+        # Exercise new inference only for a deliberate source update. Swap
+        # the ranking to distinguish the recovered cut from the new one.
+        provider.allow_all_requests()
+        docs = {
+            key: {"content": (word + " revised ") * 5 + word + " end"}
+            for key, word in zip(keys, ("beta", "alpha"), strict=True)
+        }
+        probes = [
+            ("generated", [1.0, 0.0, 0.0], keys[1]),
+            ("generated", [0.0, 1.0, 0.0], keys[0]),
+        ]
+        result = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts=docs,
+            api_url=writer,
+            offline_data=offline,
+            sync_level="full_index",
+            timeout_s=60,
+        )
+        assert result is not None and result["inserted"] == len(docs)
+        updated = check(majority, docs | fresh)
+        if chunked:
+            assert updated != chunks
+        provider.deny_requests()
+        previous = cut
+        cut = provider.stats()
+        assert cut["successful_requests"] > previous["successful_requests"]
+        for row in docs.values():
+            markers.extend(_retained_row_markers(row))
+        markers.extend(_retained_row_markers(fresh["after"]))
+        for node in majority:
+            proc = cluster.data_procs[node - 4]
+            proc.kill()
+            proc.wait(timeout=10)
+            audit(node)
+        # Rejoin the survivor that missed the overwrite under the new roster.
+        cluster.restart_crashed_nodes(
+            metadata=False, indices=[n - 4 for n in successors]
+        )
+        assert check(successors, docs | fresh) == updated
+        assert not cluster.data_volumes[outgoing - 4].exists()
     return cut
 
 

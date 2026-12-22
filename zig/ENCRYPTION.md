@@ -11609,7 +11609,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 33-case recovery check from the repository root with the E2E
+Run the 37-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -12567,6 +12567,27 @@ must read the new write and preserve the original rankings and stored
 chunks with the provider disabled. These tests simulate a process loss
 with an accessible encrypted volume. They do not test permanent loss of
 the volume or simultaneous loss of two replicas.
+
+A separate four-case [lost-volume fixture](e2e/antfly/test_backup_restore.py)
+passed on the same stripped Debug CLI for Raft and QuePaxa with both
+whole-document and chunked embeddings. It stops one original voter,
+authenticates its encrypted directories and dense posting files, and
+detaches its dedicated encrypted APFS image. The directory inventory
+changes from a verified retirement dependency to unverified after the
+image disappears. Either outcome blocks retirement. The disk remains
+absent for the rest of the drill. The test authenticates the three
+successors' directory keys, checks that their owner and store IDs are
+disjoint from the lost inventory, and binds QuePaxa WALs to epoch two.
+
+The incoming voter and one survivor restart with inference disabled
+and commit another row. The fixture then enables the local provider
+for a deliberate overwrite that reverses the two rankings. After a
+full-index acknowledgment it disables the provider again, stops both
+voters and reopens all three successors, including the survivor that
+missed the overwrite. It checks local rows, rankings, materialized
+chunks and provider request counts. This exercises a single lost
+voter volume within one host. Hosted disk replacement and recovery
+using cloud identities remain separate qualifications.
 
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared

@@ -157,6 +157,12 @@ FOCUSED = {
                 "quepaxa-document",
                 "quepaxa-relational",
             ),
+            "test_encrypted_vector_lost_volume": (
+                "raft-generated",
+                "raft-chunked",
+                "quepaxa-generated",
+                "quepaxa-chunked",
+            ),
             "test_encrypted_raft_replacement_voter": (
                 "1-drain",
                 "1-outage",

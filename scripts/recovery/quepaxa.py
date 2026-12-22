@@ -40,6 +40,13 @@ class Shard:
         ):
             raise ValueError("invalid QuePaxa group, application or epoch")
 
+    @staticmethod
+    def wal_path(group, node, epoch):
+        if not (_positive(group, 63) and _positive(node, 64) and _positive(epoch, 64)):
+            raise ValueError("invalid QuePaxa WAL location")
+        suffix = "" if epoch == 1 else f"-quepaxa-epoch-{epoch}"
+        return f"group-{group}/node-{node}{suffix}/wal"
+
     def wal_owner(self, node, incarnation_hex):
         _validate_voter(node, incarnation_hex)
         return (
@@ -109,8 +116,7 @@ def data_directories(node, incarnation_hex, root, shards):
             raise ValueError("duplicate active QuePaxa group")
         groups.add(group)
         prefix = f"group-{group}"
-        suffix = "" if shard.epoch == 1 else f"-quepaxa-epoch-{shard.epoch}"
-        wal = f"{prefix}/node-{node}{suffix}/wal"
+        wal = Shard.wal_path(group, node, shard.epoch)
         owner = shard.wal_owner(node, incarnation_hex)
         primary = hashlib.sha256(
             b"antfly/embedded/directory-table-owner/v1\0"
