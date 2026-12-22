@@ -65,6 +65,26 @@ registration or choose a fresh suffix. Never silently overwrite a partial stage.
    job and retained reader. Remove dependencies in reverse order. No automatic
    deletion or garbage collection runs as part of promotion.
 
+## Creating indexes on a populated table
+
+Managed admission records one resumable source scan for each new consumer.
+Each scan selects the requested page or chunk outputs and their transitive
+inputs. The journal preserves that selection across restart. A page index
+does not request every chunk, embedding or caption derived from the page.
+The worker may create missing outputs and check existing fingerprints as
+usual. Attaching an index can therefore process **all** missing sources for
+that index. Finish a bounded pilot before attaching either consumer.
+
+When the same document appears in both builds, the worker combines the
+selected paths. An explicit reprocess also includes the requested producer's
+downstream consumers. An ordinary source mutation still runs the full plan.
+Opening the table after a catalog change does not start a second scan.
+For a new text consumer, a current replay cursor and producer receipts do
+not prove that historical units or chunks were indexed. A reused producer
+can settle without emitting a new text write. The bounded snapshot build
+and catch-up must publish the new projection before it can serve. The
+alias keeps routing searches to the previously qualified generation.
+
 ## Startup and missing receipts
 
 A local text or graph consumer may have a published projection but lack the

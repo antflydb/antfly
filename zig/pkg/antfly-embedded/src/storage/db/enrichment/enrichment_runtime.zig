@@ -14401,7 +14401,7 @@ const SharedPdfWindowScheduler = struct {
         // Do not pre-execute a receipt check or mark it complete here.
         // Its ordered owner must validate the manifest and publish the outcome.
         if (self.receipt_group) |group| {
-            if (group.includesProducer(requestArtifactName(request))) return;
+            if (group.receiptConsumers(requestArtifactName(request)) != null) return;
         }
         switch (try self.textConsumerReuse(request, source_url, outer.config_json, consumer.config)) {
             .complete => {
@@ -17315,7 +17315,9 @@ const DocumentPreparationPipeline = struct {
         var checked_scope = false;
         var target: ?[]const u8 = null;
         for (requests) |request| {
-            if (!eligible(request) or !next.includesProducer(requestArtifactName(request))) continue;
+            if (!eligible(request)) continue;
+            const selected = next.producers != null and next.includesProducer(requestArtifactName(request));
+            if (!selected and next.producers != null and next.first_target_sequence == 0) continue;
             var cfg = asset_producer_mod.parseProducerConfig(self.runtime.alloc, request.producer_json) catch continue;
             defer cfg.deinit(self.runtime.alloc);
             if (cfg.type != .document_extraction) continue;
@@ -17325,10 +17327,10 @@ const DocumentPreparationPipeline = struct {
             const manifest = try storeGetOptionalAllocWithRetry(self.runtime, key);
             defer if (manifest) |v| self.runtime.alloc.free(v);
             if (manifest != null) continue; // Preserve the zero-fetch replay/repair fast paths.
-            if (next.first_target_sequence != 0) {
+            if (next.first_target_sequence != 0 and !selected) {
                 const generation = try extractionReceiptSequence(self.runtime, request.doc_key, requestArtifactName(request), request.producer_json);
                 if (!next.targets(generation orelse 0)) continue;
-            } else if (!checked_scope and requests.len > 1 and next.sequence != 0 and !next.coalesced) {
+            } else if (!selected and !checked_scope and requests.len > 1 and next.sequence != 0 and !next.coalesced) {
                 checked_scope = true;
                 for (requests) |candidate| {
                     if (candidate.kind != .asset) continue;
@@ -18954,7 +18956,7 @@ fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker
     for (requests) |request| {
         const dependent = outputs.contains(request.upstream_artifact_name) or (request.input_kind != .document and outputs.contains(request.artifact_name));
         const target = request.kind == .asset and pending.targets(request.reprocess_generation);
-        // Receipt discovery already planned the upstream closure. Unlike an
+        // Index discovery already planned the upstream closure. Unlike an
         // explicit reprocess, it must not fan back out into sibling consumers.
         const output = enrichment_types.generatedOutputName(request);
         const selected = pending.producers != null and pending.includesProducer(output);
@@ -18965,7 +18967,7 @@ fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker
             defer scheduler.mutex.unlock(io);
             if (!try scheduler.state.hasLogical(runtime.alloc, logicalRequestFingerprint(request))) continue;
         }
-        if (output.len != 0 and !selected) try outputs.put(runtime.alloc, output, {});
+        if (output.len != 0 and (!selected or target or dependent)) try outputs.put(runtime.alloc, output, {});
         requests[count] = request;
         count += 1;
     }
@@ -22804,7 +22806,7 @@ fn processDocumentExtractionAsset(
     // before reusing it. A missing output or an explicit job can still run.
     const receipt_only = !force_reprocess and (existing_manifest != null or existing_state != null) and
         if (runtime.shared_pdf_windows) |shared|
-            if (shared.receipt_group) |group| group.includesProducer(artifact_name) else false
+            if (shared.receipt_group) |group| group.receiptConsumers(artifact_name) != null else false
         else
             false;
     if (receipt_only and !try @import("document_extraction_completion.zig").matchesReceipt(

@@ -211,40 +211,46 @@ fn appendUniqueStringIndexed(alloc: Allocator, list: *std.ArrayListUnmanaged([]c
 /// artifact keyspaces. Older workers retain the ordinary document wake.
 /// One entry per planned output bounds decoded scope by the input window.
 const producer_prefix = "\x00\x00__source_replay_v1__:";
+const admission_prefix = "\x00\x00__index_replay_v1__:";
 
 pub fn isEnrichmentReplayKey(key: []const u8) bool {
-    return internal_keys.isAssetReprocessReceiptKey(key) or std.mem.startsWith(u8, key, producer_prefix);
+    return internal_keys.isAssetReprocessReceiptKey(key) or std.mem.startsWith(u8, key, producer_prefix) or std.mem.startsWith(u8, key, admission_prefix);
 }
 
 pub const ReplayProducer = struct {
     document: []const u8,
     name: []const u8,
-    index: []const u8,
+    // Only receipt recovery carries a consumer. Admission selects outputs but
+    // retains normal generation and fingerprint checks for missing or stale data.
+    index: ?[]const u8,
 
     pub fn decode(key: []const u8) !?ReplayProducer {
-        if (!std.mem.startsWith(u8, key, producer_prefix)) return null;
-        const raw = key[producer_prefix.len..];
+        const admission = std.mem.startsWith(u8, key, admission_prefix);
+        if (!admission and !std.mem.startsWith(u8, key, producer_prefix)) return null;
+        const raw = key[if (admission) admission_prefix.len else producer_prefix.len..];
         if (raw.len < 8) return error.InvalidBinaryRecord;
         const doc_size = std.mem.readInt(u32, raw[0..4], .little);
         const name_size = std.mem.readInt(u32, raw[4..8], .little);
         if (doc_size >= raw.len - 8 or name_size == 0) return error.InvalidBinaryRecord;
         const rest = raw[8 + @as(usize, doc_size) ..];
-        if (name_size >= rest.len) return error.InvalidBinaryRecord;
-        return .{ .document = raw[8..][0..doc_size], .name = rest[0..name_size], .index = rest[name_size..] };
+        if (if (admission) name_size != rest.len else name_size >= rest.len) return error.InvalidBinaryRecord;
+        return .{ .document = raw[8..][0..doc_size], .name = rest[0..name_size], .index = if (admission) null else rest[name_size..] };
     }
 
     pub fn encode(self: ReplayProducer, alloc: Allocator) ![]u8 {
         var sizes: [8]u8 = undefined;
         std.mem.writeInt(u32, sizes[0..4], std.math.cast(u32, self.document.len) orelse return error.InvalidBatchRequest, .little);
         std.mem.writeInt(u32, sizes[4..8], std.math.cast(u32, self.name.len) orelse return error.InvalidBatchRequest, .little);
-        if (self.name.len == 0 or self.index.len == 0) return error.InvalidBatchRequest;
-        return std.mem.concat(alloc, u8, &.{ producer_prefix, &sizes, self.document, self.name, self.index });
+        if (self.name.len == 0) return error.InvalidBatchRequest;
+        const index = self.index orelse return std.mem.concat(alloc, u8, &.{ admission_prefix, &sizes, self.document, self.name });
+        if (index.len == 0) return error.InvalidBatchRequest;
+        return std.mem.concat(alloc, u8, &.{ producer_prefix, &sizes, self.document, self.name, index });
     }
 };
 
 /// Encode only the page owner's generated refs. Ordinary writes never pass
 /// through here, so an ordinary journal entry cannot acquire a restricted plan.
-pub fn scopeReceiptReplay(alloc: Allocator, batch: *derived_types.DerivedBatch, index: []const u8) !void {
+pub fn scopeProducerReplay(alloc: Allocator, batch: *derived_types.DerivedBatch, index: ?[]const u8) !void {
     const refs = batch.generated_enrichment_refs;
     const keys = try alloc.alloc([]const u8, refs.len);
     var initialized: usize = 0;

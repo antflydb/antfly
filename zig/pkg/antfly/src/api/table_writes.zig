@@ -30392,7 +30392,12 @@ fn catchUpManagedIndexCreate(
         return .retry;
     }
 
-    const requires_enrichment_replay = try db.core.indexRequiresEnrichmentReplay(index_name);
+    // Text and graph admission already ran the durable producer scan. Only
+    // vector consumers need the legacy embedding catch-up below. A physical
+    // index name is not a producer name and can select an unrelated artifact.
+    const cfg = db.core.index_manager.get(index_name) orelse return error.IndexNotFound;
+    const requires_enrichment_replay = (cfg.kind == .dense_vector or cfg.kind == .sparse_vector) and
+        try db.core.indexRequiresEnrichmentReplay(index_name);
     if (requires_enrichment_replay) {
         // A completed managed dense generation already proves source outcome
         // coverage, durable replay convergence, physical artifact cardinality,

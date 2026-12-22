@@ -103,7 +103,7 @@ pub const PendingDocumentGroup = struct {
     pub fn receiptConsumers(self: *const PendingDocumentGroup, name: []const u8) ?[]const []const u8 {
         const producers = self.producers orelse return null;
         const consumers = producers.get(name) orelse return null;
-        return consumers.items;
+        return if (consumers.items.len == 0) null else consumers.items;
     }
 
     fn addProducer(self: *@This(), alloc: Allocator, producer: change_journal_mod.ReplayProducer) !void {
@@ -114,8 +114,11 @@ pub const PendingDocumentGroup = struct {
             try names.put(alloc, owned, .empty);
             break :blk names.getPtr(owned).?;
         };
-        for (consumers.items) |index| if (std.mem.eql(u8, index, producer.index)) return;
-        const index = try alloc.dupe(u8, producer.index);
+        // An admission-only entry needs no consumer allocation. Coalescing
+        // with a receipt for this output must retain its publication guard.
+        const owner = producer.index orelse return;
+        for (consumers.items) |index| if (std.mem.eql(u8, index, owner)) return;
+        const index = try alloc.dupe(u8, owner);
         errdefer alloc.free(index);
         try consumers.append(alloc, index);
     }
@@ -136,8 +139,14 @@ pub const PendingDocumentGroup = struct {
     fn merge(self: *PendingDocumentGroup, alloc: Allocator, sequence: u64, scoped: bool) void {
         self.coalesced = self.coalesced or self.sequence != sequence;
         self.sequence = sequence;
-        self.first_target_sequence = 0;
-        if (!scoped) self.clearProducers(alloc);
+        if (!scoped) {
+            // Only an ordinary source mutation broadens the plan. A targeted
+            // reprocess and index discovery may arrive in either order.
+            self.first_target_sequence = 0;
+            self.clearProducers(alloc);
+        } else if (self.first_target_sequence != 0 and self.producers == null) {
+            self.producers = .empty;
+        }
     }
 
     pub fn targets(self: PendingDocumentGroup, generation: u64) bool {
@@ -936,8 +945,13 @@ const EnrichmentGroupContext = struct {
             defer if (owner) |doc| ctx.alloc.free(doc);
             for (record.changed_doc_keys) |key| {
                 const targeted = owner != null and std.mem.eql(u8, owner.?, key);
-                const first = if (!targeted) 0 else if (ctx.pending.get(key)) |prev| prev.first_target_sequence else sequence;
-                try appendPendingDocumentGroup(ctx.alloc, ctx.pending, sequence, key);
+                const prior = ctx.pending.get(key);
+                const selected = if (prior) |prev| prev.producers != null else false;
+                const first = if (prior) |prev|
+                    if (selected and prev.first_target_sequence == 0) sequence else prev.first_target_sequence
+                else
+                    sequence;
+                try appendDocumentGroup(ctx.alloc, ctx.pending, sequence, key, targeted and selected);
                 if (targeted) ctx.pending.getPtr(key).?.first_target_sequence = first;
             }
         } else {
@@ -2183,6 +2197,40 @@ test "replay source enrichment duplicate updates at map capacity do not allocate
     try std.testing.expectEqual(@as(u32, 6), pending.count());
 }
 
+test "replay source enrichment unions targeted jobs with index admission in either order" {
+    const alloc = std.testing.allocator;
+    const doc = "a\x00b";
+    const receipt = try @import("../artifact_reprocess_intent.zig").receiptKeyAlloc(alloc, doc, "retry");
+    defer alloc.free(receipt);
+    const admission = try (change_journal_mod.ReplayProducer{ .document = doc, .name = "pages", .index = null }).encode(alloc);
+    defer alloc.free(admission);
+    for ([_]bool{ false, true }) |job_first| {
+        var scratch: change_journal_mod.BorrowedBinaryRecordScratch = .{};
+        defer scratch.deinit(alloc);
+        var pending = std.StringHashMapUnmanaged(PendingDocumentGroup).empty;
+        defer cleanupPendingDocumentGroupMap(alloc, &pending);
+        var ctx: EnrichmentGroupContext = .{ .alloc = alloc, .pending = &pending, .scratch = &scratch };
+        const job_sequence: u64 = if (job_first) 1 else 2;
+        for (1..4) |sequence| {
+            const key = if (sequence == job_sequence) receipt else admission;
+            const raw = try change_journal_mod.encodeRecord(alloc, .{
+                .sequence = sequence,
+                .changed_doc_keys = &.{doc},
+                .changed_artifact_keys = if (sequence == 3) &.{} else &.{key},
+                .target_hints = &.{.enrichment},
+            });
+            defer alloc.free(raw);
+            try EnrichmentGroupContext.consume(&ctx, sequence, raw);
+            if (sequence < 2) continue;
+            const group = pending.get(doc).?;
+            try std.testing.expect(group.includesProducer("pages"));
+            try std.testing.expect(group.receiptConsumers("pages") == null);
+            try std.testing.expectEqual(sequence == 2, group.targets(job_sequence));
+            try std.testing.expectEqual(sequence == 3, group.includesProducer("unrelated"));
+        }
+    }
+}
+
 test "replay source enrichment receipt selections union and ordinary writes win in either order" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReceiptReplayUnion, .{});
 }
@@ -2201,7 +2249,7 @@ fn checkReceiptReplayUnion(alloc: Allocator) !void {
         const encoded = if (producer.len != 0) try (change_journal_mod.ReplayProducer{
             .document = doc,
             .name = producer,
-            .index = if (sequence == 3) "second" else "first",
+            .index = if (sequence == 2) null else if (sequence == 3) "second" else "first",
         }).encode(fixture) else null;
         defer if (encoded) |key| fixture.free(key);
         var record = try change_journal_mod.recordFromDerivedBatch(fixture, .{
@@ -2216,6 +2264,7 @@ fn checkReceiptReplayUnion(alloc: Allocator) !void {
         try std.testing.expectEqual(sequence, group.sequence);
         try std.testing.expect(group.includesProducer("left"));
         if (sequence == 3) try std.testing.expectEqual(@as(usize, 2), group.receiptConsumers("left").?.len);
+        try std.testing.expect(group.receiptConsumers("right") == null);
         try std.testing.expectEqual(sequence >= 2, group.includesProducer("right"));
         try std.testing.expectEqual(sequence >= 4, group.includesProducer("unrelated"));
     }
