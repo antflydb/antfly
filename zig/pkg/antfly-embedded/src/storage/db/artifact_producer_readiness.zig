@@ -628,27 +628,40 @@ pub const LocalCoverage = struct {
         scope: ?[]const u8,
         multiple_sources: bool,
     };
+    pub const Projection = struct {
+        targets: []const Target = &.{},
+        text_indexes: [][]u8 = &.{},
+        feeds_graph: bool = false,
+    };
     const Route = struct {
         ordinal: ?u32 = null,
+        feeds_graph: bool = false,
         targets: std.ArrayList(Target) = .empty,
     };
     by_producer: std.StringHashMapUnmanaged(Route) = .empty,
 
     pub fn targetsFor(self: *const @This(), plan: *const Manager.WritePlanSnapshot, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) ![]const Target {
+        return (try self.projectionFor(plan, request)).targets;
+    }
+
+    pub fn projectionFor(self: *const @This(), plan: *const Manager.WritePlanSnapshot, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !Projection {
         const name = @import("enrichment/enrichment_types.zig").requestArtifactName(request);
-        const route = self.by_producer.getPtr(name) orelse return &.{};
+        const route = self.by_producer.getPtr(name) orelse return .{};
         // Check the actual recipe on every publication. Usually there is
         // one candidate. If several definitions share an output, fall back
         // to the plan's canonical lookup.
-        if (route.ordinal) |ordinal| {
-            if (@import("artifact_producer_input.zig").sameDefinition(request, plan.generated_templates[ordinal])) return route.targets.items;
-        }
-        const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-        _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
-        return route.targets.items;
+        const ordinal = resolved: {
+            if (route.ordinal) |candidate| {
+                if (@import("artifact_producer_input.zig").sameDefinition(request, plan.generated_templates[candidate])) break :resolved candidate;
+            }
+            const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+            const node = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
+            break :resolved node.template orelse return error.ArtifactCatalogDrift;
+        };
+        return .{ .targets = route.targets.items, .text_indexes = plan.generated_templates[ordinal].consumer_indexes, .feeds_graph = route.feeds_graph };
     }
 
-    pub fn init(manager: *const Manager, plan: *Plan) !@This() {
+    pub fn init(manager: *const Manager, plan: *Plan, templates: []const @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !@This() {
         var result: @This() = .{};
         if (plan.providers.len == 0) return result;
         for (manager.text_indexes.items) |entry| {
@@ -669,7 +682,14 @@ pub const LocalCoverage = struct {
         }
         for (plan.nodes) |node| {
             if (node.kind != .generated or (node.generated_kind != .asset and node.generated_kind != .chunk_text)) continue;
-            if (result.by_producer.getPtr(node.artifact)) |route| route.ordinal = node.template;
+            const ordinal = node.template orelse return error.ArtifactCatalogDrift;
+            if (result.by_producer.getPtr(node.artifact)) |route| {
+                route.ordinal = ordinal;
+            } else if (templates[ordinal].consumer_indexes.len != 0) {
+                // Some legacy defaults receive text without an artifact
+                // receipt. Preserve the template's routing in this case too.
+                try result.by_producer.putNoClobber(plan.arena.allocator(), node.artifact, .{ .ordinal = ordinal });
+            }
         }
         return result;
     }
@@ -679,6 +699,7 @@ pub const LocalCoverage = struct {
         const source = try a.dupe(u8, name);
         const entry = try self.by_producer.getOrPut(a, localSourceOwner(plan, source));
         if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (config.kind == .graph and std.mem.eql(u8, entry.key_ptr.*, source)) entry.value_ptr.feeds_graph = true;
         const scope = if (count_sources != 0) try localScopeForRequirements(a, config.name, source, plan, null) else null;
         try entry.value_ptr.targets.append(a, .{
             .index = if (scope) |value| value[0..config.name.len] else try a.dupe(u8, config.name),
