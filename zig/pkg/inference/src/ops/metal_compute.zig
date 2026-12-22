@@ -1728,6 +1728,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         hidden_size: usize,
     };
 
+    const HostNormWeightCopy = struct {
+        values: []f32,
+        device: MetalTensor,
+    };
+    const host_norm_weight_device_cache_capacity = 256;
+
     const AdjustedNormWeightKey = struct {
         source_buf: usize,
         scalar_bits: u32,
@@ -1938,6 +1944,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Device copies of small model norm weights, by the model value's identity.
     model_norm_weight_device_cache: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
     adjusted_norm_weight_device_cache: std.AutoHashMapUnmanaged(AdjustedNormWeightKey, MetalTensor) = .empty,
+    /// Device copies of small host norm weights that carry no model identity
+    /// (a weight with its offset added for one forward), by their values.
+    host_norm_weight_device_cache: std.AutoHashMapUnmanaged(u64, HostNormWeightCopy) = .empty,
     ocr_carriers: [@typeInfo(OcrCarrierKind).@"enum".field_names.len]?MetalTensor = @splat(null),
     ocr_carrier_allocations: usize = 0,
     ocr_carrier_reuses: usize = 0,
@@ -6775,6 +6784,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var adjusted_norm_it = self.adjusted_norm_weight_device_cache.iterator();
         while (adjusted_norm_it.next()) |entry| entry.value_ptr.deinit();
         self.adjusted_norm_weight_device_cache.deinit(self.allocator);
+        var host_norm_it = self.host_norm_weight_device_cache.valueIterator();
+        while (host_norm_it.next()) |copy| {
+            copy.device.deinit();
+            self.allocator.free(copy.values);
+        }
+        self.host_norm_weight_device_cache.deinit(self.allocator);
         if (self.readback_staging) |*staging| staging.deinit();
         for (&self.token_slots) |*slot| if (slot.*) |*staging| staging.deinit();
         var model_norm_it = self.model_norm_weight_device_cache.valueIterator();
@@ -26722,7 +26737,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         const input_metal = if (input_buf.metal_tensor) |*tensor| tensor else return null;
         if (!input_metal.isDevice()) return null;
-        const slot = (try self.ensureDynamicRmsNormSlot(weight, head_dim)) orelse return null;
+        const kept_weight = try self.hostNormWeightDeviceCt(weight);
+        defer if (kept_weight) |kept| freeOp(ctx, kept);
+        const slot = (try self.ensureDynamicRmsNormSlot(kept_weight orelse weight, head_dim)) orelse return null;
         var input_mt = try input_metal.retainedCopy();
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         const tensor = (try metal_runtime.decoderRuntimeApplyHeadRmsNormRopeBatched(self.provider_impl, .{
@@ -35219,6 +35236,41 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const kept = try device.retainedCopy();
         self.model_norm_weight_device_cache.putAssumeCapacityNoClobber(key, kept);
         return device;
+    }
+
+    /// A device tensor holding the values of a small host norm weight that
+    /// was made for one forward, kept by those values. Such a weight has a
+    /// new identity every forward, so a prepared slot keyed by identity is
+    /// rebuilt each time, and the rebuild's private upload waits for the
+    /// frame in flight. Null for a weight that already has an identity to
+    /// keep a slot by, and when the cache is full or switched off
+    /// (`ANTFLY_METAL_DISABLE_HOST_NORM_WEIGHT_DEVICE_CACHE=1`).
+    fn hostNormWeightDeviceCt(self: *MetalCompute, weight: CT) !?CT {
+        const buf = toBuf(weight);
+        const count = bufElemCount(buf);
+        if (buf.lazy_entry != null or buf.persistent_model or buf.mutable_state or buf.metal_tensor != null or
+            buf.lazy_multiply != null or buf.integer_storage or hasHostView(buf) or bufHasAnyQuantizedStorage(buf) or
+            buf.native_dense_bytes != null or count == 0 or buf.data.len != count or count > 16 * 1024) return null;
+        if (getenvBool("ANTFLY_METAL_DISABLE_HOST_NORM_WEIGHT_DEVICE_CACHE")) return null;
+        const values = buf.data;
+        var hasher = std.hash.Wyhash.init(count);
+        hasher.update(std.mem.sliceAsBytes(values));
+        const key = hasher.final();
+        if (self.host_norm_weight_device_cache.getPtr(key)) |cached| {
+            // Equal bits, not equal floats: the copy stands in for the weight.
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(cached.values), std.mem.sliceAsBytes(values))) return null;
+            return try self.ctFromRetainedDeviceTensor(&cached.device);
+        }
+        if (self.host_norm_weight_device_cache.count() >= host_norm_weight_device_cache_capacity) return null;
+        try self.host_norm_weight_device_cache.ensureUnusedCapacity(self.allocator, 1);
+        const kept = try self.allocator.dupe(f32, values);
+        errdefer self.allocator.free(kept);
+        const shape = [_]i32{@intCast(count)};
+        var device = try self.deviceTensorFromF32Slice(values, &shape);
+        errdefer self.retireTemporaryWorkspaceValue(&device);
+        const result = try self.ctFromRetainedDeviceTensor(&device);
+        self.host_norm_weight_device_cache.putAssumeCapacityNoClobber(key, .{ .values = kept, .device = device });
+        return result;
     }
 
     fn unitRmsWeightDeviceTensor(self: *MetalCompute, dim: usize) !?MetalTensor {

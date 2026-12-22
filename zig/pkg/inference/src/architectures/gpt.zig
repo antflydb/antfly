@@ -812,6 +812,8 @@ pub fn qwen35PlainStepServes(config: *const Config) bool {
 /// operands. The slots start as copies of the sequence's eager state, and
 /// `writeBack` returns the committed state to it.
 pub const PlainRecurrentState = struct {
+    const CopyFrame = @import("../execution/submission.zig").Scope;
+
     allocator: std.mem.Allocator,
     cache: *RecurrentStateCache,
     conv: [][2]?CT,
@@ -859,28 +861,49 @@ pub const PlainRecurrentState = struct {
         };
         errdefer made.release(cb);
         const slot = position % 2;
-        for (cache.layers, 0..) |*state, layer| {
+        for (cache.layers, 0..) |_, layer| {
             if (!config.layerHasRecurrentState(layer)) continue;
-            const pair = (try views(cb, state)) orelse {
-                made.deinit(cb);
-                return null;
-            };
-            defer for (pair) |view| cb.free(view);
-            for ([_]*[2]?CT{ &conv[layer], &recurrent[layer] }, pair, [_]usize{ made.conv_elements, made.recurrent_elements }) |slots, view, elements| {
+            for ([_]*[2]?CT{ &conv[layer], &recurrent[layer] }, [_]usize{ made.conv_elements, made.recurrent_elements }) |slots, elements| {
                 for (slots) |*value| value.* = (try cb.allocUninitF32Shape(&.{ 1, @intCast(elements) })) orelse {
                     made.deinit(cb);
                     return null;
                 };
-                try copy(cb, slots[slot].?, view, elements);
             }
         }
+        // The slots exist before the frame opens, so none of them is a
+        // frame allocation.
+        var frame = try copyFrame(cb);
+        defer frame.deinit();
+        for (cache.layers, 0..) |*state, layer| {
+            if (!config.layerHasRecurrentState(layer)) continue;
+            const pair = (try views(cb, state)) orelse {
+                frame.deinit();
+                made.deinit(cb);
+                return null;
+            };
+            defer for (pair) |view| cb.free(view);
+            try copy(cb, conv[layer][slot].?, pair[0], made.conv_elements);
+            try copy(cb, recurrent[layer][slot].?, pair[1], made.recurrent_elements);
+        }
+        try frame.finish();
         return made;
+    }
+
+    /// One command frame for every layer's state copies. Unframed, each
+    /// copy is its own submission and waits for it: two per recurrent layer
+    /// when a request's planned steps begin and again when they end.
+    /// `ANTFLY_GPT_PLAIN_RECURRENT_COPY_FRAME=0` restores that.
+    fn copyFrame(cb: *const ComputeBackend) !CopyFrame {
+        if (!platform.env.getenvBoolDefault("ANTFLY_GPT_PLAIN_RECURRENT_COPY_FRAME", true)) return .{ .backend = cb };
+        return CopyFrame.begin(cb);
     }
 
     /// Copy the committed state into the sequence's eager state, which
     /// eager decode and later requests read.
     pub fn writeBack(self: *const PlainRecurrentState, cb: *const ComputeBackend) !void {
         const slot = self.committed % 2;
+        var frame = try copyFrame(cb);
+        defer frame.deinit();
         for (self.cache.layers, self.conv, self.recurrent) |*state, conv, recurrent| {
             if (conv[0] == null) continue;
             const pair = (try views(cb, state)) orelse return error.UnsupportedOperation;
@@ -888,6 +911,7 @@ pub const PlainRecurrentState = struct {
             try copy(cb, pair[0], conv[slot].?, self.conv_elements);
             try copy(cb, pair[1], recurrent[slot].?, self.recurrent_elements);
         }
+        try frame.finish();
     }
 
     fn release(self: *PlainRecurrentState, cb: *const ComputeBackend) void {
@@ -1216,6 +1240,61 @@ fn checkHeadNormRopeRewriteOnDevice(cb: ComputeBackend, reference: ComputeBacken
 test "GPT head norm and RoPE of one row run as the fused kernel through a Metal plan" {
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(populateHeadNorm, checkHeadNormRopeRewriteOnDevice);
+}
+
+/// Qwen 3.5 adds an offset to its head norm weights, so every decode step
+/// hands the fused kernel a host weight with a new identity. The backend
+/// keeps one device copy per distinct set of values; a weight with other
+/// values gets its own copy rather than the first one's.
+fn checkHeadNormRopeKeepsHostWeight(cb: ComputeBackend, reference: ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const metal: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    metal.frame_parallel_row_kernels = true;
+    const heads = 6;
+    const head_dim = 128;
+    var row: [heads * head_dim]f32 = undefined;
+    for (&row, 0..) |*value, i| value.* = (@as(f32, @floatFromInt((i * 37 + 11) % 101)) - 50) * 0.02;
+    const before = metal.host_norm_weight_device_cache.count();
+    for ([_]f32{ 1.0, 0.25 }, 1..) |offset, distinct| {
+        var values: [head_dim]f32 = undefined;
+        for (&values, 0..) |*value, i| value.* = offset + @as(f32, @floatFromInt(i % 13)) * 0.03125;
+        for ([_]usize{ 0, 1, 7, 300 }) |position| {
+            const want = want: {
+                const input = try reference.fromFloat32Shape(&row, &.{ heads, head_dim });
+                defer reference.free(input);
+                const weight = try reference.fromFloat32Shape(&values, &.{head_dim});
+                defer reference.free(weight);
+                const normed = try reference.rmsNorm(input, weight, head_dim, 1e-6);
+                defer reference.free(normed);
+                const joined = (try reference.cloneTensorShape(normed, &.{ 1, heads * head_dim })) orelse return error.ReshapeFailed;
+                defer reference.free(joined);
+                const rotated = try reference.rope(joined, 1, head_dim, head_dim, 1_000_000, 1, position, false);
+                defer reference.free(rotated);
+                break :want try reference.toFloat32(rotated, a);
+            };
+            defer a.free(want);
+            // The weight stays on the host, as the model's adjusted weight
+            // does; the row comes from a device projection.
+            metal.upload_f32_inputs = false;
+            const weight = try cb.fromFloat32Shape(&values, &.{head_dim});
+            defer cb.free(weight);
+            metal.upload_f32_inputs = true;
+            const input = try cb.fromFloat32Shape(&row, &.{ 1, heads * head_dim });
+            defer cb.free(input);
+            const rotated = (try cb.rmsNormHeadsRope(input, weight, 1, heads * head_dim, head_dim, head_dim, 1e-6, 1_000_000, 1, position, 1, false, 1)) orelse return error.TestUnexpectedResult;
+            defer cb.free(rotated);
+            const got = try cb.toFloat32(rotated, a);
+            defer a.free(got);
+            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-5);
+            if (!platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_HOST_NORM_WEIGHT_DEVICE_CACHE", false))
+                try std.testing.expectEqual(before + distinct, metal.host_norm_weight_device_cache.count());
+        }
+    }
+}
+
+test "GPT head norm keeps one device copy of a host weight rebuilt every step on Metal" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(populateHeadNorm, checkHeadNormRopeKeepsHostWeight);
 }
 
 test "GPT head norm and RoPE of one row run as the fused kernel through a CUDA plan" {
