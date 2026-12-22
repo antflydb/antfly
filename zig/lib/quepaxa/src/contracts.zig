@@ -2621,9 +2621,17 @@ test "an ordered imported prefix survives successor installation and cold reopen
 }
 
 test "cold successor majorities preserve receipts and fence delayed votes across reused rosters" {
-    try checkColdSuccessors(3, &.{ .{ 1, 2, 3 }, .{ 2, 3, 4 }, .{ 5, 6, 7 }, .{ 7, 1, 8 } });
-    try checkColdSuccessors(5, &.{ .{ 1, 2, 3, 4, 5 }, .{ 3, 4, 5, 6, 7 }, .{ 8, 9, 10, 11, 12 }, .{ 12, 1, 8, 13, 14 } });
-    try checkColdSuccessors(7, &.{
+    try checkColdSuccessorRosters(false);
+}
+
+test "cold compacted successor majorities keep earlier receipts across repeated roster changes" {
+    try checkColdSuccessorRosters(true);
+}
+
+fn checkColdSuccessorRosters(compact: bool) !void {
+    try checkColdSuccessors(3, compact, &.{ .{ 1, 2, 3 }, .{ 2, 3, 4 }, .{ 5, 6, 7 }, .{ 7, 1, 8 } });
+    try checkColdSuccessors(5, compact, &.{ .{ 1, 2, 3, 4, 5 }, .{ 3, 4, 5, 6, 7 }, .{ 8, 9, 10, 11, 12 }, .{ 12, 1, 8, 13, 14 } });
+    try checkColdSuccessors(7, compact, &.{
         .{ 1, 2, 3, 4, 5, 6, 7 },
         .{ 4, 5, 6, 7, 8, 9, 10 },
         .{ 11, 12, 13, 14, 15, 16, 17 },
@@ -2631,13 +2639,17 @@ test "cold successor majorities preserve receipts and fence delayed votes across
     });
 }
 
-fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !void {
+fn checkColdSuccessors(comptime voters: usize, compact: bool, rosters: []const [voters]u64) !void {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(voters, TestWal);
     const quorum = voters / 2 + 1;
     // Cross a decision page and hash anchor at the same time as a seal,
     // then reuse every roster after the boundary.
     const generations = 132;
+    // Each successor installs a snapshot through its predecessor's edit
+    // and replays the seal. Keep the expected cuts outside the voter WALs.
+    var snapshots: [generations]Log.Compaction = undefined;
+    var plans: [generations][32]u8 = undefined;
     var expected_hash: [32]u8 = @splat(0);
     var boundary_hash: [32]u8 = undefined;
     var wals: [generations][quorum]TestWal = @splat(@splat(.{ .allocator = a }));
@@ -2649,6 +2661,7 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
     var replies: [generations][quorum]Log.Reply = undefined;
     var rng = std.Random.DefaultPrng.init(443);
     for (0..generations) |i| {
+        if (compact) rng.random().bytes(&plans[i]);
         const roster = i % rosters.len;
         const members = rosters[roster];
         // On alternate visits to a roster only its last majority is
@@ -2667,9 +2680,35 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
                 // Each successor uses a different cold donor. No live
                 // proposer or spare voter participates in the transfer.
                 const d = (i + k) % quorum;
-                var donor = try Log.recover(a, &wals[i - 1][d], configs[i - 1][d]);
+                const previous = configs[i - 1][d];
+                const wal_before = &wals[i - 1][d];
+                var donor = if (compact and i > 1)
+                    try Log.recoverCompactedSuccessor(a, wal_before, previous, plans[i - 2], snapshots[i - 2])
+                else
+                    try Log.recover(a, wal_before, previous);
                 defer donor.deinit();
+                const parent: qp.membership.Anchor = .{ .index = 2 * i, .hash = expected_hash };
+                if (compact and i > 1) try donor.confirmCompactedApplication(parent);
                 try std.testing.expectError(error.ConfigurationSealed, donor.propose(2 * i + 1, Log.digest(i + 1, "edit")));
+                if (compact) {
+                    var config = previous;
+                    config.node = online[k];
+                    config.members = members;
+                    config.epoch = i + 1;
+                    config.parent = parent;
+                    var installed = try Log.installCompactedSuccessor(a, wal, &donor, config, plans[i - 1], snapshots[i - 1]);
+                    errdefer installed.deinit();
+                    try std.testing.expectError(error.SnapshotRequired, installed.readUpperBound());
+                    try std.testing.expectError(error.SnapshotRequired, installed.confirmCompactedApplication(snapshots[i - 1].snapshot));
+                    const seal = (try installed.next(a, parent.index - 1)).?;
+                    defer seal.content.deinit(a);
+                    try std.testing.expectEqual(.reconfigure, seal.disposition);
+                    try std.testing.expectEqual(i, seal.slot.configuration);
+                    try std.testing.expectEqual(parent.hash, qp.membership.extend(snapshots[i - 1].snapshot.hash, i, seal.value));
+                    try installed.confirmCompactedApplication(parent);
+                    try std.testing.expectEqual(parent.index, try installed.readUpperBound());
+                    break :blk installed;
+                }
                 break :blk try Log.installSuccessor(a, wal, &donor, online[k], members);
             };
             opened += 1;
@@ -2677,6 +2716,7 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
             try std.testing.expectEqual(i, replica.inherited_cuts.items.len);
             for (0..i) |prior| {
                 const request_id = prior + 1;
+                if (compact) try std.testing.expectError(error.SnapshotRequired, replica.next(a, 2 * prior));
                 try std.testing.expectEqual(@as(?u64, 2 * prior + 1), try replica.receipt(request_id, Log.digest(request_id, "edit")));
                 try std.testing.expectError(error.RequestConflict, replica.receipt(request_id, Log.digest(request_id, "changed")));
             }
@@ -2697,7 +2737,11 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
             }
             try std.testing.expectEqual(before, wals[i][k].rows.items.len);
         }
-        const stop = try qp.membership.encode(a, i + 2, &rosters[(roster + 1) % rosters.len]);
+        const next = &rosters[(roster + 1) % rosters.len];
+        const stop = if (compact)
+            try qp.membership.encodePlanned(a, i + 2, next, plans[i])
+        else
+            try qp.membership.encode(a, i + 2, next);
         defer a.free(stop);
         for ([_][]const u8{ "edit", stop }, 0..) |data, offset| {
             const index = 2 * i + 1 + offset;
@@ -2731,6 +2775,10 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
                 }
             }
             expected_hash = qp.membership.extend(expected_hash, i + 1, value);
+            if (compact and offset == 0) snapshots[i] = .{
+                .snapshot = .{ .index = index, .hash = expected_hash },
+                .key = @splat(51),
+            };
             if (index == 256) boundary_hash = expected_hash;
             try std.testing.expectEqual(expected_hash, majority[0].prefix_hash);
             for (majority[1..]) |*follower| {
@@ -2740,7 +2788,12 @@ fn checkColdSuccessors(comptime voters: usize, rosters: []const [voters]u64) !vo
         }
     }
     for (0..quorum) |k| {
-        var recovered = try Log.recover(a, &wals[generations - 1][k], configs[generations - 1][k]);
+        const wal = &wals[generations - 1][k];
+        const config = configs[generations - 1][k];
+        var recovered = if (compact)
+            try Log.recoverSealedCompactedSuccessor(a, wal, config, .{ .index = 2 * generations, .hash = expected_hash }, snapshots[generations - 2])
+        else
+            try Log.recover(a, wal, config);
         defer recovered.deinit();
         try std.testing.expectEqual(boundary_hash, try recovered.prefixHash(256));
         const proof = try recovered.pinPrefixProof(a, 2 * generations);

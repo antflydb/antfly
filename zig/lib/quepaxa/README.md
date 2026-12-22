@@ -221,6 +221,13 @@ Replay retains request receipts and slot numbers across epochs. Application cons
 
 The [cold successor test](src/contracts.zig) drives 132 epochs with only a majority online in three-, five- and seven-voter configurations. Each new majority installs from separate cold donors. Successive visits to the same roster alternate between majorities that share one voter. On alternate visits a backup proposer must decide both an edit and the terminal seal while the preferred proposer is offline. The sequence includes disjoint replacements, overlapping replacements and reuse of an earlier roster. It checks receipt conflicts, original slot epochs, sealed donors and rejection of delayed vote requests and replies from every earlier use of the roster before any WAL append. A seal at slot 256 crosses the decision-page and hash-anchor boundary. The final cold majority verifies that anchor and rebuilds the full 264-slot hash from a pinned prefix proof. This deterministic history complements the per-record crash tests. It does not model all concurrent reconfiguration schedules.
 
+The compacted variant runs the same rosters with a distinct plan for
+each seal. Every new voter opens a snapshot through the prior edit and
+must replay the terminal seal before serving reads. The test checks that
+every inherited edit requires the snapshot to read its payload while its
+receipt still resolves to the original slot. Each new majority recovers
+from the preceding majority's WALs, including previously compacted donors.
+
 For catalog-driven transitions, a planned seal also commits the digest of
 the ordered predecessor and successor physical-root assignments. The
 proposer checks support from a live quorum before issuing this terminal
