@@ -38,6 +38,8 @@ pub const Cache = struct {
     manager: *resources.ResourceManager,
     metadata: resources.Reservation,
     reclaimer: u64 = 0,
+    // Only the manager's serialized idle pass advances this hand.
+    idle_hand: usize = 0,
     entries: [slot_count]Entry = @splat(.{}),
     hits: @import("antfly_platform").atomic.Value(u64) = .init(0),
     misses: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -50,7 +52,7 @@ pub const Cache = struct {
         const self = try std.heap.page_allocator.create(Cache);
         errdefer std.heap.page_allocator.destroy(self);
         self.* = .{ .manager = manager, .metadata = reservation };
-        self.reclaimer = try manager.registerReclaimer(.hbc_node_metadata_cache, self, reclaim);
+        self.reclaimer = try manager.registerReclaimerWithOptions(.hbc_node_metadata_cache, self, reclaim, .{ .trim = trimIdle });
         return self;
     }
 
@@ -205,12 +207,25 @@ pub const Cache = struct {
     }
 
     pub fn reclaim(ptr: *anyopaque, target: u64) u64 {
+        return reclaimPages(ptr, target, false);
+    }
+
+    fn trimIdle(ptr: *anyopaque, target: u64) u64 {
+        return reclaimPages(ptr, target, true);
+    }
+
+    fn reclaimPages(ptr: *anyopaque, target: u64, comptime idle: bool) u64 {
         const self: *Cache = @ptrCast(@alignCast(ptr));
+        if (idle and self.resident.load(.monotonic) == 0) return 0;
+        // Each idle chunk resumes where the last stopped. An empty slot
+        // has no bytes to return and can still hold useful miss history.
+        const start = if (idle) self.idle_hand else 0;
         var freed: u64 = 0;
-        for (&self.entries) |*slot| {
-            if (freed >= target) break;
+        var visited: usize = 0;
+        while (visited < slot_count and freed < target) : (visited += 1) {
+            const slot = &self.entries[(start + visited) % slot_count];
             if (!slot.mutex.tryLock()) continue;
-            if (slot.borrowers != 0) {
+            if (slot.borrowers != 0 or (idle and slot.bytes == null)) {
                 slot.mutex.unlock();
                 continue;
             }
@@ -228,6 +243,7 @@ pub const Cache = struct {
                 _ = self.resident.fetchSub(owned.len, .monotonic);
             }
         }
+        if (idle) self.idle_hand = (start + visited) % slot_count;
         _ = self.reclaimed.fetchAdd(freed, .monotonic);
         return freed;
     }
@@ -257,6 +273,50 @@ test "projection page cache identity, probation, and pressure reclamation" {
     try std.testing.expectEqual(@as(u64, page_size), Cache.reclaim(cache, 1));
     try std.testing.expectEqual(@as(u64, 0), cache.resident.load(.monotonic));
     try std.testing.expectEqual(.miss, cache.copy(1, 0, 0, &out));
+}
+
+test "projection page cache idle trim preserves probation and resumes after a detached page" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = @sizeOf(Cache) + page_size } });
+    defer manager.deinit(std.testing.allocator);
+    manager.post_ingest_reclaim = true;
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+
+    // The idle callback cannot recover the fixed metadata. A failed trim
+    // must not turn a repeated mapped rerank into another first access.
+    var workspace = try manager.reserve(.dense_apply_working_set, page_size + 1);
+    defer workspace.release();
+    var out: [1]u8 = undefined;
+    try std.testing.expectEqual(.miss, cache.copyExact(1, 0, &out));
+    try std.testing.expectEqual(.miss, cache.copy(2, 0, 0, &out));
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expectEqual(.admit, cache.copyExact(1, 0, &out));
+    try std.testing.expectEqual(.admit, cache.copy(2, 0, 0, &out));
+    workspace.release();
+
+    // Insert two pages in slot order. A new fill behind the hand must
+    // survive the next chunk while the untouched second page is idle.
+    var first: usize = 0;
+    var second: usize = 1;
+    while (cache.entry(3, first) == cache.entry(3, second)) second += 1;
+    if (@intFromPtr(cache.entry(3, first)) > @intFromPtr(cache.entry(3, second)))
+        std.mem.swap(usize, &first, &second);
+    cache.put(3, first, "a");
+    cache.put(3, second, "b");
+    for (2..4) |epoch| {
+        manager.foreground_write_quiet_until_ns.store(epoch, .release);
+        manager.trim_resume_ns.store(0, .release);
+        try std.testing.expectEqual(page_size, manager.trimAfterIngest());
+        if (epoch == 2) cache.put(3, first, "c");
+    }
+    try std.testing.expectEqual(.hit, cache.copy(3, first, 0, &out));
+    try std.testing.expectEqualStrings("c", &out);
+    var borrowed = cache.borrow(3, first, 0, 1).?;
+    defer borrowed.deinit();
+    try std.testing.expectEqual(0, Cache.trimIdle(cache, page_size));
+    try std.testing.expectEqualStrings("c", borrowed.bytes);
 }
 
 test "projection page leases prevent overwrite and reclamation until the last reader" {
