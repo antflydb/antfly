@@ -7079,11 +7079,11 @@ pub const IndexManager = struct {
         }
 
         pub const GeneratedInputs = struct {
-            extracted: mapper.ExtractedWrite,
+            extracted: ?*const mapper.ExtractedWrite = null,
             direct: []const []const u8 = &.{},
 
             fn satisfied(self: *const @This(), kind: enrichment_types.GeneratedEnrichmentKind, index: []const u8) bool {
-                if (generatedConsumerSatisfied(self.extracted, kind, index)) return true;
+                if (self.extracted) |row| if (generatedConsumerSatisfied(row.*, kind, index)) return true;
                 for (self.direct) |name| if (std.mem.eql(u8, name, index)) return true;
                 return false;
             }
@@ -7096,14 +7096,16 @@ pub const IndexManager = struct {
         pub fn storedReplayInputs(
             self: *const WritePlanSnapshot,
             a: Allocator,
-            extracted: mapper.ExtractedWrite,
+            raw: []const u8,
+            extracted: ?*const mapper.ExtractedWrite,
+            selected_indexes: ?*const std.StringHashMapUnmanaged(void),
             names: *std.ArrayListUnmanaged([]const u8),
-        ) !?GeneratedInputs {
-            const raw = (try extracted.logicalJson()) orelse return null;
+        ) !GeneratedInputs {
             names.clearRetainingCapacity();
             if (self.dense_fields.len != 0 and std.mem.indexOfScalar(u8, raw, '[') != null) {
                 for (self.dense_fields) |field| {
-                    if (hasExplicitDenseEmbedding(extracted.dense_embeddings, field.index_name)) continue;
+                    if (selected_indexes) |selected| if (!selected.contains(field.index_name)) continue;
+                    if (extracted) |row| if (hasExplicitDenseEmbedding(row.dense_embeddings, field.index_name)) continue;
                     const vector = (try mapper.extractDenseVectorField(a, raw, field.field_name, field.dims)) orelse continue;
                     a.free(vector);
                     try names.append(a, field.index_name);
@@ -7113,7 +7115,8 @@ pub const IndexManager = struct {
             // Preserve validation of malformed objects, even without arrays.
             if (self.sparse_fields.len != 0 and std.mem.countScalar(u8, raw, '{') > 1) {
                 for (self.sparse_fields) |field| {
-                    if (hasExplicitSparseEmbedding(extracted.sparse_embeddings, field.index_name)) continue;
+                    if (selected_indexes) |selected| if (!selected.contains(field.index_name)) continue;
+                    if (extracted) |row| if (hasExplicitSparseEmbedding(row.sparse_embeddings, field.index_name)) continue;
                     var vector = (try mapper.extractSparseVectorField(a, raw, field.field_name)) orelse continue;
                     vector.deinit(a);
                     try names.append(a, field.index_name);
@@ -7181,7 +7184,7 @@ pub const IndexManager = struct {
                 requests.deinit(alloc);
             }
             for (self.generated_templates, 0..) |template, template_index| {
-                if (!self.generatedTemplateRequired(.{ .extracted = extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
+                if (!self.generatedTemplateRequired(.{ .extracted = &extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
 
                 var request = try enrichment_types.cloneGeneratedRequest(alloc, template);
                 errdefer enrichment_types.freeGeneratedRequest(alloc, request);
@@ -7260,7 +7263,7 @@ pub const IndexManager = struct {
             }
             for (self.generated_templates, 0..) |template, template_index| {
                 if (context) |control| try control.check();
-                if (!self.generatedTemplateRequired(.{ .extracted = extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
+                if (!self.generatedTemplateRequired(.{ .extracted = &extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
                 // Charge request/coverage/pending bookkeeping before any
                 // descriptor or consumer-list allocation, including deferred
                 // producers whose work still has to be represented in replay.
@@ -25300,6 +25303,12 @@ pub const IndexManager = struct {
             defer self.alloc.free(storage_namespace);
             return try self.algebraicStorageNamespaceBytes(storage_namespace);
         }
+        return self.activeIndexDirectoryBytes(name);
+    }
+
+    /// For a known directory-backed index, only the selected root matters.
+    /// A repair owner can walk it without retaining other catalog entries.
+    pub fn activeIndexDirectoryBytes(self: *const IndexManager, name: []const u8) !u64 {
         const path = try self.activeIndexPath(name);
         defer self.alloc.free(path);
         return self.generationStorageBytes(path);

@@ -3975,7 +3975,7 @@ const ScopedReplay = struct {
                 removed = true;
             } else index += 1;
         }
-        const active = try self.state.prepareDocument(runtime.alloc, key, digest, definitions, now_ms);
+        const active = try self.state.prepareSelection(runtime.alloc, key, digest, definitions, now_ms, plannedSelection(group));
         var delayed = std.ArrayListUnmanaged(u64).fromOwnedSlice(active.delayed);
         defer delayed.deinit(runtime.alloc);
         if (removed or active.changed) self.unsaved = true;
@@ -7159,6 +7159,8 @@ const WorkerChunkSource = struct {
 
 const RequestPlanCacheEntry = struct {
     doc_key: []u8,
+    selection: ?u64 = null,
+    pin: ?index_manager_mod.IndexManager.WritePlanSnapshotView = null,
     requests: []const enrichment_types.GeneratedEnrichmentRequest,
 };
 
@@ -7398,10 +7400,7 @@ fn freeWorkerChunkCache(alloc: Allocator, cache: *std.ArrayListUnmanaged(WorkerC
 }
 
 fn freeRequestPlanCache(alloc: Allocator, cache: *std.ArrayListUnmanaged(RequestPlanCacheEntry)) void {
-    for (cache.items) |entry| {
-        alloc.free(entry.doc_key);
-        enrichment_types.deinitGeneratedRequests(alloc, entry.requests);
-    }
+    clearRequestPlanCache(alloc, cache);
     cache.deinit(alloc);
 }
 
@@ -7414,9 +7413,10 @@ fn clearWorkerChunkCache(alloc: Allocator, cache: *std.ArrayListUnmanaged(Worker
 }
 
 fn clearRequestPlanCache(alloc: Allocator, cache: *std.ArrayListUnmanaged(RequestPlanCacheEntry)) void {
-    for (cache.items) |entry| {
+    for (cache.items) |*entry| {
         alloc.free(entry.doc_key);
-        enrichment_types.deinitGeneratedRequests(alloc, entry.requests);
+        alloc.free(entry.requests);
+        if (entry.pin) |*pin| pin.release();
     }
     cache.clearRetainingCapacity();
 }
@@ -17405,7 +17405,7 @@ const DocumentPreparationPipeline = struct {
             if (value.* == null) break value;
         } else return;
         if (!self.canStartNext(current.doc_key, next.doc_key)) return;
-        const requests = try getOrCreatePlannedRequests(self.runtime, next.doc_key, plans);
+        const requests = try getOrCreatePlannedRequests(self.runtime, next, plans);
         // A missing sibling must not start speculative OCR before the
         // receipt-bound replay plan has selected the requested root.
         var checked_scope = false;
@@ -17464,7 +17464,7 @@ const DocumentPreparationPipeline = struct {
             defer self.runtime.alloc.free(current_key);
             const current_raw = try storeGetOptionalDocumentAllocWithRetry(self.runtime, current_key);
             defer if (current_raw) |v| self.runtime.alloc.free(v);
-            const current_requests = try getOrCreatePlannedRequests(self.runtime, current.doc_key, plans);
+            const current_requests = try getOrCreatePlannedRequests(self.runtime, current, plans);
             var compatible = true;
             for (current_requests) |current_request| {
                 if (current_request.kind == .asset and current_request.upstream_artifact_name.len == 0 and
@@ -19072,8 +19072,8 @@ const ReplaySelection = struct {
     }
 };
 
-// The caller owns the allocation and reconciles every definition with the
-// ticket ledger before compacting these borrowed request descriptors.
+// Reconcile each planned definition with the ticket ledger before
+// compacting these borrowed descriptors for a targeted reprocess job.
 fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker.PendingDocumentGroup, requests: []enrichment_types.GeneratedEnrichmentRequest) ![]enrichment_types.GeneratedEnrichmentRequest {
     var selection = ReplaySelection.init(pending, requests);
     if (selection.unrestricted) return requests;
@@ -19102,7 +19102,7 @@ fn processPendingDocumentGroup(
 ) !void {
     try guard.check();
     try servicePendingArtifactUnitJobs(runtime, pending.doc_key, guard);
-    const templates = try getOrCreatePlannedRequests(runtime, pending.doc_key, request_plan_cache);
+    const templates = try getOrCreatePlannedRequests(runtime, pending, request_plan_cache);
     const all_requests = try prepareDocumentRequests(runtime, pending, templates);
     defer runtime.alloc.free(all_requests);
     const delayed_requests = if (runtime.retry_scheduler) |scheduler|
@@ -19816,7 +19816,7 @@ fn primePrivacyRoots(runtime: *EnrichmentRuntime, pending: []const enrichment_wo
     var primed = false;
     for (pending) |group| {
         try guard.check();
-        const requests = try getOrCreatePlannedRequests(runtime, group.doc_key, plans);
+        const requests = try getOrCreatePlannedRequests(runtime, group, plans);
         for (requests, 0..) |root_template, request_index| {
             if (root_template.kind != .asset or !group.includesProducer(requestArtifactName(root_template)) or
                 !@import("../../../privacy/document.zig").isArtifactName(requestArtifactName(root_template))) continue;
@@ -40174,61 +40174,96 @@ fn processChunkedDenseWindow(
     }
 }
 
+// A scoped journal record already names its complete producer path. Targeted
+// reprocess jobs still need the full graph to discover downstream consumers.
+fn plannedSelection(group: enrichment_worker.PendingDocumentGroup) ?u64 {
+    return if (group.producers != null and group.first_target_sequence == 0 and group.sequence != 0) group.sequence else null;
+}
+
+fn probePlanningSource(runtime: *EnrichmentRuntime, key: []const u8) ![]u8 {
+    var probe = try runtime.store.beginProbe();
+    defer probe.abort();
+    if (!try probe.contains(key)) return error.NotFound;
+    return &.{};
+}
+
+fn planWorkerRequests(
+    runtime: *EnrichmentRuntime,
+    plan: *const index_manager_mod.IndexManager.WritePlanSnapshot,
+    doc_key: []const u8,
+    group: enrichment_worker.PendingDocumentGroup,
+) ![]const enrichment_types.GeneratedEnrichmentRequest {
+    const alloc = runtime.alloc;
+    const scoped = plannedSelection(group) != null;
+    var selected = std.StringHashMapUnmanaged(void).empty;
+    defer selected.deinit(alloc);
+    var count: usize = 0;
+    var need_value = !scoped and (plan.dense_fields.len != 0 or plan.sparse_fields.len != 0);
+    for (plan.generated_templates) |candidate| {
+        if (scoped and !group.includesProducer(enrichment_types.generatedOutputName(candidate))) continue;
+        if (!enrichment_types.appliesToDocument(candidate, doc_key)) continue;
+        count += 1;
+        if (candidate.seed_mapping_json.len != 0) need_value = true;
+        if (!scoped or (candidate.kind != .dense_embedding and candidate.kind != .sparse_embedding)) continue;
+        need_value = true;
+        if (candidate.consumer_indexes.len == 0) try selected.put(alloc, candidate.index_name, {});
+        for (candidate.consumer_indexes) |name| try selected.put(alloc, name, {});
+    }
+    if (count == 0) return &.{};
+
+    // Ordinary text work needs only a presence check here. Execution reads
+    // and validates its own source. A recovery session owns its read view.
+    const key = try documentSourceStoreKeyAlloc(runtime, doc_key);
+    defer alloc.free(key);
+    const observed = if (need_value or active_recovery_source != null)
+        try storeGetOptionalDocumentAllocWithRetry(runtime, key)
+    else
+        readAllocWithRetry(runtime, key, probePlanningSource) catch |err| if (err == error.NotFound) null else return err;
+    defer if (observed) |value| alloc.free(value);
+    // Private units still need a plan after deletion to publish accepted
+    // absence and retract their descendants. Never pass this object to a provider.
+    const raw = observed orelse if (@import("../group_source_identity.zig").isAnchor(doc_key)) "{}" else return &.{};
+    var supplied = std.ArrayListUnmanaged([]const u8).empty;
+    defer supplied.deinit(alloc);
+    const inputs: index_manager_mod.IndexManager.WritePlanSnapshot.GeneratedInputs = if (need_value)
+        try plan.storedReplayInputs(alloc, raw, null, if (scoped) &selected else null, &supplied)
+    else
+        .{};
+
+    var requests = try std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRequest).initCapacity(alloc, count);
+    errdefer requests.deinit(alloc);
+    for (plan.generated_templates, 0..) |candidate, ordinal| {
+        if (scoped and !group.includesProducer(enrichment_types.generatedOutputName(candidate))) continue;
+        if (!enrichment_types.appliesToDocument(candidate, doc_key)) continue;
+        if (!plan.generatedTemplateRequired(inputs, ordinal)) continue;
+        if (try @import("../artifact_seeds.zig").pendingMappingUnsatisfied(alloc, candidate.seed_mapping_json, raw)) continue;
+        var request = candidate;
+        request.doc_key = doc_key;
+        requests.appendAssumeCapacity(request);
+    }
+    return requests.toOwnedSlice(alloc);
+}
+
 fn getOrCreatePlannedRequests(
     runtime: *EnrichmentRuntime,
-    doc_key: []const u8,
+    group: enrichment_worker.PendingDocumentGroup,
     request_plan_cache: *std.ArrayListUnmanaged(RequestPlanCacheEntry),
 ) ![]const enrichment_types.GeneratedEnrichmentRequest {
+    const selection = plannedSelection(group);
     for (request_plan_cache.items) |entry| {
-        if (std.mem.eql(u8, entry.doc_key, doc_key)) return entry.requests;
+        if (entry.selection == selection and std.mem.eql(u8, entry.doc_key, group.doc_key)) return entry.requests;
     }
 
-    const owned_doc_key = try runtime.alloc.dupe(u8, doc_key);
-    errdefer runtime.alloc.free(owned_doc_key);
-
-    const doc_store_key = try documentSourceStoreKeyAlloc(runtime, doc_key);
-    defer runtime.alloc.free(doc_store_key);
-    const observed = try storeGetOptionalDocumentAllocWithRetry(runtime, doc_store_key);
-    defer if (observed) |value| runtime.alloc.free(value);
-    // Private group units own an ordinary producer DAG even after their source
-    // row is deleted. Plan its applicable templates so every descendant can
-    // publish accepted absence and retract its graph contributions. The empty
-    // planning object is never producer input: processAsset re-observes absence.
-    const raw = observed orelse if (@import("../group_source_identity.zig").isAnchor(doc_key)) "{}" else {
-        const empty = try runtime.alloc.alloc(enrichment_types.GeneratedEnrichmentRequest, 0);
-        try request_plan_cache.append(runtime.alloc, .{
-            .doc_key = owned_doc_key,
-            .requests = empty,
-        });
-        return request_plan_cache.items[request_plan_cache.items.len - 1].requests;
-    };
-
-    // This path needs direct vector fields from the current document. Own
-    // every request before an enrichment replacement can free its definition.
-    const manager = runtime.index_manager;
-    const planned = blk: {
-        manager.catalog_mutex.lockShared();
-        defer manager.catalog_mutex.unlockShared();
-        break :blk try manager.planGeneratedEnrichments(runtime.alloc, doc_key, raw, &.{}, &.{});
-    };
-    errdefer enrichment_types.deinitGeneratedRequests(runtime.alloc, planned);
-    if (for (planned) |request| {
-        if (request.kind == .dense_embedding and request.input_kind == .materialized_chunks and request.chunker_json.len != 0) break true;
-    } else false) {
-        var pin = try runtime.index_manager.acquireWritePlanSnapshot();
-        defer pin.release();
-        for (planned) |*request| {
-            if (request.kind != .dense_embedding or request.input_kind != .materialized_chunks or request.chunker_json.len == 0) continue;
-            request.model_aware_chunking = for (pin.plan().generated_templates) |candidate| {
-                if (candidate.model_aware_chunking and std.mem.eql(u8, candidate.chunker_json, request.chunker_json)) break true;
-            } else false;
-        }
-    }
-    try request_plan_cache.append(runtime.alloc, .{
-        .doc_key = owned_doc_key,
-        .requests = planned,
-    });
-    return request_plan_cache.items[request_plan_cache.items.len - 1].requests;
+    try request_plan_cache.ensureUnusedCapacity(runtime.alloc, 1);
+    const doc_key = try runtime.alloc.dupe(u8, group.doc_key);
+    errdefer runtime.alloc.free(doc_key);
+    // Borrow the compiled, ordered definitions throughout preparation. No
+    // catalog lock spans a source read, vector validation, or provider call.
+    var pin = try runtime.index_manager.acquireWritePlanSnapshot();
+    errdefer pin.release();
+    const requests = try planWorkerRequests(runtime, pin.plan(), doc_key, group);
+    request_plan_cache.appendAssumeCapacity(.{ .doc_key = doc_key, .selection = selection, .requests = requests, .pin = pin });
+    return requests;
 }
 
 test "grouped sources production plans deleted unit descendants without source bytes" {
@@ -40270,12 +40305,12 @@ test "grouped sources production plans deleted unit descendants without source b
     defer alloc.free(unit);
     var cache = std.ArrayListUnmanaged(RequestPlanCacheEntry).empty;
     defer freeRequestPlanCache(alloc, &cache);
-    const planned = try getOrCreatePlannedRequests(&runtime, unit, &cache);
+    const planned = try getOrCreatePlannedRequests(&runtime, .{ .doc_key = unit, .sequence = 0 }, &cache);
     try std.testing.expectEqual(@as(usize, 2), planned.len);
     try std.testing.expectEqualStrings("turns", planned[0].artifact_name);
     try std.testing.expectEqualStrings("claims", planned[1].artifact_name);
     try std.testing.expectEqualStrings("turns", planned[1].upstream_artifact_name);
-    const ordinary = try getOrCreatePlannedRequests(&runtime, "deleted-primary", &cache);
+    const ordinary = try getOrCreatePlannedRequests(&runtime, .{ .doc_key = "deleted-primary", .sequence = 0 }, &cache);
     try std.testing.expectEqual(@as(usize, 0), ordinary.len);
 }
 
@@ -47227,6 +47262,60 @@ test "producer readiness local receipt migration isolates deferred assets from t
     try std.testing.expectError(error.ResourceBudgetExceeded, late);
     try current.queue(runtime, &lane.window, lane.requests[0], .produced);
     try std.testing.expectEqual(@as(usize, 4), lane.window.coverage_transitions.items.len);
+}
+
+test "producer readiness local receipt migration validates only selected vector fields" {
+    const a = std.testing.allocator;
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/selection", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false }, .enrichment = .{ .enable_without_producers = true } });
+    defer db.close();
+    // A vector field newly bound to an index can be invalid in older rows.
+    try db.batch(.{ .writes = &.{
+        .{ .key = "early", .value = "{\"body\":\"silver\",\"dense\":[1],\"sparse\":{}}" },
+        .{ .key = "supplied", .value = "{\"body\":\"gold\",\"dense\":[1,2]}" },
+    }, .sync_level = .write });
+    try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    try manager.addEnrichment(db.core.store, .{ .name = "copy", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try manager.addAllNoBackfill(db.core.store, &.{
+        .{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" },
+        .{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"dense\",\"dims\":2,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense\"}}" },
+        .{ .name = "lexical", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse\",\"generator\":{\"kind\":\"sparse_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_sparse\"}}" },
+    });
+    const runtime = db.enrichment_runtime.?;
+    var plans = std.ArrayListUnmanaged(RequestPlanCacheEntry).empty;
+    defer freeRequestPlanCache(runtime.alloc, &plans);
+    var group = enrichment_worker.PendingDocumentGroup{ .doc_key = "early", .sequence = db.core.nextDerivedSequence(), .producers = .empty };
+    defer group.producers.?.deinit(a);
+    try group.producers.?.put(a, "copy", .empty);
+    try std.testing.expect(!try primePrivacyRoots(runtime, &.{group}, &plans, .{}));
+    try std.testing.expectEqual(@as(usize, 1), plans.items[0].requests.len);
+    try std.testing.expectEqualStrings("copy", requestArtifactName(plans.items[0].requests[0]));
+
+    // Separate records for the same primary can share a preparation window.
+    group.sequence += 1;
+    group.producers.?.clearRetainingCapacity();
+    try group.producers.?.put(a, "body_sparse", .empty);
+    try std.testing.expectError(error.InvalidSparseVector, primePrivacyRoots(runtime, &.{group}, &plans, .{}));
+    group.sequence += 1;
+    group.producers.?.clearRetainingCapacity();
+    try group.producers.?.put(a, "body_dense", .empty);
+    try std.testing.expectError(error.InvalidVectorDimensions, primePrivacyRoots(runtime, &.{group}, &plans, .{}));
+    try std.testing.expectError(error.InvalidVectorDimensions, getOrCreatePlannedRequests(runtime, .{ .doc_key = group.doc_key, .sequence = group.sequence }, &plans));
+
+    // A supplied vector suppresses its generator, while the other selected
+    // vector and an ordinary mutation retain their respective plans.
+    group.doc_key = "supplied";
+    group.sequence += 1;
+    try std.testing.expectEqual(@as(usize, 0), (try getOrCreatePlannedRequests(runtime, group, &plans)).len);
+    const ordinary = try getOrCreatePlannedRequests(runtime, .{ .doc_key = group.doc_key, .sequence = group.sequence }, &plans);
+    try std.testing.expectEqual(@as(usize, 2), ordinary.len);
+    try std.testing.expectEqualStrings("copy", requestArtifactName(ordinary[0]));
+    try std.testing.expectEqualStrings("body_sparse", requestEmbeddingName(ordinary[1]));
 }
 
 test "producer readiness local receipt migration blocks embeddings of a failed inline chunker" {
@@ -54655,7 +54744,7 @@ test "asset producer neighbor context samples local graph adjacency into the inp
     // defaults, so the recipe fence certifies the definition actually invoked.
     var manual_plan_cache = std.ArrayListUnmanaged(RequestPlanCacheEntry).empty;
     defer freeRequestPlanCache(alloc, &manual_plan_cache);
-    const manual_requests = try getOrCreatePlannedRequests(&runtime, doc_key, &manual_plan_cache);
+    const manual_requests = try getOrCreatePlannedRequests(&runtime, .{ .doc_key = doc_key, .sequence = 0 }, &manual_plan_cache);
     try std.testing.expectEqual(@as(usize, 1), manual_requests.len);
     var request = manual_requests[0];
     request.sequence = 3;
@@ -54716,7 +54805,7 @@ test "asset producer neighbor context samples local graph adjacency into the inp
     });
     var plain_plan_cache = std.ArrayListUnmanaged(RequestPlanCacheEntry).empty;
     defer freeRequestPlanCache(alloc, &plain_plan_cache);
-    const plain_requests = try getOrCreatePlannedRequests(&runtime, doc_key, &plain_plan_cache);
+    const plain_requests = try getOrCreatePlannedRequests(&runtime, .{ .doc_key = doc_key, .sequence = 0 }, &plain_plan_cache);
     const plain = blk: {
         for (plain_requests) |planned| {
             if (std.mem.eql(u8, planned.artifact_name, "plain_v1")) break :blk planned;
@@ -54757,7 +54846,7 @@ test "asset producer neighbor context samples local graph adjacency into the inp
             win: *GeneratedReplayWindow,
         ) !void {
             for (groups) |group| {
-                const planned = try getOrCreatePlannedRequests(rt, group.doc_key, plan_cache);
+                const planned = try getOrCreatePlannedRequests(rt, group, plan_cache);
                 for (planned) |planned_request| {
                     var scheduled = planned_request;
                     scheduled.sequence = group.sequence;
@@ -56859,7 +56948,7 @@ test "model aware media preparation retires only after independent output consum
     try storePutWithRetry(&runtime, primary_key, raw_primary);
     var cache: std.ArrayListUnmanaged(RequestPlanCacheEntry) = .empty;
     defer freeRequestPlanCache(alloc, &cache);
-    const planned = try getOrCreatePlannedRequests(&runtime, failed_request.doc_key, &cache);
+    const planned = try getOrCreatePlannedRequests(&runtime, .{ .doc_key = failed_request.doc_key, .sequence = 0 }, &cache);
     var seen_fixed = false;
     for (planned) |item| {
         if (item.kind != .dense_embedding) continue;
@@ -60373,6 +60462,17 @@ test "replay source enrichment keeps a new scoped wake behind an existing produc
 
     var group = enrichment_worker.PendingDocumentGroup{ .doc_key = request.doc_key, .sequence = 3, .producers = .empty };
     defer group.producers.?.deinit(a);
+    // Preparing a different selection for this row must preserve the
+    // sleeping producer, even when it is absent from the prepared plan.
+    var sibling = request;
+    sibling.index_name = "sibling";
+    sibling.sequence = group.sequence;
+    try group.producers.?.put(a, "sibling", .empty);
+    const independent = try scheduler.prepareDocument(&runtime, group, &.{sibling});
+    defer a.free(independent);
+    try std.testing.expectEqual(@as(usize, 0), independent.len);
+    try std.testing.expectEqual(@as(usize, 1), scheduler.state.tickets.items.len);
+    group.producers.?.clearRetainingCapacity();
     try group.producers.?.put(a, "asset", .empty);
     var later = request;
     later.sequence = 3;
