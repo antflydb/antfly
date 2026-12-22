@@ -1126,6 +1126,18 @@ pub const StagedPrepare = struct {
     }
 };
 
+pub fn transactionId(req: Request) !?[16]u8 {
+    return if (req.transaction) |txn| switch (txn) {
+        .begin => |b| b.txn_id,
+        .prepare => |p| p.txn_id,
+        .acknowledge => |ack| ack.txn_id,
+        .acknowledge_many => |ack| ack.txn_id,
+        .cleanup => |cleanup| cleanup.txn_id,
+        .resolve => |r| r.txn_id,
+        else => return error.TimelineDecisionRequired,
+    } else null;
+}
+
 pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock, rows: Request, readback: ?ParticipantProbe, plan: ?*const DecisionPlan) ![]u8 {
     if (rows.relational_topology) |control| {
         try BackupControl.topology.validateBackupControlBatch(rows);
@@ -1253,9 +1265,11 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
 /// Fast dispatch for the canonical internal wire shape. The strict
 /// decoder still verifies every field and the independent binding.
 /// Noncanonical forms are rejected by the legacy envelope parser.
-pub fn looksLikeEntry(data: []const u8) bool {
-    if (sourceControl(data) or sealAction(data) != null) return true;
-    const prefix = "{\"table\":\"";
+pub fn looksLikeEntry(bytes: []const u8) bool {
+    if (sourceControl(bytes) or sealAction(bytes) != null) return true;
+    const tagged = @import("../replication/request_identity.zig").admittedFields(bytes) catch return false;
+    const data = tagged orelse if (bytes.len > 0 and bytes[0] == '{') bytes[1..] else return false;
+    const prefix = "\"table\":\"";
     if (!std.mem.startsWith(u8, data, prefix)) return false;
     // At most six encoded bytes per byte of a validated table name.
     // A nested lookalike in a legacy row never selects this dispatcher.
@@ -1271,6 +1285,15 @@ pub fn looksLikeEntry(data: []const u8) bool {
 }
 
 pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
+    if (try @import("../replication/request_identity.zig").admittedFields(bytes)) |fields| {
+        if (bytes.len > max_bytes or !looksLikeEntry(bytes)) return error.InvalidReplicatedBatch;
+        const plain = try std.mem.concat(a, u8, &.{ "{", fields });
+        defer a.free(plain);
+        var rows = try decodeCommand(a, target, plain);
+        errdefer rows.deinit(a);
+        if (rows.rows == null or rows.participant_body != null or rows.source != null) return error.InvalidReplicatedBatch;
+        return rows;
+    }
     if (!sourceControl(bytes)) return decodeCommand(a, target, bytes);
     if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1403,6 +1426,22 @@ pub fn checkOrderedEnvelope() !void {
     public_req.predicates = conditional.predicates;
     try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, public_req));
     try std.testing.expect(looksLikeEntry(encoded));
+    const identities = @import("../replication/request_identity.zig");
+    const tagged = try identities.addToBatch(a, @splat(7), encoded);
+    defer a.free(tagged);
+    try std.testing.expect(looksLikeEntry(tagged));
+    var identified = try decode(a, target, tagged);
+    defer identified.deinit(a);
+    try std.testing.expectEqual(17, identified.rows.?.req.timestamp_ns);
+    const nested = try identities.addToBatch(a, @splat(8), tagged);
+    defer a.free(nested);
+    try std.testing.expect(!looksLikeEntry(nested));
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, nested));
+    const plain_close = try encode(a, target, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(15) }, null);
+    defer a.free(plain_close);
+    const tagged_close = try identities.addToBatch(a, @splat(8), plain_close);
+    defer a.free(tagged_close);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, tagged_close));
     if (@import("raft_batch.zig").decode(a, encoded)) |legacy| {
         var unsafe = legacy;
         unsafe.deinit(a);

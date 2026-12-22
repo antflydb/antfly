@@ -8455,15 +8455,7 @@ pub const DataServer = struct {
     // A null result denotes a verified terminal replay. No mutation has
     // been submitted while sampling the owner and its decision peers.
     fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !?StatementWrite {
-        const transaction_id: ?[16]u8 = if (req.transaction) |txn| switch (txn) {
-            .begin => |b| b.txn_id,
-            .prepare => |p| p.txn_id,
-            .acknowledge => |ack| ack.txn_id,
-            .acknowledge_many => |ack| ack.txn_id,
-            .cleanup => |cleanup| cleanup.txn_id,
-            .resolve => |r| r.txn_id,
-            else => return error.TimelineDecisionRequired,
-        } else null;
+        const transaction_id = try @import("statement_entry.zig").transactionId(req);
         const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
         var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline);
         if (req.transaction) |txn| {

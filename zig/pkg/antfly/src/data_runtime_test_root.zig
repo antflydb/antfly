@@ -3708,6 +3708,43 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectError(error.InvalidTimelineOwner, successor.recoverBaseline(request, rebound, accepted, foreign));
             try std.testing.expectError(error.InvalidTimelinePosition, successor.installBaseline(request, recovered, rebound, accepted));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
+
+            const action = mounted.TableHost.StatementAction{ .mutation = .{
+                .rows = batch("{\"count\":2}", &write),
+                .clock = .{ .lineage = (try rebound.timeline()).lineage, .physical = 1234 },
+                .request_id = 4551,
+            } };
+            // Local installation alone cannot open public writes.
+            try std.testing.expectError(error.TopologyChanged, successor.submitStatement(request, installed, action));
+            try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
+            tables[0].statement_timeline = try rebound.timeline();
+            catalog_fixture.revision += 1;
+            var stale = installed;
+            stale.proof.quepaxa.?.mount_generation += 1;
+            try std.testing.expectError(error.PrefixChanged, successor.submitStatement(request, stale, action));
+            stale = installed;
+            stale.proof.quepaxa.?.prefix[0] ^= 1;
+            try std.testing.expectError(error.PrefixChanged, successor.submitStatement(request, stale, action));
+            const written = try successor.submitStatement(request, installed, action);
+            try std.testing.expectEqual(installed.proof.applied_index + 1, written);
+            try std.testing.expectError(error.PrefixChanged, successor.submitStatement(request, installed, action));
+            const mutated = try successor.observeStatement(request);
+            try std.testing.expectEqual(written, mutated.proof.applied_index);
+            try voters[1].expectRow(io, "{\"count\":2}");
+            const closed = try successor.submitStatement(request, mutated, .{ .close = 1235 });
+            try std.testing.expectEqual(written + 1, closed);
+            const advanced = try successor.observeStatement(request);
+            try std.testing.expectEqual(closed, advanced.observed.progress.progress.position.index);
+            try std.testing.expectEqual(local.storage_statement_read_fence.timeline.Time.tick(1235), advanced.observed.progress.progress.closed);
+            try std.testing.expectError(error.ReadUnavailable, successor.submitStatement(request, advanced, .{ .close = 1235 }));
+            // An identified retry after a close uses the original command
+            // result without assigning a second timestamp or slot.
+            var retry = action;
+            retry.mutation.clock.physical += 10;
+            try std.testing.expectEqual(written, try successor.submitStatement(request, advanced, retry));
+            retry.mutation.rows = batch("{\"count\":3}", &write);
+            try std.testing.expectError(error.RequestConflict, successor.submitStatement(request, advanced, retry));
+            try std.testing.expectEqual(closed, try voters[1].replica.appliedIndex());
             return;
         }
 

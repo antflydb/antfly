@@ -41,6 +41,31 @@ pub const Admission = struct {
     maintenance_allowed: bool,
     /// Accepted close for this group and term, even on a lost reply.
     outstanding_index: ?u64,
+    // Captured under the mounted peer snapshot. submitAtPrefix checks
+    // this exact predecessor again under the peer's mutation lock.
+    mounted: ?Proof.QuePaxaCut = null,
+
+    pub fn atPrefix(group: u64, active: Timeline, current: Proof) !Admission {
+        const cut = current.quepaxa orelse return error.InvalidTimelinePosition;
+        if (current.native != null or current.local_mount != null or current.local_catalog != null or
+            current.term != 0 or current.incarnation != 0 or current.applied_index == 0 or
+            cut.configuration == 0 or cut.mount_generation == 0 or std.mem.allEqual(u8, &cut.prefix, 0))
+            return error.InvalidTimelinePosition;
+        return .{
+            .group_id = group,
+            .local_leader = false,
+            .incarnation = 0,
+            .mount = null,
+            .term = 0,
+            .committed = current.applied_index,
+            .completed = current.applied_index,
+            .current_term_barrier = null,
+            .activation = active,
+            .maintenance_allowed = true,
+            .outstanding_index = null,
+            .mounted = cut,
+        };
+    }
 };
 
 /// Caller validates the authoritative route and takes a local leader proof
@@ -61,12 +86,24 @@ pub fn admitsProposal(
     }
     if (!now.maintenance_allowed or now.group_id != fence.route.group_id or
         !std.meta.eql(timeline, now.activation orelse return false)) return false;
-    if (before.incarnation == 0 or before.term == 0 or before.local_mount == null or
-        before.applied_index == 0 or now.completed != now.committed) return false;
-    try before.requireMount(now.mount);
-    try before.validate(now.incarnation, now.term, now.local_leader, now.committed);
-    const barrier = now.current_term_barrier orelse return false;
-    if (barrier.term != now.term or barrier.index == 0 or barrier.index > now.completed) return false;
+    if (before.native != null or before.applied_index == 0 or now.completed != now.committed) return false;
+    if (now.mounted) |cut| {
+        if (now.local_leader or now.term != 0 or now.incarnation != 0 or now.mount != null or now.current_term_barrier != null or
+            before.local_mount != null or before.local_catalog != null or before.term != 0 or before.incarnation != 0 or
+            before.applied_index != now.completed or cut.mount_generation == 0 or cut.configuration == 0 or
+            !std.meta.eql(cut, before.quepaxa orelse return false) or
+            !std.meta.eql(cut.incarnation, fence.metadata_incarnation orelse return false)) return false;
+        if (progress.position.index != now.completed or progress.position.term != cut.configuration) return error.InvalidTimelinePosition;
+    } else {
+        if (before.quepaxa != null or before.incarnation == 0 or before.term == 0 or before.local_mount == null) return false;
+        try before.requireMount(now.mount);
+        try before.validate(now.incarnation, now.term, now.local_leader, now.committed);
+        const barrier = now.current_term_barrier orelse return false;
+        if (barrier.term != now.term or barrier.index == 0 or barrier.index > now.completed) return false;
+        // A no-op barrier may advance Raft without writing a primary receipt.
+        if (progress.position.index == 0 or progress.position.term == 0 or
+            progress.position.index > now.completed or progress.position.term > now.term) return error.InvalidTimelinePosition;
+    }
     if (now.outstanding_index) |index| if (index > now.completed) return false;
 
     const ns = fence.route.identity_namespace;
@@ -74,9 +111,6 @@ pub fn admitsProposal(
         !std.meta.eql(progress.owner.lineage, timeline.lineage) or
         !std.meta.eql(progress.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
         return error.InvalidTimelineOwner;
-    // A no-op barrier may advance Raft without writing a primary receipt.
-    if (progress.position.index == 0 or progress.position.term == 0 or
-        progress.position.index > now.completed or progress.position.term > now.term) return error.InvalidTimelinePosition;
     return true;
 }
 
@@ -247,6 +281,30 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
     now.outstanding_index = 12;
     try std.testing.expectEqual(Time.tick(9), (try eligibleThrough(&fence, proof, binding, progress, now, 9)).?);
     try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, now, 7) == null);
+    const voter: Proof = .{ .applied_index = 11, .quepaxa = .{
+        .incarnation = realm,
+        .configuration = 5,
+        .mount_generation = 4,
+        .prefix = @splat(9),
+    } };
+    const mounted = try Admission.atPrefix(2, timeline, voter);
+    try std.testing.expect(try admitsProposal(&fence, voter, binding, progress, mounted));
+    try std.testing.expect(!try admitsProposal(&fence, proof, binding, progress, mounted));
+    try std.testing.expect(!try admitsProposal(&fence, voter, binding, progress, now));
+    for (0..5) |i| {
+        var stale = voter;
+        switch (i) {
+            0 => stale.quepaxa.?.incarnation[0] ^= 1,
+            1 => stale.quepaxa.?.configuration += 1,
+            2 => stale.quepaxa.?.prefix[0] ^= 1,
+            3 => stale.quepaxa.?.mount_generation += 1,
+            else => stale.applied_index += 1,
+        }
+        try std.testing.expect(!try admitsProposal(&fence, stale, binding, progress, mounted));
+    }
+    var lagging = progress;
+    lagging.position.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, voter, binding, lagging, mounted));
     const stamp = (try planClose(&fence, proof, binding, progress, now, 9)).?;
     try std.testing.expectEqual(Time.tick(9), (try Stamp.decode(&stamp, &fence)).close);
     var successor = fence;

@@ -37,6 +37,13 @@ pub fn fromAdmitted(batch: []const u8) !?Digest {
     return result;
 }
 
+/// Return the rest of a canonical identified object, excluding the
+/// opening brace. Never search for a marker inside a user document.
+pub fn admittedFields(batch: []const u8) !?[]const u8 {
+    _ = try fromAdmitted(batch) orelse return null;
+    return batch[field.len + 2 * @sizeOf(Digest) + suffix.len ..];
+}
+
 pub fn addToBatch(alloc: std.mem.Allocator, fingerprint: Digest, batch: []const u8) ![]u8 {
     if (batch.len == 0 or batch[0] != '{') return error.InvalidReplicatedBatch;
     const hex = std.fmt.bytesToHex(fingerprint, .lower);

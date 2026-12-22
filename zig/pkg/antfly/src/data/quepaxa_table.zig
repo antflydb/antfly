@@ -490,6 +490,27 @@ pub const TableHost = struct {
         observed: KernelOwner.StatementObservation,
     };
 
+    pub const StatementAction = union(enum) {
+        mutation: struct {
+            rows: types.BatchRequest,
+            clock: local.storage_db_apply_receipts.visibility.RowClock,
+            decision: ?*const @import("statement_entry.zig").DecisionPlan = null,
+            request_id: ?u128 = null,
+        },
+        close: u64,
+    };
+
+    // The caller has sampled peer votes against expected. No command can
+    // inherit votes from another mount or be re-encoded on a later slot.
+    pub fn submitStatement(self: *TableHost, read: StatementRead, expected: StatementCut, action: StatementAction) !u64 {
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const proof = expected.proof.quepaxa orelse return error.InvalidTimelineOwner;
+        if (entry.generation != proof.mount_generation) return error.PrefixChanged;
+        const submit = entry.work.submit_statement orelse return error.ReadUnavailable;
+        return submit(entry.work.ptr, self.alloc, &read, &expected, action);
+    }
+
     pub fn observeStatement(self: *TableHost, read: StatementRead) !StatementCut {
         const group = read.fence.route.group_id;
         const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
@@ -548,6 +569,7 @@ pub const TableHost = struct {
         install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
         observe_baseline: ?*const fn (*anyopaque, *const StatementRead, ?[32]u8) anyerror!BaselineCut = null,
+        submit_statement: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, *const StatementCut, StatementAction) anyerror!u64 = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
@@ -1016,7 +1038,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .installed_owner = proveMountedOwner, .baseline_phase = readBaselinePhase, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .installed_owner = proveMountedOwner, .baseline_phase = readBaselinePhase, .observe_statement = observeMountedStatement, .submit_statement = submitMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -1388,6 +1410,96 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn observeMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead) !TableHost.StatementCut {
+            return captureMountedStatement(ptr, read, null);
+        }
+
+        fn submitMountedStatement(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: *const TableHost.StatementCut, action: TableHost.StatementAction) !u64 {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
+            if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
+            const group = read.fence.route.group_id;
+            const quorum = try self.statementWait(read);
+            var prefix: Peer.AppliedPrefix = undefined;
+            var current = try captureMountedStatement(ptr, read, &prefix);
+            current.proof.quepaxa.?.mount_generation = expected.proof.quepaxa.?.mount_generation;
+            if (!std.meta.eql(current.proof, expected.proof) or !std.meta.eql(current.observed.progress.binding, expected.observed.progress.binding) or
+                !std.meta.eql(current.observed.participant, expected.observed.participant)) return error.PrefixChanged;
+            const config = prefix.config;
+            const member = try checkpoint.placementFor(group, config.epoch, read.fence);
+            if (member.node != config.node or !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, try Activation.QuePaxaConfig.init(config.epoch, config.application, &config.members))) return error.InvalidTimelineOwner;
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const active = try projection.raftBatchProtocolVersionForRequest(group);
+            if (active < protocol.statement_v1_batch_floor or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+            const commands = @import("statement_entry.zig");
+            const admission = @import("statement_close.zig");
+            const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const installed = try projection.installedStatementRoute(alloc, group);
+            defer installed.deinit();
+            if (!std.meta.eql(try installed.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
+            const timeline = installed.value.fence.statement_timeline orelse return error.MissingTimelineBaseline;
+            const now = try admission.Admission.atPrefix(group, timeline, current.proof);
+            const probe = current.observed.progress;
+            const identity: ?RequestIdentity = if (action == .mutation and action.mutation.request_id != null) blk: {
+                const id = action.mutation.request_id.?;
+                if (id == 0) return error.InvalidRequestIdentity;
+                var rows = action.mutation.rows;
+                rows.seed_report = null;
+                try requireRows(rows);
+                if (rows.sync_level != .write or read.participant != null or action.mutation.decision != null) return error.IdentifiedBatchUnsupported;
+                const canonical = try @import("raft_batch.zig").encodeIdentifiedRows(alloc, read.table, rows);
+                defer alloc.free(canonical);
+                break :blk .{ .id = id, .digest = request_identity.digest(canonical) };
+            } else null;
+            if (identity) |request| {
+                if (try self.peer.committedRequest(alloc, request.id)) |original| {
+                    defer original.content.deinit(alloc);
+                    if (original.index > prefix.cut.index) return error.PrefixChanged;
+                    try validateStatementRoute(alloc, read);
+                    if (!std.meta.eql(try request_identity.fromAdmitted(original.content.bytes()), @as(?request_identity.Digest, request.digest)))
+                        return error.RequestConflict;
+                    const outcome = self.peer.commandResult(original.index, request.id, original.content.bytes(), self.sink) catch
+                        return error.RaftBatchWriteOutcomeUnknown;
+                    _ = try outcome.requireSuccess();
+                    return original.index;
+                }
+            }
+            const plain = switch (action) {
+                .mutation => |write| blk: {
+                    if (!std.meta.eql(read.participant, try commands.transactionId(write.rows))) return error.InvalidTimelineVote;
+                    try @import("../api/internal_batch_forwarding.zig").validateExternalVoteAdmission(write.rows, write.clock.physical);
+                    const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(write.rows, active, write.clock.physical);
+                    break :blk try commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision);
+                },
+                .close => |physical| blk: {
+                    if (read.participant != null) return error.InvalidTimelineVote;
+                    const through = try admission.eligibleThrough(&read.fence, expected.proof, probe.binding, probe.progress, now, physical) orelse return error.ReadUnavailable;
+                    break :blk try commands.encode(alloc, target, .{ .close = through }, null);
+                },
+            };
+            defer alloc.free(plain);
+            const bytes = if (identity) |request| try request_identity.addToBatch(alloc, request.digest, plain) else plain;
+            defer if (identity != null) alloc.free(bytes);
+            if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
+            try validateStatementRoute(alloc, read);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            const id = if (identity) |request| request.id else random.int(u128) | 1;
+            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
+                self.peer, prefix, id, bytes, random, self.max_rounds, self.sink, self.max_entries,
+            });
+            return applied.cut.index;
+        }
+
+        fn validateStatementRoute(alloc: std.mem.Allocator, read: *const TableHost.StatementRead) !void {
+            // The local baseline can precede metadata publication. Require
+            // the currently published route even on the first mutation.
+            const remaining = read.deadline_ns -| @import("antfly_platform").time.monotonicNs();
+            if (remaining == 0) return error.DeadlineExceeded;
+            try catalog.validateCatalogRouteFenceUntil(alloc, read.owner.catalog, read.table, read.fence, read.owner.catalog.budget(null).nowNs() +| remaining);
+        }
+
+        fn captureMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix) !TableHost.StatementCut {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const fence = read.fence;
@@ -1397,6 +1509,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 mount: *Self,
                 request: *const TableHost.StatementRead,
                 cut: TableHost.StatementCut = undefined,
+                captured: ?*Peer.AppliedPrefix,
 
                 pub fn open(c: *@This(), index: u64) !void {
                     const m = c.mount;
@@ -1411,6 +1524,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const ns = req.fence.route.identity_namespace;
                     if (index == 0 or position.index != index or position.term != config.epoch or
                         !observed.progress.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelinePosition;
+                    if (c.captured) |out| out.* = prefix;
                     c.cut = .{ .proof = .{ .applied_index = index, .quepaxa = .{
                         .incarnation = incarnation,
                         .configuration = config.epoch,
@@ -1418,7 +1532,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     } }, .observed = observed };
                 }
             };
-            var capture: Capture = .{ .mount = self, .request = read };
+            var capture: Capture = .{ .mount = self, .request = read, .captured = captured };
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &capture });
             return capture.cut;
