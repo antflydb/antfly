@@ -4331,10 +4331,44 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
     return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
+def _restart_index_voters(cluster, group, markers, verify, *, rotate, previous):
+    """Authenticate each stopped replica at the same cut as the key inventory."""
+    for process in cluster.data_procs:
+        process.kill()
+    for process in cluster.data_procs:
+        process.wait(timeout=10)
+    inventory = []
+    key_ids = previous[1] if previous is not None else None
+    observed = _assert_table_protection(
+        cluster, [group], markers, inventory=inventory, raft_key_ids=key_ids
+    )
+    if previous is not None:
+        assert observed == previous[0]
+    if rotate and previous is None:
+        ring, key_ids = _rotate_stopped_index_stores(cluster, inventory, observed)
+    else:
+        ring = Path(
+            cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+        )
+    for node in cluster.data_node_ids:
+        root = cluster.root / f"data-{node}-replicas"
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        primary, owner = _table_directory_stores(
+            root, group, identity, cluster.backend
+        )[0]
+        verify(cluster.cli_binary, primary, owner, ring)
+    cluster.restart_crashed_nodes(
+        metadata=False, indices=range(len(cluster.data_procs))
+    )
+    return observed, key_ids
+
+
 def _exercise_graph_cold_restart(cluster):
     table = f"graph_store_{time.time_ns()}"
-    start, end = (secrets.token_hex(24) for _ in range(2))
-    markers = _retained_row_markers({"source": start, "target": end})
+    start, end, replacement = (secrets.token_hex(24) for _ in range(3))
+    markers = _retained_row_markers(
+        {"source": start, "target": end, "replacement": replacement}
+    )
     with requests.Session() as session:
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
@@ -4355,69 +4389,51 @@ def _exercise_graph_cold_restart(cluster):
             "links",
             "graph",
         )
-        batch = _batch_cluster_docs_when_writable(
-            cluster,
-            session,
-            table,
-            inserts={
-                start: {"_edges": {"links": {"cites": [{"target": end}]}}},
-                end: {"title": "destination"},
-            },
-            sync_level="full_index",
-        )
 
-        # Document reads can reconcile a lost write response, but cannot
-        # establish that the requested index barrier was acknowledged.
-        assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
+        def check(target):
+            # Require the old reverse entry to disappear even while its
+            # destination document remains present after the edge move.
+            probes = [("out", "out", start, [target]), ("in", "in", target, [start])]
+            if target == replacement:
+                probes.append(("previous", "in", end, []))
 
-        def visible(api_url):
-            response = session.post(
-                f"{api_url}/tables/{table}/query",
-                json={
-                    "graph_queries": {
-                        direction: {
-                            "index": "links",
-                            "traverse": {
-                                "start": {"keys": [key]},
-                                "direction": direction,
-                                "edge_types": ["cites"],
-                                "max_depth": 1,
-                            },
-                        }
-                        for direction, key in (("out", start), ("in", end))
+            def visible(api_url):
+                response = session.post(
+                    f"{api_url}/tables/{table}/query",
+                    json={
+                        "graph_queries": {
+                            name: {
+                                "index": "links",
+                                "traverse": {
+                                    "start": {"keys": [key]},
+                                    "direction": direction,
+                                    "edge_types": ["cites"],
+                                    "max_depth": 1,
+                                },
+                            }
+                            for name, direction, key, _ in probes
+                        },
+                        "limit": 10,
                     },
-                    "limit": 10,
-                },
-                timeout=5,
-            )
-            if response.status_code in (404, 409, 503):
-                return False
-            result = _check_response(response)["responses"][0]["graph_results"]
-            return all(
-                [node["key"] for node in result[direction]["nodes"]] == [expected]
-                for direction, expected in (("out", end), ("in", start))
-            )
+                    timeout=5,
+                )
+                if response.status_code in (404, 409, 503):
+                    return False
+                result = _check_response(response)["responses"][0]["graph_results"]
+                return all(
+                    [node["key"] for node in result[name]["nodes"]] == expected
+                    for name, _, _, expected in probes
+                )
 
-        for api in cluster.data_api_urls:
-            assert wait_until(lambda: visible(api), timeout_s=45), cluster.debug_logs()
-        for process in cluster.data_procs:
-            process.kill()
-        for process in cluster.data_procs:
-            process.wait(timeout=10)
-        inventory = []
-        observed = _assert_table_protection(
-            cluster, [group], markers, inventory=inventory
-        )
-        ring, _ = _rotate_stopped_index_stores(cluster, inventory, observed)
-        for node in cluster.data_node_ids:
-            root = cluster.root / f"data-{node}-replicas"
-            identity = (root / "root_identity.checkpoint").read_bytes()
-            primary, owner = _table_directory_stores(
-                root, group, identity, cluster.backend
-            )[0]
+            for api in cluster.data_api_urls:
+                assert wait_until(lambda: visible(api), timeout_s=45), (
+                    cluster.debug_logs()
+                )
+
+        def verify(binary, primary, owner, ring):
             for direction in ("forward", "reverse"):
                 verify_index_lsm(
-                    cluster.cli_binary,
+                    binary,
                     primary,
                     owner,
                     ring,
@@ -4425,9 +4441,31 @@ def _exercise_graph_cold_restart(cluster):
                     f"graph_{direction}",
                     direction,
                 )
-        cluster.restart_crashed_nodes(metadata=False, indices=range(3))
-        for api in cluster.data_api_urls:
-            assert wait_until(lambda: visible(api), timeout_s=45), cluster.debug_logs()
+
+        previous = None
+        for target in (end, replacement):
+            batch = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts={
+                    start: {"_edges": {"links": {"cites": [{"target": target}]}}},
+                    target: {"title": "destination"},
+                },
+                sync_level="full_index",
+            )
+            # Document reads cannot establish an acknowledged index barrier.
+            assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
+            check(target)
+            previous = _restart_index_voters(
+                cluster, group, markers, verify, rotate=True, previous=previous
+            )
+            check(target)
+            _assert_group_local_rows(
+                cluster,
+                topology,
+                {key: {"title": "destination"} for key in (end, target)},
+            )
 
 
 @pytest.mark.parametrize(
@@ -4612,11 +4650,27 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             # the same source or lose its marker at a cold reopen.
             wait_complete("dense")
             wait_complete("terms")
-        _assert_group_local_rows(
-            cluster,
-            topology,
-            {order[0]: {"title": "alpha"}, order[1]: {"title": "beta"}},
-        )
+        documents = {order[0]: {"title": "alpha"}, order[1]: {"title": "beta"}}
+        probes = [
+            ("dense", dense, order[0]),
+            ("terms", {"indices": [11], "values": [1.0]}, order[1]),
+            ("terms", {"indices": [22], "values": [1.0]}, order[0]),
+        ]
+        if extras:
+            # The deleted row has a unique sparse term. Check the adjacent
+            # live term too so an empty index cannot pass a deletion check.
+            deleted = order != keys
+            documents[extras[0]] = None if deleted else {"title": "background 0"}
+            documents[extras[1]] = {"title": "background 1"}
+            for offset in (0, 1):
+                probes.append(
+                    (
+                        "terms",
+                        {"indices": [100 + offset], "values": [1.0]},
+                        None if deleted and offset == 0 else extras[offset],
+                    )
+                )
+        _assert_group_local_rows(cluster, topology, documents)
 
         def matches(api, name, vector, expected, observations):
             try:
@@ -4633,16 +4687,23 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                 observations.append(response.status_code)
                 return False
             hits = _check_response(response)["responses"][0]["hits"]["hits"]
+            if name == "terms":
+                # Every term in this fixture has at most one live posting.
+                if [hit["_id"] for hit in hits] == (
+                    [] if expected is None else [expected]
+                ):
+                    return True
+                observations.append(
+                    f"unexpected sparse result count or identity ({len(hits)})"
+                )
+                return False
             if hits and hits[0]["_id"] == expected:
                 return True
             observations.append("different top hit" if hits else "no hits")
             return False
 
         for api in cluster.data_api_urls:
-            for name, vector, expected in (
-                ("dense", dense, order[0]),
-                ("terms", {"indices": [11], "values": [1.0]}, order[1]),
-            ):
+            for name, vector, expected in probes:
                 observations = []
                 if not wait_until(
                     lambda: matches(api, name, vector, expected, observations),
@@ -4652,12 +4713,13 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                         f"{api} {name} replacement={order != keys} {observations}\n{cluster.debug_logs()}"
                     )
 
-    setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
-    ring = Path(cluster.process_env[setting])
-    key_ids = None
-    stores = None
+    def verify(binary, primary, owner, ring):
+        verify_index_lsm(binary, primary, owner, ring, "terms", "sparse")
+        verify_dense_postings(binary, primary, owner, ring, "dense")
+
+    previous = None
     for order in (keys, keys[::-1]):
-        if stores is not None:
+        if previous is not None:
             if extras:
                 _batch_cluster_docs_when_writable(
                     cluster,
@@ -4690,30 +4752,9 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                     if "terms" in str(p) or "posting" in str(p)
                 ),
             )
-        for process in cluster.data_procs:
-            process.kill()
-        for process in cluster.data_procs:
-            process.wait(timeout=10)
-        inventory = []
-        observed = _assert_table_protection(
-            cluster, [group], markers, inventory=inventory, raft_key_ids=key_ids
+        previous = _restart_index_voters(
+            cluster, group, markers, verify, rotate=preexisting, previous=previous
         )
-        if preexisting and stores is None:
-            ring, key_ids = _rotate_stopped_index_stores(cluster, inventory, observed)
-        if stores is not None:
-            assert observed == stores
-        stores = observed
-        for node in cluster.data_node_ids:
-            root = cluster.root / f"data-{node}-replicas"
-            identity = (root / "root_identity.checkpoint").read_bytes()
-            primary, owner = _table_directory_stores(
-                root, group, identity, cluster.backend
-            )[0]
-            verify_index_lsm(
-                cluster.cli_binary, primary, owner, ring, "terms", "sparse"
-            )
-            verify_dense_postings(cluster.cli_binary, primary, owner, ring, "dense")
-        cluster.restart_crashed_nodes(metadata=False, indices=range(3))
         check(order)
 
 

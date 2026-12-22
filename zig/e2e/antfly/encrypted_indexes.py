@@ -96,40 +96,77 @@ def verify_dense_postings(binary, primary, owner, ring, name):
     controls = sorted(primary.rglob("posting-segments/CURRENT"))
     assert controls, primary
     verified = 0
+    descriptors = {}
+    authenticated_wals = set()
     for current in controls:
         store = current.parent
         control = verify("index-control", current, "hbc_posting", "--index-name", name)
         assert control["control_cipher"] == "aes256-gcm"
-        # Check every retained segment, even if the active control no
-        # longer references it. Every referenced segment must exist.
-        segments = sorted(store.glob("segment-*.afps"))
-        assert {
-            f"segment-{item['generation']}.afps" for item in control["segments"]
-        } <= {path.name for path in segments}
+        for item in control["segments"]:
+            path = store / f"segment-{item['generation']}.afps"
+            assert path.is_file() and path not in descriptors, path
+            descriptors[path] = item
         verified += len(control["segments"])
-        for path in segments:
-            generation = str(int(path.stem.removeprefix("segment-")))
-            report = verify(
-                "index-artifact",
-                path,
-                "hbc_posting_segment",
-                generation,
-                name,
-            )
-            assert report["index_cipher"] == "aes256-gcm"
         for extent in [*control["sealed_extents"], control["active_extent"]]:
             if not extent["committed_bytes"]:
                 continue
             generation = str(extent["generation"])
+            path = store / f"wal-{generation}.afpw"
             report = verify(
                 "index-wal",
-                store / f"wal-{generation}.afpw",
+                path,
                 "hbc_posting",
                 generation,
                 str(extent["committed_bytes"]),
                 "--index-name",
                 name,
             )
+            assert report["format"] == "directory_index_wal"
+            assert report["committed_bytes"] == extent["committed_bytes"]
             assert report["aes256_gcm_records"] > 0
+            authenticated_wals.add(path)
             verified += 1
     assert verified, controls
+
+    # A retired or staged generation need not have a CURRENT. Enumerate
+    # payloads independently so removing a control cannot hide its files.
+    for path in sorted(primary.rglob("*.afps")):
+        generation = int(path.stem.removeprefix("segment-"))
+        assert path.name == f"segment-{generation}.afps", path
+        report = verify(
+            "index-artifact",
+            path,
+            "hbc_posting_segment",
+            str(generation),
+            name,
+        )
+        assert report["index_cipher"] == "aes256-gcm"
+        assert report["artifact_id"] == generation, path
+        if descriptor := descriptors.pop(path, None):
+            # Both envelopes can authenticate individually even when the
+            # control and segment come from different publication cuts.
+            fields = {"admission_checksum", "segment_checksum"} & descriptor.keys()
+            assert len(fields) == 1, path
+            (field,) = fields
+            assert report[field] == descriptor[field], path
+    assert not descriptors, descriptors
+    # A repair shadow can retain extents after CURRENT advances. Check
+    # every frame without making any claim about logical membership.
+    for path in sorted(primary.rglob("*.afpw")):
+        if path in authenticated_wals or path.stat().st_size == 0:
+            continue
+        generation = int(path.stem.removeprefix("wal-"))
+        assert path.name == f"wal-{generation}.afpw", path
+        report = verify(
+            "index-wal",
+            path,
+            "hbc_posting",
+            str(generation),
+            "--frames-only",
+            "--index-name",
+            name,
+        )
+        assert report["format"] == "directory_index_wal_frames", path
+        assert "committed_bytes" not in report, path
+        assert report["generation"] == generation, path
+        assert report["aes256_gcm_records"] > 0, path

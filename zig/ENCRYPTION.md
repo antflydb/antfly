@@ -12393,6 +12393,27 @@ The vector drills authenticated dense posting controls and segments and
 sparse index storage, then checked both rankings after recovery. Two
 overwrites and a deletion changed the top hits and reduced coverage from
 67 to 66 rows. A second cold restart preserved the new rankings and counts.
+
+Stripped Debug CLI `051c8cdcb2ed` passed both graph and all six vector
+cold-restart cases on encrypted APFS. After rotation, the graph test
+redirected an edge while keeping both destination documents. Each data
+API returned the new forward and reverse entries and no stale incoming
+edge before and after the second restart. Both graph directions were
+authenticated on every stopped data voter. Vector backfill tests checked
+that a deleted row was absent on every voter and its unique sparse term
+returned no hits while the adjacent term still resolved. Each backend
+also passed the resident and immediate index tests without rotation.
+
+The [stopped-replica audit](e2e/antfly/encrypted_indexes.py) enumerates
+dense posting segments independently of `CURRENT` and compares each
+referenced segment with the checksum in its authenticated descriptor.
+Repair directories can retain nonempty WALs after a control advances.
+For these files the [physical frame check](../docs/reference/backup-preflight.md)
+authenticates the generation, offsets and contents through EOF. It does
+not establish which frames committed. The CLI returns
+`directory_index_wal_frames` without a committed length for this check.
+Retirement still requires the authenticated commit boundary.
+
 These are offline wrapping-key rotations for one replicated data group.
 The transfer key stays in place. The Raft drill checks any snapshot
 files it finds, but does not force compaction. Use the dedicated
