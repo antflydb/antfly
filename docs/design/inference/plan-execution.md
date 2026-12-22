@@ -2195,6 +2195,84 @@ logged once per request for Qwen3 generation and Nemotron 3 diarization,
 and the segment ran again without a frame. The first recording now takes
 the ordinary executable path; output and timing are unchanged.
 
+### A4B prefill chunk size
+
+The 256-row packets of a long A4B prompt were not a choice. Prefill
+admission halves the chunk until its scratch estimate fits the runtime's
+scratch reserve, and the resident-expert request carried the 64 MiB
+default, against an estimate of 433 MiB for 2,048 rows of the qualified
+geometry. A prompt past the first-token coalescing limit therefore ran as
+256-row chunks, and so did every served prompt above 256 tokens: an
+805-token request was four chunks on the server and one in the CLI.
+`--prefill-chunk-size`, `--scratch-budget-mb` and `--backend-budget-mb`
+do not reach this reserve.
+
+The device-sized request now also grows the reserve to 512 MiB where the
+device has that much room beside the grown KV cache
+(`resident_expert_prefill_scratch_mb`, added on top of the envelope so the
+weights keep their share; `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB=0`
+restores the 64 MiB reserve and the 256-row chunks). A 3,485-token prompt
+is two chunks and 3,457 launches instead of fourteen and 17,401. Same
+method as the table above, seven requests an arm, the switch as the
+second arm, identical ids at all four lengths and on the image prompt:
+
+| A4B prompt tokens | Reserve 64 MiB | Now | llama.cpp |
+|-------------------|----------------|-----|-----------|
+| 35 | 120.2 | 118.2 | 90.6 |
+| 202 | 153.6 | 155.9 | 158.0 |
+| 805 | 635.4 | 378.3 | 383.3 |
+| 3,485 | 2,693 | 1,990 | 1,198 |
+
+Where the 3,477-token CLI prefill spends its GPU time now (synchronized
+launches, 1.97 s): routed expert tiles 689 (gate/up 439, down 251), paged
+two-stage attention 785 (scores 458, values 327), vendor GEMM 186,
+activation conversion 61, Q4_0 to BF16 dequantization 43 (it was 284;
+it is paid once a chunk), expert combine 45.
+
+Measured and not kept, all with identical ids:
+
+- **Eight-route expert tiles.** One MMA whose upper eight fragment rows
+  repeat the lower eight with the other half block kept gives both
+  half-block sums at once, and an expert's routes pad to eight instead of
+  sixteen. It matched the row kernels bit for bit in
+  `check_routed_q4_mma.cpp` at thirteen row counts and was 8 to 15%
+  slower than the sixteen-route tiles at every length (466 + 258 against
+  422 + 225 ms at 3,477 tokens): each route reads its weights twice as
+  often. Grouping routes 16,384 at a time instead of 4,096 was worth 3 to
+  12% of the tile time in the same harness, about 2% of a long prefill,
+  and was not worth a regenerated image.
+- **Tiles below 64 rows.** A threshold of 16 times well with a
+  synchronization after every launch (53 against 71 ms for the two
+  projections of a 28-row packet) and is slower on a warm server (139
+  against 120 ms at 35 tokens).
+
+What is left for A4B needs a decision, because both remaining steps
+change greedy ids:
+
+- **Attention.** The two paged stages sum a score as a fixed tree of F32
+  products of an F32 query and an F16 key, and a value as a serial fused
+  multiply-add chain in key order. A tensor-core kernel takes 16-bit
+  operands and accumulates inside the instruction in its own order, so it
+  cannot reproduce either sum; no reordering of scalar work is worth more
+  than about 1.3 times here. The existing Q16 flash kernels
+  (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=both`) take attention from
+  785 to 153 ms and the 3,485-token request from 1,991 to 1,357 ms (805
+  tokens: 371 to 328), and the greedy continuation of the long baseline
+  prompt changes (`be0d0fa27123` to `db3208872eee`).
+- **Short prompts.** At 35 tokens the dense Q4_0 projections run the
+  on-the-fly BF16 tensor-core kernel. Sending them to the vendor GEMM
+  from two rows (`ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS=2`)
+  is faster and changes the short baseline's ids.
+
+With the flash kernels A4B would still be 13% behind llama.cpp at 3,485
+tokens; the rest is the routed tiles and the dense products, which
+llama.cpp runs as one integer kernel family with weights unpacked once
+for up to 128 columns.
+
+E2B and E4B are unchanged by this: they already prefill in 2,048-row
+chunks, and remain ahead of llama.cpp to 800 tokens and 15% (207 against
+178 ms) and 13% (529 against 467 ms) behind at 3,481.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the

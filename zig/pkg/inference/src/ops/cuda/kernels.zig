@@ -1064,7 +1064,11 @@ fn configuredGqaPrefillProfile() driver_mod.Error!GqaPrefillProfileConfig {
 /// runtime. The grouped tiles give the row kernels' sums at every packet
 /// size. They pay from about 64 rows: a 202-token prompt on the GB10 went
 /// from 212 to 152 ms, while a 35-row packet was 15% slower on the tiles
-/// because each expert's routes are padded to whole tiles.
+/// because each expert's routes are padded to whole tiles. A threshold of 16
+/// measured the same way again on a warm server: 139 against 120 ms at 35
+/// rows, although a synchronization after every launch times the two tile
+/// launches below the row kernels there (53 against 71 ms), so do not lower
+/// it from per-kernel times.
 /// `ANTFLY_INFERENCE_CUDA_ROUTED_TILE_MIN_ROWS=256` restores full packets
 /// only.
 pub const routed_tile_default_min_rows: usize = 64;

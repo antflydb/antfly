@@ -143,7 +143,17 @@ pub fn effectiveResidentExpertRequest(request: ?A4bInferenceRequest, qualified_m
 pub const resident_expert_max_kv_budget_mb: u32 = 8 * 1024;
 pub const resident_expert_device_headroom_mb: u32 = 4 * 1024;
 
-pub fn deviceSizedResidentExpertRequest(request: ?A4bInferenceRequest, geometry: A4bExpertGeometry, device_bytes: u64) ?A4bInferenceRequest {
+/// Scratch a resident request gets beside the grown cache, so prefill
+/// admission (`estimateGptGenerationForKvPolicy`, 433 MiB at 2,048 rows of
+/// the qualified geometry) can take the largest chunk the device MoE path
+/// serves. With the 64 MiB default reserve a prompt past the coalescing
+/// limit ran as 256-row chunks.
+pub const resident_expert_prefill_scratch_mb: u32 = 512;
+
+/// `prefill_scratch_mb` is the scratch reserve to grow to where the device
+/// has room for it beside the larger cache (`resident_expert_prefill_scratch_mb`);
+/// zero, or a request that names its own reserve, keeps the request's.
+pub fn deviceSizedResidentExpertRequest(request: ?A4bInferenceRequest, geometry: A4bExpertGeometry, device_bytes: u64, prefill_scratch_mb: u32) ?A4bInferenceRequest {
     const base = request orelse A4bInferenceRequest{};
     const qualified_mb = geometry.cuda_resident_budget_mb;
     if (qualified_mb == 0 or base.residency_mode == .streamed) return request;
@@ -157,26 +167,54 @@ pub fn deviceSizedResidentExpertRequest(request: ?A4bInferenceRequest, geometry:
     var sized = base;
     sized.kv_budget_mb = @intCast(kv_mb);
     sized.memory_budget_mb = @intCast(fixed_mb + kv_mb);
+    // The reserve grows on top of the envelope, as the cache does: the
+    // weights keep the qualified envelope's share.
+    const default_reserve_mb: u32 = @intCast(A4bInferenceConfig.default_safety_reserve_bytes / (1024 * 1024));
+    if (base.scratch_reserve_mb == 0 and prefill_scratch_mb > default_reserve_mb and room_mb - kv_mb >= prefill_scratch_mb) {
+        sized.scratch_reserve_mb = prefill_scratch_mb;
+        sized.memory_budget_mb += prefill_scratch_mb - default_reserve_mb;
+    }
     return sized;
 }
 
 test "resident-expert KV grows with device room and leaves the qualified non-KV envelope" {
     const gib: u64 = 1024 * 1024 * 1024;
-    const large = deviceSizedResidentExpertRequest(null, qualified_a4b_geometries[0], 128 * gib).?;
+    const large = deviceSizedResidentExpertRequest(null, qualified_a4b_geometries[0], 128 * gib, 0).?;
     try std.testing.expectEqual(resident_expert_max_kv_budget_mb, large.kv_budget_mb);
     try std.testing.expectEqual(qualified_cuda_a4b_memory_budget_mb - 1024 + resident_expert_max_kv_budget_mb, large.memory_budget_mb);
     const config = try buildCudaA4bInferenceConfig(large, qualified_a4b_geometries[0]);
     try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
     // A 24 GiB device keeps the qualified envelope's 1 GiB cache.
-    try std.testing.expect(deviceSizedResidentExpertRequest(null, qualified_a4b_geometries[0], 20 * gib) == null);
+    try std.testing.expect(deviceSizedResidentExpertRequest(null, qualified_a4b_geometries[0], 20 * gib, resident_expert_prefill_scratch_mb) == null);
     // An explicit KV budget keeps the non-KV envelope; explicit memory
     // budgets and streamed requests are left alone.
-    const kv_only = deviceSizedResidentExpertRequest(.{ .kv_budget_mb = 4096 }, qualified_a4b_geometries[0], 128 * gib).?;
+    const kv_only = deviceSizedResidentExpertRequest(.{ .kv_budget_mb = 4096 }, qualified_a4b_geometries[0], 128 * gib, resident_expert_prefill_scratch_mb).?;
     try std.testing.expectEqual(A4bResidencyMode.resident, (try buildCudaA4bInferenceConfig(.{ .kv_budget_mb = 4096 }, qualified_a4b_geometries[0])).residency_mode);
     try std.testing.expectEqual(@as(u32, 4096), kv_only.kv_budget_mb);
     try std.testing.expectEqual(qualified_cuda_a4b_memory_budget_mb - 1024 + 4096, kv_only.memory_budget_mb);
-    try std.testing.expectEqual(@as(u32, 9000), deviceSizedResidentExpertRequest(.{ .memory_budget_mb = 9000, .kv_budget_mb = 512 }, qualified_a4b_geometries[0], 128 * gib).?.memory_budget_mb);
-    try std.testing.expectEqual(@as(u32, 0), deviceSizedResidentExpertRequest(.{ .residency_mode = .streamed }, qualified_a4b_geometries[0], 128 * gib).?.kv_budget_mb);
+    try std.testing.expectEqual(@as(u32, 9000), deviceSizedResidentExpertRequest(.{ .memory_budget_mb = 9000, .kv_budget_mb = 512 }, qualified_a4b_geometries[0], 128 * gib, resident_expert_prefill_scratch_mb).?.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 0), deviceSizedResidentExpertRequest(.{ .residency_mode = .streamed }, qualified_a4b_geometries[0], 128 * gib, resident_expert_prefill_scratch_mb).?.kv_budget_mb);
+}
+
+test "resident-expert prefill scratch grows beside the device-sized cache and outside the weights' share" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const geometry = qualified_a4b_geometries[0];
+    const plain = try buildCudaA4bInferenceConfig(deviceSizedResidentExpertRequest(null, geometry, 128 * gib, 0), geometry);
+    const grown_request = deviceSizedResidentExpertRequest(null, geometry, 128 * gib, resident_expert_prefill_scratch_mb).?;
+    try std.testing.expectEqual(resident_expert_prefill_scratch_mb, grown_request.scratch_reserve_mb);
+    const grown = try buildCudaA4bInferenceConfig(grown_request, geometry);
+    try std.testing.expectEqual(A4bResidencyMode.resident, grown.residency_mode);
+    try std.testing.expectEqual(@as(u64, resident_expert_prefill_scratch_mb) * 1024 * 1024, grown.safety_reserve_bytes);
+    try std.testing.expectEqual(plain.kv_budget_bytes, grown.kv_budget_bytes);
+    try std.testing.expectEqual(
+        plain.memory_budget_bytes - plain.kv_budget_bytes - plain.safety_reserve_bytes,
+        grown.memory_budget_bytes - grown.kv_budget_bytes - grown.safety_reserve_bytes,
+    );
+    // A named reserve is the caller's, and a device with room for the cache
+    // alone keeps the default.
+    try std.testing.expectEqual(@as(u32, 64), deviceSizedResidentExpertRequest(.{ .scratch_reserve_mb = 64 }, geometry, 128 * gib, resident_expert_prefill_scratch_mb).?.scratch_reserve_mb);
+    const tight_bytes = (residentNonKvMb(geometry.cuda_resident_budget_mb) + resident_expert_device_headroom_mb + resident_expert_max_kv_budget_mb + 100) * 1024 * 1024;
+    try std.testing.expectEqual(@as(u32, 0), deviceSizedResidentExpertRequest(null, geometry, tight_bytes, resident_expert_prefill_scratch_mb).?.scratch_reserve_mb);
 }
 
 /// The Metal envelope a request without a budget gets on a machine with room

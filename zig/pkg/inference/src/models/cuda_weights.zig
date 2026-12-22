@@ -119,7 +119,10 @@ pub fn resolveCudaA4bGptInferenceConfig(
     // Tests resolve against the qualified envelope; the device sizing has its
     // own test in backend_contracts.
     const device_bytes: u64 = if (@import("builtin").is_test) 0 else @import("../backends/backends.zig").cudaDeviceMemoryBytes(.cuda);
-    const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes);
+    // `ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB=0` keeps the default
+    // reserve, and with it 256-row chunks for prompts past the coalescing limit.
+    const prefill_scratch_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_SCRATCH_MB") orelse backend_contracts.resident_expert_prefill_scratch_mb, 2048));
+    const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }
 
