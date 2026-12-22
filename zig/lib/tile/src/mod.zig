@@ -62,6 +62,7 @@ pub const sequence_training = @import("sequence_training.zig");
 pub const causal_conv = @import("causal_conv.zig");
 pub const block_scaled = @import("block_scaled.zig");
 pub const residual = @import("residual.zig");
+pub const cross_entropy = @import("cross_entropy.zig");
 pub const rms_q8_1 = @import("rms_q8_1.zig");
 pub const stream_hyperconn = @import("stream_hyperconn.zig");
 pub const q4_q8_projection = @import("q4_q8_projection.zig");
