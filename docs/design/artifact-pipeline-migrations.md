@@ -105,8 +105,14 @@ retain their original behavior.
 When a document extraction already exists, receipt recovery checks the source
 and recipe fingerprint, publication identity, saved unit descriptors and
 navigation summary. A receipt check alone leaves saved state and navigation
-blocks intact. A selected chunk producer with no output can still run from
-these verified pages.
+blocks intact. A newly selected chunker can run from these verified pages.
+The extraction state records each completed chunker definition, including
+one that legitimately returned no chunks. An empty result keeps the current
+navigation generation. Existing chunks from a different definition, or
+older chunks with no saved definition, cannot prove a missing receipt.
+Recovery preserves those chunks and requests an explicit reprocess for the
+affected consumer.
+
 Source templates run locally for this check. A conditional branch that
 needs a remote helper requires an explicit reprocess.
 If it cannot prove reuse locally, it preserves the output and
