@@ -6458,6 +6458,30 @@ pub const IndexManager = struct {
     }
 
     pub const WritePlanSnapshot = struct {
+        /// Inline extraction chunkers execute for every page. Keep them in
+        /// catalog order and resolve their consumer lists once per generation.
+        /// All slices borrow this snapshot or its completion arena.
+        pub const UnitChunk = struct {
+            name: []const u8,
+            source_artifact_name: []const u8,
+            source_field: []const u8,
+            chunk_size: u32,
+            chunk_overlap: u32,
+            chunker_json: []const u8,
+            text_indexes: []const []const u8,
+            projection_error: ?anyerror = null,
+        };
+        // Vector labels can consume stored vectors without a live vector
+        // index. Such embeddings have no generated request template.
+        pub const LabelSource = struct {
+            name: []const u8,
+            source_artifact_name: []const u8,
+            source_field: []const u8,
+            expected_dims: u32,
+            producer_json: []const u8,
+            chunker_json: []const u8,
+        };
+
         alloc: Allocator,
         generation: u64,
         /// Catalog bytes and provider templates are captured under the same
@@ -6487,6 +6511,8 @@ pub const IndexManager = struct {
         /// resolver/promotion work that never appears in the provider queue.
         completion_plan: ?@import("../artifact_completion_plan.zig").Plan = null,
         local_coverage: @import("../artifact_producer_readiness.zig").LocalCoverage = .{},
+        unit_chunks: []const UnitChunk = &.{},
+        label_sources: std.StringHashMapUnmanaged(LabelSource) = .empty,
         group_sources: ?@import("../group_source_mutations.zig").Plan = null,
         /// For each chunk template, indexes of embedding templates consuming
         /// its artifact. Compiling this adjacency once avoids an all-template
@@ -7107,7 +7133,7 @@ pub const IndexManager = struct {
         errdefer alloc.free(catalog_resolvers);
         var completion_plan = try @import("../artifact_completion_plan.zig").Plan.init(alloc, .{ .indexes = catalog_indexes, .enrichments = catalog_enrichments, .resolvers = catalog_resolvers }, generated_templates);
         errdefer completion_plan.deinit();
-        const local_coverage = try @import("../artifact_producer_readiness.zig").LocalCoverage.init(self, &completion_plan);
+        const local_coverage = try @import("../artifact_producer_readiness.zig").LocalCoverage.init(self, &completion_plan, generated_templates);
         // Compile admission identities once per immutable catalog generation.
         var external_spaces: std.StringHashMapUnmanaged([]u8) = .empty;
         errdefer {
@@ -7150,6 +7176,52 @@ pub const IndexManager = struct {
                 return std.mem.lessThan(u8, lhs, rhs);
             }
         }.less);
+        const arena = completion_plan.arena.allocator();
+        const unit_chunks = try arena.alloc(WritePlanSnapshot.UnitChunk, completion_plan.unit_children.count());
+        if (unit_chunks.len != 0) {
+            var next: usize = 0;
+            for (self.enrichments.items) |entry| {
+                if (entry.kind != .chunk) continue;
+                const id = completion_plan.unit_children.get(entry.name) orelse continue;
+                const cfg = entry;
+                const node = completion_plan.nodes[id];
+                // A malformed legacy chunker should fail only when asked
+                // to project chunks, without preventing unrelated writes.
+                var projection_error: ?anyerror = null;
+                const include_default = cfg.full_text_index or (chunking_types.parseHasFullTextIndexFromSlice(alloc, cfg.chunker_json) catch |err| blk: {
+                    if (err == error.OutOfMemory) return err;
+                    projection_error = err;
+                    break :blk false;
+                });
+                unit_chunks[next] = .{
+                    .name = node.name,
+                    .source_artifact_name = node.upstream,
+                    .source_field = try arena.dupe(u8, cfg.source_field),
+                    .chunk_size = cfg.chunk_size,
+                    .chunk_overlap = cfg.chunk_overlap,
+                    .chunker_json = try arena.dupe(u8, cfg.chunker_json),
+                    .text_indexes = try self.textIndexesForChunk(arena, node.name, include_default),
+                    .projection_error = projection_error,
+                };
+                next += 1;
+            }
+            if (next != unit_chunks.len) return error.ArtifactCatalogDrift;
+        }
+        var label_sources: std.StringHashMapUnmanaged(WritePlanSnapshot.LabelSource) = .empty;
+        for (generated_templates) |template| {
+            const name = template.upstream_artifact_name;
+            if (template.kind != .asset or name.len == 0 or completion_plan.enrichment_kinds.get(name) != .embedding or label_sources.contains(name)) continue;
+            const source = self.getEnrichment(.embedding, name) orelse continue;
+            const chunk = self.getEnrichment(.chunk, source.source_artifact_name) orelse continue;
+            try label_sources.putNoClobber(arena, name, .{
+                .name = name,
+                .source_artifact_name = try arena.dupe(u8, chunk.name),
+                .source_field = try arena.dupe(u8, source.source_field),
+                .expected_dims = source.expected_dims,
+                .producer_json = try arena.dupe(u8, source.producer_json),
+                .chunker_json = try arena.dupe(u8, chunk.chunker_json),
+            });
+        }
         var result: WritePlanSnapshot = .{
             .alloc = alloc,
             .generation = self.writePlanGeneration(),
@@ -7171,6 +7243,8 @@ pub const IndexManager = struct {
             .group_sources = group_sources,
             .completion_plan = completion_plan,
             .local_coverage = local_coverage,
+            .unit_chunks = unit_chunks,
+            .label_sources = label_sources,
             .chunk_dependents = chunk_dependents,
             .text_requires_root = text_requires_root,
             .text_fields = try text_fields.toOwnedSlice(alloc),

@@ -7220,6 +7220,9 @@ const PlainDenseBatchItem = struct {
 };
 
 const AssetProducerBatchItem = struct {
+    /// When the provider used additional definitions beyond its request,
+    /// a replacement of the upstream catalog invalidates its output too.
+    catalog_generation: ?u64 = null,
     request: enrichment_types.GeneratedEnrichmentRequest,
     producer_type: asset_producer_mod.ProducerType,
     config_json: []u8,
@@ -14244,12 +14247,11 @@ const SharedPdfWindowScheduler = struct {
         }
     };
 
-    fn hasUnitChunks(self: *const @This(), artifact: []const u8) bool {
+    fn hasUnitChunks(self: *const @This(), artifact: []const u8) !bool {
         if (self.runtime.artifact_publication_dispatcher != null or self.precommit != null) return false;
-        const manager = self.runtime.index_manager;
-        manager.catalog_mutex.lockShared();
-        defer manager.catalog_mutex.unlockShared();
-        for (manager.enrichments.items) |entry| {
+        var pin = try self.runtime.index_manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        for (pin.plan().unit_chunks) |entry| {
             if (UnitChunkPlan.selected(entry, artifact, self.receipt_group)) return true;
         }
         return false;
@@ -14282,7 +14284,7 @@ const SharedPdfWindowScheduler = struct {
         switch (try self.textConsumerReuse(request, source_url, outer.config_json, consumer.config)) {
             .complete => {
                 // A reused page can still owe a newly requested child.
-                if (self.hasUnitChunks(requestArtifactName(request))) return;
+                if (try self.hasUnitChunks(requestArtifactName(request))) return;
                 try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
                 consumer.completed = true;
                 return;
@@ -19904,18 +19906,19 @@ fn processAsset(
     var key_owned = true;
     defer if (key_owned) runtime.alloc.free(key);
 
-    const text_indexes: []const []const u8 = if (context != null) &.{} else try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, request.full_text_index);
-    defer {
-        for (text_indexes) |name| runtime.alloc.free(name);
-        runtime.alloc.free(text_indexes);
-    }
-
     if (producer_cfg.type == .media_output) {
         return processMediaOutput(runtime, request, producer_cfg.config_json, if (context) |*value| value else null, raw, key, window, prepared_sources, scope);
     }
     if (producer_cfg.type == .vector_labels) {
         return processVectorLabels(runtime, request, producer_cfg.config_json, if (context) |*value| value else null, raw, key, window, scope);
     }
+
+    var publication = if (context == null or producer_cfg.type == .document_extraction)
+        try LocalPublication.capture(runtime, request)
+    else
+        LocalPublication{};
+    defer publication.deinit();
+    const text_indexes = publication.projection.text_indexes;
 
     // Asset-consumes-asset: the source is another asset's produced bytes,
     // not a document field. A missing upstream takes the null-source retire
@@ -19960,14 +19963,14 @@ fn processAsset(
                 return error.ExtractionReprocessRequired;
             deleteDocumentExtractionForRuntime(runtime, request.doc_key, artifact_name, key, state_key, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         } else {
-            retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+            retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
         try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         // A null source is intentional no-output: settle graph/full_text
         // consumer coverage as skipped instead of leaving it pending.
-        try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
+        try publication.queue(runtime, window, request, .skipped);
         return;
     };
     var source_text_owned = true;
@@ -20004,10 +20007,10 @@ fn processAsset(
             if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
             const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
             defer runtime.alloc.free(state_key);
-            retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+            retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
             try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
-            try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
+            try publication.queue(runtime, window, request, .skipped);
             return;
         }
         source_text = selected.?;
@@ -20033,18 +20036,19 @@ fn processAsset(
                 return error.ExtractionReprocessRequired;
             deleteDocumentExtractionForRuntime(runtime, request.doc_key, artifact_name, key, state_key, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         } else {
-            retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+            retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
         try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
-        try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
+        try publication.queue(runtime, window, request, .skipped);
         return;
     }
 
     if (producer_cfg.type == .document_extraction) {
-        const generation = runtime.index_manager.writePlanGeneration();
-        try processDocumentExtractionAsset(runtime, request, raw, source_text, producer_cfg.config_json, key, prepared_sources, window, scope);
+        var projected = request;
+        projected.consumer_indexes = text_indexes;
+        try processDocumentExtractionAsset(runtime, projected, raw, source_text, producer_cfg.config_json, key, prepared_sources, window, scope);
         // Failed/empty extraction owns its explicit outcome below. A converged
         // manifest is the final receipt after all unit/chunk publication.
         const manifest = try storeGetOptionalAllocWithRetry(runtime, key);
@@ -20062,7 +20066,7 @@ fn processAsset(
                 try recordIsolatedRequestErrorNamed(runtime, window, request, cause orelse @errorName(error.DocumentExtractionProducedNoUsableText), scope.attemptNumber(runtime));
             } else if (!try documentExtractionManifestHasLastError(runtime.alloc, value) and
                 !try documentExtractionEmptyCoverageIsTerminalFailure(runtime.alloc, value))
-                try queueArtifactCoverageOutcomeForPlan(runtime, window, request, .produced, generation);
+                try publication.queue(runtime, window, request, .produced);
         }
         return;
     }
@@ -20083,7 +20087,7 @@ fn processAsset(
             try materializeGraphAssetForRuntime(runtime, request, source_text, raw, window, scope);
             // The artifact exists and is current: produced coverage, so an
             // idempotent replay converges the consumer summary.
-            try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .produced);
+            try publication.queue(runtime, window, request, .produced);
             return;
         }
         const local = @import("../artifact_local_publication.zig");
@@ -20091,12 +20095,12 @@ fn processAsset(
         defer runtime.alloc.free(receipt_key);
         const producer_recipe = local.requestRecipe(request);
         const receipt = local.encode(producer_recipe, raw, source_text);
-        storePutBatchGuardedWithRetry(runtime, &.{ .{ .key = key, .value = source_text }, .{ .key = receipt_key, .value = &receipt } }, &.{}, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest, .producer_name = artifact_name, .producer_recipe = producer_recipe }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+        storePutBatchGuardedWithRetry(runtime, &.{ .{ .key = key, .value = source_text }, .{ .key = receipt_key, .value = &receipt } }, &.{}, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest, .catalog_generation = publication.generation(), .producer_name = artifact_name, .producer_recipe = producer_recipe }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         try appendInlineFullTextDocumentToWindow(runtime, window, key, source_text, text_indexes);
         try materializeGraphAssetForRuntime(runtime, request, source_text, raw, window, scope);
         recordArtifactBytes(runtime, .asset, source_text.len);
-        try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .produced);
+        try publication.queue(runtime, window, request, .produced);
         return;
     }
 
@@ -20155,7 +20159,7 @@ fn processAsset(
                 try materializeGraphAssetForRuntime(runtime, request, value, raw, window, scope);
                 // Private outputs also require their destination-owned witness.
                 // A restored skip state cannot certify imported artifact bytes.
-                try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .produced);
+                try publication.queue(runtime, window, request, .produced);
                 return;
             }
         }
@@ -21498,8 +21502,11 @@ fn processVectorLabels(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
     const labels = @import("vector_labels.zig");
     const a = runtime.alloc;
     const scorer_cache = runtime.shared_vector_label_cache orelse &runtime.vector_label_cache;
-    const upstream = runtime.index_manager.getEnrichment(.embedding, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
-    if (upstream.source_artifact_name.len == 0) return error.InvalidEnrichmentConfig;
+    // These inputs can be replaced while model callbacks are running.
+    // Borrow the same immutable catalog through the last use of the scorer.
+    var pin = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const upstream = pin.plan().label_sources.getPtr(request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
     const provider = runtime.config.dense_embedder orelse return error.MissingDenseEmbedder;
     // Capture the producing contract before reading vectors or probing caches.
     const foreground = foregroundProviderRequestContext(runtime);
@@ -21507,7 +21514,19 @@ fn processVectorLabels(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
     const pinned_provider = provider.withTextGeneration(generation);
     const provider_model = provider.recoveryIdentity(upstream.name).model;
     const revision = try captureDenseCacheRevision(runtime, provider, a, upstream.name, generation.revision, foreground);
-    const source_request = mediaEmbeddingComputationRequest(runtime, .{ .kind = .dense_embedding, .index_name = upstream.name, .artifact_name = upstream.source_artifact_name, .embedding_name = upstream.name, .doc_key = request.doc_key, .source_field = upstream.source_field, .expected_dims = upstream.expected_dims, .producer_json = upstream.producer_json, .reprocess_generation = try embeddingReprocessGeneration(runtime, request.doc_key, upstream.name) });
+    if (pin.generation() != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
+    const source_request: enrichment_types.GeneratedEnrichmentRequest = .{
+        .kind = .dense_embedding,
+        .index_name = upstream.name,
+        .artifact_name = upstream.source_artifact_name,
+        .embedding_name = upstream.name,
+        .doc_key = request.doc_key,
+        .source_field = upstream.source_field,
+        .expected_dims = upstream.expected_dims,
+        .producer_json = upstream.producer_json,
+        .chunker_json = upstream.chunker_json,
+        .reprocess_generation = try embeddingReprocessGeneration(runtime, request.doc_key, upstream.name),
+    };
     const manifest_key = try @import("../artifact_chunk_manifest.zig").keyAlloc(a, request.doc_key, upstream.source_artifact_name);
     defer a.free(manifest_key);
     const vector_set = @import("../artifact_vector_set.zig");
@@ -21665,13 +21684,14 @@ fn processVectorLabels(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
         const after = (try captureDenseCacheRevision(runtime, provider, a, upstream.name, generation.revision, foreground)) orelse return error.EmbeddingIdentityMismatch;
         if (!std.mem.eql(u8, &before, &after)) return error.EmbeddingIdentityMismatch;
     }
+    if (pin.generation() != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
     if (token) |context| return enqueueAssetProducerOutput(runtime, request, context, output_key, produced, scope);
     const state_key = try assetStateKeyAlloc(a, request.doc_key, requestArtifactName(request));
     defer a.free(state_key);
     const fingerprint = std.fmt.bytesToHex(source_hash.finalResult(), .lower);
     const state = try assetStateValueAlloc(a, &fingerprint, null, request.producer_json);
     defer a.free(state);
-    var item = AssetProducerBatchItem{ .request = request, .producer_type = .vector_labels, .config_json = @constCast(config_json), .raw_doc = @constCast(raw_doc), .source_text = &fingerprint, .artifact_key = @constCast(output_key), .state_key = state_key, .state_value = state };
+    var item = AssetProducerBatchItem{ .request = request, .catalog_generation = pin.generation(), .producer_type = .vector_labels, .config_json = @constCast(config_json), .raw_doc = @constCast(raw_doc), .source_text = &fingerprint, .artifact_key = @constCast(output_key), .state_key = state_key, .state_value = state };
     try applyAssetProducerBatchOutput(runtime, &item, produced, window, scope);
 }
 
@@ -21919,6 +21939,9 @@ fn applyAssetProducerBatchOutput(
     defer if (privacy_output) |value| runtime.alloc.free(value);
     const validated = privacy_output orelse produced;
     if (item.producer_context) |*value| return enqueueAssetProducerOutput(runtime, item.request, value, item.artifact_key, validated, scope);
+    var publication = try LocalPublication.capture(runtime, item.request);
+    defer publication.deinit();
+    if (item.catalog_generation) |generation| if (generation != publication.generation()) return error.EnrichmentSourceChanged;
     var writes: std.ArrayListUnmanaged(KVPair) = .empty;
     defer writes.deinit(runtime.alloc);
     try writes.appendSlice(runtime.alloc, &.{
@@ -21954,36 +21977,31 @@ fn applyAssetProducerBatchOutput(
     const producer_recipe = local.requestRecipe(item.request);
     const receipt = local.encode(producer_recipe, item.raw_doc, validated);
     try writes.append(runtime.alloc, .{ .key = receipt_key, .value = &receipt });
-    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .catalog_generation = publication.generation(), .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
 
     try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
 
-    const artifact_name = requestArtifactName(item.request);
-    const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, item.request.full_text_index);
-    defer {
-        for (text_indexes) |name| runtime.alloc.free(name);
-        runtime.alloc.free(text_indexes);
-    }
-    try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, text_indexes);
+    try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, publication.projection.text_indexes);
     try materializeGraphAssetForRuntime(runtime, item.request, validated, item.raw_doc, window, scope);
     recordArtifactBytes(runtime, .asset, validated.len);
-    try queueArtifactCoverageOutcomeForRequest(runtime, window, item.request, .produced);
+    try publication.queue(runtime, window, item.request, .produced);
     retireIndexDocumentCheckpoint(runtime, item.request, null) catch |err| return FailureScope.assetPublicationFailure(scope, err);
 }
 
 const ChunkReceipt = extraction_completion.ChunkReceipt;
-const UnitChunkConfig = @import("../catalog/enrichment_catalog.zig").EnrichmentConfig;
+const UnitChunkConfig = index_manager_mod.IndexManager.WritePlanSnapshot.UnitChunk;
 
-/// Both extraction passes must see the same chunkers. Copy only these
-/// definitions under the catalog lock and release it before invoking providers.
+/// The collection and materialization passes borrow one immutable set of
+/// chunkers and text consumers, even across catalog changes during inference.
 const UnitChunkPlan = struct {
+    pin: index_manager_mod.IndexManager.WritePlanSnapshotView,
     entries: std.ArrayListUnmanaged(UnitChunkConfig) = .empty,
     receipts: std.ArrayListUnmanaged(ChunkReceipt) = .empty,
     changed_recipe: bool = false,
     generation: u64,
 
     fn selected(entry: UnitChunkConfig, artifact: []const u8, selection: ?*const enrichment_worker.PendingDocumentGroup) bool {
-        if (entry.kind != .chunk or !std.mem.eql(u8, entry.source_artifact_name, artifact)) return false;
+        if (!std.mem.eql(u8, entry.source_artifact_name, artifact)) return false;
         return if (selection) |group| group.includesProducer(entry.name) else true;
     }
 
@@ -21991,27 +22009,22 @@ const UnitChunkPlan = struct {
     // page descriptors and the entire chunk-key inventory out of this path.
     fn current(runtime: *EnrichmentRuntime, artifact: []const u8, prior: []const ChunkReceipt) !bool {
         const shared = runtime.shared_pdf_windows orelse return false;
-        if (prior.len == 0) return false;
         var pin = try runtime.index_manager.acquireWritePlanSnapshot();
         defer pin.release();
         const plan = if (pin.plan().completion_plan) |*value| value else return false;
         var recipes = try ChunkReceipt.index(runtime.alloc, prior);
         defer recipes.deinit(runtime.alloc);
-        var children = plan.unit_children.valueIterator();
-        while (children.next()) |id| {
-            const node = plan.nodes[id.*];
-            if (!std.mem.eql(u8, node.upstream, artifact)) continue;
-            if (shared.receipt_group) |group| if (!group.includesProducer(node.name)) continue;
-            const receipt = try ChunkReceipt.init(plan, node.name);
+        for (pin.plan().unit_chunks) |entry| {
+            if (!selected(entry, artifact, shared.receipt_group)) continue;
+            const receipt = try ChunkReceipt.init(plan, entry.name);
             if (!receipt.matches(&recipes)) return false;
         }
         return true;
     }
 
     fn capture(runtime: *EnrichmentRuntime, a: Allocator, doc: []const u8, artifact: []const u8, selection: ?*const enrichment_worker.PendingDocumentGroup, saved: ?ExtractionReceiptState) !@This() {
-        // Bound catalog lock time by the number of definitions. Group the
-        // borrowed, encoded producer names once outside the lock, even for
-        // large inventories and multiple chunkers on the same pages.
+        // Group encoded producer names once even for large inventories
+        // with several chunkers operating on the same pages.
         var names = std.StringHashMapUnmanaged(void).empty;
         defer names.deinit(a);
         var recipes = try ChunkReceipt.index(a, if (saved) |state| state.chunk_producers else &.{});
@@ -22030,17 +22043,14 @@ const UnitChunkPlan = struct {
         var encoded = std.ArrayListUnmanaged(u8).empty;
         defer encoded.deinit(a);
         const manager = runtime.index_manager;
-        var pin = try manager.acquireWritePlanSnapshot();
-        defer pin.release();
-        manager.catalog_mutex.lockShared();
-        defer manager.catalog_mutex.unlockShared();
-        if (manager.writePlanGeneration() != pin.generation()) return error.EnrichmentSourceChanged;
-        var result = @This(){ .generation = pin.generation() };
+        const pin = try manager.acquireWritePlanSnapshot();
+        var result = @This(){ .pin = pin, .generation = pin.generation() };
         errdefer result.deinit(a);
-        for (manager.enrichments.items) |entry| {
+        if (manager.writePlanGeneration() != pin.generation()) return error.EnrichmentSourceChanged;
+        for (pin.plan().unit_chunks) |entry| {
             if (!selected(entry, artifact, selection)) continue;
             const completion = if (pin.plan().completion_plan) |*plan| plan else return error.ArtifactCatalogDrift;
-            var receipt = try ChunkReceipt.init(completion, entry.name);
+            const receipt = try ChunkReceipt.init(completion, entry.name);
             if (recipes.get(entry.name)) |recipe| {
                 if (std.mem.eql(u8, recipe, &receipt.recipe)) continue;
                 result.changed_recipe = true;
@@ -22059,17 +22069,14 @@ const UnitChunkPlan = struct {
             if (result.entries.items.len == 0) {
                 if (saved) |state| try result.receipts.appendSlice(a, state.chunk_producers);
             }
-            try result.entries.ensureUnusedCapacity(a, 1);
-            const copy = try UnitChunkConfig.clone(a, entry);
-            result.entries.appendAssumeCapacity(copy);
-            receipt.name = copy.name;
+            try result.entries.append(a, entry);
             try result.receipts.append(a, receipt);
         }
         return result;
     }
 
     fn deinit(self: *@This(), a: Allocator) void {
-        for (self.entries.items) |*entry| entry.deinit(a);
+        self.pin.release();
         self.entries.deinit(a);
         self.receipts.deinit(a);
     }
@@ -22232,7 +22239,7 @@ const ExtractionReuse = struct {
     fn finish(self: @This(), fingerprint: []const u8, receipt_only: bool) !void {
         const runtime = self.runtime;
         const shared = runtime.shared_pdf_windows orelse return;
-        if (!receipt_only and (!self.complete or !shared.hasUnitChunks(requestArtifactName(self.request)))) return;
+        if (!receipt_only and (!self.complete or !try shared.hasUnitChunks(requestArtifactName(self.request)))) return;
         var tracker = RuntimeDocumentExtractionResourceTracker.init(runtime);
         defer tracker.deinit();
         var budget = if (tracker.manager) |manager|
@@ -23178,12 +23185,6 @@ fn processDocumentExtractionAsset(
         .ocr_failure_details = ocr_failure_details,
     };
 
-    const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, request.full_text_index);
-    defer {
-        for (text_indexes) |name| runtime.alloc.free(name);
-        runtime.alloc.free(text_indexes);
-    }
-
     const max_window_items = generatedReplayWindowItems();
     var store_ctx = RuntimeDocumentExtractionMaterializeContext{
         .chunk_entries = chunk_plan.entries.items,
@@ -23198,7 +23199,7 @@ fn processDocumentExtractionAsset(
         .desired_chunk_keys = desired_chunk_keys.items,
         .unit_text_lengths = unit_text_lengths.items,
         .previous_child_ranges = previous_child_ranges,
-        .text_indexes = text_indexes,
+        .text_indexes = request.consumer_indexes,
         .writes = &writes,
         .deletes = &deletes,
         .window = window,
@@ -31371,6 +31372,8 @@ const RuntimeDocumentPublicationSpool = struct {
     root: []u8,
     writes: std.ArrayListUnmanaged(KVPair) = .empty,
     record_count: u64 = 0,
+    // Both flushing and resource accounting query this after each chunk.
+    pending_bytes: usize = 0,
     // Keep a small final metadata update in one guarded writer transaction,
     // even when its records cross a private read-segment boundary.
     atomic_tail: u64 = 0,
@@ -31439,7 +31442,7 @@ const RuntimeDocumentPublicationSpool = struct {
         self.writes.appendAssumeCapacity(.{ .key = record_key, .value = encoded });
         transferred = true;
         self.record_count = next_record_count;
-        try self.flushIfNeeded();
+        try self.accountPending(2);
     }
 
     fn stageDelete(self: *@This(), final_key: []const u8, publish_change: bool) !void {
@@ -31462,12 +31465,14 @@ const RuntimeDocumentPublicationSpool = struct {
         try self.writes.append(self.alloc, .{ .key = record_key, .value = encoded });
         transferred = true;
         self.record_count = next_record_count;
-        try self.flushIfNeeded();
+        try self.accountPending(1);
     }
 
-    fn flushIfNeeded(self: *@This()) !void {
-        if (self.writes.items.len >= runtime_document_extraction_flush_write_count or
-            runtimeDocumentExtractionWriteBytes(self.writes.items) >= runtime_document_extraction_flush_write_bytes)
+    fn accountPending(self: *@This(), added: usize) !void {
+        const writes = self.writes.items;
+        self.pending_bytes +|= runtimeDocumentExtractionWriteBytes(writes[writes.len - added ..]);
+        if (writes.len >= runtime_document_extraction_flush_write_count or
+            self.pending_bytes >= runtime_document_extraction_flush_write_bytes)
         {
             try self.flush();
         }
@@ -31488,7 +31493,7 @@ const RuntimeDocumentPublicationSpool = struct {
     }
 
     fn pendingWorkingSetBytes(self: *const @This()) usize {
-        return runtimeDocumentExtractionWriteWorkingSetBytes(&self.writes);
+        return (self.writes.capacity *| @sizeOf(KVPair)) +| self.pending_bytes;
     }
 
     fn replay(
@@ -31657,6 +31662,7 @@ const RuntimeDocumentPublicationSpool = struct {
             self.alloc.free(@constCast(write.value));
         }
         self.writes.clearRetainingCapacity();
+        self.pending_bytes = 0;
     }
 
     fn cleanup(self: *@This()) !void {
@@ -32058,7 +32064,10 @@ test "storage.db.db.test.document publication spool reads ordered segments with 
     try spool.stageUpsert("artifact:one", "payload-one", &.{"body"}, true);
     try spool.stageDelete("artifact:old", true);
     try spool.stageUpsert("artifact:two", "payload-two", &.{ "body", "title" }, false);
+    try std.testing.expectEqual(runtimeDocumentExtractionWriteWorkingSetBytes(&spool.writes), spool.pendingWorkingSetBytes());
     try spool.seal();
+    try std.testing.expectEqual(@as(usize, 0), spool.pending_bytes);
+    try std.testing.expectEqual(runtimeDocumentExtractionWriteWorkingSetBytes(&spool.writes), spool.pendingWorkingSetBytes());
 
     var segment = try spool.readReplaySegment(alloc, null, 0);
     defer segment.deinit();
@@ -33128,19 +33137,8 @@ fn appendRuntimeDocumentUnitChunkWrites(
         if (chunks.len == 0) continue;
         document_extraction_mod.applyTranscriptTiming(unit, chunks);
 
-        const include_default_full_text = entry.full_text_index or
-            try chunking_types_mod.parseHasFullTextIndexFromSlice(working_alloc, entry.chunker_json);
-        const text_indexes = blk: {
-            const manager = context.runtime.index_manager;
-            manager.catalog_mutex.lockShared();
-            defer manager.catalog_mutex.unlockShared();
-            break :blk try manager.textIndexesForChunk(working_alloc, entry.name, include_default_full_text);
-        };
-        defer {
-            for (text_indexes) |name| working_alloc.free(name);
-            working_alloc.free(text_indexes);
-        }
-
+        if (entry.projection_error) |err| return err;
+        const text_indexes = entry.text_indexes;
         var arena_state = std.heap.ArenaAllocator.init(working_alloc);
         defer arena_state.deinit();
         const scratch = arena_state.allocator();
@@ -39572,18 +39570,13 @@ fn processChunkText(
     };
     if (ordered) return;
 
+    var publication = try LocalPublication.capture(runtime, request);
+    defer publication.deinit();
     const chunk_source = try getOrCreateRequestChunksWithProbe(runtime, request, chunk_cache, null, prepared_sources);
     const chunks = chunk_source.chunks;
 
     const artifact_name = requestArtifactName(request);
-    const include_default_full_text = request.full_text_index or
-        try chunking_types_mod.parseHasFullTextIndexFromSlice(runtime.alloc, request.chunker_json);
-    const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, include_default_full_text);
-    defer {
-        for (text_indexes) |name| runtime.alloc.free(name);
-        runtime.alloc.free(text_indexes);
-    }
-
+    const text_indexes = publication.projection.text_indexes;
     const persist_chunks = try shouldStoreChunkArtifacts(runtime.alloc, request, text_indexes.len != 0);
     // Prepare before cleanup as well as upserts. No ephemeral payload is
     // encoded when neither storage nor a text consumer needs one.
@@ -39607,13 +39600,14 @@ fn processChunkText(
     const desired_chunk_keys = try chunkKeysForChunks(runtime.alloc, request.doc_key, artifact_name, chunks);
     defer freeKeyList(runtime.alloc, desired_chunk_keys);
     const desired_stored_chunk_keys: []const []const u8 = if (persist_chunks) desired_chunk_keys else &.{};
+    const guard = LocalSourceFence{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = chunk_source.source_record_digest, .upstream_name = request.upstream_artifact_name, .upstream_digest = chunk_source.upstream_digest };
     const stale_chunk_keys = try deleteStaleChunkArtifacts(
         runtime,
         request.doc_key,
         artifact_name,
         desired_stored_chunk_keys,
         desired_chunk_keys,
-        .{ .doc_key = request.doc_key, .digest = chunk_source.source_record_digest, .upstream_name = request.upstream_artifact_name, .upstream_digest = chunk_source.upstream_digest },
+        guard,
     );
     defer freeKeyList(runtime.alloc, stale_chunk_keys);
     // Graph reconciliation consumes the artifact journal, not the vector/text
@@ -39628,7 +39622,7 @@ fn processChunkText(
     if (chunks.len == 0) {
         // A source that chunks to nothing is intentional no-output for the
         // artifact's consumers.
-        try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
+        try publication.queue(runtime, window, request, .skipped);
         return;
     }
 
@@ -39653,14 +39647,14 @@ fn processChunkText(
                 try writes.append(runtime.alloc, .{ .key = key, .value = &witnesses[i] });
             }
         }
-        try storePutBatchGuardedWithRetry(runtime, writes.items, &.{}, .{ .doc_key = request.doc_key, .digest = chunk_source.source_record_digest, .upstream_name = request.upstream_artifact_name, .upstream_digest = chunk_source.upstream_digest });
+        try storePutBatchGuardedWithRetry(runtime, writes.items, &.{}, guard);
         for (prepared_chunks.?.mutations) |write| {
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, write.key);
         }
     }
 
     if (text_indexes.len == 0) {
-        try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .produced);
+        try publication.queue(runtime, window, request, .produced);
         return;
     }
 
@@ -39669,7 +39663,7 @@ fn processChunkText(
         if (chunk.isText()) text_chunk_count += 1;
     }
     if (text_chunk_count == 0) {
-        try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .produced);
+        try publication.queue(runtime, window, request, .produced);
         return;
     }
 
@@ -39716,7 +39710,7 @@ fn processChunkText(
     }
     try appendOwnedDocumentsToWindow(runtime, window, &docs);
     initialized_docs = 0;
-    try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .produced);
+    try publication.queue(runtime, window, request, .produced);
 }
 
 fn processPdfPageImageEmbedding(
@@ -42723,47 +42717,43 @@ fn queueCoverageOutcomeForRequest(
     try queueDerivedCoverageOutcome(runtime, window, request, indexes, outcome);
 }
 
-/// Producer-settled coverage for asset/chunk artifacts, attributed ONLY to
-/// graph and full_text consumers: a produced chunk says nothing about its
-/// dense/sparse consumers, whose embedding lanes settle their own outcomes
-/// (a chunk-level produced marker under a dense index's generation would
-/// corrupt its publication accounting).
-fn queueArtifactCoverageOutcomeForRequest(
-    runtime: *EnrichmentRuntime,
-    window: *GeneratedReplayWindow,
-    request: enrichment_types.GeneratedEnrichmentRequest,
-    outcome: CoverageOutcome,
-) !void {
-    return queueArtifactCoverageOutcomeForPlan(runtime, window, request, outcome, null);
-}
+/// Text targets, graph receipt policy and coverage must all describe the
+/// same catalog. Pin once, outside the writer, and never borrow its mutable
+/// arrays while running a provider. Vector consumers settle independently.
+const LocalPublication = struct {
+    pin: ?index_manager_mod.IndexManager.WritePlanSnapshotView = null,
+    projection: @import("../artifact_producer_readiness.zig").LocalCoverage.Projection = .{},
 
-fn queueArtifactCoverageOutcomeForPlan(
-    runtime: *EnrichmentRuntime,
-    window: *GeneratedReplayWindow,
-    request: enrichment_types.GeneratedEnrichmentRequest,
-    outcome: CoverageOutcome,
-    extraction_generation: ?u64,
-) !void {
-    const manager = runtime.index_manager;
-    // A promotion may finish just before a catalog replacement. Use one
-    // immutable generation for provider, direct consumers and receipt keys.
-    var pinned = try manager.acquireWritePlanSnapshot();
-    defer pinned.release();
-    if (pinned.generation() != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
-    if (extraction_generation) |generation| if (generation != pinned.generation()) return error.EnrichmentSourceChanged;
-    const plan = pinned.plan();
-    const targets = try plan.local_coverage.targetsFor(plan, request);
-    var aggregate: ?[]const u8 = null;
-    for (targets) |target| {
-        if (window.receipt_group) |group| if (!group.includesProducer(target.source)) continue;
-        if (aggregate == null or !std.mem.eql(u8, aggregate.?, target.index)) {
-            try queueDerivedCoverageOutcomeForScope(runtime, window, target.index, target.generation, null, request, outcome);
-            aggregate = target.index;
-        }
-        if (target.scope) |scope|
-            try queueDerivedCoverageOutcomeForScope(runtime, window, target.index, target.generation, scope, request, outcome);
+    fn capture(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest) !@This() {
+        var pin = try runtime.index_manager.acquireWritePlanSnapshot();
+        errdefer pin.release();
+        const plan = pin.plan();
+        if (pin.generation() != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
+        return .{ .pin = pin, .projection = try plan.local_coverage.projectionFor(plan, request) };
     }
-}
+
+    fn deinit(self: *@This()) void {
+        if (self.pin) |*pin| pin.release();
+    }
+
+    fn generation(self: *const @This()) u64 {
+        return self.pin.?.generation();
+    }
+
+    fn queue(self: *const @This(), runtime: *EnrichmentRuntime, window: *GeneratedReplayWindow, request: enrichment_types.GeneratedEnrichmentRequest, outcome: CoverageOutcome) !void {
+        if (self.generation() != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
+        var aggregate: ?[]const u8 = null;
+        for (self.projection.targets) |target| {
+            if (window.receipt_group) |group| if (!group.includesProducer(target.source)) continue;
+            if (aggregate == null or !std.mem.eql(u8, aggregate.?, target.index)) {
+                try queueDerivedCoverageOutcomeForScope(runtime, window, target.index, target.generation, null, request, outcome);
+                aggregate = target.index;
+            }
+            if (target.scope) |scope|
+                try queueDerivedCoverageOutcomeForScope(runtime, window, target.index, target.generation, scope, request, outcome);
+        }
+    }
+};
 
 fn finalizeEmptyDocumentExtractionCoverage(
     runtime: *EnrichmentRuntime,
@@ -45422,7 +45412,11 @@ test "producer readiness local receipt migration isolates deferred assets from t
     for ([_]?*SharedPdfWindowScheduler{ &scanner, null }) |active| {
         runtime.shared_pdf_windows = active;
         defer runtime.shared_pdf_windows = null;
-        try queueArtifactCoverageOutcomeForRequest(runtime, &lane.window, lane.requests[0], .produced);
+        var publication = try LocalPublication.capture(runtime, lane.requests[0]);
+        defer publication.deinit();
+        try std.testing.expectEqual(@as(usize, 1), publication.projection.text_indexes.len);
+        try std.testing.expectEqualStrings("direct", publication.projection.text_indexes[0]);
+        try publication.queue(runtime, &lane.window, lane.requests[0], .produced);
         const transitions = lane.window.coverage_transitions.items;
         try std.testing.expectEqual(@as(usize, 2), transitions.len);
         try std.testing.expect(transitions[0].source_specific != transitions[1].source_specific);
@@ -45442,8 +45436,22 @@ test "producer readiness local receipt migration isolates deferred assets from t
 
     var stale = lane.requests[0];
     stale.source_field = "replacement";
-    try std.testing.expectError(error.EnrichmentSourceChanged, queueArtifactCoverageOutcomeForRequest(runtime, &lane.window, stale, .produced));
+    try std.testing.expectError(error.EnrichmentSourceChanged, LocalPublication.capture(runtime, stale));
     try std.testing.expect(lane.window.isEmpty());
+
+    // A late consumer must receive a projection before its receipt. A
+    // provider dispatched under the old plan can still target both on retry.
+    var old = try LocalPublication.capture(runtime, lane.requests[0]);
+    defer old.deinit();
+    try manager.addAllNoBackfill(db.core.store, &.{.{ .name = "late", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"summary\"}]}" }});
+    try std.testing.expectError(error.EnrichmentSourceChanged, old.queue(runtime, &lane.window, lane.requests[0], .produced));
+    try std.testing.expect(lane.window.isEmpty());
+    var current = try LocalPublication.capture(runtime, lane.requests[0]);
+    defer current.deinit();
+    try std.testing.expectEqual(@as(usize, 1), old.projection.text_indexes.len);
+    try std.testing.expectEqual(@as(usize, 2), current.projection.text_indexes.len);
+    try current.queue(runtime, &lane.window, lane.requests[0], .produced);
+    try std.testing.expectEqual(@as(usize, 4), lane.window.coverage_transitions.items.len);
 }
 
 test "producer readiness local receipt migration blocks embeddings of a failed inline chunker" {
@@ -46677,6 +46685,7 @@ fn storePut(runtime: *EnrichmentRuntime, key: []const u8, value: []const u8) !vo
 }
 
 const LocalSourceFence = struct {
+    catalog_generation: ?u64 = null,
     doc_key: []const u8,
     digest: ?[32]u8,
     extraction: ?ExtractionReceiptFence = null,
@@ -46702,8 +46711,13 @@ fn requireLocalAssetSourceWithAllocator(runtime: *EnrichmentRuntime, alloc: Allo
 
 fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: LocalSourceFence) !void {
     if (try @import("../../source_authority.zig").maintenanceMode(txn) != .local) return error.ArtifactPublicationPending;
+    if (guard.catalog_generation) |generation| if (generation != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
     if (guard.extraction) |receipt| try receipt.validate(txn);
     if (guard.producer_recipe) |expected| {
+        // A catalog replacement takes the writer after the catalog lock.
+        // Release this batch and retry if it already owns the catalog.
+        if (!runtime.index_manager.catalog_mutex.tryLockShared()) return error.WriterLocked;
+        defer runtime.index_manager.catalog_mutex.unlockShared();
         const entry = runtime.index_manager.getEnrichment(.asset, guard.producer_name) orelse return error.EnrichmentSourceChanged;
         if (!std.mem.eql(u8, &expected, &@import("../artifact_local_publication.zig").recipe(entry))) return error.EnrichmentSourceChanged;
     }
@@ -54175,10 +54189,15 @@ test "model aware media vector labels rebuild from stored vectors without media 
         generation: u8 = 1,
         revision_reads: usize = 0,
         cancel_at: usize = 0,
+        invalidate: ?*index_manager_mod.IndexManager = null,
         fn revision(ptr: *anyopaque, _: Allocator, _: []const u8) !?[32]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.revision_reads += 1;
             if (self.revision_reads == self.cancel_at) return error.Canceled;
+            if (self.invalidate) |manager| {
+                self.invalidate = null;
+                manager.invalidateWritePlanSnapshot();
+            }
             return @splat(self.generation);
         }
         fn embed(ptr: *anyopaque, a: Allocator, name: []const u8, prompt: []const u8, dims: u32) ![]f32 {
@@ -54222,6 +54241,12 @@ test "model aware media vector labels rebuild from stored vectors without media 
         try std.testing.expect((try storeGetOptionalAllocWithRetry(&runtime, output_key)) == null);
     }
     fake.cancel_at = 0;
+    // A model revision callback can outlive the embedding and chunk
+    // definitions it was called with. It must never credit the replacement.
+    fake.invalidate = &index_manager;
+    try std.testing.expectError(error.EnrichmentSourceChanged, processVectorLabels(&runtime, request, "{\"labels\":[{\"label\":\"obsolete\"}]}", null, "{}", output_key, &window, null));
+    try std.testing.expect((try storeGetOptionalAllocWithRetry(&runtime, output_key)) == null);
+    try std.testing.expect(window.isEmpty());
     fake.calls = 0;
     try processVectorLabels(&runtime, request, "{\"labels\":[{\"label\":\"speech\"},{\"label\":\"music\"}],\"top_k\":1}", null, "{}", output_key, &window, null);
     {
