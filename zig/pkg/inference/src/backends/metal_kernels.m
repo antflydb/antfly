@@ -1829,6 +1829,8 @@ typedef struct antfly_metal_workspace_allocation_service {
 } antfly_metal_workspace_allocation_service;
 
 enum { ANTFLY_METAL_RETAINED_SLOTS = 128 };
+// Released private scratch kept between frames, in MiB.
+#define ANTFLY_METAL_FRAME_SCRATCH_RETAIN_RESIDENT_MB 512u
 typedef struct {
     id<MTLBuffer> buffers[ANTFLY_METAL_RETAINED_SLOTS];
     id<MTLCommandBuffer> fences[ANTFLY_METAL_RETAINED_SLOTS];
@@ -2673,6 +2675,14 @@ typedef struct antfly_metal_decode_runtime {
     uint64_t lighton_activation_prefill_hits, lighton_activation_prefill_hit_bytes;
     bool lighton_activation_prefill;
     bool lighton_activation_capture_decode;
+    // Private scratch that frames released, kept for the frames that follow.
+    // A frame per layer otherwise allocates every activation anew, and the
+    // kernel wires those pages while it schedules the command buffer with the
+    // device idle. Entries stay fenced until their last frame retires.
+    antfly_metal_retained_pool frame_scratch_storage;
+    size_t frame_scratch_limit;
+    int frame_scratch_configured;
+    uint64_t frame_scratch_misses;
     size_t frame_reuse_pool_len;
     size_t frame_reuse_pool_cap;
     int buffer_reuse_enabled; // -1 uninit, else 0/1
@@ -4748,6 +4758,8 @@ static void antfly_metal_refresh_concurrent_planned_dispatch_policy(antfly_metal
 // again when the runtime's model turns out to be resident A4B; it only fills
 // choices the environment left open.
 static void antfly_metal_apply_resident_experts_policy(antfly_metal_decode_runtime *runtime) {
+    // The scratch retention default follows the model's residency.
+    runtime->frame_scratch_configured = 0;
     // The high-memory schedule is a default for otherwise unconfigured
     // workloads. An explicit global override still takes precedence in
     // the selector, including when several workloads share a descriptor.
@@ -42339,6 +42351,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create(void) {
 
 static void antfly_metal_decode_runtime_drain_reuse_pool(antfly_metal_decode_runtime *runtime, int keep_alive);
 static void antfly_metal_lighton_activation_clear(antfly_metal_decode_runtime *runtime);
+static void antfly_metal_frame_scratch_clear(antfly_metal_decode_runtime *runtime);
 int antfly_metal_audio_storage_clear(antfly_metal_decode_runtime *r);
 
 void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
@@ -42421,6 +42434,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     (void)antfly_metal_audio_storage_clear(runtime);
     antfly_metal_decode_runtime_drain_reuse_pool(runtime, 0);
     antfly_metal_lighton_activation_clear(runtime);
+    antfly_metal_frame_scratch_clear(runtime);
     if (runtime->frame_reuse_pool != NULL) {
         free(runtime->frame_reuse_pool);
         runtime->frame_reuse_pool = NULL;
@@ -81735,6 +81749,112 @@ static bool antfly_metal_lighton_activation_retire(antfly_metal_decode_runtime *
     return true;
 }
 
+// Bytes of released private scratch a runtime keeps between frames.
+// ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB overrides it and 0 turns it off.
+static size_t antfly_metal_frame_scratch_limit(antfly_metal_decode_runtime *runtime) {
+    if (runtime->frame_scratch_configured == 0) {
+        // On by default where the model's envelope has the room: a runtime
+        // with resident experts (ANTFLY_A4B_SCHEDULE_OFF=frame_scratch_retain
+        // turns that default off).
+        size_t megabytes = ANTFLY_METAL_A4B_SCHEDULE(runtime, "frame_scratch_retain")
+            ? ANTFLY_METAL_FRAME_SCRATCH_RETAIN_RESIDENT_MB
+            : 0u;
+        const char *value = getenv("ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB");
+        if (value != NULL && value[0] != '\0') {
+            const long parsed = strtol(value, NULL, 10);
+            megabytes = parsed <= 0 ? 0 : (size_t)MIN(parsed, 8192);
+        }
+        runtime->frame_scratch_limit = megabytes * 1024u * 1024u;
+        runtime->frame_scratch_configured = 1;
+    }
+    return runtime->frame_scratch_limit;
+}
+
+// Caller holds the retirement lock. The pool takes its own reference.
+// `evicted` receives up to `evicted_capacity` buffers the caller must
+// release after it leaves the lock.
+static bool antfly_metal_frame_scratch_retire_locked(
+    antfly_metal_decode_runtime *runtime,
+    id<MTLBuffer> buffer,
+    id<MTLCommandBuffer> fence,
+    __strong id<MTLBuffer> *evicted,
+    size_t evicted_capacity
+) {
+    const size_t limit = antfly_metal_frame_scratch_limit(runtime);
+    if (limit == 0 || buffer == nil || buffer.storageMode != MTLStorageModePrivate) return false;
+    antfly_metal_retained_pool *pool = &runtime->frame_scratch_storage;
+    const size_t charge = MAX((size_t)buffer.length, (size_t)buffer.allocatedSize);
+    if (charge == 0 || charge > limit) return false;
+    size_t evictions = 0;
+    size_t empty = ANTFLY_METAL_RETAINED_SLOTS;
+    for (;;) {
+        size_t victim = ANTFLY_METAL_RETAINED_SLOTS, smallest = SIZE_MAX;
+        empty = ANTFLY_METAL_RETAINED_SLOTS;
+        for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS; ++i) {
+            if (pool->buffers[i] == buffer) {
+                // A second owner retired the same allocation: one entry, the later fence.
+                if (fence != nil) pool->fences[i] = fence;
+                return false;
+            }
+            if (pool->buffers[i] == nil) { if (empty == ANTFLY_METAL_RETAINED_SLOTS) empty = i; }
+            else if (antfly_metal_fence_complete(pool->fences[i]) && pool->charges[i] < smallest) {
+                smallest = pool->charges[i]; victim = i;
+            }
+        }
+        if (empty != ANTFLY_METAL_RETAINED_SLOTS && charge <= limit - pool->bytes) break;
+        // Make room from idle entries only, smallest first.
+        if (victim == ANTFLY_METAL_RETAINED_SLOTS || evictions >= evicted_capacity) return false;
+        evicted[evictions++] = pool->buffers[victim];
+        antfly_metal_retained_detach(pool, victim);
+    }
+    antfly_metal_retained_store(pool, empty, buffer, fence, charge);
+    return true;
+}
+
+// The smallest idle entry that holds `length` bytes and is at most four times
+// as large, as a +1 handle. Caller holds the retirement lock.
+static void *antfly_metal_frame_scratch_take_locked(antfly_metal_decode_runtime *runtime, size_t length) {
+    antfly_metal_retained_pool *pool = &runtime->frame_scratch_storage;
+    if (pool->bytes == 0) return NULL;
+    size_t best = ANTFLY_METAL_RETAINED_SLOTS, best_length = SIZE_MAX;
+    for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS; ++i) {
+        id<MTLBuffer> buffer = pool->buffers[i];
+        if (buffer == nil || !antfly_metal_fence_complete(pool->fences[i])) continue;
+        const size_t candidate = buffer.length;
+        if (candidate < length || candidate >= best_length || candidate / 4u > length) continue;
+        best = i;
+        best_length = candidate;
+        if (candidate == length) break;
+    }
+    if (best == ANTFLY_METAL_RETAINED_SLOTS) {
+        runtime->frame_scratch_misses += 1;
+        return NULL;
+    }
+    void *handle = (__bridge_retained void *)pool->buffers[best];
+    (void)antfly_metal_retained_detach(pool, best);
+    ++pool->hits;
+    return handle;
+}
+
+// Drop every entry. Frames still in flight hold their own references.
+static void antfly_metal_frame_scratch_clear(antfly_metal_decode_runtime *runtime) {
+    if (runtime == NULL) return;
+    for (;;) {
+        id<MTLBuffer> detached[16];
+        size_t count = 0;
+        {
+            ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+            for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS && count < 16; ++i) {
+                if (runtime->frame_scratch_storage.buffers[i] == nil) continue;
+                detached[count++] = runtime->frame_scratch_storage.buffers[i];
+                antfly_metal_retained_detach(&runtime->frame_scratch_storage, i);
+            }
+        }
+        if (count == 0) return;
+        for (size_t i = 0; i < count; ++i) detached[i] = nil;
+    }
+}
+
 static void *antfly_metal_lighton_activation_take(antfly_metal_decode_runtime *runtime, size_t length) {
     return antfly_metal_retained_take(&runtime->activation_storage, length,
         runtime->lighton_activation_prefill, false, NULL);
@@ -81766,6 +81886,14 @@ static void antfly_metal_decode_runtime_drain_reuse_pool(antfly_metal_decode_run
                     if (antfly_metal_decode_runtime_retain_frame_resource(runtime, buffer) != 0) {
                         fprintf(stderr, "Metal pool retirement lost in-flight retention\n");
                         abort();
+                    }
+                    // The frame keeps its own reference; the scratch pool
+                    // lends the buffer again once that frame has retired.
+                    id<MTLBuffer> evicted[4] = { nil, nil, nil, nil };
+                    {
+                        ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+                        (void)antfly_metal_frame_scratch_retire_locked(runtime, buffer,
+                            runtime->active_frame_cb ?: runtime->submitted_frame_cb, evicted, 4);
                     }
                 }
             }
@@ -81920,6 +82048,7 @@ static size_t antfly_metal_finish_streamed_frame_parts(
         }
         antfly_metal_retained_complete(&runtime->audio_storage, part);
         antfly_metal_retained_complete(&runtime->activation_storage, part);
+        { ANTFLY_METAL_RETIREMENT_SCOPE(runtime); antfly_metal_retained_complete(&runtime->frame_scratch_storage, part); }
     }
     return detached.count;
 }
@@ -81966,6 +82095,7 @@ int antfly_metal_decode_runtime_stream_active_frame(antfly_metal_decode_runtime 
         for (size_t i = 0; i < ANTFLY_METAL_RETAINED_SLOTS; ++i) {
             if (runtime->audio_storage.fences[i] == cb) runtime->audio_storage.fences[i] = next;
             if (runtime->activation_storage.fences[i] == cb) runtime->activation_storage.fences[i] = next;
+            if (runtime->frame_scratch_storage.fences[i] == cb) runtime->frame_scratch_storage.fences[i] = next;
         }
         for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
             if (runtime->lightonocr3_vision_pack_owners[i] == cb) runtime->lightonocr3_vision_pack_owners[i] = next;
@@ -82118,6 +82248,12 @@ int antfly_metal_decode_runtime_submit_frame(antfly_metal_decode_runtime *runtim
                 (unsigned long long)runtime->reuse_hit_count,
                 100.0 * (double)runtime->reuse_hit_count / (double)runtime->reuse_alloc_count,
                 runtime->reuse_pool_peak_len);
+            fprintf(stderr,
+                "metal_frame_scratch_stats: limit_bytes=%zu retained_bytes=%zu hits=%llu misses=%llu\n",
+                runtime->frame_scratch_limit,
+                runtime->frame_scratch_storage.bytes,
+                (unsigned long long)runtime->frame_scratch_storage.hits,
+                (unsigned long long)runtime->frame_scratch_misses);
         }
     }
     return 0;
@@ -82156,6 +82292,8 @@ int antfly_metal_decode_runtime_cancel_frame(antfly_metal_decode_runtime *runtim
         antfly_metal_retained_complete(&runtime->audio_storage, runtime->active_frame_cb);
         antfly_metal_retained_complete(&runtime->activation_storage, runtime->active_frame_cb);
     }
+    // A cancelled frame's commands never run: its scratch is idle again.
+    { ANTFLY_METAL_RETIREMENT_SCOPE(runtime); antfly_metal_retained_complete(&runtime->frame_scratch_storage, runtime->active_frame_cb); }
     antfly_metal_decode_runtime_drain_reuse_pool(runtime, 0);
     antfly_metal_release_lightonocr3_vision_frame(runtime,runtime->active_frame_cb);
     antfly_metal_prepared_uses_cancel(&runtime->active_frame_prepared_uses);
@@ -82283,6 +82421,7 @@ int antfly_metal_decode_runtime_wait_frame(antfly_metal_decode_runtime *runtime)
     }
     antfly_metal_retained_complete(&runtime->audio_storage, cb);
     antfly_metal_retained_complete(&runtime->activation_storage, cb);
+    { ANTFLY_METAL_RETIREMENT_SCOPE(runtime); antfly_metal_retained_complete(&runtime->frame_scratch_storage, cb); }
     antfly_metal_release_lightonocr3_vision_frame(runtime,runtime->submitted_frame_cb);
     antfly_metal_retire_submitted_frame(runtime, cb);
     runtime->submitted_frame_decode_gqa_split_scratch_valid = 0u;
@@ -83404,6 +83543,11 @@ void *antfly_metal_buffer_alloc(antfly_metal_decode_runtime *runtime, size_t len
             }
         }
     }
+    if (storage_mode == 1 && antfly_metal_frame_scratch_limit(runtime) != 0) {
+        ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+        void *handle = antfly_metal_frame_scratch_take_locked(runtime, length);
+        if (handle != NULL) return handle;
+    }
     if (storage_mode == 1 && runtime->audio_reuse_scope && runtime->active_frame_cb != nil) {
         size_t charge;
         void *handle = antfly_metal_retained_take(&runtime->audio_storage, length,
@@ -83466,6 +83610,8 @@ int antfly_metal_retirement_frame_holds(antfly_metal_decode_runtime *runtime, vo
 
 static void antfly_metal_release_buffer_with_cleanup_impl(antfly_metal_decode_runtime *runtime, void *handle, bool allow_reuse, const void *current) {
     if (handle == NULL) return;
+    id<MTLBuffer> scratch_evicted[4] = { nil, nil, nil, nil };
+    bool scratch_stored = false;
     if (runtime != NULL) {
         ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
         // Only the actual encoding thread can grant ordered same-frame reuse.
@@ -83503,10 +83649,23 @@ static void antfly_metal_release_buffer_with_cleanup_impl(antfly_metal_decode_ru
                 abort(); // Keep incoming +1 alive; never free an uncertain GPU address.
             }
         }
+        // Scratch released outside the encoding thread's own reuse (a value
+        // freed after its frame was submitted) waits for a later frame,
+        // fenced by the newest frame that can still read or write it.
+        if (allow_reuse && antfly_metal_frame_scratch_limit(runtime) != 0 && antfly_metal_buffer_reuse_enabled(runtime) &&
+            !runtime->qwen35_core_batch_active &&
+            ((__bridge id<MTLBuffer>)handle).storageMode == MTLStorageModePrivate &&
+            antfly_metal_workspace_allow_reuse(runtime, handle, current)) {
+            // The pool's reference is its own: the incoming +1 is released below.
+            scratch_stored = antfly_metal_frame_scratch_retire_locked(runtime, (__bridge id<MTLBuffer>)handle,
+                runtime->active_frame_cb ?: runtime->submitted_frame_cb, scratch_evicted, 4);
+        }
     }
+    (void)scratch_stored;
     @autoreleasepool {
         id<MTLBuffer> buffer = (__bridge_transfer id<MTLBuffer>)handle;
         (void)buffer;
+        for (size_t i = 0; i < 4; ++i) scratch_evicted[i] = nil;
     }
 }
 
