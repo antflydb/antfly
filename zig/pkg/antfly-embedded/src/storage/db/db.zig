@@ -13840,6 +13840,10 @@ pub const DB = struct {
         defer alloc.free(key);
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
+        // The persisted applied sequence can come from this same checkpoint.
+        // Independently bound it by the committed journal, including after
+        // truncation, before allowing the resident generation to serve.
+        if (checkpoint.applied_sequence > try self.core.store.lastReplaySequenceFromTxn(&read, 0)) return false;
         if (try @import("artifact_publication.zig").authority(&read) != null) return false;
         _ = read.get(key) catch |err| if (err == error.NotFound) return true else return err;
         return false;
@@ -120728,6 +120732,11 @@ test "producer readiness local receipt migration serves the published text check
     dirty.status = .rebuilding;
     try db.core.saveProjectionCheckpoint(cfg.name, dirty);
     try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, entry.intent));
+    var future = checkpoint;
+    future.applied_sequence = db.core.nextDerivedSequence() + 1;
+    try db.core.saveProjectionCheckpoint(cfg.name, future);
+    try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, entry.intent));
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, search));
     try db.core.saveProjectionCheckpoint(cfg.name, checkpoint);
     // Query first. A status observation must never be required to open admission.
     var found = try db.search(alloc, search);
