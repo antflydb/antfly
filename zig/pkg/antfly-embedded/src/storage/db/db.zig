@@ -66812,8 +66812,6 @@ fn documentExtractionStateHasNavigationMetadata(alloc: Allocator, state: []const
         parsed.value.object.get("navigation_block_size") != null;
 }
 
-const documentExtractionStateNavigationBlockCount = local_mutation.documentExtractionStateNavigationBlockCount;
-
 const documentExtractionStateFingerprintMatches = local_mutation.documentExtractionStateFingerprintMatches;
 
 const documentExtractionStateUnitKeysAlloc = local_mutation.documentExtractionStateUnitKeysAlloc;
@@ -134728,6 +134726,13 @@ test "producer readiness local receipt migration adds only the requested chunks 
         defer issues.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), issues.issues.len);
     }
+}
+
+test "producer readiness local receipt migration bounds foreground navigation by the unit inventory" {
+    const state =
+        \\{"unit_keys":["one"],"chunk_keys":[],"navigation_block_count":4294967295}
+    ;
+    try std.testing.expectError(error.InvalidDocumentExtractionState, loadDocumentExtractionPreviousStateFromJson(std.testing.allocator, state));
 }
 
 test "producer readiness local receipt migration fences a chunker replacement at publication" {

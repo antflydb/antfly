@@ -527,7 +527,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const documentExtractionStateFingerprintMatches = materialization.documentExtractionStateFingerprintMatches;
         pub const documentExtractionStateHasChunkUnitFingerprints = materialization.documentExtractionStateHasChunkUnitFingerprints;
         pub const documentExtractionStateKeysAlloc = materialization.documentExtractionStateKeysAlloc;
-        pub const documentExtractionStateNavigationBlockCount = materialization.documentExtractionStateNavigationBlockCount;
         pub const documentExtractionStateUnitDescriptorFallbackAlloc = materialization.documentExtractionStateUnitDescriptorFallbackAlloc;
         pub const documentExtractionStateUnitDescriptorsAlloc = materialization.documentExtractionStateUnitDescriptorsAlloc;
         pub const documentExtractionStateUnitKeysAlloc = materialization.documentExtractionStateUnitKeysAlloc;

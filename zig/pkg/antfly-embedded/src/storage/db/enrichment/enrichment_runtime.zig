@@ -3815,16 +3815,21 @@ const ScopedReplay = struct {
         defer runtime.alloc.free(key);
         var read = try runtime.store.beginProbe();
         defer read.abort();
+        return observeIn(runtime, &read, key, doc_key, previous, logical);
+    }
+    fn observeIn(runtime: *EnrichmentRuntime, read: anytype, key: []const u8, doc_key: []const u8, previous: ?scoped_retries.SourceStamp, logical: bool) !retry_source.Observation {
         const Materializer = struct {
             manager: *index_manager_mod.IndexManager,
             pub fn materialize(self: @This(), a: Allocator, physical: []const u8, raw: []const u8) ![]u8 {
                 return self.manager.materializeStoredValueAlloc(a, physical, raw);
             }
         };
-        return retry_source.observe(runtime.alloc, &read, key, doc_key, previous, logical, Materializer{ .manager = runtime.index_manager });
+        return retry_source.observe(runtime.alloc, read, key, doc_key, previous, logical, Materializer{ .manager = runtime.index_manager });
     }
     fn stampFor(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, digest: ?[32]u8) !?scoped_retries.SourceStamp {
-        const observed = try observeSource(runtime, request.doc_key, null, true);
+        return matchingStamp(try observeSource(runtime, request.doc_key, null, true), request, digest);
+    }
+    fn matchingStamp(observed: retry_source.Observation, request: enrichment_types.GeneratedEnrichmentRequest, digest: ?[32]u8) ?scoped_retries.SourceStamp {
         if (!std.meta.eql(observed.logical_digest, digest)) return null;
         if (observed.stamp) |stamp| if (stamp.incarnation > request.sequence and request.sequence != 0) return null;
         return observed.stamp;
@@ -20125,13 +20130,66 @@ fn processAsset(
     defer publication.deinit();
     const text_indexes = publication.projection.text_indexes;
 
+    if (producer_cfg.type == .document_extraction) {
+        const input = ExtractionSource{
+            .raw_doc = raw,
+            .primary = doc_store_key,
+            .plan = if (runtime.coverage_apply_mutex != null) publication.pin.?.plan() else null,
+        };
+        const receipt = receiptRequested(runtime, artifact_name);
+        const source = if (receipt)
+            try extractReceiptSource(runtime, request, raw, key)
+        else
+            try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request);
+        defer if (source) |value| runtime.alloc.free(value);
+        if (source == null or source.?.len == 0) {
+            if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
+            const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
+            defer runtime.alloc.free(state_key);
+            if (receipt) {
+                // Absence of a receipt never authorizes a destructive replay,
+                // even when a concurrent producer has only staged its pages.
+                if (try hasExtractionEvidence(runtime, key, state_key)) return error.ExtractionReprocessRequired;
+            } else {
+                const guard = try input.guard(runtime, request);
+                stageExtractionRetirement(runtime, request, key, state_key, guard, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+                try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
+                try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
+            }
+            return publication.queue(runtime, window, request, .skipped);
+        }
+
+        var projected = request;
+        projected.consumer_indexes = text_indexes;
+        try processDocumentExtractionAsset(runtime, projected, input, source.?, producer_cfg.config_json, key, prepared_sources, window, scope);
+        // Failed/empty extraction owns its explicit outcome below. A converged
+        // manifest is the final receipt after all unit/chunk publication.
+        const manifest = try storeGetOptionalAllocWithRetry(runtime, key);
+        defer if (manifest) |value| runtime.alloc.free(value);
+        if (manifest) |value| {
+            const coverage = try @import("document_extraction_completion.zig").inspect(runtime.alloc, value);
+            if (coverage.failed and !try documentExtractionEmptyCoverageIsTerminalFailure(runtime.alloc, value)) {
+                // Partial embedded text must not acknowledge failed OCR pages.
+                // Publication is durable already; use the existing per-request
+                // retry budget/backoff and repair ledger for remaining work.
+                if (coverage.retryable and try scope.shouldYield(runtime, coverage.retry_error))
+                    return coverage.retry_error;
+                const cause = try documentExtractionFailureCauseAlloc(runtime.alloc, value);
+                defer if (cause) |name| runtime.alloc.free(name);
+                try recordIsolatedRequestErrorNamed(runtime, window, request, cause orelse @errorName(error.DocumentExtractionProducedNoUsableText), scope.attemptNumber(runtime));
+            } else if (!try documentExtractionManifestHasLastError(runtime.alloc, value) and
+                !try documentExtractionEmptyCoverageIsTerminalFailure(runtime.alloc, value))
+                try publication.queue(runtime, window, request, .produced);
+        }
+        return;
+    }
+
     // Asset-consumes-asset: the source is another asset's produced bytes,
     // not a document field. A missing upstream takes the null-source retire
     // path below; the per-document replay record written when the upstream
     // artifact lands re-plans this consumer, so the pipeline converges
     // without bespoke retry state.
-    const consumes_upstream = request.upstream_artifact_name.len > 0 and
-        producer_cfg.type != .document_extraction;
+    const consumes_upstream = request.upstream_artifact_name.len > 0;
     var source_text = (if (consumes_upstream) blk: {
         const upstream_key = try internal_keys.artifactNamedPrefixAlloc(
             runtime.alloc,
@@ -20165,21 +20223,12 @@ fn processAsset(
             }
         };
         break :blk bytes;
-    } else if (producer_cfg.type == .document_extraction and receiptRequested(runtime, artifact_name))
-        try extractReceiptSource(runtime, request, raw, key)
-    else
-        try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request)) orelse {
+    } else try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request)) orelse {
         if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
         const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
         defer runtime.alloc.free(state_key);
-        if (producer_cfg.type == .document_extraction) {
-            if (receiptRequested(runtime, artifact_name) and try hasExtractionEvidence(runtime, key, state_key))
-                return error.ExtractionReprocessRequired;
-            deleteDocumentExtractionForRuntime(runtime, request.doc_key, artifact_name, key, state_key, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-        } else {
-            retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-            try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
-        }
+        retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         // A null source is intentional no-output: settle graph/full_text
@@ -20245,43 +20294,11 @@ fn processAsset(
         if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
         const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
         defer runtime.alloc.free(state_key);
-        if (producer_cfg.type == .document_extraction) {
-            if (receiptRequested(runtime, artifact_name) and try hasExtractionEvidence(runtime, key, state_key))
-                return error.ExtractionReprocessRequired;
-            deleteDocumentExtractionForRuntime(runtime, request.doc_key, artifact_name, key, state_key, window) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-        } else {
-            retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-            try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
-        }
+        retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         try publication.queue(runtime, window, request, .skipped);
-        return;
-    }
-
-    if (producer_cfg.type == .document_extraction) {
-        var projected = request;
-        projected.consumer_indexes = text_indexes;
-        try processDocumentExtractionAsset(runtime, projected, raw, source_text, producer_cfg.config_json, key, prepared_sources, window, scope);
-        // Failed/empty extraction owns its explicit outcome below. A converged
-        // manifest is the final receipt after all unit/chunk publication.
-        const manifest = try storeGetOptionalAllocWithRetry(runtime, key);
-        defer if (manifest) |value| runtime.alloc.free(value);
-        if (manifest) |value| {
-            const coverage = try @import("document_extraction_completion.zig").inspect(runtime.alloc, value);
-            if (coverage.failed and !try documentExtractionEmptyCoverageIsTerminalFailure(runtime.alloc, value)) {
-                // Partial embedded text must not acknowledge failed OCR pages.
-                // Publication is durable already; use the existing per-request
-                // retry budget/backoff and repair ledger for remaining work.
-                if (coverage.retryable and try scope.shouldYield(runtime, coverage.retry_error))
-                    return coverage.retry_error;
-                const cause = try documentExtractionFailureCauseAlloc(runtime.alloc, value);
-                defer if (cause) |name| runtime.alloc.free(name);
-                try recordIsolatedRequestErrorNamed(runtime, window, request, cause orelse @errorName(error.DocumentExtractionProducedNoUsableText), scope.attemptNumber(runtime));
-            } else if (!try documentExtractionManifestHasLastError(runtime.alloc, value) and
-                !try documentExtractionEmptyCoverageIsTerminalFailure(runtime.alloc, value))
-                try publication.queue(runtime, window, request, .produced);
-        }
         return;
     }
 
@@ -22852,23 +22869,10 @@ const UnitChunkPlan = struct {
     }
 
     fn capture(runtime: *EnrichmentRuntime, a: Allocator, doc: []const u8, artifact: []const u8, selection: ?*const enrichment_worker.PendingDocumentGroup, saved: ?ExtractionReceiptState) !@This() {
-        // Group encoded producer names once even for large inventories
-        // with several chunkers operating on the same pages.
-        var names = std.StringHashMapUnmanaged(void).empty;
-        defer names.deinit(a);
         var recipes = try ChunkReceipt.index(a, if (saved) |state| state.chunk_producers else &.{});
         defer recipes.deinit(a);
-        const retained = if (saved) |state| state.chunk_keys else &.{};
-        if (retained.len != 0) {
-            const prefix = try internal_keys.artifactTypePrefixAlloc(a, doc, "chunk");
-            defer a.free(prefix);
-            for (retained) |key| {
-                if (!std.mem.startsWith(u8, key, prefix) or !internal_keys.isChunkArtifactRecordKey(key)) return error.InvalidDocumentExtractionState;
-                const end = (internal_keys.findComponentTerminator(key, prefix.len) orelse return error.InvalidDocumentExtractionState) + 2;
-                if (end >= key.len or key[end] != internal_keys.document_unit_record_kind) return error.InvalidDocumentExtractionState;
-                try names.put(a, key[prefix.len..end], {});
-            }
-        }
+        var names = try RuntimeDocumentExtractionPreviousState.chunkNames(a, doc, if (saved) |state| state.chunk_keys else &.{});
+        defer names.deinit(a);
         var encoded = std.ArrayListUnmanaged(u8).empty;
         defer encoded.deinit(a);
         const manager = runtime.index_manager;
@@ -22989,13 +22993,52 @@ const ExtractionReceiptState = struct {
     navigation_block_size: u32,
 };
 
+/// Bind the physical source and the producer catalog in one read. A
+/// relational row has different logical (provider) and packed (store) bytes.
+/// The caller owns the primary key until the guard is copied to a window.
+const ExtractionSource = struct {
+    raw_doc: []const u8,
+    primary: []const u8,
+    plan: ?*const index_manager_mod.IndexManager.WritePlanSnapshot = null,
+
+    fn guard(self: @This(), runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest) !GeneratedSourceGuard {
+        const digest = sourceRecordDigest(self.raw_doc);
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            return self.capture(runtime, request, digest) catch |err| {
+                if (err != error.WriterLocked or attempt >= writer_locked_retry_count) return err;
+                backoffWriterLockRetry();
+                continue;
+            };
+        }
+    }
+
+    fn capture(self: @This(), runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, digest: [32]u8) !GeneratedSourceGuard {
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        const observed = try ScopedReplay.observeIn(runtime, &read, self.primary, request.doc_key, null, true);
+        const stamp = ScopedReplay.matchingStamp(observed, request, digest) orelse return error.EnrichmentSourceChanged;
+        const catalog = if (self.plan) |pinned| blk: {
+            if (!pinned.generated_definitions.contains(producer_input.definitionDigest(request))) return error.EnrichmentSourceChanged;
+            break :blk try pinned.publicationCatalogDigest(&read);
+        } else null;
+        return .{
+            .key = self.primary,
+            .expected_digest = stamp.digest,
+            .document_key = request.doc_key,
+            .source_sequence = request.sequence,
+            .extraction_catalog = catalog,
+        };
+    }
+};
+
 /// A catalog scan can select a new chunker after its parent was published.
 /// Bind the retained inventory before doing child work. Never use the absence
 /// of a consumer receipt as authority to replace an existing extraction.
 const ExtractionReuse = struct {
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
-    raw_doc: []const u8,
+    input: ExtractionSource,
     manifest_key: []const u8,
     state_key: []const u8,
     state: ?[]const u8,
@@ -23010,38 +23053,16 @@ const ExtractionReuse = struct {
     fn sourceGuard(self: @This()) !GeneratedSourceGuard {
         const runtime = self.runtime;
         const request = self.request;
-        // Relational sources use logical JSON for inference and packed bytes
-        // for the writer fence. Also bind any explicit repair acceptance.
-        const observed = (try ScopedReplay.stampFor(runtime, request, sourceRecordDigest(self.raw_doc))) orelse return error.EnrichmentSourceChanged;
-        // A chunk definition can change after staging, while the writer is
-        // waiting for admission. Bind every promotion to the catalog used
-        // for this extraction, including the last sidecar-only window.
-        const catalog = if (runtime.coverage_apply_mutex != null) blk: {
-            var pin = try runtime.index_manager.acquireWritePlanSnapshot();
-            defer pin.release();
-            if (!pin.plan().generated_definitions.contains(producer_input.definitionDigest(request))) return error.EnrichmentSourceChanged;
-            var read = try runtime.store.beginProbe();
-            defer read.abort();
-            break :blk try pin.plan().publicationCatalogDigest(&read);
-        } else null;
-        const primary_key = try documentSourceStoreKeyAlloc(runtime, request.doc_key);
-        errdefer runtime.alloc.free(primary_key);
-        return .{
-            .key = primary_key,
-            .expected_digest = observed.digest,
-            .document_key = request.doc_key,
-            .source_sequence = request.sequence,
-            .extraction_catalog = catalog,
-            .extraction = if (self.accepted_sequence != 0) .{
-                .key = try reprocess_intent.receiptKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request)),
-                .sequence = self.accepted_sequence,
-            } else null,
-            .page_repair = self.page_repair,
+        var guard = try self.input.guard(runtime, request);
+        if (self.accepted_sequence != 0) guard.extraction = .{
+            .key = try reprocess_intent.receiptKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request)),
+            .sequence = self.accepted_sequence,
         };
+        guard.page_repair = self.page_repair;
+        return guard;
     }
 
     fn releaseGuard(self: @This(), guard: GeneratedSourceGuard) void {
-        self.runtime.alloc.free(guard.key);
         if (guard.extraction) |receipt| self.runtime.alloc.free(receipt.key);
     }
 
@@ -23311,11 +23332,12 @@ fn skipRuntimeDocumentExtractionByFingerprint(
         artifact_name,
         fingerprint,
         state,
+        manifest,
         saved.value,
         generation,
     ) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => .unavailable,
+        error.InvalidDocumentExtractionState => .unavailable,
+        else => return err,
     };
     if (navigation != .unavailable) runtime.skip_by_hash_count += 1;
     if (navigation == .current and try UnitChunkPlan.current(runtime, artifact_name, saved.value.chunk_producers)) return .current_with_children;
@@ -23325,10 +23347,10 @@ fn skipRuntimeDocumentExtractionByFingerprint(
 const RepairPublication = @import("document_unit_payload.zig").RepairPublication;
 
 fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication) !void {
-    const descriptors = try documentExtractionStateUnitDescriptorsAlloc(a, state);
-    defer freeDocumentExtractionUnitDescriptors(a, descriptors);
+    const inventory = try std.json.parseFromSlice(struct { unit_descriptors: []const DocumentExtractionUnitDescriptor }, a, state, .{ .ignore_unknown_fields = true });
+    defer inventory.deinit();
     try sink.on_begin(sink.ptr, info);
-    for (descriptors) |descriptor| {
+    for (inventory.value.unit_descriptors) |descriptor| {
         var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return error.InvalidDocumentExtractionState;
         defer ref.deinit(a);
         if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, doc_key) or !std.mem.eql(u8, ref.name, artifact)) return error.InvalidDocumentExtractionState;
@@ -23344,7 +23366,7 @@ fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []
 fn processDocumentExtractionAsset(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
-    raw_doc: []const u8,
+    input: ExtractionSource,
     source_url: []const u8,
     config_json: []const u8,
     manifest_key: []const u8,
@@ -23352,6 +23374,7 @@ fn processDocumentExtractionAsset(
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
 ) !void {
+    const raw_doc = input.raw_doc;
     const previous_source_doc = if (runtime.shared_pdf_windows) |shared| shared.raw_doc else null;
     if (runtime.shared_pdf_windows) |shared| shared.raw_doc = raw_doc;
     defer if (runtime.shared_pdf_windows) |shared| {
@@ -23421,7 +23444,7 @@ fn processDocumentExtractionAsset(
     const reuse = ExtractionReuse{
         .runtime = runtime,
         .request = request,
-        .raw_doc = raw_doc,
+        .input = input,
         .manifest_key = manifest_key,
         .state_key = state_key,
         .state = existing_state,
@@ -23508,25 +23531,16 @@ fn processDocumentExtractionAsset(
         if (pending_repair or try scope.shouldYield(runtime, err)) return err;
         if (protect_ocr) return err;
         try writeDocumentExtractionFailureManifest(
-            runtime,
-            request.doc_key,
-            raw_doc,
-            artifact_name,
+            &reuse,
+            &source_guard,
             source_url,
             metadata_fingerprint orelse "",
             config.content_type,
             @errorName(err),
             "remote content download failed",
             "remote_content_download",
-            manifest_key,
             previous_child_ranges,
-            existing_state,
-            from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            source_guard,
-            request.execution_json,
-            window,
-            scope,
         );
         recordIsolatedRequestErrorFor(runtime, window, request, err, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
         return;
@@ -23546,25 +23560,16 @@ fn processDocumentExtractionAsset(
             defer runtime.alloc.free(message);
             if (protect_ocr) return error.RemoteDocumentFetchFailed;
             try writeDocumentExtractionFailureManifest(
-                runtime,
-                request.doc_key,
-                raw_doc,
-                artifact_name,
+                &reuse,
+                &source_guard,
                 source_url,
                 metadata_fingerprint orelse "",
                 config.content_type,
                 "RemoteDocumentFetchFailed",
                 message,
                 "remote_content_http",
-                manifest_key,
                 previous_child_ranges,
-                existing_state,
-                from_generation,
                 if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-                source_guard,
-                request.execution_json,
-                window,
-                scope,
             );
             recordIsolatedRequestErrorFor(runtime, window, request, error.RemoteDocumentFetchFailed, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
             return;
@@ -23585,25 +23590,16 @@ fn processDocumentExtractionAsset(
         if (pending_repair) return raw_err;
         if (protect_ocr) return raw_err;
         try writeDocumentExtractionFailureManifest(
-            runtime,
-            request.doc_key,
-            raw_doc,
-            artifact_name,
+            &reuse,
+            &source_guard,
             source_url,
             metadata_fingerprint orelse "",
             config.content_type,
             @errorName(raw_err),
             "declared checksum does not match the downloaded bytes",
             "document_checksum_verification",
-            manifest_key,
             previous_child_ranges,
-            existing_state,
-            from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            source_guard,
-            request.execution_json,
-            window,
-            scope,
         );
         recordIsolatedRequestErrorFor(runtime, window, request, raw_err, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
         return;
@@ -23695,25 +23691,16 @@ fn processDocumentExtractionAsset(
             if (try scope.shouldYield(runtime, err)) return err;
             if (protect_ocr) return err;
             try writeDocumentExtractionFailureManifest(
-                runtime,
-                request.doc_key,
-                raw_doc,
-                artifact_name,
+                &reuse,
+                &source_guard,
                 source_url,
                 source_fingerprint,
                 if (config.content_type.len > 0) config.content_type else downloaded.content_type,
                 @errorName(err),
                 "PDF preparation failed",
                 document_extraction_mod.failureStage(err, "pdf_preparation"),
-                manifest_key,
                 previous_child_ranges,
-                existing_state,
-                from_generation,
                 if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-                source_guard,
-                request.execution_json,
-                window,
-                scope,
             );
             recordIsolatedRequestErrorFor(runtime, window, request, err, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
             return;
@@ -23932,25 +23919,16 @@ fn processDocumentExtractionAsset(
             "document extraction failed";
         if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
         try writeDocumentExtractionFailureManifest(
-            runtime,
-            request.doc_key,
-            raw_doc,
-            artifact_name,
+            &reuse,
+            &source_guard,
             source_url,
             source_fingerprint,
             if (config.content_type.len > 0) config.content_type else downloaded.content_type,
             @errorName(err),
             failure_message,
             document_extraction_mod.failureStage(err, "document_extraction"),
-            manifest_key,
             previous_child_ranges,
-            existing_state,
-            from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            source_guard,
-            request.execution_json,
-            window,
-            scope,
         );
         recordIsolatedRequestErrorFor(runtime, window, request, err, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
         return;
@@ -24019,6 +23997,7 @@ fn processDocumentExtractionAsset(
                         artifact_name,
                         source_fingerprint,
                         state,
+                        value,
                         saved_header.value,
                         from_generation,
                     );
@@ -24055,6 +24034,8 @@ fn processDocumentExtractionAsset(
     if (!resume_pdf) {
         if (existing_state) |state| {
             previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, state);
+        } else if (existing_manifest != null) {
+            previous_state = try scanRuntimeDocumentExtractionPreviousStateFromStore(runtime, request.doc_key, artifact_name);
         }
     }
 
@@ -24083,7 +24064,7 @@ fn processDocumentExtractionAsset(
     };
     defer previous_chunk_key_set.deinit(collection_alloc);
 
-    if (existing_state != null) {
+    if (existing_state != null or existing_manifest != null) {
         for (previous_state.unit_keys) |previous_key| {
             if (desired_unit_key_set.contains(previous_key)) continue;
             try appendOwnedRuntimeKeyKnownUnique([]const u8, &resource_tracker, runtime.alloc, &deletes, previous_key);
@@ -24174,25 +24155,16 @@ fn processDocumentExtractionAsset(
         if (repair_retained or try scope.shouldYield(runtime, err)) return err;
         if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
         try writeDocumentExtractionFailureManifest(
-            runtime,
-            request.doc_key,
-            raw_doc,
-            artifact_name,
+            &reuse,
+            &source_guard,
             source_url,
             source_fingerprint,
             collect_ctx.info.content_type,
             @errorName(err),
             "document extraction materialization failed",
             document_extraction_mod.failureStage(err, "document_materialization"),
-            manifest_key,
             previous_child_ranges,
-            existing_state,
-            from_generation,
             if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-            source_guard,
-            request.execution_json,
-            window,
-            scope,
         );
         recordIsolatedRequestErrorFor(runtime, window, request, err, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
         return;
@@ -24350,41 +24322,38 @@ fn boundaryFailureErrorName(failure: *const runtime_failure_abi.FailureIdentity,
 }
 
 fn writeDocumentExtractionFailureManifest(
-    runtime: *EnrichmentRuntime,
-    doc_key: []const u8,
-    raw_doc: []const u8,
-    artifact_name: []const u8,
+    reuse: *const ExtractionReuse,
+    source_guard: *const GeneratedSourceGuard,
     source_url: []const u8,
     source_fingerprint: []const u8,
     content_type: []const u8,
     error_code: []const u8,
     error_message: []const u8,
     error_stage: []const u8,
-    manifest_key: []const u8,
     previous_child_ranges: []const types.DocumentArtifactChildRange,
-    existing_state: ?[]const u8,
-    from_generation: u64,
     reprocess_sequence: u64,
-    source_guard: GeneratedSourceGuard,
-    execution_json: []const u8,
-    window: *GeneratedReplayWindow,
-    scope: *FailureScope,
 ) !void {
+    const runtime = reuse.runtime;
+    const doc_key = reuse.request.doc_key;
+    const artifact_name = requestArtifactName(reuse.request);
+    const from_generation = reuse.generation;
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
-    if (existing_state) |state| {
+    if (reuse.state) |state| {
         previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, doc_key, artifact_name, state);
+    } else if (reuse.manifest != null) {
+        previous_state = try scanRuntimeDocumentExtractionPreviousStateFromStore(runtime, doc_key, artifact_name);
     }
 
     const empty_units: [0]document_extraction_mod.Unit = .{};
     const failed_extraction = document_extraction_mod.Result{
         .reprocess_sequence = reprocess_sequence,
-        .execution_json = execution_json,
+        .execution_json = reuse.request.execution_json,
         .content_type = @constCast(content_type),
         .route_type = @constCast("error"),
         .units = @constCast(empty_units[0..]),
     };
-    const to_generation = from_generation + 1;
+    const to_generation = try std.math.add(u64, from_generation, 1);
     const manifest = try documentExtractionManifestPayloadAlloc(
         runtime.alloc,
         doc_key,
@@ -24413,80 +24382,51 @@ fn writeDocumentExtractionFailureManifest(
     // failed manifest and repair ledger make the source stale/observable, while
     // retaining searchable data and enough prior state for a later repair to
     // diff and remove obsolete children correctly.
-    storePutBatchGuardedWithRetry(runtime, &.{.{ .key = manifest_key, .value = manifest }}, &.{}, .{
-        .doc_key = doc_key,
-        .digest = sourceRecordDigest(raw_doc),
-        .extraction = source_guard.extraction,
-        .page_repair = source_guard.page_repair,
-    }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-    appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, manifest_key) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    storePutBatchCheckedWithRetry(runtime, &.{.{ .key = reuse.manifest_key, .value = manifest }}, &.{}, .{ .extraction = .{
+        .source = source_guard,
+        .manifest_key = reuse.manifest_key,
+        .manifest = reuse.manifest,
+        .state_key = reuse.state_key,
+        .state = reuse.state,
+    } }) catch |err| return FailureScope.assetPublicationFailure(reuse.scope, err);
+    appendUniqueIndexedRuntimeKey(runtime.alloc, &reuse.window.changed_artifact_keys, &reuse.window.changed_artifact_key_index, reuse.manifest_key) catch |err| return FailureScope.assetPublicationFailure(reuse.scope, err);
     recordArtifactBytes(runtime, .asset, manifest.len);
 }
 
-fn deleteDocumentExtractionForRuntime(
+/// Retire children, metadata and projections together. The generated
+/// writer checks the original primary and catalog before applying any
+/// deletes. Downstream requests already flush the window before reading.
+fn stageExtractionRetirement(
     runtime: *EnrichmentRuntime,
-    doc_key: []const u8,
-    artifact_name: []const u8,
+    request: enrichment_types.GeneratedEnrichmentRequest,
     manifest_key: []const u8,
     state_key: []const u8,
+    guard: GeneratedSourceGuard,
     window: *GeneratedReplayWindow,
 ) !void {
-    var deletes = std.ArrayListUnmanaged([]const u8).empty;
-    defer {
-        for (deletes.items) |key| runtime.alloc.free(@constCast(key));
-        deletes.deinit(runtime.alloc);
-    }
+    const a = runtime.alloc;
+    const doc = request.doc_key;
+    const name = requestArtifactName(request);
+    const existing = try storeGetOptionalAllocWithRetry(runtime, state_key);
+    defer if (existing) |value| a.free(value);
+    var previous = if (existing) |state|
+        try loadRuntimeDocumentExtractionPreviousState(runtime, doc, name, state)
+    else if (try hasExtractionEvidence(runtime, manifest_key, state_key))
+        try scanRuntimeDocumentExtractionPreviousStateFromStore(runtime, doc, name)
+    else
+        RuntimeDocumentExtractionPreviousState{ .navigation_block_keys = try scanRuntimeDocumentExtractionNavigationBlockKeys(runtime, doc, name) };
+    defer previous.deinit(a);
 
-    try deletes.append(runtime.alloc, try runtime.alloc.dupe(u8, manifest_key));
-    try deletes.append(runtime.alloc, try runtime.alloc.dupe(u8, state_key));
-    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, manifest_key);
-    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.artifact_delete_keys, &window.artifact_delete_key_index, manifest_key);
-
-    const existing_state = try storeGetOptionalAllocWithRetry(runtime, state_key);
-    defer if (existing_state) |value| runtime.alloc.free(value);
-    if (existing_state) |state| {
-        var previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, doc_key, artifact_name, state);
-        defer previous_state.deinit(runtime.alloc);
-        for (previous_state.unit_keys) |previous_key| {
-            try deletes.append(runtime.alloc, try runtime.alloc.dupe(u8, previous_key));
-            try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, previous_key);
-            try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.artifact_delete_keys, &window.artifact_delete_key_index, previous_key);
+    try appendExtractionSourceGuard(runtime, window, guard);
+    try appendGeneratedSourceGuard(runtime, window, state_key, if (existing) |value| sourceRecordDigest(value) else null, null, 0);
+    for ([_][]const []const u8{ &.{manifest_key}, previous.unit_keys, previous.chunk_keys }) |keys| {
+        for (keys) |key| {
+            try appendUniqueIndexedRuntimeKey(a, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
+            try appendUniqueIndexedRuntimeKey(a, &window.artifact_delete_keys, &window.artifact_delete_key_index, key);
         }
-        for (previous_state.chunk_keys) |previous_key| {
-            try deletes.append(runtime.alloc, try runtime.alloc.dupe(u8, previous_key));
-            try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, previous_key);
-            try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.artifact_delete_keys, &window.artifact_delete_key_index, previous_key);
-        }
-        try appendRuntimeDocumentExtractionNavigationDeleteKeys(
-            runtime.alloc,
-            doc_key,
-            artifact_name,
-            previous_state,
-            &deletes,
-        );
-    } else {
-        // Deletion is infrequent and correctness matters more than avoiding a
-        // bounded prefix scan here. Recover exact block keys so a missing or
-        // externally removed state cannot strand navigation storage.
-        var recovered = RuntimeDocumentExtractionPreviousState{
-            .navigation_block_keys = try scanRuntimeDocumentExtractionNavigationBlockKeys(
-                runtime,
-                doc_key,
-                artifact_name,
-            ),
-            .recovered_from_store_scan = true,
-        };
-        defer recovered.deinit(runtime.alloc);
-        try appendRuntimeDocumentExtractionNavigationDeleteKeys(
-            runtime.alloc,
-            doc_key,
-            artifact_name,
-            recovered,
-            &deletes,
-        );
     }
-
-    try storePutBatchWithRetry(runtime, &.{}, deletes.items);
+    try appendUniqueIndexedRuntimeKey(a, &window.artifact_delete_keys, &window.artifact_delete_key_index, state_key);
+    try appendRuntimeDocumentExtractionNavigationDeleteKeys(a, doc, name, previous, window);
 }
 
 /// Complete OCR/transcription for the synchronous document-extraction path
@@ -43808,29 +43748,11 @@ fn hexBytesAlloc(alloc: Allocator, bytes: []const u8) ![]u8 {
     return out;
 }
 
-const DocumentExtractionUnitDescriptor = struct {
-    key: []const u8,
-    fingerprint: []const u8,
-};
-
+const DocumentExtractionUnitDescriptor = @import("../execution_resources.zig").DocumentExtractionUnitDescriptor;
 const DocumentExtractionRangeRoute = @import("document_unit_payload.zig").Route;
-
-const RuntimeDocumentExtractionPreviousState = struct {
-    unit_keys: []const []const u8 = &.{},
-    unit_descriptors: []DocumentExtractionUnitDescriptor = &.{},
-    chunk_keys: []const []const u8 = &.{},
-    navigation_block_count: u32 = 0,
-    navigation_block_keys: []const []const u8 = &.{},
-    recovered_from_store_scan: bool = false,
-
-    pub fn deinit(self: *@This(), alloc: Allocator) void {
-        freeOwnedConstKeySlice(alloc, self.unit_keys);
-        freeDocumentExtractionUnitDescriptors(alloc, self.unit_descriptors);
-        freeOwnedConstKeySlice(alloc, self.chunk_keys);
-        freeOwnedConstKeySlice(alloc, self.navigation_block_keys);
-        self.* = undefined;
-    }
-};
+const RuntimeDocumentExtractionPreviousState = @import("../execution_resources.zig").DocumentExtractionPreviousState;
+const loadRuntimeDocumentExtractionPreviousStateFromJson = RuntimeDocumentExtractionPreviousState.decode;
+const freeDocumentExtractionUnitDescriptors = @import("../execution_resources.zig").freeDocumentExtractionUnitDescriptors;
 
 fn loadRuntimeDocumentExtractionPreviousState(
     runtime: *EnrichmentRuntime,
@@ -43838,7 +43760,7 @@ fn loadRuntimeDocumentExtractionPreviousState(
     artifact_name: []const u8,
     state: []const u8,
 ) !RuntimeDocumentExtractionPreviousState {
-    if (loadRuntimeDocumentExtractionPreviousStateFromJson(runtime.alloc, state)) |parsed| {
+    if (RuntimeDocumentExtractionPreviousState.decodeForArtifact(runtime.alloc, state, doc_key, artifact_name, runtime.index_manager)) |parsed| {
         var out = parsed;
         errdefer out.deinit(runtime.alloc);
         out.navigation_block_keys = try scanRuntimeDocumentExtractionNavigationBlockKeys(
@@ -43848,28 +43770,10 @@ fn loadRuntimeDocumentExtractionPreviousState(
         );
         return out;
     } else |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => {},
+        error.InvalidDocumentExtractionState => {},
+        else => return err,
     }
-    var recovered = try scanRuntimeDocumentExtractionPreviousStateFromStore(runtime, doc_key, artifact_name);
-    recovered.recovered_from_store_scan = true;
-    return recovered;
-}
-
-fn loadRuntimeDocumentExtractionPreviousStateFromJson(alloc: Allocator, state: []const u8) !RuntimeDocumentExtractionPreviousState {
-    var out = RuntimeDocumentExtractionPreviousState{};
-    errdefer out.deinit(alloc);
-    out.unit_keys = try documentExtractionStateUnitKeysAlloc(alloc, state);
-    out.unit_descriptors = try documentExtractionStateUnitDescriptorsAlloc(alloc, state);
-    out.chunk_keys = try documentExtractionStateChunkKeysAlloc(alloc, state);
-    out.navigation_block_count = try documentExtractionStateNavigationBlockCount(alloc, state);
-    const unit_count = std.math.cast(u32, out.unit_keys.len) orelse return error.InvalidDocumentExtractionState;
-    if (out.navigation_block_count != 0 and
-        out.navigation_block_count != hierarchy_navigation.blockCount(unit_count))
-    {
-        return error.InvalidDocumentExtractionState;
-    }
-    return out;
+    return scanRuntimeDocumentExtractionPreviousStateFromStore(runtime, doc_key, artifact_name);
 }
 
 fn scanRuntimeDocumentExtractionPreviousStateFromStore(
@@ -43877,49 +43781,13 @@ fn scanRuntimeDocumentExtractionPreviousStateFromStore(
     doc_key: []const u8,
     artifact_name: []const u8,
 ) !RuntimeDocumentExtractionPreviousState {
-    var out = RuntimeDocumentExtractionPreviousState{};
-    errdefer out.deinit(runtime.alloc);
-
+    var pin = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer pin.release();
     var read = try runtime.store.beginRead();
     defer read.abort();
     const logical_chunks = @import("../artifact_chunk_cursor.zig");
     var borrowed: logical_chunks.BorrowedRead = .{ .read = &read };
-    out.unit_keys = try @import("../artifact_extraction_generation.zig").unitKeysAlloc(runtime.alloc, &borrowed, doc_key, artifact_name);
-
-    var chunk_keys = std.ArrayListUnmanaged([]const u8).empty;
-    errdefer {
-        for (chunk_keys.items) |key| runtime.alloc.free(@constCast(key));
-        chunk_keys.deinit(runtime.alloc);
-    }
-    for (runtime.index_manager.enrichments.items) |entry| {
-        if (entry.kind != .chunk) continue;
-        if (!std.mem.eql(u8, entry.source_artifact_name, artifact_name)) continue;
-        var cursor = try logical_chunks.Cursor(logical_chunks.BorrowedRead).openNamed(runtime.alloc, &borrowed, doc_key, entry.name);
-        defer cursor.close();
-        while (try cursor.next()) |row| {
-            const key = try runtime.alloc.dupe(u8, row.key);
-            chunk_keys.append(runtime.alloc, key) catch |err| {
-                runtime.alloc.free(key);
-                return err;
-            };
-        }
-    }
-
-    out.chunk_keys = try chunk_keys.toOwnedSlice(runtime.alloc);
-    out.navigation_block_keys = try scanRuntimeDocumentExtractionNavigationBlockKeysFromRead(runtime.alloc, &borrowed, doc_key, artifact_name);
-    out.navigation_block_count = std.math.cast(u32, out.navigation_block_keys.len) orelse
-        return error.InvalidDocumentExtractionState;
-    out.unit_descriptors = try runtime.alloc.alloc(DocumentExtractionUnitDescriptor, out.unit_keys.len);
-    for (out.unit_descriptors) |*descriptor| {
-        descriptor.* = .{ .key = "", .fingerprint = "" };
-    }
-    for (out.unit_descriptors, out.unit_keys) |*descriptor, key| {
-        descriptor.* = .{
-            .key = try runtime.alloc.dupe(u8, key),
-            .fingerprint = "",
-        };
-    }
-    return out;
+    return RuntimeDocumentExtractionPreviousState.recover(runtime.alloc, &borrowed, doc_key, artifact_name, pin.plan().unit_chunks);
 }
 
 fn scanRuntimeDocumentExtractionNavigationBlockKeys(
@@ -43942,63 +43810,39 @@ fn scanRuntimeDocumentExtractionNavigationBlockKeysFromRead(
     return scanNavigationBlockKeysFrom(alloc, txn, doc_key, artifact_name, 0);
 }
 
-fn scanNavigationBlockKeysFrom(alloc: Allocator, txn: anytype, doc_key: []const u8, artifact_name: []const u8, first: u32) ![]const []const u8 {
-    // Block numbers sort in big-endian order. A healthy reuse needs
-    // only one seek, regardless of the number of retained pages.
-    const lower = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, first);
-    defer alloc.free(lower);
-    const prefix = lower[0 .. lower.len - @sizeOf(u32)];
-    var cursor = try txn.openPhysicalCursorAdapter();
-    defer cursor.close();
-    var keys = std.ArrayListUnmanaged([]const u8).empty;
-    errdefer {
-        for (keys.items) |key| alloc.free(@constCast(key));
-        keys.deinit(alloc);
-    }
-    cursor.setKeysOnly();
-    var row = try cursor.seekAtOrAfter(lower);
-    while (row) |entry| : (row = try cursor.next()) {
-        if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-        // The prefix ends immediately before the fixed-width block number.
-        // Ignore malformed suffixes rather than broadening a repair deletion.
-        if (entry.key.len != prefix.len + @sizeOf(u32)) continue;
-        const key = try alloc.dupe(u8, entry.key);
-        keys.append(alloc, key) catch |err| {
-            alloc.free(key);
-            return err;
-        };
-    }
-    return try keys.toOwnedSlice(alloc);
-}
+const scanNavigationBlockKeysFrom = RuntimeDocumentExtractionPreviousState.scanNavigationBlockKeysFrom;
 
-fn cleanupRuntimeObsoleteNavigationBlocks(
+fn obsoleteNavigationBlocks(
     runtime: *EnrichmentRuntime,
     doc_key: []const u8,
     artifact_name: []const u8,
     keep_block_count: u32,
-) !void {
+) ![]const []const u8 {
     var read = try runtime.store.beginRead();
+    defer read.abort();
     var borrowed: @import("../artifact_chunk_cursor.zig").BorrowedRead = .{ .read = &read };
-    const deletes = blk: {
-        defer read.abort();
-        break :blk try scanNavigationBlockKeysFrom(runtime.alloc, &borrowed, doc_key, artifact_name, keep_block_count);
-    };
-    defer freeOwnedConstKeySlice(runtime.alloc, deletes);
-    if (deletes.len > 0) try storePutBatchWithRetry(runtime, &.{}, deletes);
+    return scanNavigationBlockKeysFrom(runtime.alloc, &borrowed, doc_key, artifact_name, keep_block_count);
 }
 
-fn runtimeNavigationBlockIndex(key: []const u8) !u32 {
-    if (key.len < @sizeOf(u32)) return error.InvalidDocumentExtractionState;
-    return std.mem.readInt(u32, key[key.len - @sizeOf(u32) ..][0..@sizeOf(u32)], .big);
-}
-
-fn documentExtractionStateNavigationBlockCount(alloc: Allocator, state: []const u8) !u32 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, state, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return 0;
-    const value = parsed.value.object.get("navigation_block_count") orelse return 0;
-    if (value != .integer) return error.InvalidDocumentExtractionState;
-    return std.math.cast(u32, value.integer) orelse error.InvalidDocumentExtractionState;
+fn publishNavigationRepair(
+    runtime: *EnrichmentRuntime,
+    doc_key: []const u8,
+    artifact_name: []const u8,
+    state_key: []const u8,
+    state: []const u8,
+    manifest: []const u8,
+    writes: []const KVPair,
+    deletes: []const []const u8,
+) !void {
+    const key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, doc_key, "asset", artifact_name);
+    defer runtime.alloc.free(key);
+    try storePutBatchCheckedWithRetry(runtime, writes, deletes, .{ .extraction = .{
+        .manifest_key = key,
+        .manifest = manifest,
+        .state_key = state_key,
+        .state = state,
+    } });
+    if (runtime.generated_publication == null) try runtime.store.sync(false);
 }
 
 fn appendRuntimeObsoleteNavigationBlockDeletes(
@@ -44011,7 +43855,7 @@ fn appendRuntimeObsoleteNavigationBlockDeletes(
 ) !void {
     if (previous_state.navigation_block_keys.len > 0) {
         for (previous_state.navigation_block_keys) |key| {
-            const block_index = try runtimeNavigationBlockIndex(key);
+            const block_index = try RuntimeDocumentExtractionPreviousState.navigationBlockIndex(key);
             if (block_index >= next_block_count) {
                 try appendUniqueDupeConstKey(alloc, deletes, key);
             }
@@ -44033,26 +43877,22 @@ fn appendRuntimeDocumentExtractionNavigationDeleteKeys(
     doc_key: []const u8,
     artifact_name: []const u8,
     previous_state: RuntimeDocumentExtractionPreviousState,
-    deletes: *std.ArrayListUnmanaged([]const u8),
+    window: *GeneratedReplayWindow,
 ) !void {
-    try appendUniqueOwnedConstKey(
-        alloc,
-        deletes,
-        try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, doc_key, artifact_name),
-    );
+    const deletes = &window.artifact_delete_keys;
+    const index = &window.artifact_delete_key_index;
+    const summary = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, doc_key, artifact_name);
+    defer alloc.free(summary);
+    try appendUniqueIndexedRuntimeKey(alloc, deletes, index, summary);
     if (previous_state.navigation_block_keys.len > 0) {
-        for (previous_state.navigation_block_keys) |key| {
-            try appendUniqueDupeConstKey(alloc, deletes, key);
-        }
+        for (previous_state.navigation_block_keys) |key| try appendUniqueIndexedRuntimeKey(alloc, deletes, index, key);
         return;
     }
     var block_index: u32 = 0;
     while (block_index < previous_state.navigation_block_count) : (block_index += 1) {
-        try appendUniqueOwnedConstKey(
-            alloc,
-            deletes,
-            try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, block_index),
-        );
+        const key = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, block_index);
+        defer alloc.free(key);
+        try appendUniqueIndexedRuntimeKey(alloc, deletes, index, key);
     }
 }
 
@@ -44074,14 +43914,6 @@ fn documentExtractionUnitDescriptorsFromKeysAlloc(
         };
     }
     return out;
-}
-
-fn freeDocumentExtractionUnitDescriptors(alloc: Allocator, descriptors: []DocumentExtractionUnitDescriptor) void {
-    for (descriptors) |descriptor| {
-        if (descriptor.key.len > 0) alloc.free(@constCast(descriptor.key));
-        if (descriptor.fingerprint.len > 0) alloc.free(@constCast(descriptor.fingerprint));
-    }
-    if (descriptors.len > 0) alloc.free(descriptors);
 }
 
 fn appendRuntimeDocumentExtractionNavigationWrites(
@@ -44153,6 +43985,7 @@ fn ensureRuntimeDocumentExtractionNavigationIndex(
     artifact_name: []const u8,
     source_fingerprint: []const u8,
     state: []const u8,
+    manifest: []const u8,
     header: ChunkReceipt.Header,
     generation: u64,
 ) !ExtractionNavigation {
@@ -44162,27 +43995,23 @@ fn ensureRuntimeDocumentExtractionNavigationIndex(
     defer if (existing_summary) |summary| runtime.alloc.free(summary);
     if (existing_summary) |summary| {
         if (try hierarchy_navigation.matchingBlockCount(runtime.alloc, header, summary, generation)) |blocks| {
-            try cleanupRuntimeObsoleteNavigationBlocks(runtime, doc_key, artifact_name, blocks);
+            const tail = try obsoleteNavigationBlocks(runtime, doc_key, artifact_name, blocks);
+            defer freeOwnedConstKeySlice(runtime.alloc, tail);
+            if (tail.len != 0) {
+                const key = try assetStateKeyAlloc(runtime.alloc, doc_key, artifact_name);
+                defer runtime.alloc.free(key);
+                try publishNavigationRepair(runtime, doc_key, artifact_name, key, state, manifest, &.{}, tail);
+            }
             return .current;
         }
     }
 
-    const unit_keys = try documentExtractionStateUnitKeysAlloc(runtime.alloc, state);
-    defer freeOwnedConstKeySlice(runtime.alloc, unit_keys);
-    const chunk_keys = try documentExtractionStateChunkKeysAlloc(runtime.alloc, state);
-    defer freeOwnedConstKeySlice(runtime.alloc, chunk_keys);
-    const descriptors = try documentExtractionStateUnitDescriptorsAlloc(runtime.alloc, state);
-    defer freeDocumentExtractionUnitDescriptors(runtime.alloc, descriptors);
-    if (descriptors.len != unit_keys.len) return .unavailable;
-    for (descriptors, unit_keys) |descriptor, unit_key| {
-        if (!std.mem.eql(u8, descriptor.key, unit_key)) return .unavailable;
-        if (descriptor.fingerprint.len == 0) return .unavailable;
-        var unit_ref = (try artifact_ids.decodeArtifactRefAlloc(runtime.alloc, descriptor.key)) orelse return .unavailable;
-        defer unit_ref.deinit(runtime.alloc);
-        if (unit_ref.kind != .asset or unit_ref.unit_id == null or
-            !std.mem.eql(u8, unit_ref.document_id, doc_key) or
-            !std.mem.eql(u8, unit_ref.name, artifact_name)) return .unavailable;
-    }
+    var saved = try RuntimeDocumentExtractionPreviousState.decodeForArtifact(runtime.alloc, state, doc_key, artifact_name, runtime.index_manager);
+    defer saved.deinit(runtime.alloc);
+    const unit_keys = saved.unit_keys;
+    const chunk_keys = saved.chunk_keys;
+    const descriptors = saved.unit_descriptors;
+    for (descriptors) |descriptor| if (descriptor.fingerprint.len == 0) return .unavailable;
 
     const digest = try hierarchy_navigation.artifactDigestAlloc(runtime.alloc, descriptors);
     defer runtime.alloc.free(digest);
@@ -44209,11 +44038,6 @@ fn ensureRuntimeDocumentExtractionNavigationIndex(
         }
         writes.deinit(runtime.alloc);
     }
-    var deletes = std.ArrayListUnmanaged([]const u8).empty;
-    defer {
-        for (deletes.items) |key| runtime.alloc.free(@constCast(key));
-        deletes.deinit(runtime.alloc);
-    }
     try appendRuntimeDocumentExtractionNavigationWrites(
         runtime.alloc,
         doc_key,
@@ -44229,17 +44053,9 @@ fn ensureRuntimeDocumentExtractionNavigationIndex(
     // The final write borrows the key and the returned state.
     try writes.append(runtime.alloc, .{ .key = state_key, .value = indexed_state });
     defer _ = writes.pop();
-    const existing_block_keys = try scanRuntimeDocumentExtractionNavigationBlockKeys(
-        runtime,
-        doc_key,
-        artifact_name,
-    );
-    defer freeOwnedConstKeySlice(runtime.alloc, existing_block_keys);
-    for (existing_block_keys) |key| {
-        const existing_index = try runtimeNavigationBlockIndex(key);
-        if (existing_index >= block_count) try appendUniqueDupeConstKey(runtime.alloc, &deletes, key);
-    }
-    try storePutBatchWithRetry(runtime, writes.items, deletes.items);
+    const tail = try obsoleteNavigationBlocks(runtime, doc_key, artifact_name, block_count);
+    defer freeOwnedConstKeySlice(runtime.alloc, tail);
+    try publishNavigationRepair(runtime, doc_key, artifact_name, state_key, state, manifest, writes.items, tail);
     return .{ .rebuilt = indexed_state };
 }
 
@@ -44304,104 +44120,6 @@ fn documentExtractionStateMatches(alloc: Allocator, state: []const u8, fingerpri
     };
     defer saved.deinit();
     return saved.value.current(fingerprint);
-}
-
-fn documentExtractionStateUnitKeysAlloc(alloc: Allocator, state: []const u8) ![]const []const u8 {
-    return try documentExtractionStateKeysAlloc(alloc, state, "unit_keys");
-}
-
-fn documentExtractionStateChunkKeysAlloc(alloc: Allocator, state: []const u8) ![]const []const u8 {
-    return try documentExtractionStateKeysAlloc(alloc, state, "chunk_keys");
-}
-
-fn documentExtractionStateUnitDescriptorsAlloc(alloc: Allocator, state: []const u8) ![]DocumentExtractionUnitDescriptor {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, state, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return try alloc.alloc(DocumentExtractionUnitDescriptor, 0);
-    const descriptors_value = parsed.value.object.get("unit_descriptors") orelse return documentExtractionStateUnitDescriptorFallbackAlloc(alloc, parsed.value.object);
-    if (descriptors_value != .array) return error.InvalidDocumentExtractionState;
-    const out = try alloc.alloc(DocumentExtractionUnitDescriptor, descriptors_value.array.items.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (out[0..initialized]) |descriptor| {
-            alloc.free(@constCast(descriptor.key));
-            alloc.free(@constCast(descriptor.fingerprint));
-        }
-        alloc.free(out);
-    }
-    for (descriptors_value.array.items, 0..) |item, i| {
-        if (item != .object) return error.InvalidDocumentExtractionState;
-        const key_value = item.object.get("key") orelse return error.InvalidDocumentExtractionState;
-        const fingerprint_value = item.object.get("fingerprint") orelse return error.InvalidDocumentExtractionState;
-        if (fingerprint_value != .string) return error.InvalidDocumentExtractionState;
-        const key = try documentExtractionStateByteSliceAlloc(alloc, key_value);
-        errdefer alloc.free(@constCast(key));
-        const fingerprint = try alloc.dupe(u8, fingerprint_value.string);
-        errdefer alloc.free(fingerprint);
-        out[i] = .{
-            .key = key,
-            .fingerprint = fingerprint,
-        };
-        initialized += 1;
-    }
-    return out;
-}
-
-fn documentExtractionStateUnitDescriptorFallbackAlloc(alloc: Allocator, object: std.json.ObjectMap) ![]DocumentExtractionUnitDescriptor {
-    const keys_value = object.get("unit_keys") orelse return try alloc.alloc(DocumentExtractionUnitDescriptor, 0);
-    if (keys_value != .array) return try alloc.alloc(DocumentExtractionUnitDescriptor, 0);
-    const out = try alloc.alloc(DocumentExtractionUnitDescriptor, keys_value.array.items.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (out[0..initialized]) |descriptor| {
-            alloc.free(@constCast(descriptor.key));
-            if (descriptor.fingerprint.len > 0) alloc.free(@constCast(descriptor.fingerprint));
-        }
-        alloc.free(out);
-    }
-    for (keys_value.array.items, 0..) |item, i| {
-        out[i] = .{
-            .key = try documentExtractionStateByteSliceAlloc(alloc, item),
-            .fingerprint = "",
-        };
-        initialized += 1;
-    }
-    return out;
-}
-
-fn documentExtractionStateKeysAlloc(alloc: Allocator, state: []const u8, field_name: []const u8) ![]const []const u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, state, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return try alloc.alloc([]const u8, 0);
-    const keys_value = parsed.value.object.get(field_name) orelse return try alloc.alloc([]const u8, 0);
-    if (keys_value != .array) return try alloc.alloc([]const u8, 0);
-    const out = try alloc.alloc([]const u8, keys_value.array.items.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (out[0..initialized]) |key| alloc.free(@constCast(key));
-        alloc.free(out);
-    }
-    for (keys_value.array.items, 0..) |item, i| {
-        out[i] = try documentExtractionStateByteSliceAlloc(alloc, item);
-        initialized += 1;
-    }
-    return out;
-}
-
-fn documentExtractionStateByteSliceAlloc(alloc: Allocator, value: std.json.Value) ![]const u8 {
-    switch (value) {
-        .string => |string| return try alloc.dupe(u8, string),
-        .array => |array| {
-            const out = try alloc.alloc(u8, array.items.len);
-            errdefer alloc.free(out);
-            for (array.items, 0..) |item, i| {
-                if (item != .integer) return error.InvalidDocumentExtractionState;
-                out[i] = std.math.cast(u8, item.integer) orelse return error.InvalidDocumentExtractionState;
-            }
-            return out;
-        },
-        else => return error.InvalidDocumentExtractionState,
-    }
 }
 
 fn documentExtractionUnitKeyStillPresent(
@@ -46038,7 +45756,9 @@ fn appendUniqueDupeConstKey(alloc: Allocator, keys: *std.ArrayListUnmanaged([]co
     for (keys.items) |candidate| {
         if (std.mem.eql(u8, candidate, key)) return;
     }
-    try keys.append(alloc, try alloc.dupe(u8, key));
+    const owned = try alloc.dupe(u8, key);
+    errdefer alloc.free(owned);
+    try keys.append(alloc, owned);
 }
 
 fn appendUniqueOwnedKey(alloc: Allocator, keys: *std.ArrayListUnmanaged([]u8), key: []u8) !void {
@@ -46100,20 +45820,8 @@ fn storePutWithRetry(runtime: *EnrichmentRuntime, key: []const u8, value: []cons
 
 fn storePutBatchWithRetry(runtime: anytype, writes: []const KVPair, deletes: []const []const u8) !void {
     if (comptime @hasDecl(@typeInfo(@TypeOf(runtime)).pointer.child, "publishGraphEffects")) return runtime.publishGraphEffects(writes, deletes);
-    var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        try heartbeatEnrichmentLease(runtime);
-        storePutBatch(runtime, writes, deletes) catch |err| switch (err) {
-            error.WriterLocked => {
-                if (attempt >= writer_locked_retry_count) return err;
-                backoffWriterLockRetry();
-                continue;
-            },
-            else => return err,
-        };
-        if (runtime.generated_publication == null) try runtime.store.sync(false);
-        return;
-    }
+    try storePutBatchCheckedWithRetry(runtime, writes, deletes, .none);
+    if (runtime.generated_publication == null) try runtime.store.sync(false);
 }
 
 /// The sorted transitions for a multi-source consumer share primary
@@ -47171,6 +46879,290 @@ test "terminal coverage revalidates durable debt under the failure fence" {
     try std.testing.expect(!still_pending);
     try std.testing.expectEqual(@as(usize, 1), failure_state.checks);
     try std.testing.expect(!failure_state.fence_held);
+}
+
+const ExtractionReplayTest = struct {
+    const DB = @import("antfly_source_root").antfly_sources.physical_db.DB;
+    const a = std.testing.allocator;
+    const source = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}";
+
+    fn open(tmp: *std.testing.TmpDir) !DB {
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/extraction", .{tmp.sub_path});
+        defer a.free(path);
+        var db = try DB.open(a, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false }, .enrichment = .{ .enable_without_producers = true } });
+        errdefer db.close();
+        try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"version_field\":\"version\",\"content_type_field\":\"mime\"}}}" });
+        try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+        return db;
+    }
+
+    fn process(db: *DB, window: *GeneratedReplayWindow) !void {
+        const runtime = db.enrichment_runtime.?;
+        try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+        var pin = try db.core.index_manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        var request = for (pin.plan().generated_templates) |candidate| {
+            if (std.mem.eql(u8, candidate.artifact_name, "units")) break candidate;
+        } else return error.TestUnexpectedResult;
+        request.doc_key = "doc";
+        request.sequence = db.core.nextDerivedSequence();
+        var shared = SharedPdfWindowScheduler.init(runtime, &.{request}, request.sequence);
+        defer shared.deinit();
+        shared.receipt_group = window.receipt_group;
+        runtime.shared_pdf_windows = &shared;
+        defer runtime.shared_pdf_windows = null;
+        var prepared = PreparedDocumentSourceCache.init(runtime);
+        defer prepared.deinit();
+        var batch = PreparedAssetBatch{};
+        defer batch.deinit(runtime.alloc);
+        var scope = FailureScope{};
+        scope.enterRequest(request);
+        try processAsset(runtime, request, &batch, &prepared, window, &scope);
+    }
+};
+
+test "producer readiness local receipt migration fences obsolete extraction failures" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"model\":\"fixed\",\"store_chunks\":true}" });
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    try db.core.store.put(primary, ExtractionReplayTest.source);
+    const Probe = struct {
+        db: *ExtractionReplayTest.DB,
+        changed: bool = false,
+
+        fn fail(raw: *anyopaque, _: Allocator, _: []const u8, _: @import("inference_chunker").Input, _: chunking_types_mod.Config, _: inference_request_context.RequestContext) ![]@import("inference_chunker").Chunk {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = try self.db.upsertEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+            self.changed = true;
+            return error.BadUnitInput;
+        }
+    };
+    var probe = Probe{ .db = &db };
+    const runtime = db.enrichment_runtime.?;
+    const prior = runtime.config.chunk_provider;
+    runtime.config.chunk_provider = .{ .ptr = &probe, .boundary_dispatch = @import("../../../chunking/provider.zig").CallbackBoundary.local_dispatch, .chunk_input_with_context_callback = @ptrCast(&Probe.fail) };
+    defer runtime.config.chunk_provider = prior;
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    const result = ExtractionReplayTest.process(&db, &window);
+    try std.testing.expectError(error.EnrichmentSourceChanged, result);
+    try std.testing.expect(probe.changed);
+    const manifest = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
+    defer a.free(manifest);
+    try std.testing.expectError(error.NotFound, db.core.store.get(a, manifest));
+    try std.testing.expect(window.isEmpty());
+}
+
+test "producer readiness local receipt migration skips absent sources without deleting artifacts" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const block = try internal_keys.documentUnitNavigationBlockKeyAlloc(a, "doc", "units", 1);
+    defer a.free(block);
+    try db.core.store.put(block, "in progress");
+    var group = enrichment_worker.PendingDocumentGroup{ .doc_key = "doc", .sequence = db.core.nextDerivedSequence(), .producers = .empty };
+    defer group.producers.?.deinit(a);
+    try group.producers.?.put(a, "units", .{ .one = "pages" });
+    for ([_][]const u8{ "{}", "{\"url\":\"\"}" }) |raw| {
+        try db.core.store.put(primary, raw);
+        var window = GeneratedReplayWindow{ .alloc = db.enrichment_runtime.?.alloc, .receipt_group = &group };
+        defer window.deinit();
+        try ExtractionReplayTest.process(&db, &window);
+        try std.testing.expect(!window.hasDerivedItems());
+        try std.testing.expect(window.coverage_transitions.items.len > 0);
+        for (window.coverage_transitions.items) |transition| try std.testing.expectEqual(CoverageOutcome.skipped, transition.outcome);
+        const saved = try db.core.store.get(a, block);
+        defer a.free(saved);
+        try std.testing.expectEqualStrings("in progress", saved);
+    }
+}
+
+test "producer readiness local receipt migration retires extraction only while its source is absent" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    const runtime = db.enrichment_runtime.?;
+    const manifest = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
+    defer a.free(manifest);
+    const state = try assetStateKeyAlloc(a, "doc", "units");
+    defer a.free(state);
+    const summary = try internal_keys.documentUnitNavigationSummaryKeyAlloc(a, "doc", "units");
+    defer a.free(summary);
+    const block = try internal_keys.documentUnitNavigationBlockKeyAlloc(a, "doc", "units", 0);
+    defer a.free(block);
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = ExtractionReplayTest.source }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const saved = try db.core.store.get(a, state);
+    defer a.free(saved);
+    var inventory = try loadRuntimeDocumentExtractionPreviousStateFromJson(a, saved);
+    defer inventory.deinit(a);
+    const units = inventory.unit_keys;
+    try std.testing.expectEqual(@as(usize, 1), units.len);
+    for ([_]bool{ true, false }) |superseded| {
+        try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{}" }}, .sync_level = .write });
+        var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+        defer window.deinit();
+        try ExtractionReplayTest.process(&db, &window);
+        if (superseded) {
+            try db.batch(.{ .writes = &.{.{ .key = "doc", .value = ExtractionReplayTest.source }}, .sync_level = .write });
+            try std.testing.expectError(error.EnrichmentSourceChanged, flushGeneratedReplayWindow(runtime, &window));
+        } else try flushGeneratedReplayWindow(runtime, &window);
+        for ([_][]const u8{ manifest, state, summary, block, units[0] }) |key| {
+            var read = try runtime.store.beginProbe();
+            defer read.abort();
+            try std.testing.expectEqual(superseded, try read.contains(key));
+        }
+    }
+}
+
+test "producer readiness local receipt migration retires orphaned pages on ordinary source removal" {
+    for ([_]bool{ false, true }) |foreground| {
+        try testRemovalWithoutExtractionInventory(foreground, false);
+        try testRemovalWithoutExtractionInventory(foreground, true);
+    }
+}
+
+fn testRemovalWithoutExtractionInventory(foreground: bool, damaged: bool) !void {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "excerpt", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = ExtractionReplayTest.source }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const state = try assetStateKeyAlloc(a, "doc", "units");
+    defer a.free(state);
+    const saved = try db.core.store.get(a, state);
+    defer a.free(saved);
+    var inventory = try loadRuntimeDocumentExtractionPreviousStateFromJson(a, saved);
+    defer inventory.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), inventory.unit_keys.len);
+    try std.testing.expectEqual(@as(usize, 1), inventory.chunk_keys.len);
+    const block = try internal_keys.documentUnitNavigationBlockKeyAlloc(a, "doc", "units", 0);
+    defer a.free(block);
+    const foreign = try internal_keys.documentUnitArtifactKeyAlloc(a, "other", "units", "document:000001");
+    defer a.free(foreign);
+    try db.core.store.put(foreign, "retained");
+    if (damaged) {
+        const wrong = try std.json.Stringify.valueAlloc(a, .{ .unit_keys = &[_][]const u8{foreign}, .chunk_keys = &[_][]const u8{} }, .{});
+        defer a.free(wrong);
+        try db.core.store.put(state, wrong);
+    } else try db.core.store.delete(state);
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{}" }}, .sync_level = if (foreground) .full_index else .write });
+    const runtime = db.enrichment_runtime.?;
+    if (!foreground) {
+        var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+        defer window.deinit();
+        try ExtractionReplayTest.process(&db, &window);
+        try flushGeneratedReplayWindow(runtime, &window);
+    }
+    var read = try runtime.store.beginProbe();
+    defer read.abort();
+    if (try read.contains(inventory.unit_keys[0])) return error.OrphanedPage;
+    if (try read.contains(inventory.chunk_keys[0])) return error.OrphanedChunk;
+    if (try read.contains(block)) return error.OrphanedNavigation;
+    if (!try read.contains(foreign)) return error.UnrelatedPageRemoved;
+}
+
+test "producer readiness local receipt migration preserves unit chunks reassigned to another parent" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    const recipe = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}";
+    try db.addEnrichment(.{ .name = "other", .kind = .asset, .field = "second", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}" });
+    try db.addEnrichment(.{ .name = "excerpt", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = recipe });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = ExtractionReplayTest.source }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const chunk = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "doc", "excerpt", "document:000001", 0);
+    defer a.free(chunk);
+    const published = try db.core.store.get(a, chunk);
+    defer a.free(published);
+    _ = try db.upsertEnrichment(.{ .name = "excerpt", .kind = .chunk, .field = "text", .source_artifact_name = "other", .chunk_size = 128, .chunker_json = recipe });
+
+    // Both producers use the same logical unit ID. Retiring the original
+    // parent after its replacement has published must not remove that row.
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    try db.core.store.put(primary, "{\"second\":\"data:text/plain,replacement\"}");
+    try db.core.store.put(chunk, "replacement");
+    const runtime = db.enrichment_runtime.?;
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    try ExtractionReplayTest.process(&db, &window);
+    try flushGeneratedReplayWindow(runtime, &window);
+    const saved = db.core.store.get(a, chunk) catch |err| switch (err) {
+        error.NotFound => return error.ReassignedChildDeleted,
+        else => return err,
+    };
+    defer a.free(saved);
+    try std.testing.expectEqualStrings("replacement", saved);
+}
+
+test "producer readiness local receipt migration owns binary extraction inventory through allocation failures" {
+    const Test = struct {
+        fn run(a: Allocator) !void {
+            var inventory = try loadRuntimeDocumentExtractionPreviousStateFromJson(a,
+                \\{"unit_keys":["one",[65,0,255]],"chunk_keys":[[66,1,254]],"legacy":true}
+            );
+            defer inventory.deinit(a);
+            try std.testing.expectEqualStrings("one", inventory.unit_keys[0]);
+            try std.testing.expectEqualStrings("A\x00\xff", inventory.unit_descriptors[1].key);
+            try std.testing.expectEqualStrings("", inventory.unit_descriptors[1].fingerprint);
+            try std.testing.expectEqualStrings("B\x01\xfe", inventory.chunk_keys[0]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Test.run, .{});
+    try std.testing.expectError(error.InvalidDocumentExtractionState, loadRuntimeDocumentExtractionPreviousStateFromJson(std.testing.allocator, "{\"unit_keys\":[[256]]}"));
+}
+
+test "producer readiness local receipt migration rejects stale navigation repair" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    const runtime = db.enrichment_runtime.?;
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = ExtractionReplayTest.source }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const state_key = try assetStateKeyAlloc(a, "doc", "units");
+    defer a.free(state_key);
+    const summary = try internal_keys.documentUnitNavigationSummaryKeyAlloc(a, "doc", "units");
+    defer a.free(summary);
+    const tail = try internal_keys.documentUnitNavigationBlockKeyAlloc(a, "doc", "units", 1);
+    defer a.free(tail);
+    const state = try db.core.store.get(a, state_key);
+    defer a.free(state);
+    const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
+    defer a.free(key);
+    const manifest = try db.core.store.get(a, key);
+    defer a.free(manifest);
+    const header = try ChunkReceipt.read(a, state);
+    defer header.deinit();
+    // A newer publication can extend navigation after the worker reads state.
+    try db.core.store.put(state_key, "new state");
+    try db.core.store.put(tail, "new block");
+    for ([_]bool{ false, true }) |rebuild| {
+        if (rebuild) try db.core.store.delete(summary);
+        const outcome = ensureRuntimeDocumentExtractionNavigationIndex(runtime, "doc", "units", header.value.fingerprint.?, state, manifest, header.value, 1);
+        try std.testing.expectError(error.EnrichmentSourceChanged, outcome);
+        const retained = try db.core.store.get(a, tail);
+        defer a.free(retained);
+        try std.testing.expectEqualStrings("new block", retained);
+    }
 }
 
 test "producer readiness local receipt migration isolates deferred assets from the scanner" {
@@ -48572,8 +48564,6 @@ const LocalSourceFence = struct {
     /// the producer planned against, e.g. a seed accepted meanwhile.
     artifact_key: []const u8 = "",
     artifact_fence: ?ArtifactOutputFence = null,
-    extraction: ?ExtractionReceiptFence = null,
-    page_repair: ?PageRepairFence = null,
     upstream_name: []const u8 = "",
     upstream_digest: ?[32]u8 = null,
     upstream_absent: bool = false,
@@ -48706,8 +48696,6 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
         const digest: ?[32]u8 = if (current) |bytes| sourceRecordDigest(bytes) else null;
         if (!std.meta.eql(digest, fence.digest)) return error.EnrichmentSourceChanged;
     }
-    if (guard.page_repair) |repair| try repair.validate(txn);
-    if (guard.extraction) |receipt| try receipt.validate(txn);
     if (guard.producer_recipe) |expected| {
         // A catalog replacement takes the writer after the catalog lock.
         // Release this batch and retry if it already owns the catalog.
@@ -48770,15 +48758,57 @@ fn retireLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types
     try storePutBatchGuardedWithRetry(runtime, &.{}, &.{ key, state_key, receipt_key }, guard);
 }
 
+/// A stale failure or a navigation repair must never replace a newer
+/// publication. Compare the borrowed rows only when we actually write,
+/// under the same writer as the lease and producer checks.
+const ExtractionMetadataFence = struct {
+    source: ?*const GeneratedSourceGuard = null,
+    manifest_key: []const u8,
+    manifest: ?[]const u8,
+    state_key: []const u8,
+    state: ?[]const u8,
+
+    fn requireRow(txn: anytype, key: []const u8, expected: ?[]const u8) !void {
+        const current = txn.get(key) catch |err| switch (err) {
+            error.NotFound => return if (expected == null) {} else error.EnrichmentSourceChanged,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, current, expected orelse return error.EnrichmentSourceChanged)) return error.EnrichmentSourceChanged;
+    }
+
+    fn validate(self: @This(), runtime: *EnrichmentRuntime, txn: anytype) !void {
+        if (self.source) |source| {
+            if (try @import("../../source_authority.zig").maintenanceMode(txn) != .local) return error.ArtifactPublicationPending;
+            try validateGeneratedSourceGuard(runtime.alloc, txn, source.*);
+        }
+        try requireRow(txn, self.manifest_key, self.manifest);
+        try requireRow(txn, self.state_key, self.state);
+    }
+};
+
+const StoreBatchCheck = union(enum) {
+    none,
+    local: *const LocalSourceFence,
+    extraction: ExtractionMetadataFence,
+};
+
 fn storePutBatch(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8) !void {
-    return storePutBatchGuarded(runtime, writes, deletes, null);
+    return storePutBatchChecked(runtime, writes, deletes, .none);
+}
+
+fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, source: LocalSourceFence) !void {
+    return storePutBatchChecked(runtime, writes, deletes, .{ .local = &source });
 }
 
 fn storePutBatchGuardedWithRetry(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, source: LocalSourceFence) !void {
+    return storePutBatchCheckedWithRetry(runtime, writes, deletes, .{ .local = &source });
+}
+
+fn storePutBatchCheckedWithRetry(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, check: StoreBatchCheck) !void {
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         try heartbeatEnrichmentLease(runtime);
-        storePutBatchGuarded(runtime, writes, deletes, source) catch |err| switch (err) {
+        storePutBatchChecked(runtime, writes, deletes, check) catch |err| switch (err) {
             error.WriterLocked => {
                 if (attempt >= writer_locked_retry_count) return err;
                 backoffWriterLockRetry();
@@ -48790,8 +48820,8 @@ fn storePutBatchGuardedWithRetry(runtime: *EnrichmentRuntime, writes: []const KV
     }
 }
 
-fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, source: ?LocalSourceFence) !void {
-    const dependency_locked = if (source) |guard| guard.dependency != null else false;
+fn storePutBatchChecked(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, check: StoreBatchCheck) !void {
+    const dependency_locked = check == .local and check.local.dependency != null;
     if (dependency_locked) runtime.index_manager.lockContextDependencies();
     defer if (dependency_locked) runtime.index_manager.unlockContextDependencies();
     var publication_store = try RuntimePublicationStore.init(runtime);
@@ -48805,8 +48835,14 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
     var batch = try live_store.*.beginBatch();
     errdefer batch.abort();
     try validateRuntimeStoreWriteFenceTxn(runtime, &batch, fence);
-    if (source) |guard| try validateLocalSourceFence(runtime, &batch, guard);
-    if (source) |guard| if (guard.dependency) |dependency| try applyContextPublishTxn(runtime, &batch, guard.doc_key, dependency);
+    switch (check) {
+        .none => {},
+        .extraction => |guard| try guard.validate(runtime, &batch),
+        .local => |guard| {
+            try validateLocalSourceFence(runtime, &batch, guard.*);
+            if (guard.dependency) |dependency| try applyContextPublishTxn(runtime, &batch, guard.doc_key, dependency);
+        },
+    }
     for (writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, write.key);
     for (deletes) |key| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, key);
     try updateDenseArtifactTargetCountersTxn(runtime, &batch, writes, deletes);
@@ -55550,17 +55586,15 @@ test "enrichment runtime navigation cleanup removes superseded and deleted block
     try std.testing.expectEqual(@as(usize, 1), orphan_deletes.items.len);
     try std.testing.expectEqualSlices(u8, orphan, orphan_deletes.items[0]);
 
-    var artifact_deletes = std.ArrayListUnmanaged([]const u8).empty;
-    defer {
-        for (artifact_deletes.items) |key| alloc.free(@constCast(key));
-        artifact_deletes.deinit(alloc);
-    }
+    var window = GeneratedReplayWindow{ .alloc = alloc };
+    defer window.deinit();
+    const artifact_deletes = &window.artifact_delete_keys;
     try appendRuntimeDocumentExtractionNavigationDeleteKeys(
         alloc,
         "doc:a",
         "document_units_v1",
         previous,
-        &artifact_deletes,
+        &window,
     );
     try std.testing.expectEqual(@as(usize, 4), artifact_deletes.items.len);
     const expected_summary = try internal_keys.documentUnitNavigationSummaryKeyAlloc(
@@ -60699,7 +60733,7 @@ test "durable enrichment scoped retry permits healthy targets and restores exact
         extraction_scope.enterRequest(request);
         const manifest_key = try internal_keys.artifactNamedPrefixAlloc(a, request.doc_key, "asset", requestArtifactName(request));
         defer a.free(manifest_key);
-        try processDocumentExtractionAsset(&runtime, request, "{}", uri, "{}", manifest_key, &sources, &window, &extraction_scope);
+        try processDocumentExtractionAsset(&runtime, request, .{ .primary = primary_key, .raw_doc = "{}" }, uri, "{}", manifest_key, &sources, &window, &extraction_scope);
         const manifest = try storeGetAlloc(&runtime, manifest_key);
         defer a.free(manifest);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, manifest, .{});
@@ -60708,7 +60742,7 @@ test "durable enrichment scoped retry permits healthy targets and restores exact
         try std.testing.expectEqualStrings("RemoteDocumentFetchFailed", parsed.value.object.get("last_error").?.object.get("code").?.string);
         try storePutBatchWithRetry(&runtime, &.{.{ .key = primary_key, .value = "{\"body\":\"replacement\"}" }}, &.{});
         status.store(404, .release);
-        try std.testing.expectError(error.EnrichmentSourceChanged, processDocumentExtractionAsset(&runtime, request, "{}", uri, "{}", manifest_key, &sources, &window, &extraction_scope));
+        try std.testing.expectError(error.EnrichmentSourceChanged, processDocumentExtractionAsset(&runtime, request, .{ .primary = primary_key, .raw_doc = "{}" }, uri, "{}", manifest_key, &sources, &window, &extraction_scope));
         const unchanged = try storeGetAlloc(&runtime, manifest_key);
         defer a.free(unchanged);
         try std.testing.expectEqualStrings(manifest, unchanged);
