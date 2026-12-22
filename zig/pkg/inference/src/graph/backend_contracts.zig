@@ -760,6 +760,10 @@ pub const DecoderRuntimeEnsureLayerNormSlotRequest = struct {
     weight: CT,
     bias: CT,
     hidden_size: usize,
+    /// The slot is prepared again on every request: keep its parameters in
+    /// host-visible device storage where memory is unified, which needs no
+    /// upload pass. Backends without such storage ignore it.
+    host_visible_storage: bool = false,
 };
 
 pub const DecoderRuntimeApplyLayerNormRequest = struct {

@@ -1231,7 +1231,7 @@ pub const PreparedDecoderWeights = struct {
     }
 
     fn prepareScheduleNorm(cb: *const ComputeBackend, norm: Norm, width: usize) !bool {
-        return (try cb.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm.w, .bias = norm.b, .hidden_size = width })) != null;
+        return (try cb.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm.w, .bias = norm.b, .hidden_size = width, .host_visible_storage = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HOST_VISIBLE_NORM_SLOTS") })) != null;
     }
 
     fn prepareScheduleLinear(cb: *const ComputeBackend, linear: Linear, in_dim: usize, out_dim: usize, model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot) !bool {

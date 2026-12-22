@@ -9405,7 +9405,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn ensureDynamicLayerNormSlot(self: *MetalCompute, gamma: CT, beta: CT, hidden_size: usize) !?usize {
-        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0);
+        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0, false);
     }
 
     fn ensureDynamicLayerNormSlotForPreparation(
@@ -9414,6 +9414,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         beta: CT,
         hidden_size: usize,
         preparation_scope: u64,
+        host_visible_storage: bool,
     ) !?usize {
         if (!self.provider_impl.hasDecoderRuntime()) return null;
         const key = dynamicLayerNormSlotKey(gamma, beta, hidden_size);
@@ -9429,7 +9430,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .weight = gamma,
             .bias = beta,
             .hidden_size = hidden_size,
-        }, if (self.isImmutableGlinerF32Pair(gamma, beta)) .owned_shared_if_unified else .private))) return null;
+        }, if (host_visible_storage or self.isImmutableGlinerF32Pair(gamma, beta)) .owned_shared_if_unified else .private))) return null;
         errdefer metal_runtime.clearRawLayerNormSlot(self.provider_impl, slot);
         try self.dynamic_layer_norm_slots.put(self.allocator, key, CachedPreparedSlot.capture(self.provider_impl, .layer_norm, slot, preparation_scope));
         return slot;
@@ -39799,7 +39800,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn decoderRuntimeEnsureLayerNormSlotOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeEnsureLayerNormSlotRequest) anyerror!?usize {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        return self.ensureDynamicLayerNormSlotForPreparation(request.weight, request.bias, request.hidden_size, request.preparation_scope);
+        return self.ensureDynamicLayerNormSlotForPreparation(request.weight, request.bias, request.hidden_size, request.preparation_scope, request.host_visible_storage);
     }
 
     pub fn decoderRuntimeApplyLayerNormOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeApplyLayerNormRequest) anyerror!?CT {
