@@ -1160,8 +1160,9 @@ fn readLiterals(alloc: Allocator, stream: []const u8, trailing: []const u8, requ
         defer literal.deinit(alloc);
         if (literal.bytes.len < 6) return error.InvalidPgpMessage;
         const literal_kind = literal.bytes[0];
-        if (literal_kind != 'b' and literal_kind != 't' and literal_kind != 'u') return error.UnsupportedPgpProfile;
-        if (requested == .text and literal_kind == 'b') return error.PgpBinaryData;
+        // PostgreSQL treats the authenticated literal format as a text
+        // indicator. Bytea preserves even local ('l') and unknown formats.
+        if (requested == .text and literal_kind != 't' and literal_kind != 'u') return error.PgpBinaryData;
         const data_start = 6 + @as(usize, literal.bytes[1]);
         if (data_start > literal.bytes.len) return error.InvalidPgpMessage;
         const data = literal.bytes[data_start..];
@@ -1212,6 +1213,26 @@ fn copyLiteral(result: []u8, data: []const u8, work: *Context) !void {
         if (byte == '\r' and offset + 1 < data.len and data[offset + 1] == '\n') continue;
         result[written] = byte;
         written += 1;
+    }
+}
+
+test "pgcrypto bytea preserves named nontext literal formats after authentication" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    // PostgreSQL 18.7, local file format and a text packet followed by
+    // an unknown format inside ZLIB. Both skip the three-byte file name.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "c30d04090308616263646566676800d2380141592232cbb14998b4a64f540e22b69b69e04003576d575e8abc0b9629d1d0127906d38bf8da31ef38b10508aa4dfc8835059330fed1ab", "\x00\xff\r\n" },
+        .{ "c30d04090308616263646566676800d2490141592232cbb14998b4a64f540e22b69b69e043103916aa0724e9c9962bf486da4a034e2de38eba2dd7faa18e6aa6d312abac0a051644c2d99c71618ad63281750c40749c4515ff4f", "test\x00\xff\r\n" },
+    }) |case| {
+        var buf: [128]u8 = undefined;
+        const message = try std.fmt.hexToBytes(&buf, case[0]);
+        const result = try decryptWithOptions(a, .{ .convert_crlf = true }, .binary, message, "fixture", 1024, &work);
+        defer a.free(result);
+        try std.testing.expectEqualSlices(u8, case[1], result);
+        try std.testing.expectError(error.PgpBinaryData, decrypt(a, .text, message, "fixture", 1024, &work));
+        message[message.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .binary, message, "fixture", 1024, &work));
     }
 }
 

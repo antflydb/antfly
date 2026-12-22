@@ -218,6 +218,16 @@ def assert_envelope_interoperability(antfly, reference, psycopg, text, password)
             "c30d04090308616263646566676800d24a0141592232cbb14998b4a64f540e22b69b69e040054f6e363ce9bc7ff35aa50fd421506f42c8b3f61798eda2da44667637856121ad9ff7fb7b7a563650e82f89a849a3b793abb40066c3",
             b"test test message",
         ),
+        # Named local-format literal and a mixed ZLIB stream ending in
+        # an unknown format. Only the bytea interface accepts these.
+        (
+            "c30d04090308616263646566676800d2380141592232cbb14998b4a64f540e22b69b69e04003576d575e8abc0b9629d1d0127906d38bf8da31ef38b10508aa4dfc8835059330fed1ab",
+            b"\x00\xff\r\n",
+        ),
+        (
+            "c30d04090308616263646566676800d2490141592232cbb14998b4a64f540e22b69b69e043103916aa0724e9c9962bf486da4a034e2de38eba2dd7faa18e6aa6d312abac0a051644c2d99c71618ad63281750c40749c4515ff4f",
+            b"test\x00\xff\r\n",
+        ),
     ):
         for db in (reference, antfly):
             params = (bytes.fromhex(fixture), "fixture", "convert-crlf=1")
