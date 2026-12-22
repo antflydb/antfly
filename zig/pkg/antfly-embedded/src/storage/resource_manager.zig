@@ -2061,6 +2061,12 @@ pub const ResourceManager = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const excess = @min(self.idleExcessLocked(requester), guard.limit);
+        // A standalone cache may need one more observer for a detached
+        // batch. Prepare space while sampling debt, before any reader
+        // fence is held. Failure must not block other cache owners.
+        if (requester == .hbc_node_metadata_cache and excess != 0 and
+            self.observer_identities.map.available == 0 and self.observer_identities.count() != 0)
+            self.observer_identities.map.ensureUnusedCapacity(self.identity_allocator, 1) catch {};
         return .{ .total = excess, .slice = excess };
     }
 
@@ -3858,6 +3864,9 @@ pub const ResourceManager = struct {
         if (!self.mutex.tryLock()) return false;
         defer self.mutex.unlock();
         if (source == destination or bytes > source.*) return false;
+        // A competing observer can consume the slot since the debt sample.
+        // Decline this batch instead of resizing the ledger under the gate.
+        if (destination.* == 0 and self.observer_identities.map.available == 0) return false;
         const next = std.math.add(u64, destination.*, bytes) catch return false;
         self.transferUsageLocked(slice, source, source.* - bytes, destination, next) catch return false;
         return true;
@@ -3947,6 +3956,9 @@ pub const ResourceManager = struct {
         }
         source.* = source_next;
         destination.* = destination_next;
+        // A pure handoff changes neither budget. Wake blocked admissions
+        // on the actual release, after the cache drops its reader fence.
+        if (next_total == previous_total) return;
         state.used_bytes = slice_next;
         self.memory.used_bytes = memory_next;
         state.peak_bytes = @max(state.peak_bytes, slice_next);
@@ -6532,6 +6544,51 @@ test "post-ingest trim shares a fixed budget across slices despite concurrent ch
     try std.testing.expectEqual(step, manager.trimAfterIngestAt(std.math.maxInt(u64)));
     try std.testing.expectEqual(step / 4, scratch.released);
     try std.testing.expectEqual(3 * step / 4, cache.released);
+}
+
+test "post-ingest trim signals pressure relief only after a detached batch is freed" {
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(std.testing.allocator);
+    const slice = Slice.hbc_node_metadata_cache;
+    var cached: u64 = 0;
+    var retired: u64 = 0;
+    try manager.adjustUsage(slice, &cached, 100);
+    defer manager.observeUsage(slice, &cached, 0);
+    defer manager.observeUsage(slice, &retired, 0);
+    const before = manager.admissionDecision(slice, 0);
+    const events = manager.snapshot().memory.soft_limit_events;
+    try std.testing.expect(manager.tryDetachUsage(slice, &cached, &retired, 60));
+    try std.testing.expectEqual(before.change_epoch, manager.admissionDecision(slice, 0).change_epoch);
+    try std.testing.expectEqual(events, manager.snapshot().memory.soft_limit_events);
+    try std.testing.expectEqual(100, manager.sliceStats(slice).used_bytes);
+    manager.observeUsage(slice, &retired, 0);
+    try std.testing.expect(manager.admissionDecision(slice, 0).change_epoch != before.change_epoch);
+    try std.testing.expectEqual(40, manager.sliceStats(slice).used_bytes);
+}
+
+test "post-ingest trim never grows a full observer ledger under the cache lock" {
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(std.testing.allocator);
+    const slice = Slice.hbc_node_metadata_cache;
+    var cached: u64 = 0;
+    var retired: u64 = 0;
+    try manager.adjustUsage(slice, &cached, 100);
+    defer manager.observeUsage(slice, &cached, 0);
+    defer manager.observeUsage(slice, &retired, 0);
+    const owners = try std.testing.allocator.alloc(u64, manager.observer_identities.map.available);
+    defer std.testing.allocator.free(owners);
+    @memset(owners, 0);
+    defer for (owners) |*owner| manager.observeUsage(slice, owner, 0);
+    for (owners) |*owner| try manager.adjustUsage(slice, owner, 1);
+    // A competing admission can use the last slot after the debt sample.
+    try std.testing.expect(!manager.tryDetachUsage(slice, &cached, &retired, 60));
+    try std.testing.expectEqual(100, cached);
+    try std.testing.expectEqual(0, retired);
+    // The next sample prepares room outside the reader fence.
+    _ = manager.reclaimDebt(slice, 0, .{ .epoch = 1, .limit = 60 });
+    try std.testing.expect(manager.tryDetachUsage(slice, &cached, &retired, 60));
+    try std.testing.expectEqual(40, cached);
+    try std.testing.expectEqual(60, retired);
 }
 
 test "post-ingest trim follows aggregate debt even below individual soft limits" {
