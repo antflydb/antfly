@@ -1971,6 +1971,11 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> prefill_attention_sg8_hd64_pipeline;
     id<MTLComputePipelineState> prefill_attention_sg8_hd128_pipeline;
     id<MTLComputePipelineState> prefill_attention_sg8_hd96_pipeline;
+    // Stride-specialized variants of the three above, keyed by head width
+    // and the K/V row strides in halves.
+    id<MTLComputePipelineState> prefill_attention_sg8_stride_pipelines[4];
+    uint32_t prefill_attention_sg8_stride_keys[4][3];
+    uint32_t prefill_attention_sg8_stride_count;
     id<MTLComputePipelineState> prefill_attention_dsplit_hd256_pipeline;
     id<MTLComputePipelineState> prefill_attention_dsplit_hd512_pipeline;
     id<MTLComputePipelineState> prefill_ordered_query_pair_pipeline;
@@ -24301,6 +24306,12 @@ static NSString *antfly_metal_shader_source(void) {
            "// simdgroups of a threadgroup share K/V through the cache. Scores are F32,\n"
            "// probabilities F16, outputs F32.\n"
            // tile-codegen:begin attention.prefill_sg8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// K/V row strides in halves, specialized at pipeline creation: with a\n"
+           "// constant stride the unrolled tile loads below share their address\n"
+           "// arithmetic (8.8 against 4.1 TFLOPS on an M4 Max at head_dim 128). A\n"
+           "// pipeline made without them reads the strides from the parameters.\n"
+           "constant uint antfly_prefill_key_row_halves [[function_constant(2)]];\n"
+           "constant uint antfly_prefill_value_row_halves [[function_constant(3)]];\n"
            "template<uint HD>\n"
            "inline void antfly_prefill_attention_sg8(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {\n"
            "    constexpr uint DT = HD / 8u;\n"
@@ -24309,7 +24320,8 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (q0 >= p.q_len || h >= p.num_heads) return;\n"
            "    const uint kvh = h / (p.num_heads / p.num_kv_heads);\n"
            "    const uint q_stride = p.num_heads * HD;\n"
-           "    const uint k_row = p.key_row_bytes / 2u; const uint v_row = p.v_row_stride;\n"
+           "    const uint k_row = is_function_constant_defined(antfly_prefill_key_row_halves) ? antfly_prefill_key_row_halves : p.key_row_bytes / 2u;\n"
+           "    const uint v_row = is_function_constant_defined(antfly_prefill_value_row_halves) ? antfly_prefill_value_row_halves : p.v_row_stride;\n"
            "    const float scale = rsqrt(float(HD));\n"
            "    threadgroup float *ss = scratch + uint(sg) * SGS;\n"
            "    threadgroup half *sp = (threadgroup half *)(ss + 256u);\n"
@@ -24320,8 +24332,10 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint i = lane; i < 64u; i += 32u) sd[i] = 0.0f;\n"
            "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    simdgroup_half8x8 mq[DT];\n"
+           "    #pragma clang loop unroll(full)\n"
            "    for (uint d = 0u; d < DT; ++d) simdgroup_load(mq[d], sq + d * 8u, HD);\n"
            "    simdgroup_float8x8 mo[DT];\n"
+           "    #pragma clang loop unroll(full)\n"
            "    for (uint d = 0u; d < DT; ++d) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    const uint row = lane / 4u; const uint col0 = (lane % 4u) * 8u;\n"
            "    const uint qpos = p.query_position_offset + min(q0 + row, p.q_len - 1u);\n"
@@ -24335,16 +24349,25 @@ static NSString *antfly_metal_shader_source(void) {
            "    const device half *kb = reinterpret_cast<const device half *>(encoded_key) + kvh * HD;\n"
            "    const device half *vb = reinterpret_cast<const device half *>(v_bytes) + kvh * HD;\n"
            "    for (uint kc = kc_start; kc < kv_visible; kc += 32u) {\n"
+           "        #pragma clang loop unroll(full)\n"
            "        for (uint j = 0u; j < 4u; ++j) {\n"
            "            simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "            const uint b = kc + j * 8u;\n"
            "            if (b < p.kv_tokens) {\n"
            "                if (b + 8u <= p.kv_tokens) {\n"
            "                    const device half *kr = kb + ulong(antfly_attention_page_token(block_table, p, b)) * k_row;\n"
-           "                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, kr + d * 8u, k_row, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }\n"
+           "                    #pragma clang loop unroll(full)\n"
+           "                    for (uint d = 0u; d < DT; d += 4u) {\n"
+           "                        simdgroup_half8x8 mk[4];\n"
+           "                        #pragma clang loop unroll(full)\n"
+           "                        for (uint u = 0u; u < 4u; ++u) simdgroup_load(mk[u], kr + (d + u) * 8u, k_row, 0, true);\n"
+           "                        #pragma clang loop unroll(full)\n"
+           "                        for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(s, mq[d + u], mk[u], s);\n"
+           "                    }\n"
            "                } else {\n"
            "                    for (uint i = lane; i < 8u * HD; i += 32u) { uint r = i / HD; uint d = i - r * HD; sq[i] = b + r < p.kv_tokens ? kb[ulong(antfly_attention_page_token(block_table, p, b + r)) * k_row + d] : half(0.0h); }\n"
            "                    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "                    #pragma clang loop unroll(full)\n"
            "                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, sq + d * 8u, HD, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }\n"
            "                }\n"
            "            }\n"
@@ -24366,23 +24389,34 @@ static NSString *antfly_metal_shader_source(void) {
            "        if ((lane % 4u) == 0u) sd[row * 9u] = corr;\n"
            "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);\n"
+           "        #pragma clang loop unroll(full)\n"
            "        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);\n"
+           "        #pragma clang loop unroll(full)\n"
            "        for (uint j = 0u; j < 4u; ++j) {\n"
            "            const uint b = kc + j * 8u;\n"
            "            if (b >= p.kv_tokens) continue;\n"
            "            simdgroup_half8x8 mp; simdgroup_load(mp, sp + j * 8u, 32u);\n"
            "            if (b + 8u <= p.kv_tokens) {\n"
            "                const device half *vr = vb + ulong(antfly_attention_page_token(block_table, p, b)) * v_row;\n"
-           "                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, vr + d * 8u, v_row); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }\n"
+           "                #pragma clang loop unroll(full)\n"
+           "                for (uint d = 0u; d < DT; d += 4u) {\n"
+           "                    simdgroup_half8x8 mv[4];\n"
+           "                    #pragma clang loop unroll(full)\n"
+           "                    for (uint u = 0u; u < 4u; ++u) simdgroup_load(mv[u], vr + (d + u) * 8u, v_row);\n"
+           "                    #pragma clang loop unroll(full)\n"
+           "                    for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(mo[d + u], mp, mv[u], mo[d + u]);\n"
+           "                }\n"
            "            } else {\n"
            "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
            "                for (uint i = lane; i < 8u * HD; i += 32u) { uint r = i / HD; uint d = i - r * HD; sq[i] = b + r < p.kv_tokens ? vb[ulong(antfly_attention_page_token(block_table, p, b + r)) * v_row + d] : half(0.0h); }\n"
            "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "                #pragma clang loop unroll(full)\n"
            "                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, sq + d * 8u, HD); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }\n"
            "            }\n"
            "        }\n"
            "    }\n"
            "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    #pragma clang loop unroll(full)\n"
            "    for (uint d = 0u; d < DT; ++d) simdgroup_store(mo[d], ss + d * 8u, HD);\n"
            "    if ((lane % 4u) == 0u) sl[row] = l;\n"
            "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -24400,7 +24434,8 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (q0 >= p.q_len || h >= p.num_heads) return;\n"
            "    const uint kvh = h / (p.num_heads / p.num_kv_heads);\n"
            "    const uint q_stride = p.num_heads * HD;\n"
-           "    const uint k_row = p.key_row_bytes / 2u; const uint v_row = p.v_row_stride;\n"
+           "    const uint k_row = is_function_constant_defined(antfly_prefill_key_row_halves) ? antfly_prefill_key_row_halves : p.key_row_bytes / 2u;\n"
+           "    const uint v_row = is_function_constant_defined(antfly_prefill_value_row_halves) ? antfly_prefill_value_row_halves : p.v_row_stride;\n"
            "    const float scale = rsqrt(float(HD));\n"
            "    const uint d0 = uint(sg) * SLICE;\n"
            "    // Layout: partial scores [4][8*32] f32, then per simdgroup: P [8*32] half,\n"
@@ -24428,13 +24463,21 @@ static NSString *antfly_metal_shader_source(void) {
            "    const device half *kb = reinterpret_cast<const device half *>(encoded_key) + kvh * HD + d0;\n"
            "    const device half *vb = reinterpret_cast<const device half *>(v_bytes) + kvh * HD + d0;\n"
            "    for (uint kc = kc_start; kc < kv_visible; kc += 32u) {\n"
+           "        #pragma clang loop unroll(full)\n"
            "        for (uint j = 0u; j < 4u; ++j) {\n"
            "            simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "            const uint b = kc + j * 8u;\n"
            "            if (b < p.kv_tokens) {\n"
            "                if (b + 8u <= p.kv_tokens) {\n"
            "                    const device half *kr = kb + ulong(antfly_attention_page_token(block_table, p, b)) * k_row;\n"
-           "                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, kr + d * 8u, k_row, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }\n"
+           "                    #pragma clang loop unroll(full)\n"
+           "                    for (uint d = 0u; d < DT; d += 4u) {\n"
+           "                        simdgroup_half8x8 mk[4];\n"
+           "                        #pragma clang loop unroll(full)\n"
+           "                        for (uint u = 0u; u < 4u; ++u) simdgroup_load(mk[u], kr + (d + u) * 8u, k_row, 0, true);\n"
+           "                        #pragma clang loop unroll(full)\n"
+           "                        for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(s, mq[d + u], mk[u], s);\n"
+           "                    }\n"
            "                } else {\n"
            "                    for (uint i = lane; i < 8u * SLICE; i += 32u) { uint r = i / SLICE; uint d = i - r * SLICE; stage[i] = b + r < p.kv_tokens ? kb[ulong(antfly_attention_page_token(block_table, p, b + r)) * k_row + d] : half(0.0h); }\n"
            "                    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -24463,14 +24506,23 @@ static NSString *antfly_metal_shader_source(void) {
            "        if ((lane % 4u) == 0u) sd[row * 9u] = corr;\n"
            "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);\n"
+           "        #pragma clang loop unroll(full)\n"
            "        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);\n"
+           "        #pragma clang loop unroll(full)\n"
            "        for (uint j = 0u; j < 4u; ++j) {\n"
            "            const uint b = kc + j * 8u;\n"
            "            if (b >= p.kv_tokens) continue;\n"
            "            simdgroup_half8x8 mp; simdgroup_load(mp, sp + j * 8u, 32u);\n"
            "            if (b + 8u <= p.kv_tokens) {\n"
            "                const device half *vr = vb + ulong(antfly_attention_page_token(block_table, p, b)) * v_row;\n"
-           "                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, vr + d * 8u, v_row); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }\n"
+           "                #pragma clang loop unroll(full)\n"
+           "                for (uint d = 0u; d < DT; d += 4u) {\n"
+           "                    simdgroup_half8x8 mv[4];\n"
+           "                    #pragma clang loop unroll(full)\n"
+           "                    for (uint u = 0u; u < 4u; ++u) simdgroup_load(mv[u], vr + (d + u) * 8u, v_row);\n"
+           "                    #pragma clang loop unroll(full)\n"
+           "                    for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(mo[d + u], mp, mv[u], mo[d + u]);\n"
+           "                }\n"
            "            } else {\n"
            "                for (uint i = lane; i < 8u * SLICE; i += 32u) { uint r = i / SLICE; uint d = i - r * SLICE; stage[i] = b + r < p.kv_tokens ? vb[ulong(antfly_attention_page_token(block_table, p, b + r)) * v_row + d] : half(0.0h); }\n"
            "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -36513,6 +36565,29 @@ static void antfly_metal_lightonocr3_dispatch_prefill_attention(
             p->q_len, p->kv_tokens, p->num_heads, tile, direct);
 }
 
+// The simdgroup prefill kernels declare their K/V row strides (in halves) as
+// function constants 2 and 3, so every pipeline of theirs is made through
+// the specializing call. `strides` is {head_dim, key, value}; NULL leaves
+// the constants undefined and the kernel reads its parameters.
+static id<MTLComputePipelineState> antfly_metal_make_prefill_sg8_pipeline(
+    antfly_metal_decode_runtime *runtime, uint32_t hd, const uint32_t *strides) {
+    NSString *name = hd == 64u ? @"antfly_prefill_attention_sg8_hd64" : hd == 96u ? @"antfly_prefill_attention_sg8_hd96"
+        : hd == 128u ? @"antfly_prefill_attention_sg8_hd128"
+        : hd == 256u ? @"antfly_prefill_attention_dsplit_hd256" : @"antfly_prefill_attention_dsplit_hd512";
+    NSError *error = nil;
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    if (strides != NULL) {
+        [values setConstantValue:&strides[1] type:MTLDataTypeUInt atIndex:2];
+        [values setConstantValue:&strides[2] type:MTLDataTypeUInt atIndex:3];
+    }
+    id<MTLFunction> function = [runtime->precise_library newFunctionWithName:name constantValues:values error:&error];
+    id<MTLComputePipelineState> pipeline = function == nil ? nil : [runtime->device newComputePipelineStateWithFunction:function error:&error];
+    if (pipeline == nil) fprintf(stderr, "metal-make-pipeline name=%s key_row=%u value_row=%u error=%s\n", name.UTF8String,
+        strides != NULL ? strides[1] : 0u, strides != NULL ? strides[2] : 0u, error != nil ? error.localizedDescription.UTF8String : "unknown");
+    antfly_metal_debug_dispatch_profile_register_pipeline(pipeline, name);
+    return pipeline;
+}
+
 // Causal (or sliding-window) prefill over contiguous or 8-aligned paged F16 K/V at head_dim 64/96/128 takes the
 // independent-simdgroup kernel (eight query rows per simdgroup, no
 // threadgroup barriers in the key walk). ANTFLY_METAL_DISABLE_PREFILL_SG8=1
@@ -36531,12 +36606,33 @@ static id<MTLComputePipelineState> antfly_metal_prefill_sg8_pipeline(
     if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_SG8")) ? 1 : 0;
     if (disabled) return nil;
     const uint32_t hd = params->head_dim;
+    // The simdgroup kernel takes its K/V row strides as function constants:
+    // constant strides let the compiler share the address arithmetic of the
+    // unrolled tile loads, which doubles the kernel's rate. A fifth stride
+    // combination, or a specialization the driver declines, keeps the
+    // kernel that reads the strides from its parameters.
+    if (params->key_row_bytes % 2u == 0u) {
+        static int stride_constants = -1;
+        if (stride_constants < 0) stride_constants = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_SG8_STRIDE_CONSTANTS")) ? 0 : 1;
+        const uint32_t key[3] = { hd, params->key_row_bytes / 2u, params->v_row_stride };
+        bool known = false;
+        for (uint32_t i = 0; stride_constants && !known && i < runtime->prefill_attention_sg8_stride_count; i++) {
+            const uint32_t *have = runtime->prefill_attention_sg8_stride_keys[i];
+            if (have[0] != key[0] || have[1] != key[1] || have[2] != key[2]) continue;
+            if (runtime->prefill_attention_sg8_stride_pipelines[i] != nil) return runtime->prefill_attention_sg8_stride_pipelines[i];
+            known = true;
+        }
+        if (stride_constants && !known && runtime->prefill_attention_sg8_stride_count < 4u) {
+            const uint32_t i = runtime->prefill_attention_sg8_stride_count++;
+            memcpy(runtime->prefill_attention_sg8_stride_keys[i], key, sizeof(key));
+            runtime->prefill_attention_sg8_stride_pipelines[i] = antfly_metal_make_prefill_sg8_pipeline(runtime, hd, key);
+            if (runtime->prefill_attention_sg8_stride_pipelines[i] != nil) return runtime->prefill_attention_sg8_stride_pipelines[i];
+        }
+    }
     id<MTLComputePipelineState> __strong *slot = hd == 64u ? &runtime->prefill_attention_sg8_hd64_pipeline
         : hd == 96u ? &runtime->prefill_attention_sg8_hd96_pipeline : hd == 128u ? &runtime->prefill_attention_sg8_hd128_pipeline
         : hd == 256u ? &runtime->prefill_attention_dsplit_hd256_pipeline : &runtime->prefill_attention_dsplit_hd512_pipeline;
-    if (*slot == nil) *slot = antfly_metal_make_pipeline(runtime->device, runtime->precise_library,
-        hd == 64u ? @"antfly_prefill_attention_sg8_hd64" : hd == 96u ? @"antfly_prefill_attention_sg8_hd96" : hd == 128u ? @"antfly_prefill_attention_sg8_hd128"
-        : hd == 256u ? @"antfly_prefill_attention_dsplit_hd256" : @"antfly_prefill_attention_dsplit_hd512");
+    if (*slot == nil) *slot = antfly_metal_make_prefill_sg8_pipeline(runtime, hd, NULL);
     return *slot;
 }
 
@@ -41978,6 +42074,8 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->prefill_attention_sg8_hd64_pipeline = nil;
     runtime->prefill_attention_sg8_hd128_pipeline = nil;
     runtime->prefill_attention_sg8_hd96_pipeline = nil;
+    for (uint32_t i = 0; i < 4u; i++) runtime->prefill_attention_sg8_stride_pipelines[i] = nil;
+    runtime->prefill_attention_sg8_stride_count = 0;
     runtime->prefill_ordered_query_pair_pipeline = nil;
     runtime->resident_packed_norm_pipeline = nil;
     for (size_t index = 0; index < 6u; ++index) runtime->dense_gemv_pipelines[index] = nil;

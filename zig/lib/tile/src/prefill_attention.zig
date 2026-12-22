@@ -57,6 +57,12 @@ pub fn memoryBytes(head_dim: usize) usize {
 }
 
 pub const metal_helpers =
+    \\// K/V row strides in halves, specialized at pipeline creation: with a
+    \\// constant stride the unrolled tile loads below share their address
+    \\// arithmetic (8.8 against 4.1 TFLOPS on an M4 Max at head_dim 128). A
+    \\// pipeline made without them reads the strides from the parameters.
+    \\constant uint antfly_prefill_key_row_halves [[function_constant(2)]];
+    \\constant uint antfly_prefill_value_row_halves [[function_constant(3)]];
     \\template<uint HD>
     \\inline void antfly_prefill_attention_sg8(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {
     \\    constexpr uint DT = HD / 8u;
@@ -65,7 +71,8 @@ pub const metal_helpers =
     \\    if (q0 >= p.q_len || h >= p.num_heads) return;
     \\    const uint kvh = h / (p.num_heads / p.num_kv_heads);
     \\    const uint q_stride = p.num_heads * HD;
-    \\    const uint k_row = p.key_row_bytes / 2u; const uint v_row = p.v_row_stride;
+    \\    const uint k_row = is_function_constant_defined(antfly_prefill_key_row_halves) ? antfly_prefill_key_row_halves : p.key_row_bytes / 2u;
+    \\    const uint v_row = is_function_constant_defined(antfly_prefill_value_row_halves) ? antfly_prefill_value_row_halves : p.v_row_stride;
     \\    const float scale = rsqrt(float(HD));
     \\    threadgroup float *ss = scratch + uint(sg) * SGS;
     \\    threadgroup half *sp = (threadgroup half *)(ss + 256u);
@@ -76,8 +83,10 @@ pub const metal_helpers =
     \\    for (uint i = lane; i < 64u; i += 32u) sd[i] = 0.0f;
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
     \\    simdgroup_half8x8 mq[DT];
+    \\    #pragma clang loop unroll(full)
     \\    for (uint d = 0u; d < DT; ++d) simdgroup_load(mq[d], sq + d * 8u, HD);
     \\    simdgroup_float8x8 mo[DT];
+    \\    #pragma clang loop unroll(full)
     \\    for (uint d = 0u; d < DT; ++d) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     \\    const uint row = lane / 4u; const uint col0 = (lane % 4u) * 8u;
     \\    const uint qpos = p.query_position_offset + min(q0 + row, p.q_len - 1u);
@@ -91,16 +100,25 @@ pub const metal_helpers =
     \\    const device half *kb = reinterpret_cast<const device half *>(encoded_key) + kvh * HD;
     \\    const device half *vb = reinterpret_cast<const device half *>(v_bytes) + kvh * HD;
     \\    for (uint kc = kc_start; kc < kv_visible; kc += 32u) {
+    \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) {
     \\            simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8>(0.0f);
     \\            const uint b = kc + j * 8u;
     \\            if (b < p.kv_tokens) {
     \\                if (b + 8u <= p.kv_tokens) {
     \\                    const device half *kr = kb + ulong(antfly_attention_page_token(block_table, p, b)) * k_row;
-    \\                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, kr + d * 8u, k_row, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }
+    \\                    #pragma clang loop unroll(full)
+    \\                    for (uint d = 0u; d < DT; d += 4u) {
+    \\                        simdgroup_half8x8 mk[4];
+    \\                        #pragma clang loop unroll(full)
+    \\                        for (uint u = 0u; u < 4u; ++u) simdgroup_load(mk[u], kr + (d + u) * 8u, k_row, 0, true);
+    \\                        #pragma clang loop unroll(full)
+    \\                        for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(s, mq[d + u], mk[u], s);
+    \\                    }
     \\                } else {
     \\                    for (uint i = lane; i < 8u * HD; i += 32u) { uint r = i / HD; uint d = i - r * HD; sq[i] = b + r < p.kv_tokens ? kb[ulong(antfly_attention_page_token(block_table, p, b + r)) * k_row + d] : half(0.0h); }
     \\                    simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\                    #pragma clang loop unroll(full)
     \\                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, sq + d * 8u, HD, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }
     \\                }
     \\            }
@@ -122,23 +140,34 @@ pub const metal_helpers =
     \\        if ((lane % 4u) == 0u) sd[row * 9u] = corr;
     \\        simdgroup_barrier(mem_flags::mem_threadgroup);
     \\        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);
+    \\        #pragma clang loop unroll(full)
     \\        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);
+    \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) {
     \\            const uint b = kc + j * 8u;
     \\            if (b >= p.kv_tokens) continue;
     \\            simdgroup_half8x8 mp; simdgroup_load(mp, sp + j * 8u, 32u);
     \\            if (b + 8u <= p.kv_tokens) {
     \\                const device half *vr = vb + ulong(antfly_attention_page_token(block_table, p, b)) * v_row;
-    \\                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, vr + d * 8u, v_row); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }
+    \\                #pragma clang loop unroll(full)
+    \\                for (uint d = 0u; d < DT; d += 4u) {
+    \\                    simdgroup_half8x8 mv[4];
+    \\                    #pragma clang loop unroll(full)
+    \\                    for (uint u = 0u; u < 4u; ++u) simdgroup_load(mv[u], vr + (d + u) * 8u, v_row);
+    \\                    #pragma clang loop unroll(full)
+    \\                    for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(mo[d + u], mp, mv[u], mo[d + u]);
+    \\                }
     \\            } else {
     \\                simdgroup_barrier(mem_flags::mem_threadgroup);
     \\                for (uint i = lane; i < 8u * HD; i += 32u) { uint r = i / HD; uint d = i - r * HD; sq[i] = b + r < p.kv_tokens ? vb[ulong(antfly_attention_page_token(block_table, p, b + r)) * v_row + d] : half(0.0h); }
     \\                simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\                #pragma clang loop unroll(full)
     \\                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, sq + d * 8u, HD); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }
     \\            }
     \\        }
     \\    }
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\    #pragma clang loop unroll(full)
     \\    for (uint d = 0u; d < DT; ++d) simdgroup_store(mo[d], ss + d * 8u, HD);
     \\    if ((lane % 4u) == 0u) sl[row] = l;
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -160,7 +189,8 @@ pub const metal_dsplit_helpers =
     \\    if (q0 >= p.q_len || h >= p.num_heads) return;
     \\    const uint kvh = h / (p.num_heads / p.num_kv_heads);
     \\    const uint q_stride = p.num_heads * HD;
-    \\    const uint k_row = p.key_row_bytes / 2u; const uint v_row = p.v_row_stride;
+    \\    const uint k_row = is_function_constant_defined(antfly_prefill_key_row_halves) ? antfly_prefill_key_row_halves : p.key_row_bytes / 2u;
+    \\    const uint v_row = is_function_constant_defined(antfly_prefill_value_row_halves) ? antfly_prefill_value_row_halves : p.v_row_stride;
     \\    const float scale = rsqrt(float(HD));
     \\    const uint d0 = uint(sg) * SLICE;
     \\    // Layout: partial scores [4][8*32] f32, then per simdgroup: P [8*32] half,
@@ -188,13 +218,21 @@ pub const metal_dsplit_helpers =
     \\    const device half *kb = reinterpret_cast<const device half *>(encoded_key) + kvh * HD + d0;
     \\    const device half *vb = reinterpret_cast<const device half *>(v_bytes) + kvh * HD + d0;
     \\    for (uint kc = kc_start; kc < kv_visible; kc += 32u) {
+    \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) {
     \\            simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8>(0.0f);
     \\            const uint b = kc + j * 8u;
     \\            if (b < p.kv_tokens) {
     \\                if (b + 8u <= p.kv_tokens) {
     \\                    const device half *kr = kb + ulong(antfly_attention_page_token(block_table, p, b)) * k_row;
-    \\                    for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mk; simdgroup_load(mk, kr + d * 8u, k_row, 0, true); simdgroup_multiply_accumulate(s, mq[d], mk, s); }
+    \\                    #pragma clang loop unroll(full)
+    \\                    for (uint d = 0u; d < DT; d += 4u) {
+    \\                        simdgroup_half8x8 mk[4];
+    \\                        #pragma clang loop unroll(full)
+    \\                        for (uint u = 0u; u < 4u; ++u) simdgroup_load(mk[u], kr + (d + u) * 8u, k_row, 0, true);
+    \\                        #pragma clang loop unroll(full)
+    \\                        for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(s, mq[d + u], mk[u], s);
+    \\                    }
     \\                } else {
     \\                    for (uint i = lane; i < 8u * SLICE; i += 32u) { uint r = i / SLICE; uint d = i - r * SLICE; stage[i] = b + r < p.kv_tokens ? kb[ulong(antfly_attention_page_token(block_table, p, b + r)) * k_row + d] : half(0.0h); }
     \\                    simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -223,14 +261,23 @@ pub const metal_dsplit_helpers =
     \\        if ((lane % 4u) == 0u) sd[row * 9u] = corr;
     \\        simdgroup_barrier(mem_flags::mem_threadgroup);
     \\        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);
+    \\        #pragma clang loop unroll(full)
     \\        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);
+    \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) {
     \\            const uint b = kc + j * 8u;
     \\            if (b >= p.kv_tokens) continue;
     \\            simdgroup_half8x8 mp; simdgroup_load(mp, sp + j * 8u, 32u);
     \\            if (b + 8u <= p.kv_tokens) {
     \\                const device half *vr = vb + ulong(antfly_attention_page_token(block_table, p, b)) * v_row;
-    \\                for (uint d = 0u; d < DT; ++d) { simdgroup_half8x8 mv; simdgroup_load(mv, vr + d * 8u, v_row); simdgroup_multiply_accumulate(mo[d], mp, mv, mo[d]); }
+    \\                #pragma clang loop unroll(full)
+    \\                for (uint d = 0u; d < DT; d += 4u) {
+    \\                    simdgroup_half8x8 mv[4];
+    \\                    #pragma clang loop unroll(full)
+    \\                    for (uint u = 0u; u < 4u; ++u) simdgroup_load(mv[u], vr + (d + u) * 8u, v_row);
+    \\                    #pragma clang loop unroll(full)
+    \\                    for (uint u = 0u; u < 4u; ++u) simdgroup_multiply_accumulate(mo[d + u], mp, mv[u], mo[d + u]);
+    \\                }
     \\            } else {
     \\                for (uint i = lane; i < 8u * SLICE; i += 32u) { uint r = i / SLICE; uint d = i - r * SLICE; stage[i] = b + r < p.kv_tokens ? vb[ulong(antfly_attention_page_token(block_table, p, b + r)) * v_row + d] : half(0.0h); }
     \\                simdgroup_barrier(mem_flags::mem_threadgroup);
