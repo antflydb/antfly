@@ -424,6 +424,9 @@ def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
             "",
             "abc",
             "rounds=999$salt",
+            "rounds=-1001$salt",
+            "rounds= -1234$salt",
+            "rounds=+1234$salt",
             "rounds=001234$0123456789abcdef-extra",
         ):
             args = (password, prefix + setting)
@@ -438,7 +441,12 @@ def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
                         "SELECT gen_salt(%s,%s::integer)", (name, invalid), prepare=True
                     )
                 assert failure.value.sqlstate == "22023"
-            for setting, code in (("rounds=bad$salt", "42601"), ("salt!", "22023")):
+            for setting, code in (
+                ("rounds=bad$salt", "42601"),
+                ("rounds=-$salt", "42601"),
+                ("rounds=-12x$salt", "42601"),
+                ("salt!", "22023"),
+            ):
                 with pytest.raises(psycopg.Error) as failure:
                     db.execute(sql, (password, prefix + setting), prepare=True)
                 assert failure.value.sqlstate == code

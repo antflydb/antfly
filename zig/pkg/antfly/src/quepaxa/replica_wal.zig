@@ -38,7 +38,7 @@ pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime p
     return openWithPolicy(path, config, purpose, .retained);
 }
 
-pub fn bindJournal(options: *wal.WalOptions, buffer: *protection.OwnerBuffer, config: anytype, comptime purpose: protection.QuePaxa.Role, keyring: []const u8, access: protection.Access) !void {
+pub fn bindJournal(options: anytype, buffer: *protection.OwnerBuffer, config: anytype, comptime purpose: protection.QuePaxa.Role, keyring: []const u8, access: protection.Access) !void {
     const identity = try protection.QuePaxa.fromConfig(config);
     const journal: protection.Journal = switch (purpose) {
         .wal => .{ .quepaxa = identity },

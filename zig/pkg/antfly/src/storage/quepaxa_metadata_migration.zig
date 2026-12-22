@@ -23,6 +23,8 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const roots = @import("../replication/replica_root.zig");
 const replica_wal = @import("../quepaxa/replica_wal.zig");
 const Wal = local.storage_wal.WAL;
+const WalOptions = local.storage_wal.WalOptions;
+const OwnerBuffer = @import("replica_protection.zig").OwnerBuffer;
 
 pub const Kind = enum {
     catalog,
@@ -97,21 +99,21 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
     try wal_transition.reconcilePublished();
     try projection_transition.reconcilePublished();
 
-    var wal_owner: [192]u8 = undefined;
-    var projection_owner: [192]u8 = undefined;
-    const journal_owner = try replica_wal.directoryOwner(&wal_owner, .wal, config);
+    var wal_owner: OwnerBuffer = undefined;
+    var projection_owner: OwnerBuffer = undefined;
+    // Both verification passes must use the live journal identity without
+    // permitting recovery to create a missing WAL.
+    const plaintext: WalOptions = .{ .backend = .lsm, .read_only = true };
+    var retained = plaintext;
+    try replica_wal.bindJournal(&retained, &wal_owner, config, .wal, request.wal_keyring, .retained);
     const metadata_owner = try replica_wal.directoryOwner(&projection_owner, .metadata, config);
     var wal_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = request.wal_keyring };
     var metadata_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = request.metadata_keyring };
-    const wal_key: lsm.DirectoryKey = .{ .io = io, .provider = wal_ring.provider(), .owner = journal_owner };
+    const wal_key: lsm.DirectoryKey = .{ .io = io, .provider = wal_ring.provider(), .owner = retained.directory_keyring.?.owner };
     const projection_key: lsm.DirectoryKey = .{ .io = io, .provider = metadata_ring.provider(), .owner = metadata_owner };
     const wal_protected = try enrollment.hasEnvelope(io, journal);
     const projection_protected = try enrollment.hasEnvelope(io, projection);
-    const last = try verifyJournal(Log, a, journal, config, if (wal_protected) .{
-        .owner = journal_owner,
-        .keyring_path = request.wal_keyring,
-        .create_if_missing = false,
-    } else null);
+    const last = try verifyJournal(Log, a, journal, config, if (wal_protected) retained else plaintext);
 
     // Validate an already enrolled projection even on a no-op retry.
     if (projection_protected) {
@@ -133,11 +135,7 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
     }
     if (!wal_protected) try enrollment.enroll(a, io, journal, &wal_transition, wal_key, &.{null});
     if (!projection_protected) try enrollment.enroll(a, io, projection, &projection_transition, projection_key, &.{null});
-    if (try verifyJournal(Log, a, journal, config, .{
-        .owner = journal_owner,
-        .keyring_path = request.wal_keyring,
-        .create_if_missing = false,
-    }) != last) return error.MetadataMigrationStateChanged;
+    if (try verifyJournal(Log, a, journal, config, retained) != last) return error.MetadataMigrationStateChanged;
     genesis.dir.deleteFile(io, marker) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
@@ -153,8 +151,8 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
     };
 }
 
-fn verifyJournal(comptime Log: type, a: std.mem.Allocator, path: [:0]const u8, config: Log.Config, keys: ?local.storage_wal.DirectoryKeyringOptions) !u64 {
-    var wal = try Wal.open(path.ptr, .{ .backend = .lsm, .read_only = true, .directory_keyring = keys });
+fn verifyJournal(comptime Log: type, a: std.mem.Allocator, path: [:0]const u8, config: Log.Config, options: WalOptions) !u64 {
+    var wal = try Wal.open(path.ptr, options);
     defer wal.close();
     var log = try Log.recover(a, &wal, config);
     defer log.deinit();

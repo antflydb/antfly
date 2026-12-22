@@ -57,7 +57,10 @@ pub fn hash(out: *[max_length]u8, password: []const u8, setting: []const u8, wor
         const end = std.mem.indexOfScalar(u8, rest, '$') orelse return error.InvalidPgcryptoRounds;
         try work.charge(1 + end / 64);
         var digits = std.mem.trimStart(u8, rest[0..end], " \t\r\n\x0b\x0c");
-        if (digits.len != 0 and digits[0] == '+') digits = digits[1..];
+        // PostgreSQL accepts signed counts in crypt settings, then clamps
+        // negative values to the minimum. gen_salt has stricter bounds.
+        const negative = digits.len != 0 and digits[0] == '-';
+        if (negative or (digits.len != 0 and digits[0] == '+')) digits = digits[1..];
         if (digits.len == 0 and end != 0) return error.InvalidPgcryptoRounds;
         rounds = 0;
         for (digits, 0..) |d, i| {
@@ -65,7 +68,7 @@ pub fn hash(out: *[max_length]u8, password: []const u8, setting: []const u8, wor
             if (!std.ascii.isDigit(d)) return error.InvalidPgcryptoRounds;
             rounds = rounds *| 10 +| (d - '0');
         }
-        rounds = std.math.clamp(rounds, 1000, max_rounds);
+        rounds = if (negative) 1000 else std.math.clamp(rounds, 1000, max_rounds);
         rest = rest[end + 1 ..];
     }
     const salt = std.mem.sliceTo(rest[0..@min(rest.len, 16)], '$');
@@ -222,6 +225,8 @@ test "pgcrypto SHA crypt matches PostgreSQL 18.7 settings and stored values" {
     var out: [max_length]u8 = undefined;
     const long: [100]u8 = @splat('x');
     for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "abc", "$5$rounds=-1001$foo", "$5$rounds=1000$foo$Ukj69zVq1gekR6SzUCkI6fhuNR7P6h2qCYikrW1AFWD" },
+        .{ "abc", "$6$rounds= -1234$foo", "$6$rounds=1000$foo$tJ8XRebQXBRX6ucW.C4DLAI2xv9oz1rxkVT2gBAxhaS1e8W4KIct/Ak/UcaAsQRIWwSKNUHwzAy50nzLIiTkJ." },
         .{ "sample", "$5$abc", "$5$abc$IomYiRsKw6D8NjdBcGhoqaTsy.Xsd71mbhRntZB/j4/" },
         .{ "sample", "$6$abc", "$6$abc$iOUSAsbHOr2YKfKXKqIPMO5YvZ5ztuZmadyjMzA3aqAXDknJREgBhT.YpE/IzRtq6jc0ql2BgP9w/5NiMRq/u." },
         .{ "", "$5$rounds=1000$saltsalt", "$5$rounds=1000$saltsalt$Naw4j7Jsi9DJmo461n8iSYTXTcY98Ufoq.Xsn7KkFN7" },
@@ -245,7 +250,11 @@ test "pgcrypto SHA crypt limits work before expansion and polls inside rounds" {
     for ([_]i64{ -1, 999, 1_000_000_000 }) |count|
         try std.testing.expectError(error.InvalidPgcryptoSalt, generate(&out, "sha256crypt", count, null, &work));
     try std.testing.expectError(error.InvalidPgcryptoSalt, hash(&out, "abc", "$5$invalid!", &work));
-    try std.testing.expectError(error.InvalidPgcryptoRounds, hash(&out, "abc", "$6$rounds=1_000$salt", &work));
+    for ([_][]const u8{ "1_000", "-", "--1", "-12x" }) |invalid| {
+        var setting: [32]u8 = undefined;
+        const value = try std.fmt.bufPrint(&setting, "$6$rounds={s}$salt", .{invalid});
+        try std.testing.expectError(error.InvalidPgcryptoRounds, hash(&out, "abc", value, &work));
+    }
     try std.testing.expectError(error.SqlProgramLimitExceeded, generate(&out, "sha512crypt", 1_000_001, null, &work));
     work = base;
     try std.testing.expectError(error.SqlProgramLimitExceeded, hash(&out, "abc", "$6$rounds=99999999999999999999$s", &work));

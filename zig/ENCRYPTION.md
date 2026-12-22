@@ -8074,7 +8074,10 @@ Public predicates and ordering use the SQL read path, and direct protected
 projections require the corresponding decrypt roles. The coordinator intersects conjunctive
 `_id` inequalities and sends the interval to metadata and storage.
 Metadata omits shards outside that interval, and the primary cursors seek
-within it. For a positive `_id IN (...)`, the planner keeps the smallest
+within it. Comparisons can put the key on either side. For example,
+`NOT ('a' > _id OR 'z' <= _id)` selects the interval from `a` inclusive
+to `z` exclusive. The planner pushes negation down to known comparisons
+and keeps unknown expressions unbounded. For a positive `_id IN (...)`, the planner keeps the smallest
 and largest candidate keys. For nested predicates it intersects the
 intervals under `AND` and takes the smallest interval covering both
 branches under `OR`. This keeps the key restrictions in expressions like
@@ -8083,7 +8086,18 @@ with no usable key restriction spans the entire keyspace. Contradictory
 branches contribute no keys. Sparse lists can still scan intervening rows.
 SQL evaluates the full predicate before applying the result limit.
 
-Managed expressions support `length`, `octet_length` and `bit_length`.
+Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`
+and `starts_with`. A conversion requires grants for any protected inputs
+to both the value and the encoding expression, even inside a conditional.
+
+The local six-process [managed range test](e2e/antfly/test_managed_enrollment.py)
+passed with stripped Debug CLI `14cfa5f4d43c`. It exercised prepared
+negated bounds across a shard split and checked a nested conversion
+over two protected join inputs before and after grant changes.
+The [pgwire interoperability test](e2e/antfly/test_pgcrypto.py) also
+passed with that binary, including signed SHA-crypt round counts.
+
+Managed expressions also support `length`, `octet_length` and `bit_length`.
 For text, `length` counts characters. For `bytea` it counts raw bytes,
 including zero bytes. The other two functions measure bytes and bits
 respectively. Managed reads also accept `digest(data, algorithm)` and
@@ -10068,7 +10082,8 @@ For PostgreSQL 18 compatibility, `gen_salt('sha256crypt')` and
 Supply 1,000 through 1,000,000 rounds to override it. `crypt(text, text)`
 accepts either a setting or a stored result with the `$5$` or `$6$`
 prefix. When reading an existing setting it uses at most 16 salt bytes
-and raises an explicit round count below 1,000 to 1,000. Passwords are
+and accepts signed round counts. Counts below 1,000, including negative
+counts, become 1,000. This rule applies only to `crypt`. Passwords are
 measured in UTF-8 bytes and retain bytes beyond bcrypt's 72-byte limit.
 
 The [SQL implementation](pkg/antfly-embedded/src/sql/pgcrypto_crypt.zig)
@@ -10209,6 +10224,12 @@ its projection. The drills rejected a wrong projection key, authenticated
 each voter's independent envelopes, and preserved catalog table IDs or job
 receipts across cold quorum recovery. The cold quorums also accepted new
 writes. [Metadata migration drill](bench/consensus/hosted_metadata_encryption_migration.py)
+
+The migration command binds the retained WAL through the same journal
+policy as live Raft and QuePaxa replicas. Verification opens the existing
+journal read-only and cannot provision a missing one. Stripped Debug CLI
+`14cfa5f4d43c` repeated the three local drills above with existing metadata
+binary `9b22e5af6e68`, verifying 22 envelopes across the three rosters.
 
 To rotate one voter's wrapping key, stop that voter and run
 `antfly storage rewrap-directory-primary` on its journal or projection

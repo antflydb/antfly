@@ -6737,7 +6737,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 == "INSERT 0 1"
             )
 
-        label_marker = b"label-private-" + secrets.token_bytes(16)
+        label_marker = b"label-private-" + secrets.token_hex(16).encode()
         for key, visits, _ in (rows[0], rows[-1]):
             writes.execute(
                 "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
@@ -7063,6 +7063,21 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "SELECT digest(r.notes, 'sha256'), hmac(r.notes, l.notes, 'sha256') "
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_text():
+            # Only the first label is UTF-8. Both private columns contribute
+            # to the result even though only one supplies bytes to convert.
+            return reads.execute(
+                "SELECT starts_with(lower(convert_from("
+                "CASE WHEN r.notes = %s THEN l.notes END, 'UTF8')), 'label-'), "
+                "convert_to(upper(convert_from("
+                "CASE WHEN r.notes = %s THEN l.notes END, 'UTF8')), 'UTF8') "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], rows[0][2]),
                 binary=True,
                 prepare=True,
             ).fetchall()
@@ -7493,6 +7508,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     hmac.digest(rows[0][2], rows[-1][2], "sha256"),
                 ),
             ]
+            assert protected_text() == [
+                (True, label_marker.upper()),
+                (None, None),
+                (None, None),
+            ]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
                 (split_key, rows[1][2], rows[1][2], rows[1][2]),
@@ -7703,6 +7723,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_text,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -7817,6 +7838,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons,
             conditional_projection,
             derived_bytes,
+            protected_text,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -7906,6 +7928,20 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             ).fetchall()
             == []
         )
+
+        reversed_bounds = (
+            "SELECT _id, visits, notes FROM range_records "
+            "WHERE NOT (%s > _id OR %s <= _id)"
+        )
+        for lower, upper, expected in (
+            ("0-lower", split_key, rows[:1]),
+            (split_key, "z-upperx", rows[1:]),
+            (split_key, split_key, []),
+        ):
+            assert (
+                reads.execute(reversed_bounds, (lower, upper), prepare=True).fetchall()
+                == expected
+            )
 
         # Pull one row per request from the upper shard's retained snapshot.
         # An in-place update between pages must be visible only to a new read.
@@ -8478,6 +8514,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         for query in (
             conditional_projection,
             derived_bytes,
+            protected_text,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,

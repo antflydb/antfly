@@ -1162,19 +1162,35 @@ pub const Context = struct {
             } };
         }
 
-        fn collect(ctx: Context, node: *const ast.Predicate) anyerror!KeyInterval {
+        // Push NOT down to known comparisons. Complementing an
+        // approximate interval could incorrectly discard qualifying rows.
+        fn polarity(op: ast.Comparison, negative: bool) ast.Comparison {
+            if (!negative) return op;
+            return switch (op) {
+                .eq => .neq,
+                .neq => .eq,
+                .gt => .lte,
+                .gte => .lt,
+                .lt => .gte,
+                .lte => .gt,
+            };
+        }
+
+        fn collect(ctx: Context, node: *const ast.Predicate, negative: bool) anyerror!KeyInterval {
             return switch (node.*) {
-                .comparison => |term| if (std.mem.eql(u8, term.field, "_id")) try comparison(ctx, term.op, term.value) else .{},
-                .disjunction, .conjunction => |pair| combine(try collect(ctx, pair.left), try collect(ctx, pair.right), node.* == .conjunction),
-                .scalar => |expr| collectScalar(ctx, expr),
+                .comparison => |term| if (std.mem.eql(u8, term.field, "_id")) try comparison(ctx, polarity(term.op, negative), term.value) else .{},
+                .disjunction, .conjunction => |pair| combine(try collect(ctx, pair.left, negative), try collect(ctx, pair.right, negative), (node.* == .conjunction) != negative),
+                .negation => |child| collect(ctx, child, !negative),
+                .scalar => |expr| collectScalar(ctx, expr, negative),
                 else => .{},
             };
         }
 
-        fn collectScalar(ctx: Context, expr: *const ast.Scalar) anyerror!KeyInterval {
+        fn collectScalar(ctx: Context, expr: *const ast.Scalar, negative: bool) anyerror!KeyInterval {
             switch (expr.*) {
+                .unary => |unary| return if (unary.op == .not) collectScalar(ctx, unary.operand, !negative) else .{},
                 .in_list => |list| {
-                    if (list.negated or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return .{};
+                    if (list.negated != negative or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return .{};
                     var keys = none;
                     for (list.values) |item| {
                         if (item.* != .literal) return .{};
@@ -1184,13 +1200,21 @@ pub const Context = struct {
                 },
                 .binary => |pair| {
                     if (pair.op == .@"or" or pair.op == .@"and")
-                        return combine(try collectScalar(ctx, pair.left), try collectScalar(ctx, pair.right), pair.op == .@"and");
-                    if (pair.left.* != .column or !std.mem.eql(u8, pair.left.column, "_id") or pair.right.* != .literal) return .{};
+                        return combine(try collectScalar(ctx, pair.left, negative), try collectScalar(ctx, pair.right, negative), (pair.op == .@"and") != negative);
+                    const reversed = pair.left.* == .literal;
+                    const column = if (reversed) pair.right else pair.left;
+                    const literal = if (reversed) pair.left else pair.right;
+                    if (column.* != .column or !std.mem.eql(u8, column.column, "_id") or literal.* != .literal) return .{};
                     const op: ast.Comparison = switch (pair.op) {
-                        inline .eq, .lt, .lte, .gt, .gte => |tag| @field(ast.Comparison, @tagName(tag)),
+                        .eq => .eq,
+                        .neq => .neq,
+                        .lt => if (reversed) .gt else .lt,
+                        .lte => if (reversed) .gte else .lte,
+                        .gt => if (reversed) .lt else .gt,
+                        .gte => if (reversed) .lte else .gte,
                         else => return .{},
                     };
-                    return comparison(ctx, op, pair.right.literal);
+                    return comparison(ctx, polarity(op, negative), literal.literal);
                 },
                 else => return .{},
             }
@@ -1403,7 +1427,7 @@ pub const Context = struct {
             .disjunction, .negation, .scalar => {
                 output.complete = false;
                 if (table_def.managed_relational != null) {
-                    (try KeyInterval.collect(self, node)).apply(output);
+                    (try KeyInterval.collect(self, node, false)).apply(output);
                 }
             },
         }
@@ -7568,6 +7592,19 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     try std.testing.expectEqualStrings("3", result.output.rows[0][0].string);
     try std.testing.expectEqualStrings("4", result.output.rows[1][0].string);
 
+    for ([_][]const u8{
+        "SELECT _id FROM things WHERE '2' < _id AND '5' > _id",
+        "SELECT _id FROM things WHERE NOT (_id <= '2' OR _id >= '5')",
+        "SELECT _id FROM things WHERE NOT ('2' >= _id OR '5' <= _id)",
+    }) |sql| {
+        var prepared = try compiler.compile(a, sql, .{});
+        defer prepared.deinit();
+        var matching = try execute(a, backend, &prepared, &.{}, .{});
+        defer matching.deinit();
+        try std.testing.expectEqual(@as(usize, 2), matching.output.rows.len);
+        try std.testing.expectEqualStrings("3", matching.output.rows[0][0].string);
+        try std.testing.expectEqualStrings("4", matching.output.rows[1][0].string);
+    }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
         "SELECT _id FROM things WHERE _id IN ('5', '2', NULL, '5') LIMIT 2",
@@ -7603,6 +7640,7 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
         "SELECT _id FROM things WHERE _id = '2' OR id IS NOT NULL",
+        "SELECT _id FROM things WHERE NOT (_id > '2' AND id IS NULL)",
         "SELECT _id FROM things WHERE _id NOT IN ('2', '5')",
     }) |sql| {
         var prepared = try compiler.compile(a, sql, .{});

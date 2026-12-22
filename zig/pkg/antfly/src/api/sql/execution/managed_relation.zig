@@ -70,10 +70,14 @@ const ScalarInputs = struct {
     // Keep admission and aggregate classification on one allowlist.
     // Zero denotes a variadic call with at least one argument.
     fn rowArity(name: []const u8) ?usize {
-        for ([_][]const u8{ "length", "octet_length", "bit_length" }) |builtin| {
+        for ([_][]const u8{ "length", "octet_length", "bit_length", "lower", "upper" }) |builtin| {
             if (std.mem.eql(u8, name, builtin)) return 1;
         }
-        if (std.mem.eql(u8, name, "nullif") or std.mem.eql(u8, name, "digest")) return 2;
+        // Text conversions can disclose protected bytes through either
+        // argument, including a row-dependent choice of encoding.
+        for ([_][]const u8{ "nullif", "digest", "convert_from", "convert_to", "starts_with" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return 2;
+        }
         if (std.mem.eql(u8, name, "hmac")) return 3;
         for ([_][]const u8{ "coalesce", "greatest", "least" }) |builtin| {
             if (std.mem.eql(u8, name, builtin)) return 0;
@@ -1509,4 +1513,25 @@ fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRe
         .cursor = .{ .ptr = point, .next = Point.next, .close = Point.closeCursor, .order_satisfied = true },
     };
     return .{ .ptr = point, .cursors = @as(*const [1]catalog.Cursor, &point.cursor), .close = Point.close };
+}
+
+test "managed text conversions bind nested input and encoding dependencies" {
+    const Scalar = local.sql_ast.Scalar;
+    const data: Scalar = .{ .column = "payload" };
+    const charset: Scalar = .{ .column = "charset_bytes" };
+    const utf8: Scalar = .{ .literal = .{ .string = "UTF8" } };
+    const encoding: Scalar = .{ .call = .{ .name = "convert_from", .args = &.{ &charset, &utf8 } } };
+    const decoded: Scalar = .{ .call = .{ .name = "convert_from", .args = &.{ &data, &encoding } } };
+    const folded: Scalar = .{ .call = .{ .name = "lower", .args = &.{&decoded} } };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "payload", "unrelated", "charset_bytes" },
+        .selected = &selected,
+    };
+    try ScalarInputs.visitProjection(inputs, &folded);
+    try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
+    const malformed: Scalar = .{ .call = .{ .name = "convert_to", .args = &.{&folded} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }

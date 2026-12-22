@@ -3336,6 +3336,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx relational row query mutation endpoints enforce exact versions and schema epochs",
         "httpx SQL",
         "api.sql.execution.execution.",
+        "api.sql.execution.managed_relation.",
         "api.sql.transport.pgwire.",
         "SQL schema cache",
         "SQL catalog",

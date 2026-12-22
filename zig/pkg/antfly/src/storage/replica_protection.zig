@@ -110,6 +110,11 @@ pub const Journal = union(enum) {
     pub fn bind(self: Journal, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, access: Access) !void {
         if (keyring.len == 0 or options.directory_keyring != null or options.no_sync or options.resolvedBackend() != .lsm or
             (options.read_only and access != .retained)) return error.InvalidConfiguration;
+        // The native owner also accepts direct physical protection. Reject
+        // conflicting sources before writing the caller's buffer or options.
+        if (@hasField(@TypeOf(options.*), "lsm_options") and
+            (options.lsm_options.directory_key != null or options.lsm_options.wal_protection != null))
+            return error.InvalidConfiguration;
         const owner = switch (self) {
             .raft => |identity| try identity.encode(buffer),
             .quepaxa => |identity| try identity.encode(buffer, .wal),
@@ -152,6 +157,26 @@ test "replica protection shared WAL admission distinguishes recovery and retaine
             try std.testing.expectEqual(mode == .retained, options.read_only);
             try std.testing.expectError(error.InvalidConfiguration, journal.bind(&options, &buffer, "other", mode));
         }
+        const NativeOptions = struct {
+            directory_keyring: @TypeOf((Options{}).directory_keyring) = null,
+            no_sync: bool = false,
+            read_only: bool = false,
+            lsm_options: struct { directory_key: ?u8 = null, wal_protection: ?u8 = null } = .{},
+            fn resolvedBackend(_: @This()) enum { lsm } {
+                return .lsm;
+            }
+        };
+        var native = NativeOptions{};
+        native.lsm_options.directory_key = 1;
+        try std.testing.expectError(error.InvalidConfiguration, journal.bind(&native, &buffer, "keys", .retained));
+        native.lsm_options = .{ .wal_protection = 1 };
+        try std.testing.expectError(error.InvalidConfiguration, journal.bind(&native, &buffer, "keys", .retained));
+        try std.testing.expect(native.directory_keyring == null and !native.read_only);
+        native.lsm_options = .{};
+        try journal.bind(&native, &buffer, "keys", .retained);
+        try std.testing.expect(native.read_only and !native.directory_keyring.?.create_if_missing);
+        try std.testing.expectEqualStrings(expected, native.directory_keyring.?.owner);
+
         var invalid = Options{ .no_sync = true };
         try std.testing.expectError(error.InvalidConfiguration, journal.bind(&invalid, &buffer, "keys", .provision));
         try std.testing.expect(invalid.directory_keyring == null);
