@@ -45,6 +45,9 @@ pub const Page = struct {
     rows: []Row,
     /// True when the host has no rows after this page.
     exhausted: bool,
+    /// An indexed query continues by the number of hits consumed, even
+    /// when a hit disappears during hydration. Scans resume by key.
+    indexed_rows: ?u32 = null,
 
     pub fn deinit(self: *Page, alloc: Allocator) void {
         for (self.rows) |row| {
@@ -595,13 +598,19 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
             if (limits.page_rows == 0) return error.ContextBudgetExceeded;
             const remaining = budget - offset;
             const limit = @min(limits.page_rows, remaining +| 1);
-            var page = if (reader.scan_fn) |scan|
-                try scan(reader.ptr, alloc, source.table_id, filter, after, limit)
+            const by_key = reader.scan_fn != null and (offset == 0 or after.len != 0);
+            var page = if (by_key)
+                try reader.scan_fn.?(reader.ptr, alloc, source.table_id, filter, after, limit)
             else
                 try reader.query_fn(reader.ptr, alloc, source.table_id, filter, offset, limit);
             defer page.deinit(alloc);
+            // Never switch ordering midway, e.g. if the index disappears.
+            if (reader.scan_fn != null and offset != 0 and by_key != (page.indexed_rows == null))
+                return error.ContextSourceUnstable;
             // The extra row only proves overflow, even on an exhausted page.
-            if (page.rows.len > remaining) return error.ContextBudgetExceeded;
+            const consumed = page.indexed_rows orelse page.rows.len;
+            if (consumed < page.rows.len) return error.ContextSourceUnstable;
+            if (consumed > remaining) return error.ContextBudgetExceeded;
             for (page.rows) |row| {
                 if (seen.contains(row.key)) continue;
                 const tmp = work.nextRow();
@@ -618,12 +627,10 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
                     try members.append(a, member);
                 }
             }
-            offset += @intCast(page.rows.len);
+            offset += @intCast(consumed);
             if (page.exhausted) break;
-            // A page can disappear between the key scan and hydration.
-            // Retrying is safe. Publishing a truncated membership is not.
-            if (page.rows.len == 0) return error.ContextSourceUnstable;
-            if (reader.scan_fn != null) {
+            if (consumed == 0) return error.ContextSourceUnstable;
+            if (by_key and page.indexed_rows == null) {
                 const last = &page.rows[page.rows.len - 1];
                 if (!std.mem.lessThan(u8, after, last.key)) return error.ContextSourceUnstable;
                 alloc.free(after);
@@ -1103,6 +1110,47 @@ test "context resolution enforces the candidate budget on the last page" {
     try testing.expectEqualStrings("n2", exact.inputs[0].key);
     try tables.put("own", "n3", "{\"org\":\"other\"}");
     try testing.expectError(error.ContextBudgetExceeded, resolveAlloc(alloc, tables.reader(""), &bindings, .{}));
+}
+
+test "context resolution advances by index hits before hydration and refuses mid-query ordering changes" {
+    const alloc = testing.allocator;
+    const Probe = struct {
+        fallback: bool = false,
+        fn lookup(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) !?[]u8 {
+            return error.UnexpectedLookup;
+        }
+        fn first(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, after: []const u8, limit: u32) !Page {
+            try testing.expectEqualStrings("", after);
+            try testing.expectEqual(@as(u32, 2), limit);
+            // Both hits were deleted before their values could be fetched.
+            return .{ .rows = &.{}, .exhausted = false, .indexed_rows = 2 };
+        }
+        fn indexed(ptr: *anyopaque, a: Allocator, _: []const u8, _: []const u8, offset: u32, _: u32) !Page {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try testing.expectEqual(@as(u32, 2), offset);
+            if (self.fallback) return .{ .rows = &.{}, .exhausted = true };
+            const rows = try a.alloc(Row, 1);
+            errdefer a.free(rows);
+            const key = try a.dupe(u8, "b");
+            errdefer a.free(key);
+            rows[0] = .{ .key = key, .value = try a.dupe(u8, "{\"org\":\"o\"}") };
+            return .{ .rows = rows, .exhausted = true, .indexed_rows = 1 };
+        }
+    };
+    var probe = Probe{};
+    const reader = Reader{ .ptr = &probe, .lookup_fn = Probe.lookup, .scan_fn = Probe.first, .query_fn = Probe.indexed };
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"}},"fields":["org"]}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(alloc, &config, "{}");
+    defer bindings.deinit();
+    var result = try resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 2 });
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("b", result.inputs[0].key);
+    try testing.expectError(error.ContextBudgetExceeded, resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 2, .scan_factor = 0, .scan_floor = 2 }));
+    probe.fallback = true;
+    try testing.expectError(error.ContextSourceUnstable, resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 2 }));
 }
 
 test "ordered context evicts oversized provisional winners and preserves tie order" {

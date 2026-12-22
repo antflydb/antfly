@@ -1231,7 +1231,8 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const intent = std.json.parseFromSliceLeaky(WireIntent, a, raw, .{}) catch {
+    const intent = std.json.parseFromSliceLeaky(WireIntent, a, raw, .{}) catch |err| {
+        if (err == error.OutOfMemory) return err;
         try plan.delete(key);
         return false;
     };
@@ -1796,13 +1797,13 @@ test "document-scoped kinds follow the escaped document key" {
 }
 
 /// Copy subscription and impact hints for documents in `[lower, upper)` from
-/// `source` into `plan` (for a split destination or restore target). Hints
+/// `source` into a plan or bounded transfer writer via `put`. Hints
 /// are a pure function of document-scoped state, so copying the subset of
 /// hints is equivalent to rebuilding them and never scans document rows.
-pub fn copyHintsForRange(alloc: Allocator, source: Reader, plan: *Plan, lower: []const u8, upper: []const u8) !usize {
+pub fn copyHintsForRange(alloc: Allocator, source: Reader, destination: anytype, lower: []const u8, upper: []const u8) !usize {
     const Copy = struct {
         alloc: Allocator,
-        plan: *Plan,
+        plan: @TypeOf(destination),
         lower: []const u8,
         upper: []const u8,
         copied: usize = 0,
@@ -1845,7 +1846,7 @@ pub fn copyHintsForRange(alloc: Allocator, source: Reader, plan: *Plan, lower: [
             return true;
         }
     };
-    var copy = Copy{ .alloc = alloc, .plan = plan, .lower = lower, .upper = upper };
+    var copy = Copy{ .alloc = alloc, .plan = destination, .lower = lower, .upper = upper };
     try source.scanPrefix(alloc, &globalRootPrefix(), .{ .ptr = &copy, .visit_fn = Copy.visit });
     return copy.copied;
 }
@@ -2524,8 +2525,20 @@ test "publish intents promote only for the recorded output and generation" {
     const capture = try planRegister(alloc, s.reader(), &plan, "doc", "summary", &.{t1}, @splat(1));
     try commit(&s, &plan);
     const inputs = [_]ManifestInput{.{ .source = "peers", .table_id = "t", .key = "p:1", .revision = @splat(3) }};
-    try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 5 });
+    try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .frontier = &@as([4096]u8, @splat('\n')), .published_at_ms = 5 });
+    const wire_len = plan.puts.values()[0].len;
     try commit(&s, &plan);
+    // A small deletion may fit after a larger parse allocation failed.
+    // Never confuse a valid intent with malformed input on that path.
+    {
+        const memory = try alloc.alloc(u8, wire_len + 2048);
+        defer alloc.free(memory);
+        var fixed = std.heap.FixedBufferAllocator.init(memory);
+        var pending = Plan.init(fixed.allocator());
+        defer pending.deinit();
+        try testing.expectError(error.OutOfMemory, planPromoteIntent(fixed.allocator(), s.reader(), &pending, "doc", "summary", @splat(0xaa)));
+        try testing.expect(pending.isEmpty());
+    }
     // Another output (or none) leaves the intent pending.
     try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb)));
     try testing.expectEqual(@as(usize, 1), s.countPrefix(&familyPrefix(intent_family)));

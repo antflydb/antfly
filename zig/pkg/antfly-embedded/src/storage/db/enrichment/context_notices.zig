@@ -92,8 +92,14 @@ pub const SourceSpecs = struct {
     table_id: []const u8 = "",
     /// Generated artifacts read by any spec (sorted, unique).
     artifact_names: []const []const u8 = &.{},
+    /// Captured together with the declarations. Looking up the live
+    /// enrichment catalog during storage reads would race index DDL.
+    artifact_kinds: []const ArtifactKind = &.{},
+    artifact_fields: []const []const u8 = &.{},
     /// Some graph spec traverses field-derived or generated edges.
     generated_edges: bool = false,
+
+    pub const ArtifactKind = enum { asset, embedding, chunk, missing };
 
     pub fn deinit(self: *SourceSpecs) void {
         for (self.configs) |*c| c.deinit();
@@ -440,6 +446,12 @@ pub const StageResult = struct {
     next_ordinal: u32 = 0,
 };
 
+const DocumentProjection = struct {
+    fn project(_: DocumentProjection, a: Allocator, _: store.Reader, specs: *const SourceSpecs, change: RowChange, _: ?[]const u8) !?std.json.Value {
+        return ctx.readShadowRow(a, change.next orelse return null, specs.union_fields);
+    }
+};
+
 /// Shadow value: fields digest (32 bytes) followed by the canonical
 /// projection JSON of the union fields.
 fn encodeShadowAlloc(alloc: Allocator, digest: Digest, projection: []const u8) ![]u8 {
@@ -459,12 +471,29 @@ pub fn planStageNotices(
     changes: []const RowChange,
     shadows_complete: bool,
 ) !StageResult {
+    return planStageRows(alloc, reader, plan, specs, own_table_id, sequence, first_ordinal, changes, shadows_complete, DocumentProjection{});
+}
+
+/// Project directly in the reusable per-row arena. The DB projector can
+/// overlay generated inputs or recover an uncovered row from storage.
+pub fn planStageRows(
+    alloc: Allocator,
+    reader: store.Reader,
+    plan: *store.Plan,
+    specs: *const SourceSpecs,
+    own_table_id: []const u8,
+    sequence: u64,
+    first_ordinal: u32,
+    changes: []const RowChange,
+    shadows_complete: bool,
+    projector: anytype,
+) !StageResult {
     var result = StageResult{ .next_ordinal = first_ordinal };
     if (specs.isEmpty()) return result;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     for (changes) |change| {
-        _ = arena.reset(.retain_capacity);
+        _ = arena.reset(.{ .retain_with_limit = 256 * 1024 });
         const a = arena.allocator();
         const skey = try shadowKeyAlloc(a, change.key);
         const previous_raw: ?[]const u8 = switch (plan.pending(skey)) {
@@ -472,11 +501,21 @@ pub fn planStageNotices(
             .deleted => null,
             .untouched => try reader.get(a, skey),
         };
-        const next = if (change.next) |raw| try ctx.readShadowRow(a, raw, specs.union_fields) else null;
+        // Never reject an unrelated primary mutation because a generated
+        // input cannot fit a context. Record an unknown shadow, so returning
+        // under budget also invalidates every possibly affected subscriber.
+        var oversized = false;
+        const next = projector.project(a, reader, specs, change, previous_raw) catch |err| blk: {
+            if (err != error.ContextBudgetExceeded) return err;
+            oversized = true;
+            break :blk null;
+        };
         const next_projection = if (next) |row| try ctx.canonicalValueAlloc(a, row) else null;
         var previous: ?std.json.Value = null;
         var previous_unknown = false;
-        if (previous_raw) |raw| {
+        if (oversized) {
+            previous_unknown = true;
+        } else if (previous_raw) |raw| {
             if (raw.len >= 32 and std.mem.eql(u8, raw[0..32], &specs.fields_digest)) {
                 // Unchanged consumed fields need no old tree or notices.
                 if (next_projection) |projection| if (std.mem.eql(u8, raw[32..], projection)) continue;
@@ -495,10 +534,11 @@ pub fn planStageNotices(
             const prev_row: []const u8 = if (!residual) "" else if (previous_unknown) "?" else if (previous) |row| try ctx.projectTreeAlloc(a, row, binding.source.relevant_fields) else "";
             const next_row: []const u8 = if (!residual) "" else if (next) |row| try ctx.projectTreeAlloc(a, row, binding.source.relevant_fields) else "";
             if (previous_unknown) {
+                const removed = next == null and !oversized;
                 const change_kind: ctx.ChangeKind = if (binding.source.kind == .document)
-                    (if (next == null) .document_deleted else .document_changed)
+                    (if (removed) .document_deleted else .document_changed)
                 else
-                    (if (next == null) .member_removed else .member_changed);
+                    (if (removed) .member_removed else .member_changed);
                 if (binding.source.kind == .document or binding.source.kind == .graph) {
                     // Document subscriptions are keyed by the row key, so the
                     // exact tuple is known even without a shadow.
@@ -533,6 +573,8 @@ pub fn planStageNotices(
                 errdefer alloc.free(owned_key);
                 try plan.putOwned(owned_key, shadow);
             }
+        } else if (oversized) {
+            try plan.put(skey, "");
         } else {
             try plan.delete(skey);
         }
@@ -648,18 +690,27 @@ pub const BackfillResult = struct {
 /// the caller's. Writes nothing for rows whose shadow already covers the
 /// current fields.
 pub fn planBackfillShadows(alloc: Allocator, reader: store.Reader, plan: *store.Plan, specs: *const SourceSpecs, rows: []const RowChange) !usize {
+    return planBackfillRows(alloc, reader, plan, specs, rows, DocumentProjection{});
+}
+
+pub fn planBackfillRows(alloc: Allocator, reader: store.Reader, plan: *store.Plan, specs: *const SourceSpecs, rows: []const RowChange, projector: anytype) !usize {
     var written: usize = 0;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     for (rows) |row| {
-        _ = arena.reset(.retain_capacity);
+        _ = arena.reset(.{ .retain_with_limit = 256 * 1024 });
         const a = arena.allocator();
-        const raw = row.next orelse continue;
+        if (row.next == null) continue;
         const skey = try shadowKeyAlloc(a, row.key);
         if (try reader.get(a, skey)) |existing| {
             if (existing.len >= 32 and std.mem.eql(u8, existing[0..32], &specs.fields_digest)) continue;
         }
-        const parsed = try ctx.readShadowRow(a, raw, specs.union_fields) orelse continue;
+        const parsed = (projector.project(a, reader, specs, row, null) catch |err| {
+            if (err != error.ContextBudgetExceeded) return err;
+            try plan.put(skey, "");
+            written += 1;
+            continue;
+        }) orelse continue;
         const projection = try ctx.canonicalValueAlloc(a, parsed);
         {
             const shadow = try encodeShadowAlloc(alloc, specs.fields_digest, projection);
@@ -1014,6 +1065,41 @@ test "context shadows never turn allocation failure into a deletion or skipped b
     try check(alloc, Case.stageSame, .{ source.reader(), &specs });
     try check(alloc, Case.backfill, .{ source.reader(), &specs });
     try check(alloc, Case.outbox, .{source.reader()});
+}
+
+test "oversized generated inputs invalidate conservatively without blocking primary writes or backfill" {
+    const alloc = testing.allocator;
+    var specs = try buildSourceSpecs(alloc, "tp", &.{.{ .dependent_table_id = "td", .artifact = "summary", .stored_json = policies_config }});
+    defer specs.deinit();
+    var source = store.MemoryStore{ .alloc = alloc };
+    defer source.deinit();
+    var plan = store.Plan.init(alloc);
+    defer plan.deinit();
+    const Large = struct {
+        fn project(_: @This(), _: Allocator, _: store.Reader, _: *const SourceSpecs, _: RowChange, _: ?[]const u8) anyerror!?std.json.Value {
+            return error.ContextBudgetExceeded;
+        }
+    };
+    const rows = &[_]RowChange{.{ .key = "k", .next = "{}" }};
+    const staged = try planStageRows(alloc, source.reader(), &plan, &specs, "tp", 1, 0, rows, true, Large{});
+    try testing.expectEqual(@as(usize, 1), staged.notices);
+    try source.apply(&plan);
+    const outbox = try readOutboxAlloc(alloc, source.reader(), 1);
+    defer freeOutbox(alloc, outbox);
+    var notice = try decodeNoticeAlloc(alloc, outbox[0].value);
+    defer notice.deinit();
+    try testing.expect(notice.notice.all);
+    try testing.expectEqual(ctx.ChangeKind.member_changed, notice.notice.change);
+    const skey = try shadowKeyAlloc(alloc, "k");
+    defer alloc.free(skey);
+    const marker = (try source.reader().get(alloc, skey)) orelse return error.MissingShadow;
+    defer alloc.free(marker);
+    try testing.expect(marker.len < 32);
+    // This cannot be mistaken for an absent previous member, even after
+    // backfill marks the rest of the table complete.
+    try testing.expectEqual(@as(usize, 1), try planBackfillRows(alloc, source.reader(), &plan, &specs, rows, Large{}));
+    try source.apply(&plan);
+    try testing.expectEqual(@as(usize, 1), try stageOne(alloc, &source, &specs, "tp", 2, "k", "{}"));
 }
 
 test "source specs select only sources targeting this table" {

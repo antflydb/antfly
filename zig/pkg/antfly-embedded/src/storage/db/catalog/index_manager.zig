@@ -1749,6 +1749,10 @@ pub const IndexManager = struct {
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
+    // Catalog and host updates publish independently. Post-commit workers
+    // must not walk either collection after dropping apply.
+    cached_own_context: std.atomic.Value(ContextInputs) = .init(.none),
+    cached_inbound_context: std.atomic.Value(ContextInputs) = .init(.none),
     status_only_index_configs: []types.IndexConfig,
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
     // Their configs are quarantined into status_only_index_configs so the
@@ -17008,6 +17012,13 @@ pub const IndexManager = struct {
             if (entry.seed_json.len > 0) break true;
         } else false;
         self.cached_has_seed_mappings.store(mapped, .release);
+        var context: ContextInputs = .none;
+        for (self.enrichments.items) |entry| {
+            if (entry.kind != .asset or entry.context_sources_json.len == 0) continue;
+            context = ContextInputs.fromDeclaration(entry.context_sources_json);
+            if (context == .generated) break;
+        }
+        self.cached_own_context.store(context, .release);
         self.cached_has_generated_enrichment_targets.store(value, .release);
     }
 
@@ -17037,9 +17048,21 @@ pub const IndexManager = struct {
         }
     };
 
-    /// Replace the host context-dependency topology. Callers hold the apply
-    /// lock so commits observe one consistent topology.
-    pub fn setContextDependencyHost(self: *IndexManager, table_id: []const u8, inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig) !void {
+    pub const ContextHost = struct {
+        arena: *std.heap.ArenaAllocator,
+        table_id: []const u8,
+        inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig,
+
+        pub fn deinit(self: ContextHost) void {
+            const alloc = self.arena.child_allocator;
+            self.arena.deinit();
+            alloc.destroy(self.arena);
+        }
+    };
+
+    /// Allocate everything before committing the replacement. Inputs may
+    /// borrow from the currently installed topology.
+    pub fn prepareContextHost(self: *IndexManager, table_id: []const u8, inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig) !ContextHost {
         const arena = try self.alloc.create(std.heap.ArenaAllocator);
         arena.* = std.heap.ArenaAllocator.init(self.alloc);
         errdefer {
@@ -17053,14 +17076,25 @@ pub const IndexManager = struct {
             .artifact = try a.dupe(u8, d.artifact),
             .stored_json = try a.dupe(u8, d.stored_json),
         };
-        const owned_table_id = try a.dupe(u8, table_id);
+        return .{ .arena = arena, .table_id = try a.dupe(u8, table_id), .inbound = copy };
+    }
+
+    /// Ownership transfers under exclusive DB apply. There are no fallible
+    /// steps between publishing the durable and in-memory topologies.
+    pub fn installContextHost(self: *IndexManager, host: ContextHost) void {
         if (self.context_host_arena) |old| {
             old.deinit();
             self.alloc.destroy(old);
         }
-        self.context_host_arena = arena;
-        self.context_table_id = owned_table_id;
-        self.context_inbound = copy;
+        self.context_host_arena = host.arena;
+        self.context_table_id = host.table_id;
+        self.context_inbound = host.inbound;
+        var context: ContextInputs = .none;
+        for (host.inbound) |entry| {
+            context = ContextInputs.fromDeclaration(entry.stored_json);
+            if (context == .generated) break;
+        }
+        self.cached_inbound_context.store(context, .release);
     }
 
     pub fn lockContextDependencies(self: *IndexManager) void {
@@ -17089,7 +17123,7 @@ pub const IndexManager = struct {
     /// Whether writes to this table can affect any context dependency (own
     /// enrichments or registered foreign dependents). Cheap: no allocation.
     pub fn hasContextDependents(self: *const IndexManager) bool {
-        return self.context_inbound.len != 0 or self.hasAssetContextSources();
+        return self.cached_inbound_context.load(.acquire) != .none or self.hasAssetContextSources();
     }
 
     /// Own and inbound declarations, for building source-side specs.
@@ -17188,28 +17222,24 @@ pub const IndexManager = struct {
         return false;
     }
 
-    /// Cheap gate for generated-record staging: does any declaration (own or
-    /// inbound) read generated artifacts or generated graph edges?
+    const ContextInputs = enum(u8) {
+        none,
+        primary,
+        generated,
+
+        fn fromDeclaration(stored_json: []const u8) ContextInputs {
+            if (std.mem.indexOf(u8, stored_json, "_artifacts.") != null or
+                std.mem.indexOf(u8, stored_json, "\"include_generated\":true") != null) return .generated;
+            return .primary;
+        }
+    };
+
     pub fn contextReadsGenerated(self: *const IndexManager) bool {
-        for (self.enrichments.items) |entry| {
-            if (std.mem.indexOf(u8, entry.context_sources_json, "_artifacts.") != null or
-                std.mem.indexOf(u8, entry.context_sources_json, "\"include_generated\":true") != null) return true;
-        }
-        for (self.context_inbound) |d| {
-            if (std.mem.indexOf(u8, d.stored_json, "_artifacts.") != null or
-                std.mem.indexOf(u8, d.stored_json, "\"include_generated\":true") != null) return true;
-        }
-        return false;
+        return self.cached_own_context.load(.acquire) == .generated or self.cached_inbound_context.load(.acquire) == .generated;
     }
 
-    /// Whether any admitted asset enrichment declares context sources. The
-    /// commit path consults this before computing dependency notices so tables
-    /// without dependents pay nothing.
     pub fn hasAssetContextSources(self: *const IndexManager) bool {
-        for (self.enrichments.items) |entry| {
-            if (entry.kind == .asset and entry.context_sources_json.len != 0) return true;
-        }
-        return false;
+        return self.cached_own_context.load(.acquire) != .none;
     }
 
     pub fn hasAssetNeighborContext(self: *const IndexManager) bool {
