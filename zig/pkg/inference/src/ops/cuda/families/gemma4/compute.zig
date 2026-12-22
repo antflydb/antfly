@@ -1338,6 +1338,7 @@ pub fn loadA4bResidentFromHostStore(
         break :rows std.fmt.parseInt(usize, value, 10) catch return error.InvalidRoutedPlaneScope;
     } else 0;
     var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows };
+    self.kernels.routed_tile_min_rows = kernels_mod.routedTileMinRows();
     var runtime_live = true;
     errdefer if (runtime_live) runtime.deinit(self);
     runtime.workspace = try allocRetainedDeviceBuffer(self, workspace_bytes);

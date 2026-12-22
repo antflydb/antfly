@@ -1060,6 +1060,19 @@ fn configuredGqaPrefillProfile() driver_mod.Error!GqaPrefillProfileConfig {
     return config;
 }
 
+/// Default of `KernelModule.routed_tile_min_rows` for a resident-expert
+/// runtime. The grouped tiles give the row kernels' sums at every packet
+/// size. They pay from about 64 rows: a 202-token prompt on the GB10 went
+/// from 212 to 152 ms, while a 35-row packet was 15% slower on the tiles
+/// because each expert's routes are padded to whole tiles.
+/// `ANTFLY_INFERENCE_CUDA_ROUTED_TILE_MIN_ROWS=256` restores full packets
+/// only.
+pub const routed_tile_default_min_rows: usize = 64;
+
+pub fn routedTileMinRows() usize {
+    return @max(@as(usize, 2), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_ROUTED_TILE_MIN_ROWS") orelse routed_tile_default_min_rows);
+}
+
 /// Keys above which an admitted single-KV-head prefill leaves the 16-row MMA
 /// tiles for the wide flash kernel. At head dimension 512 the MMA tiles cost
 /// about 25 times the flash kernel at 3,500 keys; a short prompt keeps the
@@ -2991,6 +3004,10 @@ pub const KernelModule = struct {
     /// kernel. The model adapter that admits the flash kernel sets it
     /// (`singleKvFlashMinKeys`).
     single_kv_flash_min_keys: usize = 8192,
+    /// Rows from which routed Q4_0 x q8_1 expert projections group their
+    /// routes for the 16x8 MMA tiles; fewer rows keep the per-route row
+    /// kernels. The resident-expert runtime sets it (`routedTileMinRows`).
+    routed_tile_min_rows: usize = 256,
     q16_flash_prefill: Q16FlashPrefill = .off,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
@@ -8346,7 +8363,7 @@ pub const KernelModule = struct {
     /// Pack routes for both projections inside the eventual combined F32 output.
     /// The combine kernel overwrites that storage after both consumers finish.
     pub fn prepareRoutedQ4Q8Tiles(self: *KernelModule, ctx: *context_mod.CudaContext, ids: buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, rows: usize, experts: usize, top_k: usize, width: usize, intermediate: usize) driver_mod.Error!RoutedQ4Q8Rows {
-        if (!cuda_artifact.is_fatbin or ctx.info.compute_major != 12 or ctx.info.compute_minor != 1 or rows < 256 or experts != 128 or top_k != 8 or width != 2816 or intermediate != 704) return .{ .ids = ids };
+        if (!cuda_artifact.is_fatbin or ctx.info.compute_major != 12 or ctx.info.compute_minor != 1 or rows < self.routed_tile_min_rows or experts != 128 or top_k != 8 or width != 2816 or intermediate != 704) return .{ .ids = ids };
         const group_routes = self.group_routes_u32_tile4096_pad16 orelse return .{ .ids = ids };
         if (self.routed_gate_up_q4_0_q8_1_mma16x8_f32 == null or self.routed_down_q4_0_q8_1_mma16x8_f32 == null) return .{ .ids = ids };
         const routes = try checkedTensorElements(rows, top_k);
