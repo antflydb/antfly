@@ -40,6 +40,47 @@ pub const Profile = struct {
         return (self.lookup(table) catch return false).tenant_keys;
     }
 
+    /// Borrow one immutable policy while planning a catalog cut. Prefix
+    /// ranges select by key. Whole-table owners (including those with
+    /// no reserved nodes) never inherit a different tenant's prefix.
+    pub const PlacementIndex = struct {
+        const Coverage = union(enum) { prefix, whole: []const u64 };
+        plan: placement_types.Plan = .{},
+        tables: std.AutoHashMapUnmanaged(u64, Coverage) = .empty,
+
+        pub fn init(a: Allocator, profile: ?Profile) !PlacementIndex {
+            const p = profile orelse return .{};
+            var index = PlacementIndex{ .plan = try placement_types.Plan.init(a, p.placement) };
+            errdefer index.deinit(a);
+            if (index.plan.reserved.count() == 0 and index.plan.spans.len == 0) return index;
+            if (p.placement.tenant_index_ranges) try index.tables.put(a, p.grants_table_id orelse return error.InvalidConfig, .prefix);
+            for (p.placement.staging_table_ids) |id| try index.tables.put(a, id, .prefix);
+            for (p.tables) |entry| {
+                if (entry.placementTenant()) |tenant| {
+                    try index.tables.put(a, entry.table_id, .{ .whole = p.placement.forTenant(tenant).node_ids });
+                } else if (entry.tenant_keys) try index.tables.put(a, entry.table_id, .prefix);
+            }
+            return index;
+        }
+
+        pub fn deinit(self: *PlacementIndex, a: Allocator) void {
+            self.tables.deinit(a);
+            self.plan.deinit(a);
+        }
+
+        pub fn usesTenantSpans(self: *const PlacementIndex, id: u64) bool {
+            const coverage = self.tables.get(id) orelse return false;
+            return coverage == .prefix;
+        }
+
+        pub fn pool(self: *const PlacementIndex, id: u64, from: []const u8, to: []const u8) []const u64 {
+            return switch (self.tables.get(id) orelse return &.{}) {
+                .whole => |nodes| nodes,
+                .prefix => self.plan.pool(from, to),
+            };
+        }
+    };
+
     placement: placement_types.Policy = .{},
     max_concurrent_requests: u16 = 8,
     /// Per-request admission, independent of grants and table capabilities.
@@ -195,6 +236,13 @@ pub const Profile = struct {
         /// Only the fixed, grant-bound retrieval projection can read this
         /// relation. Ordinary SQL must never expose another audience's rows.
         audience_scoped: bool = false,
+
+        /// Whole relations and physical partitions reserve every range,
+        /// including auxiliary keys outside any tenant document prefix.
+        pub fn placementTenant(self: Table) ?[]const u8 {
+            if (self.partition) |part| return part.tenant_id;
+            return self.exclusive_tenant;
+        }
 
         pub fn requireServing(self: Table, generation: ?u64, epoch: ?u64) !void {
             if (self.follow_policy) {
@@ -599,6 +647,40 @@ test "automatic splits prefer whole tenant boundaries and preserve hot-tenant pr
     for ([_][]const u8{ "t//a", "t/!!/a", "t/YQ", "t/YQ/", "t/AA/d", "legacy" }) |bad| try std.testing.expectEqualStrings(bad, profile.splitKey(17, "", bad));
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = profile.tables, .grants_table_id = 17 }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 17, .audience_scoped = true, .policy_generation = 2, .catalog_epoch = 10 }} }).validate());
+}
+
+test "placement index distinguishes whole tables from staging, grants and shared keys" {
+    const a = std.testing.allocator;
+    const nodes = [_]u64{ 2, 3, 4 };
+    const profile: Profile = .{
+        .tables = &.{
+            .{ .table_id = 9, .tenant_keys = true, .exclusive_tenant = "b" },
+            .{ .table_id = 6, .tenant_keys = true },
+            .{ .table_id = 7, .exclusive_tenant = "a" },
+            .{ .table_id = 8, .partition = .{ .tenant_id = "a", .name = "dedicated", .mode = .dedicated } },
+        },
+        .grants_table_id = 10,
+        .placement = .{
+            .tenant_index_ranges = true,
+            .staging_table_ids = &.{5},
+            .overrides = &.{.{ .tenant_id = "a", .consensus_groups = .dedicated, .node_ids = &nodes }},
+        },
+    };
+    var index = try Profile.PlacementIndex.init(a, profile);
+    defer index.deinit(a);
+    for ([_]u64{ 5, 6, 10 }) |id| {
+        try std.testing.expect(index.usesTenantSpans(id));
+        try std.testing.expectEqualSlices(u64, &nodes, index.pool(id, "t/YQ/", "t/YQ0"));
+        try std.testing.expectEqual(0, index.pool(id, "", "").len);
+    }
+    for ([_]u64{ 7, 8 }) |id| {
+        try std.testing.expect(!index.usesTenantSpans(id));
+        try std.testing.expectEqualSlices(u64, &nodes, index.pool(id, "", ""));
+    }
+    for ([_]u64{ 9, 11 }) |id| {
+        try std.testing.expect(!index.usesTenantSpans(id));
+        try std.testing.expectEqual(0, index.pool(id, "t/YQ/", "t/YQ0").len);
+    }
 }
 
 test "cluster quota requires a private ledger and bounded leases" {

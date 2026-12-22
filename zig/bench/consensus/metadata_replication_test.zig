@@ -1114,6 +1114,39 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const observation = for (probes.targets) |probe| {
         if (probe.observed.store_id == roots[2].store_id) break probe.observed;
     } else return error.MissingProbeTarget;
+    // An unbounded exclusive relation follows the same physical pool
+    // through automatic repair, operator lookup and direct reservation.
+    // Keep the old voters alive while a fresh in-pool root takes over.
+    mounted.tenant_profile = .{
+        .grants_table_id = table_id + 1,
+        .tables = &.{.{ .table_id = table_id, .exclusive_tenant = "a", .policy_generation = 1, .catalog_epoch = 1 }},
+        .placement = .{
+            .staging_table_ids = &.{table_id + 2},
+            .tenant_index_ranges = true,
+            .overrides = &.{.{
+                .tenant_id = "a",
+                .node_ids = &.{ roots[0].node_id, roots[1].node_id, roots[4].node_id },
+                .consensus_groups = .dedicated,
+            }},
+        },
+    };
+    try mounted.tenant_profile.?.validate();
+    var query: metadata.quepaxa_successor.RepairQuery = .{};
+    try query.attach(tmp, mounted.tenant_profile.?);
+    try std.testing.expectEqual(1, query.dedicated.len);
+    try std.testing.expectEqual(table_id, query.dedicated[0].table_id);
+    try std.testing.expectEqual(2, query.keyed_tables.len);
+    for ([_]u64{ table_id + 1, table_id + 2 }) |id|
+        try std.testing.expect(std.mem.indexOfScalar(u64, query.keyed_tables, id) != null);
+    const exclusive = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, query), .{});
+    const goal = exclusive.plan orelse return error.MissingSuccessorPlan;
+    try std.testing.expectEqual(roots[4].node_id, goal.successor[2].node_id);
+    const manual = try metadata.QuePaxaSuccessorPlan.decode(tmp, try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, lookup));
+    defer manual.deinit();
+    try std.testing.expectEqual(try goal.digest(), try manual.value.digest());
+    try std.testing.expectError(error.InvalidSuccessorPlan, mounted.reserveSuccessor(plan));
+    try std.testing.expect((try mounted.readSuccessorPlan(a, shard, 1)) == null);
+    mounted.tenant_profile = null;
     const suspected = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{ .failures = &.{observation} }), .{});
     const migrate = try std.json.parseFromSliceLeaky(PlanPage, tmp, try store.quepaxaRepairCandidatePageJson(tmp, group, .{
         .pools = &.{.{ .tenant_id = "a", .node_ids = &.{roots[2].node_id} }},

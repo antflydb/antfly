@@ -119,7 +119,7 @@ pub const PlacementPlanner = struct {
         self: *const PlacementPlanner,
         manager: *table_manager.TableManager,
         all_nodes: []const u64,
-        current_intents: []const raft_reconciler.PlacementIntent,
+        inventory: []const raft_reconciler.PlacementIntent,
         candidate_domains: []const CandidateDomain,
         provisioning_ranges: []const table_manager.RangeRecord,
         protected_group_ids: []const u64,
@@ -128,41 +128,41 @@ pub const PlacementPlanner = struct {
     ) ![]raft_reconciler.PlacementIntent {
         if (all_nodes.len == 0) return error.MissingCandidateNodes;
 
-        var placements = try TenantProfile.placement_types.Plan.init(self.alloc, if (self.tenant_profile) |p| p.placement else .{});
+        var placements = try TenantProfile.PlacementIndex.init(self.alloc, self.tenant_profile);
         defer placements.deinit(self.alloc);
         var subset: std.ArrayList(u64) = .empty;
         defer subset.deinit(self.alloc);
-        const owned_tables = try manager.listTables(self.alloc);
-        var tables = std.ArrayListUnmanaged(table_manager.TableRecord).fromOwnedSlice(owned_tables);
-        defer {
-            for (tables.items) |table| table_manager.freeTable(self.alloc, table);
-            tables.deinit(self.alloc);
+        // The catalog is stable for this synchronous pass. Sort borrowed
+        // range pointers and keep only the private overlay in scratch space.
+        // Neither table schemas nor range keys escape in the output intents.
+        var extra_tables = std.AutoHashMapUnmanaged(u64, *const table_manager.TableRecord).empty;
+        defer extra_tables.deinit(self.alloc);
+        for (private_tables) |*table| {
+            if (manager.tables.contains(table.table_id)) continue;
+            const slot = try extra_tables.getOrPut(self.alloc, table.table_id);
+            if (!slot.found_existing) slot.value_ptr.* = table;
         }
-        for (private_tables) |table| {
-            if (findTable(tables.items, table.table_id) != null) continue;
-            try tables.ensureUnusedCapacity(self.alloc, 1);
-            tables.appendAssumeCapacity(try table_manager.cloneTable(self.alloc, table));
+        const Range = *const table_manager.RangeRecord;
+        var ranges: std.ArrayList(Range) = .empty;
+        defer ranges.deinit(self.alloc);
+        try ranges.ensureTotalCapacity(self.alloc, manager.ranges.count());
+        var it = manager.ranges.valueIterator();
+        while (it.next()) |range| ranges.appendAssumeCapacity(range);
+        var extra_groups = std.AutoHashMapUnmanaged(u64, void).empty;
+        defer extra_groups.deinit(self.alloc);
+        for ([_][]const table_manager.RangeRecord{ provisioning_ranges, private_ranges }) |extra| {
+            for (extra) |*range| {
+                if (manager.ranges.contains(range.group_id) or
+                    (try extra_groups.getOrPut(self.alloc, range.group_id)).found_existing) continue;
+                try ranges.append(self.alloc, range);
+            }
         }
-        const owned_ranges = try manager.listRanges(self.alloc);
-        var ranges = std.ArrayListUnmanaged(table_manager.RangeRecord).fromOwnedSlice(owned_ranges);
-        defer {
-            for (ranges.items) |range| table_manager.freeRange(self.alloc, range);
-            ranges.deinit(self.alloc);
-        }
-        for (provisioning_ranges) |range| {
-            if (containsRangeGroup(ranges.items, range.group_id)) continue;
-            try ranges.ensureUnusedCapacity(self.alloc, 1);
-            ranges.appendAssumeCapacity(try table_manager.cloneRange(self.alloc, range));
-        }
-        for (private_ranges) |range| {
-            if (containsRangeGroup(ranges.items, range.group_id)) continue;
-            try ranges.ensureUnusedCapacity(self.alloc, 1);
-            ranges.appendAssumeCapacity(try table_manager.cloneRange(self.alloc, range));
-        }
-        std.mem.sort(table_manager.RangeRecord, ranges.items, current_intents, struct {
-            fn lessThan(current: []const raft_reconciler.PlacementIntent, a: table_manager.RangeRecord, b: table_manager.RangeRecord) bool {
-                const a_has_current = findCurrentIntent(current, a.group_id, null) != null;
-                const b_has_current = findCurrentIntent(current, b.group_id, null) != null;
+        var groups = try IntentGroups.init(self.alloc, inventory);
+        defer groups.deinit(self.alloc);
+        std.mem.sort(Range, ranges.items, &groups, struct {
+            fn lessThan(current: *const IntentGroups, a: Range, b: Range) bool {
+                const a_has_current = current.spans.contains(a.group_id);
+                const b_has_current = current.spans.contains(b.group_id);
                 if (a_has_current != b_has_current) return a_has_current;
                 return a.group_id < b.group_id;
             }
@@ -180,28 +180,26 @@ pub const PlacementPlanner = struct {
         defer pair_by_nodes.deinit(self.alloc);
         var placement_load_by_node = std.AutoHashMapUnmanaged(u64, usize).empty;
         defer placement_load_by_node.deinit(self.alloc);
-        try seedCurrentPlacementLoads(self.alloc, &placement_load_by_node, current_intents);
+        try seedCurrentPlacementLoads(self.alloc, &placement_load_by_node, inventory);
         const force_reallocate = forcedReallocationRequested(candidate_domains);
 
         for (ranges.items) |range| {
-            const table = findTable(tables.items, range.table_id) orelse return error.UnknownTable;
+            const table: *const table_manager.TableRecord = if (manager.tables.getPtr(range.table_id)) |current|
+                current
+            else
+                extra_tables.get(range.table_id) orelse return error.UnknownTable;
             // Native-local owners are pinned by the enrolled Boot/descriptor,
             // not members of a DataRaft replica set. A heartbeat or generic
             // balancing policy must never relocate a volatile generation.
             if (table.sql_persistence != null) continue;
 
+            const current_intents = groups.get(range.group_id);
             var candidate_node_ids = all_nodes;
-            if (placements.reserved.count() != 0) {
-                const profile = self.tenant_profile.?;
-                const entry = profile.lookup(range.table_id) catch null;
-                const pool = if (entry != null and entry.?.exclusive_tenant != null)
-                    profile.placement.forTenant(entry.?.exclusive_tenant.?).node_ids
-                else if (entry != null and entry.?.partition != null)
-                    profile.placement.forTenant(entry.?.partition.?.tenant_id).node_ids
-                else if (profile.tenantKeys(range.table_id)) placements.pool(range.start_key, range.end_key orelse "") else &.{};
+            if (placements.plan.reserved.count() != 0) {
+                const pool = placements.pool(range.table_id, range.start_key, range.end_key orelse "");
                 subset.clearRetainingCapacity();
                 for (all_nodes) |node| {
-                    if (placements.allows(pool, node)) try subset.append(self.alloc, node);
+                    if (placements.plan.allows(pool, node)) try subset.append(self.alloc, node);
                 }
                 // Do not reduce replication to satisfy a pool preference or
                 // retarget a partially applied voter change. Keep the last
@@ -220,7 +218,7 @@ pub const PlacementPlanner = struct {
                             candidateSelectable(candidate_domains, node, table.placement_role)) try subset.append(self.alloc, node);
                     }
                 }
-                const freeze = protected and !repairing and findCurrentIntent(current_intents, range.group_id, null) != null;
+                const freeze = protected and !repairing and current_intents.len != 0;
                 if (freeze or countEligibleCandidates(subset.items, candidate_domains, table.placement_role) < table.desired_replica_count) {
                     for (current_intents) |intent| {
                         if (intent.record.group_id != range.group_id) continue;
@@ -245,7 +243,7 @@ pub const PlacementPlanner = struct {
             }
             const replica_count = @min(@as(usize, table.desired_replica_count), countEligibleCandidates(candidate_node_ids, candidate_domains, table.placement_role));
             if (replica_count == 0) continue;
-            const has_current_group = findCurrentIntent(current_intents, range.group_id, null) != null;
+            const has_current_group = current_intents.len != 0;
 
             var selected = std.ArrayListUnmanaged(u64).empty;
             defer selected.deinit(self.alloc);
@@ -414,12 +412,57 @@ pub const PlacementPlanner = struct {
     }
 };
 
-fn containsRangeGroup(ranges: []const table_manager.RangeRecord, group_id: u64) bool {
-    for (ranges) |range| {
-        if (range.group_id == group_id) return true;
+// Pool planning examines the current voters several times per range.
+// Index once, including for the range sort. Borrow grouped snapshots
+// directly and preserve input order within interleaved groups.
+const IntentGroups = struct {
+    const Intent = raft_reconciler.PlacementIntent;
+    const Span = struct { start: usize, len: usize = 0 };
+    spans: std.AutoHashMapUnmanaged(u64, Span) = .empty,
+    source: []const Intent,
+    owned: ?[]Intent = null,
+
+    fn init(a: std.mem.Allocator, source: []const Intent) !IntentGroups {
+        var groups = IntentGroups{ .source = source };
+        errdefer groups.deinit(a);
+        var grouped = true;
+        for (source, 0..) |intent, i| {
+            const entry = try groups.spans.getOrPut(a, intent.record.group_id);
+            if (!entry.found_existing) entry.value_ptr.* = .{ .start = i };
+            const span = entry.value_ptr;
+            if (span.start + span.len != i) grouped = false;
+            span.len += 1;
+        }
+        if (grouped) return groups;
+
+        const ordered = try a.alloc(Intent, source.len);
+        var offset: usize = 0;
+        var it = groups.spans.valueIterator();
+        while (it.next()) |span| {
+            span.start = offset;
+            offset += span.len;
+            span.len = 0;
+        }
+        for (source) |intent| {
+            const span = groups.spans.getPtr(intent.record.group_id).?;
+            ordered[span.start + span.len] = intent;
+            span.len += 1;
+        }
+        groups.owned = ordered;
+        groups.source = ordered;
+        return groups;
     }
-    return false;
-}
+
+    fn get(self: *const IntentGroups, group: u64) []const Intent {
+        const span = self.spans.get(group) orelse return &.{};
+        return self.source[span.start..][0..span.len];
+    }
+
+    fn deinit(self: *IntentGroups, a: std.mem.Allocator) void {
+        if (self.owned) |items| a.free(items);
+        self.spans.deinit(a);
+    }
+};
 
 pub const CandidateDomain = struct {
     node_id: u64,
@@ -435,13 +478,6 @@ pub const CandidateDomain = struct {
     retain_current: bool = true,
     force_reallocate: bool = false,
 };
-
-fn findTable(records: []const table_manager.TableRecord, table_id: u64) ?table_manager.TableRecord {
-    for (records) |record| {
-        if (record.table_id == table_id) return record;
-    }
-    return null;
-}
 
 fn chooseStoreIdForNode(
     current_intents: []const raft_reconciler.PlacementIntent,
@@ -1730,6 +1766,71 @@ test "membership repair detects under and over replication" {
     try std.testing.expect(!groupNeedsMembershipRepair(&current, 15501, 2, &.{ 101, 102, 103 }, &candidates, "data"));
     try std.testing.expect(groupNeedsMembershipRepair(&current, 15501, 3, &.{ 101, 102, 103 }, &candidates, "data"));
     try std.testing.expect(groupNeedsMembershipRepair(&current, 15501, 1, &.{ 101, 102, 103 }, &candidates, "data"));
+}
+
+test "placement planner indexes interleaved voter sets without reordering a group" {
+    const a = std.testing.allocator;
+    const count = 4096;
+    const records = try a.alloc(raft_reconciler.PlacementIntent, count * 3);
+    defer a.free(records);
+    for (records, 0..) |*item, i| {
+        const n = i / count + 1;
+        item.* = .{ .record = .{ .group_id = i % count + 1, .replica_id = n, .local_node_id = n, .bootstrap_mode = .persisted } };
+    }
+    var grouped = try IntentGroups.init(a, records);
+    defer grouped.deinit(a);
+    try std.testing.expectEqual(0, grouped.get(count + 1).len);
+    for (1..count + 1) |g| {
+        const voters = grouped.get(g);
+        try std.testing.expectEqual(3, voters.len);
+        for (voters, 1..) |voter, n| {
+            try std.testing.expectEqual(g, voter.record.group_id);
+            try std.testing.expectEqual(n, voter.record.replica_id);
+        }
+    }
+    var borrowed = try IntentGroups.init(a, grouped.source);
+    defer borrowed.deinit(a);
+    try std.testing.expect(borrowed.owned == null);
+    try std.testing.expect(borrowed.get(count).ptr == grouped.get(count).ptr);
+}
+
+test "placement planner borrows the catalog and resolves overlapping private owners once" {
+    // Schema payloads are unrelated to voter selection. Even one large
+    // descriptor must not consume the planner's whole scratch budget.
+    const schema = try std.testing.allocator.alloc(u8, 128 << 10);
+    defer std.testing.allocator.free(schema);
+    @memset(schema, ' ');
+    @memcpy(schema[0..2], "{}");
+    var scratch: [32 << 10]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = fixed.allocator();
+    var planner = PlacementPlanner.init(a);
+    planner.tenant_profile = .{
+        .tables = &.{.{ .table_id = 7, .tenant_keys = true, .policy_generation = 2, .catalog_epoch = 10 }},
+        .placement = .{ .overrides = &.{.{ .tenant_id = "a", .consensus_groups = .dedicated, .node_ids = &.{ 3, 4 } }} },
+    };
+    const intents = blk: {
+        var manager = table_manager.TableManager.init(std.testing.allocator);
+        defer manager.deinit();
+        try manager.upsertTable(.{ .table_id = 7, .name = "docs", .desired_replica_count = 2, .schema_json = schema });
+        try manager.upsertRange(.{ .group_id = 701, .table_id = 7, .start_key = "t/YQ/", .end_key = "t/YQ0" });
+        const auxiliary = [_]table_manager.TableRecord{
+            .{ .table_id = 7, .name = "old", .desired_replica_count = 1 },
+            .{ .table_id = 8, .name = "private", .desired_replica_count = 1, .schema_json = schema },
+            .{ .table_id = 8, .name = "duplicate", .desired_replica_count = 2 },
+        };
+        const extra = [_]table_manager.RangeRecord{
+            .{ .group_id = 701, .table_id = 8, .start_key = "" },
+            .{ .group_id = 801, .table_id = 8, .start_key = "" },
+        };
+        break :blk try planner.planAllIntentsWithPrivate(&manager, &.{ 1, 2, 3, 4 }, &.{}, &.{}, &extra, &.{}, &auxiliary, &extra);
+    };
+    defer planner.freeIntents(a, intents);
+    try std.testing.expectEqual(3, intents.len);
+    for (intents, 0..) |intent, i| {
+        try std.testing.expectEqual(@as(u64, if (i < 2) 701 else 801), intent.record.group_id);
+        for (intent.peer_node_ids) |peer| try std.testing.expectEqual(i < 2, peer >= 3);
+    }
 }
 
 test "placement planner reserves tenant pools and never silently reduces replication" {

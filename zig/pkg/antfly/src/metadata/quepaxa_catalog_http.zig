@@ -832,7 +832,11 @@ fn AdapterFor(comptime Group: type) type {
                     if (!request.setting_admin) return error.Forbidden;
                     if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(shard)) return error.InvalidSuccessorPlan;
                     try read(self, request);
-                    return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard);
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    var query: @import("quepaxa_successor_plan.zig").RepairQuery = .{};
+                    if (self.tenant_profile) |profile| try query.attach(scratch.allocator(), profile);
+                    return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard, query);
                 },
                 .quepaxa_successor_plan => |query| {
                     if (!request.setting_admin) return error.Forbidden;

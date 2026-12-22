@@ -73,23 +73,26 @@ pub const RepairQuery = struct {
 
     pub fn attach(self: *RepairQuery, a: std.mem.Allocator, profile: @import("antfly_local_sources").common_config.TenantProfile) !void {
         var pools: std.ArrayList(Pool) = .empty;
-        var tables: std.ArrayList(u64) = .empty;
+        errdefer pools.deinit(a);
+        var indices: std.StringHashMapUnmanaged(usize) = .empty;
+        defer indices.deinit(a);
         for (profile.placement.overrides) |rule| {
-            if (rule.node_ids.len != 0) try pools.append(a, .{ .tenant_id = rule.tenant_id, .node_ids = rule.node_ids, .partition_only = rule.consensus_groups == .partition });
+            if (rule.node_ids.len == 0) continue;
+            try indices.put(a, rule.tenant_id, pools.items.len);
+            try pools.append(a, .{ .tenant_id = rule.tenant_id, .node_ids = rule.node_ids, .partition_only = rule.consensus_groups == .partition });
         }
         if (pools.items.len == 0) return;
+        var tables: std.ArrayList(u64) = .empty;
+        errdefer tables.deinit(a);
         var dedicated: std.ArrayList(Dedicated) = .empty;
+        errdefer dedicated.deinit(a);
         try tables.appendSlice(a, profile.placement.staging_table_ids);
-        for (profile.tables) |table| if (table.tenant_keys) {
-            if (table.partition) |p| {
-                for (pools.items, 0..) |pool, i| if (std.mem.eql(u8, pool.tenant_id, p.tenant_id)) {
-                    try dedicated.append(a, .{ .table_id = table.table_id, .pool_index = i });
-                    break;
-                };
-                continue;
-            }
-            try tables.append(a, table.table_id);
-        };
+        if (profile.placement.tenant_index_ranges) try tables.append(a, profile.grants_table_id orelse return error.InvalidConfig);
+        for (profile.tables) |table| {
+            if (table.placementTenant()) |tenant| {
+                if (indices.get(tenant)) |index| try dedicated.append(a, .{ .table_id = table.table_id, .pool_index = index });
+            } else if (table.tenant_keys) try tables.append(a, table.table_id);
+        }
         self.dedicated = dedicated.items;
         self.pools = pools.items;
         self.keyed_tables = tables.items;

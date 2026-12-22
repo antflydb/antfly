@@ -55429,18 +55429,37 @@ pub const RaftApplyStore = struct {
 
     /// Plan from one catalog snapshot. A persisted plan takes precedence so
     /// health changes cannot redirect an in-progress sealed handoff.
-    pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, alloc: std.mem.Allocator, metadata_group: u64, group: u64) ![]u8 {
+    pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, alloc: std.mem.Allocator, metadata_group: u64, group: u64, query: successor_plan.RepairQuery) ![]u8 {
         if (!group_ids.isDataGroupId(group)) return error.InvalidSuccessorPlan;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, .{}, .{});
+        if (query.after != null or query.failures.len != 0) return error.InvalidSuccessorPlan;
+        var placement = try compileRepairPlacement(a, query);
+        defer placement.deinit(a);
+        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, query, placement);
         return std.json.Stringify.valueAlloc(alloc, plan, .{});
     }
 
     const TenantPlacement = @import("antfly_local_sources").common_config.TenantProfile.placement_types;
+
+    // The private grant relation is additional to the 4096 application
+    // and staging tables. A reserved pool still excludes shared ranges
+    // if all the tables in the projection use other whole-table pools.
+    fn compileRepairPlacement(a: std.mem.Allocator, query: successor_plan.RepairQuery) !TenantPlacement.Plan {
+        if (query.pools.len > 4096 or query.keyed_tables.len +| query.dedicated.len > 4097) return error.InvalidSuccessorPlan;
+        for (query.dedicated) |target| if (target.table_id == 0 or target.pool_index >= query.pools.len) return error.InvalidSuccessorPlan;
+        const rules = try a.alloc(TenantPlacement.Rule, query.pools.len);
+        for (rules, query.pools) |*rule, pool| {
+            rule.* = .{ .tenant_id = pool.tenant_id, .node_ids = pool.node_ids, .consensus_groups = if (pool.partition_only) .partition else .dedicated };
+        }
+        const policy = TenantPlacement.Policy{ .overrides = rules };
+        defer a.free(rules);
+        try policy.validate(true);
+        return TenantPlacement.Plan.init(a, policy);
+    }
 
     fn quepaxaReplacementCandidateTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, query: successor_plan.RepairQuery, placement: TenantPlacement.Plan) !?successor_plan.Plan {
         const failures = query.failures;
@@ -55616,15 +55635,7 @@ pub const RaftApplyStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const rows = try self.store.scanPrefixPage(a, prefix, query.after, 64);
-        if (query.pools.len > 4096 or query.keyed_tables.len +| query.dedicated.len > 4096) return error.InvalidSuccessorPlan;
-        for (query.dedicated) |target| if (target.table_id == 0 or target.pool_index >= query.pools.len) return error.InvalidSuccessorPlan;
-        const rules = try a.alloc(TenantPlacement.Rule, query.pools.len);
-        for (rules, query.pools) |*rule, pool| {
-            rule.* = .{ .tenant_id = pool.tenant_id, .node_ids = pool.node_ids, .consensus_groups = if (pool.partition_only) .partition else .dedicated };
-        }
-        const policy = TenantPlacement.Policy{ .overrides = rules };
-        try policy.validate(query.keyed_tables.len != 0 or query.dedicated.len != 0);
-        var placement = try TenantPlacement.Plan.init(a, policy);
+        var placement = try compileRepairPlacement(a, query);
         defer placement.deinit(a);
         var txn = try self.store.beginReadTxn();
         defer txn.abort();

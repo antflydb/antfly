@@ -3105,7 +3105,12 @@ pub fn metadataApplyStoreProjection(
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .quepaxa_replacement_candidate => |group| {
-                    const bytes = handle.store.quepaxaReplacementCandidateJson(a, group_id, group) catch |err|
+                    const bytes = handle.store.quepaxaReplacementCandidateJson(a, group_id, group, .{}) catch |err|
+                        break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionBytes(alloc, out_json, bytes);
+                },
+                .quepaxa_pool_candidate => |candidate| {
+                    const bytes = handle.store.quepaxaReplacementCandidateJson(a, group_id, candidate.group, candidate.query) catch |err|
                         break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionBytes(alloc, out_json, bytes);
                 },

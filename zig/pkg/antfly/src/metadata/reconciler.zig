@@ -1027,9 +1027,10 @@ pub const Reconciler = struct {
             return .{ .splits = &.{}, .merges = &.{} };
         }
 
-        const Placement = @import("antfly_local_sources").common_config.TenantProfile.placement_types;
-        var tenant_plan = try Placement.Plan.init(self.alloc, if (self.config.tenant_isolation) |p| p.placement else .{});
-        defer tenant_plan.deinit(self.alloc);
+        const Profile = @import("antfly_local_sources").common_config.TenantProfile;
+        var placement = try Profile.PlacementIndex.init(self.alloc, self.config.tenant_isolation);
+        defer placement.deinit(self.alloc);
+        const tenant_plan = placement.plan;
         const min_shard_size_bytes = self.effectiveMinShardSizeBytes();
         const min_shards_per_table = @max(self.config.min_shards_per_table, 1);
         const max_shards_per_table = if (self.config.max_shards_per_table == 0)
@@ -1087,12 +1088,7 @@ pub const Reconciler = struct {
             if (active_table >= table_budget) continue;
             table_budget -= active_table;
 
-            const partitioned = if (self.config.tenant_isolation) |p| blk: {
-                const entry = p.lookup(table.table_id) catch null;
-                // A physical partition owns its whole key space. Additional
-                // tenant edges only belong on multi-tenant ranges.
-                break :blk (entry == null or (entry.?.partition == null and entry.?.exclusive_tenant == null)) and p.tenantKeys(table.table_id);
-            } else false;
+            const partitioned = placement.usesTenantSpans(table.table_id);
             const table_ranges = planning_index.rangesForTable(table.table_id);
             var planned_shards = std.math.cast(u32, table_ranges.len) orelse {
                 if (require_conclusive_scan) planning_conclusive = false;

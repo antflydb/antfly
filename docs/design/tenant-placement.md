@@ -167,7 +167,11 @@ local deployment preferences.
 An exclusive node pool for a dedicated range applies only to fully enclosed,
 classified data ranges. The partition mode covers every range of an
 enrolled physical table. The planner excludes reserved nodes from new
-shared placements.
+shared placements. Automatic QuePaxa repair and operator-requested
+replacement use the same rule for whole relations, staging ranges and
+tenant index pages. A new reservation checks every incoming root against
+the pool. Existing reservations stay bound to the original roster.
+
 An undersized pool cannot reduce the desired replication factor. Add
 eligible nodes with suitable roles and failure domains before reserving a
 pool. Repair existing failures before moving healthy voters. QuePaxa

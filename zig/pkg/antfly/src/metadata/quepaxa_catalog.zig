@@ -303,6 +303,29 @@ pub fn Group(comptime Peer: type) type {
             return @import("quepaxa_initial_placement.zig").run(self, previous, backend, self.tenant_profile);
         }
 
+        // Check only newly admitted roots. A repair may retain a healthy
+        // voter outside the destination pool to preserve a running majority.
+        // This is local admission at a pinned cut, never a replica apply rule.
+        fn requireSuccessorPlacement(self: *Self, plan: successor.Plan) !void {
+            const profile = self.tenant_profile orelse return;
+            for (profile.placement.overrides) |rule| {
+                if (rule.node_ids.len != 0) break;
+            } else return;
+            const a = self.peer.alloc;
+            const range = (try self.store.getRange(a, plan.metadata_group, plan.group)) orelse return error.InvalidSuccessorPlan;
+            defer @import("table_manager.zig").freeRange(a, range);
+            if (range.table_id != plan.table_id) return error.InvalidSuccessorPlan;
+            var tenant_plan = try @TypeOf(profile).PlacementIndex.init(a, profile);
+            defer tenant_plan.deinit(a);
+            const pool = tenant_plan.pool(range.table_id, range.start_key, range.end_key orelse "");
+            for (plan.successor) |member| {
+                if (tenant_plan.plan.allows(pool, member.node_id)) continue;
+                for (plan.predecessor) |prior| {
+                    if (std.meta.eql(member, prior)) break;
+                } else return error.InvalidSuccessorPlan;
+            }
+        }
+
         /// Reserve one plan per predecessor epoch. The receipt of a catalog
         /// proposal alone is insufficient because a plan can apply as a no-op.
         pub fn reserveSuccessor(self: *Self, plan: successor.Plan) ![32]u8 {
@@ -789,6 +812,7 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix == null) return error.WrongCatalogCut;
                 const parsed = try successor.Plan.decode(self.peer.alloc, command.reserve_quepaxa_successor);
                 defer parsed.deinit();
+                try self.requireSuccessorPlacement(parsed.value);
                 try self.requireSuccessorDecoder(if (parsed.value.predecessor_epoch > 1)
                     topology_protocol.quepaxa_successor_lineage_version
                 else
