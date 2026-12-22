@@ -20733,7 +20733,7 @@ pub const IndexManager = struct {
     }
 
     pub fn vectorIndexesDependingOnArtifact(self: *const IndexManager, alloc: Allocator, artifact_name: []const u8) ![][]u8 {
-        return self.indexesDependingOnArtifactInternal(alloc, artifact_name, false);
+        return self.indexesDependingOnArtifactInternal(alloc, &.{artifact_name}, false);
     }
 
     /// Resolve every projection transitively affected by an artifact producer.
@@ -20741,18 +20741,24 @@ pub const IndexManager = struct {
     /// important than maintaining separate, eventually-divergent consumers for
     /// vector, full-text, and graph indexes.
     pub fn indexesDependingOnArtifact(self: *const IndexManager, alloc: Allocator, artifact_name: []const u8) ![][]u8 {
-        return self.indexesDependingOnArtifactInternal(alloc, artifact_name, true);
+        return self.indexesDependingOnArtifacts(alloc, &.{artifact_name});
+    }
+
+    /// Inline chunkers publish together. A failed addition affects consumers
+    /// of those outputs while their already published parent stays available.
+    pub fn indexesDependingOnArtifacts(self: *const IndexManager, alloc: Allocator, artifact_names: []const []const u8) ![][]u8 {
+        return self.indexesDependingOnArtifactInternal(alloc, artifact_names, true);
     }
 
     fn indexesDependingOnArtifactInternal(
         self: *const IndexManager,
         alloc: Allocator,
-        artifact_name: []const u8,
+        artifact_names: []const []const u8,
         include_non_vector: bool,
     ) ![][]u8 {
         var dependent_artifacts = std.StringHashMapUnmanaged(void).empty;
         defer dependent_artifacts.deinit(alloc);
-        try dependent_artifacts.put(alloc, artifact_name, {});
+        for (artifact_names) |name| try dependent_artifacts.put(alloc, name, {});
         var changed = true;
         while (changed) {
             changed = false;
