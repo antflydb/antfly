@@ -607,6 +607,7 @@ def _create_not_admitted():
     "rejection_body",
     [
         _create_not_admitted()[1],
+        b"catalog index names are being published; retry later",
         b"metadata cluster upgrade in progress; retry later",
         b"metadata mutation deadline exceeded before admission; retry later",
     ],
@@ -725,6 +726,15 @@ def test_cluster_create_refuses_unavailable_or_inconsistent_repair(monkeypatch, 
             503,
             b'{"code":"different_error","retryable":true}',
             _create_not_admitted()[2],
+        ),
+        (503, b"catalog index names are being published; retry later"),
+        (
+            503,
+            b"catalog index names are being published; retry later",
+            {
+                **_create_not_admitted()[2],
+                "X-Antfly-Raft-Mutation-Outcome": "committed-v1",
+            },
         ),
         (503, b"metadata cluster upgrade in progress; retry later"),
         (

@@ -857,6 +857,7 @@ def _create_cluster_table_when_admitted(
                     and payload.get("retryable") is True
                 ) or last_response.text.strip() in {
                     "metadata cluster upgrade in progress; retry later",
+                    "catalog index names are being published; retry later",
                     "metadata mutation deadline exceeded before admission; retry later",
                 }
             if not retryable:
@@ -1514,6 +1515,7 @@ class ThreeByThreeBackupCluster:
         auth_enabled: bool | None = None,
         data_voters: int = 3,
         repair_placements: bool = False,
+        repair_failed_stores: bool = False,
         protect_raft_wal: bool = False,
         snapshot_enrollment_nodes: Iterable[int] | None = None,
     ):
@@ -1528,6 +1530,7 @@ class ThreeByThreeBackupCluster:
         self.data_backend = backend if data_backend is None else data_backend
         self.data_node_ids = range(4, 4 + data_voters)
         self.repair_placements = repair_placements
+        self.repair_failed_stores = repair_failed_stores
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
@@ -1744,6 +1747,11 @@ class ThreeByThreeBackupCluster:
                         **(
                             {"repair_placements": True}
                             if self.repair_placements
+                            else {}
+                        ),
+                        **(
+                            {"repair_failed_stores": True}
+                            if self.repair_failed_stores
                             else {}
                         ),
                         **(
@@ -5974,8 +5982,9 @@ def test_encrypted_raft_generated_replacement(
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 @pytest.mark.parametrize("chunked", [False, True], ids=["generated", "chunked"])
+@pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
 def test_encrypted_quepaxa_generated_replacement(
-    request, monkeypatch, rate_limited_openai_embedder, chunked
+    request, monkeypatch, rate_limited_openai_embedder, chunked, outage
 ):
     from encrypted_volumes import encrypted_image
 
@@ -5995,19 +6004,22 @@ def test_encrypted_quepaxa_generated_replacement(
             protect_quepaxa_replica=True,
             data_voters=4,
             repair_placements=True,
+            repair_failed_stores=outage,
             auth_enabled=True,
         )
         try:
             with requests.Session() as session:
                 session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-                cut = _replace_quepaxa_vector_voter(cluster, session, provider, chunked)
+                cut = _replace_quepaxa_vector_voter(
+                    cluster, session, provider, chunked, outage
+                )
         finally:
             cluster.stop()
         assert provider.stats() == cut
     record_volume_evidence(request)
 
 
-def _replace_quepaxa_vector_voter(cluster, session, provider, chunked):
+def _replace_quepaxa_vector_voter(cluster, session, provider, chunked, outage):
     cluster._enroll_store_roots()
     cluster._enroll_store_roots(prepare_pq=True)
     table = f"vectors_{time.time_ns()}"
@@ -6064,16 +6076,21 @@ def _replace_quepaxa_vector_voter(cluster, session, provider, chunked):
     assert cut["successful_requests"] > 0
     # QuePaxa accepts the request at a catalog coordinator.
     url = f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{outgoing}/shutdown"
-    response = requests.put(
-        url,
-        headers=internal_service_headers(),
-        json={"type": "remove", "reason": "e2e"},
-        timeout=10,
-    )
-    assert response.status_code == 202, response.text
+    if outage:
+        lost = cluster.data_procs[outgoing - 4]
+        lost.kill()
+        lost.wait(timeout=10)
+    else:
+        response = requests.put(
+            url,
+            headers=internal_service_headers(),
+            json={"type": "remove", "reason": "e2e"},
+            timeout=10,
+        )
+        assert response.status_code == 202, response.text
 
     def admitted():
-        cluster.assert_processes_alive()
+        cluster.assert_processes_alive(offline_data=(outgoing - 4,) if outage else ())
         if not all(s and roster(s) == successors for s in cluster.metadata_snapshots()):
             return False
         if not all(
@@ -6085,6 +6102,9 @@ def _replace_quepaxa_vector_voter(cluster, session, provider, chunked):
             for n in successors
         ):
             return False
+        if outage:
+            # Failure repair has no operator drain record.
+            return True
         status = requests.get(url, headers=internal_service_headers(), timeout=5)
         if status.status_code == 503:
             return False
@@ -6106,7 +6126,7 @@ def _replace_quepaxa_vector_voter(cluster, session, provider, chunked):
     markers = _retained_row_markers(dict(enumerate(keys)))
     for row in docs.values():
         markers.extend(_retained_row_markers(row))
-    for node in successors:
+    for node in successors | {outgoing} if outage else successors:
         replica = cluster.root / f"data-{node}-replicas"
         identity = (replica / "root_identity.checkpoint").read_bytes()
         primary, owner = _table_directory_stores(replica, group, identity)[0]

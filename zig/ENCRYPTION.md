@@ -11609,7 +11609,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 31-case recovery check from the repository root with the E2E
+Run the 33-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -12553,15 +12553,20 @@ incoming voter, commits a new row, and authenticates dense posting files
 on the stopped successor replicas. The outage case also audits the removed
 voter's disk. These are single-shard tests on encrypted APFS.
 
-The same CLI passed planned QuePaxa replacement for both embedding
-layouts. Enroll each physical root and its ML-DSA verifier before
-requesting removal. The fixture waits for every catalog replica to
-report the successor roster, all three epoch-two admission files and
-a safe shutdown verdict. After stopping every data node it authenticates
-the successor postings, then restarts only the incoming voter and one
-survivor. Both must read the new write and preserve the original rankings
-and stored chunks with the provider disabled. Abrupt QuePaxa voter loss
-during generated index replacement remains unqualified.
+The same CLI passed planned and automatic QuePaxa replacement for both
+embedding layouts. Enroll each physical root and its ML-DSA verifier
+before requesting removal. Both scenarios require the successor roster
+on every catalog replica and all three epoch-two admission files. A
+planned drain also requires a safe shutdown verdict. The outage fixture
+enables failed-store repair and kills a voter without requesting a
+drain. Its retained posting files remain in the audit.
+
+After stopping every data node, the fixture authenticates the successor
+postings, then restarts only the incoming voter and one survivor. Both
+must read the new write and preserve the original rankings and stored
+chunks with the provider disabled. These tests simulate a process loss
+with an accessible encrypted volume. They do not test permanent loss of
+the volume or simultaneous loss of two replicas.
 
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
