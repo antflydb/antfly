@@ -5747,26 +5747,51 @@ static void antfly_metal_encoder_timing_resolve(id<MTLCommandBuffer> cb) {
         if (data == nil || data.length < 2u * used * sizeof(MTLCounterResultTimestamp)) return;
         memcpy(&samples[2u * base], data.bytes, 2u * used * sizeof(MTLCounterResultTimestamp));
     }
+    // An encoder that never reached the GPU leaves its slots holding an
+    // earlier frame's samples. The frame begins at its first sampled encoder,
+    // and an interval that starts before that is stale: counting it would
+    // stretch the span and shrink every other interval of the frame.
     uint64_t first = UINT64_MAX;
     uint64_t last = 0;
     for (uint32_t index = 0; index < intervals; ++index) {
         const uint64_t start = samples[2u * index].timestamp;
         const uint64_t end = samples[2u * index + 1u].timestamp;
         if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start) continue;
-        if (start < first) first = start;
+        if (first == UINT64_MAX) first = start;
+        if (start < first) continue;
         if (end > last) last = end;
     }
     const double frame_nanos = (cb.GPUEndTime - cb.GPUStartTime) * 1e9;
-    if (last <= first || frame_nanos <= 0) return;
+    if (first == UINT64_MAX || last <= first || frame_nanos <= 0) return;
     const double nanos_per_tick = frame_nanos / (double)(last - first);
+    static int gaps = -1;
+    if (gaps < 0) gaps = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_ENCODER_TIMING_GAPS")) ? 1 : 0;
     uint64_t timed = 0;
+    uint64_t previous_end = 0;
+    uint32_t previous_index = 0;
     for (uint32_t index = 0; index < intervals; ++index) {
         const uint64_t start = samples[2u * index].timestamp;
         const uint64_t end = samples[2u * index + 1u].timestamp;
-        if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start) continue;
+        if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start || start < first) continue;
         const uint64_t nanos = (uint64_t)((double)(end - start) * nanos_per_tick);
         timed += nanos;
         antfly_metal_encoder_timing_add(antfly_metal_encoder_timing_labels[index], nanos);
+        // ANTFLY_METAL_TRACE_ENCODER_TIMING_GAPS=1 charges the time between
+        // the latest end so far and this encoder's start to this encoder, so
+        // untimed work (blits, MPS kernels, encoders opened elsewhere) shows
+        // up next to the kernel it feeds; a gap of 2 ms or more also gets
+        // its own line naming both neighbours.
+        if (gaps && previous_end != 0 && start > previous_end) {
+            const uint64_t gap_nanos = (uint64_t)((double)(start - previous_end) * nanos_per_tick);
+            char label[ANTFLY_METAL_ENCODER_TIMING_LABEL_BYTES];
+            snprintf(label, sizeof(label), "<gap before %.80s>", antfly_metal_encoder_timing_labels[index]);
+            antfly_metal_encoder_timing_add(label, gap_nanos);
+            if (gap_nanos >= 2000000u) {
+                fprintf(stderr, "metal_encoder_timing_gap: ms=%.3f after=%s before=%s\n", (double)gap_nanos / 1e6,
+                    antfly_metal_encoder_timing_labels[previous_index], antfly_metal_encoder_timing_labels[index]);
+            }
+        }
+        if (end > previous_end) { previous_end = end; previous_index = index; }
     }
     antfly_metal_encoder_timing_frames += 1;
     antfly_metal_encoder_timing_frame_nanos += (uint64_t)frame_nanos;
