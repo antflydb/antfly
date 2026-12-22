@@ -448,6 +448,7 @@ pub fn unitKeysAlloc(alloc: std.mem.Allocator, txn: anytype, document: []const u
         defer alloc.free(prefix);
         var cursor = try txn.openPhysicalCursorAdapter();
         defer cursor.close();
+        cursor.setKeysOnly();
         var row = try cursor.seekAtOrAfter(prefix);
         while (row) |entry| : (row = try cursor.next()) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;

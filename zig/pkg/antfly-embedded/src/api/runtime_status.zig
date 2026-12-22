@@ -4277,10 +4277,13 @@ fn preserveArtifactVisibilityUsingLookup(
         // Unstamped overlays and unrecovered successor owners still carry a
         // live closed gate: recovery proof is required to serve, not to block.
         // Coverage has its own stamp and cannot borrow this serving decision.
-        const current_repair_gate = derived_index and
+        // Text receipt recovery also publishes a resident admission bit.
+        // A gated initial generation must not inherit its predecessor's
+        // queryability from a retained count or an unstamped overlay.
+        const text_admission = dst.kind == .full_text and dst.index_lifecycle_work_class == .initial_build;
+        const current_repair_gate = (text_admission or (derived_index and !dst.index_repair_active_generation_serviceable)) and
             incoming.metadata.source == .live_writer_publish and
             dst.index_repair_id != null and !dst.serving_snapshot_ready and
-            !dst.index_repair_active_generation_serviceable and
             serving_order != .older;
         if (current_repair_gate) {
             if (coverage_settlement_regressed) preserveIndexCoverageSettlement(dst, cached.*);
@@ -4604,6 +4607,8 @@ fn targetObservationProvesServiceability(
     };
     if (!indexMatchesAuthorityIdentity(item, expected)) return false;
 
+    if (item.kind == .full_text and item.index_lifecycle_work_class == .initial_build and !item.serving_snapshot_ready)
+        return false;
     const derived = item.kind == .dense_vector or item.kind == .sparse_vector;
     if (item.load_error != null or status.metadata.freshness == .failed) {
         if (!item.index_repair_active_generation_serviceable) return false;
@@ -11167,7 +11172,7 @@ fn consumerTests() type {
                 closed: bool = false,
                 conflict: bool = false,
             };
-            for ([_]db_mod.types.IndexKind{ .dense_vector, .sparse_vector }) |kind| {
+            for ([_]db_mod.types.IndexKind{ .dense_vector, .sparse_vector, .full_text }) |kind| {
                 for ([_]Case{
                     .{ .serving = older },
                     .{ .serving = initial, .conflict = true },
@@ -11231,7 +11236,7 @@ fn consumerTests() type {
         }
 
         test "live repair admission supersedes cached vector serviceability" {
-            for ([_]db_mod.types.IndexKind{ .dense_vector, .sparse_vector }) |kind| {
+            for ([_]db_mod.types.IndexKind{ .dense_vector, .sparse_vector, .full_text }) |kind| {
                 var old_rows = [_]db_mod.types.DBIndexStats{.{
                     .name = "semantic_idx",
                     .kind = kind,
@@ -11260,6 +11265,9 @@ fn consumerTests() type {
                 try preserveArtifactVisibilityOnReplayRegression(std.testing.allocator, previous, &incoming, null, false, null);
                 try std.testing.expect(!new_rows[0].serving_snapshot_ready);
                 try std.testing.expect(!new_rows[0].runtime_observation_serviceable);
+                try std.testing.expect(!targetObservationProvesServiceability(new_rows[0], incoming, .{
+                    .exact = .{ .kind = kind, .incarnation = 42, .config_hash = 77 },
+                }));
                 try std.testing.expectEqualStrings("validating", new_rows[0].index_repair_phase);
             }
         }

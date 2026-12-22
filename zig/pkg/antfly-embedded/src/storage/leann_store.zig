@@ -1441,6 +1441,11 @@ pub const ManagedReembedCache = struct {
         quota: Quota = undefined,
         cache: ReembedCache,
         reclaimer: u64 = 0,
+        // Set under cache.mutex. Readers can use the remaining entries
+        // while a detached batch still owns the quota and budget.
+        retiring: std.atomic.Value(bool) = .init(false),
+
+        const idle_batch_limit = 64;
 
         fn create(backing: Allocator, manager: *resources.ResourceManager, limit: usize) !*Owner {
             if (limit <= @sizeOf(Owner)) return error.OutOfMemory;
@@ -1455,7 +1460,7 @@ pub const ManagedReembedCache = struct {
             errdefer self.budget.deinit();
             self.quota = Quota.init(self.budget.allocator(), limit - @sizeOf(Owner));
             errdefer self.quota.deinit();
-            self.reclaimer = try manager.registerReclaimer(.hbc_node_metadata_cache, self, reclaim);
+            self.reclaimer = try manager.registerReclaimerWithOptions(.hbc_node_metadata_cache, self, reclaim, .{ .trim = trimIdle });
             return self;
         }
 
@@ -1472,15 +1477,60 @@ pub const ManagedReembedCache = struct {
         }
 
         fn reclaim(raw: *anyopaque, target: u64) u64 {
+            return reclaimEntries(raw, target, false);
+        }
+
+        fn trimIdle(raw: *anyopaque, target: u64) u64 {
+            return reclaimEntries(raw, target, true);
+        }
+
+        fn reclaimEntries(raw: *anyopaque, target: u64, comptime idle: bool) u64 {
             const self: *Owner = @ptrCast(@alignCast(raw));
             const Guard = @import("antfly_platform").allocator.reclamation.Guard;
             if (target == 0 or !Guard.allowed() or !self.cache.mutex.tryLock()) return 0;
-            defer self.cache.mutex.unlock();
+            if (self.retiring.load(.acquire) or self.budget.reservation.bytes == 0) {
+                self.cache.mutex.unlock();
+                return 0;
+            }
             // Backing allocators may be layered under the requester. Honor
             // their existing same-thread reclamation protocol when freeing.
             Guard.beginReclaim();
             defer Guard.endReclaim();
+            if (idle) return self.detachAndFreeLocked(target);
+            defer self.cache.mutex.unlock();
             return self.trimLocked(target);
+        }
+
+        // Consume the cache lock. Only copy-out hits can proceed during
+        // destruction, so no allocator or budget lock is needed by readers.
+        fn detachAndFreeLocked(self: *Owner, target: u64) u64 {
+            var retired: [idle_batch_limit]*ReembedCache.Entry = undefined;
+            var count: usize = 0;
+            var bytes: u64 = 0;
+            while (count < retired.len and bytes < target) {
+                const entry = self.cache.takeOldest() orelse break;
+                retired[count] = entry;
+                count += 1;
+                bytes += entry.size() + @sizeOf(ReembedCache.Entry);
+            }
+            var empty_map: @TypeOf(self.cache.map) = .empty;
+            if (self.cache.oldest == null) {
+                empty_map = self.cache.map;
+                self.cache.map = .empty;
+            }
+            self.retiring.store(true, .monotonic);
+            self.cache.mutex.unlock();
+            defer self.retiring.store(false, .release);
+
+            // Keep physical credit until the last free. Return it once per
+            // batch instead of waking admissions for each key and vector.
+            const floor = self.budget.reservation_floor;
+            self.budget.reservation_floor = self.budget.reservation.bytes;
+            const alloc = self.quota.allocator();
+            for (retired[0..count]) |entry| entry.destroy(alloc);
+            empty_map.deinit(alloc);
+            self.budget.reservation_floor = floor;
+            return self.budget.releaseUnusedCredit();
         }
 
         fn destroy(self: *Owner) void {
@@ -1522,13 +1572,15 @@ pub const ManagedReembedCache = struct {
         defer self.mutex.unlock();
         if (self.owner == null) self.owner = try Owner.create(backing, manager, target);
         const owner = self.owner.?;
+        owner.cache.lock();
+        defer owner.cache.mutex.unlock();
+        // Optional fills must not wait for idle teardown or reuse its quota.
+        if (owner.retiring.load(.acquire)) return;
         // Reuse the linked LRU under pressure. Each retry removes at least one
         // old entry; failures never repeat source reads or embedding work.
         while (true) {
-            owner.cache.put(owner.quota.allocator(), incarnation, key, digest, vector) catch |err| {
+            owner.cache.putLocked(owner.quota.allocator(), incarnation, key, digest, vector) catch |err| {
                 if (err != error.OutOfMemory) return err;
-                owner.cache.lock();
-                defer owner.cache.mutex.unlock();
                 if (owner.cache.oldest == null) {
                     _ = owner.trimLocked(std.math.maxInt(u64));
                     return err;
@@ -1547,7 +1599,22 @@ pub const ManagedReembedCache = struct {
 /// edited document (new digest) or a recreated index never sees a stale
 /// vector. Evicts the least recently used entries. Thread-safe.
 pub const ReembedCache = struct {
-    const Entry = struct { key: []u8, vector: []f32, prev: ?*Entry = null, next: ?*Entry = null };
+    const Entry = struct {
+        key: []u8,
+        vector: []f32,
+        prev: ?*Entry = null,
+        next: ?*Entry = null,
+
+        fn size(self: *const Entry) usize {
+            return self.key.len + self.vector.len * @sizeOf(f32);
+        }
+
+        fn destroy(self: *Entry, alloc: Allocator) void {
+            alloc.free(self.key);
+            alloc.free(self.vector);
+            alloc.destroy(self);
+        }
+    };
 
     limit_bytes: usize,
     mutex: std.atomic.Mutex = .unlocked,
@@ -1560,12 +1627,7 @@ pub const ReembedCache = struct {
 
     pub fn deinit(self: *ReembedCache, alloc: Allocator) void {
         var it = self.map.valueIterator();
-        while (it.next()) |value| {
-            const entry = value.*;
-            alloc.free(entry.key);
-            alloc.free(entry.vector);
-            alloc.destroy(entry);
-        }
+        while (it.next()) |value| value.*.destroy(alloc);
         self.map.deinit(alloc);
         self.* = .{ .limit_bytes = self.limit_bytes };
     }
@@ -1613,10 +1675,14 @@ pub const ReembedCache = struct {
     }
 
     pub fn put(self: *ReembedCache, alloc: Allocator, incarnation: u64, doc_key: []const u8, digest: u64, vector: []const f32) !void {
-        const size = doc_key.len + 16 + vector.len * @sizeOf(f32);
-        if (size > self.limit_bytes) return;
         self.lock();
         defer self.mutex.unlock();
+        return self.putLocked(alloc, incarnation, doc_key, digest, vector);
+    }
+
+    fn putLocked(self: *ReembedCache, alloc: Allocator, incarnation: u64, doc_key: []const u8, digest: u64, vector: []const f32) !void {
+        const size = doc_key.len + 16 + vector.len * @sizeOf(f32);
+        if (size > self.limit_bytes) return;
         const owned_key = try alloc.alloc(u8, doc_key.len + 16);
         errdefer alloc.free(owned_key);
         _ = keyInto(owned_key, incarnation, doc_key, digest);
@@ -1654,14 +1720,16 @@ pub const ReembedCache = struct {
         self.linkNewest(entry);
     }
 
-    fn evictOldest(self: *ReembedCache, alloc: Allocator) void {
-        const victim = self.oldest orelse return;
+    fn takeOldest(self: *ReembedCache) ?*Entry {
+        const victim = self.oldest orelse return null;
         self.unlink(victim);
         _ = self.map.remove(victim.key);
-        self.bytes -= victim.key.len + victim.vector.len * @sizeOf(f32);
-        alloc.free(victim.key);
-        alloc.free(victim.vector);
-        alloc.destroy(victim);
+        self.bytes -= victim.size();
+        return victim;
+    }
+
+    fn evictOldest(self: *ReembedCache, alloc: Allocator) void {
+        if (self.takeOldest()) |victim| victim.destroy(alloc);
     }
 };
 
@@ -2307,6 +2375,69 @@ test "leann store: a failed persistent rebuild keeps every vector owned once" {
         res.deinit();
         if (!failing.has_induced_failure) break;
     }
+}
+
+test "leann managed reembed cache idle trim releases the reader lock before freeing a batch" {
+    const resources = @import("resource_manager.zig");
+    var probe = @import("test_allocator.zig").FreeLockProbe{ .backing = testing.allocator };
+    const alloc = probe.allocator();
+    var budgets = resources.Options.defaultBudgets();
+    const slice = resources.Slice.hbc_node_metadata_cache;
+    budgets[@backingInt(slice)] = .{ .soft_limit_bytes = 64 * 1024 };
+    var manager = resources.ResourceManager.init(.{ .budgets = budgets, .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(alloc);
+    manager.post_ingest_reclaim = true;
+    var cache = ManagedReembedCache{};
+    defer cache.deinit(alloc);
+    const vector: [128]f32 = @splat(1);
+    for ([_][]const u8{ "first", "second", "third" }) |key| try cache.put(alloc, &manager, 1, key, 9, &vector);
+    const owner = cache.owner.?;
+    const bytes = owner.budget.reservation.bytes;
+    var out: [128]f32 = undefined;
+    {
+        owner.retiring.store(true, .release);
+        defer owner.retiring.store(false, .release);
+        try testing.expect(cache.get(1, "second", 9, &out));
+        try cache.put(alloc, &manager, 1, "overlap", 9, &vector);
+        try testing.expect(!cache.get(1, "overlap", 9, &out));
+        try testing.expectEqual(0, ManagedReembedCache.Owner.reclaim(owner, bytes));
+        try testing.expectEqual(0, ManagedReembedCache.Owner.trimIdle(owner, bytes));
+    }
+    {
+        try testing.expect(owner.cache.mutex.tryLock());
+        defer owner.cache.mutex.unlock();
+        manager.foreground_write_quiet_until_ns.store(1, .release);
+        try testing.expectEqual(0, manager.trimAfterIngest());
+        try testing.expectEqual(bytes, owner.budget.reservation.bytes);
+    }
+
+    manager.foreground_write_quiet_until_ns.store(2, .release);
+    manager.trim_resume_ns.store(0, .release);
+    probe.mutex = &owner.cache.mutex;
+    probe.charge = &owner.budget.reservation.bytes;
+    try testing.expectEqual(bytes, manager.trimAfterIngest());
+    try probe.expectUnlocked();
+    try testing.expectEqual(bytes, probe.charge_at_free);
+    try testing.expectEqual(owner.metadata.bytes, manager.sliceStats(slice).used_bytes);
+    try testing.expectEqual(0, owner.quota.live_bytes);
+    try testing.expect(!cache.get(1, "third", 9, &out));
+    try cache.put(alloc, &manager, 1, "again", 9, &vector);
+    try testing.expect(cache.get(1, "again", 9, &out));
+    try testing.expectEqualSlices(f32, &vector, &out);
+
+    // One full batch leaves the most recent vector linked, keeps the map,
+    // and signals just one pressure change for all its allocations.
+    const limit = ManagedReembedCache.Owner.idle_batch_limit;
+    for (0..limit) |i| try cache.put(alloc, &manager, 1, "key", i, &vector);
+    try testing.expectEqual(limit + 1, owner.cache.map.count());
+    const before = manager.admissionDecision(slice, 0);
+    const used = owner.budget.reservation.bytes;
+    const released = ManagedReembedCache.Owner.trimIdle(owner, used);
+    try testing.expectEqual(before.change_epoch + 1, manager.admissionDecision(slice, 0).change_epoch);
+    try testing.expectEqual(used - released, owner.quota.live_bytes);
+    try testing.expectEqual(1, owner.cache.map.count());
+    try testing.expect(!cache.get(1, "again", 9, &out));
+    try testing.expect(cache.get(1, "key", limit - 1, &out));
 }
 
 test "leann managed reembed cache charges all storage shares pressure and releases ownership" {

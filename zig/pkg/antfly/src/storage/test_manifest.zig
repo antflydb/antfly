@@ -297,6 +297,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_doc_identity;
     _ = @import("antfly_local_sources").storage_db_doc_set;
     _ = @import("antfly_local_sources").storage_db_document_content_hash;
+    _ = @import("antfly_local_sources").storage_db_document_extraction_merge;
     _ = @import("antfly_local_sources").storage_db_document_mapper;
     _ = @import("antfly_local_sources").storage_db_document_query;
     _ = @import("antfly_local_sources").storage_db_enrichment_artifact_codec;

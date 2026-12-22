@@ -630,6 +630,7 @@ pub const ReadTxn = struct {
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
 
     pub const VTable = struct {
+        snapshot_cache_key: ?*const fn (*anyopaque, []u8) ?[]const u8 = null,
         decoded_results_namespace: ?*const fn (*anyopaque) ?[]const u8 = null,
         can_reuse_decoded_results: ?*const fn (*anyopaque) bool = null,
         abort: *const fn (Allocator, *anyopaque) void,
@@ -642,6 +643,14 @@ pub const ReadTxn = struct {
         count_prefix: ?*const fn (*anyopaque, []const u8) anyerror!u64 = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    /// A process-local key for exactly this pinned data and namespace.
+    /// Equal keys permit reusing decoded inline values across read handles.
+    /// No key is safer than a partial one, even for an optional cache.
+    pub fn snapshotCacheKey(self: *const ReadTxn, dst: []u8) ?[]const u8 {
+        const key = self.vtable.snapshot_cache_key orelse return null;
+        return BoundaryAbi.call("snapshot_cache_key", self.boundary_dispatch, key, .{ self.ptr, dst }) catch null;
+    }
 
     /// True only for immutable pinned views that permit cached delivery now.
     /// Mutable overlays, validation bypass and unsupported backends return false.
@@ -2016,6 +2025,10 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
             return @ptrCast(@alignCast(ptr));
         }
 
+        fn snapshotCacheKey(ptr: *anyopaque, dst: []u8) ?[]const u8 {
+            return unbox(ptr).handle.snapshotCacheKey(dst);
+        }
+
         fn decodedResultsNamespace(ptr: *anyopaque) ?[]const u8 {
             return unbox(ptr).handle.decodedResultsNamespace();
         }
@@ -2084,6 +2097,7 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
         .ptr = box_ptr,
         .identity = newReadTransactionIdentity(),
         .vtable = &.{
+            .snapshot_cache_key = if (@hasDecl(Handle, "snapshotCacheKey")) vt.snapshotCacheKey else null,
             .decoded_results_namespace = if (@hasDecl(Handle, "decodedResultsNamespace")) vt.decodedResultsNamespace else null,
             .can_reuse_decoded_results = if (@hasDecl(Handle, "canReuseDecodedResults")) vt.canReuseDecodedResults else null,
             .abort = vt.abort,

@@ -2378,6 +2378,135 @@ def test_artifact_backed_embedding_table_provisions_atomically(
     )
 
 
+@pytest.mark.fresh_antfly_process
+def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api):
+    """Exercise a populated table through both new consumers and an alias rollback."""
+    api = stateful_api
+    if not api.supports_restart:
+        pytest.skip("requires an owned restartable server")
+    table = f"artifact_migration_{time.time_ns()}"
+    alias = f"/tables/{table}/index-aliases/document_search"
+    old, pages, new = "document_text", "document_units_text_v3", "document_text_v3"
+    sibling = "document_units_captions_v1"
+    api.create_table(table, num_shards=1)
+
+    def stage(name, config):
+        api.put(_table_artifact_path(table, name) + "/enrichment", config)
+        assert wait_until(
+            lambda: _table_has_artifact_enrichment(api, table, name, config["kind"]),
+            timeout_s=30,
+            interval_s=0.1,
+        )
+
+    def attach(index, artifact):
+        api.create_index(
+            table,
+            index,
+            {"type": "full_text", "field": "text", "sources": [{"artifact": artifact}]},
+        )
+
+    def bind(index, key, expected=None):
+        body = {"index": index, "idempotency_key": key, "require": "complete"}
+        if expected:
+            body["expected_index"] = expected
+        assert api.put(alias, body)["index"] == index
+        assert api.get(alias)["index"] == index
+
+    def search(index="document_search", term="migrationcanary", limit=5):
+        return _query_source_ids(
+            api.query_table(
+                table,
+                {
+                    "full_text_index": index,
+                    "full_text_search": {"field": "text", "match": term},
+                    "limit": limit,
+                },
+            )
+        )
+
+    def ready(index):
+        status = api.get_index(table, index)["status"]
+        return (
+            status["milestones"]["complete"]["reached"]
+            and status.get("doc_count", 0) > 0
+        )
+
+    def document(text):
+        return {
+            "url": "data:text/plain;base64," + base64.b64encode(text.encode()).decode(),
+            "filename": "sample.txt",
+            "mime_type": "text/plain",
+            "version": "1",
+        }
+
+    units = _document_units_asset_enrichment()
+    chunk = {
+        "kind": "chunk",
+        "source_artifact_name": DOCUMENT_UNITS_ARTIFACT,
+        "field": "text",
+        "chunk_size": 256,
+        "full_text_index": True,
+    }
+    stage(DOCUMENT_UNITS_ARTIFACT, units)
+    stage("document_chunks_v1", chunk)
+    attach(old, "document_chunks_v1")
+    docs = {f"row{i}": document(f"word {i}") for i in range(129)}
+    docs["original"] = document("migrationcanary")
+    api.batch_write(table, inserts=docs, sync_level="full_index")
+    assert wait_until(lambda: ready(old), timeout_s=60, interval_s=0.25)
+    bind(old, "initial")
+    assert search() == ["original"]
+    baseline = _manifest_ready(api, table, "original")
+    assert baseline
+    stage(sibling, units)
+    stage("document_units_v3", units)
+    # Producer registration is not atomic. This write already has a page
+    # when the new chunk producer arrives and must still be searchable.
+    api.batch_write(
+        table, inserts={"pilot": document("pilotcanary")}, sync_level="full_index"
+    )
+    stage("document_chunks_v3", {**chunk, "source_artifact_name": "document_units_v3"})
+    attach(pages, "document_units_v3")
+    assert search() == ["original"]
+    attach(new, "document_chunks_v3")
+    assert search() == ["original"]
+    api.batch_write(
+        table, inserts={"late": document("concurrentcanary")}, sync_level="write"
+    )
+    api.restart_server()
+
+    def migrated():
+        assert search() == ["original"]
+        return ready(pages) and ready(new) and ready(old)
+
+    assert wait_until(migrated, timeout_s=90, interval_s=0.25)
+    assert (
+        _manifest_ready(api, table, "original")["generation"] == baseline["generation"]
+    )
+    # The historical document must not acquire an unrelated extraction.
+    # The concurrent source write must still receive the full producer plan.
+    for key, expected in (("original", 404), ("late", 200)):
+        response = api._request("GET", _document_artifact_path(table, key, sibling))
+        assert response.status_code == expected, response.text[:500]
+    # One pre-admission chunk can be missing even with complete producer
+    # receipts and a clean replay cursor. Check every source before cutover.
+    for index in (old, pages, new):
+        assert search(index) == ["original"]
+        assert search(index, "pilotcanary") == ["pilot"]
+        assert search(index, "concurrentcanary") == ["late"]
+        assert set(search(index, "word", len(docs))) == set(docs) - {"original"}
+    bind(new, "promote", old)
+    assert search() == ["original"]
+    assert search(term="concurrentcanary") == ["late"]
+    api.restart_server()
+    assert api.get(alias)["index"] == new
+    assert search() == ["original"]
+    assert search(term="pilotcanary") == ["pilot"]
+    bind(old, "rollback", new)
+    assert search() == ["original"]
+    assert search(term="concurrentcanary") == ["late"]
+
+
 def test_adding_artifact_embedding_index_preserves_populated_full_text_across_restarts(
     stateful_api, openai_embedder
 ):
