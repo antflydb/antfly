@@ -1741,12 +1741,6 @@ pub const ResourceManager = struct {
         cache: Cache,
         reclaimer: u64 = 0,
         fn reclaim(ptr: *anyopaque, target: u64) u64 {
-            return reclaimChunks(ptr, target, false);
-        }
-        fn trimIdle(ptr: *anyopaque, target: u64) u64 {
-            return reclaimChunks(ptr, target, true);
-        }
-        fn reclaimChunks(ptr: *anyopaque, target: u64, comptime idle: bool) u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             // Cache admission normally takes cache -> allocator locks. Reverse
             // that order only with tryLock on both; never wait for an owner.
@@ -1758,17 +1752,6 @@ pub const ResourceManager = struct {
             defer allocator_residency.Guard.endReclaim();
             const before = self.budget.reservation.bytes;
             // Spare credit is cheaper to return than useful cached payloads.
-            if (idle) {
-                // Keep physical credit until the final page is unmapped.
-                // Cache hits can proceed under their own lock while the
-                // allocator serializes this batch with cold allocations.
-                const remaining = target -| self.budget.unusedCredit();
-                const floor = self.budget.reservation_floor;
-                self.budget.reservation_floor = before;
-                self.cache.trimIdleExtensions(remaining);
-                self.budget.reservation_floor = floor;
-                return self.budget.releaseUnusedCredit();
-            }
             _ = self.budget.releaseUnusedCredit();
             const remaining = target -| (before - self.budget.reservation.bytes);
             if (remaining != 0) {
@@ -1780,6 +1763,36 @@ pub const ResourceManager = struct {
             // Admission relief, rather than logical payload bytes freed.
             return before - self.budget.reservation.bytes;
         }
+
+        fn trimIdle(ptr: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const budget = &self.budget;
+            if (target == 0 or !allocator_residency.Guard.allowed() or !budget.allocator_mutex.tryLock()) return 0;
+            const spare = budget.unusedCredit();
+            if (spare >= target) {
+                defer budget.allocator_mutex.unlock();
+                budget.reservation.shrink(target);
+                return target;
+            }
+            const backing = budget.backing;
+            budget.allocator_mutex.unlock();
+
+            // Cold fills may need this allocator under the lookup lock.
+            // Unmap through the page backing outside both locks. The registry
+            // pins the owner and the live charge still covers every page.
+            const freed = self.cache.trimIdleExtensions(target - spare, backing);
+            if (freed != 0) {
+                lockAtomic(&budget.allocator_mutex);
+            } else if (spare == 0 or !budget.allocator_mutex.tryLock()) return 0;
+            defer budget.allocator_mutex.unlock();
+            // Reconcile with the current balance, preserving any new credit
+            // acquired by a concurrent fill. Wake admissions once per batch.
+            budget.live_bytes -= freed;
+            const release = @min(spare + freed, budget.unusedCredit());
+            budget.reservation.shrink(release);
+            return release;
+        }
+
         fn deinit(self: *@This()) void {
             self.budget.reservation.manager.unregisterReclaimer(self.reclaimer);
             self.cache.deinit();
@@ -7841,7 +7854,9 @@ test "SQL host allocator optional residency includes owned spare credit and pres
 
 test "external lake native chunk reclamation lets readers run through idle page frees" {
     const a = std.testing.allocator;
-    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = a };
+    const FreeLockProbe = @import("test_allocator.zig").FreeLockProbe;
+    var allocator_probe = FreeLockProbe{ .backing = a };
+    var probe = FreeLockProbe{ .backing = allocator_probe.allocator() };
     var manager = ResourceManager.init(.{ .identity_allocator = a, .memory_budget = .{ .soft_limit_bytes = 1 } });
     defer manager.deinit(a);
     manager.post_ingest_reclaim = true;
@@ -7871,9 +7886,13 @@ test "external lake native chunk reclamation lets readers run through idle page 
     const epoch = manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch;
     manager.foreground_write_quiet_until_ns.store(1, .release);
     probe.mutex = &cache.mutex;
+    // A miss can grow the map or free an uncached lease under the cache
+    // lock. Waiting on the allocator there would block unrelated hits.
+    allocator_probe.mutex = &owner.budget.allocator_mutex;
     probe.charge = &owner.budget.reservation.bytes;
     const freed = manager.trimAfterIngest();
     try probe.expectUnlocked();
+    try allocator_probe.expectUnlocked();
     try std.testing.expectEqual(before, probe.charge_at_free);
     try std.testing.expectEqual(epoch + 1, manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch);
     try std.testing.expectEqual(1, cache.entries.count());
@@ -7901,13 +7920,19 @@ test "external lake native chunk reclamation returns allocator credit for requir
         const before = owner.budget.reservation.bytes;
         try std.testing.expect(before > owner.budget.live_bytes);
 
+        // A tiny soft excess should leave both the payload and the rest
+        // of its amortized allocation credit intact.
+        try std.testing.expectEqual(1, ResourceManager.NativeChunks.trimIdle(owner, 1));
+        try std.testing.expectEqual(before - 1, owner.budget.reservation.bytes);
+        try std.testing.expectEqual(1, cache.entries.count());
+
         // Both reservations used to fail even after payload eviction. Spare
         // credit alone serves the smaller request; the larger needs eviction.
         var query = try manager.reserve(.dense_search_working_set, required);
         defer query.release();
         try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), cache.entries.count());
         try std.testing.expectEqual(owner.budget.live_bytes, owner.budget.reservation.bytes);
-        try std.testing.expectEqual(before - owner.budget.reservation.bytes, manager.snapshot().reclaimed_bytes);
+        try std.testing.expectEqual(before - 1 - owner.budget.reservation.bytes, manager.snapshot().reclaimed_bytes);
         try std.testing.expect(manager.snapshot().memory.used_bytes <= 2 * MiB);
     }
 }
