@@ -172,6 +172,41 @@ ladder remain independently required.
   completion and both orders of paired latency measurements. A complete
   manifest still requires explicit performance review.
 
+#### Baseline recovery and fixed-rate diagnostic
+
+- [x] Unmodified `2e43c68246` failed to build at the relational scan.
+  Isolated run 1361 completed 86/86 build steps after switching the
+  scan to the opaque session API. The relational snapshot passed.
+  Merged #2249 as `cb0ed1c534`, tree-identical to the tested patch.
+  The candidate includes that commit via `c9278c33eb`.
+- [x] Run 1367 used the previous 1356 binaries and harness `cf3cea2510`
+  at 3 s per reader, 960 rows, four shards and 20 rotations.
+  No missed slots. Earlier upstream `15490c0932` returned a mixed
+  histogram on one of eight reads. The candidate passed 8/8 with
+  activation off and 12/12 with migration. All four migrated groups
+  advanced from 1 to 21. Both final routes observed the same revisions.
+  Write p99 was 257 ms off and 459 ms migrated. The short sample and
+  pre-run loads of 9.65–10.92 preclude release conclusions.
+- [ ] Repeat with the buildable current main and fresh candidate binaries.
+  Account for upstream correctness separately from candidate write cost.
+
+#### Native reader boundary
+
+- [x] Runs 1362 and 1363 reproduced a document-write failure with and
+  without #2249. Passing a test-owned DB through a shallow layout check
+  left nested index owners with different compiled layouts. Matching
+  only the repair fields failed runs 1365–1366. Keep production layouts
+  unchanged and open each compiled fixture in the production client.
+- [x] Run 1373 reproduced a separate freshness assumption. Of 15 fresh
+  published readers, eight returned no replacement hit at revision 1
+  and seven returned the replacement at revision 2. Require agreement
+  with the observed revision and issue an independent bounded at_least
+  query requiring revision 2. Retain the original rev-1 reader through
+  replacement and verify scoring, hydration and cancellation.
+- [x] Run 1374 passed all seven opaque session tests. Thirty serial
+  repeats of that binary passed 210 checks with zero reported leaks.
+  Require the compiled relational, ranked and document probes at release.
+
 #### Diagnostic evidence, December 22
 
 - [x] Run 1350 passed both descriptor tests. Run 1355 passed both

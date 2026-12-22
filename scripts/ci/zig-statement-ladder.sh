@@ -29,9 +29,12 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(antfly-cold-split-test history-resolution-routed-test
+    targets+=(antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission")
     release_checks+=(
+        "opaque read session ranked reader survives publication across the compiled boundary"
+        "opaque read session document reader crosses native owner and retires bounded windows"
+        "opaque read session relational snapshot pages retain exact values after close"
         "owner descriptor admission reuses a split source and reopens its persisted namespace"
         "owner descriptor admission refreshes stale point captures once before execution"
         "dense replacement publishes a vector acknowledged after its build snapshot"

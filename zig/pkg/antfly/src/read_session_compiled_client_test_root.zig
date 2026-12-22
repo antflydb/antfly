@@ -23,23 +23,14 @@ pub const antfly_sources = @import("source_owner_physical.zig");
 
 test "opaque read session crosses independently compiled production client and provider" {
     const Contract = local.storage_engine.session_contract;
-    const Native = @import("antfly_runtime_abi").native_abi.TypeContract;
     const Bridge = struct {
-        extern fn antfly_read_session_client_probe_v1(?*anyopaque, *const Native, *const Allocator, *Contract.ProbeResult) callconv(.c) u32;
+        extern fn antfly_read_session_client_probe_v1([*]const u8, usize, *const Allocator, *Contract.ProbeResult) callconv(.c) u32;
     };
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("opaque-session-compiled-client");
     defer directory.cleanup();
-    var database = try DB.open(alloc, directory.path(), .{});
-    defer database.close();
-    try database.setSchemaJson(alloc,
-        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"label":{"type":"string"},"amount":{"type":"number","x-antfly-sql-type":"numeric"},"numbers":{"type":"sql_array","x-antfly-sql-type":"int64","nullable":true}},"additionalProperties":false}}}}
-    );
-    try database.batch(.{ .timestamp_ns = 100, .writes = &.{.{ .key = "a", .value = "{\"id\":9007199254740993,\"label\":\"retained across close\"}" }} });
-    try database.batch(.{ .writes = &.{.{ .key = "typed-values", .value = "{\"amount\":9007199254740993.2500,\"numbers\":{\"dimensions\":[{\"length\":2,\"lower_bound\":-3}],\"values\":[\"9007199254740993\",null],\"sql_nulls\":[false,true]}}" }} });
-    const layout = Native.of(DB);
     var receipt: Contract.ProbeResult = .{};
-    const status = Bridge.antfly_read_session_client_probe_v1(&database, &layout, &alloc, &receipt);
+    const status = Bridge.antfly_read_session_client_probe_v1(directory.path().ptr, directory.path().len, &alloc, &receipt);
     if (status != 0) std.debug.print("compiled session client failed: {s}\n", .{std.mem.sliceTo(&receipt.failure, 0)});
     try std.testing.expectEqual(@as(u32, 0), status);
     try std.testing.expectEqual(@as(u32, 1), receipt.schema_version);
@@ -137,50 +128,30 @@ test "opaque read session document pages and batch normalization own their outpu
 
 test "opaque read session ranked reader survives publication across the compiled boundary" {
     const Contract = local.storage_engine.session_contract;
-    const Native = @import("antfly_runtime_abi").native_abi.TypeContract;
     const Bridge = struct {
-        extern fn antfly_ranked_read_client_probe_v1(?*anyopaque, *const Native, *const Allocator, *Contract.ProbeResult) callconv(.c) u32;
+        extern fn antfly_ranked_read_client_probe_v1([*]const u8, usize, *const Allocator, *Contract.ProbeResult) callconv(.c) u32;
     };
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("opaque-ranked-reader-native");
     defer directory.cleanup();
-    var database = try DB.open(alloc, directory.path(), .{ .ttl_cleanup = .{ .enabled = false } });
-    defer database.close();
-    try database.setSchemaJson(alloc,
-        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
-    );
-    try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
-    try database.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\"}" }}, .sync_level = .full_index });
-    const layout = Native.of(DB);
     var receipt: Contract.ProbeResult = .{};
-    const status = Bridge.antfly_ranked_read_client_probe_v1(&database, &layout, &alloc, &receipt);
+    const status = Bridge.antfly_ranked_read_client_probe_v1(directory.path().ptr, directory.path().len, &alloc, &receipt);
     if (status != 0) std.debug.print("compiled ranked read failed {s}\n", .{std.mem.sliceTo(&receipt.failure, 0)});
     try std.testing.expectEqual(@as(u32, 0), status);
     try std.testing.expectEqual(@as(u32, 1), receipt.owner_page);
     try std.testing.expectEqual(@as(u32, 1), receipt.canceled);
-    var current = try database.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "body", .text = "current" } }, .limit = 1 });
-    defer current.deinit();
-    try std.testing.expectEqual(1, current.hits.len);
 }
 
 test "opaque read session document reader crosses native owner and retires bounded windows" {
     const Contract = local.storage_engine.session_contract;
-    const Native = @import("antfly_runtime_abi").native_abi.TypeContract;
     const Bridge = struct {
-        extern fn antfly_read_document_client_probe_v1(?*anyopaque, *const Native, *const Allocator, *Contract.ProbeResult) callconv(.c) u32;
+        extern fn antfly_read_document_client_probe_v1([*]const u8, usize, *const Allocator, *Contract.ProbeResult) callconv(.c) u32;
     };
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("opaque-document-reader-native");
     defer directory.cleanup();
-    var database = try DB.open(alloc, directory.path(), .{});
-    defer database.close();
-    try database.setSchemaJson(alloc,
-        \\{"version":1,"storage_mode":"document","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"padding":{"type":"string"},"v":{"type":"array","items":{"type":"number"}}},"additionalProperties":false}}}}
-    );
-    try database.addIndex(.{ .name = "document_vector", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":2}" });
-    const layout = Native.of(DB);
     var receipt: Contract.ProbeResult = .{};
-    const status = Bridge.antfly_read_document_client_probe_v1(&database, &layout, &alloc, &receipt);
+    const status = Bridge.antfly_read_document_client_probe_v1(directory.path().ptr, directory.path().len, &alloc, &receipt);
     if (status != 0) std.debug.print("compiled document reader failed: {s}\n", .{std.mem.sliceTo(&receipt.failure, 0)});
     try std.testing.expectEqual(@as(u32, 0), status);
     try std.testing.expectEqual(@as(i64, 9007199254740993), receipt.value);
