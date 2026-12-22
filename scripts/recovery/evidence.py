@@ -90,8 +90,26 @@ def enrollment_envelopes(marker):
     # A table index uses the physical generation's primary key. Require
     # that exact envelope even when the table enrollment marker is missing.
     # Other directories named wal (including archived journals) own keys.
-    if name == "wal" and directory.parent.parent.name == "indexes":
-        table = directory.parent.parent.parent
+    # Sparse and text stores can mark the index root itself. Graph
+    # directions and the full-text WAL each mark their own subdirectory.
+    index = directory
+    if (
+        name in ("wal", "forward", "reverse")
+        and directory.parent.parent.name == "indexes"
+    ):
+        index = directory.parent
+    if index.parent.name == "indexes":
+        table = index.parent.parent
+        # A published repair can keep its physical generation directory.
+        # Only the generation names emitted by the storage engine inherit
+        # the enclosing table's envelope. Unknown layouts still need a key.
+        if re.fullmatch(
+            r"\.repair-shadow-(?:[0-9a-f]{1,32}|[0-9]{1,20}-[0-9a-f]{1,16}|fresh-[0-9a-f]{1,16}-[0-9a-f]{1,16})",
+            table.name,
+        ):
+            table = table.parent
+        elif table.name.startswith(".repair-shadow-"):
+            return (directory / "directory.key",)
         if re.fullmatch(
             r"table-db(?:\.frozen-import-[0-9a-f]{64})?(?:\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+)?",
             table.name,

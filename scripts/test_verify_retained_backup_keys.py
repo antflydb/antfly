@@ -354,6 +354,9 @@ PROTECTED_STORES = (
         ("omitted", 2, "incomplete_directory_envelopes"),
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
+        ("repaired_index", 0, None),
+        ("missing_repair_stage", 2, "incomplete_directory_envelopes"),
+        ("unknown_repair_root", 2, "incomplete_directory_envelopes"),
         ("partial_table", 2, "unverified_directory_envelope"),
         ("partial_journal", 2, "unverified_directory_envelope"),
         ("partial_stage", 2, "unverified_directory_envelope"),
@@ -425,6 +428,15 @@ def test_directory_envelope_coverage(
         staged = index_owner / "directory.key"
         staged.write_bytes(first.read_bytes())
         entries.append(dict(entries[0], ref="stage", path=str(staged)))
+    if scenario == "missing_repair_stage":
+        index_owner = group / "table-db.restore-stage-1-a" / ".repair-shadow-123-0"
+    if scenario == "unknown_repair_root":
+        index_owner = primary / ".repair-shadow-other"
+    if scenario == "repaired_index":
+        for generation in ("123-0", "fresh-1efe8d1c4698-1", "ab" * 16):
+            wal = primary / f".repair-shadow-{generation}" / "indexes" / "body" / "wal"
+            wal.mkdir(parents=True)
+            (wal / "wal.protection").touch()
     index_wal = index_owner / "indexes" / "full_text_index_v0" / "wal"
     index_wal.mkdir(parents=True)
     (index_wal / "wal.protection").touch()

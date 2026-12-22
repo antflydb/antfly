@@ -7419,6 +7419,8 @@ def mounted_plan(mixed_snapshots, voter_plan, backup_plan, tmp_path):
         "extra_artifact",
         "missing_session_key",
         "missing_table_keys",
+        "missing_repaired_graph_key",
+        "missing_sparse_key",
     ],
 )
 def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
@@ -7453,6 +7455,17 @@ def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
         (root / "api-transaction-sessions" / "wal.protection").touch()
     elif fault == "missing_table_keys":
         (root / "table-directory-key.enrolled").touch()
+    elif fault in ("missing_repaired_graph_key", "missing_sparse_key"):
+        # No table enrollment marker survived. A key at the volume root
+        # cannot satisfy an index marker inside a different primary.
+        primary = root / "group-7/table-db"
+        index = primary / (
+            "indexes/terms"
+            if fault == "missing_sparse_key"
+            else ".repair-shadow-123-0/indexes/links/reverse"
+        )
+        index.mkdir(parents=True)
+        (index / "wal.protection").touch()
     result = reconcile()
     outcome = result["fleet"]["snapshot_recovery"]
     if fault:
