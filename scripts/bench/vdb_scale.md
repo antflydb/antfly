@@ -4549,7 +4549,7 @@ This isolates a cold serving set without replay or competing scan traffic.
 #### Refill verified leaves after eviction
 
 Repeat the eviction fixture with 17,408 rows and a 16,384-row prefix.
-Compare the control with `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1`.
+Compare `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=0` with the default of 1.
 Repeat the pair with `ANTFLY_BENCH_EVICT_FLAT=1` on both arms. Compare
 order within each pair. Changing traversal can change neighbors.
 
@@ -4720,9 +4720,11 @@ requests or bytes. Physical reads must be compared separately using the
 guest device counters. Neither a cache hit nor an avoided mapping establishes
 a saved disk read. These three short waves cannot qualify sustained ingestion.
 
-For a separate Linux refill diagnostic, compare `shipping refill` or
-`timed_rotation timed_refill` in that order. Only the second arm enables
-`ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1`. Neither enables hot copies.
+For a separate Linux refill diagnostic, compare `shipping no_refill` or
+`timed_rotation timed_no_refill` in that order. Only the second arm sets
+`ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=0`. Neither enables hot copies.
+Use the original `refill` and `timed_refill` arms only with older binaries
+that default to refill disabled.
 Compare physical reads and bytes at the same scheduled slots, including
 requests that finish after the competing probe.
 
@@ -7801,7 +7803,9 @@ per treatment cannot establish the warm latency bound.
 For a scale comparison, use `--policy broad_directory` with
 `shipping`, `broad`, `broad_flatten` and `broad_directory` in order.
 For `--policy broad_refill`, append a fifth run named `broad_refill`.
-The latter enables both posting residency sampling and refill. The
+The latter explicitly enables both posting residency sampling and refill.
+On Linux builds with refill on by default, this pair isolates sampling.
+Use the `shipping no_refill` scan pair to isolate refill itself. The
 checker requires topology and directory advice on the same installed
 broad rewrite, matching ordered results, and fewer reads per row
 through catch-up and validation than the preceding treatment. It flags
@@ -7845,6 +7849,8 @@ production WAL floor. Keep the 75% experimental cutoff unchanged until
 a sustained test accounts for the later cost of merging deltas. To
 isolate sampled refill on the delta path at scale, compare `shipping`,
 `checkpoint_plan` and `planned_refill` with `--policy planned_refill`.
+On Linux builds with refill on by default, both planner arms refill
+evicted postings and only `planned_refill` enables sampling.
 The comparator requires published delta advice in both planner arms and
 reports read counts and bytes through catch-up and validation.
 

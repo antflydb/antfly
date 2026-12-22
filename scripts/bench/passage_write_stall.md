@@ -8205,3 +8205,124 @@ lost recall at matched effort. Both seven-copy cases tied their controls
 (1,483 hits for repeated vectors and 1,814 with mirrored mutations).
 Exact routing requested all reconstructed prefix rows in those cases.
 Keep row split reuse experimental pending broader quality measurements.
+
+## Post-ingestion dense search
+
+Use a fresh process and the same immutable input for each arm. Keep the
+deployment's read cap, hot posting budget, filter set, query order and
+search effort fixed. Measure the first pass in the ingesting process
+before collecting any restart measurements.
+
+* `ANTFLY_BENCH_MEMORY_ATTRIBUTION=1` adds sampled posting and dense memory
+  counters to the text indexing diagnostics. Set
+  `ANTFLY_BENCH_MEMORY_ATTRIBUTION_EVERY` to adjust the batch interval.
+  Posting roots, overlays, live value blob allocations and hot leaves
+  span the process. Cache counters span one shared cache. Pinned bytes
+  are included in accounted bytes. The manager's host total can include
+  these caches, so adding the columns double-counts memory. Compare with
+  process anonymous RSS and cgroup file residency separately. A gap can
+  include other allocations or allocator retention.
+* By default, maintenance may request up to
+  16 MiB of idle scratch or cache relief per turn after two seconds without
+  writes. Only configured soft-limit excess is targeted. A single object
+  may exceed the request. Callbacks may decline, and releasing a charge
+  does not guarantee an immediate RSS drop. Set
+  `ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=0` to disable idle trimming.
+* On Linux, compare `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS` and
+  `ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY` with both values set
+  independently to 0 and 1. Mapped Linux postings default to refill
+  enabled and sampling disabled. Set
+  `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=0` for the previous behavior.
+  Sampling only acts when refill is on.
+  The larger directory case requires at least 16 probes and caps the
+  additional bitmap at 64 KiB. Only selected entries can be combined.
+  Verified and resident data remains eligible for mapped access.
+* The dense profile's `constraint_ns` includes the document filter,
+  mapping and set operations. Its nested counters are
+  `constraint_docs_ns`, `constraint_ordinals_ns`, `constraint_keys_ns`
+  and `constraint_intersect_ns`. Native key selection contributes to
+  the key timer and intersecting that selection with an existing filter
+  contributes to the intersection timer. Other operations, such as exclusion
+  unions and cleanup, contribute to the total.
+
+From `zig/`, run `zig build resource-budget-test`,
+`zig build lib-vectorindex-test -Dtest-filter="ordered posting"`,
+`zig build antfly-filtered-passage-test` and
+`zig build antfly-checkpoint-layout-test` for the local checks.
+Build `zig build install-posting-pressure -Doptimize=ReleaseFast` for
+Linux. In a writable directory set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the
+cgroup device's major and minor numbers separated by a colon and run
+`posting-pressure` once per `ANTFLY_BENCH_PRESSURE_MODE` of `mapped` and
+`refill`. The fixture verifies identical scores, order and scan charges
+after evicting its own synced file. Planned read calls and device reads
+are separate measurements.
+
+### Dense filter mappings on a pinned snapshot
+
+The detached query obtains vector IDs from the primary transaction it
+captured with its search generation. It cannot substitute an ordinal
+mapping published after capture. Each storage permit covers up to 256
+ordinals. By default, resource-managed snapshots use a cursor
+on a full, strictly increasing batch spanning at most 512 ordinal
+positions. Consecutive dense batches reuse the same cursor and seek
+directly to the next requested key. With storage admission enabled, each
+batch closes its cursor before handing back its permit. The lookup copies
+only requested values before advancing. Missing mappings still trigger
+the ordinary primary lookup.
+Invalid selected values still fail validation. Partial, duplicate and
+more scattered batches keep the existing point lookups.
+
+Repeated selections can reuse up to five full batches per page in
+the existing 32 MiB projection cache. A hit requires the same pinned
+LSM run version, mutable snapshot, ordered immutable memtables,
+namespace, index and every selected ordinal. A few samples choose
+placement only. Each selection can use at most 2,048 consecutive slots.
+Readers can pin the same page concurrently. Filling and eviction skip
+pinned slots. A hit checks cancellation without taking a storage permit.
+An exclusive fill, eviction or missing snapshot key falls back to the
+pinned read. New mapping pages and growth need room within the soft
+limits and skip admission when the accounting lock is busy.
+
+Set `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` to disable both
+range reads and decoded mapping reuse. Restart after changing the setting.
+
+Run the focused comparison from `zig/`.
+
+```sh
+ANTFLY_BENCH_ORDINAL_RANGE=1 zig build antfly-cold-split-test -- \
+  --test-filter "dense bulk-ingest populates primary ordinal"
+```
+
+The `snapshot_ordinal_range` rows force both strategies, including
+densities excluded by the selector. Each trial reads 32,768 mappings in
+batches of 256 from one document read transaction. At stride two it
+visits the odd ordinals followed by the even ones. Every stride covers
+all residue classes. Each mapping is checked against the same expected
+ID. The following local Debug medians in milliseconds use three samples
+per method during concurrent compilation.
+
+| Stride | Point | Cursor |
+| ---: | ---: | ---: |
+| 1 | 328 | 74 |
+| 2 | 321 | 141 |
+| 4 | 324 | 286 |
+| 8 | 323 | 560 |
+
+The shared passage loader interleaves tenant and public copies. A
+consecutive-only test can overstate the benefit. This fixture measures
+mapping cost in isolation. It does not establish the distribution of
+authorized ordinals, physical I/O, or HTTP latency on the retained corpus.
+Set `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` during the separate
+posting refill and memory reclamation trial.
+
+A second local check ran both PR trees under heavier concurrent
+compilation. The following medians use the same method. At stride four
+the direction changed across runs. These measurements motivate the
+two-position cap for controlled testing. They do not compare branches.
+
+| Stride | Main point (ms) | Main cursor (ms) | v0.3.x point (ms) | v0.3.x cursor (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 928 | 162 | 1,107 | 254 |
+| 2 | 906 | 452 | 1,327 | 867 |
+| 4 | 848 | 640 | 1,542 | 1,801 |
+| 8 | 1,042 | 1,705 | 881 | 1,676 |

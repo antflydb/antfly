@@ -100,6 +100,7 @@ i=0
 for arm in $(cat "$out/order"); do
   edge=0; budget=0; cache=0
   extra=()
+  refill=0
   if [[ "$profile" == *nodes || "$profile" == layouts* ]]; then
     case "$arm" in
       control|delta|full) ;;
@@ -145,10 +146,11 @@ for arm in $(cat "$out/order"); do
       extra+=(-e ANTFLY_BENCH_HBC_EVICT_BASES=1)
     fi
     if [[ "$profile" == layouts-interrupt ]]; then
+      refill=1
       interrupt=1
       if [[ "$arm" == resume ]]; then interrupt=2; fi
       extra+=(-e ANTFLY_BENCH_HBC_INTERRUPT="$interrupt" -e ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1
-        -e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1 -e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
+        -e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1)
     fi
     if [[ "$profile" == layouts-reserve ]]; then
       edge=1
@@ -167,7 +169,8 @@ for arm in $(cat "$out/order"); do
       extra+=(-e ANTFLY_BENCH_WORKER_IO=1 -e ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=1)
       if [[ "$arm" == *-dir ]]; then extra+=(-e ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=1); fi
       if [[ "$arm" == active-refill-dir ]]; then
-        extra+=(-e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1 -e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
+        refill=1
+        extra+=(-e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1)
       fi
       if [[ "$arm" == parked* ]]; then extra+=(-e ANTFLY_BENCH_PARK_CHECKPOINT_READER=1); fi
     fi
@@ -183,7 +186,7 @@ for arm in $(cat "$out/order"); do
       extra+=(-e ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY=1)
     fi
     if [[ "$arm" == coupled || "$arm" == direct || "$arm" == sampled || "$arm" == refill || "$profile" == layouts-refill || "$profile" == layouts-combined ]]; then
-      extra+=(-e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1)
+      refill=1
     fi
     if [[ "$arm" == window ]]; then
       extra+=(-e ANTFLY_EXPERIMENT_PATCH_WINDOW=1 -e ANTFLY_EXPERIMENT_DELTA_PATCH_READS=1
@@ -205,6 +208,7 @@ for arm in $(cat "$out/order"); do
   log="$out/$i-$arm.log"
   docker run --rm --network none --cpus 4 --memory 8g --memory-swap 8g \
     --device-read-iops "$dev:300" -v "$bin:/bench:ro" ${extra[@]+"${extra[@]}"} \
+    -e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS="$refill" \
     -e ANTFLY_BENCH_DENSE_IO_DEVICE="$id" -e ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES="$edge" \
     -e ANTFLY_BENCH_HBC_CYCLES=3 -e ANTFLY_EXPERIMENT_SCAN_EDGES=0 \
     -e ANTFLY_BENCH_WAVE_RSS=1 -e ANTFLY_BENCH_HBC_PROCESS_ALLOCATOR=1 \
