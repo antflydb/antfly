@@ -286,6 +286,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const MutationWriteBuffers = struct {
             alloc: Allocator,
             use_preprepared_rows: bool,
+            // All receipt and document revision writes borrow the same
+            // sequence through staging and the durability wait.
+            source_revision: [8]u8 = undefined,
             store_writes: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty,
             owned_store_keys: std.ArrayListUnmanaged([]u8) = .empty,
             owned_store_values: std.ArrayListUnmanaged([]u8) = .empty,
@@ -304,6 +307,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
             vector_store_field_names: [][]u8 = &.{},
+
+            fn stageCoverage(
+                buffers: *@This(),
+                core: anytype,
+                outcomes: []const execution_resources.PrecomputedCoverageOutcome,
+            ) !index_manager_mod.IndexManager.LocalCoverageGuard {
+                return appendPrecomputedCoverageOutcomeMutations(
+                    buffers.alloc,
+                    core.store,
+                    core.index_manager,
+                    outcomes,
+                    &buffers.source_revision,
+                    &buffers.store_writes,
+                    &buffers.delete_keys,
+                    &buffers.owned_store_keys,
+                    &buffers.owned_store_values,
+                );
+            }
 
             noinline fn deinit(buffers: *@This()) void {
                 for (buffers.identity_visibility_deletes.items) |key| buffers.alloc.free(key);
@@ -800,7 +821,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 preparation_alloc,
                                 effective_req,
                                 extracted_rows,
-                                preparation.write_plan.?.plan().*,
+                                preparation.write_plan.?.plan(),
                             );
                         }
                     }
@@ -3157,6 +3178,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // responsible only for requests retained in generated_enrichment_refs.
             // Local producer receipts are fenced by the latest primary mutation,
             // not by the immutable document identity. Stamp in the primary batch.
+            std.mem.writeInt(u64, &write_buffers.source_revision, sequence, .little);
             if (S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets() and !try orderedCoverageActive(S.ownerField(self, "core").*.store)) {
                 const readiness = @import("artifact_producer_readiness.zig");
                 for (write_buffers.identity_upsert_keys.items, write_buffers.identity_upsert_write_indexes.items) |document, write_index| {
@@ -3167,13 +3189,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         S.ownerField(self, "alloc").*.free(key);
                         return err;
                     };
-                    const value = try S.ownerField(self, "alloc").*.alloc(u8, 8);
-                    write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, value) catch |err| {
-                        S.ownerField(self, "alloc").*.free(value);
-                        return err;
-                    };
-                    std.mem.writeInt(u64, value[0..8], sequence, .little);
-                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = value });
+                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = &write_buffers.source_revision });
                 }
                 for (effective_req.deletes) |document| {
                     const key = try readiness.localPrimaryRevisionKeyAlloc(S.ownerField(self, "alloc").*, document);
@@ -3184,21 +3200,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
                 }
             }
-            var local_coverage_guard = if (precomputed_generated.coverage_outcomes.len != 0)
-                S.ownerField(self, "core").*.index_manager.lockLocalCoverage()
-            else
-                index_manager_mod.IndexManager.LocalCoverageGuard{};
-            defer local_coverage_guard.release();
-            try appendPrecomputedCoverageOutcomeMutations(
-                S.ownerField(self, "alloc").*,
-                S.ownerField(self, "core").*.store,
-                S.ownerField(self, "core").*.index_manager,
-                precomputed_generated.coverage_outcomes,
-                sequence,
-                &write_buffers.store_writes,
-                &write_buffers.owned_store_keys,
-                &write_buffers.owned_store_values,
-            );
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.extra_store_writes);
             if (opts.outcome_marker_write) |marker| try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, marker);
             if (req.merge_page) |page| if (page.integrity.len != 0) {
@@ -3320,11 +3321,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (generated_acceptance) |*acceptance| acceptance.deinit();
             const commit_participant = if (generated_acceptance) |*acceptance| acceptance.participant() else if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null;
 
-            if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             if (comptime @import("builtin").is_test) if (test_before_primary_commit) |hook| {
                 test_before_primary_commit = null;
                 try hook.run(hook.ptr);
             };
+            // Background publication owns its index guard before it updates
+            // counters. Finish all catalog and index preparation before taking
+            // that same coverage lock, and hold it through physical staging.
+            var local_coverage_guard = try write_buffers.stageCoverage(S.ownerField(self, "core").*, precomputed_generated.coverage_outcomes);
+            defer local_coverage_guard.release();
+            if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             // Validate the actual atomic effect set, including coverage, source
             // revisions, counters and the journal. Preparation checks bound work
             // between producers; this final check bounds durable amplification.

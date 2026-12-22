@@ -133,8 +133,7 @@ pub const Due = struct {
     documents: [][]const u8,
     replanned_slots: std.StaticBitSet(max_documents) = .empty,
     pub fn deinit(self: Due, a: A) void {
-        for (self.groups) |group| a.free(group.doc_key);
-        a.free(self.groups);
+        @import("enrichment_worker.zig").freePendingDocumentGroups(a, self.groups);
         a.free(self.tokens);
         for (self.documents) |document| a.free(document);
         a.free(self.documents);
@@ -928,6 +927,12 @@ pub const State = struct {
     /// Called only for a currently planned primary document. Obsolete producer
     /// definitions can retire without forgiving another producer's retry clock.
     pub fn prepareDocument(self: *State, a: A, encoded: []const u8, source_digest: ?[32]u8, definitions: []const u64, now_ms: u64) !PreparedDocument {
+        return self.prepareSelection(a, encoded, source_digest, definitions, now_ms, null);
+    }
+
+    /// A producer-scoped journal record cannot retire budgets from other
+    /// records simply because it does not include their definitions.
+    pub fn prepareSelection(self: *State, a: A, encoded: []const u8, source_digest: ?[32]u8, definitions: []const u64, now_ms: u64, selected_sequence: ?u64) !PreparedDocument {
         var changed = false;
         var delayed: std.ArrayListUnmanaged(u64) = .empty;
         defer delayed.deinit(a);
@@ -942,6 +947,10 @@ pub const State = struct {
             while (j < ticket.budgets.items.len) {
                 const budget = ticket.budgets.items[j];
                 if (budget.logical_fingerprint != 0 and std.mem.indexOfScalar(u64, definitions, budget.logical_fingerprint) == null) {
+                    if (selected_sequence != null and ticket.sequence != selected_sequence.?) {
+                        j += 1;
+                        continue;
+                    }
                     self.invalidateBudgetIndex();
                     _ = ticket.budgets.swapRemove(j);
                     ticket.dirty = true;
@@ -962,6 +971,22 @@ pub const State = struct {
         }
         return .{ .delayed = try delayed.toOwnedSlice(a), .changed = changed };
     }
+    /// A later discovery can select a new dependent of a sleeping producer.
+    /// Keep its own journal position without charging a provider attempt.
+    pub fn inheritedDelay(self: State, document: []const u8, source_digest: ?[32]u8, sequence: u64, logical: u64, now_ms: u64) ?Budget {
+        var inherited: ?Budget = null;
+        for (self.tickets.items) |ticket| {
+            if (!std.mem.eql(u8, ticket.document, document) or !std.meta.eql(ticket.source_digest, source_digest)) continue;
+            for (ticket.budgets.items) |budget| {
+                if (budget.logical_fingerprint != logical) continue;
+                if (ticket.sequence == sequence and budget.deadline_ms > now_ms) return null;
+                if (budget.deadline_ms > now_ms and (inherited == null or budget.deadline_ms > inherited.?.deadline_ms))
+                    inherited = budget;
+            }
+        }
+        return inherited;
+    }
+
     pub fn hasActiveDocumentBudget(self: State, document: []const u8, source_digest: ?[32]u8, logical: u64) bool {
         for (self.tickets.items) |ticket| {
             if (!std.mem.eql(u8, ticket.document, document) or !std.meta.eql(ticket.source_digest, source_digest)) continue;
@@ -992,15 +1017,38 @@ pub const State = struct {
     }
 
     pub fn retireSuperseded(self: *State, a: A, group: Group, encoded: []const u8, source_digest: ?[32]u8) void {
+        // A full plan can replace earlier selections after its lanes drain.
+        // Identical overwrites still need a receipt at the latest sequence.
+        // Coalesce only clocks that actually made it into that new ticket.
+        const replacement: []const Budget = if (group.producers == null and group.first_target_sequence == 0) blk: {
+            for (self.tickets.items) |ticket| {
+                if (ticket.sequence == group.sequence and std.mem.eql(u8, ticket.document, encoded) and
+                    std.meta.eql(ticket.source_digest, source_digest)) break :blk ticket.budgets.items;
+            }
+            break :blk &.{};
+        } else &.{};
         var i: usize = 0;
         while (i < self.tickets.items.len) {
             const ticket = &self.tickets.items[i];
-            if (ticket.sequence < group.sequence and std.mem.eql(u8, ticket.document, encoded) and !std.meta.eql(ticket.source_digest, source_digest)) {
-                self.invalidateBudgetIndex();
+            if (ticket.sequence < group.sequence and std.mem.eql(u8, ticket.document, encoded) and
+                (!std.meta.eql(ticket.source_digest, source_digest) or budgetsTransferred(ticket.budgets.items, replacement)))
+            {
                 self.removeTicket(a, i);
             } else i += 1;
         }
     }
+
+    fn budgetsTransferred(previous: []const Budget, replacement: []const Budget) bool {
+        if (replacement.len < previous.len) return false;
+        for (previous) |old| {
+            for (replacement) |new| {
+                if (new.fingerprint == old.fingerprint and new.logical_fingerprint == old.logical_fingerprint and
+                    new.deadline_ms >= old.deadline_ms and new.failures >= old.failures and new.waits >= old.waits) break;
+            } else return false;
+        }
+        return true;
+    }
+
     pub fn retire(self: *State, a: A, tokens: []const Token) void {
         for (tokens) |token| {
             for (self.tickets.items, 0..) |*ticket, i| {

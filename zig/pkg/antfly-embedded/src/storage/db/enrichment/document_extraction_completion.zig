@@ -17,6 +17,58 @@
 //! may publish usable embedded text while some pages still need inference.
 const std = @import("std");
 
+/// A successful chunker can emit no keys. Remember the child definition
+/// alongside the extraction even in that case. The name borrows the plan,
+/// catalog view, or parsed state until the sidecar is serialized.
+pub const ChunkReceipt = struct {
+    name: []const u8,
+    recipe: [64]u8,
+
+    pub fn init(plan: *const @import("../artifact_completion_plan.zig").Plan, name: []const u8) !@This() {
+        return .{ .name = name, .recipe = std.fmt.bytesToHex((try plan.unitChild(name)).definition, .lower) };
+    }
+
+    pub const Header = struct {
+        fingerprint: ?[]const u8 = null,
+        children_pending: bool = false,
+        publishing_chunks: bool = false,
+        chunk_unit_fingerprint_version: std.json.Value = .null,
+        chunk_producers: []const ChunkReceipt = &.{},
+        navigation_digest: std.json.Value = .null,
+        navigation_block_count: std.json.Value = .null,
+        navigation_block_size: std.json.Value = .null,
+
+        pub fn current(self: @This(), fingerprint: ?[]const u8) bool {
+            if (fingerprint) |expected| if (!std.mem.eql(u8, self.fingerprint orelse return false, expected)) return false;
+            return !self.children_pending and @import("document_unit_fingerprint.zig").stateVersionIsCurrent(self.chunk_unit_fingerprint_version);
+        }
+    };
+
+    const Recipes = std.StringHashMapUnmanaged(*const [64]u8);
+
+    pub fn index(a: std.mem.Allocator, receipts: []const ChunkReceipt) !Recipes {
+        var recipes = Recipes.empty;
+        errdefer recipes.deinit(a);
+        for (receipts) |*receipt| {
+            const slot = try recipes.getOrPut(a, receipt.name);
+            if (slot.found_existing or receipt.name.len == 0) return error.InvalidDocumentExtractionState;
+            slot.value_ptr.* = &receipt.recipe;
+        }
+        return recipes;
+    }
+
+    pub fn matches(self: @This(), recipes: *const Recipes) bool {
+        return std.mem.eql(u8, recipes.get(self.name) orelse return false, &self.recipe);
+    }
+
+    pub fn read(a: std.mem.Allocator, state: []const u8) !std.json.Parsed(Header) {
+        return std.json.parseFromSlice(Header, a, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidDocumentExtractionState,
+        };
+    }
+};
+
 pub const Coverage = struct {
     failed: bool = false,
     retryable: bool = false,
@@ -47,10 +99,12 @@ pub fn retryErrorForName(name: []const u8) anyerror {
 
 // Decode only the completion header. Unknown child ranges, merge operations
 // and retained unit bodies are skipped by the typed streaming JSON parser.
-const ManifestHeader = struct {
+pub const ManifestHeader = struct {
     const Merge = struct { status: ?[]const u8 = null };
+    manifest_version: u64 = 0,
     source_fingerprint: []const u8 = "",
     unit_count: u64 = 0,
+    chunk_count: u64 = 0,
     _parent_doc_key: []const u8 = "",
     _artifact_name: []const u8 = "",
     source_url: []const u8 = "",
@@ -73,7 +127,31 @@ const ManifestHeader = struct {
     ocr_failed_page_numbers: []const u64 = &.{},
     ocr_failure_details: []const struct { retryable: bool = false, error_code: ?[]const u8 = null, error_message: ?[]const u8 = null } = &.{},
 
-    fn coverage(self: @This()) Coverage {
+    /// Older sidecars may be the only source of identity. Any binding
+    /// present on the manifest must agree before reusing that sidecar.
+    pub fn matches(self: *const @This(), doc: []const u8, artifact: []const u8, fingerprint: []const u8) bool {
+        return (self._parent_doc_key.len == 0 or std.mem.eql(u8, self._parent_doc_key, doc)) and
+            (self._artifact_name.len == 0 or std.mem.eql(u8, self._artifact_name, artifact)) and
+            (self.source_fingerprint.len == 0 or std.mem.eql(u8, self.source_fingerprint, fingerprint));
+    }
+
+    pub fn terminalFailure(self: *const @This()) bool {
+        if (self.last_error != null or std.mem.eql(u8, self.route_type orelse "", "error") or
+            std.mem.eql(u8, self.merge_status orelse "", "failed")) return true;
+        if (self.merge_plan orelse self.merge) |plan| if (std.mem.eql(u8, plan.status orelse "", "failed")) return true;
+        return self.chunk_count == 0 and (self.ocr_failed_count != 0 or self.ocr_failed_page_numbers.len != 0);
+    }
+
+    pub fn failureCause(self: *const @This()) ?[]const u8 {
+        for (self.ocr_failure_details) |detail| {
+            if (detail.error_code) |code| if (isUnitFailureCode(code)) return code;
+            const name = unitFailureCode(detail.error_message orelse continue);
+            if (isUnitFailureCode(name)) return name;
+        }
+        return null;
+    }
+
+    pub fn coverage(self: *const @This()) Coverage {
         var value: Coverage = .{
             .failed = (if (self.unsupported_reason) |reason| reason.len != 0 else false) or
                 self.incomplete_unit_count != 0 or self.retryable_incomplete_unit_count != 0 or
@@ -91,13 +169,13 @@ const ManifestHeader = struct {
         return value;
     }
 
-    fn state(self: @This()) PublicationState {
+    fn state(self: *const @This()) PublicationState {
         const publication = self.mergeState();
         if (publication != .complete) return publication;
         return if (self.coverage().failed) .failed else .complete;
     }
 
-    fn mergeState(self: @This()) PublicationState {
+    fn mergeState(self: *const @This()) PublicationState {
         const route = self.route_type orelse return .pending;
         if (route.len == 0) return .pending;
         if (std.mem.eql(u8, route, "error") or self.last_error != null) return .failed;
@@ -117,11 +195,24 @@ const ManifestHeader = struct {
     }
 };
 
-fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Parsed(ManifestHeader) {
+pub fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Parsed(ManifestHeader) {
     return std.json.parseFromSlice(ManifestHeader, alloc, manifest, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionManifest,
     };
+}
+
+/// A malformed optional field disqualifies reuse but must not let an
+/// ordinary replacement restart the generation at one.
+pub fn previousGeneration(a: std.mem.Allocator, manifest: ?[]const u8) !u64 {
+    const raw = manifest orelse return 0;
+    const parsed = std.json.parseFromSlice(struct { generation: u64 = 0 }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.SyntaxError, error.UnexpectedEndOfInput => return 0,
+        else => return error.InvalidDocumentExtractionManifest,
+    };
+    defer parsed.deinit();
+    return parsed.value.generation;
 }
 
 /// An unchanged source may reuse a fully published diagnostic. Keep this
@@ -129,9 +220,22 @@ fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Parsed(
 pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8, terminal_execution: ?[]const u8) !bool {
     var parsed = try parseHeader(alloc, manifest);
     defer parsed.deinit();
-    const h = parsed.value;
+    return reusableHeader(alloc, &parsed.value, manifest, fingerprint, terminal_execution);
+}
+
+pub fn reusableHeader(alloc: std.mem.Allocator, h: *const ManifestHeader, manifest: []const u8, fingerprint: []const u8, terminal_execution: ?[]const u8) !bool {
+    if (h.source_fingerprint.len != 0 and !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return false;
+    // Version two introduced an explicit owner and merge receipt. Only
+    // older publications may rely on a sidecar alone.
+    if (h.manifest_version >= 2 and (h.generation == 0 or h.source_fingerprint.len == 0 or
+        h._parent_doc_key.len == 0 or h._artifact_name.len == 0 or h.mergeState() != .complete)) return false;
     const coverage = h.coverage();
-    if (!coverage.failed) return h.state() != .failed;
+    if (!coverage.failed) {
+        if (h.last_error != null or std.mem.eql(u8, h.route_type orelse "", "error")) return false;
+        // A legacy sidecar can predate the merge protocol. Once a merge
+        // is declared, in-progress or failed work cannot satisfy a retry.
+        return (h.merge_plan == null and h.merge == null and h.merge_status == null) or h.mergeState() == .complete;
+    }
     if (terminal_execution == null or coverage.retryable or h.last_error != null or h.unsupported_reason != null or
         !std.mem.eql(u8, h.route_type orelse "", "pdf") or h.generation == 0 or
         h.incomplete_unit_count == 0 or h.ocr_failed_count != h.incomplete_unit_count or
@@ -145,11 +249,11 @@ pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8
     if (merge) |m| if (!std.mem.eql(u8, m.status orelse "", "converged")) return false;
     if (h.merge_status) |status| if (!std.mem.eql(u8, status, "converged")) return false;
     if (merge == null and h.merge_status == null) return false;
-    // Source and execution evidence are only needed on this uncommon path.
-    const Binding = struct { source_fingerprint: []const u8 = "", execution: ?std.json.Value = null };
+    if (!std.mem.eql(u8, h.source_fingerprint, fingerprint)) return false;
+    // Decode execution evidence only on this uncommon path.
+    const Binding = struct { execution: ?std.json.Value = null };
     var binding = try std.json.parseFromSlice(Binding, alloc, manifest, .{ .ignore_unknown_fields = true });
     defer binding.deinit();
-    if (!std.mem.eql(u8, binding.value.source_fingerprint, fingerprint)) return false;
     const stored = binding.value.execution orelse return terminal_execution.?.len == 0;
     if (terminal_execution.?.len == 0) return false;
     var requested = try std.json.parseFromSlice(std.json.Value, alloc, terminal_execution.?, .{});
@@ -195,7 +299,10 @@ pub const Snapshot = struct {
 pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
     var parsed = try parseHeader(alloc, manifest);
     defer parsed.deinit();
-    const h = parsed.value;
+    return snapshotFromHeader(&parsed.value);
+}
+
+pub fn snapshotFromHeader(h: *const ManifestHeader) !Snapshot {
     const converged_pdf = (h.ocr_failed_count != 0 or (h.ocr_attempted_count orelse 0) != 0) and h.mergeState() == .complete and std.mem.eql(u8, h.route_type orelse "", "pdf");
     const retained: ?u64 = if (!converged_pdf) 0 else if (h.ocr_attempted_count) |attempts|
         std.math.sub(u64, attempts, h.ocr_failed_count) catch null
@@ -218,6 +325,50 @@ pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
     return (try snapshot(alloc, manifest)).complete();
+}
+
+test "producer readiness local receipt migration refuses incomplete modern manifests" {
+    const a = std.testing.allocator;
+    const manifest =
+        \\{"manifest_version":2,"generation":9,"_parent_doc_key":"doc","_artifact_name":"units","source_fingerprint":"rev","route_type":"pdf","merge_status":"converged"}
+    ;
+    try std.testing.expect(try reusableForUnchangedSource(a, manifest, "rev", null));
+    // Older unversioned publications relied solely on their sidecar.
+    try std.testing.expect(try reusableForUnchangedSource(a, "{}", "rev", null));
+    for ([_][]const u8{ "\"generation\":9,", "\"_parent_doc_key\":\"doc\",", "\"_artifact_name\":\"units\",", "\"source_fingerprint\":\"rev\",", ",\"merge_status\":\"converged\"" }) |field| {
+        const missing = try std.mem.replaceOwned(u8, a, manifest, field, "");
+        defer a.free(missing);
+        try std.testing.expect(!try reusableForUnchangedSource(a, missing, "rev", null));
+    }
+}
+
+test "producer readiness local receipt migration binds successful manifests and skips merge payloads" {
+    const a = std.testing.allocator;
+    const start =
+        \\{"route_type":"pdf","_parent_doc_key":"doc","_artifact_name":"units","source_fingerprint":"rev","last_error":null,"generation":1,"merge_plan":{"status":"converged","operations":[
+    ;
+    const op =
+        \\{"op":"upsert","range_kind":"unit","first_key":"x","key_count":1},
+    ;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, start);
+    for (0..512) |_| try body.appendSlice(a, op);
+    try body.appendSlice(a, "{}]}}");
+    const raw = body.items;
+    var storage: [8192]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&storage);
+    const parsed = try parseHeader(bounded.allocator(), raw);
+    defer parsed.deinit();
+    const h = &parsed.value;
+    try std.testing.expect(h.matches("doc", "units", "rev"));
+    try std.testing.expect(!h.matches("other", "units", "rev"));
+    try std.testing.expect(!h.matches("doc", "other", "rev"));
+    try std.testing.expect(!h.terminalFailure());
+    try std.testing.expect(try reusableHeader(a, h, raw, "rev", null));
+    try std.testing.expect(!try reusableHeader(a, h, raw, "other", null));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"route_type\":\"pdf\",\"merge_status\":\"in_progress\"}", "rev", null));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"last_error\":\"failed\"}", "rev", null));
 }
 
 test "document extraction completion retains retryable page debt" {
@@ -344,10 +495,17 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
     }
 }
 
-/// A failed merge or an inspection timeout with no attempted pages is
-/// never a stable source of prior OCR output.
-// Rebinding is only safe when the published manifest already attests to
-// these exact bytes. A stable locator or metadata fingerprint is insufficient.
+/// Validate the manifest identity before trusting its saved unit and chunk
+/// counts for receipt recovery or a new child producer.
+pub fn receiptCounts(h: *const ManifestHeader, doc: []const u8, artifact: []const u8, fingerprint: []const u8) ?struct { units: u32, chunks: usize } {
+    if (h.state() != .complete or h.generation == 0 or
+        !std.mem.eql(u8, h._parent_doc_key, doc) or !std.mem.eql(u8, h._artifact_name, artifact) or
+        fingerprint.len == 0 or !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return null;
+    return .{ .units = std.math.cast(u32, h.unit_count) orelse return null, .chunks = std.math.cast(usize, h.chunk_count) orelse return null };
+}
+
+/// Rebinding is only safe when the published manifest already attests to
+/// these exact bytes. A stable locator or metadata fingerprint is insufficient.
 pub fn canRepairPageDigests(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, url: []const u8, fingerprint: []const u8, digest: *const [64]u8) !bool {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();
@@ -358,6 +516,8 @@ pub fn canRepairPageDigests(a: std.mem.Allocator, manifest: []const u8, doc: []c
         fingerprint.len != 0 and std.mem.eql(u8, h.source_fingerprint, fingerprint);
 }
 
+/// A failed merge or an inspection timeout with no attempted pages is
+/// never a stable source of prior OCR output.
 pub fn canResumePdf(a: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8) !bool {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();

@@ -173,6 +173,7 @@ pub const BorrowedBinaryRecordScratch = struct {
 };
 
 const binary_magic = "CJ2\x00";
+const binary_header_size = binary_magic.len + @sizeOf(u16) + @sizeOf(u64) + 2;
 const FieldMask = packed struct(u8) {
     changed_doc_keys: bool = false,
     deleted_doc_keys: bool = false,
@@ -205,6 +206,167 @@ fn appendUniqueStringIndexed(alloc: Allocator, list: *std.ArrayListUnmanaged([]c
     try seen.put(alloc, owned, {});
     errdefer _ = seen.remove(owned);
     try list.append(alloc, owned);
+}
+
+/// Metadata in the existing journal key list, outside the document and
+/// artifact keyspaces. Older workers retain the ordinary document wake.
+/// Older scoped records carried a document in every output key. New
+/// records pair one producer list with each changed document, in order.
+const producer_prefix = "\x00\x00__source_replay_v1__:";
+const admission_prefix = "\x00\x00__index_replay_v1__:";
+const selection_prefix = "\x00\x00__producer_replay_v2__:";
+
+pub fn isEnrichmentReplayKey(key: []const u8) bool {
+    return internal_keys.isAssetReprocessReceiptKey(key) or std.mem.startsWith(u8, key, selection_prefix) or
+        std.mem.startsWith(u8, key, producer_prefix) or std.mem.startsWith(u8, key, admission_prefix);
+}
+
+pub const ReplayProducer = struct {
+    document: []const u8,
+    name: []const u8,
+    // Only receipt recovery carries a consumer. Admission selects outputs but
+    // retains normal generation and fingerprint checks for missing or stale data.
+    index: ?[]const u8,
+
+    pub fn decode(key: []const u8) !?ReplayProducer {
+        const admission = std.mem.startsWith(u8, key, admission_prefix);
+        if (!admission and !std.mem.startsWith(u8, key, producer_prefix)) return null;
+        const raw = key[if (admission) admission_prefix.len else producer_prefix.len..];
+        if (raw.len < 8) return error.InvalidBinaryRecord;
+        const doc_size = std.mem.readInt(u32, raw[0..4], .little);
+        const name_size = std.mem.readInt(u32, raw[4..8], .little);
+        if (doc_size >= raw.len - 8 or name_size == 0) return error.InvalidBinaryRecord;
+        const rest = raw[8 + @as(usize, doc_size) ..];
+        if (if (admission) name_size != rest.len else name_size >= rest.len) return error.InvalidBinaryRecord;
+        return .{ .document = raw[8..][0..doc_size], .name = rest[0..name_size], .index = if (admission) null else rest[name_size..] };
+    }
+
+    pub fn encode(self: ReplayProducer, alloc: Allocator) ![]u8 {
+        var sizes: [8]u8 = undefined;
+        std.mem.writeInt(u32, sizes[0..4], std.math.cast(u32, self.document.len) orelse return error.InvalidBatchRequest, .little);
+        std.mem.writeInt(u32, sizes[4..8], std.math.cast(u32, self.name.len) orelse return error.InvalidBatchRequest, .little);
+        if (self.name.len == 0) return error.InvalidBatchRequest;
+        const index = self.index orelse return std.mem.concat(alloc, u8, &.{ admission_prefix, &sizes, self.document, self.name });
+        if (index.len == 0) return error.InvalidBatchRequest;
+        return std.mem.concat(alloc, u8, &.{ producer_prefix, &sizes, self.document, self.name, index });
+    }
+};
+
+/// One scoped record has a single optional consumer. Each document has
+/// a nonempty, length-delimited list of output names. No borrowed string
+/// survives the journal callback.
+pub const ReplaySelections = struct {
+    cursor: BinaryCursor,
+    index: ?[]const u8,
+
+    fn present(record: Record) bool {
+        return record.changed_artifact_keys.len != 0 and std.mem.startsWith(u8, record.changed_artifact_keys[0], selection_prefix);
+    }
+
+    pub fn open(record: Record) !?ReplaySelections {
+        if (!present(record)) return null;
+        if (record.changed_artifact_keys.len != 1 or record.changed_doc_keys.len == 0) return error.InvalidBinaryRecord;
+        var cursor = BinaryCursor{ .raw = record.changed_artifact_keys[0], .index = selection_prefix.len };
+        const index = try cursor.readBytes(try cursor.readInt(u32));
+        return .{ .cursor = cursor, .index = if (index.len == 0) null else index };
+    }
+
+    pub fn next(self: *@This(), doc: []const u8, last: bool) !Outputs {
+        const bytes = try self.cursor.readBytes(try self.cursor.readInt(u32));
+        if (bytes.len == 0 or last != (self.cursor.remaining() == 0)) return error.InvalidBinaryRecord;
+        return .{ .cursor = .{ .raw = bytes }, .document = doc, .index = self.index };
+    }
+
+    pub const Outputs = struct {
+        cursor: BinaryCursor,
+        document: []const u8,
+        index: ?[]const u8,
+
+        pub fn count(self: @This()) !u32 {
+            var row = self;
+            var n: u32 = 0;
+            while (try row.next()) |_| n += 1;
+            return n;
+        }
+
+        /// The map for a new row can borrow all names and its one owner
+        /// from one allocation in the row's arena. The document stays
+        /// borrowed only during iteration.
+        pub fn retain(self: *@This(), a: Allocator) !void {
+            const index = self.index orelse "";
+            const raw = try std.mem.concat(a, u8, &.{ index, self.cursor.raw });
+            self.cursor.raw = raw[index.len..];
+            if (self.index != null) self.index = raw[0..index.len];
+        }
+
+        pub fn next(self: *@This()) !?ReplayProducer {
+            if (self.cursor.remaining() == 0) return null;
+            const name = try self.cursor.readBytes(try self.cursor.readInt(u32));
+            if (name.len == 0) return error.InvalidBinaryRecord;
+            return .{ .document = self.document, .name = name, .index = self.index };
+        }
+    };
+};
+
+/// Refs arrive grouped by primary row. Size the two lists before taking
+/// the writer. Repeated outputs borrow the primary key, however long it is.
+/// Ordinary vector catch-up retains its historical document-only payload.
+pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, scope: union(enum) { document, producers: ?[]const u8 }) ![]u8 {
+    const alloc = arena.allocator();
+    var previous: ?[]const u8 = null;
+    const index = if (scope == .producers) scope.producers orelse "" else "";
+    if (scope == .producers and scope.producers != null and index.len == 0) return error.InvalidBatchRequest;
+    var count: usize = 0;
+    var selection_size = selection_prefix.len + @sizeOf(u32) +| index.len;
+    var document_size: usize = binary_header_size + @sizeOf(u32);
+    for (refs) |ref| {
+        if (previous == null or !std.mem.eql(u8, previous.?, ref.doc_key)) {
+            if (ref.doc_key.len > std.math.maxInt(u32)) return error.InvalidBatchRequest;
+            previous = ref.doc_key;
+            count += 1;
+            document_size = try std.math.add(usize, document_size, @sizeOf(u32) +| ref.doc_key.len);
+            selection_size +|= @sizeOf(u32);
+        }
+        if (scope == .document) continue;
+        const name = @import("../enrichment/enrichment_types.zig").generatedOutputName(ref);
+        if (name.len == 0) return error.InvalidBatchRequest;
+        selection_size +|= @sizeOf(u32) +| name.len;
+    }
+    if (count == 0 or count > std.math.maxInt(u32)) return error.InvalidBatchRequest;
+    const scoped = scope == .producers;
+    if (scoped and selection_size > std.math.maxInt(u32)) return error.InvalidBatchRequest;
+    const size = try std.math.add(usize, document_size, if (scoped) 2 * @sizeOf(u32) +| selection_size else 0);
+    var payload = try std.ArrayList(u8).initCapacity(alloc, size);
+    try encodeHeader(&payload, alloc, .{ .target_hints = &.{.enrichment} }, .{ .changed_doc_keys = true, .changed_artifact_keys = scoped });
+    try appendInt(&payload, alloc, u32, @intCast(count));
+    // Fill both sections in a single pass over the refs. Reserving the
+    // exact encoded lengths above keeps this document slice stable.
+    var documents: std.Io.Writer = .fixed(try payload.addManyAsSlice(alloc, document_size - payload.items.len));
+    if (scoped) {
+        try appendInt(&payload, alloc, u32, 1);
+        try appendInt(&payload, alloc, u32, @intCast(selection_size));
+        try payload.appendSlice(alloc, selection_prefix);
+        try appendInt(&payload, alloc, u32, @intCast(index.len));
+        try payload.appendSlice(alloc, index);
+    }
+    var i: usize = 0;
+    while (i < refs.len) {
+        const doc = refs[i].doc_key;
+        try documents.writeInt(u32, @intCast(doc.len), .little);
+        try documents.writeAll(doc);
+        const pos = payload.items.len;
+        if (scoped) try appendInt(&payload, alloc, u32, 0);
+        while (i < refs.len and std.mem.eql(u8, refs[i].doc_key, doc)) : (i += 1) {
+            if (!scoped) continue;
+            const name = @import("../enrichment/enrichment_types.zig").generatedOutputName(refs[i]);
+            try appendInt(&payload, alloc, u32, @intCast(name.len));
+            try payload.appendSlice(alloc, name);
+        }
+        if (scoped) std.mem.writeInt(u32, payload.items[pos..][0..4], @intCast(payload.items.len - pos - 4), .little);
+    }
+    std.debug.assert(documents.end == documents.buffer.len);
+    std.debug.assert(payload.items.len == size);
+    return payload.items;
 }
 
 pub fn recordFromDerivedBatch(alloc: Allocator, batch: derived_types.DerivedBatch, sequence: u64) !Record {
@@ -376,6 +538,14 @@ fn appendUniqueHintAlloc(alloc: Allocator, list: *std.ArrayListUnmanaged(TargetH
     try list.append(alloc, hint);
 }
 
+fn encodeHeader(payload: *std.ArrayListUnmanaged(u8), alloc: Allocator, record: Record, fields: FieldMask) !void {
+    try payload.appendSlice(alloc, binary_magic);
+    try appendInt(payload, alloc, u16, record.version);
+    try appendInt(payload, alloc, u64, record.sequence);
+    try payload.append(alloc, hintMask(record.target_hints));
+    try payload.append(alloc, @bitCast(fields));
+}
+
 pub fn encodeRecord(alloc: Allocator, record: Record) ![]u8 {
     var payload = std.ArrayListUnmanaged(u8).empty;
     errdefer payload.deinit(alloc);
@@ -387,11 +557,7 @@ pub fn encodeRecord(alloc: Allocator, record: Record) ![]u8 {
         .changed_artifact_keys = record.changed_artifact_keys.len > 0,
     };
 
-    try payload.appendSlice(alloc, binary_magic);
-    try appendInt(&payload, alloc, u16, record.version);
-    try appendInt(&payload, alloc, u64, record.sequence);
-    try payload.append(alloc, hintMask(record.target_hints));
-    try payload.append(alloc, @bitCast(field_mask));
+    try encodeHeader(&payload, alloc, record, field_mask);
 
     if (field_mask.changed_doc_keys) try encodeStringList(&payload, alloc, record.changed_doc_keys);
     if (field_mask.deleted_doc_keys) try encodeStringList(&payload, alloc, record.deleted_doc_keys);
@@ -712,7 +878,44 @@ fn decodeBinaryStringListBorrowedScratch(
     return list.items;
 }
 
+// Check all list boundaries, including skipped fields, before any allocation
+// derived from this record. Key payloads remain borrowed during the scan.
+fn validateBinaryRecord(raw: []const u8) !void {
+    _ = try scanBinaryRecord(raw, false);
+}
+
+/// Only a complete binary record with exactly the enrichment lane's
+/// fields can pass through without decoding and copying the payload.
+pub fn isEnrichmentProjection(raw: []const u8) bool {
+    return scanBinaryRecord(raw, true) catch false;
+}
+
+fn scanBinaryRecord(raw: []const u8, comptime enrichment_only: bool) !bool {
+    if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
+    var cursor: BinaryCursor = .{ .raw = raw, .index = binary_magic.len };
+    _ = try cursor.readBytes(@sizeOf(u16) + @sizeOf(u64));
+    const hints = try cursor.readInt(u8);
+    const mask = try cursor.readInt(u8);
+    if (enrichment_only) {
+        const fields: FieldMask = @bitCast(mask);
+        if (hints != singleHintMask(.enrichment) or fields.deleted_doc_keys or fields.overwritten_doc_keys) return false;
+    }
+    if (mask & 0xf0 != 0) return error.InvalidBinaryRecord;
+    for (0..4) |bit| {
+        if (mask & (@as(u8, 1) << @intCast(bit)) == 0) continue;
+        const count = try cursor.readInt(u32);
+        if (count > cursor.remaining() / @sizeOf(u32)) return error.UnexpectedEndOfInput;
+        for (0..count) |_| {
+            const key = try cursor.readBytes(try cursor.readInt(u32));
+            if (enrichment_only and bit == 3 and !isEnrichmentReplayKey(key)) return false;
+        }
+    }
+    if (cursor.remaining() != 0) return error.InvalidBinaryRecord;
+    return true;
+}
+
 fn decodeBinaryRecord(alloc: Allocator, raw: []const u8) !Record {
+    try validateBinaryRecord(raw);
     var cursor = BinaryCursor{
         .raw = raw[binary_magic.len..],
         .index = 0,
@@ -721,7 +924,6 @@ fn decodeBinaryRecord(alloc: Allocator, raw: []const u8) !Record {
     const version = try cursor.readInt(u16);
     const sequence = try cursor.readInt(u64);
     const target_hints = try decodeHintMaskBorrowed(alloc, try cursor.readInt(u8));
-    errdefer freeTargetHintsIfOwned(alloc, target_hints);
 
     const field_mask: FieldMask = @bitCast(try cursor.readInt(u8));
 
@@ -790,7 +992,7 @@ pub const GraphRefreshCursor = struct {
 };
 
 pub fn decodeBinaryRecordBorrowed(alloc: Allocator, raw: []const u8) !BorrowedBinaryRecord {
-    if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
+    try validateBinaryRecord(raw);
 
     var cursor = BinaryCursor{
         .raw = raw[binary_magic.len..],
@@ -800,7 +1002,6 @@ pub fn decodeBinaryRecordBorrowed(alloc: Allocator, raw: []const u8) !BorrowedBi
     const version = try cursor.readInt(u16);
     const sequence = try cursor.readInt(u64);
     const target_hints = try decodeHintMaskBorrowed(alloc, try cursor.readInt(u8));
-    errdefer freeTargetHintsIfOwned(alloc, target_hints);
 
     const field_mask: FieldMask = @bitCast(try cursor.readInt(u8));
 
@@ -838,6 +1039,8 @@ pub const RecordFields = struct {
     changed_artifact_keys: bool = true,
     asset_roots_only: bool = false,
     receipts_only: bool = false,
+    // Parked tickets only need document descriptors for grouped selections.
+    selection_documents: bool = false,
 };
 
 pub fn decodeBinaryRecordBorrowedScratch(alloc: Allocator, raw: []const u8, scratch: *BorrowedBinaryRecordScratch) !Record {
@@ -861,13 +1064,17 @@ fn decodeSelectedArtifacts(alloc: Allocator, cursor: *BinaryCursor, list: *std.A
     // or graph edge in a large publication. Still validate every encoded key.
     for (0..count) |_| {
         const key = try cursor.readBytes(try cursor.readInt(u32));
-        if (if (fields.receipts_only) internal_keys.isAssetReprocessReceiptKey(key) else internal_keys.isAssetArtifactKey(key)) try list.append(alloc, key);
+        const keep = if (fields.receipts_only)
+            isEnrichmentReplayKey(key)
+        else
+            internal_keys.isAssetArtifactKey(key);
+        if (keep) try list.append(alloc, key);
     }
     return list.items;
 }
 
 pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const u8, scratch: *BorrowedBinaryRecordScratch, fields: RecordFields) !Record {
-    if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
+    try validateBinaryRecord(raw);
     scratch.reset();
     var cursor = BinaryCursor{ .raw = raw[binary_magic.len..], .index = 0 };
     const version = try cursor.readInt(u16);
@@ -881,7 +1088,8 @@ pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const 
     if (!field_mask.overwritten_doc_keys or !fields.overwritten_doc_keys) scratch.overwritten_doc_keys.clearAndFree(alloc);
     if (!field_mask.changed_artifact_keys or !fields.changed_artifact_keys) scratch.changed_artifact_keys.clearAndFree(alloc);
     if (@popCount(hint_mask) <= 1) scratch.target_hints.clearAndFree(alloc);
-    const record: Record = .{
+    const body = cursor;
+    var record: Record = .{
         .version = version,
         .sequence = sequence,
         .target_hints = try decodeHintMaskBorrowedScratch(alloc, hint_mask, scratch),
@@ -891,6 +1099,10 @@ pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const 
         .changed_artifact_keys = try decodeSelectedArtifacts(alloc, &cursor, &scratch.changed_artifact_keys, field_mask.changed_artifact_keys, fields),
     };
     if (cursor.remaining() != 0) return error.InvalidBinaryRecord;
+    if (fields.selection_documents and !fields.changed_doc_keys and field_mask.changed_doc_keys and ReplaySelections.present(record)) {
+        var docs = body;
+        record.changed_doc_keys = try decodeBinaryStringListBorrowedScratch(alloc, &docs, &scratch.changed_doc_keys);
+    }
     return record;
 }
 
@@ -1614,4 +1826,52 @@ test "privacy change journal preserves empty document references and deletions" 
     try std.testing.expectEqualStrings("", record.changed_doc_keys[0]);
     try std.testing.expectEqual(@as(usize, 1), record.deleted_doc_keys.len);
     try std.testing.expectEqualStrings("", record.deleted_doc_keys[0]);
+}
+
+test "change journal binary decoders reject every truncated or trailing field before allocation" {
+    const a = std.testing.allocator;
+    const raw = try encodeRecord(a, .{ .changed_doc_keys = &.{ "first", "second" }, .deleted_doc_keys = &.{"deleted"}, .overwritten_doc_keys = &.{"overwritten"}, .changed_artifact_keys = &.{"artifact"}, .target_hints = &.{ .graph, .enrichment, .full_text } });
+    defer a.free(raw);
+    const Fixture = struct {
+        fn reject(payload: []const u8, expected: anyerror) !void {
+            var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+            const alloc = denied.allocator();
+            try std.testing.expectError(expected, decodeRecord(alloc, payload));
+            try std.testing.expectError(expected, decodeBinaryRecordBorrowed(alloc, payload));
+            var scratch: BorrowedBinaryRecordScratch = .{};
+            defer scratch.deinit(alloc);
+            // The last field is unselected; it still must be validated before
+            // allocating descriptors for the first, otherwise valid, field.
+            try std.testing.expectError(expected, decodeBinaryRecordBorrowedScratchSelected(alloc, payload, &scratch, .{ .changed_artifact_keys = false }));
+            try std.testing.expect(!denied.has_induced_failure);
+            try std.testing.expectEqual(@as(usize, 0), denied.allocated_bytes);
+        }
+    };
+    for (binary_magic.len..raw.len) |end| try Fixture.reject(raw[0..end], error.UnexpectedEndOfInput);
+    const trailing = try std.mem.concat(a, u8, &.{ raw, "x" });
+    defer a.free(trailing);
+    try Fixture.reject(trailing, error.InvalidBinaryRecord);
+    const forged = try a.dupe(u8, raw);
+    defer a.free(forged);
+    std.mem.writeInt(u32, forged[16..20], std.math.maxInt(u32), .little);
+    try Fixture.reject(forged, error.UnexpectedEndOfInput);
+    @memcpy(forged, raw);
+    forged[15] |= 0x80;
+    try Fixture.reject(forged, error.InvalidBinaryRecord);
+}
+
+test "change journal allocation failure releases decoded keys and hints once" {
+    const a = std.testing.allocator;
+    const raw = try encodeRecord(a, .{ .changed_doc_keys = &.{ "first", "second" }, .target_hints = &.{ .graph, .enrichment } });
+    defer a.free(raw);
+    const Fixture = struct {
+        fn run(alloc: Allocator, payload: []const u8) !void {
+            var owned = try decodeRecord(alloc, payload);
+            defer owned.deinit();
+            var borrowed = try decodeBinaryRecordBorrowed(alloc, payload);
+            defer borrowed.deinit();
+            try std.testing.expectEqualDeep(owned.record, borrowed.record);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Fixture.run, .{raw});
 }
