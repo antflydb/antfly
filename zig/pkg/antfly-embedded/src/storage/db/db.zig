@@ -121210,6 +121210,101 @@ test "producer readiness local receipt migration reads bounded keys across artif
     try std.testing.expectEqual(names.len, found);
 }
 
+test "producer readiness local receipt migration leaves unselected chunk and embedding coverage pending" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("scoped-pages");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    const store = db.core.store;
+    try manager.addEnrichment(store, .{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    try manager.addEnrichment(store, .{ .name = "pieces", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+    try manager.addEnrichment(store, .{ .name = "vectors", .kind = .embedding, .field = "text", .source_artifact_name = "pieces", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"model\"}" });
+    try manager.addAllNoBackfill(store, &.{
+        .{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"vectors\"}]}" },
+        .{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" },
+        .{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"pieces\"}]}" },
+    });
+    // The page consumer runs first. A zero chunk count here says nothing
+    // about the chunks that a later admission will generate from this page.
+    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"units"}, true, null, 128, .{ .scope_generation = manager.writePlanGeneration() });
+    defer page.deinit(a);
+    try std.testing.expect(page.target_sequence != 0);
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "pieces"));
+    for ([_][]const u8{ "pages", "semantic", "text" }, 0..) |name, i| {
+        const key = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, name, manager.coverageGenerationForIndex(name).?, "early");
+        defer a.free(key);
+        const value = try db.core.getStoreValue(a, key);
+        defer if (value) |bytes| a.free(bytes);
+        if (i == 0) {
+            try std.testing.expectEqualStrings("produced", value orelse return error.MissingPageCoverage);
+        } else if (value != null) return error.UnselectedConsumerCovered;
+    }
+}
+
+test "producer readiness local receipt migration allows background publication through foreground index preparation" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("coverage-order");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "copy", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "earlier", .value = "{\"body\":\"gold\"}" }}, .sync_level = .write });
+    const gen = db.core.index_manager.coverageGenerationForIndex("text").?;
+    const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, "text", gen, "produced");
+    defer a.free(count);
+    const prior = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, "text", gen, "earlier");
+    defer a.free(prior);
+    const Worker = struct {
+        database: *DB,
+        marker: []const u8,
+        counter: []const u8,
+        ran: bool = false,
+
+        fn publish(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // Workers can own the very index guard foreground preparation
+            // needs. Probe the lock order without blocking the test.
+            const manager = self.database.core.index_manager;
+            if (!manager.local_coverage_mutex.tryLock()) return error.CoverageLockedDuringIndexPreparation;
+            defer manager.local_coverage_mutex.unlock();
+            var txn = try self.database.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            var bytes: [8]u8 = undefined;
+            try txn.put(self.marker, "produced");
+            try txn.put(self.counter, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, 1));
+            try txn.commit();
+            self.ran = true;
+        }
+    };
+    var worker = Worker{ .database = &db, .marker = prior, .counter = count };
+    const hooks = @import("mutation_commit.zig");
+    hooks.test_before_primary_commit = .{ .ptr = &worker, .run = Worker.publish };
+    defer hooks.test_before_primary_commit = null;
+    try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"body\":\"silver\"}" }}, .sync_level = .full_index });
+    try std.testing.expect(worker.ran);
+    const total = try db.core.store.get(a, count);
+    defer a.free(total);
+    try std.testing.expectEqual(@as(u64, 2), try internal_keys.decodeDerivedCoverageOutcomeCount(total));
+}
+
 test "producer readiness local receipt migration follows vector labels without waking a sibling embedding" {
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("scoped-labels");
@@ -121609,10 +121704,45 @@ fn testMissingCounterDuringPublication(terminal: bool) !void {
                     list.deinit(alloc);
                 };
                 var name = "later".*;
-                const outcome: PrecomputedCoverageOutcome = .{ .index_name = source, .doc_key = &name, .outcome = .produced };
-                try appendPrecomputedCoverageOutcomeMutations(alloc, database.core.store, database.core.index_manager, &.{outcome}, 2, &writes, &deletes, &keys, &values);
-                // Revision, marker and restored produced counter.
-                try std.testing.expectEqual(@as(usize, 3), writes.items.len);
+                var binary = "\x00\xfflater".*;
+                var aggregate = "text".*;
+                var current = "first".*;
+                const outcomes = [_]PrecomputedCoverageOutcome{
+                    .{ .index_name = source, .doc_key = &name, .outcome = .produced },
+                    .{ .index_name = source, .doc_key = &binary, .outcome = .produced },
+                    .{ .index_name = &aggregate, .doc_key = &current, .outcome = .produced },
+                    .{ .index_name = &aggregate, .doc_key = &binary, .outcome = .skipped },
+                };
+                var revision: [8]u8 = undefined;
+                std.mem.writeInt(u64, &revision, 2, .little);
+                var guard = try appendPrecomputedCoverageOutcomeMutations(alloc, database.core.store, database.core.index_manager, &outcomes, &revision, &writes, &deletes, &keys, &values);
+                defer guard.release();
+                try std.testing.expect(guard.manager != null);
+                // One aggregate was current. The other needs a marker and
+                // counter. Both source markers need a revision and share a
+                // single restored count.
+                try std.testing.expectEqual(@as(usize, 7), writes.items.len);
+                const gen = database.core.index_manager.coverageGenerationForIndex("text").?;
+                const skipped = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, &aggregate, gen, &binary);
+                defer alloc.free(skipped);
+                for (writes.items) |pair| {
+                    if (std.mem.eql(u8, pair.key, skipped)) {
+                        try std.testing.expectEqualStrings("skipped", pair.value);
+                        break;
+                    }
+                } else return error.MissingAggregateMarker;
+                for (outcomes[0..2]) |outcome| {
+                    const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, source, gen, outcome.doc_key);
+                    defer alloc.free(marker);
+                    const revision_key = try @import("artifact_producer_readiness.zig").localReceiptRevisionKeyAlloc(alloc, marker);
+                    defer alloc.free(revision_key);
+                    for (writes.items) |pair| {
+                        if (std.mem.eql(u8, pair.key, revision_key)) {
+                            try std.testing.expectEqualSlices(u8, &revision, pair.value);
+                            break;
+                        }
+                    } else return error.MissingRevisionKey;
+                }
             }
         };
         try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Prepare.run, .{ &db, scope });

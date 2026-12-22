@@ -42776,6 +42776,11 @@ fn finalizeEmptyDocumentExtractionCoverage(
         try recordIsolatedRequestErrorNamed(runtime, window, request, cause orelse @errorName(error.DocumentExtractionProducedNoUsableText), requestAttemptNumberFor(runtime, requestFailureFingerprint(request)));
         return;
     }
+    // A scoped extraction can have pages but zero chunks simply because
+    // no chunker was selected. Its direct projections and selected vector
+    // requests settle independently. Only an unrestricted pass can close
+    // every downstream consumer here.
+    if (window.receipt_group != null) return;
     try queueCoverageOutcomeForRequest(runtime, window, request, outcome);
 }
 

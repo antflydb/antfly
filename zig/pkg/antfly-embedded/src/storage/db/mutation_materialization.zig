@@ -2726,14 +2726,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             store: *docstore_mod.DocStore,
             index_manager: *index_manager_mod.IndexManager,
             outcomes: []const PrecomputedCoverageOutcome,
-            source_sequence: u64,
+            source_revision: *const [8]u8,
             writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
             deletes: *std.ArrayListUnmanaged([]const u8),
             owned_keys: *std.ArrayListUnmanaged([]u8),
             owned_values: *std.ArrayListUnmanaged([]u8),
-        ) !void {
-            if (outcomes.len == 0) return;
-            if (try orderedCoverageActive(store)) return;
+        ) !index_manager_mod.IndexManager.LocalCoverageGuard {
+            if (outcomes.len == 0 or try orderedCoverageActive(store)) return .{};
 
             // Group once so commit preparation stays O(number of outcomes), even when
             // one batch feeds many indexes. Keys borrow from `outcomes` for this call.
@@ -2758,6 +2757,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
             defer arena.deinit();
             var writer = CoverageBuffer{ .alloc = alloc, .writes = writes, .deletes = deletes, .keys = owned_keys, .values = owned_values };
+            // Only the read-modify-write needs serialization. Keep grouping
+            // and ordered-authority checks out of the critical section.
+            var guard = index_manager.lockLocalCoverage();
+            errdefer guard.release();
             var groups = grouped.iterator();
             while (groups.next()) |group| {
                 const index_name = group.key_ptr.*;
@@ -2777,6 +2780,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     defer read.abort();
                     try counts.fillMissing(scratch, &read, source_specific);
                 }
+                const marker_prefix = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(scratch, index_name, generation);
+                const revision_prefix: []const u8 = if (source_specific) readiness.local_receipt_revision_prefix else "";
                 var changed = false;
                 var outcome_it = group.value_ptr.iterator();
                 var remaining = group.value_ptr.count();
@@ -2785,41 +2790,42 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // retained set independently of the foreground batch.
                     const page_len = @min(128, remaining);
                     remaining -= page_len;
+                    const page = try writer.markerPage(outcome_it, page_len, revision_prefix.len + marker_prefix.len);
+                    var available = page;
+                    defer writer.retainUsed(page, page.len - available.len);
                     var markers = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
                     defer markers.abort();
                     for (0..page_len) |_| {
                         const entry = outcome_it.next().?;
-                        const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(
-                            alloc,
-                            index_name,
-                            generation,
-                            entry.key_ptr.*,
-                        );
-                        errdefer alloc.free(marker_key);
-                        if (source_specific) {
-                            const revision_key = try readiness.localReceiptRevisionKeyAlloc(alloc, marker_key);
-                            var bytes: [8]u8 = undefined;
-                            try writer.putOwnedKey(revision_key, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, source_sequence));
-                        }
+                        // A source revision key ends with its marker. The
+                        // two immutable writes share the same encoded bytes.
+                        @memcpy(available[0..revision_prefix.len], revision_prefix);
+                        const key = available[revision_prefix.len..];
+                        @memcpy(key[0..marker_prefix.len], marker_prefix);
+                        const len = marker_prefix.len + internal_keys.encodeComponent(key[marker_prefix.len..], entry.key_ptr.*);
+                        const marker_key = key[0..len];
                         const existing = markers.get(marker_key) catch |err| if (err == error.NotFound) null else return err;
                         const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value|
                             std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
                         else
                             null;
                         const target = entry.value_ptr.*;
-                        if (existing_outcome != null and existing_outcome.? == target) {
-                            alloc.free(marker_key);
+                        if (source_specific) {
+                            try writes.append(alloc, .{ .key = available[0 .. revision_prefix.len + len], .value = source_revision });
+                        } else if (existing_outcome == target) {
+                            // Reuse this slot for the next aggregate probe.
                             continue;
                         }
+                        available = key[len..];
+                        if (existing_outcome == target) continue;
                         try counts.apply(marker_key, existing_outcome, target);
-                        try writes.ensureUnusedCapacity(alloc, 1);
-                        try owned_keys.append(alloc, marker_key);
-                        writes.appendAssumeCapacity(.{ .key = marker_key, .value = @tagName(target) });
+                        try writes.append(alloc, .{ .key = marker_key, .value = @tagName(target) });
                         changed = true;
                     }
                 }
                 if (changed) try counts.write(&writer);
             }
+            return guard;
         }
 
         /// The primary commit owns these buffers through backend publication.
@@ -2831,19 +2837,31 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             keys: *std.ArrayListUnmanaged([]u8),
             values: *std.ArrayListUnmanaged([]u8),
 
-            pub fn put(self: *const @This(), key: []const u8, value: []const u8) !void {
-                try self.putOwnedKey(try self.alloc.dupe(u8, key), value);
+            fn markerPage(self: *const @This(), start: std.StringHashMapUnmanaged(DerivedCoverageOutcome).Iterator, count: usize, prefix_len: usize) ![]u8 {
+                var bytes = try std.math.mul(usize, prefix_len, count);
+                var rows = start;
+                for (0..count) |_| bytes = try std.math.add(usize, bytes, internal_keys.encodedComponentLen(rows.next().?.key_ptr.*));
+                try self.keys.ensureUnusedCapacity(self.alloc, 1);
+                return self.alloc.alloc(u8, bytes);
             }
 
-            fn putOwnedKey(self: *const @This(), key: []u8, value: []const u8) !void {
-                errdefer self.alloc.free(key);
+            fn retainUsed(self: *const @This(), page: []u8, used: usize) void {
+                if (used == 0) return self.alloc.free(page);
+                // Never move bytes already referenced by a staged write.
+                const shrunk = used < page.len and self.alloc.resize(page, used);
+                self.keys.appendAssumeCapacity(if (shrunk) page[0..used] else page);
+            }
+
+            pub fn put(self: *const @This(), key: []const u8, value: []const u8) !void {
+                const owned = try self.alloc.dupe(u8, key);
+                errdefer self.alloc.free(owned);
                 try self.writes.ensureUnusedCapacity(self.alloc, 1);
                 try self.keys.ensureUnusedCapacity(self.alloc, 1);
                 try self.values.ensureUnusedCapacity(self.alloc, 1);
                 const bytes = try self.alloc.dupe(u8, value);
-                self.keys.appendAssumeCapacity(key);
+                self.keys.appendAssumeCapacity(owned);
                 self.values.appendAssumeCapacity(bytes);
-                self.writes.appendAssumeCapacity(.{ .key = key, .value = bytes });
+                self.writes.appendAssumeCapacity(.{ .key = owned, .value = bytes });
             }
 
             pub fn delete(self: *const @This(), key: []const u8) !void {
