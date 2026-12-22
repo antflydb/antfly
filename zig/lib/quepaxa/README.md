@@ -1753,6 +1753,17 @@ the row becomes readable with exactly one proposal. Both exact replays
 passed, including graph reads after cutover. The [matched crash trials](../../bench/consensus/README.md#dispatch-and-recovery-december-22)
 also checked acknowledged and unacknowledged writes on cold quorums.
 
+The [December 22 stripped ReleaseFast run](../../bench/consensus/results/hosted-public-matrix-2026-12-22-117-releasefast-macos-arm64.json)
+used the macOS arm64 server from `e2baa972b6` and fixtures at `5be88e462a`.
+All 117 scenarios passed on both engines with recovery enabled (234 cases
+in 6,359.44 seconds). Both engines succeeded on 241 routes. Eight routes
+had paired rejection coverage only. Two earlier runs each failed one case.
+The resolver fixture now retries a temporarily refused artifact read after
+namespace migration. The SQL fixture rolls back and restarts a fresh
+read-committed transaction once if its first read receives the retryable
+snapshot refusal (SQLSTATE `40001`). The original repeatable-read snapshot
+check still runs once.
+
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
 resolver progress. A cold savepoint test also received a precommit abort.
