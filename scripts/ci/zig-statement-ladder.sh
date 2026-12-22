@@ -17,12 +17,12 @@
 # Exercise one disposable local build through progressively more expensive gates.
 set -euo pipefail
 stage=${1:-medium}
-if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recovery|release)$ ]]; then
-    echo "usage: $0 [component|small|medium|isolation|recovery|release]" >&2
+if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recovery|topology|release)$ ]]; then
+    echo "usage: $0 [component|small|medium|isolation|recovery|topology|release]" >&2
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(antfly-placement-planner-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -39,9 +39,11 @@ zig build "${targets[@]}" \
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
+    "placement planner counts established voters outside an incremental planning pass" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "rejects an advanced physical interval before apply" \
     "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" \
+    "retained read client search cohort preserves participant catalog revision and guarded observations" \
     "retained read client search cohort confirms a newer pinned activation against the same authority" \
     "retained read client search cohort rediscovers missing leaders only before capture" \
     "retained read client search cohort bounds cold admission without retrying ambiguous writes" \
@@ -73,7 +75,7 @@ for required in \
 done
 [[ "$stage" != component ]] || exit 0
 
-unset ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
+unset ANTFLY_HOURLY_RECOVER_BIN ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_BENCH_WRITE_STALL_TRACE ANTFLY_HOURLY_STRESS_REPEAT \
     ANTFLY_HOURLY_STRESS_READERS ANTFLY_HOURLY_CRASH_DECISION \
@@ -134,6 +136,29 @@ for cut in prepare commit seal; do
     grep -Fq "hourly crash after $cut recovered without resubmission" "$reports/recovery-$cut.log"
 done
 unset ANTFLY_HOURLY_CRASH_DECISION
+[[ "$stage" != recovery ]] || exit 0
+# Every role must run the qualified artifact. Require the individual
+# fault variants by name so a narrowed parameter list fails the gate.
+(
+    unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN \
+        ANTFLY_E2E_STATEFUL_RAFT ANTFLY_E2E_QUEPAXA
+    ANTFLY_E2E_QUEPAXA=1 run_case test_disjoint_hourly_activation disjoint test_mounted_statement
+    for action in owner_replacement restore_forks_timeline catalog_activation; do
+        run_case "test_hourly_$action" "$action" test_hourly_failover
+    done
+    run_case 'test_hourly_committed_participant_loss[transaction_resolve]' participant-loss test_hourly_participant_loss
+    for split in \
+        'activated_raft_split[distributed]' 'activated_raft_split[individual]' \
+        'signed_split_rollback[split_freeze]' \
+        'split_copy_overtaken[same-split_advance]' 'split_copy_overtaken[election-split_advance]' \
+        'split_successor_reply_loss[split_lost_successor]' \
+        'split_completion_rediscovery[split_ack]' \
+        'split_metadata_decision_recovery[split_decision]' \
+        'split_metadata_freeze_recovery[split_freeze_election]' \
+        'split_outstanding_commit[transaction_resolve]'; do
+        run_case "test_hourly_$split" "$split" test_hourly_split
+    done
+)
 [[ "$stage" == release ]] || exit 0
 export ANTFLY_HOURLY_BATCHES=1200 ANTFLY_HOURLY_RESOURCES=1
 run_profile distributed-120000-16-20

@@ -83,6 +83,33 @@ and the actual leader path. Keep the gate open until both pass.
   Commit and abort use the same rediscovery eligibility rules. A durable
   abort with unresolved follower intents blocks a topology replan.
   No terminal policy error is replaced by a retryable routing error.
+- [x] Incremental voter placement, `424e9855bb`. Run 1278 assigned both
+  groups to the same voters. The new test failed in 1279 and all 18
+  planner tests passed in 1280 after counting established assignments
+  outside the current planning pass.
+- [x] Main disjoint activation. Run 1283 passed once. Runs 1284 and 1285
+  exposed activation 503s. In 1285 a catalog-acknowledged topology
+  rejection during initial capture was reported as a lost reader.
+  Require fresh route acquisition only during admission. An ambiguous
+  response or loss of a retained cursor must still fail closed.
+  The capture change alone passed 133 tests in run 1286 and both
+  colocated clusters in 1289, but failed disjoint admission in 1287.
+  Six disjoint restarts then passed before run 1296 rejected batch zero
+  during preparation (409). Run 1302 rejected four read admissions
+  (503). Both traces showed an unversioned active fence, a pre-activation
+  owner cache (revision 45 or 41), matching authority and matching range.
+  Zero carries no ordering evidence. Preserve available revisions and
+  confirm unknown order against the exact live route without substituting
+  it into the statement.
+  With `05bff1c9b7`, run 1305 passed 135 test executions across three
+  targets. Runs 1306–1317 passed twelve consecutive fresh 3+6 QuePaxa
+  clusters (14.55–20.47 seconds each). All 60 single-submission batches
+  committed and all 372 measured reads matched, including 12 first reads
+  after restart. Each run required all observed decisions to retire.
+  These are local results. They do not identify a production cause.
+- [ ] Repeat the cumulative topology gate. On `5d331ba0e5`, 11 split
+  tests passed in run 1277 and five failover and participant tests in
+  1282. These precede the new placement and capture changes.
 - [x] Run 1271, `scripts/ci/zig-statement-ladder.sh release` with
   `-Dstrip=true -j1`. All 186 component executions and 13 distributed
   cases passed. Small took 20.70 s and medium 38.05 s. Both ten-second
@@ -1441,11 +1468,15 @@ uses three catalog voters plus three data voters. Require one active
 three-shard statement, four complete batch writes, every range
 advancing, exact hour counts and a minimum revision honored by a
 different coordinator. Roll the catalog voters, stop all data voters
-before reopening any, then require the same revision vector and counts
+before reopening any, then require the same logical floor and exact counts
 on the first read and a fifth replacement that advances every range.
-A skipped case fails qualification.
+Physical sequence numbers can differ across replicas. Require every commit
+and abort to retire. A skipped case fails qualification.
 Select `recovery` to also interrupt the coordinator at prepare, commit
-and seal in separate fixtures. Only `release` adds the 1,200-rotation
+and seal in separate fixtures. Select `topology` to add two disjoint
+RF3 QuePaxa groups on six data voters, owner replacement, restore,
+catalog activation, lost participant replies and ten Raft split cases.
+Only `release` adds the 1,200-rotation
 120,000-row gate with a minute of idle sampling and a resumed read.
 The runner builds serially with `-Dstrip=true -j1`,
 uses fresh local Raft and QuePaxa processes, clears external URLs and stress
@@ -1466,6 +1497,7 @@ attempt and never resubmit an ambiguous stateless batch.
 | Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1141 and 1142 passed in 35.15 and 34.49 s with 93 and 85 reads. Each retired all 35 decisions. Both logged a topology change during activation and no internal waits. |
 | Isolation | Unrelated writes, quorum reads and histograms finish during separate ten-second commit and projection pauses. A fresh coordinator reads an unseen frontier after a single-shard update. | 1143 passed commit in 28.09 s, projection in 22.81 s and restart in 14.57 s. Materialized and exact scans agreed on the cold revision. |
 | Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1142 at `e3a26a38e8` recovered after prepare, commit and seal in 331.12, 20.95 and 23.53 s respectively. |
+| Topology | No masked activation errors, remote reads on both groups, restart, single submission, complete decision retirement and split recovery | Pending cumulative run. |
 | Release | 120,000 rows, 16 shards, 1,200 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1142 passed in 1,175.93 s including idle and resume. All 6,644 reads matched. All 1,224 decisions retired. |
 
 Run 1155 at `da2c9217d7` repeated the 112 component tests and the

@@ -297,6 +297,23 @@ def test_retirement_requires_matching_final_ack():
     assert retirement_counts(events + [("a", "retire")]) == (1, 0)
 
 
+def cluster_terminal_events(paths):
+    """Deduplicate replica observations, preserving contradictory decisions."""
+    events = set()
+    for path in paths:
+        if path.exists():
+            events.update(
+                re.findall(
+                    rb"statement_terminal id=([a-f0-9]{32}) event=(commit|abort|retire)",
+                    path.read_bytes(),
+                )
+            )
+    commits = {key for key, phase in events if phase == b"commit"}
+    aborts = {key for key, phase in events if phase == b"abort"}
+    assert commits.isdisjoint(aborts), events
+    return events
+
+
 def require_retirement(api, expected):
     # Read the local qualification log incrementally. debug_logs() only
     # returns its tail, so long ingestion runs could otherwise lose commits.

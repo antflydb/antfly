@@ -31,7 +31,12 @@ from conftest import DEFAULT_ANTFLY_BIN, resolve_binary_path
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from test_hourly_failover import activation_errors
-from test_hourly_statement import activated_read, histogram_errors, record_tag_time
+from test_hourly_statement import (
+    activated_read,
+    cluster_terminal_events,
+    histogram_errors,
+    record_tag_time,
+)
 from test_scaling import _metadata_mutation_once
 
 
@@ -674,19 +679,7 @@ class DebtGate(FreezeGate):
             return self.retirement_responses.most_common(18)
 
     def terminals(self):
-        events = set()
-        for path in self.cluster.data_log_paths:
-            if path.exists():
-                events.update(
-                    re.findall(
-                        rb"statement_terminal id=([a-f0-9]{32}) event=(commit|abort|retire)",
-                        path.read_bytes(),
-                    )
-                )
-        commits = {key for key, phase in events if phase == b"commit"}
-        aborts = {key for key, phase in events if phase == b"abort"}
-        assert commits.isdisjoint(aborts), events
-        return events
+        return cluster_terminal_events(self.cluster.data_log_paths)
 
     def hold_commit(self, name, docs):
         # A data frontend can serve a local participant without an RPC.

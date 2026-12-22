@@ -26,6 +26,7 @@ from test_hourly_statement import (
     activated_read,
     check_activation_probes,
     check_statement_admission,
+    cluster_terminal_events,
     histogram_errors,
     hourly_config,
 )
@@ -57,20 +58,45 @@ def test_raft_hourly_activation(three_by_three_backup_cluster):
     _exercise_hourly_activation(three_by_three_backup_cluster)
 
 
-def _exercise_hourly_activation(cluster):
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="requires a disposable QuePaxa cluster and a timeline migration build",
+)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [{"backend": "quepaxa", "data_node_count": 6}],
+    indirect=True,
+)
+def test_disjoint_hourly_activation(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    _exercise_hourly_activation(cluster, disjoint=True)
+
+
+def _exercise_hourly_activation(cluster, *, disjoint=False):
     """Three catalog voters and three data voters must agree on a single cut."""
     name = "hourly_mounted"
-    config, _ = hourly_config(3, "distributed")
+    shards = 2 if disjoint else 3
+    config, _ = hourly_config(shards, "distributed")
     with requests.Session() as session:
         session.headers["Connection"] = "close"
         backups._create_cluster_table_when_admitted(cluster, session, name, config)
         topology = backups.wait_until(
-            lambda: cluster.fully_replicated_topology(name),
+            lambda: cluster.fully_replicated_topology(name, shard_count=shards),
             timeout_s=90,
             interval_s=0.5,
         )
         assert topology, cluster.debug_logs()
         _, groups = topology
+        if disjoint:
+            voters = {group: set() for group in groups}
+            for intent in cluster.last_metadata_snapshots[0]["placement_intents"]:
+                record = intent["record"]
+                group = int(record["group_id"])
+                if group in voters:
+                    voters[group].add(int(record["local_node_id"]))
+            left, right = voters.values()
+            assert left.isdisjoint(right), voters
         url = f"{cluster.data_api_urls[0]}/tables/{name}/query"
         query = {
             "limit": 0,
@@ -91,6 +117,10 @@ def _exercise_hourly_activation(cluster):
             response = session.post(url, json=query, timeout=15)
             state = activated_read(response, len(groups))
             probes[state] += 1
+            if state in ("http_503", "query_503"):
+                pytest.fail(
+                    f"Activation {dict(probes)} {response.text[:512]}\n{cluster.debug_logs()}"
+                )
             if state == "active":
                 break
             if time.monotonic() >= deadline:
@@ -212,6 +242,23 @@ def _exercise_hourly_activation(cluster):
             cuts = [row[3] for row in observations if row[0] == hour]
             if any(cut != cuts[0] for cut in cuts[1:]):
                 print("replica-local sequences", hour, cuts)
+
+        if os.getenv("ANTFLY_HOURLY_RETIREMENT"):
+
+            def settled():
+                events = cluster_terminal_events(cluster.data_log_paths)
+                commits = {key for key, phase in events if phase == b"commit"}
+                aborts = {key for key, phase in events if phase == b"abort"}
+                retired = {key for key, phase in events if phase == b"retire"}
+                return len(commits) == 5 and retired == commits | aborts
+
+            assert backups.wait_until(settled, timeout_s=30, interval_s=0.25), (
+                Counter(
+                    phase
+                    for _, phase in cluster_terminal_events(cluster.data_log_paths)
+                ),
+                cluster.debug_logs(),
+            )
 
         # Both process incarnations append to the same fixture logs.
         # A successful HTTP response cannot excuse an ambiguous proposal,

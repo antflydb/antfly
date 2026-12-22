@@ -15,16 +15,15 @@
 
 """Run the activated histogram through a real Raft owner replacement."""
 
-from collections import Counter
-
 import os
 import re
 import time
+from collections import Counter
 
 import pytest
 import requests
 import test_backup_restore as backup
-from test_hourly_statement import histogram_errors
+from test_hourly_statement import activated_read, histogram_errors
 
 replicated_cluster = backup.three_by_three_backup_cluster
 
@@ -131,22 +130,13 @@ def test_hourly_owner_replacement(replicated_cluster):
         deadline = activation_started + 90
         while True:
             response = s.post(urls[0] + "/query", json=query, timeout=10)
-            payload = response.json() if response.ok else {}
-            result = payload.get("responses", [payload])[0]
-            # A transient internal failure must not be hidden by setup polling.
-            assert (
-                response.status_code in (200, 409, 503)
-                and result.get("status", 200) in (200, 409, 503)
-                and time.monotonic() < deadline
-            ), (
-                "activation",
-                response.status_code,
-                result.get("status"),
+            state = activated_read(response, len(groups))
+            if state == "active":
+                break
+            assert state == "legacy" and time.monotonic() < deadline, (
+                state,
                 activation_errors(cluster),
             )
-            if result.get("profile", {}).get("statement_read_time"):
-                assert result["status"] == 200
-                break
             time.sleep(0.5)
         print(
             f"hourly activated elapsed_s={time.monotonic() - activation_started:.3f}",
@@ -161,8 +151,11 @@ def test_hourly_owner_replacement(replicated_cluster):
                 json={"inserts": docs, "sync_level": "full_index"},
                 timeout=60,
             )
-            assert reply.ok, (reply.status_code, reply.text[:256])
-            assert not reply.json().get("failed")
+            assert reply.status_code == 201, (reply.status_code, reply.text[:256])
+            batch = reply.json()
+            assert batch["status"] == "committed" and batch["inserted"] == len(docs), (
+                batch
+            )
 
         issued = {}
 
@@ -299,14 +292,16 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
         deadline = time.monotonic() + 90
         while True:
             reply = session.post(urls[node] + "/query", json=body, timeout=30)
-            data = reply.json() if reply.ok else {}
+            assert reply.status_code == 200, reply.text[:256]
+            data = reply.json()
             row = data.get("responses", [data])[0]
             status = row.get("status", reply.status_code)
             if status == 200 and row.get("profile", {}).get("statement_read_time"):
                 break
-            assert (
-                activating and status in (200, 409, 503) and time.monotonic() < deadline
-            ), (status, activation_errors(cluster))
+            assert activating and status == 200 and time.monotonic() < deadline, (
+                status,
+                activation_errors(cluster),
+            )
             time.sleep(0.25)
         token = row["revision_token"]
         assert token.startswith("rev3_")
@@ -399,17 +394,16 @@ def test_hourly_catalog_activation(replicated_cluster):
             deadline = time.monotonic() + 90
             while True:
                 response = session.post(url + "/query", json=query, timeout=15)
-                payload = response.json() if response.ok else {}
+                assert response.status_code == 200, response.text[:256]
+                payload = response.json()
                 result = payload.get("responses", [payload])[0]
-                assert response.status_code in (200, 409, 503), response.text[:256]
-                assert result.get("status", 200) in (200, 409, 503), result
-                if response.ok and result.get("status") == 200:
-                    if result.get("profile", {}).get("statement_read_time"):
-                        assert activated, result
-                        assert result["revision_token"].startswith("rev3_")
-                        return result["revision_token"]
-                    if not activated:
-                        return None
+                assert result["status"] == 200, result
+                if result.get("profile", {}).get("statement_read_time"):
+                    assert activated, result
+                    assert result["revision_token"].startswith("rev3_")
+                    return result["revision_token"]
+                if not activated:
+                    return None
                 assert enrolling, (
                     response.status_code,
                     result,

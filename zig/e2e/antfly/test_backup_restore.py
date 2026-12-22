@@ -1233,6 +1233,7 @@ class ThreeByThreeBackupCluster:
         *,
         online_merge_enabled: bool | None = None,
         backend="raft",
+        data_node_count: int = 3,
         automatic_split_bytes: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
@@ -1243,6 +1244,7 @@ class ThreeByThreeBackupCluster:
         )
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.cli_binary = cli_binary or binary
+        self.data_node_ids = range(4, 4 + data_node_count)
         self.backend = backend
         self.process_env = dict(os.environ)
         if backend == "quepaxa":
@@ -1273,8 +1275,10 @@ class ThreeByThreeBackupCluster:
                 )
                 for port in self.metadata_admin_ports
             ]
-            self.data_ports = list(self.port_reservations.reserve_many(3))
-            self.data_raft_ports = list(self.port_reservations.reserve_many(3))
+            self.data_ports = list(self.port_reservations.reserve_many(data_node_count))
+            self.data_raft_ports = list(
+                self.port_reservations.reserve_many(data_node_count)
+            )
             self.data_urls = [f"http://{self.host}:{port}" for port in self.data_ports]
             self.data_api_urls = [
                 antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
@@ -1291,7 +1295,7 @@ class ThreeByThreeBackupCluster:
                 setup.enter_context(path.open("w")) for path in self.metadata_log_paths
             ]
             self.data_log_paths = [
-                self.root / f"data-{node_id}.log" for node_id in range(4, 7)
+                self.root / f"data-{node_id}.log" for node_id in self.data_node_ids
             ]
             self.data_log_files = [
                 setup.enter_context(path.open("w")) for path in self.data_log_paths
@@ -1460,7 +1464,7 @@ class ThreeByThreeBackupCluster:
 
         # Start after placement so participant RPCs leave this process even
         # when the same three voters host every shard.
-        node_id = 7
+        node_id = self.data_node_ids.stop
         ports = self.port_reservations.reserve_many(2)
         url = antfly_public_api_url(f"http://{self.host}:{ports[0]}")
         path = self.root / f"data-{node_id}.log"
@@ -1610,7 +1614,7 @@ class ThreeByThreeBackupCluster:
             current = self.metadata_leader_id_once(request_timeout_s=min(1, remaining))
             return None if current is None else self.metadata_public_urls[current - 1]
 
-        for node_id in range(4, 7):
+        for node_id in self.data_node_ids:
             proof = subprocess.run(
                 [
                     self.cli_binary,
@@ -1750,7 +1754,7 @@ class ThreeByThreeBackupCluster:
 
     def all_data_nodes_registered(self) -> bool:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(self.data_node_ids)
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return False
@@ -1784,12 +1788,13 @@ class ThreeByThreeBackupCluster:
         self, table_name: str, *, shard_count: int = 3
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(self.data_node_ids)
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return None
 
         topology = None
+        placement = None
         for snapshot in snapshots:
             assert snapshot is not None
             table_id = self.table_ids.get(table_name) or next(
@@ -1825,10 +1830,14 @@ class ThreeByThreeBackupCluster:
                         int(record.get("local_node_id", 0))
                     )
             if any(
-                placed_nodes != expected_node_ids
+                len(placed_nodes) != 3 or not placed_nodes <= expected_node_ids
                 for placed_nodes in placed_nodes_by_group.values()
             ):
                 return None
+
+            if placement is not None and placement != placed_nodes_by_group:
+                return None
+            placement = placed_nodes_by_group
 
             statuses = {
                 int(status.get("group_id", 0)): status
@@ -1844,7 +1853,7 @@ class ThreeByThreeBackupCluster:
                         / f"quepaxa-data-admitted-{group_id}"
                     ).is_file()
                     for group_id in group_ids
-                    for node_id in expected_node_ids
+                    for node_id in placed_nodes_by_group[group_id]
                 ):
                     return None
             elif set(statuses) != group_ids or any(
