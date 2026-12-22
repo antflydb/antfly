@@ -166,18 +166,21 @@ class SearchProbes:
             yield (start + i * step) % self.rows
 
 
-def measure_index_reads(
-    database, rows, searches, keyring=None, *, request_for=text_request
-):
-    import antfly_embedded as af
-
+def index_probes(rows, searches):
     # Preserve the exact probe order and setup timing for smaller runs.
-    probes = (
+    return (
         random.Random(2008).sample(range(rows), searches)
         if searches <= 65536
         else SearchProbes(rows, searches)
     )
 
+
+def measure_index_reads(
+    database, rows, searches, keyring=None, *, request_for=text_request
+):
+    import antfly_embedded as af
+
+    probes = index_probes(rows, searches)
     started = time.monotonic()
     with af.open(
         database,

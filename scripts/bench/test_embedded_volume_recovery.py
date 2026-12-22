@@ -301,9 +301,17 @@ def reject_directory_open(root, keyring, owner):
     raise AssertionError("read-only open accepted an unauthorized directory credential")
 
 
-def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypatch):
+def fresh_process(operation, *params):
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
+
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        return pool.submit(operation, *params).result()
+
+
+def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypatch):
     from types import SimpleNamespace
 
     from directory_primary_encryption import (
@@ -332,12 +340,6 @@ def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypat
         secondary_searches=128,
         vector_dimensions=128,
     )
-
-    def fresh_process(operation, *params):
-        with ProcessPoolExecutor(
-            max_workers=1, mp_context=multiprocessing.get_context("spawn")
-        ) as pool:
-            return pool.submit(operation, *params).result()
 
     with encrypted_disk("directory-secondary") as (volume, offline):
         root = volume / "trial"
@@ -387,5 +389,214 @@ def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypat
                 assert before[f"{stage}_{name}_ms"] > 0
                 assert after[f"{stage}_{name}_ms"] > 0
         assert inventory(db) == sealed
+    for path, digest in pins.items():
+        assert archive_sha256(path) == digest
+
+
+def directory_generation(root, args, phase):
+    """Check both sides of a cross-batch swap without relying on sampled IDs."""
+    import base64
+    import antfly_embedded as af
+    from directory_primary_encryption import (
+        directory_key,
+        fixture_value,
+        recovery_options,
+        storage_options,
+        verified_segments,
+        verify_searches,
+        verify_secondary,
+    )
+    from vector_fixture import vector_request
+
+    assert phase in ("retained", "replacement", "update", "successor")
+    original = phase in ("retained", "replacement")
+    options = (
+        storage_options(root, True, create=False)
+        if phase == "retained"
+        else recovery_options(root)
+    )
+    if phase != "update":
+        options["mode"] = af.OpenMode.READONLY
+    first, second = 0, args.rows // 2
+    exchange = {first: second, second: first}
+
+    def edge(source, target):
+        return {
+            "index_name": "links",
+            "source": directory_key(source),
+            "target": directory_key(target),
+            "edge_type": "next",
+        }
+
+    with af.open(root / "db", **options) as db:
+        if phase == "update":
+            db.batch_json(
+                {
+                    "inserts": {
+                        directory_key(i): {
+                            "value": fixture_value(j, args.value_bytes),
+                            "term": f"uniquesearchterm{j:06d}",
+                            "_embeddings": {
+                                name: vector_value(name, j, args.vector_dimensions)
+                                for name in ("profiles", "terms")
+                            },
+                        }
+                        for i, j in exchange.items()
+                    },
+                    "graph_deletes": [edge(i, i + 1) for i in exchange],
+                    "graph_writes": [edge(i, j + 1) for i, j in exchange.items()],
+                    "sync_level": "full_index",
+                }
+            )
+            db.run_until_idle()
+        verified_segments(db, args.rows)
+        verify_secondary(db, args.rows, args.vector_dimensions)
+        for i in exchange:
+            j = i if original else exchange[i]
+            key, target = directory_key(i), directory_key(j + 1)
+            assert db.lookup(key)["value"] == fixture_value(j, args.value_bytes)
+            verify_searches(db, [(key, f"uniquesearchterm{j:06d}")])
+            for name in ("profiles", "terms"):
+                result = db.search(
+                    vector_request(name, args.vector_dimensions, exact=True)(j)
+                )
+                hits = result["responses"][0]["hits"]["hits"]
+                assert [hit["_id"] for hit in hits] == [key]
+            for node, direction in (
+                (key, af.GraphDirection.OUT),
+                (target, af.GraphDirection.IN),
+            ):
+                (found,) = db.edges("links", node, "next", direction)
+                assert found["edge_type"] == "next"
+                assert (
+                    base64.b64decode(found["source_b64"], validate=True) == key.encode()
+                )
+                assert (
+                    base64.b64decode(found["target_b64"], validate=True)
+                    == target.encode()
+                )
+
+
+def test_retained_directory_and_live_successor_remount_independently(monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    from directory_primary_encryption import (
+        inventory,
+        isolated_worker,
+        rewrap,
+        storage_options,
+    )
+
+    monkeypatch.syspath_prepend(str(HERE.parents[1] / "zig/e2e/antfly"))
+    monkeypatch.syspath_prepend(str(HERE.parent))
+    from encrypted_volumes import encrypted_disk, volume_skip_reason
+    from recovery.key_dependency import EnvelopeDependency
+
+    if reason := volume_skip_reason():
+        pytest.skip(reason)
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve(strict=True)
+    library = Path(os.environ["ANTFLY_LIBRARY"]).resolve(strict=True)
+    pins = {path: archive_sha256(path) for path in (binary, library)}
+    args = SimpleNamespace(
+        rows=int(os.environ.get("ANTFLY_DIRECTORY_ROWS", "1025")),
+        value_bytes=512,
+        searches=128,
+        secondary_searches=128,
+        vector_dimensions=128,
+    )
+    assert args.rows >= 128
+
+    def receipt(root, key):
+        envelope = root / "db/directory.key"
+        row = json.loads(
+            subprocess.check_output(
+                [
+                    binary,
+                    "storage",
+                    "verify-directory-key",
+                    envelope,
+                    owner,
+                    root / f"{key}.json",
+                ],
+                text=True,
+            )
+        )
+        assert row["sha256"] == archive_sha256(envelope)
+        return row
+
+    with (
+        encrypted_disk("retained-copy") as (backup, backup_offline),
+        encrypted_disk("live-copy") as (data, data_offline),
+    ):
+        assert backup.stat().st_dev != data.stat().st_dev
+        live, retained = data / "live", backup / "retained"
+        live.mkdir(mode=0o700)
+        monkeypatch.setenv("TMPDIR", str(live))
+        fresh_process(isolated_worker, live, True, args, "build")
+        owner = storage_options(live, True, create=False)["directory_owner"]
+        # This is a stopped physical copy. Only the disposable fixture
+        # carries a local test keyring alongside its database.
+        before = receipt(live, "writer")
+        frozen = inventory(live / "db")
+        shutil.copytree(live, retained)
+        assert inventory(retained / "db") == frozen
+        with backup_offline():
+            assert not retained.exists()
+            rewrap(live, binary)
+            fresh_process(directory_generation, live, args, "update")
+            current = inventory(live / "db")
+            with data_offline():
+                assert not live.exists()
+            fresh_process(directory_generation, live, args, "successor")
+            EnvelopeDependency.directory_rotation(
+                before,
+                receipt(live, "recovery"),
+                owner=owner,
+                path=live / "db",
+                predecessor="writer",
+                successor="recovery",
+            )
+            assert inventory(live / "db") == current
+        fresh_process(reject_directory_open, live, retained / "writer.json", owner)
+        monkeypatch.setenv("TMPDIR", str(retained))
+        fresh_process(reject_directory_open, retained, live / "recovery.json", owner)
+        with data_offline():
+            assert not live.exists()
+            fresh_process(directory_generation, retained, args, "retained")
+            original = receipt(retained, "writer")
+            assert original["sha256"] == before["sha256"]
+            dependency = EnvelopeDependency.directory_receipt(
+                original, owner=owner, path=retained / "db"
+            )
+            assert dependency.key_reference == "writer"
+            assert inventory(retained / "db") == frozen
+        # Rewrap only a new, writable copy. The retained object must still
+        # be counted against the predecessor until its own retention ends.
+        replacement = backup / "replacement"
+        shutil.copytree(retained, replacement)
+        rewrap(replacement, binary, successor=live / "recovery.json")
+        staged = inventory(replacement / "db")
+        monkeypatch.setenv("TMPDIR", str(live))
+        with backup_offline():
+            assert not replacement.exists()
+        monkeypatch.setenv("TMPDIR", str(replacement))
+        with data_offline():
+            assert not live.exists()
+            fresh_process(
+                reject_directory_open, replacement, retained / "writer.json", owner
+            )
+            fresh_process(directory_generation, replacement, args, "replacement")
+            EnvelopeDependency.directory_rotation(
+                original,
+                receipt(replacement, "recovery"),
+                owner=owner,
+                path=replacement / "db",
+                predecessor="writer",
+                successor="recovery",
+            )
+            assert inventory(replacement / "db") == staged
+            assert inventory(retained / "db") == frozen
+            assert receipt(retained, "writer") == original
+        assert inventory(live / "db") == current
     for path, digest in pins.items():
         assert archive_sha256(path) == digest

@@ -905,3 +905,174 @@ def test_graph_restore_checks_each_cross_batch_and_wraparound_edge(monkeypatch):
     docs["63"]["_edges"]["links"]["next"][0]["kind"] = "unrelated"
     with pytest.raises(ValueError, match="outgoing edge failed for 63"):
         verify_graph(table, rows)
+
+
+def test_mixed_dense_self_hits_distinguish_default_recall_from_exact_recovery():
+    from embedded_archive_restore import dense_recall, vector_request
+    from lite_backup_encryption import measure_search_pass
+
+    request = vector_request("profiles", 8, exact=True)
+    assert request(0)["search_effort"] == 1.0
+    assert "search_effort" not in vector_request("terms", 8, exact=True)(0)
+
+    class Table:
+        def search(self, query):
+            assert "search_effort" not in query
+            return {"responses": [{"hits": {"hits": [{"_id": "0"}]}}]}
+
+    info = dict(rows=13, index_searches=13, vector_dimensions=8)
+    recall = dense_recall(Table(), info)
+    assert recall["self_hits"] == 1
+    assert recall["probes"] == 13
+    assert len(recall["miss_examples"]) == 8
+    assert all(i > 0 and j == 0 for i, j in recall["miss_examples"])
+
+    class Stale:
+        def search(self, query):
+            assert query["search_effort"] == 1.0
+            return {"responses": [{"hits": {"hits": [{"_id": "0"}]}}]}
+
+    with pytest.raises(ValueError, match="document 1"):
+        measure_search_pass(Stale(), [1], request)
+
+
+def mixed_reader():
+    result = {
+        "graph_verified": {"incoming": 33, "outgoing": 33},
+        "dense_search_effort": 1.0,
+        "default_dense_recall": {
+            "probes": 8,
+            "self_hits": 7,
+            "miss_examples": [[2, 3]],
+        },
+        "integrity_verified": True,
+        "segments": [2],
+        "graph_verify_seconds": 0.2,
+        "peak_rss_bytes": 20,
+    }
+    for name in ("search", "profiles_search", "terms_search"):
+        result[name] = {
+            "queries_per_batch": 8,
+            "first_pass": {"latency_samples": 8, "p95_ms": 1.3},
+            "repeat_pass": {"latency_samples": 8, "p95_ms": 1.2},
+            "first_batch_seconds": 0.009,
+            "repeat_batch_seconds": 0.008,
+        }
+    return result
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("integrity_verified", False),
+        ("dense_search_effort", 0.5),
+        ("default_dense_recall.probes", 7),
+        ("default_dense_recall.self_hits", 9),
+        ("graph_verified.incoming", 32),
+        ("graph_verified.outgoing", 34),
+        ("segments", [0]),
+        ("graph_verify_seconds", float("inf")),
+        ("search.queries_per_batch", 7),
+        ("profiles_search.first_pass.latency_samples", 7),
+        ("terms_search.repeat_pass.p95_ms", float("nan")),
+        ("terms_search.repeat_batch_seconds", None),
+    ],
+)
+def test_mixed_measurement_requires_complete_independent_readers(cold, path, value):
+    from embedded_archive_restore import mixed_index_metrics
+
+    info = dict(
+        rows=33,
+        graph=True,
+        index_searches=8,
+        vector_dimensions=128,
+        source_dense_recall={"probes": 8, "self_hits": 8, "miss_examples": []},
+    )
+    report = {**info, **mixed_reader(), "cold_reopen": mixed_reader()}
+    reader = report["cold_reopen"] if cold else report
+    *parts, field = path.split(".")
+    for part in parts:
+        reader = reader[part]
+    reader[field] = value
+    with pytest.raises(ValueError):
+        mixed_index_metrics(info, report)
+
+
+def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
+    import json
+    import embedded_archive_restore as bench
+
+    info = dict(
+        rows=33,
+        graph=True,
+        index_searches=8,
+        vector_dimensions=128,
+        source_dense_recall={"probes": 8, "self_hits": 8, "miss_examples": []},
+    )
+    for name in (
+        "backup.afe",
+        "archive-key.json",
+        "restore-key.json",
+        "baseline",
+        "candidate",
+    ):
+        (tmp_path / name).write_text(name)
+    fixture = tmp_path / "fixture.json"
+    args = (tmp_path, tmp_path / "baseline", tmp_path / "candidate", 2)
+    fixture.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="cold-reopen"):
+        bench.compare(*args, require_mixed_indexes=True)
+    options = dict(require_mixed_indexes=True, cold_reopen=True)
+    fixture.write_text(json.dumps(info | {"without_text": True}))
+    with pytest.raises(ValueError, match="fixture"):
+        bench.compare(*args, **options)
+    fixture.write_text(json.dumps(info))
+    calls = []
+
+    def run(root, *, library, cold_reopen, **kwargs):
+        assert cold_reopen and root == tmp_path
+        calls.append(library.name)
+        value = len(calls)
+        report = dict.fromkeys(
+            (
+                *bench.RESTORE_TIMINGS,
+                "restore_seconds",
+                "restore_cpu_seconds",
+                "restore_user_seconds",
+                "restore_system_seconds",
+                "restore_minor_faults",
+                "restore_major_faults",
+                "peak_through_import_bytes",
+                "stage_primary_ns",
+                "peak_through_primary_bytes",
+                "activation_new_peak_bytes",
+                "activation_rss_change_bytes",
+                "staged_primary_file_bytes",
+                "publication_ns",
+                "publication_rss_change_bytes",
+                "publication_new_peak_bytes",
+                "peak_through_verification_bytes",
+                "archive_restore_bytes_per_second",
+                "restored_file_bytes",
+            ),
+            1,
+        )
+        report.update(info, **mixed_reader(), cold_reopen=mixed_reader())
+        report["cold_reopen"]["graph_verify_seconds"] = value
+        if value == 8:
+            report["cold_reopen"]["segments"] = [3]
+        return report
+
+    monkeypatch.setattr(bench, "profiled_restore", run)
+    result = bench.compare(*args, **options)
+    assert calls == ["baseline", "candidate", "candidate", "baseline"]
+    for values in result["median"].values():
+        assert values["cold_graph_verify_seconds"] == 2.5
+        assert values["restore_default_dense_self_hits"] == 7
+        assert values["cold_default_dense_hit_delta"] == -1
+        assert values["restore_profiles_search_first_p95_ms"] == 1.3
+        assert values["cold_terms_search_repeat_p95_ms"] == 1.2
+        assert values["cold_peak_rss_bytes"] == 20
+    with pytest.raises(ValueError, match="cold text segments"):
+        bench.compare(*args, **options)

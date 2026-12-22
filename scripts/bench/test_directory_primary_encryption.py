@@ -267,3 +267,20 @@ def test_latency_percentiles_use_nearest_rank():
         "first_p95_ms": 96,
         "first_p99_ms": 100,
     }
+
+
+def test_fixture_keyrings_start_private_and_never_overwrite_existing_keys(tmp_path):
+    import os
+    from directory_primary_encryption import create_keyring, write_keyring
+
+    path = tmp_path / "writer.json"
+    prior = os.umask(0)
+    try:
+        write_keyring(path, "writer")
+    finally:
+        os.umask(prior)
+    assert path.stat().st_mode & 0o777 == 0o600
+    expected = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        create_keyring(path, b"replacement")
+    assert path.read_bytes() == expected

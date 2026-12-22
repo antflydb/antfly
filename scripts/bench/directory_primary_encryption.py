@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import multiprocessing
+import os
 import random
 import secrets
 import statistics
@@ -35,14 +36,22 @@ from pathlib import Path
 from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
 
 
+def create_keyring(path, content):
+    # Publish fixture secrets with private permissions from the first write.
+    with open(
+        path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)
+    ) as ring:
+        ring.write(content)
+    return path
+
+
 def write_keyring(path, key_id):
-    path.write_text(
+    return create_keyring(
+        path,
         json.dumps(
             {"active": key_id, "keys": [{"id": key_id, "key": secrets.token_hex(32)}]}
-        )
+        ).encode(),
     )
-    path.chmod(0o600)
-    return path
 
 
 def inventory(root):
@@ -300,11 +309,17 @@ def read(
     return result
 
 
-def rewrap(root, binary):
+def rewrap(root, binary, *, successor=None):
     db_path = root / "db"
     options = storage_options(root, True, create=False)
     before = inventory(db_path)
-    recovery = write_keyring(root / "recovery.json", "recovery")
+    recovery = root / "recovery.json"
+    if successor is None:
+        write_keyring(recovery, "recovery")
+    else:
+        # A staged replacement of a retained copy uses the same successor
+        # as the live fixture. Never overwrite an existing keyring.
+        create_keyring(recovery, successor.read_bytes())
     rotation_start = time.monotonic_ns()
     subprocess.run(
         [

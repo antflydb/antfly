@@ -2320,6 +2320,43 @@ remount. Each reader runs two passes of up to 128 queries per search
 index. The graph walk retains only one adjacency result at a time.
 The file checks include a known dense vector and search term.
 
+For mixed graph and vector fixtures, the dense verification passes use
+`search_effort=1.0`. Each requested ID must be the first result. The
+runner separately reports default-effort self hits for the same probes
+on the source, restored file and isolated reader. It keeps up to eight
+miss examples. Inspect `default_dense_recall` and the change in self hits
+even when exact verification passes.
+
+To compare import with and without an externally supplied archive digest,
+use the same stripped SDK on a disposable encrypted volume. The paired
+runner alternates fresh processes. Each cold reader opens a new copy of
+the file without sidecars.
+
+```sh
+export PYTHONPATH=py/packages/embedded/src TMPDIR="$ENCRYPTED_VOLUME"
+fixture="$ENCRYPTED_VOLUME/mixed"
+python3 scripts/bench/embedded_archive_restore.py prepare "$fixture" \
+  --encrypted-source --rows 4097 --value-bytes 2048 --index-searches 128 \
+  --vector-dimensions 128 --graph
+python3 scripts/bench/embedded_archive_restore.py compare "$fixture" \
+  --baseline "$ANTFLY_LIBRARY" --candidate "$ANTFLY_LIBRARY" \
+  --pinned-candidate --cold-reopen --require-mixed-indexes --trials 4 \
+  --max-peak-rss-bytes 1073741824 --max-cold-reopen-rss-bytes 1073741824
+```
+
+With SDK `7ee83da2e3ae` on encrypted APFS, four pairs restored the
+same 15,933,743-byte archive `5e2d0caad7d8`. Median import through
+close took 8.35 s without a pin and 9.22 s with one. Individual runs
+ranged from 5.40 to 13.72 s, so these trials do not isolate pinning
+overhead. Peak RSS through verification stayed below 336 MiB in all
+eight restores and 180 MiB in the independent readers.
+
+Every exact probe passed. At default effort, the source returned 128
+of 128 self hits. All eight restores and their isolated readers returned
+127 of 128. The query for row 4000 returned 3633. An independent check
+reproduced the difference at effort 0.5 and returned 4000 at effort 1.0
+on both generations. Approximate rankings can change after index rebuild.
+
 Set `ANTFLY_RECOVERY_MAX_PEAK_RSS_BYTES` to a positive integer to
 enforce a per-trial peak across recovery and cold verification. The
 reported `recovery_peak_rss_bytes` is the larger of two independent
@@ -2334,6 +2371,10 @@ was 436 MiB against a 1 GiB limit. The separate reader peaked at
 224 MiB with the backup offline. It verified 8,193 incoming and
 8,193 outgoing edges, every row and both passes of text, dense and
 sparse search. A separate wrong-digest import preserved the target hash.
+A second run with exact dense checks and separate approximate probes
+restored archive `1f807d922082` with peak RSS of 475 MiB through
+verification and 229 MiB on remount. Default effort returned all 128
+self hits on the source and both readers for this 8,193-row fixture.
 
 Two encrypted APFS trials of library `dce67635359d` used the same
 51,165,660-byte archive (`d12dca8769a8`) and independent destination
@@ -13122,6 +13163,30 @@ detaching the volume, the test rejects the retired key and deletes its
 last link. After remount it rejects missing credentials, a mismatched
 owner and incorrect key bytes with the successor's key ID. Run it with
 `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` and the same SDK and CLI settings.
+
+#### Retained copies during key rotation
+
+The two-volume directory drill preserves a stopped physical copy on an
+independent encrypted disk. With that disk offline, the live directory
+rewraps to the successor and swaps two rows across batches, including
+their text, dense and sparse vectors and directed edges. New processes
+verify each generation after remount with the other volume offline.
+Each directory rejects the other wrapping key. A separate writable
+replacement of the original copy then rewraps to the live successor.
+The replacement must still return the original rows and index results.
+
+The drill checks each CLI envelope digest and verifies the rotation
+receipts with the shared dependency model. The retained copy keeps its
+original hashes and still needs the predecessor. The replacement alone
+cannot authorize retirement. Keyrings beside the copies are disposable
+local fixtures. The drill passed on encrypted APFS with 8,193 rows,
+CLI `825e11933b23` and SDK `7ee83da2e3ae`.
+
+```sh
+PYTHONPATH=py/packages/embedded/src ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+  ANTFLY_DIRECTORY_ROWS=8193 python3 -m pytest -q \
+  scripts/bench/test_embedded_volume_recovery.py -k retained_directory
+```
 
 ### Directory key providers and recovery
 

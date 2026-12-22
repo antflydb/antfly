@@ -20,6 +20,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -37,7 +38,13 @@ from pathlib import Path
 
 from directory_primary_encryption import verify_ring_edge, verify_replay, write_keyring
 from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
-from lite_backup_encryption import DEFAULT_TEXT_INDEX, index_term, measure_index_reads
+from lite_backup_encryption import (
+    DEFAULT_TEXT_INDEX,
+    MAX_LATENCY_SAMPLES,
+    index_term,
+    index_probes,
+    measure_index_reads,
+)
 
 
 def document(index, size):
@@ -222,6 +229,9 @@ def prepare(
                         seed_table(table, entries, size, indexed=False)
             if not encrypted_source:
                 db.backup_to_file(root / "backup.afe", keyring=archive_key)
+        if graph and vector_dimensions:
+            with af.open_readonly(source, file_keyring=source_key) as reader:
+                info["source_dense_recall"] = dense_recall(reader, info)
         if encrypted_source:
             # Start fresh after closing the writer. The export high-water
             # mark excludes seeding, and restore never gets the source key.
@@ -270,6 +280,34 @@ def verify_graph(table, rows):
     return {"outgoing": rows, "incoming": rows}
 
 
+def dense_recall(db, info):
+    """Compare default approximate self hits separately from exact recovery."""
+    query = vector_request("profiles", info["vector_dimensions"])
+    rows, searches = info["rows"], info["index_searches"]
+    misses = 0
+    examples = []
+    for i in index_probes(rows, searches):
+        (hit,) = db.search(query(i))["responses"][0]["hits"]["hits"]
+        key = hit["_id"]
+        if (
+            not isinstance(key, str)
+            or not key.isascii()
+            or not key.isdecimal()
+            or not 0 <= int(key) < rows
+            or str(int(key)) != key
+        ):
+            raise ValueError("invalid dense result identity")
+        if key != str(i):
+            misses += 1
+            if len(examples) < 8:
+                examples.append([i, int(key)])
+    return {
+        "probes": searches,
+        "self_hits": searches - misses,
+        "miss_examples": examples,
+    }
+
+
 def verify_restored(path, recovery, info):
     import antfly_embedded as af
 
@@ -286,7 +324,9 @@ def verify_restored(path, recovery, info):
                     info["rows"],
                     searches,
                     recovery,
-                    request_for=vector_request(name, dimensions),
+                    request_for=vector_request(
+                        name, dimensions, exact=info.get("graph", False)
+                    ),
                 )
         verification["peak_through_search_bytes"] = peak_rss_bytes()
     with af.open_readonly(path, file_keyring=recovery) as db:
@@ -301,7 +341,12 @@ def verify_restored(path, recovery, info):
                     primary_dense=info.get("primary_dense", False),
                 )
             if info.get("graph"):
+                if dimensions:
+                    verification["dense_search_effort"] = 1.0
+                    verification["default_dense_recall"] = dense_recall(db, info)
+                started = time.monotonic()
                 verification["graph_verified"] = verify_graph(db, info["rows"])
+                verification["graph_verify_seconds"] = time.monotonic() - started
             verification["segments"] = [
                 verify_index(db, None if info.get("without_text") else info["rows"])
             ]
@@ -657,6 +702,67 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def recall_hits(recall, searches, stage):
+    if (
+        not isinstance(recall, dict)
+        or type(recall.get("probes")) is not int
+        or recall["probes"] != searches
+        or type(recall.get("self_hits")) is not int
+        or not 0 <= recall["self_hits"] <= searches
+    ):
+        raise ValueError(f"incomplete {stage} dense recall")
+    return recall["self_hits"]
+
+
+def mixed_index_metrics(info, report):
+    """Check both independent readers before including a trial in the medians."""
+    if any(report.get(key) != value for key, value in info.items()):
+        raise ValueError("mixed-index restore differs from prepared fixture")
+    rows, searches = info["rows"], info["index_searches"]
+    source_hits = recall_hits(info.get("source_dense_recall"), searches, "source")
+    metrics = {}
+    for stage, reader in (("restore", report), ("cold", report.get("cold_reopen", {}))):
+        if reader.get("integrity_verified") is not True or reader.get(
+            "graph_verified"
+        ) != {"incoming": rows, "outgoing": rows}:
+            raise ValueError(f"incomplete {stage} integrity or graph verification")
+        segments = reader.get("segments")
+        if (
+            not isinstance(segments, list)
+            or len(segments) != 1
+            or type(segments[0]) is not int
+            or segments[0] < 1
+            or segments != report["segments"]
+        ):
+            raise ValueError(f"inconsistent {stage} text segments")
+        if reader.get("dense_search_effort") != 1.0:
+            raise ValueError(f"missing {stage} exact dense search")
+        recall_hits(reader.get("default_dense_recall"), searches, stage)
+        metrics[f"{stage}_graph_verify_seconds"] = reader.get("graph_verify_seconds")
+        for name in ("search", "profiles_search", "terms_search"):
+            search = reader.get(name, {})
+            if search.get("queries_per_batch") != searches:
+                raise ValueError(f"incomplete {stage} {name} query count")
+            for phase in ("first", "repeat"):
+                sample = search.get(f"{phase}_pass", {})
+                if sample.get("latency_samples") != min(searches, MAX_LATENCY_SAMPLES):
+                    raise ValueError(
+                        f"incomplete {stage} {name} {phase} latency sample"
+                    )
+                prefix = f"{stage}_{name}_{phase}"
+                metrics[f"{prefix}_p95_ms"] = sample.get("p95_ms")
+                metrics[f"{prefix}_seconds"] = search.get(f"{phase}_batch_seconds")
+    metrics["cold_peak_rss_bytes"] = report["cold_reopen"].get("peak_rss_bytes")
+    for key, value in metrics.items():
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"invalid mixed-index measurement {key}")
+    for stage, reader in (("restore", report), ("cold", report["cold_reopen"])):
+        hits = reader["default_dense_recall"]["self_hits"]
+        metrics[f"{stage}_default_dense_self_hits"] = hits
+        metrics[f"{stage}_default_dense_hit_delta"] = hits - source_hits
+    return metrics
+
+
 def compare(
     root,
     baseline,
@@ -669,6 +775,7 @@ def compare(
     low_memory_candidate=False,
     same_build_control=False,
     pinned_candidate=False,
+    require_mixed_indexes=False,
 ):
     """Alternate fresh processes over the same immutable archive and keyrings."""
     if trials < 1:
@@ -683,6 +790,19 @@ def compare(
         )
     ]
     original = [_digest(path) for path in files]
+    if require_mixed_indexes:
+        info = json.loads((root / "fixture.json").read_text())
+        if (
+            not cold_reopen
+            or not info.get("source_dense_recall")
+            or info.get("graph") is not True
+            or info.get("without_text")
+            or not info.get("vector_dimensions")
+            or not 0 < info.get("index_searches", 0) <= info["rows"]
+        ):
+            raise ValueError(
+                "mixed indexes require --cold-reopen and a text, vector and graph fixture"
+            )
     libraries = {
         "baseline": baseline.resolve(strict=True),
         "candidate": candidate.resolve(strict=True),
@@ -702,6 +822,7 @@ def compare(
             raise ValueError("mode comparison requires the same library build")
     elif digests["baseline"] == digests["candidate"]:
         raise ValueError("expected two distinct library builds")
+    mixed_keys = ()
     runs = {name: [] for name in libraries}
     order = []
     pair = ("candidate", "baseline") if candidate_first else ("baseline", "candidate")
@@ -725,8 +846,17 @@ def compare(
                 raise ValueError("library changed during restore")
             if [_digest(path) for path in files] != original:
                 raise ValueError("restore fixture changed during comparison")
+            if require_mixed_indexes:
+                metrics = mixed_index_metrics(info, report)
+                mixed_keys = metrics.keys()
+                report.update(metrics)
             runs[name].append(report)
     return {
+        **(
+            {"source_dense_recall": info["source_dense_recall"]}
+            if require_mixed_indexes
+            else {}
+        ),
         "archive_sha256": original[0],
         "comparison": (
             "source_pin"
@@ -763,6 +893,7 @@ def compare(
                     "peak_through_verification_bytes",
                     "archive_restore_bytes_per_second",
                     "restored_file_bytes",
+                    *mixed_keys,
                 )
             }
             for name, rows in runs.items()
@@ -900,6 +1031,11 @@ def main():
     paired.add_argument("directory", type=Path)
     paired.add_argument("--baseline", type=Path, required=True)
     paired.add_argument("--candidate", type=Path, required=True)
+    paired.add_argument(
+        "--require-mixed-indexes",
+        action="store_true",
+        help="require --cold-reopen and verify graph, text and both vector indexes for each reader",
+    )
     modes = paired.add_mutually_exclusive_group()
     modes.add_argument(
         "--same-build-control",
@@ -1048,6 +1184,8 @@ def main():
                 )
             worker_options["timeout"] = args.timeout_seconds
         if paired:
+            if args.require_mixed_indexes:
+                worker_options["require_mixed_indexes"] = True
             if args.pinned_candidate:
                 worker_options["pinned_candidate"] = True
             if args.same_build_control:

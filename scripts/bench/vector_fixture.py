@@ -29,12 +29,13 @@ def vector_value(name, index, dimensions):
     raise ValueError(f"unknown vector index {name}")
 
 
-def vector_request(name, dimensions):
+def vector_request(name, dimensions, *, exact=False):
     def request(index):
         return {
             "embeddings": {name: vector_value(name, index, dimensions)},
             "indexes": [name],
             "limit": 1,
+            **({"search_effort": 1.0} if exact and name == "profiles" else {}),
         }
 
     return request
