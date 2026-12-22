@@ -260,6 +260,17 @@ func TestQueryTenantDocumentsIndexStats(t *testing.T) {
 	}
 }
 
+func TestTenantDocumentBoundsProjectionBeforeMarshaling(t *testing.T) {
+	var client AntflyClient
+	// Even the raw field names overflow. Stop before encoding, including
+	// before trying to validate the trailing field.
+	field := strings.Repeat("a", 32769)
+	q := TenantDocumentQuery{Fields: []string{field, field, "\xff"}}
+	if _, err := client.QueryTenantDocuments(t.Context(), "docs", q); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("unbounded projection, got %v", err)
+	}
+}
+
 func TestTenantDocumentNativeText(t *testing.T) {
 	var client AntflyClient
 	for _, q := range []TenantDocumentQuery{{FullText: "red", Text: "blue"}, {FullText: "red", Vector: []float32{1}}, {FullText: "red", Indexed: true}} {

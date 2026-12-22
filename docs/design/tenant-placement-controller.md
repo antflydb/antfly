@@ -338,7 +338,11 @@ old route by writing its cached checkpoint.
   owner epochs under the lowest root, in the transaction that reserves
   one migration start. All workers resume that decision across retries.
   An owner change or a higher plan generation invalidates it. Declare
-  group dependencies explicitly before enabling movement.
+  group dependencies explicitly before enabling movement. Include every
+  previous member when updating a group. To add a pair, first bring its
+  owner to the same side as the group. The SDK checks these fences in
+  the publication transaction. Index-only and retirement plans require a
+  single shared owner.
 * **Return and retirement.** Publish a higher-generation `shared` request.
   Reverse the copy and replay before flipping the active owner. Keep the
   old copy during the rollback interval. Use `retire` only after the root

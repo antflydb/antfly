@@ -543,6 +543,15 @@ func (r placementRequest) changed(raw []byte) (bool, error) {
 		return false, ErrPlacementConflict
 	}
 	if prior.Generation < r.Generation {
+		// A higher generation may add relations, but rewriting just part
+		// of a group would strand every omitted member on the old plan.
+		for _, old := range prior.Members {
+			if !slices.ContainsFunc(r.Members, func(m placementMember) bool {
+				return old.Root == m.Root && old.Target == m.Target
+			}) {
+				return false, ErrPlacementConflict
+			}
+		}
 		return true, nil
 	}
 	a, _ := json.Marshal(prior)
@@ -551,6 +560,38 @@ func (r placementRequest) changed(raw []byte) (bool, error) {
 		return false, ErrPlacementConflict
 	}
 	return false, nil
+}
+
+// A grouped handoff has one direction. Each root must start on the
+// same side. Retirement and index maintenance require an inactive copy.
+// Observe all relevant fences in the plan transaction, including absence.
+func (p TenantPlacementPlan) checkOwners(ctx context.Context, tx *Transaction, reader *TenantMigration, prefix string) error {
+	sharedOnly := p.Mode == "indexes" || p.Mode == "retire"
+	if !sharedOnly && len(p.Targets) == 1 {
+		return nil
+	}
+	var dedicated bool
+	for i, t := range p.Targets {
+		raw, err := reader.read(ctx, tx, migrationControl, fmt.Sprintf("c1/%d/%shandoff", t.Root, prefix))
+		if err != nil {
+			return err
+		}
+		var owner struct {
+			Partition uint64 `json:"partition"`
+			Target    uint64 `json:"target"`
+			Epoch     uint64 `json:"epoch"`
+		}
+		if raw != nil && (len(raw) > 1024 || jsonv2.Unmarshal(raw, &owner) != nil || owner.Epoch == 0 ||
+			owner.Partition != t.Target || owner.Target != t.Root && owner.Target != t.Target) {
+			return ErrPlacementConflict
+		}
+		active := owner.Target == t.Target
+		if active && sharedOnly || i > 0 && active != dedicated {
+			return ErrPlacementConflict
+		}
+		dedicated = active
+	}
+	return nil
 }
 
 // ApplyTenantPlacement writes all intents in one version-checked
@@ -637,6 +678,9 @@ func (c *AntflyClient) ApplyTenantPlacement(ctx context.Context, p TenantPlaceme
 	}
 	if len(docs) == 0 {
 		return nil
+	}
+	if err := p.checkOwners(ctx, tx, &reader, scope.prefix); err != nil {
+		return err
 	}
 	result, err := tx.Commit(ctx, map[string]BatchRequest{migrationControl: {Inserts: docs, SyncLevel: SyncLevelWrite}})
 	if err != nil {

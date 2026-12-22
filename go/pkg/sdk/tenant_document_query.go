@@ -89,7 +89,14 @@ func (c *AntflyClient) QueryTenantDocuments(ctx context.Context, table string, q
 	if q.AuditRecall && (!q.IndexStats || !q.Indexed || len(q.Vector) == 0 || q.Offset != 0 || q.Count) {
 		return nil, errors.New("recall auditing requires an indexed vector query with statistics and zero offset")
 	}
+	// Bound the raw field bytes before Marshal allocates escaped JSON.
+	const maxQueryBytes = 65536
+	remaining := maxQueryBytes
 	for _, field := range q.Fields {
+		if len(field) > remaining {
+			return nil, errors.New("tenant document query too large")
+		}
+		remaining -= len(field)
 		if !utf8.ValidString(field) {
 			return nil, errors.New("invalid tenant document field")
 		}
@@ -98,7 +105,7 @@ func (c *AntflyClient) QueryTenantDocuments(ctx context.Context, table string, q
 	if err != nil {
 		return nil, err
 	}
-	if len(body) > 65536 {
+	if len(body) > maxQueryBytes {
 		return nil, errors.New("tenant document query too large")
 	}
 	resp, err := c.client.QueryTableWithBody(ctx, table, "application/json", bytes.NewReader(body))

@@ -369,6 +369,60 @@ func TestTenantWorkerValidation(t *testing.T) {
 	}
 }
 
+func TestTenantPlacementRequiresConsistentOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, a, b string
+		group            bool
+	}{
+		{"mixed group", "dedicated", `{"partition":4,"epoch":1,"target":4,"moved_ms":1}`, "", true},
+		{"foreign partition", "shared", `{"partition":9,"epoch":2,"target":1,"moved_ms":1}`, "", true},
+		{"sealed retire", "retire", `{"partition":4,"epoch":1,"target":4,"moved_ms":1}`, "", false},
+		{"active secondary", "indexes", `{"partition":4,"epoch":1,"target":4,"moved_ms":1}`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := TenantPlacementPlan{TenantID: "a", GrantsTableID: 7, Generation: 2, Mode: tc.mode, Text: tc.mode == "indexes", Worker: "basic:copy", Targets: []TenantPlacementTarget{{"a", "aa", 1, 4}}}
+			if tc.group {
+				plan.Targets = append(plan.Targets, TenantPlacementTarget{"b", "bb", 2, 5})
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method != "GET" {
+					t.Error("published impossible placement")
+					fmt.Fprint(w, `{"status":"committed"}`)
+					return
+				}
+				if strings.Contains(r.URL.Path, "/tenant_grants/") {
+					var owner string
+					if strings.HasSuffix(r.URL.Path, "/handoff") {
+						owner = tc.b
+						if strings.Contains(r.URL.Path, "/c1/1/") {
+							owner = tc.a
+						}
+					}
+					if owner == "" {
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("X-Antfly-Version", "8")
+					fmt.Fprint(w, owner)
+					return
+				}
+				tables := map[string]uint64{"tenant_grants": 7, "a": 1, "aa": 4, "b": 2, "bb": 5}
+				fmt.Fprintf(w, `{"table_id":"%d"}`, tables[path.Base(r.URL.Path)])
+			}))
+			defer srv.Close()
+			c, err := NewAntflyClient(srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if err := c.ApplyTenantPlacement(t.Context(), plan); !errors.Is(err, ErrPlacementConflict) {
+				t.Fatalf("wanted placement conflict, got %v", err)
+			}
+		})
+	}
+}
+
 func TestTenantPlacementPublication(t *testing.T) {
 	plan := TenantPlacementPlan{TenantID: "a/b", GrantsTableID: 7, Generation: 1, Mode: "dedicated", Worker: "basic:copy",
 		Targets: []TenantPlacementTarget{{"b", "bb", ^uint64(0), 5}, {"a", "aa", 1, 4}}}
@@ -399,6 +453,11 @@ func TestTenantPlacementPublication(t *testing.T) {
 	if changed, err := r.changed(raw); !changed || err != nil {
 		t.Fatal(changed, err)
 	}
+	partial := r
+	partial.Members = nil
+	if _, err := partial.changed(raw); err != ErrPlacementConflict {
+		t.Fatal("published just one member of a committed group", err)
+	}
 	for _, change := range []func(*TenantPlacementPlan){
 		func(p *TenantPlacementPlan) { p.Mode = "indexes"; p.Text = true },
 		func(p *TenantPlacementPlan) { p.Demote.Reads = 1 },
@@ -425,7 +484,7 @@ func TestTenantPlacementPublication(t *testing.T) {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		if !bytes.Contains(body, []byte(`"root":18446744073709551615`)) || bytes.Count(body, []byte(`"version":"0"`)) != map[bool]int{false: 2, true: 4}[plan.ManagedWorkers] || bytes.Count(body, []byte("/placement")) != 4 {
+		if !bytes.Contains(body, []byte(`"root":18446744073709551615`)) || bytes.Count(body, []byte(`"version":"0"`)) != map[bool]int{false: 4, true: 6}[plan.ManagedWorkers] || bytes.Count(body, []byte("/placement")) != 4 || bytes.Count(body, []byte("/handoff")) != 2 {
 			t.Errorf("bad transaction %s", body)
 		}
 		if plan.ManagedWorkers && (!bytes.Contains(body, []byte("jq/w1/1/t/YS9i/")) || !bytes.Contains(body, []byte("jq/w1/18446744073709551615/t/YS9i/"))) {
