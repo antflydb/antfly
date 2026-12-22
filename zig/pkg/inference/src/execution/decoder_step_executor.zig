@@ -176,6 +176,16 @@ fn endDecodeEpochUsing(cb: *const ComputeBackend, execution_id: u64, attempts: u
     }
 }
 
+const BatchBudget = @import("../ops/execution_batch.zig").Budget;
+
+/// The most rows of one CUDA step that borrow their requests' admissions
+/// together. The cooperative decode path is qualified for a pair. A planned
+/// step (`planned_batch.zig`) takes as many rows as the scheduler hands it,
+/// so its cohort is bounded by the step's own row capacity.
+fn sharedCohortRows(planned: bool) usize {
+    return if (planned) @min(BatchBudget.max_owners, @import("planned_batch.zig").max_rows) else 2;
+}
+
 pub const Executor = struct {
     claimed_execution_scope: ?*@import("../ops/execution_scope.zig").Scope = null,
     claimed_batch_budget: ?*runtime.tier.memory.RunBudget = null,
@@ -223,10 +233,10 @@ pub const Executor = struct {
         // A shared CUDA cohort drains before any row publishes/retires its borrow.
         var cohort_backend = self.access.backend;
         const shared_batch = if (cohort_backend) |backend| backend.kind() == .cuda and backend.execution_owner != 0 and claimed.len > 1 else false;
-        var batch_budget: @import("../ops/execution_batch.zig").Budget = undefined;
+        var batch_budget: BatchBudget = undefined;
         if (shared_batch) {
-            var owners: [2]*runtime.tier.memory.RunBudget = undefined;
-            if (claimed.len > owners.len or self.access.mutex == null) {
+            var owners: [BatchBudget.max_owners]*runtime.tier.memory.RunBudget = undefined;
+            if (claimed.len > sharedCohortRows(self.planned_batch != null) or self.access.mutex == null) {
                 publication.publish(claimed, error.InvalidBatchDecodeState, .{});
                 return;
             }
@@ -246,7 +256,7 @@ pub const Executor = struct {
                 }
                 owners[row] = backend.execution_budget.?;
             }
-            batch_budget = @import("../ops/execution_batch.zig").Budget.init(owners[0..claimed.len]) catch |err| {
+            batch_budget = BatchBudget.init(owners[0..claimed.len]) catch |err| {
                 publication.publish(claimed, err, .{});
                 return;
             };

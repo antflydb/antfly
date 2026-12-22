@@ -8076,8 +8076,8 @@ pub const CudaCompute = struct {
 
     fn setCooperativeDecodeRows(raw: *anyopaque, rows: usize) void {
         const self: *CudaCompute = @ptrCast(@alignCast(raw));
-        std.debug.assert(rows == 0 or rows == 2);
-        // A cohort touched both requests' backend metadata. The next single
+        std.debug.assert(rows != 1 and rows <= @import("../execution_batch.zig").Budget.max_owners);
+        // A cohort touched every row's backend metadata. The next single
         // owner must enter through the normal transition contract, even when
         // it was the leader of this cohort. Ordinary singleton reuses remain
         // unchanged. Called after the scope's confirmed stream drain.
@@ -58844,6 +58844,18 @@ test "cooperative decode batches preserve quantized routing without changing pre
     try std.testing.expectEqual(@as(u64, 0), compute.cooperative_owner.last_owner);
     try std.testing.expectEqual(@as(u64, 1), compute.cooperative_owner.snapshot().cleanups);
     try std.testing.expect(weightBf16MirrorForRows(&compute, &weight, 512) != null);
+    // A planned step's cohort is as wide as the step: a call over all of
+    // its rows, or over one, stays on the quantized decode routes.
+    compute.cooperative_owner.last_owner = 7;
+    CudaCompute.setCooperativeDecodeRows(&compute, 4);
+    try std.testing.expect(weightBf16MirrorForRows(&compute, &weight, 4) == null);
+    try std.testing.expect(cudaQuantizedDecodeRowsEligible(4, compute.cooperative_decode_rows));
+    try std.testing.expect(cudaQuantizedDecodeRowsEligible(1, compute.cooperative_decode_rows));
+    try std.testing.expect(!cudaQuantizedDecodeRowsEligible(2, compute.cooperative_decode_rows));
+    CudaCompute.setCooperativeDecodeRows(&compute, 0);
+    try std.testing.expectEqual(@as(u64, 0), compute.cooperative_owner.last_owner);
+    try std.testing.expectEqual(@as(u64, 2), compute.cooperative_owner.snapshot().cleanups);
+    try std.testing.expect(!cudaQuantizedDecodeRowsEligible(4, compute.cooperative_decode_rows));
 }
 
 test "cooperative decode batches require the qualified quantized head and honor weight tying" {

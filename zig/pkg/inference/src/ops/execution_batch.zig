@@ -22,8 +22,12 @@ const memory = @import("../runtime/tier/memory.zig");
 pub const Budget = struct {
     run: memory.RunBudget,
 
+    /// The most rows one cohort borrows: a scheduled step's row capacity.
+    /// What a backend or a route is qualified for is its caller's bound.
+    pub const max_owners = 64;
+
     pub fn init(owners: []const *memory.RunBudget) !Budget {
-        if (owners.len < 2 or owners.len > 2) return error.InvalidBatchDecodeState;
+        if (owners.len < 2 or owners.len > max_owners) return error.InvalidBatchDecodeState;
         var limits = owners[0].limits;
         var host_weights: usize = 0;
         var backend_weights: usize = 0;
@@ -69,4 +73,29 @@ test "execution batch budgets include every owner without widening limits or dup
     try std.testing.expectError(error.InvalidBatchDecodeState, Budget.init(&.{ &a, &a }));
     b.limits.backend_limit_bytes = 600;
     try std.testing.expectError(error.MemoryBudgetExceeded, Budget.init(&.{ &a, &b }));
+}
+
+test "execution batch budgets admit every row of a cohort wider than two" {
+    var owners: [Budget.max_owners + 1]memory.RunBudget = undefined;
+    var refs: [Budget.max_owners + 1]*memory.RunBudget = undefined;
+    for (&owners, &refs, 0..) |*owner, *ref, i| {
+        owner.* = memory.RunBudget.init(.{ .backend_limit_bytes = 100_000 + i, .scratch_limit_bytes = 50_000 });
+        _ = try owner.tryReserveWeight(.backend, 100);
+        try owner.reserveEstimate(.{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 200 + i, .kv_tier = .backend, .scratch_bytes = 10, .scratch_tier = .backend });
+        ref.* = owner;
+    }
+    for ([_]usize{ 3, 4, 8, Budget.max_owners }) |rows| {
+        const batch = try Budget.init(refs[0..rows]);
+        // One copy of the shared weights, every row's KV and scratch, and the
+        // tightest owner's limit.
+        try std.testing.expectEqual(@as(usize, 100), batch.run.backend_weight_bytes);
+        try std.testing.expectEqual(rows * 200 + rows * (rows - 1) / 2, batch.run.backend_kv_bytes);
+        try std.testing.expectEqual(rows * 10, batch.run.limits.scratch_limit_bytes);
+        try std.testing.expectEqual(@as(usize, 100_000), batch.run.limits.backend_limit_bytes);
+    }
+    try std.testing.expectError(error.InvalidBatchDecodeState, Budget.init(refs[0..1]));
+    try std.testing.expectError(error.InvalidBatchDecodeState, Budget.init(&refs));
+    // A repeated owner is rejected wherever it sits in the cohort.
+    refs[3] = refs[1];
+    try std.testing.expectError(error.InvalidBatchDecodeState, Budget.init(refs[0..4]));
 }
