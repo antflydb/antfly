@@ -16,6 +16,7 @@
 """Kill elected processes in a private loopback Raft cluster with durable roots."""
 
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -145,6 +146,13 @@ def _tenant_cluster(request, monkeypatch):
             )
         before = resolve_binary_path(previous)
         assert Path(before).is_file() and not Path(before).samefile(binary)
+        with Path(before).open("rb") as old, Path(binary).open("rb") as new:
+            assert (
+                hashlib.file_digest(old, "sha256").digest()
+                != hashlib.file_digest(new, "sha256").digest()
+            ), "two builds are required for rolling qualification"
+        for build in (before, binary):
+            _check_tenant_protocol(build, "tenant-v1", True)
         binary = before
     if not Path(binary).is_file():
         pytest.skip("build antfly for the six-process tenant test")
@@ -496,6 +504,7 @@ def _install_document_cluster(
     transaction_tables=(),
     transaction_limits=None,
     rows_per_tenant=1,
+    ranked_vectors=False,
     storage_mode="document",
     shards=1,
     staging_rule=None,
@@ -585,6 +594,8 @@ def _install_document_cluster(
                         "label": row_label(tenant, number),
                         "embedding": ([1, 0] if number == 0 else [0, 1])
                         if partition_indexes
+                        else ("[-1,0]", "[0,1]", "[1,0]")[number]
+                        if ranked_vectors
                         else "[1,0]",
                     }
                 grants[f"v1/{encoded}/" + _encode(b"trusted:tenant-e2e:reader")] = {
@@ -3330,6 +3341,48 @@ def test_tenant_native_sql_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _ranked_access(endpoint, slot=0):
+    return (
+        probe_outage_endpoint(
+            endpoint,
+            slot,
+            lambda tenant: _headers(tenant, "tenant_docs"),
+            tenant_id="t1",
+            owner="account",
+        )
+        == "ok"
+    )
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
+def test_tenant_ranked_read(tenant_cluster):
+    # The best match sorts last by label. Ask for an extra slot so a
+    # misplaced top-k boundary or a duplicate cannot pass on a tie.
+    endpoints = _install_document_cluster(
+        tenant_cluster, 4, documents=True, rows_per_tenant=3, ranked_vectors=True
+    )
+    for url in endpoints:
+        for tenant in ("t1", "t2", "ungranted"):
+            response = requests.post(
+                url + "/sql",
+                headers=_headers(tenant, "tenant_docs"),
+                json={
+                    "statement": "SELECT account,label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') DESC, label LIMIT 4"
+                },
+                timeout=10,
+            )
+            if tenant == "ungranted":
+                assert response.status_code == 403
+                assert "rows" not in response.json()
+            else:
+                assert response.status_code == 200, response.text[:200]
+                assert response.json()["rows"] == [
+                    [tenant, row_label(tenant, n)] for n in (2, 1, 0)
+                ]
+
+
 @pytest.mark.parametrize(
     "tenant_cluster", ["rolling", _quepaxa_case("rolling-quepaxa")], indirect=True
 )
@@ -3352,7 +3405,11 @@ def test_tenant_rolling_upgrade(tenant_cluster):
     start = command(log, {})
     assert start["head"] == 1
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    for metadata in (False, True):
+    # The first QuePaxa revision with cast projections must upgrade the
+    # catalog before older data nodes can bind text::jsonb. Exercise the
+    # new read through all old, mixed and new data ingresses.
+    order = (True, False) if c.backend == "quepaxa" else (False, True)
+    for metadata in order:
         if metadata:
             c.metadata_command_prefix = (binary, "metadata")
         else:
@@ -3365,10 +3422,12 @@ def test_tenant_rolling_upgrade(tenant_cluster):
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
             for j, endpoint in enumerate(endpoints):
 
-                def serving(url=endpoint, slot=j):
-                    if c.backend == "quepaxa":
-                        # Use the common document SQL contract here. The
-                        # Raft benchmark also exercises ranked vector reads.
+                def serving(
+                    url=endpoint,
+                    slot=j,
+                    old_catalog=c.backend == "quepaxa" and metadata and i < 2,
+                ):
+                    if old_catalog:
                         for tenant in ("t1", "ungranted"):
                             response = requests.post(
                                 url + "/sql",
@@ -3393,16 +3452,7 @@ def test_tenant_rolling_upgrade(tenant_cluster):
                                 assert response.status_code == 200, response.text[:250]
                                 assert response.json()["rows"] == [["t1", "t1"]]
                         return True
-                    return (
-                        probe_outage_endpoint(
-                            url,
-                            slot,
-                            lambda tenant: _headers(tenant, "tenant_docs"),
-                            tenant_id="t1",
-                            owner="account",
-                        )
-                        == "ok"
-                    )
+                    return _ranked_access(url, slot)
 
                 assert wait_until(serving, timeout_s=45)
             c.assert_processes_alive()
@@ -5091,18 +5141,38 @@ def test_capacity_objectives_check_each_endpoint_and_pass():
         qualify([sample, hot], max_retries=0)
 
 
+def _check_tenant_protocol(binary, name, supported):
+    result = subprocess.run(
+        [binary, "metadata", "--check-tenant-upgrade", name],
+        capture_output=True,
+        timeout=45,
+        check=False,
+    )
+    # A signal, missing dynamic library or timeout is not a protocol rejection.
+    if supported:
+        assert result.returncode == 0, result.stderr[-300:]
+    else:
+        assert result.returncode > 0
+        assert (
+            b"InvalidArguments" in result.stderr
+            or b"UnsupportedTenantProtocol" in result.stderr
+        ), result.stderr[-300:]
+
+
 def test_tenant_preflight():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).is_file():
         pytest.skip("build the Antfly CLI for tenant preflight")
     for name in ("tenant-v1", "quepaxa-recovery-v1", "unknown-v99"):
-        result = subprocess.run(
-            [binary, "metadata", "--check-tenant-upgrade", name],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-        assert (result.returncode == 0) == (name != "unknown-v99"), result.stderr[-300:]
+        _check_tenant_protocol(binary, name, name != "unknown-v99")
+
+
+def test_tenant_incompatible_release():
+    previous = os.getenv("ANTFLY_TENANT_INCOMPATIBLE_BIN")
+    if not previous:
+        pytest.skip("supply an earlier release without the tenant protocol")
+    for name in ("tenant-v1", "quepaxa-recovery-v1"):
+        _check_tenant_protocol(resolve_binary_path(previous), name, False)
 
 
 def test_tenant_migration_capacity(tenant_cluster):
@@ -5120,6 +5190,7 @@ def test_tenant_migration_capacity(tenant_cluster):
     c = tenant_cluster
     n = int(os.getenv("ANTFLY_MIGRATION_TENANTS", "8"))
     size = int(os.getenv("ANTFLY_MIGRATION_ROWS", "48"))
+    legacy = os.getenv("ANTFLY_MIGRATION_LEGACY_COUNTERS") == "1"
     control = os.getenv("ANTFLY_MIGRATION_CONTROL", "combined")
     assert control in ("combined", "conversion", "placement", "read_only")
     minimum = int(os.getenv("ANTFLY_MIGRATION_SECONDS", "0"))
@@ -5243,7 +5314,9 @@ def test_tenant_migration_capacity(tenant_cluster):
                 time.monotonic() - started, phases.get("baseline")
             )
 
-            phases[name]["counters"] = counter_delta(start_counters, snapshot())
+            phases[name]["counters"] = counter_delta(
+                start_counters, snapshot(), legacy=legacy
+            )
 
         phase("baseline", lambda count: count >= 12, 60)
         original = snapshot()
@@ -5325,9 +5398,9 @@ def test_tenant_migration_capacity(tenant_cluster):
             )
             for i in range(size)
         )
-        delta = counter_delta(original, snapshot())
+        delta = counter_delta(original, snapshot(), legacy=legacy)
         print("migration counters", delta, flush=True)
-        if delta["raft_checkpoint_bytes"]:
+        if delta["raft_checkpoint_bytes"] and not legacy:
             assert (
                 sum(
                     delta["raft_checkpoint_" + reason]
@@ -5698,6 +5771,7 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
         )
 
     assert wait_until(active, timeout_s=150, interval_s=0.5), latest
+    assert wait_until(lambda: _ranked_access(endpoints[2], 2), timeout_s=45)
     for tenant, status in (("t1", 200), ("ungranted", 403)):
         response = requests.post(
             endpoints[2] + "/sql",
@@ -5718,7 +5792,7 @@ def test_tenant_catalog_replacement(tenant_cluster):
     from concurrent.futures import ThreadPoolExecutor
 
     c = tenant_cluster
-    _install_document_cluster(c, 2, documents=True)
+    endpoints = _install_document_cluster(c, 2, documents=True)
     for i in range(3):
         _stop(c, False, i)
     for i in (2, 0, 1):
@@ -5781,6 +5855,10 @@ def test_tenant_catalog_replacement(tenant_cluster):
     for i in range(3):
         c.restart_crashed_node(metadata=False, index=i)
     assert wait_until(c.all_data_nodes_registered, timeout_s=50)
+    for slot, endpoint in enumerate(endpoints):
+        assert wait_until(
+            lambda url=endpoint, i=slot: _ranked_access(url, i), timeout_s=45
+        )
     _stop(c, True, 0)
     try:
         with requests.Session() as admin:

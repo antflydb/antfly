@@ -144,9 +144,7 @@ class MigrationSample:
         }
 
 
-COUNTERS = {
-    "raft_bytes",
-    "raft_checkpoint_bytes",
+FOLD_COUNTERS = {
     "raft_checkpoint_records",
     "raft_checkpoint_size",
     "raft_checkpoint_time",
@@ -158,6 +156,11 @@ COUNTERS = {
     "raft_replay_bytes",
     "raft_folded_records",
     "raft_incremental_syncs",
+}
+
+COUNTERS = FOLD_COUNTERS | {
+    "raft_bytes",
+    "raft_checkpoint_bytes",
     "quepaxa_bytes",
     "wal_payload_bytes",
     "lsm_wal_bytes",
@@ -175,19 +178,22 @@ COUNTERS = {
 }
 
 
-def counter_delta(before, after):
+def counter_delta(before, after, *, legacy=False):
     """Reject node-local resets before aggregating. Layers overlap."""
     if not before or before.keys() != after.keys():
         raise ValueError("maintenance process set changed")
-    delta = dict.fromkeys(COUNTERS, 0)
+    # Only the explicit pre-instrumentation control can omit the entire
+    # fold family. Never synthesize zeroes or accept a partial rollout.
+    fields = COUNTERS - FOLD_COUNTERS if legacy else COUNTERS
+    delta = dict.fromkeys(fields, 0)
     for node, start in before.items():
         end = after[node]
         for sample in (start, end):
-            if sample.keys() != COUNTERS or any(
+            if sample.keys() != fields or any(
                 type(n) is not int or n < 0 for n in sample.values()
             ):
                 raise ValueError("invalid maintenance sample")
-        for field in COUNTERS:
+        for field in fields:
             if end[field] < start[field]:
                 raise ValueError("maintenance counter reset")
             delta[field] += end[field] - start[field]

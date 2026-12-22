@@ -398,14 +398,74 @@ gateway capabilities and v12 completion receipts on the serving revision.
 Keep admission closed during the transition. A rollback must preserve the
 active policy and every durable format already in use.
 
+For bidirectional rolling upgrades of an active tenant profile the minimum
+is `tenant-v1`, a live v1 writer barrier, durable v12 completion, and
+support for the installed migration and grant formats. The development
+baseline for this check is `bc4c8f9ab3`. Run the probe on **each**
+destination, including rollback. A receipt for the forward upgrade does
+not establish that the predecessor can read a newer format. Once a
+replacement is published, require `quepaxa-recovery-v1` even on rollback.
+A rejected probe must leave the serving processes and storage intact.
+
+The [v0.3.x storage upgrade](../reference/v03-server-upgrade.md) remains a
+separate path. A binary that can reopen a directory can still lack the
+managed tenant protocol. Use `ANTFLY_TENANT_INCOMPATIBLE_BIN` with
+`test_tenant_incompatible_release` to verify explicit rejection of an
+older release. Signals, timeouts and execution failures fail this test.
+
+For v0.3.12, qualify storage and mixed-version RPC before enabling tenant
+enforcement. Keep a stopped copy for rollback to that release. Its worker
+understands the admitted JSON predicates. A coordinator retries a rejected
+binary predicate once as JSON, preserving both the filter and exclusion.
+This applies to the shard query, preflight, text statistics and temporal
+aggregation, including its final merge. The same deadline and privacy
+requirements apply to retries. A reporting worker sends capacity details
+only when the metadata peer advertises them and can persist framed index
+records. Omission on an older coordinator means the observation is
+unavailable. The worker still enforces its local capacity limits.
+
+The v0.3.12 Darwin arm64 release passed the standalone reopen, crash,
+update/delete and portable/native restore controls, stopped Raft upgrade
+and restart, and both mixed RPC orders. It rejected both managed protocol
+probes. Repeat this matrix with the actual distribution before deployment.
+Use a new evidence directory per command.
+
+```sh
+export ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly"
+export ANTFLY_TENANT_INCOMPATIBLE_BIN=/path/to/v0.3.12/antfly
+for suite in standalone swarm rpc; do
+  case "$suite" in
+    standalone) set -- ;;
+    swarm) set -- --swarm-only ;;
+    rpc) set -- --rpc-only ;;
+  esac
+  python3 scripts/ci/qualify-v03-server-upgrade.py \
+    --old-bin "v0.3.12=$ANTFLY_TENANT_INCOMPATIBLE_BIN" \
+    --new-bin "$ANTFLY_BIN" --work-dir "zig/zig-out/qualification-$suite" "$@" || exit 1
+done
+uv run --project zig/e2e/antfly pytest \
+  zig/e2e/antfly/test_tenant_failover.py::test_tenant_incompatible_release
+```
+
 Set `ANTFLY_BIN` and `ANTFLY_TENANT_PREVIOUS_BIN` to different compatible
 executables and `ANTFLY_E2E_QUEPAXA=1` to run `test_tenant_rolling_upgrade`
 and the rolling cases of `test_tenant_managed_completion`. Exercise positive
-and negative grants after each restart. The Raft checks include a ranked
-vector read. QuePaxa uses document SQL on data ingresses. Preserve the
-log cursor, prepare a managed reference on the previous build, require a
-mixed quorum to pin and complete it, then read it after rolling back a
-witness. Repeated acknowledgement and settlement must be idempotent.
+and negative grants after each restart. Both backends authorize cast and
+routine snapshot requests before a linearizable catalog read. A missing
+cast in a validated snapshot permits ordinary conversion. An unavailable
+catalog must never be interpreted as an absent cast.
+
+The earlier QuePaxa catalog cannot supply these snapshots. Keep ranked
+document SQL that casts text to JSONB disabled until every catalog voter
+supports the lookup. The rolling test upgrades the catalog first, checks
+the common document contract while catalog versions differ, then tests
+cosine ordering and denial on all old, mixed and new data ingresses.
+Repeat after catalog and data replacement. Withdraw the feature before
+restoring the old catalog.
+
+Preserve the log cursor, prepare a managed reference on the previous
+build, require a mixed quorum to pin and complete it, then read it after
+rolling back a witness. Repeated acknowledgement and settlement must be idempotent.
 Compatibility between two development builds does not qualify a release
 that lacks the original migration or completion contract.
 
@@ -664,6 +724,55 @@ A subsequent live smoke run with the corrected CLI measured 12 size
 triggers, six snapshot triggers, 5,341 folded records and 75 applied
 watermark writes. The live test checks the trigger totals whenever
 the replica emits checkpoint bytes.
+
+### Alternating Raft migration comparison
+
+Use two distinct executables built with the same compiler and optimization
+mode. Start with an unused output directory. The driver checks the binary
+digests, runs serial trials in alternating order and rejects changes in
+the amount of work. Each report retains per-phase statistics and process
+counters. Use `--legacy-baseline` only for a predecessor that lacks the
+entire family of fold counters. A missing individual counter or a counter
+reset still fails the comparison.
+
+```sh
+uv run --project zig/e2e/antfly python zig/e2e/antfly/compare_tenant_raft.py \
+  /path/to/previous zig/zig-out/bin/antfly zig/zig-out/tenant-raft-comparison \
+  --legacy-baseline
+```
+
+The six runs below compare the 64-record build at `7b55d2209d` with
+the adaptive build based on `bc4c8f9ab3`, including the catalog read
+change and preceding the separate v0.3.12 RPC fixes. Both were native
+Debug builds on the same host. Each run started six processes, enrolled
+1,000 tenants, moved 512 rows in each of two relations and exercised
+placement under concurrent reads. The minimum phase length was 10 s.
+The p99 columns show the neighbour before migration and its highest
+phase p99 during work. Foreground QPS uses all non-baseline reads and
+their elapsed time.
+
+| Trial | Policy | Rows/s | Baseline p99 ms | Peak p99 ms | Foreground QPS | Checkpoint bytes | Raft bytes | Process writes in bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 64 records | 4.16 | 284 | 315.50 | 7.60 | 678,642,814 | 720,174,861 | 1,453,056,000 |
+| 2 | adaptive | 4.56 | 171.25 | 291.50 | 8.03 | 80,723,940 | 121,646,785 | 774,782,976 |
+| 3 | adaptive | 3.98 | 258 | 323.25 | 6.38 | 90,241,488 | 136,532,895 | 869,498,880 |
+| 4 | 64 records | 4.18 | 292 | 326.50 | 6.01 | 726,111,895 | 769,344,283 | 1,523,093,504 |
+| 5 | 64 records | 4.40 | 278 | 313.00 | 6.26 | 676,441,942 | 717,629,116 | 1,434,415,104 |
+| 6 | adaptive | 4.49 | 280.50 | 297.25 | 8.15 | 80,315,628 | 120,197,060 | 751,337,472 |
+
+All six runs retained recall@1 of 1.0. Median throughput went from 4.18
+to 4.49 rows/s and median peak neighbour p99 from 315.50 to 297.25 ms.
+Median checkpoint bytes fell 88.1%, Raft bytes 83.1% and process writes
+46.7%. The original 21% slowdown did not recur consistently. In the
+reverse-order pair the adaptive run was 4.8% slower. Keep the replay
+limits and repeat before tuning them for a deployment.
+
+No image builds or other qualification suites ran alongside this test.
+Independent compiler processes appeared in 148 of 257 five-second samples
+during the first four trials. A separate pair (`--pairs 1`, trials 5
+and 6) started with nearly equal baseline latencies and saw compiler
+activity in 33 of 124 samples. These are shared-host observations. Use an
+idle host and more pairs to estimate small latency differences.
 
 ### Local capacity observations
 
