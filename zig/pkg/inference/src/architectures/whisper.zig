@@ -2707,7 +2707,7 @@ test "CUDA optional convolution preflight preserves direct default and composes 
     const cb = compute.computeBackend();
     const before = compute.ctx.device_allocations.snapshot();
     const slots = compute.decoder_runtime_linear_slots.count();
-    try std.testing.expect((try convViaIm2col(&cb, @ptrFromInt(8), @ptrFromInt(16), @ptrFromInt(24), 2, 2, 2, 4, 3, 2, 1, false)) == null);
+    try std.testing.expect((try convViaIm2col(&cb, @ptrFromInt(8), @ptrFromInt(16), @ptrFromInt(24), 2, 2, 2, 4, 3, 2, 1, false, .request)) == null);
     try std.testing.expectEqual(slots, compute.decoder_runtime_linear_slots.count());
     try std.testing.expectEqualDeep(before, compute.ctx.device_allocations.snapshot());
     try compute.configureSeq2seqPolicy(.{ .im2col = true });
@@ -2726,7 +2726,7 @@ test "CUDA optional convolution preflight preserves direct default and composes 
     defer cb.free(x);
     const direct = try cb.conv1d(x, w, b, 2, 2, 2, 4, 3, 2, 1);
     defer cb.free(direct);
-    const unfolded = (try convViaIm2col(&cb, w, b, x, 2, 2, 2, 4, 3, 2, 1, false)) orelse return error.ExpectedUnfoldedConvolution;
+    const unfolded = (try convViaIm2col(&cb, w, b, x, 2, 2, 2, 4, 3, 2, 1, false, .request)) orelse return error.ExpectedUnfoldedConvolution;
     defer cb.free(unfolded);
     const direct_values = try cb.toFloat32(direct, a);
     defer a.free(direct_values);
