@@ -26,6 +26,8 @@ pub const Profile = struct {
     // A cold replacement changes the peer transport generation on all
     // three disks. Older binaries must reject this configuration.
     voter_generation: ?[32]u8 = null,
+    /// Requires explicit activation before serving cast or routine snapshots.
+    quorum_ranked_sql: bool = false,
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,

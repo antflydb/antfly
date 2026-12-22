@@ -104,6 +104,14 @@ fn AdapterFor(comptime Group: type) type {
             return runRequest(void, self, request, quorum, .{ self, 0 });
         }
 
+        fn rankedQuorum(self: *Group) !u64 {
+            return self.ranked_sql.?.barrier(self) catch |err| switch (err) {
+                error.ReadCapabilityUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
+                else => return err,
+            };
+        }
+
         fn quorum(self: *Group, required: u64) !void {
             _ = self.readBarrierWithCapabilities(required) catch |err| switch (err) {
                 error.ReadCapabilityUnavailable => return error.TableTopologyProtocolUpgradeRequired,
@@ -910,6 +918,14 @@ fn AdapterFor(comptime Group: type) type {
                 else => {},
             }
             try reads.authorize(request, input);
+            if (input.requiresSqlSnapshotCapability()) {
+                if (self.ranked_sql) |gate| {
+                    if (!gate.readers.tryLockShared(self.peer.io)) return error.MetadataSnapshotUnavailable;
+                    defer gate.readers.unlockShared(self.peer.io);
+                    const index = try runRequest(u64, self, request, rankedQuorum, .{self});
+                    return gate.project(self, a, request, input, index);
+                }
+            }
             const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
             try runRequest(void, self, request, quorum, .{ self, required });
             const cfg = self.peer.log.config;
@@ -1354,7 +1370,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .mutate_index_with_context = Adapter.mutateIndex,
         };
     };
-    return .{ .ptr = group, .vtable = &Dispatch.methods };
+    return .{ .ptr = group, .vtable = &Dispatch.methods, .quorum_ranked_sql = group.ranked_sql != null };
 }
 
 /// Execute a catalog operation within the caller's deadline and join its task

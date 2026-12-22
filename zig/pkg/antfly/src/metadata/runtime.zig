@@ -1685,7 +1685,7 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             // A disposable candidate pod can prove it knows the tenant
             // contracts before mounting a volume or loading credentials.
             const protocol = args.next() orelse return error.InvalidArguments;
-            if (!std.mem.eql(u8, protocol, "tenant-v1") and !std.mem.eql(u8, protocol, "quepaxa-recovery-v1")) return error.UnsupportedTenantProtocol;
+            if (!std.mem.eql(u8, protocol, "tenant-v1") and !std.mem.eql(u8, protocol, "quepaxa-recovery-v1") and !std.mem.eql(u8, protocol, "quepaxa-ranked-sql-v1")) return error.UnsupportedTenantProtocol;
             if (args.next() != null) return error.InvalidArguments;
             cfg.check_tenant_upgrade = true;
             return cfg;
@@ -2206,7 +2206,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --online-merge-enabled <bool>  Prefer online copying for eligible new merges (default: true; requires authenticated native storage)
         \\                                 False stops new admission, but completes in-flight online merges
         \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
-        \\  --check-tenant-upgrade <name>  Check tenant-v1 or quepaxa-recovery-v1 without starting a server
+        \\  --check-tenant-upgrade <name>  Check tenant-v1, quepaxa-recovery-v1 or quepaxa-ranked-sql-v1 offline
         \\  --quepaxa-rebuild <file>       Rebuild one offline catalog voter from both locked survivors and exit
         \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data

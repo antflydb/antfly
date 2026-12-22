@@ -839,10 +839,10 @@ pub fn Peer(comptime Log: type) type {
         // Bind capability evidence to this read, group and configuration.
         // Even a reachable majority cannot speak for an older voter. Reuse
         // the normal parallel probes so there is no second round or cache.
-        fn readQuorumWithLocal(self: *Self, local_bound: ?u64, required: u64) !u64 {
+        fn readQuorumWithLocal(self: *Self, local_bound: ?u64, required: u64, all: bool) !u64 {
             if (required != 0 and (local_bound != null or self.config.read_capabilities & required != required))
                 return error.ReadCapabilityUnavailable;
-            const needed: usize = if (required == 0) n / 2 + 1 else n;
+            const needed: usize = if (all) n else n / 2 + 1;
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
             const Event = union(enum) { bound: anyerror!u64 };
@@ -858,12 +858,12 @@ pub fn Peer(comptime Log: type) type {
                 if (replies >= needed) break;
                 const bound = (try sel.await()).bound catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
-                    else => if (required != 0) return error.ReadCapabilityUnavailable else continue,
+                    else => if (all) return error.ReadCapabilityUnavailable else continue,
                 };
                 upper = @max(upper, bound);
                 replies += 1;
             }
-            if (replies < needed) return error.QuorumUnavailable;
+            if (replies < needed) return if (required == 0) error.QuorumUnavailable else error.ReadCapabilityUnavailable;
             return upper;
         }
 
@@ -890,7 +890,7 @@ pub fn Peer(comptime Log: type) type {
         pub fn validateFrozenPrefix(self: *Self, sink: anytype, expected: FrozenPrefix) !u64 {
             const before = try self.captureFrozenPrefix(sink);
             if (!std.meta.eql(before, expected)) return error.ReadUnavailable;
-            const upper = try self.readQuorumWithLocal(before.index, 0);
+            const upper = try self.readQuorumWithLocal(before.index, 0, false);
             if (upper > expected.index) return error.ReadUnavailable;
             if (!std.meta.eql(try self.captureFrozenPrefix(sink), expected)) return error.ReadUnavailable;
             return upper;
@@ -968,7 +968,14 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn readBarrierWithCapabilities(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
-            return self.readPrefix(sink, random, max_entries, max_rounds, null, required);
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0);
+        }
+
+        /// Only for a feature already activated by the complete membership.
+        /// A legacy peer cannot contribute a bound to this read quorum.
+        pub fn readActivated(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
+            if (required == 0) return error.ReadCapabilityUnavailable;
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false);
         }
 
         /// Capture a local view of multiple apply destinations at one cursor.
@@ -977,11 +984,11 @@ pub fn Peer(comptime Log: type) type {
         /// must not reenter this peer. A failed capture does not yield a view.
         pub fn readSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
             if (@TypeOf(capture) == @TypeOf(null)) @compileError("readSnapshot requires a capture object");
-            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0);
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false);
         }
 
-        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64) !u64 {
-            const upper = try self.readQuorumWithLocal(null, required);
+        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool) !u64 {
+            const upper = try self.readQuorumWithLocal(null, required, all);
             var entries = max_entries;
             var rounds = max_rounds;
             while (true) {

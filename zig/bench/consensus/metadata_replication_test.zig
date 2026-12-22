@@ -178,6 +178,127 @@ test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from
     try std.testing.expectEqual(cut, try mounted.readBarrier());
 }
 
+test "QuePaxa HTTP ranked SQL activation binds the generation, guards the key and survives one loss" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(50, catalog.application_id, true, fixture.members, null, null, @splat('6'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const gate = try a.create(catalog.RankedGate);
+    defer a.destroy(gate);
+    gate.* = .{};
+    mounted.enableRankedProtocol(gate);
+    try std.testing.expectError(error.ReservedCatalogOwner, mounted.propose(1, .{ .compare_and_set_job_state = .{
+        .key = "quepaxa/catalog-ranked-sql-v1",
+        .expected_hash = "",
+        .value = "fake",
+    } }));
+    const Set = struct {
+        fn capability(peer: *fixture.Group, features: u64) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.read_capabilities = features;
+        }
+    };
+    const mask = cluster.peers[0].config.read_capabilities;
+    Set.capability(&cluster.peers[1], mask);
+    Set.capability(&cluster.peers[2], catalog.sql_cast_and_routine_reads);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, mounted.rankedControl(.activate, 0));
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+    Set.capability(&cluster.peers[2], mask);
+    const activation = try mounted.rankedControl(.activate, 0);
+    try std.testing.expect(activation.active and activation.epoch == 1);
+    const index = try gate.barrier(&mounted);
+    try std.testing.expectEqual(index, try gate.barrier(&mounted));
+    const source = antfly.metadata.quepaxa_catalog_http.adminSource(&mounted);
+    const read = source.vtable.system_catalog.?;
+    const Call = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
+    const request: Call = .{ .sql_cast_snapshot = .{
+        .database = "default",
+        .pair = .{ .source = .{ .scalar = .text }, .target = .{ .scalar = .jsonb } },
+    } };
+    const first = try read(source.ptr, a, .{ .setting_admin = true }, request);
+    defer a.free(first);
+    var retained: usize = 0;
+    for (&gate.slots) |*slot| {
+        if (slot.index == index) retained += 1;
+    }
+    try std.testing.expectEqual(1, retained);
+    const second = try read(source.ptr, a, .{ .setting_admin = true }, request);
+    defer a.free(second);
+    try std.testing.expectEqualSlices(u8, first, second);
+    try std.testing.expectError(error.Forbidden, read(source.ptr, a, .{}, request));
+    var stale = request;
+    stale.sql_cast_snapshot.expected_revision = std.math.maxInt(u64);
+    try std.testing.expectError(error.CatalogGenerationChanged, read(source.ptr, a, .{ .setting_admin = true }, stale));
+    // A prior generation cannot donate authority with an imported checkpoint.
+    gate.* = .{ .generation = @splat('a') };
+    try std.testing.expect(!(try mounted.rankedControl(.status, null)).active);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+    try std.testing.expect((try mounted.rankedControl(.activate, 1)).active);
+    cluster.stop(2);
+    _ = try gate.barrier(&mounted);
+    // A live predecessor cannot stand in for a compatible majority.
+    Set.capability(&cluster.peers[1], catalog.sql_cast_and_routine_reads);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+    Set.capability(&cluster.peers[1], mask);
+    const off = try mounted.rankedControl(.deactivate, 2);
+    try std.testing.expect(!off.active and off.epoch == 3);
+    try std.testing.expectError(error.PrefixChanged, mounted.rankedControl(.drain, 2));
+    try std.testing.expect(!(try mounted.rankedControl(.drain, 3)).active);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&mounted));
+}
+
+test "QuePaxa HTTP ranked barriers do not admit late arrivals or cache failed rounds" {
+    const Gate = antfly.metadata.quepaxa_catalog.RankedGate;
+    const Fixture = struct {
+        peer: struct { io: std.Io } = .{ .io = std.testing.io },
+        calls: u64 = 0,
+        fail: bool = false,
+        pub fn activatedRankedBarrier(self: *@This(), _: u64) !u64 {
+            self.calls += 1;
+            if (self.fail) return error.ReadCapabilityUnavailable;
+            return self.calls;
+        }
+        fn read(g: *Gate, f: *@This()) anyerror!u64 {
+            return g.barrier(f);
+        }
+    };
+    var fixture: Fixture = .{};
+    const gate = try a.create(Gate);
+    defer a.destroy(gate);
+    gate.* = .{};
+    const io = std.testing.io;
+    {
+        try gate.batch.lock(io);
+        var locked = true;
+        defer if (locked) gate.batch.unlock(io);
+        var one = try io.concurrent(Fixture.read, .{ gate, &fixture });
+        defer _ = one.cancel(io) catch {};
+        var two = try io.concurrent(Fixture.read, .{ gate, &fixture });
+        defer _ = two.cancel(io) catch {};
+        for (0..1000) |_| {
+            if (gate.tickets.load(.monotonic) == 2) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        gate.batch.unlock(io);
+        locked = false;
+        try std.testing.expectEqual(1, try one.await(io));
+        try std.testing.expectEqual(1, try two.await(io));
+    }
+    fixture.fail = true;
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&fixture));
+    fixture.fail = false;
+    try std.testing.expectEqual(3, try gate.barrier(&fixture));
+}
+
 test "QuePaxa HTTP private placement requires every catalog voter to decode it" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

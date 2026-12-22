@@ -21,6 +21,8 @@ const replicated = @import("../common/replicated_write.zig");
 const sm = @import("../raft/state_machine/mod.zig");
 const adapter = @import("../quepaxa/apply.zig");
 const jobs = @import("job_state.zig");
+const ranked = @import("quepaxa_ranked_sql.zig");
+pub const RankedGate = ranked.Gate;
 const Owner = @import("quepaxa_owner.zig").Owner;
 const topology_protocol = @import("topology_protocol.zig");
 const placement = @import("initial_placement.zig");
@@ -55,7 +57,7 @@ fn splitDecoderKey(source_epoch: ?u64) []const u8 {
 }
 
 fn reservedJobAuthorityKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
+    return std.mem.eql(u8, key, ranked.key) or std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
         std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, successor_decoder_key) or
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
@@ -152,6 +154,7 @@ pub fn Group(comptime Peer: type) type {
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
+        ranked_sql: ?*ranked.Gate = null,
         tenant_profile: ?@import("antfly_local_sources").common_config.TenantProfile = null,
         catalog_mutation_mutex: std.Io.Mutex = .init,
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
@@ -197,6 +200,65 @@ pub fn Group(comptime Peer: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const index = try self.peer.readBarrierWithCapabilities(self, entropy.interface(), self.max_entries, self.max_rounds, required);
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            return index;
+        }
+
+        /// Configured before mounting the peer listener and immutable until shutdown.
+        pub fn enableRankedProtocol(self: *Self, gate: *ranked.Gate) void {
+            self.ranked_sql = gate;
+            self.peer.config.read_capabilities |= ranked.capability;
+        }
+
+        fn rankedState(self: *Self) !ranked.State {
+            const bytes = try self.store.getJobState(self.peer.alloc, self.peer.log.config.group, ranked.key);
+            defer if (bytes) |b| self.peer.alloc.free(b);
+            return ranked.decode(bytes, self.decoderCapability(1), self.ranked_sql.?.generation);
+        }
+
+        pub fn rankedControl(self: *Self, action: ranked.Action, expected_epoch: ?u64) !ranked.State {
+            const gate = self.ranked_sql orelse return error.ReadCapabilityUnavailable;
+            const io = self.peer.io;
+            // Status observes the same linearizable cut without stopping readers.
+            if (action != .status) try gate.readers.lock(io);
+            defer if (action != .status) gate.readers.unlock(io);
+            const cfg = self.peer.log.config;
+            const cut = try self.readBarrierWithCapabilities(if (action == .activate) ranked.capability else 0);
+            const previous = try self.store.getJobState(self.peer.alloc, cfg.group, ranked.key);
+            defer if (previous) |bytes| self.peer.alloc.free(bytes);
+            const binding = self.decoderCapability(1);
+            const current = try ranked.decode(previous, binding, gate.generation);
+            if (action == .status) return current;
+            if (expected_epoch == null or expected_epoch.? != current.epoch) return error.PrefixChanged;
+            if (action == .drain) {
+                if (current.active) return error.PrefixChanged;
+                return current;
+            }
+            // Advance even on an already disabled group to fence any delayed
+            // activation carrying the previous epoch. The physical cut also
+            // excludes a concurrent mutation between observation and proposal.
+            const next: ranked.State = .{ .epoch = try std.math.add(u64, current.epoch, 1), .active = action == .activate };
+            const value = ranked.encode(binding, gate.generation, next);
+            const digest = if (previous) |bytes| jobs.digest(bytes) else undefined;
+            const entropy: std.Random.IoSource = .{ .io = io };
+            const receipt = try self.proposeAt(cut, entropy.interface().int(u128) | 1, .{ .compare_and_set_job_state = .{
+                .key = ranked.key,
+                .expected_hash = if (previous != null) &digest else "",
+                .value = &value,
+            } });
+            _ = try self.waitForApplied(receipt);
+            if (!std.meta.eql(next, try self.rankedState())) return error.PrefixChanged;
+            return next;
+        }
+
+        pub fn activatedRankedBarrier(self: *Self, verified: u64) !u64 {
+            const cfg = self.peer.log.config;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const index = try self.peer.readActivated(self, entropy.interface(), self.max_entries, self.max_rounds, ranked.capability);
+            if (index == 0) return error.ReadCapabilityUnavailable;
+            if (index != verified) {
+                try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+                if (!(try self.rankedState()).active) return error.ReadCapabilityUnavailable;
+            }
             return index;
         }
 

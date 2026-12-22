@@ -69,18 +69,25 @@ from test_backup_restore import (
 class TenantCluster(ThreeByThreeBackupCluster):
     auth_enabled = True
     voter_generation = None
+    quorum_ranked_sql = False
 
     def _metadata_command(self, node_id, *, recover=False):
         cmd = super()._metadata_command(node_id, recover=recover)
-        if self.voter_generation is not None:
+        if self.voter_generation is not None or self.quorum_ranked_sql:
             path = Path(cmd[cmd.index("--quepaxa-catalog") + 1])
             spec = json.loads(path.read_text())
-            spec["voter_generation"] = self.voter_generation
+            if self.voter_generation is not None:
+                spec["voter_generation"] = self.voter_generation
+            if self.quorum_ranked_sql:
+                spec["quorum_ranked_sql"] = True
             path.write_text(json.dumps(spec))
         return cmd
 
     def _data_command(self, index):
-        return [*super()._data_command(index), "--auth", "true"]
+        cmd = [*super()._data_command(index), "--auth", "true"]
+        if self.quorum_ranked_sql:
+            cmd.append("--quorum-ranked-sql")
+        return cmd
 
 
 class PoolCluster(TenantCluster):
@@ -89,10 +96,10 @@ class PoolCluster(TenantCluster):
 
 
 class PartitionCluster(TenantCluster):
-    def __init__(self, binary, stack, *, metadata):
+    def __init__(self, binary, stack, *, metadata, backend="raft"):
         self.stack = stack
         self.metadata_fault = metadata
-        super().__init__(binary)
+        super().__init__(binary, backend=backend)
 
     def _start(self):
         ports = (
@@ -169,6 +176,11 @@ def _tenant_cluster(request, monkeypatch):
         cluster = PoolCluster(
             binary, backend="quepaxa" if mode == "quepaxa-pool" else "raft"
         )
+    elif mode in ("quorum-ranked", "live-ranked"):
+        stack = ExitStack()
+        request.addfinalizer(stack.close)
+        cluster = PartitionCluster(binary, stack, metadata=True, backend="quepaxa")
+        cluster.quorum_ranked_sql = mode == "quorum-ranked"
     elif mode in ("metadata-partition", "data-partition"):
         stack = ExitStack()
         request.addfinalizer(stack.close)
@@ -3341,6 +3353,181 @@ def test_tenant_native_sql_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _ranked_control(c, action, epoch=None, *, node=0, expected=200, auth=True):
+    body = {
+        "action": action,
+        "incarnation": c.catalog_incarnation,
+        "generation": c.voter_generation or "",
+    }
+    if epoch is not None:
+        body["expected_epoch"] = epoch
+
+    def send():
+        r = requests.post(
+            c.metadata_admin_urls[node] + "/internal/v1/catalog/ranked-sql",
+            json=body,
+            headers=internal_service_headers() if auth else {},
+            timeout=8,
+        )
+        return r
+
+    response = send()
+    if expected == 200:
+
+        def applied():
+            nonlocal response
+            if response.status_code == 503:
+                response = send()
+            return response.status_code != 503
+
+        assert wait_until(applied, timeout_s=15), response.text[:200]
+    assert response.status_code == expected, response.text[:200]
+    if expected == 200:
+        ack = response.json()
+        assert ack["version"] == 1 and ack["node"] == node + 1
+        assert (
+            ack["incarnation"] == c.catalog_incarnation
+            and ack["generation"] == body["generation"]
+        )
+        return ack
+
+
+def _ranked_response(session, url):
+    return session.post(
+        url + "/sql",
+        headers=_headers("t1", "tenant_docs"),
+        json={
+            "statement": "SELECT label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') DESC LIMIT 1"
+        },
+        timeout=10,
+    )
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster", [_quepaxa_case("quorum-ranked")], indirect=True
+)
+def test_tenant_ranked_activation(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 4, documents=True)
+
+    def blocked():
+        r = _ranked_response(requests, endpoints[0])
+        assert r.status_code == 503 and "rows" not in r.json(), r.text[:180]
+        assert r.json()["code"] == "53300" and r.json()["retryable"]
+
+    blocked()
+    _ranked_control(c, "activate", 0, expected=403, auth=False)
+    _stop(c, True, 2)
+    _ranked_control(c, "activate", 0, expected=503)
+    assert _ranked_control(c, "status")["epoch"] == 0
+    c.restart_crashed_node(metadata=True, index=2)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    enabled = _ranked_control(c, "activate", 0)
+    assert enabled["active"] and enabled["epoch"] == 1
+    for url in endpoints:
+        assert wait_until(lambda url=url: _ranked_access(url), timeout_s=30)
+    # Recover the proposer, then serve on the remaining majority.
+    _stop(c, True, 0)
+    c.restart_crashed_node(metadata=True, index=0)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    assert _ranked_control(c, "status") == enabled
+    _stop(c, True, 2)
+    assert wait_until(lambda: _ranked_access(endpoints[0]), timeout_s=25)
+    disabled = _ranked_control(c, "deactivate", 1, node=1)
+    assert not disabled["active"] and disabled["epoch"] == 2
+    blocked()
+    c.restart_crashed_node(metadata=True, index=2)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    for i in range(3):
+        assert not _ranked_control(c, "drain", 2, node=i)["active"]
+    _ranked_control(c, "activate", 1, expected=503)
+    blocked()
+    assert _ranked_control(c, "activate", 2)["epoch"] == 3
+    assert wait_until(lambda: _ranked_access(endpoints[0]), timeout_s=25)
+    _ranked_control(c, "drain", 2, expected=503)
+    c.assert_processes_alive()
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_RANKED_SAMPLES"), reason="opt-in ranked SQL latency workload"
+)
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    [_quepaxa_case("live-ranked"), _quepaxa_case("quorum-ranked")],
+    indirect=True,
+)
+def test_tenant_ranked_latency(tenant_cluster):
+    """Matched ranked statements including authorization and a remote cast."""
+    from concurrent.futures import ThreadPoolExecutor
+    from math import ceil
+
+    c = tenant_cluster
+    url = _install_document_cluster(c, 4, documents=True)[0]
+    if c.quorum_ranked_sql:
+        assert _ranked_control(c, "activate", 0)["active"]
+    assert wait_until(lambda: _ranked_access(url), timeout_s=30)
+    samples = int(os.environ["ANTFLY_RANKED_SAMPLES"])
+    workers = 4
+    assert 100 <= samples <= 10000 and samples % workers == 0
+    # Keep loopback port reuse out of the measured intervals on hosts
+    # with a small ephemeral range. No sleeps inside a sample.
+    for phase in ("healthy", "slow", "lost"):
+        time.sleep(float(os.getenv("ANTFLY_RANKED_PAUSE", "0")))
+        if phase == "slow":
+            c.links.delay = (3, 0.025)
+        elif phase == "lost":
+            c.links.delay = None
+            _stop(c, True, 2)
+        success = phase != "lost" or c.quorum_ranked_sql
+
+        def batch(n, success=success):
+            times = []
+            with requests.Session() as client:
+                for _ in range(n):
+                    start = time.perf_counter()
+                    r = _ranked_response(client, url)
+                    times.append((time.perf_counter() - start) * 1000)
+                    if success:
+                        assert r.status_code == 200 and r.json()["rows"] == [["t1"]], (
+                            r.text[:180]
+                        )
+                    else:
+                        assert r.status_code == 503 and "rows" not in r.json(), r.text[
+                            :180
+                        ]
+            return times
+
+        batch(5)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            start = time.perf_counter()
+            times = sorted(
+                t
+                for run in executor.map(batch, [samples // workers] * workers)
+                for t in run
+            )
+            seconds = time.perf_counter() - start
+        if phase == "slow":
+            assert c.links.delayed > 0
+        print(
+            "ranked-sql",
+            json.dumps(
+                {
+                    "quorum": c.quorum_ranked_sql,
+                    "phase": phase,
+                    "samples": samples,
+                    "workers": workers,
+                    "success": success,
+                    "successful_qps": round(samples / seconds, 2) if success else 0,
+                    "p95_ms": round(times[ceil(samples * 0.95) - 1], 2),
+                    "p99_ms": round(times[ceil(samples * 0.99) - 1], 2),
+                }
+            ),
+            flush=True,
+        )
+    c.restart_crashed_node(metadata=True, index=2)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+
+
 def _ranked_access(endpoint, slot=0):
     return (
         probe_outage_endpoint(
@@ -3436,6 +3623,16 @@ def test_tenant_ranked_catalog_readiness(tenant_cluster):
         assert result.json()["code"] == "53300" and result.json()["retryable"]
         assert "rows" not in result.json()
 
+    # A predecessor with full live verification is already compatible
+    # with v1. Upgrade such a deployment to v2 instead, exercising a
+    # successful v1 acknowledgement that cannot satisfy the stricter floor.
+    before = requests.get(
+        endpoints[0] + "/status", auth=("admin", AUTH_BOOTSTRAP_PASSWORD), timeout=10
+    )
+    assert before.status_code == 200
+    live = before.headers.get("X-Antfly-Tenant-Ranked-SQL")
+    assert live in (None, "1")
+    c.quorum_ranked_sql = live == "1"
     # Follow the managed rollout order. The other rolling test covers
     # catalog first with older data processes.
     c.data_command_prefix = (candidate, "data")
@@ -3445,11 +3642,27 @@ def test_tenant_ranked_catalog_readiness(tenant_cluster):
     c.metadata_command_prefix = (candidate, "metadata")
     for i in range(3):
         restart(True, i)
+        if c.quorum_ranked_sql:
+            if i < 2:
+                _ranked_control(c, "activate", 0, expected=503)
+            else:
+                check(endpoints[0], False)
+                assert _ranked_control(c, "activate", 0)["epoch"] == 1
         for url in endpoints:
             check(url, i == 2)
 
-    # A successful observation cannot survive a lost voter or rollback.
+    # Live mode pauses on loss. Activated mode commits a withdrawal
+    # before starting any legacy process.
     _stop(c, True, 2)
+    if c.quorum_ranked_sql:
+        check(endpoints[0], True)
+        c.restart_crashed_node(metadata=True, index=2)
+        assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+        assert _ranked_control(c, "deactivate", 1)["epoch"] == 2
+        for i in range(3):
+            _ranked_control(c, "drain", 2, node=i)
+        _stop(c, True, 2)
+        c.quorum_ranked_sql = False
     check(endpoints[0], False)
     c.metadata_command_prefix = previous
     c.restart_crashed_node(metadata=True, index=2)
@@ -3457,7 +3670,10 @@ def test_tenant_ranked_catalog_readiness(tenant_cluster):
     for url in endpoints:
         check(url, False)
     c.metadata_command_prefix = (candidate, "metadata")
+    c.quorum_ranked_sql = live == "1"
     restart(True, 2)
+    if c.quorum_ranked_sql:
+        assert _ranked_control(c, "activate", 2)["epoch"] == 3
     for url in endpoints:
         check(url, True)
     c.assert_processes_alive()

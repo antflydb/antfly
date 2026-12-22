@@ -279,6 +279,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
 
 pub const AdminSource = struct {
     ptr: *anyopaque,
+    quorum_ranked_sql: bool = false,
     vtable: *const VTable,
     source_scopes: ?@import("../api/source_scope_metadata.zig").Port = null,
     changefeeds: ?@import("../api/changefeed_metadata.zig").Port = null,
@@ -2404,7 +2405,7 @@ pub const MetadataHttpServer = struct {
             try ctx.setHeader("x-antfly-catalog-metadata-incarnation", &incarnation);
             // Only acknowledge a completed, identity-stable read. A QuePaxa
             // owner has checked the complete live membership at this cut.
-            if (input.requiresSqlSnapshotCapability()) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_snapshot_header, "1");
+            if (input.requiresSqlSnapshotCapability()) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_snapshot_header, if (self.source.quorum_ranked_sql) "2" else "1");
             if (scope_supersession_ready) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_scope_supersession_header, "1");
         }
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_committed);

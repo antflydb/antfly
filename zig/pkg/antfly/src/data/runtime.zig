@@ -771,6 +771,7 @@ const IndexRepairRoutingIndex = struct {
 
 const CliConfig = struct {
     quepaxa_data: bool = false,
+    quorum_ranked_sql: bool = false,
     raft_return_authorizations: ?[]const u8 = null,
     stage_raft_return: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
@@ -5027,6 +5028,7 @@ pub const DataServerConfig = struct {
     raft_bind_port: u16 = 0,
     enable_data_raft: bool = true,
     quepaxa_peer_key: ?[32]u8 = null,
+    quorum_ranked_sql: bool = false,
     native_raft_returns: []const antfly.raft.return_admission.NativeAuthorization = &.{},
     data_raft_state_backend: antfly.raft.ReplicaStateBackend = .wal,
     replica_root_dir: []const u8,
@@ -35093,7 +35095,7 @@ pub const DataServer = struct {
         remote_metadata.setting_authority_secret = if (setting_authority) |authority| authority.secret else null;
         remote_metadata.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
         remote_metadata.local_node_id = if (cfg.store_registration) |registration| registration.node_id else 0;
-        remote_metadata.require_sql_snapshot_proof = cfg.quepaxa_peer_key != null;
+        remote_metadata.sql_snapshot_floor = if (cfg.quorum_ranked_sql) 2 else if (cfg.quepaxa_peer_key != null) 1 else 0;
         errdefer remote_metadata.deinit();
 
         var data_raft_store: ?*raft_engine.core.MemoryStorage = null;
@@ -36335,7 +36337,7 @@ const RemoteMetadataSource = struct {
     /// Private restore authority is scoped to the actual registered data node.
     /// It is never inferred from an untrusted restore request body.
     local_node_id: u64 = 0,
-    require_sql_snapshot_proof: bool = false,
+    sql_snapshot_floor: u8 = 0,
     // Mutations discover the current leader by trying every configured
     // endpoint. Keep that authority affinity separate from ordinary reads:
     // a successful read from a reachable-but-lagging follower must not steer
@@ -37468,7 +37470,7 @@ const RemoteMetadataSource = struct {
             .routing = self.catalogSource().routingSource() catch unreachable,
             .changefeeds = .{ .ptr = self, .read_fn = remoteChangefeedRead, .mutate_fn = remoteChangefeedMutate, .authority_fn = remoteChangefeedAuthority },
             .pg_publications = self.pgPublicationPort(),
-            .ranked_sql_ready = if (self.require_sql_snapshot_proof) rankedSqlReady else null,
+            .ranked_sql_ready = if (self.sql_snapshot_floor != 0) rankedSqlReady else null,
             .vtable = &.{
                 .system_catalog = remoteSystemCatalog,
                 .table_record = remoteTableRecord,
@@ -39843,7 +39845,7 @@ const RemoteMetadataSource = struct {
                     @max(1, remaining_ns / std.time.ns_per_ms),
                 ));
                 const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
-                    if (self.require_sql_snapshot_proof and input.requiresSqlSnapshotCapability()) switch (err) {
+                    if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability()) switch (err) {
                         error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return error.TableTopologyProtocolUpgradeRequired,
                         else => {},
                     };
@@ -39883,7 +39885,7 @@ const RemoteMetadataSource = struct {
                 };
                 // A predecessor may answer locally without checking its peers.
                 // A successful body alone cannot qualify the read on QuePaxa.
-                if (self.require_sql_snapshot_proof and input.requiresSqlSnapshotCapability() and !read.sql_snapshot_ready)
+                if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability() and read.sql_snapshot_version < self.sql_snapshot_floor)
                     return error.TableTopologyProtocolUpgradeRequired;
                 self.noteMetadataAuthoritySuccess(index);
                 if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
@@ -43201,6 +43203,7 @@ pub fn runFromIterator(
     else
         null;
     defer if (return_authorizations) |*owned| owned.deinit();
+    if (cli.quorum_ranked_sql and !cli.quepaxa_data) return error.InvalidConfiguration;
     const quepaxa_peer_key: ?[32]u8 = if (cli.quepaxa_data or cli.stage_raft_return != null) blk: {
         const encoded = (try resolveTrustedPrincipalConfigValue(alloc, if (secret_store_initialized) &secret_store else null, "antfly.quepaxa.peer_key")) orelse return error.MissingQuePaxaPeerKey;
         defer {
@@ -43417,6 +43420,7 @@ pub fn runFromIterator(
         .bind_port = cli.bind_port orelse 0,
         .raft_bind_host = cli.raft_bind_host orelse "127.0.0.1",
         .raft_bind_port = cli.raft_bind_port orelse 0,
+        .quorum_ranked_sql = cli.quorum_ranked_sql,
         .quepaxa_peer_key = if (cli.quepaxa_data) quepaxa_peer_key else null,
         .data_raft_listener_external = cli.stage_raft_return != null,
         .native_raft_returns = if (return_authorizations) |owned| owned.entries else &.{},
@@ -43740,6 +43744,10 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         if (std.mem.eql(u8, arg, "--stage-raft-return")) {
             if (cfg.stage_raft_return != null) return error.InvalidArguments;
             cfg.stage_raft_return = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--quorum-ranked-sql")) {
+            cfg.quorum_ranked_sql = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--quepaxa-data")) {
@@ -44071,6 +44079,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --node-id <id>                 Register this split data process as metadata node <id>
         \\  --store-id <id>                Register this split data process as metadata store <id>
         \\  --quepaxa-data                 Serve assigned QuePaxa table replicas
+        \\  --quorum-ranked-sql             Require activated QuePaxa catalog snapshots
         \\  --raft-return-authorizations <path>  Read approved native Raft return plans
         \\  --stage-raft-return <dir>      Stage the signed return offline and exit
         \\  --store-role <role>            Registered store role (default: data)

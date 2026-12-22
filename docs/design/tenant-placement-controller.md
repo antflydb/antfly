@@ -457,7 +457,7 @@ catalog must never be interpreted as an absent cast.
 
 ### Live QuePaxa ranked SQL readiness
 
-Gate the catalog operations that implement the feature. Every cast and
+Gate the catalog operations that implement the feature. By default every cast and
 routine snapshot requires the complete QuePaxa catalog membership to
 support both operations, including when a cast resolves to a routine.
 The owner sends a capability mask with the fresh, authenticated read
@@ -465,12 +465,12 @@ challenge and collects bounds from all voters in the same parallel
 round. The reply is bound to that challenge, group and incarnation.
 Only a successful identity-stable snapshot carries the internal
 `X-Antfly-Catalog-SQL-Snapshots: 1` acknowledgement. An upgraded
-QuePaxa ingress requires it even on a successful response from a
-predecessor. No activation record or cached positive result survives
-a change of process or membership.
+QuePaxa ingress requires this or a v2 acknowledgement even on a
+successful response from a predecessor. Live mode retains no proof
+between reads.
 
-A voter that cannot attest, including an older or unreachable voter,
-pauses these snapshots even if a majority is available. A capability
+In live mode an older or unreachable voter pauses these snapshots
+even if a majority is available. A capability
 failure returns retryable SQLSTATE `53300` (HTTP 503) without rows.
 Cancellation and request deadlines still apply. Other catalog selectors
 retain majority reads. Raft and the durable QuePaxa command format are
@@ -497,6 +497,65 @@ build, require a mixed quorum to pin and complete it, then read it after
 rolling back a witness. Repeated acknowledgement and settlement must be idempotent.
 Compatibility between two development builds does not qualify a release
 that lacks the original migration or completion contract.
+
+### Replicated ranked SQL activation
+
+For deployments with controlled rollouts, enable `quorum_ranked_sql` in
+each QuePaxa catalog profile and pass `--quorum-ranked-sql` on each
+QuePaxa data process. Preflight the image with
+`antfly metadata --check-tenant-upgrade quepaxa-ranked-sql-v1`.
+This contract includes recovery support. Keep external admission closed
+during the transition. Roll data first. These ingresses require a single
+internal snapshot acknowledgement of `2`, so an unactivated catalog or a
+successful legacy read cannot qualify. The public status contract stays
+the same. Explicit activation is an operator responsibility.
+
+Use authenticated service POSTs to `/internal/v1/catalog/ranked-sql` on
+the catalog administration listener. Supply the enrolled `incarnation`,
+the current `generation` (empty string before replacement), and an
+`action`. Check the version, node, incarnation and generation in every
+reply. Serialize desired changes against the deployment owner.
+
+1. Read `status` for the current `epoch` and `active` flag. Only this
+   action omits `expected_epoch`. A fresh group starts at zero.
+2. Submit `activate` with the observed epoch to one voter. Require fresh
+   support from every member and conditionally install the state at
+   that exact log prefix. The reserved job record binds protocol v1 to
+   the configuration epoch, incarnation, sorted membership and voter
+   generation. Concurrent changes require a new observation. After an
+   ambiguous result inspect status before retrying.
+3. Once committed and applied, each ranked read requires a fresh bound
+   from a compatible majority. One unavailable catalog voter is tolerated
+   in a three-voter group. The new capability bit is distinct from live
+   snapshot support. A replaced catalog generation must activate again,
+   even if its checkpoint contains a positive record. A process restart
+   on the same generation can recover that record.
+4. To downgrade, close external admission and stop activation attempts.
+   Commit `deactivate` on one voter with the observed epoch. Even a
+   disabled group advances its epoch to fence delayed activation attempts.
+   Send `drain` with the new epoch to **each** catalog voter. Each
+   acknowledgement waits for prior local snapshot projections and checks
+   the disabled state at a linearizable cut. A missing acknowledgement
+   blocks the downgrade. Keep the current images and profile until all
+   three agree, then withdraw the flags and roll back. Keep old binaries
+   fenced from active volumes and services. An unmanaged older process
+   cannot enforce a contract introduced after it shipped.
+
+Authorize every request before reuse. Requests queued before a common
+read round can share its successful result. Later arrivals require a new
+round. A bounded per-catalog cache uses the complete selector and the
+applied log index, which also covers outcome changes outside the SQL
+schema revision. Each of 16 slots holds at most 512 bytes of key and
+4096 bytes of response. Larger projections bypass retention. A write
+can cause a miss even if the affected SQL object was unchanged. Never
+cache errors or use wall-clock freshness for permission or availability.
+
+Run `test_tenant_ranked_activation` with `ANTFLY_E2E_QUEPAXA=1` for
+restart, voter loss, stale control and drain coverage. Set
+`ANTFLY_RANKED_SAMPLES=120` and run `test_tenant_ranked_latency` with
+pytest `-s` to compare both modes. On hosts with a small ephemeral port
+range use `ANTFLY_RANKED_PAUSE=32` between phases and run separately
+from other network tests. Only the measured interval contributes to QPS.
 
 ### Loss of one QuePaxa voter
 
