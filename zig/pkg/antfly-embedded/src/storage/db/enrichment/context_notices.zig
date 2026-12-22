@@ -1048,8 +1048,7 @@ test "rows without covering shadows notify spec-wide until backfilled" {
     defer plan.deinit();
     const r = try planStageNotices(alloc, s.reader(), &plan, &specs, "tp", 1, 0, &.{.{ .key = "old", .next = "{\"org\":\"o1\",\"status\":\"approved\"}" }}, false);
     try testing.expectEqual(@as(usize, 1), r.notices);
-    const entry = plan.puts.items[0];
-    var decoded = try decodeNoticeAlloc(alloc, entry.value);
+    var decoded = try decodeNoticeAlloc(alloc, plan.puts.values()[0]);
     defer decoded.deinit();
     try testing.expect(decoded.notice.all);
 
@@ -1182,7 +1181,7 @@ test "range-aware notices carry every touched block and page across them" {
     defer stage_plan.deinit();
     const staged = try planStageNotices(alloc, s.reader(), &stage_plan, &specs, "t", 1, 0, &.{.{ .key = "row", .next = "{\"at\":35,\"t\":\"x\"}" }}, true);
     try testing.expectEqual(@as(usize, 1), staged.notices);
-    var decoded = try decodeNoticeAlloc(alloc, stage_plan.puts.items[0].value);
+    var decoded = try decodeNoticeAlloc(alloc, stage_plan.puts.values()[0]);
     defer decoded.deinit();
     try testing.expect(decoded.notice.more_tuples.len > 0);
     // Dependents with lo <= 35 (d0..d3) are reached through the value's
@@ -1300,7 +1299,7 @@ test "token and pivot indexed notices reach only plausible dependents" {
             }
         };
         var lookup = Lookup{ .source = &parsed.sources[0] };
-        var reached = try applyAllAlloc(alloc, &s, stage_plan.puts.items[0].value, .{ .ptr = &lookup, .lookup_fn = Lookup.get });
+        var reached = try applyAllAlloc(alloc, &s, stage_plan.puts.values()[0], .{ .ptr = &lookup, .lookup_fn = Lookup.get });
         defer freeReached(alloc, &reached);
         for (case.expect, 0..) |want, i| try testing.expectEqual(want, reached.contains(try std.fmt.bufPrint(&buf, "d{d}", .{i})));
     }

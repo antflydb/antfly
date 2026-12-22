@@ -125,7 +125,7 @@ fn appendReplayArtifactsForHint(
                 internal_keys.isResolutionArtifactKey(key),
             .promotion => internal_keys.isResolutionArtifactKey(key),
             .full_text, .algebraic => internal_keys.isAssetArtifactKey(key),
-            .enrichment => internal_keys.isAssetReprocessReceiptKey(key),
+            .enrichment => change_journal_mod.isEnrichmentReplayKey(key),
         };
         if (keep) try out.append(alloc, key);
     }
@@ -479,6 +479,12 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
 
     write_hints: {
         if (mask == 0) break :write_hints;
+        if (mask == change_journal_mod.singleHintMask(.enrichment) and change_journal_mod.isEnrichmentProjection(payload)) {
+            try writeOriginalReplayHintEntries(txn, sequence, mask, payload);
+            charged_bytes += internal_keys.replay_key_len + payload.len;
+            charged_records += 1;
+            break :write_hints;
+        }
 
         var decoded = change_journal_mod.decodeRecord(alloc, payload) catch {
             try writeOriginalReplayHintEntries(txn, sequence, mask, payload);

@@ -9247,7 +9247,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const coverage_publication_tests = b.addTest(.{
         .name = "coverage-publication-tests",
         .root_module = db_test_mod,
-        .filters = &.{ "db managed admission cannot deadlock replay coverage deletion", "producer readiness local receipt migration", "db completed managed admission emits an initial build clear edge" },
+        .filters = &.{ "db managed admission cannot deadlock replay coverage deletion", "producer readiness local receipt migration", "replay source enrichment", "model aware media vector labels rebuild from stored vectors", "privacy local completed source replay rearms missing consumer receipts", "db completed managed admission emits an initial build clear edge" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-coverage-publication-test", "Verify replay coverage under catalog publication and receipt migration")

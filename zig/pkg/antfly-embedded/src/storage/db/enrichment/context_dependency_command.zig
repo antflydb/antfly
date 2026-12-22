@@ -292,11 +292,11 @@ pub const Recorder = struct {
     /// recorder's arena; encode before deinit).
     pub fn commandAlloc(self: *Recorder, plan: *const store.Plan) !Command {
         const a = self.arena.allocator();
-        if (plan.puts.items.len + plan.deletes.items.len > max_effects or self.readCount() > max_reads) return error.ContextBudgetExceeded;
-        const puts = try a.alloc(Command.Put, plan.puts.items.len);
-        for (plan.puts.items, puts) |e, *o| o.* = .{ .key = try hexAlloc(a, e.key), .value = try hexAlloc(a, e.value) };
-        const deletes = try a.alloc([]const u8, plan.deletes.items.len);
-        for (plan.deletes.items, deletes) |k, *o| o.* = try hexAlloc(a, k);
+        if (plan.puts.count() + plan.deletes.count() > max_effects or self.readCount() > max_reads) return error.ContextBudgetExceeded;
+        const puts = try a.alloc(Command.Put, plan.puts.count());
+        for (plan.puts.keys(), plan.puts.values(), puts) |key, value, *o| o.* = .{ .key = try hexAlloc(a, key), .value = try hexAlloc(a, value) };
+        const deletes = try a.alloc([]const u8, plan.deletes.count());
+        for (plan.deletes.keys(), deletes) |k, *o| o.* = try hexAlloc(a, k);
         return .{ .puts = puts, .deletes = deletes, .reads = self.reads.items, .scans = self.scans.items };
     }
 };
