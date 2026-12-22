@@ -82,10 +82,67 @@ and the actual leader path. Keep the gate open until both pass.
   still ignore mounted preparations. A changed voter roster and a stale
   predecessor cannot replace an intent. An exact successor preserves one
   active transition and advances the generation only once.
-- [ ] Keep mounted activation off. A versioned command, verification of
-  every voter's decoder and durable downgrade protection are required
-  before production can use the mounted CAS. This test does not qualify
-  automatic activation, split or handoff.
+- [x] Main `f74f692643` and `1e5dbe087c`, runs 1170–1172.
+  Versioned mounted preparation and activation commands enforce the
+  metadata decoder floor even on a stale compare-and-set. Data voters
+  require a fresh mounted timeline capability proof and persist a
+  downgrade barrier before serving the new timeline. The placement,
+  frontier, metadata worker and mounted tests passed, including old
+  decoder rejection, snapshot recovery and lost responses.
+- [ ] Keep default activation off until three catalog and three data
+  voters serve one revision across coordinator changes, and split,
+  successor membership, restore and handoff preserve visibility.
+- [x] Main mounted catalog migration at `481713c0c8`. Runs 1175 and 1177 served 298 and
+  301 legacy reads respectively without establishing a timeline in
+  90 seconds. All three discovery RPCs in 1177 returned internal 503
+  before preparation. Do not count ordinary legacy HTTP 200 responses
+  as successful migration. Runs 1183 and 1184 activated a fresh table
+  and served all four versions across three coordinators. Run 1185
+  also served the same cut after stopping all three data processes
+  before any restart, then accepted a fifth write. The earlier isolation
+  runs predate this gate.
+- [x] Main mixed catalog and data restarts at `28b48f5075`. Run 1186 failed on the first
+  cold read. Run 1189 traced a local admission failure to
+  `StorageReadTemporarilyUnavailable`. Seven passing runs after correcting
+  local admission preceded run 1198. That failure was an acknowledged
+  remote `UnknownGroup` at admission, flattened to a terminal retained
+  reader error. Require a new route fence and use the original statement
+  deadline. Never retry a lost reply, denial or advanced cursor.
+  Runs 1202–1210 passed after preserving the RPC error. Run 1211
+  found a repeated physical revision on different coordinators. This
+  did not establish whether the results were mixed because that assertion
+  ran before checking the histogram. Compare every batch on all three
+  coordinators, require strictly increasing logical time on replacement
+  and check local revision progress against the same observer.
+- [ ] Resolve the isolated HTTP 400 from run 1220 and the uncertain
+  post-restart BEGIN from run 1228. The latter logged
+  `StorageReadTemporarilyUnavailable`. Do not infer non-dispatch
+  from that status. Revalidate on cold owner contention only where
+  code can prove the request has not reached the proposer. Require
+  exact result counts and no resubmission of an uncertain batch.
+- [x] Main `28b48f5075`, run 1229. The serial migration build passed
+  144 build steps and 151 test executions across mounted, ranked and
+  retained-reader suites, with zero skips or leaks. Runs 1230–1239
+  passed ten fresh clusters in 12.03–21.14 s each. Each cluster ran five
+  writes and 16 measured reads with exact hourly counts, including a
+  cold read before any new write. No measured query retries. Run 1234
+  observed the same fifth batch at physical vectors (5,5,5) and (6,5,5).
+  The portable floor is the logical read time. Physical progress checks
+  compare the same observer. The earlier HTTP 400 did not recur, and
+  the pre-dispatch origin of run 1228 remains unproven.
+- [x] Cold shard ownership on main `4eb61bf94e`. Run 1179 traced all
+  three discovery failures to `ShardWorkChanged`. Run 1180 passed all
+  18 mounted tests with no skips or leaks. Before a first write, ordinary
+  observation leaves the range unassigned. Catalog discovery can recover
+  the assignment under the original deadline, then signs a fresh quorum
+  prefix. Verify the exact index and hash after the claim. This component
+  result does not establish multi-process activation.
+- [x] Main `28b48f5075`, run 1240, `scripts/ci/zig-statement-ladder.sh isolation`.
+  All 180 component executions passed with no skips or leaks. Small
+  passed 222 reads in 11.92 s, medium 95 reads in 36.10 s. Parked
+  commit and projection passed in 27.86 and 22.95 s. Both activation
+  probes, restart and the six-voter mounted case passed. Times exclude
+  compilation. This gate does not cover disjoint placements.
 - [x] Main `719511ab8a`, run 1167, `scripts/ci/zig-statement-ladder.sh isolation`.
   For a physical interval, reject an already moved primary before each
   authority attempt and check again after certification. An authenticated
@@ -1271,12 +1328,20 @@ Implementation and qualification are tracked separately.
 From the repository root run `scripts/ci/zig-statement-ladder.sh` to
 build the migration candidate and run through medium. Pass `component`
 or `small` to stop earlier. Select `isolation` to add a parked commit,
-a parked projection, tight and paced activation probes, and a cold read of a previously unseen frontier.
+a parked projection, tight and paced activation probes, a cold read of a
+previously unseen frontier and a mounted QuePaxa migration. The latter
+uses three catalog voters plus three data voters. Require one active
+three-shard statement, four complete batch writes, every range
+advancing, exact hour counts and a minimum revision honored by a
+different coordinator. Roll the catalog voters, stop all data voters
+before reopening any, then require the same revision vector and counts
+on the first read and a fifth replacement that advances every range.
+A skipped case fails qualification.
 Select `recovery` to also interrupt the coordinator at prepare, commit
 and seal in separate fixtures. Only `release` adds the 1,200-rotation
 120,000-row gate with a minute of idle sampling and a resumed read.
 The runner builds serially with `-Dstrip=true -j1`,
-uses fresh local Raft processes, clears external URLs and stress
+uses fresh local Raft and QuePaxa processes, clears external URLs and stress
 overrides, and checks one executed JUnit case per profile under
 `zig/.zig-cache/statement-ladder.*`. Set `ANTFLY_TEST_PYTHON` to the
 absolute path of a prepared e2e interpreter to use it instead of uv.

@@ -22,7 +22,7 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -41,6 +41,10 @@ zig build "${targets[@]}" \
 for required in \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "rejects an advanced physical interval before apply" \
+    "retained read client search cohort rediscovers missing leaders only before capture" \
+    "retained read client search cohort bounds cold admission without retrying ambiguous writes" \
+    "retained read client admission retries require an exact unpublished owner rejection" \
+    "retained read client preserves canonical admission, normalization and graph failures without replay" \
     "frozen proof never waits for apply owner" \
     "ordered worker drains overlapping readers without blocking driver" \
     "ordered late publication contention preserves the staged batch before WAL" \
@@ -84,7 +88,7 @@ fi
 run_case() {
     local report="$reports/$2.xml"
     "${runner[@]}" -m pytest -qs --junitxml="$report" \
-        "e2e/antfly/test_hourly_statement.py::$1"
+        "e2e/antfly/${3:-test_hourly_statement}.py::$1"
     "${runner[@]}" - "$report" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -110,6 +114,13 @@ ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isol
 run_profile activation-0-4-0
 run_profile activation_paced-0-4-0
 run_profile restart_indexed-960-4-8
+# Require a real mounted cluster using the same executable for every role.
+# Keep Raft-only fixture settings out of the QuePaxa subprocesses.
+(
+    unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN \
+        ANTFLY_E2E_STATEFUL_RAFT ANTFLY_HOURLY_TIMELINE_TABLE
+    ANTFLY_E2E_QUEPAXA=1 run_case test_mounted_hourly_activation mounted test_mounted_statement
+)
 [[ "$stage" != isolation ]] || exit 0
 # Constrain crash injection to a disposable tagged fixture. Require proof
 # of the exact cut and recovery even if pytest selects a passing control.
