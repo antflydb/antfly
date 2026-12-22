@@ -358,8 +358,16 @@ old route by writing its cached checkpoint.
   group dependencies explicitly before enabling movement. Include every
   previous member when updating a group. To add a pair, first bring its
   owner to the same side as the group. The SDK checks these fences in
-  the publication transaction. Index-only and retirement plans require a
-  single shared owner.
+  the publication transaction. A concurrent move can invalidate a
+  preflight check. To recover, publish a higher generation with
+  `PreserveGroups` and an explicit `shared` or `dedicated` goal. This
+  SDK option reads current membership in the same transaction, retains
+  each complete group and leaves independent pairs separate. Owner
+  checks apply within each retained group. The transaction updates
+  desired plans and worker tickets together. Actual handoffs remain
+  independent across groups. Inspect each source until the owners agree,
+  then publish the enlarged group at another generation. Index-only and
+  retirement plans require a single shared owner.
 * **Return and retirement.** Publish a higher-generation `shared` request.
   Reverse the copy and replay before flipping the active owner. Keep the
   old copy during the rollback interval. Use `retire` only after the root

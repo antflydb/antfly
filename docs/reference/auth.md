@@ -1221,6 +1221,13 @@ if err := operator.ApplyTenantPlacement(ctx, plan); err != nil {
 }
 ```
 
+To align two to eight targets before grouping, set `PreserveGroups: true`
+and choose `Mode: "shared"` or `Mode: "dedicated"`. Include every member
+of every existing group. The SDK preserves current memberships and commits
+all requests together. Check each source using `ShowTenantPlacementForRoot`
+until the owners agree. Then clear `PreserveGroups` and increase the
+generation to enroll the complete group.
+
 The named worker needs a tenant-bound local account, table permissions
 on both relations, and a current grant with `replicate: true` for the pool.
 Submit the continuous job described below as that worker. Observe its

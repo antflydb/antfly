@@ -33,6 +33,9 @@ import (
 // worker needs a separate credential, grant and serving policy on both
 // sides. The operator never writes a handoff or checkpoint directly.
 type TenantPlacementPlan struct {
+	// PreserveGroups aligns owners before enrollment. Unrelated pairs stay
+	// independent and each existing group must be included in full.
+	PreserveGroups bool                    `json:"preserve_groups,omitempty"`
 	ManagedWorkers bool                    `json:"managed_workers,omitempty"`
 	TenantID       string                  `json:"tenant_id"`
 	GrantsTableID  uint64                  `json:"grants_table_id"`
@@ -100,6 +103,9 @@ func (p TenantPlacementPlan) requests() (map[string]placementRequest, error) {
 		p.GrantsTableID == 0 || p.Generation == 0 || p.ColdWindows == 1 || len(p.Targets) == 0 || len(p.Targets) > 8 ||
 		(p.Mode == "indexes") != (p.Text || p.Vector) {
 		return nil, errors.New("invalid tenant placement scope")
+	}
+	if p.PreserveGroups && (len(p.Targets) < 2 || p.Mode != "shared" && p.Mode != "dedicated") {
+		return nil, errors.New("alignment requires multiple targets and an explicit owner")
 	}
 	switch p.Mode {
 	case "shared", "dedicated", "observe", "automatic":
@@ -553,8 +559,14 @@ func (c *AntflyClient) commitTenantMigration(ctx context.Context, req SQLRequest
 	return nil
 }
 
-func (r placementRequest) changed(raw []byte) (bool, error) {
+// prepare resolves membership from the same version-checked rows we update.
+// A retry can follow an uncertain publication. Preserve a group even if it
+// was established by that very attempt.
+func (r *placementRequest) prepare(raw []byte, preserve bool) (bool, error) {
 	if raw == nil {
+		if preserve {
+			r.Members = nil
+		}
 		return true, nil
 	}
 	var prior placementRequest
@@ -562,7 +574,23 @@ func (r placementRequest) changed(raw []byte) (bool, error) {
 		prior.Root != r.Root || prior.Target != r.Target || prior.Generation == 0 || prior.Generation > r.Generation {
 		return false, ErrPlacementConflict
 	}
+	if preserve {
+		found := len(prior.Members) == 0
+		for i, member := range prior.Members {
+			if !slices.Contains(r.Members, member) || i > 0 && member.Root <= prior.Members[i-1].Root {
+				return false, ErrPlacementConflict
+			}
+			found = found || member.Root == r.Root
+		}
+		if !found || len(prior.Members) == 1 {
+			return false, ErrPlacementConflict
+		}
+		r.Members = prior.Members
+	}
 	if prior.Generation < r.Generation {
+		if preserve {
+			return true, nil
+		}
 		// A higher generation may add relations, but rewriting just part
 		// of a group would strand every omitted member on the old plan.
 		for _, old := range prior.Members {
@@ -582,16 +610,15 @@ func (r placementRequest) changed(raw []byte) (bool, error) {
 	return false, nil
 }
 
-// A grouped handoff has one direction. Each root must start on the
-// same side. Retirement and index maintenance require an inactive copy.
-// Observe all relevant fences in the plan transaction, including absence.
-func (p TenantPlacementPlan) checkOwners(ctx context.Context, tx *Transaction, reader *TenantMigration, prefix string) error {
+// Each group must start on one side of the handoff. Observe all fences
+// (including absence) even when the operator is aligning separate groups.
+func (p TenantPlacementPlan) checkOwners(ctx context.Context, tx *Transaction, reader *TenantMigration, prefix string, groups map[uint64][]placementMember) error {
 	sharedOnly := p.Mode == "indexes" || p.Mode == "retire"
 	if !sharedOnly && len(p.Targets) == 1 {
 		return nil
 	}
-	var dedicated bool
-	for i, t := range p.Targets {
+	dedicated := make(map[uint64]bool, len(p.Targets))
+	for _, t := range p.Targets {
 		raw, err := reader.read(ctx, tx, migrationControl, fmt.Sprintf("c1/%d/%shandoff", t.Root, prefix))
 		if err != nil {
 			return err
@@ -605,11 +632,15 @@ func (p TenantPlacementPlan) checkOwners(ctx context.Context, tx *Transaction, r
 			owner.Partition != t.Target || owner.Target != t.Root && owner.Target != t.Target) {
 			return ErrPlacementConflict
 		}
+		leader := t.Root
+		if members := groups[t.Root]; len(members) != 0 {
+			leader = members[0].Root
+		}
 		active := owner.Target == t.Target
-		if active && sharedOnly || i > 0 && active != dedicated {
+		if other, seen := dedicated[leader]; active && sharedOnly || seen && active != other {
 			return ErrPlacementConflict
 		}
-		dedicated = active
+		dedicated[leader] = active
 	}
 	return nil
 }
@@ -639,6 +670,7 @@ func (c *AntflyClient) ApplyTenantPlacement(ctx context.Context, p TenantPlaceme
 	tx := c.NewTransaction()
 	reader := TenantMigration{client: c}
 	docs := map[string]any{}
+	groups := make(map[uint64][]placementMember, len(p.Targets))
 	scope, err := NewTenantPartition(p.TenantID)
 	if err != nil {
 		return err
@@ -650,10 +682,11 @@ func (c *AntflyClient) ApplyTenantPlacement(ctx context.Context, p TenantPlaceme
 		if err != nil {
 			return err
 		}
-		change, err := req.changed(raw)
+		change, err := req.prepare(raw, p.PreserveGroups)
 		if err != nil {
 			return err
 		}
+		groups[req.Root] = req.Members
 		if p.ManagedWorkers {
 			id := fmt.Sprintf("w1/%d/%sstate", req.Root, scope.prefix)
 			prior, err := reader.read(ctx, tx, migrationControl, id)
@@ -696,10 +729,21 @@ func (c *AntflyClient) ApplyTenantPlacement(ctx context.Context, p TenantPlaceme
 		}
 		docs[key] = doc
 	}
+	if p.PreserveGroups {
+		// A partial or inconsistent prior group must never be split by
+		// recovery, even when the requested goal is already published.
+		for _, members := range groups {
+			for _, member := range members {
+				if !slices.Equal(groups[member.Root], members) {
+					return ErrPlacementConflict
+				}
+			}
+		}
+	}
 	if len(docs) == 0 {
 		return nil
 	}
-	if err := p.checkOwners(ctx, tx, &reader, scope.prefix); err != nil {
+	if err := p.checkOwners(ctx, tx, &reader, scope.prefix, groups); err != nil {
 		return err
 	}
 	result, err := tx.Commit(ctx, map[string]BatchRequest{migrationControl: {Inserts: docs, SyncLevel: SyncLevelWrite}})

@@ -439,6 +439,77 @@ func TestTenantPlacementRequiresConsistentOwners(t *testing.T) {
 	}
 }
 
+func TestTenantPlacementAlignOwners(t *testing.T) {
+	// A requested group can race a move on one of its independent roots.
+	// Retrying its full target set must preserve any groups already published.
+	plan := TenantPlacementPlan{TenantID: "a", GrantsTableID: 7, Generation: 3, Mode: "shared", Worker: "basic:copy",
+		Targets: []TenantPlacementTarget{{"c", "cc", 3, 6}, {"a", "aa", 1, 4}, {"b", "bb", 2, 5}}}
+	group := []placementMember{{1, 4, "a"}, {2, 5, "b"}}
+	for _, tc := range []struct {
+		name                                string
+		preserve, incomplete, mixed, commit bool
+	}{
+		{"plain grouped retry", false, false, false, false},
+		{"align a group and one independent root", true, false, false, true},
+		{"missing member record", true, true, false, false},
+		{"mixed published owners", true, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var committed bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method != http.MethodGet {
+					body, _ := io.ReadAll(r.Body)
+					if !tc.commit || committed || bytes.Count(body, []byte(`"members":`)) != 2 || bytes.Count(body, []byte("/handoff")) != 3 || bytes.Count(body, []byte(`"generation":3`)) != 3 || bytes.Contains(body, []byte("preserve_groups")) {
+						t.Errorf("unexpected group transaction: %s", body)
+					}
+					committed = true
+					fmt.Fprint(w, `{"status":"committed"}`)
+					return
+				}
+				if !strings.Contains(r.URL.Path, "/tenant_grants/") {
+					tables := map[string]int{"a": 1, "b": 2, "c": 3, "aa": 4, "bb": 5, "cc": 6, "tenant_grants": 7}
+					fmt.Fprintf(w, `{"table_id":"%d"}`, tables[path.Base(r.URL.Path)])
+					return
+				}
+				for _, pair := range plan.Targets {
+					if !strings.Contains(r.URL.Path, fmt.Sprintf("/c1/%d/", pair.Root)) || pair.Root == 3 {
+						continue
+					}
+					w.Header().Set("X-Antfly-Version", "7")
+					switch path.Base(r.URL.Path) {
+					case "placement":
+						if tc.incomplete && pair.Root == 2 {
+							continue
+						}
+						_ = json.NewEncoder(w).Encode(placementRequest{Root: pair.Root, Target: pair.Target, Generation: 2, Worker: plan.Worker, Mode: "dedicated", Members: group})
+						return
+					case "handoff":
+						if tc.mixed && pair.Root == 2 {
+							continue
+						}
+						fmt.Fprintf(w, `{"partition":%d,"epoch":1,"target":%d}`, pair.Target, pair.Target)
+						return
+					}
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+			c, err := NewAntflyClient(srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			p := plan
+			p.PreserveGroups = tc.preserve
+			err = c.ApplyTenantPlacement(t.Context(), p)
+			if committed != tc.commit || tc.commit && err != nil || !tc.commit && !errors.Is(err, ErrPlacementConflict) {
+				t.Fatalf("commit=%v err=%v", committed, err)
+			}
+		})
+	}
+}
+
 func TestTenantPlacementPublication(t *testing.T) {
 	plan := TenantPlacementPlan{TenantID: "a/b", GrantsTableID: 7, Generation: 1, Mode: "dedicated", Worker: "basic:copy",
 		Targets: []TenantPlacementTarget{{"b", "bb", ^uint64(0), 5}, {"a", "aa", 1, 4}}}
@@ -458,24 +529,26 @@ func TestTenantPlacementPublication(t *testing.T) {
 		t.Fatal(r)
 	}
 	raw, _ := json.Marshal(r)
-	if changed, err := r.changed(raw); changed || err != nil {
+	if changed, err := r.prepare(raw, false); changed || err != nil {
 		t.Fatal(changed, err)
 	}
 	r.Worker = "basic:other"
-	if _, err := r.changed(raw); err != ErrPlacementConflict {
+	if _, err := r.prepare(raw, false); err != ErrPlacementConflict {
 		t.Fatal("generation reused", err)
 	}
 	r.Generation++
-	if changed, err := r.changed(raw); !changed || err != nil {
+	if changed, err := r.prepare(raw, false); !changed || err != nil {
 		t.Fatal(changed, err)
 	}
 	partial := r
 	partial.Members = nil
-	if _, err := partial.changed(raw); err != ErrPlacementConflict {
+	if _, err := partial.prepare(raw, false); err != ErrPlacementConflict {
 		t.Fatal("published just one member of a committed group", err)
 	}
 	for _, change := range []func(*TenantPlacementPlan){
 		func(p *TenantPlacementPlan) { p.Mode = "indexes"; p.Text = true },
+		func(p *TenantPlacementPlan) { p.PreserveGroups = true; p.Mode = "automatic" },
+		func(p *TenantPlacementPlan) { p.PreserveGroups = true; p.Targets = p.Targets[:1] },
 		func(p *TenantPlacementPlan) { p.Demote.Reads = 1 },
 		func(p *TenantPlacementPlan) { p.Worker = "basic:" },
 		func(p *TenantPlacementPlan) { p.GrantsTableID = 5 },
