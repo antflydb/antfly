@@ -111,6 +111,89 @@ pub const Profile = struct {
     pgwire_sessions: bool = false,
     tables: []const Table,
 
+    // Preserve the inventory order. A serving clone has one packed array of
+    // table ordinals, sorted by ID and then (in a separate suffix) by binding.
+    // At most two u16s per table, with no per-request allocations.
+    directory: Directory = .{},
+
+    const max_inventory_tables = 4096;
+
+    const Directory = struct {
+        tables: []const Table = &.{},
+        ordinals: []const u16 = &.{},
+
+        pub fn jsonParse(_: Allocator, _: anytype, _: std.json.ParseOptions) !Directory {
+            return error.UnknownField;
+        }
+        pub fn jsonParseFromValue(_: Allocator, _: std.json.Value, _: std.json.ParseOptions) !Directory {
+            return error.UnknownField;
+        }
+
+        fn init(a: Allocator, tables: []const Table) !Directory {
+            if (tables.len <= 8) return .{};
+            var count: usize = 0;
+            for (tables) |t| {
+                if (t.partition != null and t.replica_source != null) count += 1;
+            }
+            const indices = try a.alloc(u16, tables.len + count);
+            var next = tables.len;
+            for (tables, 0..) |t, i| {
+                indices[i] = @intCast(i);
+                if (t.partition != null and t.replica_source != null) {
+                    indices[next] = @intCast(i);
+                    next += 1;
+                }
+            }
+            std.mem.sort(u16, indices[0..tables.len], tables, lessID);
+            std.mem.sort(u16, indices[tables.len..], tables, lessPartition);
+            return .{ .tables = tables, .ordinals = indices };
+        }
+
+        fn matches(self: Directory, tables: []const Table) bool {
+            return self.ordinals.len != 0 and tables.ptr == self.tables.ptr and tables.len == self.tables.len;
+        }
+
+        fn lessID(tables: []const Table, i: u16, j: u16) bool {
+            return tables[i].table_id < tables[j].table_id;
+        }
+        fn lessPartition(tables: []const Table, i: u16, j: u16) bool {
+            return partitionOrder(tables[i].replica_source.?, tables[i].partition.?.tenant_id, &tables[j]) == .lt;
+        }
+        fn partitionOrder(root: u64, tenant: []const u8, t: *const Table) std.math.Order {
+            const order = std.math.order(root, t.replica_source.?);
+            return if (order == .eq) std.mem.order(u8, tenant, t.partition.?.tenant_id) else order;
+        }
+
+        fn find(self: Directory, id: u64, tenant: ?[]const u8) ?*const Table {
+            var rest = if (tenant == null) self.ordinals[0..self.tables.len] else self.ordinals[self.tables.len..];
+            while (rest.len != 0) {
+                const mid = rest.len / 2;
+                const item = &self.tables[rest[mid]];
+                const order = if (tenant) |name| partitionOrder(id, name, item) else std.math.order(id, item.table_id);
+                switch (order) {
+                    .eq => return item,
+                    .lt => rest = rest[0..mid],
+                    .gt => rest = rest[mid + 1 ..],
+                }
+            }
+            return null;
+        }
+    };
+
+    pub fn jsonStringify(self: Profile, writer: anytype) !void {
+        try writer.beginObject();
+        const fields = @typeInfo(Profile).@"struct";
+        inline for (fields.field_names, fields.field_types) |name, T| {
+            if (comptime std.mem.eql(u8, name, "directory")) continue;
+            const value = @field(self, name);
+            if (@typeInfo(T) != .optional or writer.options.emit_null_optional_fields or value != null) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
+
     pub const TransactionLimits = struct {
         statements: u16 = 128,
         tables: u16 = 8,
@@ -258,7 +341,7 @@ pub const Profile = struct {
     pub fn validate(self: Profile) !void {
         try self.transaction_limits.validate();
         const staging = self.placement.staging_table_ids;
-        if (staging.len +| self.tables.len > 4096) return error.InvalidConfig;
+        if (staging.len +| self.tables.len > max_inventory_tables) return error.InvalidConfig;
         for (staging, 0..) |id, i| {
             if (id == 0 or id == self.grants_table_id or std.mem.indexOfScalar(u64, staging[0..i], id) != null) return error.InvalidConfig;
             for (self.tables) |entry| if (entry.table_id == id) return error.InvalidConfig;
@@ -373,6 +456,7 @@ pub const Profile = struct {
     }
 
     pub fn cloneTables(self: *Profile, a: Allocator) !void {
+        if (self.tables.len > max_inventory_tables) return error.InvalidConfig;
         const owned = try a.dupe(Table, self.tables);
         errdefer a.free(owned);
         var copied: usize = 0;
@@ -398,8 +482,11 @@ pub const Profile = struct {
             if (item.native_vector_index) |index| item.native_vector_index = try a.dupe(u8, index);
             copied += 1;
         }
+        const directory = try Directory.init(a, owned);
+        errdefer a.free(directory.ordinals);
         self.placement = try self.placement.clone(a);
         self.tables = owned;
+        self.directory = directory;
     }
 
     fn freeStrings(tables: []const Table, a: Allocator) void {
@@ -417,6 +504,7 @@ pub const Profile = struct {
     }
     pub fn freeTables(self: Profile, a: Allocator) void {
         self.placement.deinit(a);
+        a.free(self.directory.ordinals);
         freeStrings(self.tables, a);
         a.free(self.tables);
     }
@@ -443,19 +531,29 @@ pub const Profile = struct {
     }
 
     pub fn lookup(self: Profile, id: u64) !Table {
-        for (self.tables) |entry| if (entry.table_id == id) return entry;
+        if (self.directory.matches(self.tables)) {
+            const entry = self.directory.find(id, null) orelse return error.Forbidden;
+            return entry.*;
+        }
+        for (self.tables) |*entry| if (entry.table_id == id) return entry.*;
         return error.Forbidden;
     }
 
     pub fn partitionFor(self: Profile, root: u64, tenant: []const u8) ?Table {
-        var pool: ?Table = null;
-        for (self.tables) |entry| if (entry.replica_source == root) {
+        if (self.directory.matches(self.tables)) {
+            if (self.directory.find(root, tenant)) |entry| return entry.*;
+            // Validated pools have the empty tenant ID.
+            const fallback = self.directory.find(root, "") orelse return null;
+            return if (fallback.partition.?.pooled) fallback.* else null;
+        }
+        var pool: ?*const Table = null;
+        for (self.tables) |*entry| if (entry.replica_source == root) {
             if (entry.partition) |p| {
-                if (std.mem.eql(u8, p.tenant_id, tenant)) return entry;
+                if (std.mem.eql(u8, p.tenant_id, tenant)) return entry.*;
                 if (p.pooled) pool = entry;
             }
         };
-        return pool;
+        return if (pool) |t| t.* else null;
     }
 };
 
@@ -908,6 +1006,83 @@ test "physical partitions require a unique source, a worker and bounded capacity
     root.partitioned = false;
     tables[0] = root;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
+}
+
+test "serving directory preserves inventory order, pool fallback and profile wire format" {
+    const root = Profile.Table{ .table_id = 101, .policy_generation = 1, .catalog_epoch = 1, .tenant_keys = true, .document_api = true, .document_writes = true, .durable_changes = true, .partitioned = true };
+    var copy = root;
+    copy.table_id = 99;
+    copy.partitioned = false;
+    copy.replica_source = root.table_id;
+    copy.server_jobs = true;
+    copy.partition = .{ .tenant_id = "", .name = "pool", .pooled = true, .mode = .catalog };
+    var tables: [10]Profile.Table = undefined;
+    tables[0] = copy;
+    tables[1] = root;
+    copy.replica_principal = "basic:copy";
+    for (tables[2..], [_][]const u8{ "z", "aa", "b", "x", "y", "d", "f", "a" }, 2..) |*item, tenant, i| {
+        copy.table_id = i;
+        copy.partition = .{ .name = tenant, .tenant_id = tenant, .mode = .dedicated };
+        item.* = copy;
+    }
+    const source = Profile{ .tables = &tables, .grants_table_id = 100, .placement = .{ .automatic_slots = 1, .transfers = .{} } };
+    try source.validate();
+    const Runner = struct {
+        fn clone(a: Allocator, profile: Profile) !void {
+            var copy_profile = profile;
+            try copy_profile.cloneTables(a);
+            defer copy_profile.freeTables(a);
+            try std.testing.expectEqual(19, copy_profile.directory.ordinals.len);
+            for (profile.tables, copy_profile.tables) |raw, item| {
+                try std.testing.expectEqual(raw.table_id, item.table_id);
+                try std.testing.expectEqualDeep(raw, try copy_profile.lookup(raw.table_id));
+                if (raw.partition) |p| try std.testing.expectEqualDeep(raw, copy_profile.partitionFor(101, p.tenant_id).?);
+            }
+            try std.testing.expectEqual(99, copy_profile.partitionFor(101, "missing").?.table_id);
+            try std.testing.expect(copy_profile.partitionFor(99, "a") == null);
+            try std.testing.expectError(error.Forbidden, copy_profile.lookup(100));
+            try std.testing.expectError(error.Forbidden, copy_profile.lookup(1));
+        }
+    };
+    const a = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(a, Runner.clone, .{source});
+    var served = source;
+    try served.cloneTables(a);
+    defer served.freeTables(a);
+    for ([_]bool{ false, true }) |emit| {
+        const wire = try std.json.Stringify.valueAlloc(a, served, .{ .emit_null_optional_fields = emit });
+        defer a.free(wire);
+        try std.testing.expect(std.mem.indexOf(u8, wire, "\"directory\"") == null);
+        try std.testing.expectEqual(emit, std.mem.indexOf(u8, wire, "\"external_acl\":null") != null);
+        var raw = try std.json.parseFromSlice(Profile, a, wire, .{});
+        defer raw.deinit();
+        try raw.value.validate();
+        try std.testing.expectEqualDeep(source, raw.value);
+    }
+    const forbidden = "{\"directory\":{},\"tables\":[]}";
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(Profile, a, forbidden, .{}));
+    var object = try std.json.parseFromSlice(std.json.Value, a, forbidden, .{});
+    defer object.deinit();
+    try std.testing.expectError(error.UnknownField, std.json.parseFromValue(Profile, a, object.value, .{}));
+}
+
+test "serving directory resolves the last table at maximum inventory size" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = try a.alloc(Profile.Table, 4096);
+    for (input, 0..) |*t, i| t.* = .{ .table_id = input.len - i, .shared_reference = true };
+    var served = Profile{ .tables = input };
+    try served.validate();
+    try served.cloneTables(a);
+    defer served.freeTables(a);
+    try std.testing.expectEqual(input.len, served.directory.ordinals.len);
+    for (input) |*t| try std.testing.expectEqual(t.table_id, (try served.lookup(t.table_id)).table_id);
+    try std.testing.expectError(error.Forbidden, served.lookup(4097));
+    try std.testing.expect(served.partitionFor(1, "a") == null);
+    var subset = served;
+    subset.tables = subset.tables[1..];
+    try std.testing.expectError(error.Forbidden, subset.lookup(4096));
 }
 
 test "tenant placement copies every owned field and preserves existing execution ceilings" {
