@@ -48502,7 +48502,9 @@ test "named text generation retains validation epochs and rebuilds only from pro
                 try std.testing.expectEqual(@as(u32, 1), loaded.version);
             }
         };
-        try std.testing.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
+        // Keep every allocation site reproducible even when the host can
+        // grow some schema serialization buffers in place.
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
     }
     // Provenance alone cannot stand in for a missing immutable layout.
     try store.delete(history_key);
