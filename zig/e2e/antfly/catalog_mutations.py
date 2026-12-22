@@ -28,6 +28,28 @@ _OUTCOME = "X-Antfly-Raft-Mutation-Outcome"
 _NOT_ADMITTED = "X-Antfly-Metadata-Mutation-Not-Admitted"
 
 
+def _not_admitted(response):
+    return (
+        response.status_code == 503
+        and response.headers.get(_NOT_ADMITTED, "").lower() == "true"
+        and response.headers.get(_OUTCOME) in (None, "not-proposed-v1")
+    )
+
+
+def create_catalog_table(session, url, payload, timeout_s=30.0):
+    """Retry only an explicit refusal, preserving a single request budget."""
+    deadline = time.monotonic() + timeout_s
+    remaining = timeout_s
+    while True:
+        response = session.request("POST", url, json=payload, timeout=remaining)
+        if not _not_admitted(response) or deadline - time.monotonic() <= 1:
+            return response
+        time.sleep(1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return response
+
+
 def mutate_owned_resource(
     session,
     url: str,
@@ -91,10 +113,9 @@ def mutate_owned_resource(
         outcome = last.headers.get(_OUTCOME)
         if last.ok or (last.status_code in (409, 503) and outcome == "unknown-v1"):
             break
-        not_admitted = last.headers.get(
-            _NOT_ADMITTED, ""
-        ).lower() == "true" and outcome in (None, "not-proposed-v1")
-        if last.status_code == 503 and (not_admitted or outcome == "not-applied-v1"):
+        if _not_admitted(last) or (
+            last.status_code == 503 and outcome == "not-applied-v1"
+        ):
             # Proven rejections advertise Retry-After: 1. Avoid
             # hammering authority discovery during a persistence stall.
             pause(1.0)

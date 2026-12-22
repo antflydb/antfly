@@ -20,6 +20,7 @@ import json
 import pytest
 import requests
 import test_auth as auth
+from catalog_mutations import create_catalog_table
 from conftest import internal_service_headers
 from helpers import read_committed_document, wait_until
 from test_auth import AUTH_BOOTSTRAP_PASSWORD, _basic_auth
@@ -278,8 +279,11 @@ def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
         assert read_committed_document(recovered, f"{path}/documents/row") == {"id": 1}
         return recovered
 
-    api.post(path, {"schema": _schema()})
-    if cluster is not None:
+    if cluster is None:
+        api.post(path, {"schema": _schema()})
+    else:
+        created = create_catalog_table(api.s, api.url + path, {"schema": _schema()})
+        assert created.status_code in (200, 201, 202), created.text
         read_committed_document(api, f"{path}/documents/row", 404)
     _enforced(api, "retiring", prefix)
     api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}})
@@ -291,7 +295,11 @@ def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
         **({"drop": True} if drop else {"target_schema": target}),
     }
     response = api._request("POST", f"{path}/constraints/retire", body)
-    assert response.status_code == 202, response.text
+    assert response.status_code == 202, (
+        response.text,
+        dict(response.headers),
+        (cluster or api).debug_logs()[-5000:],
+    )
     if drop:
         # Retirement prepares a durable drop proof; deletion still requires
         # the explicit DELETE authorized by the public lifecycle contract.
