@@ -444,16 +444,30 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
     // the pool for that root. Index the matches once for sparse profiles.
     var exact: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer exact.deinit(a);
-    for (profile.tables) |entry| {
-        const part = entry.partition orelse continue;
-        if (!part.pooled and std.mem.eql(u8, part.tenant_id, tenant))
-            try exact.put(a, entry.replica_source orelse return error.Forbidden, {});
+    // A scoped SHOW follows only the requested root and its declared
+    // group. It must still validate every member and the complete read set.
+    var roots: [8]u64 = undefined;
+    var end = profile.tables.len;
+    if (command.placement_root) |root| {
+        roots[0] = root;
+        end = 1;
+    } else {
+        for (profile.tables) |entry| {
+            const part = entry.partition orelse continue;
+            if (!part.pooled and std.mem.eql(u8, part.tenant_id, tenant))
+                try exact.put(a, entry.replica_source orelse return error.Forbidden, {});
+        }
     }
     var scratch = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
     defer scratch.deinit();
     var buffer: [8]Pair = undefined;
     var count: usize = 0;
-    for (profile.tables) |entry| {
+    var index: usize = 0;
+    while (index < end) : (index += 1) {
+        const entry = if (command.placement_root != null)
+            profile.partitionFor(roots[index], tenant) orelse continue
+        else
+            profile.tables[index];
         const part = entry.partition orelse continue;
         if (part.mode != .catalog or (!part.pooled and !std.mem.eql(u8, part.tenant_id, tenant))) continue;
         const root = entry.replica_source orelse return error.Forbidden;
@@ -476,13 +490,25 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
             .mode = .observe,
             .worker = entry.replica_principal orelse return error.Forbidden,
         };
+        if (command.placement_root != null and index == 0) {
+            // parseRequest requires a nonempty membership to contain this
+            // pair exactly once and caps the entire group at eight roots.
+            for (request.members) |member| {
+                if (member.root == root) continue;
+                roots[end] = member.root;
+                end += 1;
+            }
+        }
         const fence = try std.fmt.allocPrint(a, "c1/{d}/{s}handoff", .{ root, prefix });
         const sealed = try catalog.read(a, fence);
         try tx.observe(a, fence, sealed);
         const owner = if (sealed) |doc| try std.json.parseFromSliceLeaky(placement.Owner, a, doc.json, .{}) else placement.Owner{ .partition = entry.table_id, .target = root, .epoch = 0, .moved_ms = 0 };
         if (sealed != null and owner.epoch == 0) return error.VersionConflict;
         const dedicated = try owner.dedicated(root, entry.table_id);
-        if (mode) |m| if (dedicated and (m.goal == .indexes or m.goal == .retire)) return error.VersionConflict;
+        if (mode) |m| {
+            if (dedicated and (m.goal == .indexes or m.goal == .retire)) return error.VersionConflict;
+            if (m.goal == .indexes and !(try profile.lookup(root)).adaptive_search) return error.InvalidSqlParameters;
+        }
         var task: ?managed.Task = null;
         if (profile.placement.managed_workers) {
             const id = try managed.ticketKey(a, false, root, prefix);

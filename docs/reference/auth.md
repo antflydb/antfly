@@ -1227,10 +1227,13 @@ Submit the continuous job described below as that worker. Observe its
 private `observation` record before increasing the generation and changing
 the mode to `automatic`. Read counters are approximate. Use `indexes`
 with `Text` or `Vector` to serve a secondary while retaining primary writes.
-Enable adaptive search on both tables and configure the corresponding
-native indexes on the target. After returning to `shared`, a higher
-generation with `retire` deletes the inactive tenant copy. A worker can
-also call `SyncTenantReplica` one page at a time for indexing or retirement.
+Enable `search_index` and `adaptive_search` on both tables and configure
+the corresponding native indexes on the target. SQL rejects an index
+plan if the primary cannot use the secondary. Workers also check this
+before copying for an externally published plan. After returning to
+`shared`, a higher generation with `retire` deletes the inactive copy.
+For indexing or retirement, an external worker can also call
+`SyncTenantReplica` one page at a time.
 See the [controller design](../design/tenant-placement-controller.md)
 for group publication, failure handling and retention.
 
@@ -1296,6 +1299,13 @@ the complete matching enrollment, either one pair or a declared group of
 two to eight pairs. A pool with no plan for this tenant is outside the
 enrollment. SQL checks that it stays unassigned during the command.
 All members must agree on generation, worker, mode and membership.
+
+For independent enrollments, use `SHOW TENANT $1 PLACEMENT AT 42` with
+the logical source table ID, or `ShowTenantPlacementForRoot` in Go. This
+checks and returns that source's entire group, including any other members.
+It avoids scanning unrelated pools. The selector is read-only. An unscoped
+command still requires a single consistent group.
+
 Use `observe` to collect measurements without moving, or
 `automatic` for pressure-driven ownership. On a single pair with a shared
 owner use `text`, `vector` or `indexes` for the corresponding secondaries

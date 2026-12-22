@@ -416,6 +416,7 @@ pub const CompiledScalar = struct {
 pub const TenantPlacement = struct {
     tenant: ast.Value,
     migration: ?[]const u8 = null,
+    placement_root: ?u64 = null,
     lookup_key: bool = false,
     mappings: bool = false,
     physical_id: ?u64 = null,
@@ -477,7 +478,13 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
             if (result.tenant != .parameter or !p.peek(.placeholder) or (try p.value()).parameter != 2) return error.InvalidSqlSyntax;
             result.lookup_key = !result.mappings;
         }
-    } else if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
+    } else {
+        if (!p.ddlWord("PLACEMENT")) return error.InvalidSqlSyntax;
+        if (!alter and p.ddlWord("AT")) {
+            result.placement_root = try tenantNumber(&p);
+            if (result.placement_root.? == 0) return error.InvalidSqlSyntax;
+        }
+    }
     if (alter) {
         try p.expect(.eq);
         if (!p.peek(.string)) return error.InvalidSqlSyntax;
@@ -6364,13 +6371,18 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     try std.testing.expectEqualStrings("basic:worker", migrate.worker.?);
     try std.testing.expectEqual(3, migrate.expected.?);
     const show = (try tenantPlacement(a, "SHOW TENANT $1 PLACEMENT")).?;
-    try std.testing.expect(show.tenant.parameter == 1 and show.mode == null);
+    try std.testing.expect(show.tenant.parameter == 1 and show.mode == null and show.placement_root == null);
+    const scoped = (try tenantPlacement(a, "SHOW TENANT $1 PLACEMENT AT 18446744073709551615;")).?;
+    try std.testing.expectEqual(std.math.maxInt(u64), scoped.placement_root.?);
     try std.testing.expect(try tenantPlacement(a, "SHOW TENANT MIGRATION FENCE $1 ON $2") == null);
     for ([_][]const u8{
         "ALTER TENANT $1 SET PLACEMENT = 'shared'; SELECT 1",
         "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION -1",
         "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 18446744073709551616",
         "SHOW TENANT $1 PLACEMENT extra",
+        "SHOW TENANT $1 PLACEMENT AT 0",
+        "SHOW TENANT $1 PLACEMENT AT 1 IF GENERATION 2",
+        "ALTER TENANT $1 SET PLACEMENT = 'shared' AT 1",
         "ALTER TENANT $1 SET PLACEMENT = 'observe' USING 'basic:a'",
         "SHOW TENANT $1 MIGRATION ON a; DELETE FROM a",
     }) |bad| try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, bad));

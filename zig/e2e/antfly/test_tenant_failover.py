@@ -1244,6 +1244,44 @@ def test_tenant_group_cutover(tenant_cluster):
         (str(more["table_id"]), "shared", "2")
     ]
 
+    # Independent enrollments can be inspected without treating them as
+    # a group. No selector may enable a partial operator mutation.
+    def inspect(source, expected=200):
+        return _placement_sql(
+            endpoints[0],
+            f"SHOW TENANT $1 PLACEMENT AT {source['table_id']}",
+            ("t1",),
+            expected,
+        )
+
+    inspect(root, 403)
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                f"c1/{root['table_id']}/t/{_encode(b't1')}/placement": {
+                    "root": root["table_id"],
+                    "target": child["table_id"],
+                    "generation": 3,
+                    "worker": "basic:standby",
+                    "mode": "observe",
+                }
+            },
+        )
+    _placement_sql(endpoints[0], params=("t1",), expected=409)
+    _placement_sql(
+        endpoints[0],
+        "ALTER TENANT $1 SET PLACEMENT = 'dedicated'",
+        ("t1",),
+        expected=409,
+    )
+    inspect(child, 403)
+    assert inspect(more) == status
+    assert [s["generation"] for s in inspect(root)] == ["3"]
+
     plan = {
         "tenant_id": "t0",
         "grants_table_id": c.table_ids["tenant_grants"],
@@ -2432,7 +2470,8 @@ def _tenant_worker(
         ]
         if isinstance(c, PgwireBackupCluster) or getattr(c, "tools", False):
             ingresses.append(c.data_urls[0])
-        for ingress in ingresses:
+        # QuePaxa can serve SQL and MCP on the same data ingress.
+        for ingress in dict.fromkeys(ingresses):
             response = admin.post(
                 ingress + "/auth/v1/users/" + username,
                 json={
@@ -2498,19 +2537,22 @@ def _native_key(tenant, key):
     return f"t/{_encode(tenant.encode())}/{_encode(key.encode())}"
 
 
+@pytest.mark.parametrize(
+    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+)
 def test_tenant_tools(tenant_cluster):
     c = tenant_cluster
     c.tools = True
-    base = _install_document_cluster(
+    endpoints = _install_document_cluster(
         c,
         2,
         documents=True,
         placement={
             "overrides": [{"tenant_id": "t0", "limits": {"memory_bytes": 8 << 20}}]
         },
-    )[0]
+    )
     password = secrets.token_urlsafe(24)
-    grant, sql, _ = _tenant_worker(c, base, ["tenant_docs"], password=password)
+    grant, sql, _ = _tenant_worker(c, endpoints[0], ["tenant_docs"], password=password)
     url = c.data_urls[0] + "/mcp/v1/tenant"
     auth = ("tenant-worker", password)
     own = _native_key("t0", "a")
@@ -2557,6 +2599,18 @@ def test_tenant_tools(tenant_cluster):
     assert (
         call("tenant_query", data={"fields": ["label"]})["result"]["isError"] is False
     )
+    # Each voter must serve its first document scan after recovery, before
+    # a SQL query or point lookup can finish publishing its policy receipt.
+    for base in endpoints:
+        response = requests.post(
+            base + "/tables/tenant_docs/query",
+            headers=_headers("t0", "tenant_docs"),
+            json={"fields": ["label"]},
+            timeout=30,
+        )
+        assert response.status_code == 200, response.text[:180]
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        assert [hit["_source"] for hit in hits] == [{"label": "t0"}]
     assert (
         requests.post(
             url.removesuffix("/tenant"), auth=auth, json={}, timeout=10
@@ -3318,6 +3372,64 @@ def test_tenant_online_rekey(tenant_cluster):
         json.dumps(spec),
     )
     c.assert_processes_alive()
+
+
+def test_tenant_index_placement_requires_adaptive_source(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(
+        c, 2, documents=True, indexed_writes=True, partition_indexes=True
+    )
+    root, child = json.loads(c.config_path.read_text())["tenant_isolation"]["tables"]
+    root.update(partitioned=True)
+    child.update(
+        adaptive_search=True,
+        native_text_index="words",
+        native_vector_index="dense",
+        replica_principal="basic:tenant-worker",
+        partition={"tenant_id": "t0", "name": "tenant_copy", "mode": "catalog"},
+    )
+    _activate_tenant_tables(
+        c,
+        [root, child],
+        placement={"automatic_slots": 1, "sql_management": True, "transfers": {}},
+    )
+    base = endpoints[0]
+    for mode in ("text", "vector", "indexes"):
+        _placement_sql(
+            base,
+            f"ALTER TENANT $1 SET PLACEMENT = '{mode}' IF GENERATION 0",
+            expected=400,
+        )
+    assert _placement_sql(base)[0]["generation"] == "0"
+
+    # A plan already published through the SDK remains visible for repair,
+    # but the worker must reject it before copying a single page.
+    grant, sql, command = _tenant_worker(
+        c, base, ["tenant_docs", "tenant_copy"], replication=True
+    )
+    grant(replicate=True)
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                f"c1/{root['table_id']}/t/{_encode(b't0')}/placement": {
+                    "target": child["table_id"],
+                    "root": root["table_id"],
+                    "generation": 1,
+                    "worker": "basic:tenant-worker",
+                    "mode": "indexes",
+                    "text": True,
+                }
+            },
+        )
+    assert _placement_sql(base)[0]["mode"] == "indexes"
+    command("SYNC TENANT REPLICA", {"source": "tenant_docs"}, 403, table="tenant_copy")
+    assert sql("SELECT label FROM tenant_copy")["rows"] == []
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'dedicated' IF GENERATION 1")
+    assert _placement_sql(base)[0]["generation"] == "2"
 
 
 @pytest.mark.parametrize(

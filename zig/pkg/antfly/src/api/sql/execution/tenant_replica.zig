@@ -384,6 +384,9 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         const dedicated = try route.dedicated(id, x.table.id);
         if (p.mode == .catalog) {
             const r = try controller.desired(x, origin, &tx);
+            // Only the adaptive primary consults a secondary for candidates.
+            // Validate external requests before pinning an intent or copying.
+            if (r.mode == .indexes and !src.entry.adaptive_search) return error.Forbidden;
             if (req.attempt) |attempt| if (attempt.task) |task| {
                 if (task.generation != r.generation or task.root != r.root or task.target != r.target) return error.VersionConflict;
             };

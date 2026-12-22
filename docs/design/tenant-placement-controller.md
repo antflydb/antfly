@@ -96,7 +96,10 @@ can bootstrap from a pinned principal. A pool needs an approved worker
 per tenant. Placement SQL cannot nominate a host, table ID or credential.
 An update retains the worker, targets and pressure thresholds. It checks
 all request versions, content digests and owner epochs in one transaction.
-Status reads revalidate that same read set before returning. Membership
+Status reads revalidate that same read set before returning. A read-only
+lookup by root follows the enrolled member list through the immutable
+profile directory, validates the complete group and avoids catalog probes
+for unrelated pools or independent enrollments. Membership
 changes require explicit provisioning. A deployment controller supplies
 inventory, budgets and placement constraints and may own publication
 instead of enabling operator SQL. It never authorizes an application row

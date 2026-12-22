@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,12 @@ func TestTenantPlacementNative(t *testing.T) {
 	status, err := admin.ShowTenantPlacement(t.Context(), plan.TenantID)
 	if err != nil || len(status) != len(plan.Targets) || status[0].Generation != plan.Generation || status[0].Mode != plan.Mode || status[0].Owner != "shared" {
 		t.Fatalf("placement readback: %v, %v", status, err)
+	}
+	for _, target := range plan.Targets {
+		group, err := admin.ShowTenantPlacementForRoot(t.Context(), plan.TenantID, target.Root)
+		if err != nil || !slices.Equal(group, status) {
+			t.Fatalf("incomplete group for source %d: %v, %v", target.Root, group, err)
+		}
 	}
 	plan.Mode = "shared"
 	if err := admin.ApplyTenantPlacement(t.Context(), plan); !errors.Is(err, ErrPlacementConflict) {
@@ -159,7 +166,7 @@ func TestTenantPlacementSQL(t *testing.T) {
 			t.Error("expected a bound tenant")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if call.Statement == "SHOW TENANT $1 PLACEMENT" {
+		if call.Statement == "SHOW TENANT $1 PLACEMENT" || call.Statement == "SHOW TENANT $1 PLACEMENT AT 1" || call.Statement == "SHOW TENANT $1 PLACEMENT AT 18446744073709551615" {
 			data, _ := json.Marshal(rows)
 			fmt.Fprintf(w, `{"command_tag":"SHOW","columns":[{"name":"placement","type":"string"}],"rows":[[%s]],"rows_affected":0}`, data)
 			return
@@ -177,6 +184,15 @@ func TestTenantPlacementSQL(t *testing.T) {
 	state, err := c.ShowTenantPlacement(t.Context(), tenant)
 	if err != nil || len(state) != 1 || state[0].Target != ^uint64(0) {
 		t.Fatal(state, err)
+	}
+	if group, err := c.ShowTenantPlacementForRoot(t.Context(), tenant, 1); err != nil || !slices.Equal(group, state) {
+		t.Fatal(group, err)
+	}
+	if _, err := c.ShowTenantPlacementForRoot(t.Context(), tenant, 0); err == nil {
+		t.Fatal("accepted an unspecified source")
+	}
+	if _, err := c.ShowTenantPlacementForRoot(t.Context(), tenant, ^uint64(0)); !errors.Is(err, ErrPlacementConflict) {
+		t.Fatal("accepted an unrelated group", err)
 	}
 	if err := c.SetTenantPlacement(t.Context(), tenant, "dedicated", &state[0].Generation); err != nil {
 		t.Fatal(err)

@@ -194,11 +194,28 @@ type TenantPlacementStatus struct {
 
 // ShowTenantPlacement reads the complete placement group as a local operator.
 func (c *AntflyClient) ShowTenantPlacement(ctx context.Context, tenant string) ([]TenantPlacementStatus, error) {
+	return c.showTenantPlacement(ctx, tenant, 0)
+}
+
+// ShowTenantPlacementForRoot reads the complete group containing one logical
+// source ID. Other independent plans for the same tenant are outside the read.
+func (c *AntflyClient) ShowTenantPlacementForRoot(ctx context.Context, tenant string, root uint64) ([]TenantPlacementStatus, error) {
+	if root == 0 {
+		return nil, errors.New("placement status requires a source table ID")
+	}
+	return c.showTenantPlacement(ctx, tenant, root)
+}
+
+func (c *AntflyClient) showTenantPlacement(ctx context.Context, tenant string, root uint64) ([]TenantPlacementStatus, error) {
 	if _, err := NewTenantPartition(tenant); err != nil {
 		return nil, err
 	}
 	value, _ := json.Marshal(tenant)
-	res, err := c.ExecuteSQL(ctx, SQLRequest{Statement: "SHOW TENANT $1 PLACEMENT", Parameters: []json.RawMessage{value}})
+	statement := "SHOW TENANT $1 PLACEMENT"
+	if root != 0 {
+		statement += " AT " + strconv.FormatUint(root, 10)
+	}
+	res, err := c.ExecuteSQL(ctx, SQLRequest{Statement: statement, Parameters: []json.RawMessage{value}})
 	if err != nil {
 		return nil, err
 	}
@@ -222,6 +239,9 @@ func (c *AntflyClient) ShowTenantPlacement(ctx context.Context, tenant string) (
 			return nil, errors.New("inconsistent tenant placement response")
 		}
 		previous = row.Root
+	}
+	if root != 0 && !slices.ContainsFunc(result, func(row TenantPlacementStatus) bool { return row.Root == root }) {
+		return nil, ErrPlacementConflict
 	}
 	return result, nil
 }
