@@ -1239,7 +1239,9 @@ for group publication, failure handling and retention.
 Set `placement.managed_workers` to true with positive `automatic_slots`
 and `transfers` limits. Keep `server_jobs` enabled on the approved
 destination. Upgrade every worker ingress and stop old continuous jobs
-for the same pairs before switching. When publishing externally, set
+for the same pairs before switching. In this mode catalog pairs advance
+only through their managed tickets. Manual sync, cutover and external
+replica jobs are rejected for those pairs. When publishing externally, set
 `TenantPlacementPlan.ManagedWorkers` to true. SQL publication uses the
 loaded profile. Keep exactly one publisher for desired placement.
 

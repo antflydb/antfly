@@ -48,6 +48,7 @@ pub const Route = struct {
     params: []const Json = &.{},
     attempt: ?jobs.Attempt = null,
     admission: ?*?Server.TenantLease = null,
+    borrowed_quota: ?*const quota.Lease = null,
     source_streams: []const Stream = &.{},
     pub fn maintenance(self: Route) bool {
         return switch (self.op) {
@@ -233,9 +234,10 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
             else => return error.Forbidden,
         }
     }
-    var held = try quota.Lease.acquire(a, server, caller.*, active);
+    var held = if (req.borrowed_quota == null) try quota.Lease.acquire(a, server, caller.*, active) else null;
     defer if (held) |q| q.release() catch {};
-    if (held) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);
+    const live_quota = req.borrowed_quota orelse if (held) |*q| q else null;
+    if (live_quota) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);
     var cuts: sql.Adapter.TenantPolicies = .{ .allocator = a };
     var adapter: sql.Adapter = .{ .server = server, .identity = identity, .context = active, .tenant_policies = &cuts };
     const access = try bindAccess(a, &adapter, req, before, tenant, bounds, name);

@@ -993,7 +993,10 @@ replicated capacity independently before sizing a deployment.
 
 The [tenant tool endpoint](../reference/auth.md#tenant-mcp-tools) terminates
 dispatch before the general MCP handler. Each JSON-RPC request authenticates
-independently. Tool calls carry the exact live grant into document admission.
+independently. The API acquires a local tenant slot before reading the grant
+or parsing JSON. Authorized calls, including discovery, also reserve the
+configured cluster quota. A nested document operation borrows the request
+leases and their deadline and carries the exact live grant into admission.
 The dispatcher checks that observation before execution, includes the
 grant predicate in a batch commit and revalidates before delivering results.
 Discovery conveys no durable authority. The server retains no agent state,

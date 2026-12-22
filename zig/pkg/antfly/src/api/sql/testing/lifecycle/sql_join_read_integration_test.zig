@@ -526,9 +526,12 @@ const GrantCampaign = struct {
         const grant = try std.json.parseFromSliceLeaky(Json, a,
             \\{"enabled":true,"revision":1,"audience_id":"red"}
         , .{});
+        const tool_grant = try std.json.parseFromSliceLeaky(Json, a,
+            \\{"enabled":true,"revision":1,"audience_id":"red","tenant_tools":true}
+        , .{});
         try Campaign.seed(ctx, "tenant_grants", grant_schema, &.{
             .{ .key = try key(a), .value = grant },
-            .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
+            .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = tool_grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
         if (@import("antfly_platform").env.getenv("ANTFLY_TENANT_SDK_PROBE") != null) {
@@ -577,7 +580,7 @@ const GrantCampaign = struct {
         const a = std.testing.allocator;
         const port = @import("antfly_platform").env.getenv("ANTFLY_TENANT_ACL_TEST_PORT");
         const external: ?local.common_config.TenantProfile.ExternalACL = if (port) |value| .{ .authority_id = 17, .port = try std.fmt.parseInt(u16, value, 10), .encrypted = @import("antfly_platform").env.getenv("ANTFLY_TENANT_ACL_ENCRYPTION_KEY") != null } else null;
-        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .external_acl = external, .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 500 }, .tables = .{approval} } }, .{});
+        const input = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .external_acl = external, .tenant_tools = true, .max_concurrent_requests = 1, .grants_table_id = self.grants_id, .cluster_quota = .{ .concurrent = 1, .requests_per_minute = 500 }, .tables = .{approval} } }, .{});
         defer a.free(input);
         const config = try local.common_config.Config.parseFromSlice(a, input);
         self.config.deinit();
@@ -874,6 +877,21 @@ const GrantCampaign = struct {
         var basic = ctx.*;
         basic.reader_headers = &.{.{ .name = "authorization", .value = try fixture.basicAuthorization(a, "tenant-reader", "test-only-password") }};
         try probe(&basic, params, "red source");
+        // Even discovery must be admitted before reading the grant or
+        // materializing a JSON-RPC envelope. Occupy the sole local slot.
+        const tools = "/mcp/v1/tenant";
+        const ping =
+            \\{"jsonrpc":"2.0","method":"ping","id":7}
+        ;
+        try DocumentsCampaign.check(&basic, tools, ping, 200, "\"result\":{}");
+        {
+            const api = &ctx.data.http_server.?;
+            const slot = try api.tenant_admission.acquireRequest(api.owner_alloc, "alpha", api.tenantProfile().?);
+            defer slot.release();
+            try DocumentsCampaign.check(&basic, tools, ping, 429, null);
+            try DocumentsCampaign.check(&basic, tools, "{", 429, null);
+        }
+        try DocumentsCampaign.check(&basic, tools, ping, 200, "\"result\":{}");
         const manager = ctx.metadata.server.owned_public_http_server.?.cfg.user_manager.?;
         var read = try @import("../../../../usermgr/mod.zig").Permission.initOwned(ctx.alloc, .table, "*", .read);
         defer read.deinit(ctx.alloc);
@@ -922,6 +940,7 @@ const GrantCampaign = struct {
         defer limited.deinit(ctx.alloc);
         errdefer std.debug.print("cluster admission got {d} {s}\n", .{ limited.status, limited.body });
         try std.testing.expectEqual(@as(u16, 429), limited.status);
+        try DocumentsCampaign.check(&basic, tools, ping, 429, null);
         try write(ctx, "tenant_grants", try std.fmt.allocPrint(a,
             \\{{"inserts":{{"{s}":{{"enabled":true,"revision":1,"audience_id":"red","withdrawn":["b"]}}}},"sync_level":"write"}}
         , .{try key(a)}));

@@ -121,6 +121,19 @@ pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source:
         var dest = try Stream.open(child);
         const other = try desired(child, origin, tx);
         if (!sameGroup(plan, other)) return error.VersionConflict;
+        if (profile.placement.managed_workers) {
+            // The publishing member already checks and updates its ticket.
+            // A sibling's old checkpoint proves copy progress only. Recheck
+            // its current worker and pin the ticket in this same handoff.
+            const managed = @import("tenant_managed.zig");
+            const id = try managed.ticketKey(a, false, member.root, job.bounds.from);
+            const ticket = try Stream.read(child, dest.name, id) orelse return error.Forbidden;
+            var task = try managed.parse(a, ticket);
+            if (task.migration or task.generation != other.generation or task.root != member.root or
+                !eq(u8, task.source, member.source)) return error.Forbidden;
+            try task.check(child, id);
+            try tx.observe(a, id, ticket);
+        }
         const fence = try std.fmt.allocPrint(a, "{s}handoff", .{origin.prefix});
         const row = try Stream.read(child, origin.name, fence);
         var route = if (row) |r| try std.json.parseFromSliceLeaky(placement.Owner, a, r.json, .{}) else placement.Owner{ .epoch = 0, .target = member.root, .partition = member.target, .moved_ms = 0 };

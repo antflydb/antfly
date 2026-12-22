@@ -111,13 +111,20 @@ marker in the private control table. Resolve physical routing names back
 to the public SQL catalog before publishing. Rebind them to the pinned IDs
 at execution. Replaying publication at the same generation retains progress.
 A higher generation fences old page commits. Existing externally submitted
-jobs remain available for unmanaged profiles.
+jobs remain available for unmanaged profiles. On a managed catalog pair,
+both job submission and page execution require the managed path. A group
+handoff validates every member's live ticket, grant and table permissions
+and predicates publication on the ticket versions as well as the checkpoints.
+A staged copy alone cannot authorize handoff.
 
 The runtime scans up to eight queue markers per sweep page. It rotates
 the starting job and shares existing bounded per-tenant admission and
 transfer budgets. Ingress workers rebuild a local basic or API-key
 identity for each attempt. A successful page pins the account incarnation,
-grant version and digest. Revocation fences writes through a predicate
+grant version and digest. A newly enrolled or recovered worker also
+acknowledges an already-current copy, without rewriting the checkpoint or
+any data pages. Subsequent idle polls leave the ticket alone.
+Revocation fences writes through a predicate
 in the data transaction. A worker on another ingress without the account
 cannot substitute administrator privileges. Give a replacement its own
 account and explicitly authorize a new generation. A replacement on a

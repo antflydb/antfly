@@ -140,6 +140,16 @@ fn replay(x: Access, origin: Stream, pos: *Position) ![]const S {
     return std.mem.concat(x.a, S, &.{ event.keys, event.deleted orelse &.{} });
 }
 
+// Catalog pairs with managed dispatch have a single execution authority.
+// Check both submission and execution so a pre-upgrade queue entry cannot
+// keep copying after a pair has switched to ticketed maintenance.
+pub fn requireDispatch(x: *const Access, ticketed: bool) !void {
+    const part = x.entry.partition orelse return;
+    if (part.mode != .catalog) return;
+    const config = x.server.tenantProfile() orelse return error.Forbidden;
+    if (config.placement.managed_workers != ticketed) return error.Forbidden;
+}
+
 pub fn sourceAccess(x: *const Access, adapter: *Adapter, source: S, id: u64) !Access {
     const delegated = if (x.entry.replica_principal) |principal| eq(principal, x.caller.credential_principal) else x.grant.replicate;
     if (!delegated or !try http.tablePermissionCurrentlyAllowed(x.caller.*, source, .read) or !try http.tablePermissionCurrentlyAllowed(x.caller.*, source, .write)) return error.Forbidden;
@@ -215,6 +225,17 @@ fn decideGroup(x: Access, stream: Stream, owner: placement.Owner, plan: routing.
     return decision;
 }
 
+// A newly enrolled ticket still has to bind its credential when the
+// replica is already current. Clear a recovered block the same way.
+// Subsequent idle polls do no writes, even on a continuous job.
+fn acknowledgeIdle(x: Access, stream: Stream, attempt: @import("tenant_jobs.zig").Attempt, cuts: *Adapter.TenantPolicies, adapter: *Adapter, tx: *Control) !void {
+    const task = attempt.task orelse return;
+    if (task.phase != .queued and task.reason == .none) return;
+    try attempt.advance(x, tx, 0, false);
+    try cuts.validate(adapter);
+    try tx.commit(x, stream);
+}
+
 // Only an enrolled replica job drives automatic transfers. The active
 // owner's stream is sampled independently of changes made by the copier.
 // A decision and its budget reservation commit in the same transaction.
@@ -237,7 +258,11 @@ fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.
     const next = try previous.measure(rule, owner, stream.state.sequence, now, request, work);
     const execute = request == null or request.?.mode != .observe;
     try tx.observe(a, key, row);
-    if (row != null and std.meta.eql(previous, next)) return !grouped and next.moving and execute;
+    if (row != null and std.meta.eql(previous, next)) {
+        if (!grouped and next.moving and execute) return true;
+        try acknowledgeIdle(x, stream, attempt, cuts, adapter, tx);
+        return false;
+    }
     if (next.moving and execute) {
         const decision = if (grouped) try decideGroup(x, stream, owner, request.?, now, tx) else null;
         if (!grouped or decision != null) {
@@ -245,7 +270,10 @@ fn automatic(x: Access, stream: Stream, owner: placement.Owner, rule: placement.
             const token = try Stream.read(x, stream.name, budget);
             if (token) |r| {
                 const prior = try std.json.parseFromSliceLeaky(struct { at_ms: u64 }, a, r.json, .{});
-                if (now -| prior.at_ms < x.server.tenantProfile().?.placement.migration_interval_ms) return false;
+                if (now -| prior.at_ms < x.server.tenantProfile().?.placement.migration_interval_ms) {
+                    try acknowledgeIdle(x, stream, attempt, cuts, adapter, tx);
+                    return false;
+                }
             }
             try tx.observe(a, budget, token);
             try tx.put(a, budget, .{ .at_ms = now });
@@ -329,6 +357,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     var x = access;
     const a = x.a;
     const id = x.entry.replica_source orelse return error.Forbidden;
+    try requireDispatch(&x, req.attempt != null and req.attempt.?.task != null);
     const input = std.json.parseFromSliceLeaky(struct { source: S, limit: u8 = 64 }, a, body, .{}) catch return error.InvalidQueryRequest;
     if (input.limit == 0 or input.limit > 128) return error.InvalidQueryRequest;
     const source = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = input.source });
@@ -500,6 +529,8 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             const result = try docs.commitCoordinated(x, cuts, adapter, req, data, &.{}, dest, &.{}, &tx);
             if (result.status == 202) return error.ReadUnavailable;
         }
+    } else if (req.attempt) |attempt| {
+        try acknowledgeIdle(job_access, dest, attempt, cuts, adapter, &tx);
     }
     const status: S = if (handoff) "cutover" else if (caught_up) "caught_up" else if (pos.copied) "replaying" else "copying";
     return progress(a, status, pos.sequence, origin.state.sequence, n);

@@ -183,7 +183,9 @@ fn authorize(x: *const docs.Access, adapter: *Adapter, record: *Record) !void {
         .sync, .replicate, .cutover => {
             const table = try @import("../catalog/tenant_policy.zig").identifier(.{ .string = input.source });
             const id = x.entry.replica_source orelse return error.Forbidden;
-            _ = try @import("tenant_replica.zig").sourceAccess(x, adapter, table, id);
+            const replica = @import("tenant_replica.zig");
+            try replica.requireDispatch(x, false);
+            _ = try replica.sourceAccess(x, adapter, table, id);
             record.sources = try x.a.dupe(u64, &.{id});
         },
     }

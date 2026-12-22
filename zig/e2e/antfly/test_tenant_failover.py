@@ -825,6 +825,10 @@ def _activate_tenant_tables(
     }
     if getattr(c, "tools", False):
         config["tenant_isolation"]["tenant_tools"] = True
+        # Both ceilings are one. The document call must reuse its tool
+        # request's leases, and even failed calls must release them.
+        config["tenant_isolation"]["max_concurrent_requests"] = 1
+        config["tenant_isolation"]["cluster_quota"] = {"concurrent": 1}
     if getattr(c, "writable", False):
         config["tenant_isolation"]["pgwire_transactions"] = True
         for table in tables:
@@ -1100,6 +1104,38 @@ def test_tenant_placement_catalog(tenant_cluster):
     checkpoint = _tenant_control(c, child["table_id"], "partition/2")
     assert checkpoint["principal"] == f"v1/{_encode(b't0')}/{_encode(b'basic:standby')}"
     assert wait_until(lambda: search("root"), timeout_s=30)
+
+    # Enrolling a caught-up, idle secondary must bind the worker even if
+    # there is no data page to copy. A fresh grant cannot inherit that bind.
+    _activate_tenant_tables(
+        c,
+        [root, child],
+        placement={
+            "automatic_slots": 1,
+            "transfers": {"page_rows": 2, "meter_reads": True},
+            "sql_management": True,
+            "managed_workers": True,
+        },
+    )
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'text' IF GENERATION 8")
+
+    def enrolled():
+        status = _placement_sql(base)[0]
+        return (
+            status["phase"] == "copying"
+            and status["blocked_reason"] == "none"
+            and status["rows_moved"] == "0"
+        )
+
+    assert wait_until(enrolled, timeout_s=30), _placement_sql(base)
+    replacement_grant(replicate=True, tenant_tools=True)
+    assert wait_until(
+        lambda: _placement_sql(base)[0]["blocked_reason"] == "authorization",
+        timeout_s=30,
+    ), _placement_sql(base)
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'text' IF GENERATION 9")
+    assert wait_until(enrolled, timeout_s=30), _placement_sql(base)
+    assert wait_until(lambda: search("root"), timeout_s=30)
     c.assert_processes_alive()
 
 
@@ -1321,6 +1357,48 @@ def test_tenant_group_cutover(tenant_cluster):
     assert wait_until(lambda: owners(3, "dedicated"), timeout_s=90)
     for _, _, _, replica in pairs:
         command("CANCEL TENANT JOB", {"id": "balance"}, table=replica)
+    assert sql("SELECT label FROM tenant_more")["rows"] == [[last_more]]
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [[last_docs]]
+
+    # Move a staged group from external to managed dispatch. Both checkpoints
+    # are current, but an incomplete enrollment must not publish either owner.
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 2")
+    for _, _, name, replica in pairs:
+        stage(name, replica)
+    _activate_tenant_tables(
+        c,
+        tables,
+        placement={
+            "automatic_slots": 2,
+            "transfers": {},
+            "sql_management": True,
+            "managed_workers": True,
+            "migration_interval_ms": 1000,
+        },
+    )
+    base = endpoints[0]
+    first = members[0]
+    ticket = f"w1/{first['root']}/t/{_encode(b't0')}/state"
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                ticket: {**first, "worker": "basic:tenant-worker", "generation": 3},
+                "jq/" + ticket: {"pending": True},
+            },
+        )
+
+    def blocked():
+        status = _placement_sql(base)
+        assert all(member["owner"] == "dedicated" for member in status), status
+        return status[0]["blocked_reason"] == "authorization"
+
+    assert wait_until(blocked, timeout_s=30), _placement_sql(base)
+    _placement_sql(base, "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 3")
+    assert wait_until(lambda: owners(4, "shared"), timeout_s=65), _placement_sql(base)
     assert sql("SELECT label FROM tenant_more")["rows"] == [[last_more]]
     assert sql("SELECT label FROM tenant_docs")["rows"] == [[last_docs]]
     c.assert_processes_alive()
@@ -2464,7 +2542,7 @@ def test_tenant_tools(tenant_cluster):
     # A valid request fits within the transport envelope but its parsed
     # metadata exceeds this tenant's arena. The next request stays usable.
     rpc("ping", {"_meta": {"items": [0] * 150000}}, expected=413)
-    rpc("ping")
+    assert rpc("ping")["result"] == {}
     assert [tool["name"] for tool in rpc("tools/list")["result"]["tools"]] == [
         "tenant_lookup",
         "tenant_query",
@@ -3262,7 +3340,7 @@ def test_tenant_managed_placement(tenant_cluster):
             "transfers": {"page_rows": 1},
         },
     )
-    grant, sql, _ = _tenant_worker(
+    grant, sql, command = _tenant_worker(
         c, endpoints[0], ["tenant_docs", "tenant_copy"], replication=True
     )
     grant()
@@ -3294,6 +3372,22 @@ def test_tenant_managed_placement(tenant_cluster):
     assert wait_until(
         lambda: state()["blocked_reason"] == "authorization", timeout_s=30
     ), state()
+    assert state()["owner"] == "shared"
+    # Only the enrolled ticket can advance this pair. A manual call or an
+    # older external job must respect the same authorization pause.
+    for action in ("SYNC", "CUTOVER"):
+        command(
+            action + " TENANT REPLICA",
+            {"source": "tenant_docs"},
+            403,
+            table="tenant_copy",
+        )
+    command(
+        "SUBMIT TENANT JOB",
+        {"id": "external", "task": "replicate", "source": "tenant_docs"},
+        403,
+        table="tenant_copy",
+    )
     assert state()["owner"] == "shared"
     grant(replicate=True)
     assert wait_until(lambda: finished("dedicated"), timeout_s=65), (

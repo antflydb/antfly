@@ -20,6 +20,8 @@ const local = @import("antfly_local_sources");
 const http = @import("http_server.zig");
 const docs = @import("sql/execution/tenant_documents.zig");
 const grants = @import("sql/execution/tenant_grant.zig");
+const quota = @import("sql/execution/tenant_quota.zig");
+const authority = @import("../usermgr/mod.zig").row_policy_authority;
 
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -80,8 +82,28 @@ fn plan(a: A, params: Json, grant: grants.Cut) !struct { route: docs.Route, body
 pub fn execute(a: A, server: *http.ApiHttpServer, identity: *?http.AuthenticatedIdentity, read: Context, write: Context, body: S) !?S {
     const caller = identity.* orelse return error.Forbidden;
     if (caller.tenant_session.len == 0) return error.Forbidden;
+    const profile = server.tenantProfile() orelse return error.Forbidden;
+    const tenant = try authority.tenantFromMetadata(a, caller.metadata_json) orelse return error.Forbidden;
+    // Admit the envelope, including discovery and malformed calls, before
+    // reading a grant or allocating the JSON tree. A nested document call
+    // borrows both leases while retaining its own grant and policy checks.
+    var admission: ?http.ApiHttpServer.TenantLease = try server.tenant_admission.acquireRequest(server.owner_alloc, tenant, profile);
+    defer if (admission) |slot| slot.release();
     const grant = try grants.capture(a, server, caller, read);
     if (!grant.tenant_tools) return error.Forbidden;
+    const held = if (profile.clusterQuota(tenant)) |limit|
+        try quota.Lease.reserve(a, server, profile.grants_table_id orelse return error.Forbidden, limit, tenant, read)
+    else
+        null;
+    const reply = dispatch(a, server, identity, read, write, body, grant, &admission, if (held) |*q| q else null) catch |err| {
+        if (held) |q| q.release() catch {};
+        return err;
+    };
+    if (held) |q| try q.release();
+    return reply;
+}
+
+fn dispatch(a: A, server: *http.ApiHttpServer, identity: *?http.AuthenticatedIdentity, read: Context, write: Context, body: S, grant: grants.Cut, admission: *?http.ApiHttpServer.TenantLease, held: ?*const quota.Lease) !?S {
     const req = std.json.parseFromSliceLeaky(Request, a, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return try failure(a, .null, -32600, "Invalid request"),
@@ -93,13 +115,15 @@ pub fn execute(a: A, server: *http.ApiHttpServer, identity: *?http.Authenticated
     };
     if (id != .integer and id != .number_string and id != .string) return try failure(a, .null, -32600, "Invalid id");
     if (std.mem.eql(u8, req.method, "initialize")) return try success(a, id, .{ .protocolVersion = version, .capabilities = .{ .tools = .{ .listChanged = false } }, .serverInfo = .{ .name = "antfly-tenant", .version = "1" } });
-    if (std.mem.eql(u8, req.method, "ping")) return try success(a, id, .{});
+    if (std.mem.eql(u8, req.method, "ping")) return try success(a, id, struct {}{});
     if (std.mem.eql(u8, req.method, "tools/list")) return try list(a, id, grant.tenant_tool_writes);
     if (!std.mem.eql(u8, req.method, "tools/call")) return try failure(a, id, -32601, "Method not found");
-    const call = plan(a, req.params orelse .null, grant) catch |err| switch (err) {
+    var call = plan(a, req.params orelse .null, grant) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return try failure(a, id, -32602, "Invalid tool or arguments"),
     };
+    call.route.admission = admission;
+    call.route.borrowed_quota = held;
     const result = docs.execute(a, server, identity, if (call.route.op == .batch) write else read, call.route, "", call.body) catch |err| switch (err) {
         error.TenantOverloaded, error.OutOfMemory => return err,
         else => return try content(a, id, true, "Tenant operation unavailable"),
