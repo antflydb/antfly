@@ -1306,29 +1306,27 @@ pub fn derivedCoverageOutcomeGenerationPrefixAlloc(alloc: Allocator, index_name:
     return try list.toOwnedSlice(alloc);
 }
 
+// Each coverage transition builds one marker and several counters. Size
+// the escaped keys once so even long source identities need one allocation.
+fn coverageOutcomeKeyAlloc(alloc: Allocator, index_name: []const u8, generation: u64, kind: u8, suffix: ?[]const u8) ![]u8 {
+    const prefix = [_]u8{ replay_namespace, 0xff, derived_coverage_kind };
+    const offset = prefix.len + encodedComponentLen(index_name);
+    const tail = offset + @sizeOf(u64) + 1;
+    const key = try alloc.alloc(u8, tail + if (suffix) |value| encodedComponentLen(value) else 0);
+    @memcpy(key[0..prefix.len], &prefix);
+    _ = encodeComponent(key[prefix.len..offset], index_name);
+    std.mem.writeInt(u64, key[offset..][0..8], generation, .little);
+    key[tail - 1] = kind;
+    if (suffix) |value| _ = encodeComponent(key[tail..], value);
+    return key;
+}
+
 pub fn derivedCoverageOutcomeMarkerPrefixAlloc(alloc: Allocator, index_name: []const u8, generation: u64) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try list.appendSlice(alloc, &[_]u8{ replay_namespace, 0xff, derived_coverage_kind });
-    try appendEncodedComponent(&list, alloc, index_name);
-    var generation_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &generation_buf, generation, .little);
-    try list.appendSlice(alloc, &generation_buf);
-    try list.append(alloc, derived_coverage_outcome_marker_kind);
-    return try list.toOwnedSlice(alloc);
+    return coverageOutcomeKeyAlloc(alloc, index_name, generation, derived_coverage_outcome_marker_kind, null);
 }
 
 pub fn derivedCoverageOutcomeKeyAlloc(alloc: Allocator, index_name: []const u8, generation: u64, doc_key: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try list.appendSlice(alloc, &[_]u8{ replay_namespace, 0xff, derived_coverage_kind });
-    try appendEncodedComponent(&list, alloc, index_name);
-    var generation_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &generation_buf, generation, .little);
-    try list.appendSlice(alloc, &generation_buf);
-    try list.append(alloc, derived_coverage_outcome_marker_kind);
-    try appendEncodedComponent(&list, alloc, doc_key);
-    return try list.toOwnedSlice(alloc);
+    return coverageOutcomeKeyAlloc(alloc, index_name, generation, derived_coverage_outcome_marker_kind, doc_key);
 }
 
 pub fn derivedCoverageOutcomeDocKeyAlloc(
@@ -1349,16 +1347,27 @@ pub fn derivedCoverageOutcomeDocKeyAlloc(
 }
 
 pub fn derivedCoverageOutcomeCountKeyAlloc(alloc: Allocator, index_name: []const u8, generation: u64, outcome: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try list.appendSlice(alloc, &[_]u8{ replay_namespace, 0xff, derived_coverage_kind });
-    try appendEncodedComponent(&list, alloc, index_name);
-    var generation_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &generation_buf, generation, .little);
-    try list.appendSlice(alloc, &generation_buf);
-    try list.append(alloc, derived_coverage_outcome_count_kind);
-    try appendEncodedComponent(&list, alloc, outcome);
-    return try list.toOwnedSlice(alloc);
+    return coverageOutcomeKeyAlloc(alloc, index_name, generation, derived_coverage_outcome_count_kind, outcome);
+}
+
+test "producer readiness local receipt migration preserves binary coverage keys" {
+    const a = std.testing.allocator;
+    const name = "text\x00\xff";
+    const generation = 0x0102030405060708;
+    const prefix = try derivedCoverageOutcomeGenerationPrefixAlloc(a, name, generation);
+    defer a.free(prefix);
+    const lower = try derivedCoverageOutcomeMarkerPrefixAlloc(a, name, generation);
+    defer a.free(lower);
+    try std.testing.expectEqualSlices(u8, prefix, lower[0..prefix.len]);
+    try std.testing.expectEqualStrings("\x00", lower[prefix.len..]);
+    const key = try derivedCoverageOutcomeKeyAlloc(a, name, generation, "\x00\xffdoc");
+    defer a.free(key);
+    try std.testing.expectEqualSlices(u8, lower, key[0..lower.len]);
+    try std.testing.expectEqualStrings("\x00\xff\xffdoc\x00\x00", key[lower.len..]);
+    const count_key = try derivedCoverageOutcomeCountKeyAlloc(a, name, generation, "produced");
+    defer a.free(count_key);
+    try std.testing.expectEqualSlices(u8, prefix, count_key[0..prefix.len]);
+    try std.testing.expectEqualStrings("\xffproduced\x00\x00", count_key[prefix.len..]);
 }
 
 pub fn encodeDerivedCoverageOutcomeCount(out: *[8]u8, count: u64) []const u8 {

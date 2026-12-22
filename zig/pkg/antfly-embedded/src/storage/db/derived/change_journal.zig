@@ -248,26 +248,30 @@ pub const ReplayProducer = struct {
     }
 };
 
-/// Encode only the page owner's generated refs. Ordinary writes never pass
-/// through here, so an ordinary journal entry cannot acquire a restricted plan.
-pub fn scopeProducerReplay(alloc: Allocator, batch: *derived_types.DerivedBatch, index: ?[]const u8) !void {
-    const refs = batch.generated_enrichment_refs;
+/// Refs arrive grouped by primary row. Build the enrichment-only record
+/// in page storage before taking the writer lock. Selection keys belong
+/// to the journal, never to the set of mutated artifacts.
+pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, index: ?[]const u8) ![]u8 {
+    const alloc = arena.allocator();
+    const documents = try alloc.alloc([]const u8, refs.len);
     const keys = try alloc.alloc([]const u8, refs.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (keys[0..initialized]) |key| alloc.free(key);
-        alloc.free(keys);
-    }
+    var count: usize = 0;
     for (refs, keys) |ref, *key| {
-        const producer = ReplayProducer{
+        if (count == 0 or !std.mem.eql(u8, documents[count - 1], ref.doc_key)) {
+            documents[count] = ref.doc_key;
+            count += 1;
+        }
+        key.* = try (ReplayProducer{
             .document = ref.doc_key,
             .name = @import("../enrichment/enrichment_types.zig").generatedOutputName(ref),
             .index = index,
-        };
-        key.* = try producer.encode(alloc);
-        initialized += 1;
+        }).encode(alloc);
     }
-    batch.changed_artifact_keys = keys;
+    return encodeRecord(alloc, .{
+        .changed_doc_keys = documents[0..count],
+        .changed_artifact_keys = keys,
+        .target_hints = &.{.enrichment},
+    });
 }
 
 pub fn recordFromDerivedBatch(alloc: Allocator, batch: derived_types.DerivedBatch, sequence: u64) !Record {

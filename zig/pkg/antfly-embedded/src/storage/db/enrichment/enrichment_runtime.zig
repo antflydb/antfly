@@ -695,7 +695,6 @@ const CoverageOutcomeTransition = struct {
     counter_keys: [coverage_outcome_count][]u8,
     failure_guards: std.ArrayListUnmanaged(FailureIdentity) = .empty,
     source_specific: bool = false,
-    source_document: ?[]u8 = null,
     guard_document: ?[]u8 = null,
     embedding_names: std.StringHashMapUnmanaged(void) = .empty,
 };
@@ -817,7 +816,9 @@ const GeneratedReplayWindow = struct {
     dense_embeddings: std.ArrayListUnmanaged(derived_types.DerivedDenseEmbeddingWrite) = .empty,
     sparse_embeddings: std.ArrayListUnmanaged(derived_types.DerivedSparseEmbeddingWrite) = .empty,
     coverage_transitions: std.ArrayListUnmanaged(CoverageOutcomeTransition) = .empty,
-    coverage_transition_keys: std.StringHashMapUnmanaged(void) = .empty,
+    // Positions survive list growth. Several producers can update the
+    // same document-level outcome within one replay window.
+    coverage_transition_keys: std.StringHashMapUnmanaged(usize) = .empty,
     activity_runtime: ?*EnrichmentRuntime = null,
     stage_cleanup_runtime: ?*EnrichmentRuntime = null,
     publishing_indexes: std.ArrayListUnmanaged([]u8) = .empty,
@@ -44542,7 +44543,7 @@ fn queueArtifactCoverageOutcomeForPlan(
     if (extraction_generation) |generation| if (generation != pinned.generation()) return error.EnrichmentSourceChanged;
     const readiness = @import("../artifact_producer_readiness.zig");
     for (indexes) |index_name| {
-        const sources = blk: {
+        const sources, const generation = blk: {
             manager.catalog_mutex.lockShared();
             defer manager.catalog_mutex.unlockShared();
             if (pinned.generation() != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
@@ -44553,7 +44554,10 @@ fn queueArtifactCoverageOutcomeForPlan(
             }
             const requirements = if (pinned.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
             _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
-            break :blk try manager.artifactSourceNamesForIndexAlloc(runtime.alloc, index_name);
+            // Bind the outcome to the same live index as the recipe.
+            // Drop/recreate after this unlock is fenced at application.
+            const current = manager.coverageGenerationForIndex(index_name) orelse continue;
+            break :blk .{ try manager.artifactSourceNamesForIndexAlloc(runtime.alloc, index_name), current };
         };
         defer freeAffectedIndexes(runtime, sources);
         const selection = if (runtime.shared_pdf_windows) |shared| shared.receipt_group else null;
@@ -44564,13 +44568,13 @@ fn queueArtifactCoverageOutcomeForPlan(
                 } else continue;
             }
         }
-        try queueDerivedCoverageOutcomeForIndex(runtime, window, index_name, request, outcome);
+        try queueDerivedCoverageOutcomeForScope(runtime, window, index_name, generation, null, request, outcome);
         for (sources) |source| {
             if (selection) |group| if (!group.includesProducer(source)) continue;
             if (!readiness.localSourceProduced(pinned.plan(), requestArtifactName(request), source)) continue;
             const scope = try readiness.localScopeAlloc(runtime.alloc, index_name, source, pinned.plan());
             defer runtime.alloc.free(scope);
-            try queueDerivedCoverageOutcomeForScope(runtime, window, index_name, scope, request, outcome);
+            try queueDerivedCoverageOutcomeForScope(runtime, window, index_name, generation, scope, request, outcome);
         }
     }
 }
@@ -46095,7 +46099,8 @@ fn storePutBatchWithRetry(runtime: anytype, writes: []const KVPair, deletes: []c
 }
 
 fn coverageReceiptIsCurrent(runtime: *EnrichmentRuntime, txn: anytype, transition: CoverageOutcomeTransition) !bool {
-    const document = transition.source_document orelse return true;
+    if (!transition.source_specific) return true;
+    const document = transition.guard_document orelse return error.InvalidDerivedCoverageOutcome;
     const identity = @import("../doc_identity.zig");
     const ordinal = (try identity.lookupOrdinalTxn(runtime.alloc, txn, document)) orelse return false;
     const state = (try identity.lookupStateTxn(txn, ordinal)) orelse return error.InvalidDocIdentity;
@@ -46566,6 +46571,36 @@ fn coverageOutcomeName(outcome: CoverageOutcome) []const u8 {
     return @tagName(outcome);
 }
 
+const CoverageTarget = struct {
+    index_name: []const u8,
+    generation: u64,
+    scope: ?[]const u8 = null,
+    document: []const u8,
+
+    // A duplicate only needs its marker to find the queued transition.
+    fn prepare(self: @This(), alloc: Allocator, sequence: u64, outcome: CoverageOutcome) !CoverageOutcomeTransition {
+        return .{
+            .index_name = &.{},
+            .generation = self.generation,
+            .source_sequence = sequence,
+            .outcome = outcome,
+            .source_specific = self.scope != null,
+            .marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, self.scope orelse self.index_name, self.generation, self.document),
+            .counter_keys = @splat(&.{}),
+        };
+    }
+
+    // Only a new marker retains the index, document and counter keys.
+    // The caller owns the transition even on partial allocation failure.
+    fn retain(self: @This(), alloc: Allocator, transition: *CoverageOutcomeTransition) !void {
+        transition.index_name = try alloc.dupe(u8, self.index_name);
+        transition.guard_document = try alloc.dupe(u8, self.document);
+        inline for (std.meta.tags(CoverageOutcome), 0..) |candidate, i| {
+            transition.counter_keys[i] = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, self.scope orelse self.index_name, self.generation, coverageOutcomeName(candidate));
+        }
+    }
+};
+
 fn initCoverageOutcomeTransition(
     runtime: *EnrichmentRuntime,
     index_name: []const u8,
@@ -46574,29 +46609,10 @@ fn initCoverageOutcomeTransition(
     source_sequence: u64,
     outcome: CoverageOutcome,
 ) !CoverageOutcomeTransition {
-    var transition: CoverageOutcomeTransition = .{
-        .index_name = try runtime.alloc.dupe(u8, index_name),
-        .generation = generation,
-        .source_sequence = source_sequence,
-        .outcome = outcome,
-        .marker_key = undefined,
-        .counter_keys = undefined,
-    };
-    var marker_initialized = false;
-    var initialized_counters: usize = 0;
-    errdefer {
-        if (marker_initialized) runtime.alloc.free(transition.marker_key);
-        for (transition.counter_keys[0..initialized_counters]) |key| runtime.alloc.free(key);
-        runtime.alloc.free(transition.index_name);
-        if (transition.guard_document) |document| runtime.alloc.free(document);
-    }
-    transition.guard_document = try runtime.alloc.dupe(u8, doc_key);
-    transition.marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(runtime.alloc, index_name, generation, doc_key);
-    marker_initialized = true;
-    inline for (std.meta.tags(CoverageOutcome), 0..) |candidate_outcome, i| {
-        transition.counter_keys[i] = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(runtime.alloc, index_name, generation, coverageOutcomeName(candidate_outcome));
-        initialized_counters += 1;
-    }
+    const target = CoverageTarget{ .index_name = index_name, .generation = generation, .document = doc_key };
+    var transition = try target.prepare(runtime.alloc, source_sequence, outcome);
+    errdefer deinitCoverageOutcomeTransition(runtime.alloc, transition);
+    try target.retain(runtime.alloc, &transition);
     return transition;
 }
 
@@ -46645,7 +46661,6 @@ fn appendCoverageFailureGuard(
 
 fn deinitCoverageOutcomeTransition(alloc: Allocator, transition: CoverageOutcomeTransition) void {
     alloc.free(transition.index_name);
-    if (transition.source_document) |document| alloc.free(document);
     if (transition.guard_document) |document| alloc.free(document);
     var embedding_names = transition.embedding_names;
     clearCoverageEmbeddingNames(alloc, &embedding_names);
@@ -46677,7 +46692,7 @@ fn markDerivedCoverageTerminalFailedForIndex(runtime: *EnrichmentRuntime, index_
 fn clearQueuedCoverageTransitions(
     alloc: Allocator,
     transitions: *std.ArrayListUnmanaged(CoverageOutcomeTransition),
-    transition_keys: *std.StringHashMapUnmanaged(void),
+    transition_keys: *std.StringHashMapUnmanaged(usize),
 ) void {
     transition_keys.clearRetainingCapacity();
     for (transitions.items) |item| deinitCoverageOutcomeTransition(alloc, item);
@@ -46740,70 +46755,58 @@ fn queueDerivedCoverageOutcomeForIndex(
     request: enrichment_types.GeneratedEnrichmentRequest,
     outcome: CoverageOutcome,
 ) !void {
-    return queueDerivedCoverageOutcomeForScope(runtime, window, index_name, null, request, outcome);
+    const generation = runtime.index_manager.coverageGenerationForIndex(index_name) orelse return;
+    return queueDerivedCoverageOutcomeForScope(runtime, window, index_name, generation, null, request, outcome);
 }
 
 fn queueDerivedCoverageOutcomeForScope(
     runtime: *EnrichmentRuntime,
     window: *GeneratedReplayWindow,
     index_name: []const u8,
+    generation: u64,
     scope: ?[]const u8,
     request: enrichment_types.GeneratedEnrichmentRequest,
     outcome: CoverageOutcome,
 ) !void {
-    const generation = runtime.index_manager.coverageGenerationForIndex(index_name) orelse return;
-    var transition = try initCoverageOutcomeTransition(runtime, index_name, generation, request.doc_key, request.sequence, outcome);
+    const target = CoverageTarget{ .index_name = index_name, .generation = generation, .scope = scope, .document = request.doc_key };
+    var transition = try target.prepare(runtime.alloc, request.sequence, outcome);
     errdefer deinitCoverageOutcomeTransition(runtime.alloc, transition);
     if (request.kind == .dense_embedding or request.kind == .sparse_embedding)
         try addCoverageEmbeddingName(runtime.alloc, &transition.embedding_names, requestEmbeddingName(request));
-    if (scope) |name| {
-        const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(runtime.alloc, name, generation, request.doc_key);
-        runtime.alloc.free(transition.marker_key);
-        transition.marker_key = marker;
-        inline for (std.meta.tags(CoverageOutcome), 0..) |candidate, i| {
-            const selected = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(runtime.alloc, name, generation, @tagName(candidate));
-            runtime.alloc.free(transition.counter_keys[i]);
-            transition.counter_keys[i] = selected;
-        }
-        transition.source_specific = true;
-        transition.source_document = try runtime.alloc.dupe(u8, request.doc_key);
-    }
     const identity_key = transition.marker_key;
-    if (window.coverage_transition_keys.getKey(identity_key)) |existing_key| {
-        for (window.coverage_transitions.items) |*queued| {
-            if (std.mem.eql(u8, queued.marker_key, existing_key)) {
-                if (shouldReplaceCoverageOutcome(queued.source_sequence, queued.outcome, request.sequence, outcome)) {
-                    var replacement_guards = std.ArrayListUnmanaged(FailureIdentity).empty;
-                    errdefer clearCoverageFailureGuards(runtime.alloc, &replacement_guards);
-                    if (outcome == .terminal_failed) {
-                        try appendCoverageFailureGuard(runtime.alloc, &replacement_guards, failureIdentityForRequest(request));
-                    }
-                    if (request.sequence == queued.source_sequence) {
-                        try mergeCoverageEmbeddingNames(runtime.alloc, &queued.embedding_names, &transition.embedding_names);
-                    } else {
-                        std.mem.swap(std.StringHashMapUnmanaged(void), &queued.embedding_names, &transition.embedding_names);
-                    }
-                    clearCoverageFailureGuards(runtime.alloc, &queued.failure_guards);
-                    queued.source_sequence = request.sequence;
-                    queued.outcome = outcome;
-                    queued.failure_guards = replacement_guards;
-                } else if (request.sequence == queued.source_sequence) {
-                    try mergeCoverageEmbeddingNames(runtime.alloc, &queued.embedding_names, &transition.embedding_names);
-                    if (outcome == .terminal_failed)
-                        try appendCoverageFailureGuard(runtime.alloc, &queued.failure_guards, failureIdentityForRequest(request));
-                }
-                break;
+    const entry = try window.coverage_transition_keys.getOrPut(runtime.alloc, identity_key);
+    if (entry.found_existing) {
+        const queued = &window.coverage_transitions.items[entry.value_ptr.*];
+        if (shouldReplaceCoverageOutcome(queued.source_sequence, queued.outcome, request.sequence, outcome)) {
+            var replacement_guards = std.ArrayListUnmanaged(FailureIdentity).empty;
+            errdefer clearCoverageFailureGuards(runtime.alloc, &replacement_guards);
+            if (outcome == .terminal_failed) {
+                try appendCoverageFailureGuard(runtime.alloc, &replacement_guards, failureIdentityForRequest(request));
             }
+            if (request.sequence == queued.source_sequence) {
+                try mergeCoverageEmbeddingNames(runtime.alloc, &queued.embedding_names, &transition.embedding_names);
+            } else {
+                std.mem.swap(std.StringHashMapUnmanaged(void), &queued.embedding_names, &transition.embedding_names);
+            }
+            clearCoverageFailureGuards(runtime.alloc, &queued.failure_guards);
+            queued.source_sequence = request.sequence;
+            queued.outcome = outcome;
+            queued.failure_guards = replacement_guards;
+        } else if (request.sequence == queued.source_sequence) {
+            try mergeCoverageEmbeddingNames(runtime.alloc, &queued.embedding_names, &transition.embedding_names);
+            if (outcome == .terminal_failed)
+                try appendCoverageFailureGuard(runtime.alloc, &queued.failure_guards, failureIdentityForRequest(request));
         }
         deinitCoverageOutcomeTransition(runtime.alloc, transition);
         return;
     }
+    errdefer _ = window.coverage_transition_keys.remove(identity_key);
     if (outcome == .terminal_failed) {
         try appendCoverageFailureGuard(runtime.alloc, &transition.failure_guards, failureIdentityForRequest(request));
     }
+    try target.retain(runtime.alloc, &transition);
+    entry.value_ptr.* = window.coverage_transitions.items.len;
     try window.coverage_transitions.append(runtime.alloc, transition);
-    errdefer _ = window.coverage_transitions.pop();
-    try window.coverage_transition_keys.put(runtime.alloc, identity_key, {});
 }
 
 fn queueDerivedCoverageOutcome(
@@ -47179,6 +47182,37 @@ test "terminal coverage revalidates durable debt under the failure fence" {
     try std.testing.expect(!still_pending);
     try std.testing.expectEqual(@as(usize, 1), failure_state.checks);
     try std.testing.expect(!failure_state.fence_held);
+}
+
+test "producer readiness local receipt migration keeps one outcome per source and generation" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            var runtime: EnrichmentRuntime = undefined;
+            runtime.alloc = a;
+            var window = GeneratedReplayWindow{ .alloc = a };
+            defer window.deinit();
+            const request: enrichment_types.GeneratedEnrichmentRequest = .{ .kind = .asset, .index_name = "pages", .artifact_name = "pages", .doc_key = "doc", .source_field = "url", .sequence = 7 };
+            try queueDerivedCoverageOutcomeForScope(&runtime, &window, "text", 3, null, request, .skipped);
+            try queueDerivedCoverageOutcomeForScope(&runtime, &window, "text", 3, "pages-scope", request, .skipped);
+            try queueDerivedCoverageOutcomeForScope(&runtime, &window, "text", 4, "pages-scope", request, .produced);
+            try queueDerivedCoverageOutcomeForScope(&runtime, &window, "text", 3, "pages-scope", request, .terminal_failed);
+
+            const items = window.coverage_transitions.items;
+            try std.testing.expectEqual(@as(usize, 3), items.len);
+            try std.testing.expect(!items[0].source_specific);
+            try std.testing.expectEqual(CoverageOutcome.skipped, items[0].outcome);
+            try std.testing.expect(items[1].source_specific);
+            try std.testing.expectEqualStrings("doc", items[1].guard_document.?);
+            try std.testing.expectEqualStrings("text", items[1].index_name);
+            try std.testing.expectEqual(CoverageOutcome.terminal_failed, items[1].outcome);
+            try std.testing.expectEqual(@as(usize, 1), items[1].failure_guards.items.len);
+            try std.testing.expectEqual(CoverageOutcome.produced, items[2].outcome);
+            const expected = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, "pages-scope", 3, "terminal_failed");
+            defer a.free(expected);
+            try std.testing.expectEqualStrings(expected, items[1].counter_keys[@backingInt(CoverageOutcome.terminal_failed)]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "derived coverage outcome transitions are exclusive and idempotent" {
