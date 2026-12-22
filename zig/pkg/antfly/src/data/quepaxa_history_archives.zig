@@ -39,9 +39,10 @@ const TransferAudit = struct {
 
     fn verify(self: *TransferAudit, io: std.Io, file: std.Io.File, image: Snapshot.NativeFile, epoch: u64) !void {
         if (!image.protected_native) return error.InvalidApplicationSnapshot;
-        const ring_path = try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING") orelse return error.InvalidConfiguration;
-        const encoded = try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE") orelse return error.InvalidConfiguration;
-        self.scope = try @import("../storage/replica_protection.zig").transferScope(encoded);
+        const backend = @import("../storage/replica_protection.zig").Backend.quepaxa;
+        const transfer = try backend.transfer(@import("../storage/wal_runtime.zig").keyringPath) orelse return error.InvalidConfiguration;
+        const ring_path = transfer.keyring_path;
+        self.scope = transfer.scope;
         const before = try std.Io.Dir.cwd().statFile(io, ring_path, .{});
         var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = ring_path };
         const authority: managed.Authority = .{ .scope = self.scope, .provider = ring.provider() };

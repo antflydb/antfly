@@ -30,6 +30,62 @@ pub fn transferScope(encoded: []const u8) ![16]u8 {
     return scope;
 }
 
+/// Resolve the keyring and cohort together. Live apply and retained checkpoint
+/// verification must agree on both the namespace and missing-setting rules.
+pub const Backend = enum {
+    raft,
+    quepaxa,
+
+    pub fn transfer(self: Backend, comptime lookup: anytype) !?Transfer {
+        return Transfer.init(
+            try lookup(if (self == .raft) "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"),
+            try lookup(if (self == .raft) "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"),
+        );
+    }
+
+    pub fn dataPlan(self: Backend, raft_primary: ?[]const u8, comptime lookup: anytype) !?DataPlan {
+        return DataPlan.init(
+            self,
+            raft_primary,
+            try lookup(if (self == .raft) "ANTFLY_RAFT_DATA_KEYRING" else "ANTFLY_QUEPAXA_DATA_KEYRING"),
+            try lookup("ANTFLY_RAFT_WAL_KEYRING"),
+            try self.transfer(lookup),
+        );
+    }
+};
+
+const Transfer = struct {
+    keyring_path: []const u8,
+    scope: [16]u8,
+
+    fn init(path: ?[]const u8, encoded: ?[]const u8) !?Transfer {
+        if (path == null and encoded == null) return null;
+        const ring = path orelse return error.InvalidConfiguration;
+        if (ring.len == 0) return error.InvalidConfiguration;
+        return .{ .keyring_path = ring, .scope = try transferScope(encoded orelse return error.InvalidConfiguration) };
+    }
+};
+
+/// Validate the complete plan before configuring a primary or creating the
+/// physical WAL identity. QuePaxa permits transfer-only plaintext donors
+/// during enrollment. Raft can protect its local primary alone.
+const DataPlan = struct {
+    apply_keyring: ?[]const u8,
+    raft_wal: ?[]const u8,
+    transfer: Transfer,
+
+    fn init(backend: Backend, raft_primary: ?[]const u8, apply: ?[]const u8, wal: ?[]const u8, transfer: ?Transfer) !?DataPlan {
+        if (backend == .quepaxa and (raft_primary != null or wal != null)) return error.InvalidConfiguration;
+        if (apply == null and transfer == null and wal == null) return null;
+        if (backend == .raft and (raft_primary == null or apply == null)) return error.InvalidConfiguration;
+        return .{
+            .apply_keyring = apply,
+            .raft_wal = wal,
+            .transfer = transfer orelse return error.InvalidConfiguration,
+        };
+    }
+};
+
 pub const Raft = struct {
     root_incarnation: u128,
     group: u64,
@@ -206,4 +262,57 @@ test "replica protection requires an explicit nonzero deployment scope for check
     try std.testing.expectError(error.InvalidConfiguration, transferScope("00000000000000000000000000000000"));
     try std.testing.expectError(error.InvalidConfiguration, transferScope("0123456789abcdef"));
     try std.testing.expectError(error.InvalidConfiguration, transferScope("0123456789abcdef0123456789abcdeg"));
+}
+
+test "replica protection admits complete data plans and transfer-only QuePaxa donors" {
+    const encoded = "0123456789abcdef0123456789abcdef";
+    const transfer = try Transfer.init("snapshot", encoded);
+    try std.testing.expect(try Transfer.init(null, null) == null);
+    try std.testing.expectError(error.InvalidConfiguration, Transfer.init(null, encoded));
+    try std.testing.expectError(error.InvalidConfiguration, Transfer.init("snapshot", null));
+    try std.testing.expectError(error.InvalidConfiguration, Transfer.init("", encoded));
+
+    for ([_]Backend{ .raft, .quepaxa }) |backend| {
+        try std.testing.expect(try DataPlan.init(backend, null, null, null, null) == null);
+        try std.testing.expectError(error.InvalidConfiguration, DataPlan.init(backend, null, "apply", null, null));
+    }
+    try std.testing.expect(try DataPlan.init(.raft, "primary", null, null, null) == null);
+    try std.testing.expectError(error.InvalidConfiguration, DataPlan.init(.raft, null, "apply", "wal", transfer));
+    try std.testing.expectError(error.InvalidConfiguration, DataPlan.init(.raft, "primary", null, "wal", transfer));
+    try std.testing.expectError(error.InvalidConfiguration, DataPlan.init(.raft, "primary", "apply", "wal", null));
+    const raft = (try DataPlan.init(.raft, "primary", "apply", "wal", transfer)).?;
+    try std.testing.expectEqualStrings("wal", raft.raft_wal.?);
+    try std.testing.expectEqualStrings("apply", raft.apply_keyring.?);
+    try std.testing.expectError(error.InvalidConfiguration, DataPlan.init(.quepaxa, null, "apply", "wal", transfer));
+    try std.testing.expectError(error.InvalidConfiguration, DataPlan.init(.quepaxa, "primary", null, null, null));
+    const donor = (try DataPlan.init(.quepaxa, null, null, null, transfer)).?;
+    const voter = (try DataPlan.init(.quepaxa, null, "local", null, transfer)).?;
+    try std.testing.expect(donor.apply_keyring == null and donor.raft_wal == null);
+    try std.testing.expectEqualStrings("local", voter.apply_keyring.?);
+    try std.testing.expectEqual(raft.transfer.scope, donor.transfer.scope);
+    try std.testing.expectEqualStrings("snapshot", voter.transfer.keyring_path);
+}
+
+test "replica protection keeps live and retained transfer namespaces aligned" {
+    const Env = struct {
+        fn lookup(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE")) return "01010101010101010101010101010101";
+            if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE")) return "02020202020202020202020202020202";
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING")) return "raft";
+            if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING")) return "quepaxa";
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_KEYRING")) return "apply";
+            if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_DATA_KEYRING") or std.mem.eql(u8, name, "ANTFLY_RAFT_WAL_KEYRING")) return null;
+            return error.UnexpectedSetting;
+        }
+    };
+    const raft = (try Backend.raft.dataPlan("primary", Env.lookup)).?;
+    const donor = (try Backend.quepaxa.dataPlan(null, Env.lookup)).?;
+    const retained = (try Backend.quepaxa.transfer(Env.lookup)).?;
+    try std.testing.expectEqualStrings("raft", raft.transfer.keyring_path);
+    try std.testing.expectEqual(@as([16]u8, @splat(1)), raft.transfer.scope);
+    try std.testing.expectEqualStrings("quepaxa", retained.keyring_path);
+    try std.testing.expectEqual(@as([16]u8, @splat(2)), retained.scope);
+    try std.testing.expectEqual(retained.scope, donor.transfer.scope);
+    try std.testing.expectEqualStrings(retained.keyring_path, donor.transfer.keyring_path);
+    try std.testing.expect(donor.apply_keyring == null);
 }

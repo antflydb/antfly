@@ -97,12 +97,14 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
         "\r\n-----END", " \r\n\r\n-----END"
     )
     reflowed = imported.replace("\r\n=", " =")
-    for message in (folded, spaced, reflowed):
+    compact = armored.replace(" PGP MESSAGE-----", "PGP MESSAGE-----")
+    bare = armored.replace(" PGP MESSAGE-----", "-----")
+    for message in (folded, spaced, reflowed, compact, bare):
         for conn in (reference, antfly):
             assert conn.execute(
                 "SELECT dearmor(%s)", (message,), prepare=True
             ).fetchone() == (ciphertext,)
-    for message in (armored, imported, "\n".join(body), None):
+    for message in (armored, imported, compact, bare, "\n".join(body), None):
         expected_rows = reference.execute(header_query, (message,)).fetchall()
         cursor = antfly.execute(header_query, (message,), prepare=True)
         assert [col.name for col in cursor.description] == [
@@ -125,6 +127,8 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
     )
     for query, params, state in (
         (header_query, (folded,), "39000"),
+        (header_query, (armored.replace("END PGP ", "END PGP\t"),), "39000"),
+        ("SELECT dearmor(%s)", (armored.replace("BEGIN PGP ", "BEGIN PGP-"),), "39000"),
         (header_query, (armored.replace("Comment: ", "Comment:"),), "39000"),
         ("SELECT dearmor(%s)", ("\n".join(body),), "39000"),
         ("SELECT dearmor(%s)", (envelope.format("YWJj=uhx7"),), "39000"),

@@ -133,8 +133,19 @@ fn nextLine(lines: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
     return if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
 }
 
-fn delimiter(line: []const u8, prefix: []const u8) bool {
-    return line.len >= prefix.len + 5 and std.mem.startsWith(u8, line, prefix) and std.mem.endsWith(u8, line, "-----");
+// pgcrypto accepts a label immediately after BEGIN or END, even an
+// empty one. The first dash starts the five-byte terminator. Reject a
+// malformed boundary before consuming headers or looking for a later one.
+fn delimiter(line: []const u8, prefix: []const u8, work: *Context) !bool {
+    if (!std.mem.startsWith(u8, line, prefix)) return false;
+    const rest = line[prefix.len..];
+    if (!std.mem.endsWith(u8, rest, "-----")) return error.InvalidPgpArmor;
+    const label = rest[0 .. rest.len - 5];
+    for (label, 0..) |byte, i| {
+        if (i % 4096 == 0) try work.pollCheckpoint(@min(label.len - i, 4096));
+        if (byte < ' ' or byte == '-') return error.InvalidPgpArmor;
+    }
+    return true;
 }
 
 /// PostgreSQL reads envelope metadata without checking the encoded message
@@ -149,7 +160,7 @@ pub const HeaderIterator = struct {
         var lines = std.mem.splitScalar(u8, armored, '\n');
         while (nextLine(&lines)) |line| {
             try work.pollCheckpoint(line.len + 1);
-            if (delimiter(line, "-----BEGIN ")) break;
+            if (try delimiter(line, "-----BEGIN", work)) break;
         } else return error.InvalidPgpArmor;
         var headers: HeaderIterator = .{ .lines = lines, .remaining = 0 };
         while (nextLine(&lines)) |line| {
@@ -160,7 +171,7 @@ pub const HeaderIterator = struct {
         } else return error.InvalidPgpArmor;
         while (nextLine(&lines)) |line| {
             try work.pollCheckpoint(line.len + 1);
-            if (delimiter(line, "-----END ")) return headers;
+            if (try delimiter(line, "-----END", work)) return headers;
         }
         return error.InvalidPgpArmor;
     }
@@ -191,7 +202,7 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
     var lines = std.mem.splitScalar(u8, armored, '\n');
     while (nextLine(&lines)) |line| {
         try work.pollCheckpoint(line.len + 1);
-        if (delimiter(line, "-----BEGIN ")) break;
+        if (try delimiter(line, "-----BEGIN", work)) break;
     } else return error.InvalidPgpArmor;
     // PostgreSQL dearmor skips the envelope up to the blank line.
     // Only pgp_armor_headers interprets and validates individual labels.
@@ -233,7 +244,7 @@ pub fn decode(a: Alloc, armored: []const u8, max_bytes: usize, work: *Context) !
     }
     while (nextLine(&lines)) |line| {
         try work.pollCheckpoint(line.len + 1);
-        if (delimiter(line, "-----END ")) break;
+        if (try delimiter(line, "-----END", work)) break;
         if (std.mem.trim(u8, line, whitespace).len != 0) return error.InvalidPgpArmor;
     } else return error.InvalidPgpArmor;
     if (chars % 4 != 0 or padding > 2)
@@ -318,5 +329,29 @@ test "pgcrypto dearmor accepts PostgreSQL reflowed payload padding and checksums
         const input = try std.mem.concat(a, u8, &.{ begin, "\n", bad, "\n", end });
         defer a.free(input);
         try std.testing.expectError(error.InvalidPgpArmor, decode(a, input, 3, &work));
+    }
+}
+
+test "pgcrypto compact armor boundaries share validation across headers and dearmor" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const body = "-----\r\nComment: ok\r\n\r\nYWJj\r\n=uhx7\r\n-----END";
+    inline for (.{ "", "PGP MESSAGE", "PGP MESSAGE, PART 1/2", "雪" }) |label| {
+        const message = "-----BEGIN" ++ label ++ body ++ label ++ "-----";
+        var headers = try HeaderIterator.init(message, &work);
+        try std.testing.expectEqualStrings("ok", headers.next().?.value);
+        try std.testing.expect(headers.next() == null);
+        const bytes = try decode(a, message, 3, &work);
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings("abc", bytes);
+    }
+    for ([_][]const u8{
+        "-----BEGIN PGP-MESSAGE" ++ body ++ "-----",
+        "-----BEGIN" ++ body ++ " PGP\tMESSAGE-----",
+        "-----BEGIN" ++ body ++ "------",
+        "-----BEGIN x-----text\n-----BEGIN" ++ body ++ "-----",
+    }) |message| {
+        try std.testing.expectError(error.InvalidPgpArmor, HeaderIterator.init(message, &work));
+        try std.testing.expectError(error.InvalidPgpArmor, decode(a, message, 3, &work));
     }
 }

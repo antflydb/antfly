@@ -67,22 +67,20 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
 // Use the same bounded walk at admission and when collecting private
 // inputs. An aggregate FILTER sees the input row, never another aggregate.
 const ScalarInputs = struct {
-    // Keep admission and aggregate classification on one allowlist.
-    // Zero denotes a variadic call with at least one argument.
-    fn rowArity(name: []const u8) ?usize {
-        for ([_][]const u8{ "length", "octet_length", "bit_length", "lower", "upper" }) |builtin| {
-            if (std.mem.eql(u8, name, builtin)) return 1;
-        }
-        // Text conversions can disclose protected bytes through either
-        // argument, including a row-dependent choice of encoding.
-        for ([_][]const u8{ "nullif", "digest", "convert_from", "convert_to", "starts_with", "strpos" }) |builtin| {
-            if (std.mem.eql(u8, name, builtin)) return 2;
-        }
-        for ([_][]const u8{ "hmac", "replace", "split_part" }) |builtin| {
-            if (std.mem.eql(u8, name, builtin)) return 3;
-        }
-        for ([_][]const u8{ "coalesce", "greatest", "least" }) |builtin| {
-            if (std.mem.eql(u8, name, builtin)) return 0;
+    // Approve row functions here, but let the SQL binder own their
+    // arity, including optional slice and trim operands.
+    fn rowFunction(name: []const u8) ?local.sql_scalar.Function {
+        if (std.mem.eql(u8, name, "substr")) return .substring;
+        if (std.mem.eql(u8, name, "btrim")) return .trim;
+        if (std.mem.eql(u8, name, "char_length") or std.mem.eql(u8, name, "character_length")) return .length;
+        for ([_]local.sql_scalar.Function{
+            .length,   .octet_length, .bit_length,   .lower,      .upper,
+            .nullif,   .digest,       .convert_from, .convert_to, .starts_with,
+            .strpos,   .hmac,         .replace,      .split_part, .coalesce,
+            .greatest, .least,        .substring,    .left,       .right,
+            .trim,     .ltrim,        .rtrim,        .reverse,    .translate,
+        }) |builtin| {
+            if (std.mem.eql(u8, name, @tagName(builtin))) return builtin;
         }
         return null;
     }
@@ -146,6 +144,8 @@ const ScalarInputs = struct {
                 .@"or",
                 .is_distinct,
                 .is_not_distinct,
+                .like,
+                .ilike,
                 => {
                     try visit(inputs, pair.left, allow_aggregate, depth - 1);
                     try visit(inputs, pair.right, allow_aggregate, depth - 1);
@@ -182,9 +182,9 @@ const ScalarInputs = struct {
             .call => |call| {
                 if (call.operator or call.aggregate != null or call.window != null or
                     call.subquery != null or call.within_group != null) return error.Forbidden;
-                if (rowArity(call.name)) |arity| {
-                    if (call.star or call.distinct or call.filter != null or call.args.len == 0 or
-                        (arity != 0 and call.args.len != arity)) return error.Forbidden;
+                if (rowFunction(call.name)) |function| {
+                    if (call.star or call.distinct or call.filter != null) return error.Forbidden;
+                    local.sql_scalar.validateFunctionArity(function, call.args.len) catch return error.Forbidden;
                     // Bind all operands, even after a non-null COALESCE input.
                     // Aggregates remain top-level for materialization and spill.
                     for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
@@ -215,7 +215,7 @@ fn directHaving(having: ?*const local.sql_ast.Scalar) bool {
 }
 
 fn directAggregate(node: *const local.sql_ast.Scalar) bool {
-    return node.* == .call and ScalarInputs.rowArity(node.call.name) == null and directHaving(node);
+    return node.* == .call and ScalarInputs.rowFunction(node.call.name) == null and directHaving(node);
 }
 
 fn hasAggregate(columns: []const local.sql_ast.Projection) bool {
@@ -1555,5 +1555,49 @@ test "managed text extraction binds protected delimiters and positions" {
     try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
     try std.testing.expect(!directAggregate(&part));
     const malformed: Scalar = .{ .call = .{ .name = "split_part", .args = &.{ &text, &delimiter } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+}
+
+test "managed pattern matching binds both the text and pattern" {
+    const Scalar = local.sql_ast.Scalar;
+    const text: Scalar = .{ .column = "source" };
+    const pattern: Scalar = .{ .column = "pattern" };
+    for ([_]Scalar.Binary{ .like, .ilike }) |op| {
+        const expr: Scalar = .{ .binary = .{ .op = op, .left = &text, .right = &pattern } };
+        var selected: PrivateColumns = .empty;
+        const inputs: ScalarInputs = .{
+            .source = null,
+            .target = .{ .table = "records" },
+            .names = &.{ "source", "unused", "pattern" },
+            .selected = &selected,
+        };
+        try ScalarInputs.visitProjection(inputs, &expr);
+        try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
+    }
+}
+
+test "managed text slices bind optional width and trim inputs before execution" {
+    const Scalar = local.sql_ast.Scalar;
+    const text: Scalar = .{ .literal = .{ .string = "abc" } };
+    const start: Scalar = .{ .column = "start" };
+    const width: Scalar = .{ .column = "width" };
+    const chars: Scalar = .{ .column = "chars" };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "start", "unused", "width", "chars" },
+        .selected = &selected,
+    };
+    const suffix: Scalar = .{ .call = .{ .name = "substring", .args = &.{ &text, &start } } };
+    try ScalarInputs.visitProjection(inputs, &suffix);
+    try std.testing.expectEqual(1, selected.count());
+    try std.testing.expect(selected.isSet(0));
+    const slice: Scalar = .{ .call = .{ .name = "substr", .args = &.{ &text, &start, &width } } };
+    const trimmed: Scalar = .{ .call = .{ .name = "btrim", .args = &.{ &slice, &chars } } };
+    try ScalarInputs.visitProjection(inputs, &trimmed);
+    try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2) and selected.isSet(3));
+    try std.testing.expect(!directAggregate(&trimmed));
+    const malformed: Scalar = .{ .call = .{ .name = "substring", .args = &.{ &text, &start, &width, &chars } } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }

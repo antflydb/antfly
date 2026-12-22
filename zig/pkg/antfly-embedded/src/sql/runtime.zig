@@ -1186,6 +1186,37 @@ pub const Context = struct {
             };
         }
 
+        fn prefixInterval(ctx: Context, input: ast.Value, like: bool) !KeyInterval {
+            var interval = try comparison(ctx, .gte, input);
+            var prefix = (interval.bounds.lower orelse return interval).key;
+            if (like) {
+                // Only the default, case-sensitive binary LIKE has a bytewise
+                // prefix. Leave escapes and invalid patterns to the evaluator
+                // so pruning cannot suppress a malformed-pattern error.
+                if (prefix.len > 1024 or std.mem.indexOfScalar(u8, prefix, '\\') != null or
+                    !std.unicode.utf8ValidateSlice(prefix)) return .{};
+                if (std.mem.indexOfAny(u8, prefix, "%_")) |end| {
+                    if (end == 0) return .{};
+                    prefix = prefix[0..end];
+                    interval.bounds.lower.?.key = prefix;
+                } else {
+                    interval.bounds.upper = interval.bounds.lower;
+                    return interval;
+                }
+            }
+            // Routing compares raw key bytes. Increment the last
+            // non-FF byte, dropping the suffix. Limit scratch even
+            // for oversized parameters. The residual checks all bytes.
+            var end = @min(prefix.len, 1024);
+            while (end > 0 and prefix[end - 1] == 0xff) end -= 1;
+            if (end > 0) {
+                const successor = try ctx.arena.dupe(u8, prefix[0..end]);
+                successor[end - 1] += 1;
+                interval.bounds.upper = .{ .key = successor, .inclusive = false };
+            }
+            return interval;
+        }
+
         fn collectScalar(ctx: Context, expr: *const ast.Scalar, negative: bool) anyerror!KeyInterval {
             switch (expr.*) {
                 .call => |call| {
@@ -1193,19 +1224,7 @@ pub const Context = struct {
                         call.distinct or call.filter != null or call.subquery != null or call.within_group != null or
                         !std.mem.eql(u8, call.name, "starts_with") or call.args.len != 2 or
                         call.args[0].* != .column or !std.mem.eql(u8, call.args[0].column, "_id") or call.args[1].* != .literal) return .{};
-                    var interval = try comparison(ctx, .gte, call.args[1].literal);
-                    const prefix = (interval.bounds.lower orelse return interval).key;
-                    // Routing compares raw key bytes. Increment the last
-                    // non-FF byte, dropping the suffix. Limit scratch even
-                    // for oversized parameters. The residual checks all bytes.
-                    var end = @min(prefix.len, 1024);
-                    while (end > 0 and prefix[end - 1] == 0xff) end -= 1;
-                    if (end > 0) {
-                        const successor = try ctx.arena.dupe(u8, prefix[0..end]);
-                        successor[end - 1] += 1;
-                        interval.bounds.upper = .{ .key = successor, .inclusive = false };
-                    }
-                    return interval;
+                    return prefixInterval(ctx, call.args[1].literal, false);
                 },
                 .unary => |unary| return if (unary.op == .not) collectScalar(ctx, unary.operand, !negative) else .{},
                 .in_list => |list| {
@@ -1224,6 +1243,7 @@ pub const Context = struct {
                     const column = if (reversed) pair.right else pair.left;
                     const literal = if (reversed) pair.left else pair.right;
                     if (column.* != .column or !std.mem.eql(u8, column.column, "_id") or literal.* != .literal) return .{};
+                    if (pair.op == .like and !reversed and !negative) return prefixInterval(ctx, literal.literal, true);
                     const op: ast.Comparison = switch (pair.op) {
                         .eq => .eq,
                         .neq => .neq,
@@ -7641,6 +7661,13 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         try std.testing.expectEqual(@as(usize, 1), matching.output.rows.len);
         try std.testing.expectEqualStrings("2", matching.output.rows[0][0].string);
     }
+    for ([_][]const u8{ "2%", "2_", "2%9" }, 0..) |pattern, index| {
+        var prepared = try compiler.compile(a, "SELECT _id FROM things WHERE _id LIKE $1 LIMIT 1", .{});
+        defer prepared.deinit();
+        var matching = try execute(a, backend, &prepared, &.{.{ .string = pattern }}, .{});
+        defer matching.deinit();
+        try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), matching.output.rows.len);
+    }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
         "SELECT _id FROM things WHERE _id IN ('5', '2', NULL, '5') LIMIT 2",
@@ -7678,6 +7705,9 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE _id = '2' OR id IS NOT NULL",
         "SELECT _id FROM things WHERE NOT (_id > '2' AND id IS NULL)",
         "SELECT _id FROM things WHERE NOT starts_with(_id, '2')",
+        "SELECT _id FROM things WHERE _id LIKE '%'",
+        "SELECT _id FROM things WHERE _id NOT LIKE '2%'",
+        "SELECT _id FROM things WHERE _id ILIKE '_'",
         "SELECT _id FROM things WHERE starts_with(_id, '')",
         "SELECT _id FROM things WHERE _id NOT IN ('2', '5')",
     }) |sql| {

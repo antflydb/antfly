@@ -2045,6 +2045,31 @@ transfers the materialized document to the batch instead of copying it
 again. This bounds the queued payload, excluding the next decoded row,
 index structures, allocator overhead and merge workspaces.
 
+Dense artifact rebuilds charge the larger of the encoded artifact and
+the decoded float vector. For example, a 4,096-dimensional LEANN stub
+reserves at least 16 KiB before inference or dequantization. The
+[rebuild tests](pkg/antfly-embedded/src/storage/db/db.zig) exercise
+the 16 MiB threshold with those stubs and the single-row exception.
+
+A read fork pins the same external payload store as its parent and
+owns its own allocation arena. Closing a repair batch releases its
+resolved vectors while keeping the parent snapshot available for
+the next batch. Dense and sparse field scans use scoped point reads
+for missing inline fields. They release fallback artifacts after
+decoding. The coverage counter also releases each lookup before
+advancing to the next row.
+
+To exercise both fallback paths, combine `--primary-dense --primary-sparse`
+with `--graph --encrypted-source --rows 4097 --value-bytes 2048
+--vector-dimensions 128 --index-searches 48`. Four alternating pairs on
+encrypted APFS compared stripped ReleaseFast SDKs `7ee83da2e3ae` and
+`7e121dc78c42` with the same archive. Median peak RSS through verification
+went from 312.1 to 302.4 MiB, but the candidate's largest trial reached
+336 MiB versus 316 MiB. Median cold reopen RSS was 165.7 and 165.3 MiB.
+Median restore time rose from 10.13 to 12.68 seconds with concurrent
+machine activity. These results verify recovery within the 1 GiB test
+budget. They do not establish a general RSS or throughput improvement.
+
 On encrypted APFS, the [restore benchmark](../scripts/bench/embedded_archive_restore.py)
 used `--encrypted-source --rows 2048 --value-bytes 49152 --primary-dense
 --vector-dimensions 16 --without-text --index-searches 16`. The SDK
@@ -2356,6 +2381,15 @@ of 128 self hits. All eight restores and their isolated readers returned
 127 of 128. The query for row 4000 returned 3633. An independent check
 reproduced the difference at effort 0.5 and returned 4000 at effort 1.0
 on both generations. Approximate rankings can change after index rebuild.
+
+A control restored that same logical fixture into encrypted and plaintext
+Lite files on an encrypted volume. Both returned 3633 at effort 0.5 and
+0.6 and 4000 at effort 0.75 and 1.0 before and after reopen. In one
+instrumented run the source grouped 2,432 then 1,665 vectors into 37
+leaves. Restore used batches of 2,048, 2,048 and one, producing 36 leaves.
+Forcing incremental construction still missed at 0.5. Widening the
+midpoint search to all leaves recovered 4000. These controls left the
+production search settings unchanged.
 
 Set `ANTFLY_RECOVERY_MAX_PEAK_RSS_BYTES` to a positive integer to
 enforce a per-trial peak across recovery and cold verification. The
@@ -8147,11 +8181,23 @@ SQL evaluates the full predicate before applying the result limit.
 A positive `starts_with(_id, prefix)` with a literal or bound parameter
 also narrows the scan. The upper bound uses the byte successor of at
 most 1,024 prefix bytes. Empty or negated prefixes impose no bounds.
+For a positive `_id LIKE $1`, the planner uses the bytes before the
+first `%` or `_` as a prefix. Patterns without wildcards give a closed
+interval. The original pattern still runs before LIMIT. Leading wildcards,
+negation, case folding, escapes and patterns over 1,024 bytes disable
+this optimization.
 
 Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
-`starts_with`, `strpos`, `replace` and `split_part`. All operands require
-the corresponding grants, including a protected encoding, delimiter
-or field position inside a conditional.
+`starts_with`, `strpos`, `replace`, `split_part`, `LIKE`, `ILIKE`,
+`substring` / `substr`, `left`, `right`, `trim` / `btrim`, `ltrim`, `rtrim`,
+`reverse`, `translate`, `char_length` and `character_length`. All operands
+require the corresponding grants, including a protected pattern,
+encoding, delimiter or slice bound inside a conditional.
+
+Stripped Debug CLI `d36683b6f5d0` passed the six-process managed range
+test with prepared LIKE and ILIKE patterns across a shard split and
+protected slice bounds from both sides of a join. The test revokes
+each input grant separately and retries the prepared statements.
 
 The local six-process [managed range test](e2e/antfly/test_managed_enrollment.py)
 passed with stripped Debug CLI `b78491442db3`. It exercised prepared
@@ -10110,6 +10156,11 @@ and new packet headers and symmetric messages, and prepared and lateral
 queries against `pgp_armor_headers(text)`. Header extraction preserves
 duplicate names and their order. It reads metadata even if the payload
 checksum is invalid. Use `dearmor` for checksum validation.
+Both readers accept PostgreSQL's compact and empty armor labels.
+Control bytes below ASCII space and internal dashes in a label invalidate
+the boundary. Stripped Debug CLI `d36683b6f5d0` passed the
+[pgwire comparison](e2e/antfly/test_pgcrypto.py) against PostgreSQL
+18.7 for these cases.
 The stripped Debug CLI `76acb4249e4e` matched PostgreSQL 18.7 over pgwire
 when decoding folded mail headers and whitespace around the checksum.
 `pgp_armor_headers` still rejects folded headers. Antfly rejects duplicate
@@ -10680,7 +10731,14 @@ requires an existing enrollment and retained copies open read-only.
 Raft snapshot rotation parses the canonical WAL owner. QuePaxa binds
 the incarnation, application, group, epoch and node under separate WAL,
 history and metadata prefixes. Checkpoint transfer requires a nonzero
-16-byte deployment scope. Each protocol still controls replay and voting.
+16-byte deployment scope. A shared plan validates the snapshot keyring
+and scope together before local key configuration. Retained QuePaxa
+history uses the same transfer settings as live apply. A QuePaxa donor
+can be configured for transfer alone during enrollment. Raft data apply
+requires primary and apply keyrings. Each protocol still controls replay
+and voting. Stripped Debug CLI `d36683b6f5d0` passed the local
+[encrypted graph cold restarts](e2e/antfly/test_backup_restore.py)
+with both Raft and QuePaxa on disposable encrypted APFS volumes.
 
 #### Rotating ordinary Raft snapshot wrapping keys
 
