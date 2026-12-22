@@ -5143,6 +5143,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "hbc standalone cache yields to foreground aggregate admission",
         "hbc resource reclaimer never waits for an active cache owner",
         "hbc idle trim skips borrowed entries while releasing cold neighbors",
+        "posting patch cache",
         "hbc retains a bounded pool of concurrent search scratch",
         "resource pressure reclaims retained flat search scratch",
         "failed search scratch reservation keeps partially grown buffers accounted",

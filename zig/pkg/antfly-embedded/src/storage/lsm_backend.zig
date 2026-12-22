@@ -7639,6 +7639,11 @@ pub const Backend = struct {
 
     fn reclaimLocalBlockCache(raw: *anyopaque, target: u64, comptime idle: bool) u64 {
         const self: *Backend = @ptrCast(@alignCast(raw));
+        // Idle work can defer the final free and reservation release until
+        // readers can enter again. Close drains this callback before teardown.
+        var retired: [if (idle) max_local_cached_run_blocks else 0]CachedRunBlock = undefined;
+        var count: usize = 0;
+        defer for (retired[0..count]) |*entry| entry.deinit(self.allocator);
         // Resource reclamation may originate under a caller's subsystem lock.
         // Never wait for the backend, and never perform storage I/O here.
         if (self.closing.load(.acquire) or !self.mu.tryLock()) return 0;
@@ -7646,7 +7651,12 @@ pub const Backend = struct {
         if (self.closing.load(.acquire)) return 0;
         var released: u64 = 0;
         while (released < target and self.run_block_cache.items.len != 0) {
-            released +|= self.evictOldestEligibleBlock(idle) orelse break;
+            if (idle) {
+                const victim = self.takeOldestLocalBlock(true) orelse break;
+                retired[count] = victim;
+                count += 1;
+                if (victim.payload.reservation) |credit| released +|= credit.reservedBytes();
+            } else released +|= self.evictOldestLocalBlock();
         }
         return released;
     }
@@ -9359,23 +9369,24 @@ pub const Backend = struct {
     }
 
     fn evictOldestLocalBlock(self: *Backend) u64 {
-        return self.evictOldestEligibleBlock(false).?;
-    }
-
-    fn evictOldestEligibleBlock(self: *Backend, comptime idle: bool) ?u64 {
-        var victim_index: ?usize = null;
-        for (self.run_block_cache.items, 0..) |cached, i| {
-            if (idle and cached.payload.refs.load(.acquire) != 1) continue;
-            if (victim_index == null or cached.last_access < self.run_block_cache.items[victim_index.?].last_access) victim_index = i;
-        }
-        var victim = self.run_block_cache.orderedRemove(victim_index orelse return null);
-        self.run_block_cache_bytes -= victim.payload.bytes.len;
+        var victim = self.takeOldestLocalBlock(false).?;
         const released = if (victim.payload.refs.load(.acquire) == 1)
             (if (victim.payload.reservation) |credit| credit.reservedBytes() else 0)
         else
             0;
         victim.deinit(self.allocator);
         return released;
+    }
+
+    fn takeOldestLocalBlock(self: *Backend, comptime idle: bool) ?CachedRunBlock {
+        var victim_index: ?usize = null;
+        for (self.run_block_cache.items, 0..) |cached, i| {
+            if (idle and cached.payload.refs.load(.acquire) != 1) continue;
+            if (victim_index == null or cached.last_access < self.run_block_cache.items[victim_index.?].last_access) victim_index = i;
+        }
+        const victim = self.run_block_cache.orderedRemove(victim_index orelse return null);
+        self.run_block_cache_bytes -= victim.payload.bytes.len;
+        return victim;
     }
 
     fn evictCachedRunTableForRun(self: *Backend, path: []const u8, run_id: u64) void {
@@ -27337,7 +27348,8 @@ test "lsm local hot compressed point reads promote and repeated batches deduplic
 }
 
 test "lsm local byte budget evicts cache ownership but charges pinned payload until final release" {
-    const a = std.testing.allocator;
+    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = std.testing.allocator };
+    const a = probe.allocator();
     var manager = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
     manager.post_ingest_reclaim = true;
     defer manager.deinit(a);
@@ -27357,6 +27369,13 @@ test "lsm local byte budget evicts cache ownership but charges pinned payload un
     manager.foreground_write_quiet_until_ns.store(1, .release);
     try std.testing.expectEqual(0, manager.trimAfterIngest());
     try std.testing.expectEqual(1, backend.run_block_cache.items.len);
+    _ = try backend.putCachedRunBlock("/spare", 3, 0, 8, try a.dupe(u8, "neighbor"));
+    probe.mutex = &backend.mu;
+    try std.testing.expectEqual(8 + @sizeOf(SharedBytes), Backend.trimIdleLocalBlocks(&backend, 1));
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(charge, manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    try std.testing.expectEqual(1, backend.run_block_cache.items.len);
+    try std.testing.expectEqual(pinned, backend.run_block_cache.items[0].payload);
     const second = try a.alloc(u8, 40);
     @memset(second, 'b');
     _ = try backend.putCachedRunBlock("/second", 2, 0, 40, second);
