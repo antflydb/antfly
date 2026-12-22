@@ -1628,6 +1628,77 @@ the activations to F16, and the greedy ids change on the 2,990-token
 prompt (to the ids `--mode eager` and llama.cpp give) and on a 340-token
 one (to ids neither gives).
 
+The pair keeps its F32 activations and its bits in
+`q4_0_f32_ordered_pair_4x32` (`lib/tile`, `q4_0_ordered_pair.zig`). Fast
+math compiles the one-row scalar loop as two fused chains per 32-value
+block, nibble bytes 0..7 and 8..15, each `sum = fma(nibble, x, sum)` for
+the low then the high nibble of a byte, joined as
+`acc = fma(sum, scale, acc)`. The new kernel writes that out with explicit
+`fma`, is built from the precise library, and gives a SIMD group 32
+outputs of four rows: lane L loads input column L once per block and the
+group replays the columns in index order with `simd_shuffle`. Its outputs
+equal the scalar kernel's byte for byte at 896, 341, 302, 166, 13 and 9
+rows, and a host loop of `@mulAdd` reproduces both (the unit test "Q4_0
+prefill pair keeps its two-chain block order bit for bit"). 896 rows of
+2816 into two 2048-wide outputs take 4.14 ms against 13.27 (5.0 TFLOPS
+against 1.56); the F16-activation matrix pair takes 1.7.
+`ANTFLY_METAL_DISABLE_Q4_ORDERED_PAIR=1` keeps the scalar kernel. The
+identity with the scalar kernel rests on how today's compiler builds that
+loop under fast math; the ordered kernel's own result is fixed by its
+source.
+
+On A4B (ReleaseFast, a second M4 Max, three alternating pairs, the same
+ids on the 2,990-, 340- and 18-token prompts and on E2B):
+
+| Prompt | Scalar pair | Ordered pair | llama.cpp |
+| --- | --- | --- | --- |
+| 2,990 tokens, prefill GPU | 3,283–3,287 ms | 2,523–2,543 ms | |
+| 2,990 tokens, one-shot wall | 3,625–3,628 ms | 2,859–3,037 ms | 2,415 ms (`llama-bench` pp2990) |
+| 340 tokens, prefill GPU | 440–444 ms | 351–355 ms | |
+
+llama.cpp on this machine runs every one of these products, K/V included,
+through its SIMD-group matrix kernel with both operands staged as F16 (its
+tensor-API kernels are off before M5), which is the arithmetic of
+`antfly_q4_0_linear_mm_sg_aligned` and of the pair that was not adopted.
+The F32 K/V pair is what is left of the GPU-time difference: 299 ms in 72
+calls where the F16 matrix pair takes about 120.
+
+The 570 ms the encoder table did not attribute was not GPU work. An
+encoder that never reaches the GPU leaves its sample slots holding an
+earlier frame's timestamps; the frame's span then starts early and every
+interval of that frame is scaled down (one of three 750 ms prefill frames
+reported 370 ms of kernels). A frame now begins at its first sampled
+encoder, and `ANTFLY_METAL_TRACE_ENCODER_TIMING_GAPS=1` adds a
+`<gap before KERNEL>` row per kernel. With both, the three prefill frames
+are fully attributed (2,577 ms traced): `antfly_q4_0_linear_mm_sg_aligned`
+658, routed expert projections 609, grouped 301, ordered pair 299,
+split-head-dim attention 290, aligned tail 76, packed RMS 75, gaps 60.
+
+Through both servers' chat endpoints, warm, one output token (medians of
+five; decode over 128 tokens):
+
+| Prompt tokens | Antfly | `llama-server` |
+| --- | --- | --- |
+| 19 | 98 ms | 67 ms |
+| 57 | 174 ms | 122 ms |
+| 195 | 281 ms | 215 ms |
+| 809 | 811 ms | 873 ms (702–927) |
+| 2,999 | 3,151 ms | 2,594 ms (2,505–2,744) |
+| decode | 102.3–102.7 tok/s | 97.8–106.1 tok/s |
+
+The served 2,999-token prefill spends 2,564–2,570 ms on the GPU in a wall
+time of 3,187–3,288: 620–720 ms of it the GPU is not busy, across 258
+command buffers (173 and 336 ms for the one-shot run). That, not a kernel,
+is the largest part of the long-prompt difference and is not yet located.
+
+One decode step is GPU-bound at 11.3 ms (CLI, short prompt, 88.7 tok/s
+against `llama-bench` tg128 at 105.4). By kernel, with an encoder each:
+the fused expert gate/up with its activation 3.1 ms (30 calls), 140
+`antfly_q4_0_row_gemv_rows4` projections 3.0, gaps before those
+projections 1.65 (12 us each, where every other kernel's gap is under
+1 us), `antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2` 1.1, decode
+attention 0.55, the Q/K/V head 0.47, the rest 1.5.
+
 On CUDA, Qwen3 GGUF decode cost 12 ms a token in every mode (planned,
 legacy replay, eager), and the time was on the device: with a stream
 synchronize after every launch, 7 ms of it sat in the 70 one-row Q4_K
