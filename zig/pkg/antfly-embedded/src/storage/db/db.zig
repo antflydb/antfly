@@ -24381,7 +24381,7 @@ pub const DB = struct {
         var build_floor_sequence: u64 = if (resume_building)
             persisted_build_floor_sequence
         else if (resume_candidate)
-            try apply_state.loadAppliedSequence(alloc, self.core.store, cfg.name)
+            persisted_candidate_sequence
         else
             0;
         var expected_snapshot_coverage: ?u64 = null;
@@ -24421,8 +24421,8 @@ pub const DB = struct {
                     if (cut < build_floor_sequence) return error.RepairSourceChanged;
                     if (cut > build_floor_sequence) {
                         const index_ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = cfg.kind };
-                        try self.saveShadowReplacementAppliedSequence(alloc, &shadow_manager, index_ref, build_floor_sequence);
-                        const advanced = try self.catchUpShadowReplacement(alloc, &shadow_manager, index_ref, cut, effective_options, null, 0, .partial_build);
+                        try checkpointShadowReplacement(&shadow_manager, index_ref, build_floor_sequence);
+                        const advanced = try self.catchUpShadowReplacement(alloc, &shadow_manager, index_ref, build_floor_sequence, cut, effective_options, null, 0, .partial_build);
                         build_floor_sequence = advanced.applied_sequence;
                         build_cut_moved = true;
                         if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
@@ -24603,7 +24603,7 @@ pub const DB = struct {
         }
         if (completed_snapshot_build) {
             try checkArtifactRepairCancelled(options);
-            try self.saveShadowReplacementAppliedSequence(alloc, &shadow_manager, index_ref, build_floor_sequence);
+            try checkpointShadowReplacement(&shadow_manager, index_ref, build_floor_sequence);
             if (options.capacity_check) |check| {
                 try check.current(try repairCandidateStorageBytes(alloc, cfg, &shadow_manager, shadow_base));
             }
@@ -24633,6 +24633,7 @@ pub const DB = struct {
             alloc,
             &shadow_manager,
             index_ref,
+            build_floor_sequence,
             initial_catch_up_target,
             options,
             null,
@@ -24724,6 +24725,7 @@ pub const DB = struct {
                 alloc,
                 &shadow_manager,
                 index_ref,
+                converged_sequence,
                 convergence_target,
                 options,
                 null,
@@ -24913,6 +24915,7 @@ pub const DB = struct {
             alloc,
             &shadow_manager,
             index_ref,
+            converged_sequence,
             final_target,
             options,
             activation_replay_deadline_ns,
@@ -25156,12 +25159,13 @@ pub const DB = struct {
         alloc: Allocator,
         shadow_manager: *index_manager_mod.IndexManager,
         index_ref: index_manager_mod.ManagedIndexRef,
+        candidate_sequence: u64,
         target_sequence: u64,
         options: types.ArtifactRepairRunOptions,
         deadline_ns: ?u64,
         observed_ns_per_sequence: u64,
     ) !ShadowCatchUpResult {
-        return self.catchUpShadowReplacement(alloc, shadow_manager, index_ref, target_sequence, options, deadline_ns, observed_ns_per_sequence, .complete);
+        return self.catchUpShadowReplacement(alloc, shadow_manager, index_ref, candidate_sequence, target_sequence, options, deadline_ns, observed_ns_per_sequence, .complete);
     }
 
     /// `.partial_build` replays a candidate whose snapshot scan has not
@@ -25173,13 +25177,16 @@ pub const DB = struct {
         alloc: Allocator,
         shadow_manager: *index_manager_mod.IndexManager,
         index_ref: index_manager_mod.ManagedIndexRef,
+        candidate_sequence: u64,
         target_sequence: u64,
         options: types.ArtifactRepairRunOptions,
         deadline_ns: ?u64,
         observed_ns_per_sequence: u64,
         candidate: enum { complete, partial_build },
     ) !ShadowCatchUpResult {
-        if (target_sequence == 0) return .{ .applied_sequence = 0 };
+        if (candidate_sequence > target_sequence) return error.RepairSourceChanged;
+        // Even an empty tail must observe a pause or cancellation before
+        // the candidate can leave the catching-up phase.
         // Cooperative yielding is only valid before activation fencing. Final
         // replay has its own hard deadline and must either reach that target or
         // abort activation while the write/search barriers remain held.
@@ -25189,7 +25196,10 @@ pub const DB = struct {
         batch_ctx.async_context = null;
         batch_ctx.dense_bulk_session_scope = .external;
 
-        var applied = try apply_state.loadAppliedSequence(alloc, self.core.store, index_ref.name);
+        // The live worker and the candidate share a logical index name.
+        // Only the candidate's own snapshot or checkpoint proves which
+        // records reached its private files, including after a yield.
+        var applied = candidate_sequence;
         while (applied < target_sequence) {
             try checkArtifactRepairCancelled(options);
             // Replay defers ordinary compaction too. Bound the private
@@ -25278,7 +25288,7 @@ pub const DB = struct {
                 break :blk applied;
             };
             if (advanced <= applied) return .{ .applied_sequence = applied };
-            try self.saveShadowReplacementAppliedSequence(alloc, shadow_manager, index_ref, advanced);
+            try checkpointShadowReplacement(shadow_manager, index_ref, advanced);
             applied = advanced;
             if (cooperative and applied < target_sequence and options.yield_check.?.requested()) {
                 return .{ .applied_sequence = applied, .yielded = true };
@@ -25328,14 +25338,11 @@ pub const DB = struct {
         return estimated_pause_ns <= max_pause_ns;
     }
 
-    fn saveShadowReplacementAppliedSequence(
-        self: *DB,
-        alloc: Allocator,
+    fn checkpointShadowReplacement(
         shadow_manager: *index_manager_mod.IndexManager,
         index_ref: index_manager_mod.ManagedIndexRef,
         sequence: u64,
     ) !void {
-        _ = alloc;
         try shadow_manager.checkpointLsmWalForManagedIndex(index_ref);
         const update = apply_state.AppliedSequenceUpdate{
             .index_name = index_ref.name,
@@ -25345,7 +25352,8 @@ pub const DB = struct {
         const updates = [_]apply_state.AppliedSequenceUpdate{update};
         try savePhysicalProjectionMetadataForAppliedSequenceUpdates(shadow_manager, &updates);
         try checkpointManagedProjectionEffectsForAppliedSequenceUpdates(shadow_manager, &updates);
-        try apply_state.saveAppliedSequenceUpdate(self.core.store, update);
+        // The repair intent records candidate progress after this flush.
+        // Publish the name-scoped checkpoint only at fenced activation.
     }
 
     fn finalizeShadowNativePostingGeneration(
@@ -73451,7 +73459,9 @@ fn canAdvanceDerivedReplayTargetContext(
         .promotion_runtime = ctx.promotion_runtime,
     };
     defer async_ctx.deinit(ctx.alloc);
-    return try canAdvanceDerivedToTargetAfterReplayAsync(&async_ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
+    // A private replay context has no authority to borrow the serving
+    // generation's fast path through its name-scoped applied checkpoint.
+    return canAdvanceFromReplayCoverage(&async_ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
 }
 
 fn applyDerivedBatchToIndexReplayContext(
@@ -78423,6 +78433,10 @@ fn canAdvanceDerivedToTargetAfterReplayAsync(ctx_ptr: *anyopaque, index_ref: ind
         return true;
     }
 
+    return canAdvanceFromReplayCoverage(ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
+}
+
+fn canAdvanceFromReplayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) !bool {
     // A visited metadata-only window is not an applied native generation.
     // Skip only its applicability rescan; all completeness/cardinality checks
     // below still run against the real persisted checkpoint and source state.
@@ -131680,6 +131694,9 @@ test "db repair activation budget yields without failure backoff and resumes its
     const contended = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 1 });
     try std.testing.expect(contended.busy and !contended.checkpoint_advanced);
     try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = .write });
+    // A live checkpoint can advance during the activation pause. It
+    // cannot certify delivery of doc:b into the private candidate.
+    try db.core.saveAppliedSequence("full_text_index_v0", db.core.nextDerivedSequence());
     const caught_up = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 1 });
     try std.testing.expect(caught_up.busy and caught_up.checkpoint_advanced);
     const resumed = try db.advanceIndexRepairIntent(alloc, repair_id, .{ .max_activation_pause_ms = 5_000 });
@@ -131690,6 +131707,10 @@ test "db repair activation budget yields without failure backoff and resumes its
     defer result.deinit();
     try std.testing.expectEqual(@as(u32, 1), result.total_hits);
     try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
+    var late = try db.search(alloc, .{ .index_name = "full_text_index_v0", .query = .{ .match = .{ .field = "_all", .text = "beta" } }, .limit = 1 });
+    defer late.deinit();
+    try std.testing.expectEqual(@as(u32, 1), late.total_hits);
+    try std.testing.expectEqualStrings("doc:b", late.hits[0].id);
 }
 
 test "db repair activation admission is time and sequence bounded" {
@@ -136037,7 +136058,8 @@ test "db cooperative text repair pauses replay at a durable window when merges c
     test_index_repair_catch_up_max_records_per_window = 1;
     defer test_index_repair_catch_up_max_records_per_window = null;
     const ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = .full_text };
-    try db.saveShadowReplacementAppliedSequence(alloc, &shadow, ref, db.core.nextDerivedSequence());
+    const floor = db.core.nextDerivedSequence();
+    try DB.checkpointShadowReplacement(&shadow, ref, floor);
     for (0..16) |i| {
         var buf: [16]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "row{d}", .{i});
@@ -136051,19 +136073,23 @@ test "db cooperative text repair pauses replay at a durable window when merges c
             return false;
         }
     }.requested };
-    const paused = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    const paused = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, floor, target, options, null, 0);
     try std.testing.expect(paused.yielded and paused.applied_sequence < target);
+    try std.testing.expectEqual(floor, try db.core.loadAppliedSequence(alloc, cfg.name));
     try std.testing.expect(shadow.test_repair_max_attempt >= 2);
     const count = shadow.textActiveSegmentCountSnapshot(cfg.name);
     // Each window creates one segment. Keep a tier while replaying even
     // though handoff will require a smaller publication.
     try std.testing.expectEqual(index_manager_mod.default_text_merge_max_segments_per_tier + 1, count);
-    const blocked = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    const blocked = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, paused.applied_sequence, target, options, null, 0);
     try std.testing.expect(blocked.yielded);
     try std.testing.expectEqual(paused.applied_sequence, blocked.applied_sequence);
     try std.testing.expectEqual(count, shadow.textActiveSegmentCountSnapshot(cfg.name));
+    // The active worker can finish while this candidate is paused. Its
+    // checkpoint belongs to a different physical generation of the same name.
+    try db.core.saveAppliedSequence(cfg.name, target);
     shadow.test_repair_max_inputs = 2;
-    const resumed = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    const resumed = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, blocked.applied_sequence, target, options, null, 0);
     try std.testing.expectEqual(target, resumed.applied_sequence);
     try std.testing.expect(try shadow.drainTextRepairSegments(cfg.name, options, .handoff) == .ready);
     try std.testing.expect(shadow.textActiveSegmentCountSnapshot(cfg.name) <= shadow.text_repair_segment_limit);
