@@ -7110,6 +7110,17 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_padding():
+            return reads.execute(
+                "SELECT lpad(initcap('row'), CASE WHEN r.notes = %s THEN 5 ELSE 4 END, "
+                "CASE WHEN l.notes = %s THEN '-' ELSE '/' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_numeric_label():
             # Only the separator and the divisor depend on private inputs.
             return reads.execute(
@@ -7564,6 +7575,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ("ab", "ba"),
                 ("ab", "ba"),
             ]
+            assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
             assert protected_numeric_label() == [("rows-3",), ("rows/1",), ("rows/1",)]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
@@ -7778,6 +7790,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text,
             protected_text_part,
             protected_text_slice,
+            protected_padding,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,
@@ -7896,6 +7909,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text,
             protected_text_part,
             protected_text_slice,
+            protected_padding,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,
@@ -8001,14 +8015,15 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 == expected
             )
 
-        prefix_query = (
-            "SELECT _id, visits, notes FROM range_records "
-            "WHERE starts_with(_id, %s) ORDER BY _id"
-        )
-        for prefix in ("0-", split_key, "z-", "missing", ""):
-            assert reads.execute(prefix_query, (prefix,), prepare=True).fetchall() == [
-                row for row in rows if row[0].startswith(prefix)
-            ]
+        for predicate in ("starts_with(_id, %s)", "strpos(_id, %s) = 1"):
+            prefix_query = (
+                "SELECT _id, visits, notes FROM range_records "
+                f"WHERE {predicate} ORDER BY _id"
+            )
+            for prefix in ("0-", split_key, "z-", "missing", ""):
+                assert reads.execute(
+                    prefix_query, (prefix,), prepare=True
+                ).fetchall() == [row for row in rows if row[0].startswith(prefix)]
 
         for operator, pattern, expected in (
             ("LIKE", "0-lower", rows[:1]),
@@ -8604,6 +8619,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text,
             protected_text_part,
             protected_text_slice,
+            protected_padding,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,

@@ -1217,15 +1217,26 @@ pub const Context = struct {
             return interval;
         }
 
+        fn prefixCall(ctx: Context, expr: *const ast.Scalar, comptime position: bool) !KeyInterval {
+            const call = expr.call;
+            if (call.operator or call.aggregate != null or call.window != null or call.star or
+                call.distinct or call.filter != null or call.subquery != null or call.within_group != null or
+                !std.mem.eql(u8, call.name, if (position) "strpos" else "starts_with") or call.args.len != 2 or
+                call.args[0].* != .column or !std.mem.eql(u8, call.args[0].column, "_id") or call.args[1].* != .literal) return .{};
+            const interval = try prefixInterval(ctx, call.args[1].literal, false);
+            // strpos validates the needle even on a miss. Keep malformed
+            // text in the residual so pruning cannot hide an input error.
+            if (position) {
+                if (interval.bounds.lower) |lo| {
+                    if (lo.key.len > 1024 or !std.unicode.utf8ValidateSlice(lo.key)) return .{};
+                }
+            }
+            return interval;
+        }
+
         fn collectScalar(ctx: Context, expr: *const ast.Scalar, negative: bool) anyerror!KeyInterval {
             switch (expr.*) {
-                .call => |call| {
-                    if (negative or call.operator or call.aggregate != null or call.window != null or call.star or
-                        call.distinct or call.filter != null or call.subquery != null or call.within_group != null or
-                        !std.mem.eql(u8, call.name, "starts_with") or call.args.len != 2 or
-                        call.args[0].* != .column or !std.mem.eql(u8, call.args[0].column, "_id") or call.args[1].* != .literal) return .{};
-                    return prefixInterval(ctx, call.args[1].literal, false);
-                },
+                .call => return if (negative) .{} else prefixCall(ctx, expr, false),
                 .unary => |unary| return if (unary.op == .not) collectScalar(ctx, unary.operand, !negative) else .{},
                 .in_list => |list| {
                     if (list.negated != negative or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return .{};
@@ -1242,6 +1253,11 @@ pub const Context = struct {
                     const reversed = pair.left.* == .literal;
                     const column = if (reversed) pair.right else pair.left;
                     const literal = if (reversed) pair.left else pair.right;
+                    // One-based position 1 requires a prefix. Other positions
+                    // and the zero miss sentinel imply no routing restriction.
+                    if (column.* == .call and literal.* == .literal and literal.literal == .integer and
+                        literal.literal.integer == 1 and (if (negative) pair.op == .neq else pair.op == .eq))
+                        return prefixCall(ctx, column, true);
                     if (column.* != .column or !std.mem.eql(u8, column.column, "_id") or literal.* != .literal) return .{};
                     if (pair.op == .like and !reversed and !negative) return prefixInterval(ctx, literal.literal, true);
                     const op: ast.Comparison = switch (pair.op) {
@@ -7667,8 +7683,13 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         try std.testing.expectEqualStrings("4", matching.output.rows[1][0].string);
     }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
-    {
-        var prepared = try compiler.compile(a, "SELECT _id FROM things WHERE starts_with(_id, $1) LIMIT 1", .{});
+    for ([_][]const u8{
+        "SELECT _id FROM things WHERE starts_with(_id, $1) LIMIT 1",
+        "SELECT _id FROM things WHERE strpos(_id, $1) = 1 LIMIT 1",
+        "SELECT _id FROM things WHERE 1 = strpos(_id, $1) LIMIT 1",
+        "SELECT _id FROM things WHERE NOT (strpos(_id, $1) <> 1) LIMIT 1",
+    }) |sql| {
+        var prepared = try compiler.compile(a, sql, .{});
         defer prepared.deinit();
         var matching = try execute(a, backend, &prepared, &.{.{ .string = "2" }}, .{});
         defer matching.deinit();
@@ -7736,6 +7757,9 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE _id = '2' OR id IS NOT NULL",
         "SELECT _id FROM things WHERE NOT (_id > '2' AND id IS NULL)",
         "SELECT _id FROM things WHERE NOT starts_with(_id, '2')",
+        "SELECT _id FROM things WHERE strpos(_id, '2') = 0",
+        "SELECT _id FROM things WHERE strpos(_id, '2') <> 1",
+        "SELECT _id FROM things WHERE strpos(_id, '') = 1",
         "SELECT _id FROM things WHERE _id LIKE '%'",
         "SELECT _id FROM things WHERE _id NOT LIKE '2%'",
         "SELECT _id FROM things WHERE _id ILIKE '_'",

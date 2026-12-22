@@ -81,7 +81,7 @@ const ScalarInputs = struct {
             .trim,      .ltrim,        .rtrim,        .reverse,    .translate,
             .abs,       .ceil,         .floor,        .round,      .trunc,
             .sign,      .sqrt,         .power,        .mod,        .concat,
-            .concat_ws,
+            .concat_ws, .lpad,         .rpad,         .initcap,    .ascii,
         }) |builtin| {
             if (std.mem.eql(u8, name, @tagName(builtin))) return builtin;
         }
@@ -1629,5 +1629,25 @@ test "managed numeric and variadic expressions bind hidden arguments and reject 
     const nested: Scalar = .{ .call = .{ .name = "round", .args = &.{ &aggregate, &divisor } } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
     const malformed: Scalar = .{ .call = .{ .name = "concat_ws", .args = &.{&separator} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+}
+
+test "managed text padding binds private width and fill inputs" {
+    const Scalar = local.sql_ast.Scalar;
+    const label: Scalar = .{ .literal = .{ .string = "row" } };
+    const width: Scalar = .{ .column = "width" };
+    const fill: Scalar = .{ .column = "fill" };
+    const capitalized: Scalar = .{ .call = .{ .name = "initcap", .args = &.{&fill} } };
+    const padded: Scalar = .{ .call = .{ .name = "lpad", .args = &.{ &label, &width, &capitalized } } };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "width", "unused", "fill" },
+        .selected = &selected,
+    };
+    try ScalarInputs.visitProjection(inputs, &padded);
+    try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
+    const malformed: Scalar = .{ .call = .{ .name = "rpad", .args = &.{&label} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }
