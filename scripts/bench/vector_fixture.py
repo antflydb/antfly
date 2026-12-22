@@ -41,7 +41,7 @@ def vector_request(name, dimensions, *, exact=False):
     return request
 
 
-def vector_indexes(dimensions, *, primary_dense=False):
+def vector_indexes(dimensions, *, primary_dense=False, primary_sparse=False):
     return {
         "profiles": (
             "dense_vector",
@@ -52,13 +52,20 @@ def vector_indexes(dimensions, *, primary_dense=False):
                 "external": not primary_dense,
             },
         ),
-        "terms": ("sparse_vector", {"field": "sparse_embedding", "external": True}),
+        "terms": (
+            "sparse_vector",
+            {"field": "sparse_embedding", "external": not primary_sparse},
+        ),
     }
 
 
-def verify_vectors(table, rows, dimensions, *, primary_dense=False):
+def verify_vectors(
+    table, rows, dimensions, *, primary_dense=False, primary_sparse=False
+):
     indexes = table.status()["stats"]["indexes"]
-    expected = vector_indexes(dimensions, primary_dense=primary_dense)
+    expected = vector_indexes(
+        dimensions, primary_dense=primary_dense, primary_sparse=primary_sparse
+    )
     for name, (kind, _) in expected.items():
         matches = [index for index in indexes if index["name"] == name]
         if (

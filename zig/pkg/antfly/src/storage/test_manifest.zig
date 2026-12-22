@@ -317,6 +317,8 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_state;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_types;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_worker;
+    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
     _ = @import("antfly_local_sources").storage_db_enrichment_media_pass;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retries;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
@@ -588,6 +590,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_rowsource_logical;
     _ = @import("antfly_local_sources").storage_rowsource_external;
     _ = @import("antfly_local_sources").storage_rowsource_local;
+    _ = @import("replica_protection.zig");
     _ = @import("rowsource/mod.zig");
     _ = @import("antfly_local_sources").storage_rowsource_types;
     _ = @import("antfly_local_sources").storage_schema;

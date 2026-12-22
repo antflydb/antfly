@@ -433,6 +433,26 @@ def test_dense_document_field_uses_same_probes_as_external_vectors():
         assert "profiles" not in row["_embeddings"]
 
 
+@pytest.mark.parametrize("direct_dense", [False, True])
+def test_primary_sparse_fixture_preserves_probe_identity(direct_dense):
+    from embedded_archive_restore import indexed_rows, vector_indexes, vector_request
+
+    options = dict(primary_dense=direct_dense, primary_sparse=True)
+    assert vector_indexes(16, **options)["terms"][1] == {
+        "field": "sparse_embedding",
+        "external": False,
+    }
+    for key, row in indexed_rows(9, 32, 16, **options):
+        assert (
+            row["sparse_embedding"]
+            == vector_request("terms", 16)(int(key))["embeddings"]["terms"]
+        )
+        if direct_dense:
+            assert "_embeddings" not in row
+        else:
+            assert set(row["_embeddings"]) == {"profiles"}
+
+
 def test_vector_restore_probes_match_the_seed_and_do_not_change_source_fields():
     from embedded_archive_restore import indexed_rows, vector_request
     from lite_backup_encryption import measure_search_pass

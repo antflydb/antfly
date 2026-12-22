@@ -10202,6 +10202,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.restore_owner.",
             "storage.restore_decoder_cache.",
             "storage.relational_index.",
+            "storage.replica_protection.",
             "storage.rowsource.",
             "storage.schema.",
             "storage.schema_spool.",

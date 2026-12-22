@@ -80852,6 +80852,13 @@ fn rebuildDenseIndexFromPrimaryVectorsContext(
     return result.rebuilt;
 }
 
+// Elided LEANN stubs and quantized artifacts can expand into one full
+// f32 vector per pending write during a single apply. Preserve the larger
+// encoded charge for ordinary vectors and include decoded size for stubs.
+fn denseRebuildPayloadBytes(encoded: usize, dims: u32) usize {
+    return @max(encoded, @as(usize, dims) *| @sizeOf(f32));
+}
+
 // Row limits alone can retain thousands of large documents or vectors.
 // Keep the existing row and cancellation boundaries, but flush before the
 // next payload crosses the catch-up byte limit. A single oversized row
@@ -80874,6 +80881,18 @@ test "vector rebuild payload flushes before overflow and isolates oversized rows
     };
     var probe = Probe{};
     const limit: usize = derived_worker.catch_up_max_chunk_bytes_default;
+    const alloc = std.testing.allocator;
+    const full = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 99, &.{ 1, 2 });
+    defer alloc.free(full);
+    try std.testing.expectEqual(full.len, denseRebuildPayloadBytes(full.len, 2));
+    const stub = try enrichment_artifact_codec.encodeElidedDenseEmbeddingAlloc(alloc, try enrichment_artifact_codec.decodeHeader(full), 4096, 123);
+    defer alloc.free(stub);
+    const charge = denseRebuildPayloadBytes(stub.len, try enrichment_artifact_codec.decodeDenseEmbeddingDims(stub));
+    try std.testing.expectEqual(@as(usize, 16384), charge);
+    for (0..limit / charge + 1) |_| try reserveVectorRebuildPayload(&probe, charge);
+    try std.testing.expectEqual(@as(usize, 1), probe.flushes);
+    try std.testing.expectEqual(charge, probe.pending_bytes);
+    probe = .{};
     try reserveVectorRebuildPayload(&probe, limit - 1);
     try reserveVectorRebuildPayload(&probe, 1);
     try std.testing.expectEqual(@as(usize, 0), probe.flushes);
@@ -80895,7 +80914,7 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     const dims = entry.dims;
     // Primary rows and fallback vector payloads must come from one cut, even
     // for callers which do not supply the durable repair snapshot themselves.
-    var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null) try ctx.store.beginReadTxn() else null;
+    var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null) try ctx.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
     defer if (owned_snapshot) |*txn| txn.abort();
     const source_read = ctx.snapshot_read_txn orelse &owned_snapshot.?;
     const source_sequence = try ctx.store.lastReplaySequenceFromTxn(source_read, 0);
@@ -80985,11 +81004,12 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
                 defer if (!transferred) state.ctx.alloc.free(doc_key);
                 const artifact_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(state.ctx.alloc, doc_key, state.index_name);
                 defer state.ctx.alloc.free(artifact_key);
-                const artifact = state.source_read.get(artifact_key) catch |err| switch (err) {
+                const artifact = state.source_read.getOwnedScoped(state.ctx.alloc, artifact_key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
                 };
                 if (artifact) |raw| {
+                    defer state.ctx.alloc.free(raw);
                     const vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(state.ctx.alloc, raw);
                     errdefer if (!transferred) state.ctx.alloc.free(vector);
                     if (vector.len != state.dims) return error.InvalidVectorDimensions;
@@ -81085,10 +81105,11 @@ fn countDirectFieldVectorsAtCut(ctx: *AsyncContext, entry: *const index_manager_
             defer alloc.free(doc_key);
             const artifact_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc_key, state.entry.config.name);
             defer alloc.free(artifact_key);
-            _ = state.source_read.get(artifact_key) catch |err| switch (err) {
+            const artifact = state.source_read.getOwnedScoped(alloc, artifact_key) catch |err| switch (err) {
                 error.NotFound => return .@"continue",
                 else => return err,
             };
+            alloc.free(artifact);
             state.rows += 1;
             return .@"continue";
         }
@@ -81271,7 +81292,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
             errdefer if (!write_transferred) state.ctx.alloc.free(artifact_key);
             // The writer resolves the vector from the pinned source on flush.
             const parent_bytes = if (identity.parent_doc_key) |parent| parent.len else 0;
-            try reserveVectorRebuildPayload(state, owned_index_name.len +| identity.doc_key.len +| parent_bytes +| artifact_key.len +| value.len);
+            try reserveVectorRebuildPayload(state, owned_index_name.len +| identity.doc_key.len +| parent_bytes +| artifact_key.len +| denseRebuildPayloadBytes(value.len, dims));
             try state.writes.append(state.ctx.alloc, .{
                 .index_name = owned_index_name,
                 .doc_key = identity.doc_key,
@@ -81408,7 +81429,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
     const index_entry = ctx.index_manager.sparseIndex(index_name) orelse return .{};
     const lower = if (resume_key) |key| try ctx.alloc.dupe(u8, key) else try documentRangeLowerAlloc(ctx.alloc, "");
     defer ctx.alloc.free(lower);
-    var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null) try ctx.store.beginReadTxn() else null;
+    var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null) try ctx.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
     defer if (owned_snapshot) |*txn| txn.abort();
     const source_read = ctx.snapshot_read_txn orelse &owned_snapshot.?;
 
@@ -81458,10 +81479,11 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
             if (vector == null) {
                 const artifact_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(state.ctx.alloc, doc, state.index_name);
                 defer state.ctx.alloc.free(artifact_key);
-                const raw = state.source_read.get(artifact_key) catch |err| switch (err) {
+                const raw = state.source_read.getOwnedScoped(state.ctx.alloc, artifact_key) catch |err| switch (err) {
                     error.NotFound => return,
                     else => return err,
                 };
+                defer state.ctx.alloc.free(raw);
                 const decoded = try enrichment_artifact_codec.decodeSparseEmbeddingAlloc(state.ctx.alloc, raw);
                 vector = .{ .indices = decoded.indices, .values = decoded.values };
             }
@@ -107470,7 +107492,9 @@ test "db mounted primary protects change journal bytes and rejects owner substit
                 if (bytes.len == 0) continue;
                 try std.testing.expect(bytes.len > secret.len);
                 try std.testing.expect(std.mem.indexOf(u8, bytes, secret) == null);
-                try std.testing.expectEqual(@as(u16, if (explicit) 2 else 3), std.mem.readInt(u16, bytes[4..6], .little));
+                // Independent enrollment changes the wrapping identity only.
+                const wal_cipher = @import("../lsm_backend/wal_cipher.zig");
+                try std.testing.expectEqual(@backingInt(wal_cipher.Suite.aes256_gcm), std.mem.readInt(u16, bytes[4..6], .little));
                 const wal_path = try logs.realPathFileAlloc(io, entry.name, a);
                 defer a.free(wal_path);
                 const report = try @import("../../common/backup_files.zig").verifyDirectoryWalSegment(a, io, .{
@@ -155253,6 +155277,25 @@ test "primary scan skips external vectors unless explicitly projected" {
     try store.put(key, &reference.encode());
     store.configurePayloadPolicy(.{ .ptr = &payload, .vtable = &.{ .retain = Payload.retain, .release = Payload.release, .prepare = Payload.prepare, .resolve = Payload.resolve } }, false, null);
     defer store.configurePayloadPolicy(null, false, null);
+
+    // A repair pins one cut for the whole scan. Repeated insertion and
+    // routing readers must release their payloads independently of that cut.
+    {
+        var parent = try store.beginReadTxn();
+        defer parent.abort();
+        const capacity = parent.payload_session.?.arena.queryCapacity();
+        for (0..8) |_| {
+            var child = try parent.forkBorrowedRead();
+            defer child.abort();
+            var values: [2]?[]const u8 = undefined;
+            try child.getManySorted(&.{ key, key }, &values);
+            for (values) |raw| try std.testing.expectEqualSlices(u8, artifact, raw.?);
+            try std.testing.expect(child.payload_session.?.arena.queryCapacity() > 0);
+            try std.testing.expectEqual(capacity, parent.payload_session.?.arena.queryCapacity());
+        }
+        try std.testing.expectEqual(@as(usize, 16), payload.resolves);
+        payload.resolves = 0;
+    }
 
     // A logical seek without the prefix guard resolves the next external
     // value even though the requested field is absent.

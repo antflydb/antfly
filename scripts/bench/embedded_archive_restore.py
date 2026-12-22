@@ -72,7 +72,9 @@ def measure_export(source, source_key, archive, archive_key):
     }
 
 
-def indexed_rows(rows, size, dimensions=0, *, primary_dense=False, graph=False):
+def indexed_rows(
+    rows, size, dimensions=0, *, primary_dense=False, primary_sparse=False, graph=False
+):
     rng = random.Random(1977)
     for i in range(rows):
         doc = {
@@ -86,6 +88,10 @@ def indexed_rows(rows, size, dimensions=0, *, primary_dense=False, graph=False):
             }
             if primary_dense:
                 doc["embedding"] = doc["_embeddings"].pop("profiles")
+            if primary_sparse:
+                doc["sparse_embedding"] = doc["_embeddings"].pop("terms")
+            if not doc["_embeddings"]:
+                del doc["_embeddings"]
         if graph:
             doc["_edges"] = {"links": {"next": [{"target": str((i + 1) % rows)}]}}
         yield str(i), doc
@@ -127,6 +133,7 @@ def prepare(
     index_searches=0,
     vector_dimensions=0,
     primary_dense=False,
+    primary_sparse=False,
     graph=False,
 ):
     import antfly_embedded as af
@@ -143,6 +150,8 @@ def prepare(
         info["graph"] = True
     if primary_dense:
         info["primary_dense"] = True
+    if primary_sparse:
+        info["primary_sparse"] = True
     if vector_dimensions:
         info["vector_dimensions"] = vector_dimensions
     if index_searches:
@@ -173,7 +182,9 @@ def prepare(
                     verify_term_projection(db)
                 if vector_dimensions:
                     for name, (kind, config) in vector_indexes(
-                        vector_dimensions, primary_dense=primary_dense
+                        vector_dimensions,
+                        primary_dense=primary_dense,
+                        primary_sparse=primary_sparse,
                     ).items():
                         db.add_index(
                             {
@@ -193,6 +204,7 @@ def prepare(
                         size,
                         vector_dimensions,
                         primary_dense=primary_dense,
+                        primary_sparse=primary_sparse,
                         graph=graph,
                     ),
                     size,
@@ -205,9 +217,13 @@ def prepare(
                     verify_graph(db, rows)
                 if vector_dimensions:
                     verify_vectors(
-                        db, rows, vector_dimensions, primary_dense=primary_dense
+                        db,
+                        rows,
+                        vector_dimensions,
+                        primary_dense=primary_dense,
+                        primary_sparse=primary_sparse,
                     )
-                    if primary_dense:
+                    if primary_dense or primary_sparse:
                         # Indexed vector fields move to artifacts. Check the
                         # same visible document before backup and after restore.
                         for key, value in indexed_rows(rows, size):
@@ -339,6 +355,7 @@ def verify_restored(path, recovery, info):
                     info["rows"],
                     dimensions,
                     primary_dense=info.get("primary_dense", False),
+                    primary_sparse=info.get("primary_sparse", False),
                 )
             if info.get("graph"):
                 if dimensions:
@@ -1016,7 +1033,12 @@ def main():
     create.add_argument(
         "--primary-dense",
         action="store_true",
-        help="supply dense vectors through the indexed document field and sparse vectors via _embeddings",
+        help="supply dense vectors through the indexed document field",
+    )
+    create.add_argument(
+        "--primary-sparse",
+        action="store_true",
+        help="supply sparse vectors through the indexed document field",
     )
     create.add_argument(
         "--graph",
@@ -1130,6 +1152,8 @@ def main():
             parser.error("--term-only requires --index-searches and text indexing")
         if args.graph and not args.index_searches:
             parser.error("--graph requires --index-searches")
+        if args.primary_sparse and not args.vector_dimensions:
+            parser.error("--primary-sparse requires --vector-dimensions")
         if args.primary_dense and not args.vector_dimensions:
             parser.error("--primary-dense requires --vector-dimensions")
         if args.vector_dimensions and (
@@ -1150,6 +1174,7 @@ def main():
             index_searches=args.index_searches,
             vector_dimensions=args.vector_dimensions,
             primary_dense=args.primary_dense,
+            primary_sparse=args.primary_sparse,
             graph=args.graph,
         )
     elif args.command == "reopen":

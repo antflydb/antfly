@@ -900,9 +900,9 @@ pub const DocStore = struct {
 
         /// Fork an immutable runtime read at the same visibility cut. Each
         /// fork has independent cursor scratch while the erased backend pins
-        /// the original snapshot until its last child closes. Callers must
-        /// serialize use of the payload session, which is shared for the
-        /// lifetime of this read family.
+        /// the original snapshot until its last child closes. Pin the
+        /// parent's exact payload store, but give each fork its own arena.
+        /// Releasing a repair chunk must also release its resolved vectors.
         pub fn forkRead(self: *Txn) !Txn {
             if (self.write != null or self.probe != null or self.current_scan != null)
                 return error.ReadSnapshotForkUnsupported;
@@ -912,11 +912,14 @@ pub const DocStore = struct {
             errdefer owner.releasePortableImportReader();
             var fork = try parent.forkRead();
             errdefer fork.abort();
-            if (self.payload_session) |session| session.retain();
+            const payload = if (self.payload_session) |session|
+                try artifact_payload.Session.create(self.alloc, session.store)
+            else
+                null;
             return .{
                 .alloc = self.alloc,
                 .read = fork,
-                .payload_session = self.payload_session,
+                .payload_session = payload,
                 .portable_import_reader_owner = owner,
             };
         }
