@@ -555,7 +555,11 @@ pub fn resolveA4bGptInferenceConfig(
     }
     const system_memory = std.process.totalSystemMemory() catch 0;
     return try backend_contracts.buildA4bInferenceConfig(
-        backend_contracts.effectiveMetalA4bRequest(request, system_memory) orelse .{},
+        backend_contracts.effectiveMetalA4bRequestWithDefault(
+            request,
+            system_memory,
+            backend_contracts.metalA4bResidentDefault(system_memory),
+        ) orelse .{},
         backend_contracts.qualified_a4b_geometries[0],
     );
 }

@@ -187,14 +187,96 @@ pub const metal_resident_a4b_kv_budget_mb: u32 = 512;
 pub const metal_resident_a4b_min_system_bytes: u64 = 32 * 1024 * 1024 * 1024;
 
 pub fn effectiveMetalA4bRequest(request: ?A4bInferenceRequest, system_memory_bytes: u64) ?A4bInferenceRequest {
+    return effectiveMetalA4bRequestWithDefault(request, system_memory_bytes, true);
+}
+
+/// `resident_default` is whether a request that names neither a budget nor a
+/// placement may take the resident envelope; a request that asks for resident
+/// placement gets it either way and leaves the refusal to admission.
+pub fn effectiveMetalA4bRequestWithDefault(
+    request: ?A4bInferenceRequest,
+    system_memory_bytes: u64,
+    resident_default: bool,
+) ?A4bInferenceRequest {
     var effective = request orelse A4bInferenceRequest{};
     if (effective.memory_budget_mb != 0 or effective.residency_mode == .streamed) return request;
     if (system_memory_bytes < metal_resident_a4b_min_system_bytes) return request;
+    if (!resident_default and effective.residency_mode != .resident) return request;
     effective.memory_budget_mb = metal_resident_a4b_memory_budget_mb;
     // Requests admit their own KV on top of the model's reservation, so keep
     // the streamed envelope's reservation; a larger one shortens prompts.
     if (effective.kv_budget_mb == 0) effective.kv_budget_mb = metal_resident_a4b_kv_budget_mb;
     return effective;
+}
+
+/// Whether live admission would take the resident envelope from this
+/// availability sample, exactly as the load asks for it (requests admit
+/// their KV separately). The resident lane keeps every
+/// expert page resident, so the envelope is real memory: when the host cannot
+/// give it and keep its reserve, the default falls back to the streamed
+/// envelope, which loads in 2 GiB. A host that reports no availability keeps
+/// the resident default.
+pub fn metalA4bResidentFitsLive(info: ?runtime.tier.memory.SystemMemoryInfo) bool {
+    const sample = info orelse return true;
+    const capacity = runtime.tier.memory.liveHostAdmissionCapacity(sample) orelse return true;
+    return capacity >= @as(u64, metal_resident_a4b_memory_budget_mb) * 1024 * 1024;
+}
+
+var metal_a4b_resident_default_state = std.atomic.Value(u8).init(0);
+
+/// The process's default placement for Metal A4B requests that name none,
+/// decided at the first call and kept: the load plan, the loader and each
+/// request resolve the envelope separately and must agree. Kill switch:
+/// `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident default
+/// whatever the host reports.
+pub fn metalA4bResidentDefault(system_memory_bytes: u64) bool {
+    if (system_memory_bytes < metal_resident_a4b_min_system_bytes) return false;
+    const decided = metal_a4b_resident_default_state.load(.acquire);
+    if (decided != 0) return decided == 1;
+    const env = @import("antfly_platform").env;
+    const fallback_enabled = if (env.getenv("ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK")) |value|
+        !std.mem.eql(u8, value, "0")
+    else
+        true;
+    const info = if (fallback_enabled) runtime.tier.memory.currentSystemMemoryInfo() else null;
+    const fits = metalA4bResidentFitsLive(info);
+    const wanted: u8 = if (fits) 1 else 2;
+    if (metal_a4b_resident_default_state.cmpxchgStrong(0, wanted, .acq_rel, .acquire)) |previous| return previous == 1;
+    if (!fits) {
+        const sample = info.?;
+        std.log.warn(
+            "gemma4_a4b_runtime: resident envelope does not fit live memory, loading streamed: needs_mb={d} capacity_mb={d} available_mb={d} total_mb={d}; free memory and restart, or ask for residency_mode=resident, for the resident lane",
+            .{
+                metal_resident_a4b_memory_budget_mb,
+                (runtime.tier.memory.liveHostAdmissionCapacity(sample) orelse 0) / (1024 * 1024),
+                (sample.available_bytes orelse 0) / (1024 * 1024),
+                sample.total_bytes / (1024 * 1024),
+            },
+        );
+    }
+    return fits;
+}
+
+test "Metal A4B default placement falls back to streamed when live memory cannot hold the resident envelope" {
+    const large: u64 = 36 * 1024 * 1024 * 1024;
+    const total: usize = 38_654_705_664;
+    // The refused load: 69 percent free on a 36 GiB Mac leaves 17,008 MB of
+    // capacity under the node headroom, short of the 16 GiB envelope.
+    const tight: runtime.tier.memory.SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = 26_671_746_908, .availability_basis = .macos_memory_pressure };
+    // One percent more is enough: the bar is the one admission applies.
+    const roomy: runtime.tier.memory.SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = total / 100 * 70, .availability_basis = .macos_memory_pressure };
+    try std.testing.expect(!metalA4bResidentFitsLive(tight));
+    try std.testing.expect(metalA4bResidentFitsLive(roomy));
+    try std.testing.expect(metalA4bResidentFitsLive(null));
+    try std.testing.expect(metalA4bResidentFitsLive(.{ .total_bytes = total }));
+    // Without room the default is the streamed envelope main loads with.
+    try std.testing.expect(effectiveMetalA4bRequestWithDefault(null, large, false) == null);
+    const streamed = try buildA4bInferenceConfig(effectiveMetalA4bRequestWithDefault(null, large, false) orelse .{}, qualified_a4b_geometries[0]);
+    try std.testing.expectEqual(A4bResidencyMode.streamed, streamed.residency_mode);
+    try std.testing.expectEqual(metal_resident_a4b_memory_budget_mb, effectiveMetalA4bRequestWithDefault(null, large, true).?.memory_budget_mb);
+    // Asking for resident placement or a budget is not a default.
+    try std.testing.expectEqual(metal_resident_a4b_memory_budget_mb, effectiveMetalA4bRequestWithDefault(.{ .residency_mode = .resident }, large, false).?.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 4096), effectiveMetalA4bRequestWithDefault(.{ .memory_budget_mb = 4096 }, large, false).?.memory_budget_mb);
 }
 
 test "Metal A4B requests without a budget get the resident envelope on large machines" {

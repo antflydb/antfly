@@ -8018,13 +8018,14 @@ fn applyA4bEnvironment(opts: *Options) !void {
 }
 
 /// Resident placement, asked for or the default where every expert fits
-/// (Metal: 32 GiB of system memory, as `effectiveMetalA4bRequest`).
+/// (Metal: 32 GiB of system memory with live room for the resident envelope,
+/// as `metalA4bResidentDefault`).
 fn a4bResidentRequested(opts: Options) bool {
     return switch (opts.a4b_residency_mode) {
         .resident => true,
         .streamed => false,
         .auto => opts.backend == .metal and opts.a4b_memory_budget_mb == 0 and
-            (std.process.totalSystemMemory() catch 0) >= @import("graph/backend_contracts.zig").metal_resident_a4b_min_system_bytes,
+            @import("graph/backend_contracts.zig").metalA4bResidentDefault(std.process.totalSystemMemory() catch 0),
     };
 }
 

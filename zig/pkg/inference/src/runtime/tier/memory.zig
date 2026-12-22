@@ -2624,6 +2624,14 @@ fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
     };
 }
 
+/// The bytes one more live admission may take from this availability sample:
+/// what `checkLiveHostMemoryWithInfo` admits, for callers that choose between
+/// envelopes before they ask. Null when the host reports no availability.
+pub fn liveHostAdmissionCapacity(info: SystemMemoryInfo) ?usize {
+    const available = info.available_bytes orelse return null;
+    return available -| liveHostAdmissionReserve(info);
+}
+
 fn checkLiveHostMemoryWithInfo(info: SystemMemoryInfo, incremental_bytes: usize) !void {
     const available = info.available_bytes orelse return;
     const reserve = liveHostAdmissionReserve(info);
@@ -2646,6 +2654,20 @@ pub fn withAutomaticScratchFloor(limits: Limits, explicit_scratch_limit: usize, 
         result.scratch_limit_bytes = @max(result.scratch_limit_bytes, required);
     }
     return result;
+}
+
+test "live admission capacity is exactly what the live check admits" {
+    // A 36 GiB Mac at 69 and 70 percent of memory free: the node headroom
+    // leaves just under and just over a 16 GiB envelope.
+    const total: usize = 38_654_705_664;
+    const tight: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = 26_671_746_908, .availability_basis = .macos_memory_pressure };
+    const roomy: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = total / 100 * 70, .availability_basis = .macos_memory_pressure };
+    try std.testing.expectEqual(@as(usize, 17_008_070_492), liveHostAdmissionCapacity(tight).?);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, checkLiveHostMemoryWithInfo(tight, gib(16)));
+    try checkLiveHostMemoryWithInfo(tight, liveHostAdmissionCapacity(tight).?);
+    try std.testing.expect(liveHostAdmissionCapacity(roomy).? >= gib(16));
+    try checkLiveHostMemoryWithInfo(roomy, gib(16));
+    try std.testing.expect(liveHostAdmissionCapacity(.{ .total_bytes = total }) == null);
 }
 
 test "model scratch floors preserve explicit caps and physical memory envelopes" {
