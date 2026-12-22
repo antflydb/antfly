@@ -1266,7 +1266,9 @@ fn checkHeadNormRopeKeepsHostWeight(cb: ComputeBackend, reference: ComputeBacken
                 defer reference.free(weight);
                 const normed = try reference.rmsNorm(input, weight, head_dim, 1e-6);
                 defer reference.free(normed);
-                const joined = (try reference.cloneTensorShape(normed, &.{ 1, heads * head_dim })) orelse return error.ReshapeFailed;
+                const flat = try reference.toFloat32(normed, a);
+                defer a.free(flat);
+                const joined = try reference.fromFloat32Shape(flat, &.{ 1, heads * head_dim });
                 defer reference.free(joined);
                 const rotated = try reference.rope(joined, 1, head_dim, head_dim, 1_000_000, 1, position, false);
                 defer reference.free(rotated);
@@ -1285,7 +1287,9 @@ fn checkHeadNormRopeKeepsHostWeight(cb: ComputeBackend, reference: ComputeBacken
             defer cb.free(rotated);
             const got = try cb.toFloat32(rotated, a);
             defer a.free(got);
-            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-5);
+            // The fused kernel sums a head's squares in another order than
+            // the host norm.
+            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
             if (!platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_HOST_NORM_WEIGHT_DEVICE_CACHE", false))
                 try std.testing.expectEqual(before + distinct, metal.host_norm_weight_device_cache.count());
         }
