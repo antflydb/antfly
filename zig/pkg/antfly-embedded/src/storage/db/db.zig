@@ -105041,6 +105041,14 @@ test "db document extraction attempts forced OCR for a scanned PDF" {
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_attempted_count\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_selected_count\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_failed_count\":0") != null);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pdf_bytes, &digest, .{});
+    const expected = std.fmt.bytesToHex(digest, .lower);
+    const summary = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, manifest);
+    try std.testing.expectEqualStrings(&expected, summary.pdf_sha256 orelse return error.MissingPdfDigest);
+    const page = try std.json.parseFromSlice(struct { provenance: struct { source_sha256: []const u8 } }, alloc, unit_payload, .{ .ignore_unknown_fields = true });
+    defer page.deinit();
+    try std.testing.expectEqualStrings(&expected, page.value.provenance.source_sha256);
 }
 
 test "db async document extraction reuses generated OCR text across streaming passes" {
@@ -105600,6 +105608,7 @@ test "db document extraction manifest classifies unit fingerprint keeps" {
         "data:text/plain,same",
         "source-fingerprint",
         extraction,
+        null,
         &unit_keys,
         &desired_descriptors,
         &chunk_keys,

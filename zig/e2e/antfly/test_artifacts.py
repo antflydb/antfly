@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -701,6 +702,12 @@ def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
     _assert_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server)
 
 
+def test_synchronous_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
+    _assert_pdf_review_preview_and_preserve(
+        stateful_api, pdf_ocr_e2e_server, sync_level="enrichments"
+    )
+
+
 def _settled_pdf_manifest(api, table, server, cluster):
     # Catalog installation and consumer registration can supersede an initial
     # publication. Measure replay only after the selected generation settles.
@@ -722,7 +729,12 @@ def _settled_pdf_manifest(api, table, server, cluster):
 
 
 def _assert_pdf_review_preview_and_preserve(
-    stateful_api, pdf_ocr_e2e_server, cluster=None, *, decoder_fault=None
+    stateful_api,
+    pdf_ocr_e2e_server,
+    cluster=None,
+    *,
+    decoder_fault=None,
+    sync_level="write",
 ):
     server = pdf_ocr_e2e_server
     server.whole_page_text = "AB12345678"
@@ -765,7 +777,7 @@ def _assert_pdf_review_preview_and_preserve(
                 "version": "1",
             }
         },
-        sync_level="full_index" if cluster is not None else "write",
+        sync_level="full_index" if cluster is not None else sync_level,
     )
     path = _document_artifact_path(table, "pdf", DOCUMENT_UNITS_ARTIFACT)
     endpoint = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/reprocess"
@@ -776,9 +788,12 @@ def _assert_pdf_review_preview_and_preserve(
         except requests.HTTPError:
             return {}
 
-    assert wait_until(lambda: _manifest_ready(stateful_api, table, "pdf"), timeout_s=60)
+    raw = wait_until(lambda: _manifest_ready(stateful_api, table, "pdf"), timeout_s=60)
+    assert raw
     if cluster is not None:
-        _settled_pdf_manifest(stateful_api, table, server, cluster)
+        raw = _settled_pdf_manifest(stateful_api, table, server, cluster)
+    expected_digest = hashlib.sha256(base64.b64decode(data)).hexdigest()
+    assert json.loads(raw["manifest_json"]).get("pdf_sha256") == expected_digest
     before = published()
     assert before["unit_count"] == 1
     initial_requests = server.stats()["png_requests"]
@@ -798,7 +813,7 @@ def _assert_pdf_review_preview_and_preserve(
     preview = stateful_api.post(endpoint, {**params, "reasons": ["garbled_text"]})
     assert preview["review_preview"]["pages"] == 0
     preview = stateful_api.post(endpoint, {**params, "reasons": ["footer_only"]})
-    assert preview["review_preview"]["pages"] == 1
+    assert preview["review_preview"]["pages"] == 1, preview
     assert preview["reprocessed"] == 0
     for key, expected in (("pd", 0), ("pdf", 1), ("pdf:child", 0)):
         selected = stateful_api.post(
@@ -1015,6 +1030,8 @@ def _write_region_pdf(
     inline_image,
     *,
     cluster=None,
+    before_write=None,
+    sync_level=None,
 ):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
@@ -1049,6 +1066,8 @@ def _write_region_pdf(
     stateful_api.put(
         f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", artifact
     )
+    if before_write:
+        before_write(table)
     result = stateful_api.batch_write(
         table,
         inserts={
@@ -1058,7 +1077,7 @@ def _write_region_pdf(
                 "url": source,
             }
         },
-        sync_level="enrichments" if cluster else "write",
+        sync_level=sync_level or ("enrichments" if cluster else "write"),
     )
     assert result["inserted"] == 1
     return table, source

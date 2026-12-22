@@ -237,6 +237,83 @@ def test_distributed_pdf_review_preview_and_preserve(
     "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
 )
 @pytest.mark.parametrize("owner_link_fault", ["ocr_decoder"], indirect=True)
+def test_region_recovery_with_unavailable_decoder(
+    owner_link_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+):
+    cluster = three_by_three_backup_cluster
+    server = pdf_ocr_e2e_server
+    fault = owner_link_fault
+    requests_at_probe = []
+    original = fault.block_peer
+
+    def observe_probe(path, body):
+        blocked = original(path, body)
+        if blocked:
+            with fault.lock:
+                if not requests_at_probe:
+                    requests_at_probe.append(server.stats()["png_requests"])
+        return blocked
+
+    def arm(table):
+        # Settle producer registration on a non-PDF before measuring OCR.
+        # The first publication may otherwise race the initial catalog scan.
+        replicated_api.batch_write(
+            table,
+            inserts={
+                "warmup": {
+                    "filename": "warmup.txt",
+                    "mime_type": "text/plain",
+                    "url": "data:text/plain;base64,YWxwaGE=",
+                }
+            },
+            sync_level="write",
+        )
+        assert wait_until(
+            lambda: _manifest_ready(replicated_api, table, "warmup"), timeout_s=60
+        ), cluster.debug_logs()
+        fault.block_decoder.set()
+
+    fault.block_peer = observe_probe
+    table, _ = _write_region_pdf(
+        replicated_api,
+        server,
+        1,
+        5,
+        "FOOTER",
+        [],
+        False,
+        cluster=cluster,
+        before_write=arm,
+        sync_level="write",
+    )
+    manifest = _settled_pdf_manifest(replicated_api, table, server, cluster)
+    assert requests_at_probe == [0], requests_at_probe
+    assert not manifest["ocr_failed_page_numbers"]
+    assert server.stats()["png_requests"] == 3, cluster.debug_logs()
+    response = replicated_api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["provenance"],
+            "order_by": [{"field": "_hierarchy.position"}],
+            "limit": 2,
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                }
+            },
+        },
+    )
+    [hit] = response["responses"][0]["hits"]["hits"]
+    unit = hit["_source"]["provenance"]
+    assert unit["method"] == "ocr_text_regions"
+    assert unit["ocr_recovery"] is None
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+@pytest.mark.parametrize("owner_link_fault", ["ocr_decoder"], indirect=True)
 def test_review_with_unavailable_decoder(
     owner_link_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
 ):

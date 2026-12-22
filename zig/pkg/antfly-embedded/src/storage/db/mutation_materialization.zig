@@ -9055,9 +9055,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // this path, so hashing it here adds no additional buffering,
             // only an extra pass over memory already resident.
             // A declared checksum names the source bytes, not the seeded text.
-            if (extraction_seed == null and config.checksum_algorithm != null and config.checksum.len > 0) {
-                var content_digest: [32]u8 = undefined;
+            const source_is_pdf = extraction_seed == null and document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded_mut.content_type, downloaded_mut.data);
+            const verify_checksum = extraction_seed == null and config.checksum_algorithm != null and config.checksum.len > 0;
+            var content_digest: [32]u8 = undefined;
+            if (source_is_pdf or verify_checksum)
                 std.crypto.hash.sha2.Sha256.hash(downloaded_mut.data, &content_digest, .{});
+            const pdf_hash: ?[64]u8 = if (source_is_pdf) std.fmt.bytesToHex(content_digest, .lower) else null;
+            if (verify_checksum) {
                 document_extraction_mod.verifyChecksumDigest(config, &content_digest) catch |raw_err| {
                     try appendDocumentExtractionFailureManifest(alloc, db, view, request.doc_key, artifact_name, source_url, manifest_key, existing_state, previous_child_ranges, from_generation, to_generation, @errorName(raw_err), "declared checksum does not match the downloaded bytes", "document_checksum_verification", request.execution_json, artifact_writes);
                     return;
@@ -9106,7 +9110,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // charged at their actual live allocator size. OCR render scratch plus
             // provider/output memory are admitted atomically for each page window in
             // enrichment_runtime and released before the next window.
-            const source_is_pdf = extraction_seed == null and document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded_mut.content_type, downloaded_mut.data);
             const pdf_inspection_bytes: usize = if (source_is_pdf) config.pdf_decode_limits.max_working_set_bytes else 0;
 
             var pdf_inspection_reservation = enrichment_runtime_mod.ReservedWorkingSetAllocator.init(extraction_alloc, pdf_inspection_bytes);
@@ -9178,17 +9181,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (std.mem.eql(u8, guard.source_fingerprint, source_fingerprint)) {
                         const pages = try artifact_seeds.decodeStoredRepairUnitsAlloc(document_extraction_alloc, parsed.value);
                         repair_units = pages;
-                        var pdf_hash: ?[64]u8 = null;
                         for (pages) |*page| try by_number.put(document_extraction_alloc, page.page_number.?, page);
                         for (extraction.units) |*unit| {
                             const page = by_number.get(unit.page_number orelse continue) orelse continue;
                             // The source metadata can stay unchanged while bytes change.
                             if (page.review) |decision| {
-                                if (pdf_hash == null) {
-                                    var digest: [32]u8 = undefined;
-                                    std.crypto.hash.sha2.Sha256.hash(downloaded_mut.data, &digest, .{});
-                                    pdf_hash = std.fmt.bytesToHex(digest, .lower);
-                                }
                                 if (!std.mem.eql(u8, &pdf_hash.?, decision.pdf_sha256)) return error.ArtifactSeedNotAccepted;
                                 continue;
                             }
@@ -9232,6 +9229,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (by_number.count() != 0) for (extraction.units) |*unit| {
                 const page = by_number.get(unit.page_number orelse continue) orelse continue;
                 if (page.review) |decision| try @import("enrichment/pdf_page_review.zig").replayOwned(document_extraction_alloc, decision, page.review_generation, unit);
+            };
+            // Synchronous writes must retain the same byte identity as
+            // background extraction for selective review and page reuse.
+            if (pdf_hash) |digest| for (extraction.units) |*unit| {
+                if (unit.source_sha256) |previous| {
+                    if (!std.mem.eql(u8, previous, &digest)) return error.EnrichmentSourceChanged;
+                } else {
+                    unit.source_sha256 = try document_extraction_alloc.dupe(u8, &digest);
+                }
             };
             document_extraction_mod.rebaseUnitCharOffsets(extraction.units);
             // Unit-scoped chunk seeds of this extraction's consumers become
@@ -9536,6 +9542,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 source_url,
                 source_fingerprint,
                 extraction,
+                pdf_hash,
                 desired_unit_keys.items,
                 desired_unit_descriptors,
                 desired_chunk_keys.items,
@@ -10422,6 +10429,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             source_url: []const u8,
             fingerprint: []const u8,
             extraction: document_extraction_mod.Result,
+            pdf_hash: ?[64]u8,
             unit_keys: []const []const u8,
             unit_descriptors: []const DocumentExtractionUnitDescriptor,
             chunk_keys: []const []const u8,
@@ -10447,6 +10455,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendJsonFieldString(alloc, &out, &first, "source_fingerprint", fingerprint);
             try appendJsonFieldString(alloc, &out, &first, "content_type", extraction.content_type);
             try appendJsonFieldString(alloc, &out, &first, "route_type", extraction.route_type);
+            if (pdf_hash) |digest| try appendJsonFieldString(alloc, &out, &first, "pdf_sha256", &digest);
             if (extraction.execution_json.len > 0) {
                 try appendJsonFieldName(alloc, &out, &first, "execution");
                 try out.appendSlice(alloc, extraction.execution_json);

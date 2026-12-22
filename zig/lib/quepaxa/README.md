@@ -947,6 +947,18 @@ admission through the write queue. A coalesced batch activates the highest
 required version before encoding. This also applies to catalogs with OCR
 region recovery and no DAG activation.
 
+Synchronous PDF extraction records the SHA-256 of the downloaded bytes in
+the manifest and page provenance, as background extraction does. Review
+requires this binding even if the source URL and version are unchanged.
+
+For ordered PDF region recovery, the worker rechecks its source, replay
+receipt and output guards and negotiates decoder support before calling OCR.
+A queued upgrade defers OCR until the worker can recapture the catalog.
+If a voter cannot confirm support, the worker keeps the regional transcript
+and legacy diagnostics without writing the new recovery record. The decoder
+decision lasts through the provider call. Ordinary text sources on the same
+table do not initiate this PDF upgrade.
+
 The [hosted extraction tests](../../e2e/antfly/test_distributed_artifact_replay.py)
 interrupt a first publication after a page append and block its head proposal
 from reaching another voter. The two other data voters reopen from disk and

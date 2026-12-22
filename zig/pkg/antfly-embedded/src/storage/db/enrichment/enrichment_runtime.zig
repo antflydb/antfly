@@ -22834,20 +22834,10 @@ fn processDocumentExtractionAsset(
     if (initial or (reprocess.pending and reprocess.sequence != 0)) {
         if (ordered) |token| try resumeStagedExtraction(runtime, request, token, manifest_key, reprocess.sequence, to_generation);
     }
-    // A review emits a recovery record even when the existing transcript
-    // wins. Proposing that format after the provider returns can invalidate
-    // our own catalog token and charge the same review twice. Give a queued
-    // upgrade a turn to apply, then recapture the receipt and authority.
-    if (reprocess.review_only and ordered != null) {
-        const ready = blk: {
-            var read = try runtime.store.beginProbe();
-            defer read.abort();
-            const active = (try ordered_publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
-            break :blk try @import("../artifact_catalog_activation.zig").recoveryFenced(&read, active);
-        };
-        if (!ready and try proposeReaderFloor(runtime, @import("../artifact_inventory.zig").ocr_recovery_protocol))
-            return error.ArtifactPublicationPending;
-    }
+    // Resume complete staged work before proposing any decoder upgrade.
+    var recovery_ready: ?bool = null;
+    if (ordered != null and reprocess.review_only)
+        recovery_ready = try prepareOcrRecovery(runtime, ordered.?);
     const protect_ocr = reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
@@ -22942,8 +22932,8 @@ fn processDocumentExtractionAsset(
     // change triggered zero of these, the same way skip_by_hash_count
     // confirms the skip path did fire, without adding a new stats field to
     // the table status aggregation pipeline for a one-off verification.
-    std.log.info("document extraction fetching source: doc_key={s} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d}", .{
-        request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence,
+    std.log.info("document extraction fetching source: doc_key={s} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d} catalog_epoch={d}", .{
+        request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence, if (ordered) |token| token.epoch else 0,
     });
     var resource_tracker = RuntimeDocumentExtractionResourceTracker.init(runtime);
     defer resource_tracker.deinit();
@@ -23102,6 +23092,9 @@ fn processDocumentExtractionAsset(
     const same_pdf = published.matchesPdf(&pdf_sha256);
     if (protect_ocr and !same_pdf) return error.OcrResumeRequiresFullReprocess;
     const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded.content_type, downloaded.data);
+    if (ordered != null and source_is_pdf and config.ocr_enabled and config.ocr_mode != .visual_descriptions and
+        (config.max_ocr_recovery_regions orelse 0) != 0 and !reprocess.digest_only and !reprocess.review_only)
+        recovery_ready = try prepareOcrRecovery(runtime, ordered.?);
     const repair_record = if (repair_bound) try storeGetOptionalWithAllocator(runtime, collection_alloc, repair_key, false) else null;
     defer if (repair_record) |bytes| collection_alloc.free(bytes);
     if (repair_bound and !std.meta.eql(try records.repairRevision(repair_record), repair_revision)) return error.EnrichmentSourceChanged;
@@ -23281,6 +23274,7 @@ fn processDocumentExtractionAsset(
         .remaining_review = if (reprocess.review_only) published.quality.selected(reprocess.review_mask) else 0,
         .review_mask = reprocess.review_mask,
         .review_only = reprocess.review_only,
+        .recovery_ready = recovery_ready,
         .digest_only = reprocess.digest_only,
         .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .resume_recovery = resume_pdf and !reprocess.review_only and try extraction_completion.reusableForUnchangedSource(collection_alloc, existing_manifest.?, source_fingerprint, request.execution_json),
@@ -31843,7 +31837,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
                     const authority = (try ordered_publication.authority(&read)) orelse break :ready false;
                     break :ready try @import("../artifact_catalog_activation.zig").readerProvenanceFenced(&read, authority);
                 };
-                if (!self.reader_provenance_ready.? and !self.review_only) _ = try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol);
+                if (!self.reader_provenance_ready.? and !self.review_only and self.recovery_ready == null) _ = try proposeReaderFloor(self.runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol);
             }
             // This is a borrowed copy. Keep available legacy whole-page
             // attribution and publish on the installed floor during rollout.
@@ -36425,6 +36419,24 @@ fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bo
     if (try requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").scalar_window_retirement_protocol, null)) {
         if (receipt_pending) |pending| pending.* = true;
     }
+}
+
+/// Review and region recovery can both emit a recovery record. An upgrade
+/// queued after OCR can invalidate our catalog token and repeat the provider
+/// call. Retain the decision even when OCR outlasts the proposal rate limit.
+fn prepareOcrRecovery(runtime: *EnrichmentRuntime, token: *const @import("../artifact_producer_context.zig").Token) !bool {
+    {
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        const active = (try ordered_publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
+        // A publication may have selected a new head since source capture.
+        // Recheck the receipt and both output guards before paying for OCR.
+        try token.validate(runtime.alloc, &read);
+        if (try @import("../artifact_catalog_activation.zig").recoveryFenced(&read, active)) return true;
+    }
+    if (try proposeReaderFloor(runtime, @import("../artifact_inventory.zig").ocr_recovery_protocol))
+        return error.ArtifactPublicationPending;
+    return false;
 }
 
 fn proposeReaderFloor(runtime: *EnrichmentRuntime, floor: u16) !bool {
