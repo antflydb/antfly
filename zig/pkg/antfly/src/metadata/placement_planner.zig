@@ -256,10 +256,14 @@ pub const PlacementPlanner = struct {
             if (forced_move) |move| try selected.append(self.alloc, move.target_node_id);
 
             const start = @as(usize, @intCast(range.group_id % candidate_node_ids.len));
+            // Initial placement can plan only the ranges still missing from
+            // the catalog. Count persisted assignments outside this pass as
+            // well as this pass's choices. Preserve existing repair ordering.
+            const loads = if (has_current_group) &load_by_node else &placement_load_by_node;
             const ordered = if (membership_repair)
                 try orderRepairCandidates(self.alloc, candidate_node_ids, range.group_id)
             else
-                try orderCandidates(self.alloc, candidate_node_ids, candidate_domains, start, &load_by_node);
+                try orderCandidates(self.alloc, candidate_node_ids, candidate_domains, start, loads);
             defer self.alloc.free(ordered);
             while (selected.items.len < replica_count) {
                 const node_id = (if (membership_repair)
@@ -1083,6 +1087,29 @@ test "placement planner spreads multiple ranges across candidate nodes" {
     try std.testing.expect(counts[0] > 0);
     try std.testing.expect(counts[1] > 0);
     try std.testing.expect(counts[2] > 0);
+}
+
+test "placement planner counts established voters outside an incremental planning pass" {
+    const a = std.testing.allocator;
+    var manager = table_manager.TableManager.init(a);
+    defer manager.deinit();
+    try manager.upsertTable(.{ .table_id = 8, .name = "docs", .desired_replica_count = 3 });
+    // Initial placement publishes one group per catalog revision. The next
+    // pass sees its intents but only the unplaced sibling in the topology.
+    try manager.upsertRange(.{ .group_id = 804, .table_id = 8, .start_key = "m" });
+    const current = [_]raft_reconciler.PlacementIntent{
+        .{ .record = .{ .group_id = 803, .replica_id = 1, .local_node_id = 1 }, .peer_node_ids = &.{ 1, 2, 3 } },
+        .{ .record = .{ .group_id = 803, .replica_id = 2, .local_node_id = 2 }, .peer_node_ids = &.{ 1, 2, 3 } },
+        .{ .record = .{ .group_id = 803, .replica_id = 3, .local_node_id = 3 }, .peer_node_ids = &.{ 1, 2, 3 } },
+    };
+    var planner = PlacementPlanner.init(a);
+    const intents = try planner.planAllIntentsWithCurrent(&manager, &.{ 1, 2, 3, 4, 5, 6 }, &current);
+    defer planner.freeIntents(a, intents);
+    try std.testing.expectEqual(3, intents.len);
+    for (intents) |intent| {
+        try std.testing.expectEqual(804, intent.record.group_id);
+        try std.testing.expect(intent.record.local_node_id > 3);
+    }
 }
 
 test "placement planner preserves valid current peers before moving replicas" {

@@ -767,6 +767,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-graph-resolver-activation-test", "Verify targeted graph index resolver activation and sibling isolation").dependOn(&graph_resolver_activation_run.step);
     const initial_fk_admission_step = b.step("antfly-metadata-initial-fk-admission-test", "Run initial-FK preflight and stale-begin metadata fault regressions");
     initial_fk_admission_step.dependOn(&addFilteredTestRunArtifact(b, initial_fk_admission_tests).step);
+    const placement_planner_tests = b.addTest(.{
+        .root_module = metadata_unit_baseline_mods[5],
+        .filters = &.{"metadata.placement_planner."},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-placement-planner-test", "Verify initial placement, balancing and membership repair").dependOn(&addFilteredTestRunArtifact(b, placement_planner_tests).step);
     const hidden_quepaxa_placement_filters = &.{ "reserves hidden identity for QuePaxa placement", "native Raft return placement requires its approved plan", "native Raft return cutover atomically replaces placement" };
     const hidden_quepaxa_placement_tests = b.addTest(.{
         .root_module = initial_fk_admission_tests.root_module,
