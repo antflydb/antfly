@@ -96,6 +96,8 @@ class PoolCluster(TenantCluster):
 
 
 class PartitionCluster(TenantCluster):
+    peer_only_voter = None
+
     def __init__(self, binary, stack, *, metadata, backend="raft"):
         self.stack = stack
         self.metadata_fault = metadata
@@ -123,6 +125,12 @@ class PartitionCluster(TenantCluster):
 
     def _data_command(self, index):
         cmd = super()._data_command(index)
+        if self.peer_only_voter is not None:
+            # Keep the fault target in consensus, but never let it serve
+            # the read locally and bypass the delayed incoming peer link.
+            pos = cmd.index(self.metadata_admin_urls[self.peer_only_voter - 1])
+            assert cmd[pos - 1] == "--metadata-api"
+            del cmd[pos - 1 : pos + 1]
         if not self.metadata_fault:
             cmd.extend(["--raft-advertise-url", self.links.urls[0][str(index + 1)]])
         return cmd
@@ -3462,6 +3470,8 @@ def test_tenant_ranked_latency(tenant_cluster):
     from math import ceil
 
     c = tenant_cluster
+    # The profile installation restarts every ingress with this endpoint set.
+    c.peer_only_voter = 3
     url = _install_document_cluster(c, 4, documents=True)[0]
     if c.quorum_ranked_sql:
         assert _ranked_control(c, "activate", 0)["active"]
@@ -3474,10 +3484,10 @@ def test_tenant_ranked_latency(tenant_cluster):
     for phase in ("healthy", "slow", "lost"):
         time.sleep(float(os.getenv("ANTFLY_RANKED_PAUSE", "0")))
         if phase == "slow":
-            c.links.delay = (3, 0.025)
+            c.links.delay = (c.peer_only_voter, 0.025)
         elif phase == "lost":
             c.links.delay = None
-            _stop(c, True, 2)
+            _stop(c, True, c.peer_only_voter - 1)
         success = phase != "lost" or c.quorum_ranked_sql
 
         def batch(n, success=success):
@@ -3498,6 +3508,7 @@ def test_tenant_ranked_latency(tenant_cluster):
             return times
 
         batch(5)
+        delayed_before = c.links.delayed
         with ThreadPoolExecutor(max_workers=workers) as executor:
             start = time.perf_counter()
             times = sorted(
@@ -3506,13 +3517,17 @@ def test_tenant_ranked_latency(tenant_cluster):
                 for t in run
             )
             seconds = time.perf_counter() - start
+        delayed = c.links.delayed - delayed_before
         if phase == "slow":
-            assert c.links.delayed > 0
+            assert delayed > 0
+            if not c.quorum_ranked_sql:
+                assert delayed >= samples
         print(
             "ranked-sql",
             json.dumps(
                 {
                     "quorum": c.quorum_ranked_sql,
+                    "delayed_chunks": delayed,
                     "phase": phase,
                     "samples": samples,
                     "workers": workers,
@@ -3524,7 +3539,7 @@ def test_tenant_ranked_latency(tenant_cluster):
             ),
             flush=True,
         )
-    c.restart_crashed_node(metadata=True, index=2)
+    c.restart_crashed_node(metadata=True, index=c.peer_only_voter - 1)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
 
 
@@ -5459,7 +5474,12 @@ def test_tenant_preflight():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).is_file():
         pytest.skip("build the Antfly CLI for tenant preflight")
-    for name in ("tenant-v1", "quepaxa-recovery-v1", "unknown-v99"):
+    for name in (
+        "tenant-v1",
+        "quepaxa-recovery-v1",
+        "quepaxa-ranked-sql-v1",
+        "unknown-v99",
+    ):
         _check_tenant_protocol(binary, name, name != "unknown-v99")
 
 
@@ -5467,7 +5487,7 @@ def test_tenant_incompatible_release():
     previous = os.getenv("ANTFLY_TENANT_INCOMPATIBLE_BIN")
     if not previous:
         pytest.skip("supply an earlier release without the tenant protocol")
-    for name in ("tenant-v1", "quepaxa-recovery-v1"):
+    for name in ("tenant-v1", "quepaxa-recovery-v1", "quepaxa-ranked-sql-v1"):
         _check_tenant_protocol(resolve_binary_path(previous), name, False)
 
 
