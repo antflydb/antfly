@@ -648,12 +648,15 @@ def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
                 session, origin, table, table_id, rows=rows, deleted_keys=deleted
             )
             assert_recovery_sql_rows(session, origin, table, rows)
-            assert_recovery_index(
-                session,
-                origin,
-                table,
-                expected={"checkpoint": list(rows), "delete": []},
-            )
+            try:
+                assert_recovery_index(
+                    session,
+                    origin,
+                    table,
+                    expected={"checkpoint": list(rows), "delete": []},
+                )
+            except AssertionError as exc:
+                raise AssertionError((voter, origin, cluster.debug_logs())) from exc
 
 
 @backups._replication_backends(auth_enabled=True)

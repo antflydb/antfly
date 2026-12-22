@@ -1220,15 +1220,18 @@ def _assert_pdf_region_recovery(
             )
     images = [img for call in server.stats()["requests"] for img in call["images"]]
     if cluster is not None:
-        # Each initial attempt reads one whole page and both bands. No
-        # additional attempt is allowed across the cold restart.
-        assert images and len(images) % 3 == 0
-        for offset in range(0, len(images), 3):
-            assert [bool(i.get("crop")) for i in images[offset : offset + 3]] == [
-                False,
-                True,
-                True,
-            ]
+        # Concurrent initial generations can interleave at the reader. Each
+        # whole page permits two subsequent bands, never any after restart
+        # (the exact request count is checked above).
+        pending_bands = 0
+        assert images
+        for image in images:
+            if image.get("crop"):
+                assert pending_bands > 0, images
+                pending_bands -= 1
+            else:
+                pending_bands += 2
+        assert pending_bands == 0, images
     else:
         assert sum(bool(img.get("crop")) for img in images) == (
             2
