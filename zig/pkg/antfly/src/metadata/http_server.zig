@@ -3323,6 +3323,7 @@ pub const MetadataHttpServer = struct {
         try ctx.setHeader(metadata_api.frontier_decoder_header, "1");
         if (metadata_api.timeline_decoder_ready) try ctx.setHeader(metadata_api.timeline_decoder_header, "1");
         if (metadata_api.statement_split_decoder_ready) try ctx.setHeader(metadata_api.statement_split_decoder_header, "1");
+        if (metadata_api.mounted_timeline_decoder_ready) try ctx.setHeader(metadata_api.mounted_timeline_decoder_header, "1");
         if (self.internal_service_auth_capability) |capability| {
             try ctx.setHeader("X-Antfly-Internal-Service-Auth", capability);
         }

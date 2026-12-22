@@ -5226,6 +5226,11 @@ fn requireStatementDecoder(decoders: *metadata_api.StatementDecoders, command: s
     switch (command) {
         .publish_statement_frontier => decoders.frontier = true,
         .prepare_statement_timeline, .activate_statement_timeline => decoders.timeline = true,
+        .prepare_mounted_timeline, .activate_mounted_timeline => {
+            decoders.timeline = true;
+            decoders.split = true;
+            decoders.mounted = true;
+        },
         .advance_statement_split, .decide_statement_split, .publish_statement_split => {
             decoders.timeline = true;
             decoders.split = true;
@@ -5273,6 +5278,11 @@ test "mixed metadata batches preserve every named decoder requirement for a spli
     try std.testing.expect(!decoders.accepts(peer));
     peer.statement_split_decoder = true;
     try std.testing.expect(decoders.accepts(peer));
+    requireStatementDecoder(&decoders, .prepare_mounted_timeline);
+    requireStatementDecoder(&decoders, .advance_statement_split);
+    try std.testing.expect(!decoders.accepts(peer));
+    peer.mounted_timeline_decoder = true;
+    try std.testing.expect(decoders.accepts(peer));
     peer.statement_frontier_decoder = false;
     try std.testing.expect(!decoders.accepts(peer));
 }
@@ -5306,6 +5316,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
     for (commands) |command| requireStatementDecoder(&decoders, std.meta.activeTag(command));
     if (decoders.timeline and !metadata_api.timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     if (decoders.split and !metadata_api.statement_split_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
+    if (decoders.mounted and !metadata_api.mounted_timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     if (!decoders.required() and required_version == 0) return .{ .source_mutation = has_source };
     if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
         return error.TableTopologyProtocolUpgradeRequired;
@@ -14682,7 +14693,7 @@ pub const MetadataHttpService = struct {
         const named = decoders.required();
         // A split proof covers its timeline prerequisite. It never
         // authorizes a mixed command requiring the legacy frontier codec.
-        const split_only = decoders.split and !decoders.frontier;
+        const split_only = decoders.split and !decoders.frontier and !decoders.mounted;
         var zig017_return_error: ?anyerror = null;
         (request.ensureActive() catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -14880,6 +14891,7 @@ pub const MetadataHttpService = struct {
                     .statement_frontier_decoder = true,
                     .statement_timeline_decoder = metadata_api.timeline_decoder_ready,
                     .statement_split_decoder = metadata_api.statement_split_decoder_ready,
+                    .mounted_timeline_decoder = metadata_api.mounted_timeline_decoder_ready,
                     .metadata_group_id = self.metadata_group_id,
                     .table_topology_protocol_version = metadata_topology_protocol.current_version,
                     .metadata_incarnation = incarnation,

@@ -13923,9 +13923,11 @@ pub const TransitionCommand = union(enum) {
     create_restore_job_with_staging: RestoreJobWithStaging,
     publish_statement_frontier: []const u8,
     activate_statement_timeline: []const u8,
+    activate_mounted_timeline: []const u8,
     publish_statement_split: []const u8,
     decide_statement_split: []const u8,
     prepare_statement_timeline: []const u8,
+    prepare_mounted_timeline: []const u8,
     compare_and_set_backup_cohort: BackupCohortWrite,
     remove_restore_job_if_matches: struct { key: []const u8, value_hash: []const u8 },
     remove_restore_job: struct {
@@ -14100,9 +14102,11 @@ pub const TransitionCommand = union(enum) {
             },
             .publish_statement_frontier => |bytes| alloc.free(bytes),
             .activate_statement_timeline => |bytes| alloc.free(bytes),
+            .activate_mounted_timeline => |bytes| alloc.free(bytes),
             .publish_statement_split => |bytes| alloc.free(bytes),
             .decide_statement_split => |bytes| alloc.free(bytes),
             .prepare_statement_timeline => |bytes| alloc.free(bytes),
+            .prepare_mounted_timeline => |bytes| alloc.free(bytes),
             .compare_and_set_backup_cohort => |record| alloc.free(record.value),
             .remove_restore_job => |record| alloc.free(record.key),
             .remove_restore_job_if_matches => |record| {
@@ -14410,7 +14414,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
             try validateRestoreJobLogicalKey(record.key);
             if (record.value.len == 0 or record.value.len > max_restore_job_value_bytes or record.plan_json.len == 0 or record.plan_json.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreJobRecord;
         },
-        .publish_statement_split, .decide_statement_split, .prepare_statement_timeline, .activate_statement_timeline => |bytes| if (bytes.len == 0 or bytes.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence,
+        .publish_statement_split, .decide_statement_split, .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => |bytes| if (bytes.len == 0 or bytes.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence,
         .publish_statement_frontier => |bytes| if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024) return error.InvalidTableTransitionFence,
         .compare_and_set_backup_cohort => |record| {
             if (record.job_id == 0 or record.value.len == 0 or record.value.len > @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes)
@@ -15645,6 +15649,12 @@ test "metadata raft apply store statement frontier decoder floor is strict and i
     try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
     fixture[53] = 63;
     try std.testing.expect((try decodeMetadataIncarnationRecord(&fixture)).statement_split_freeze);
+    fixture[37] = 11;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
+    fixture[53] = 127;
+    try std.testing.expect((try decodeMetadataIncarnationRecord(&fixture)).mounted_timeline);
+    fixture[37] = 10;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
     fixture[53] = 31;
     fixture[37] = 8;
     try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(&fixture));
@@ -21589,7 +21599,7 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: TransitionCommand) !void {
-        defer if (command == .advance_statement_split or command == .publish_statement_split or command == .decide_statement_split or command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
+        defer if (command == .advance_statement_split or command == .publish_statement_split or command == .decide_statement_split or command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline or command == .prepare_mounted_timeline or command == .activate_mounted_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
         try validateTransitionCommandSchemaReaderRequirements(command);
         if (command == .compare_and_replace_table and command.compare_and_replace_table.relation_guard != null)
             try validateTransitionCommandDataGroupIds(command);
@@ -35893,6 +35903,7 @@ pub const RaftApplyStore = struct {
             .activated = if (identity) |id| id.statement_frontier else false,
             .requires_timeline = if (identity) |id| id.statement_timeline else false,
             .requires_split = if (identity) |id| id.statement_split else false,
+            .requires_mounted = if (identity) |id| id.mounted_timeline else false,
         };
         if (identity == null and checkpoint == null) {
             if (requireEmptyProjectionTxn(&txn, group)) |_| {
@@ -36089,16 +36100,20 @@ pub const RaftApplyStore = struct {
     }
 
     fn applyStatementTimelineProtocolTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, comptime activate: bool, comptime protocol: enum { raft, mounted }) !void {
-        // Mounted preparations need a distinct replicated command and a
-        // durable decoder requirement before a production caller is allowed.
-        if (protocol == .mounted and !@import("builtin").is_test) @compileError("mounted timeline command is not admitted");
         // Even a stale command raises the durable decoder requirement.
         var identity_buf: [160]u8 = undefined;
         const identity_key = try metadataIncarnationKeyForGroup(&identity_buf, group);
         var identity = try decodeMetadataIncarnationRecord(try txn.get(identity_key));
-        if (!identity.statement_timeline) {
+        if (!identity.statement_timeline or (protocol == .mounted and !identity.mounted_timeline)) {
             identity.statement_timeline = true;
             identity.statement_frontier = true;
+            if (protocol == .mounted) {
+                identity.statement_split = true;
+                identity.statement_split_steps = true;
+                identity.statement_split_retirement = true;
+                identity.statement_split_freeze = true;
+                identity.mounted_timeline = true;
+            }
             try writeMetadataIncarnationRecordTxn(txn, group, identity);
         }
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -40492,7 +40507,7 @@ pub const RaftApplyStore = struct {
             .compare_and_set_job_state, .remove_job_state_if_matches => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
             .publish_statement_split => metadataSnapshotProjectionBit(.metadata_incarnation) | metadataSnapshotProjectionBit(.statement_split_decision) | metadataSnapshotProjectionBit(.statement_activation_intent) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.split_transition) | metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.catalog_revision),
             .decide_statement_split => metadataSnapshotProjectionBit(.metadata_incarnation) | metadataSnapshotProjectionBit(.statement_split_freeze) | metadataSnapshotProjectionBit(.statement_split_decision),
-            .prepare_statement_timeline, .activate_statement_timeline => metadataSnapshotProjectionBit(.metadata_incarnation) | metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.statement_activation_intent) | metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
+            .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => metadataSnapshotProjectionBit(.metadata_incarnation) | metadataSnapshotProjectionBit(.table_transition_fence) | metadataSnapshotProjectionBit(.statement_activation_intent) | metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
             .publish_statement_frontier => metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.metadata_incarnation),
             .compare_and_set_backup_cohort => metadataSnapshotProjectionBit(.backup_cohort) | metadataSnapshotProjectionBit(.backup_cohort_progress) | metadataSnapshotProjectionBit(.backup_cohort_lock),
             .upsert_reallocation_request, .remove_reallocation_request => metadataSnapshotProjectionBit(.reallocation_request) |
@@ -44431,6 +44446,8 @@ pub const RaftApplyStore = struct {
             .decide_statement_split => |bytes| try self.applyStatementSplitDecisionTxn(txn, group_id, bytes),
             .prepare_statement_timeline => |bytes| try self.applyStatementTimelineTxn(txn, group_id, bytes, false),
             .activate_statement_timeline => |bytes| try self.applyStatementTimelineTxn(txn, group_id, bytes, true),
+            .prepare_mounted_timeline => |bytes| try self.applyStatementTimelineProtocolTxn(txn, group_id, bytes, false, .mounted),
+            .activate_mounted_timeline => |bytes| try self.applyStatementTimelineProtocolTxn(txn, group_id, bytes, true, .mounted),
             .publish_statement_frontier => |bytes| try self.publishStatementFrontierTxn(txn, group_id, bytes),
             .compare_and_set_backup_cohort => |record| {
                 try self.applyBackupCohortTxn(txn, group_id, record);
@@ -59270,12 +59287,14 @@ const transition_magic = "afmd1";
 const statement_prefixes = [_][transition_magic.len + 1]u8{
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.publish_statement_frontier)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.prepare_statement_timeline)},
+    transition_magic.* ++ [_]u8{@backingInt(TransitionTag.prepare_mounted_timeline)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.legacy_statement_split_step)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.retire_statement_split_v3)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.advance_statement_split)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.publish_statement_split)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.decide_statement_split)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.activate_statement_timeline)},
+    transition_magic.* ++ [_]u8{@backingInt(TransitionTag.activate_mounted_timeline)},
 };
 
 fn statementEntry(bytes: []const u8) bool {
@@ -59309,7 +59328,8 @@ pub const FrontierAdmission = struct {
         const status = try store.statementProtocol(group, .{});
         const api = @import("../api.zig");
         if ((status.requires_timeline and !api.timeline_decoder_ready) or
-            (status.requires_split and !api.statement_split_decoder_ready))
+            (status.requires_split and !api.statement_split_decoder_ready) or
+            (status.requires_mounted and !api.mounted_timeline_decoder_ready))
             return error.TableTopologyProtocolUpgradeRequired;
         self.recordProtocol(status);
         self.group_id = group;
@@ -59654,6 +59674,7 @@ const metadata_incarnation_extension_frontier_version: u16 = 5;
 // the trailing marker so flipping the version alone cannot opt in.
 const metadata_incarnation_extension_split_version: u16 = 7;
 const metadata_incarnation_extension_freeze_version: u16 = 10;
+const metadata_incarnation_extension_mounted_version: u16 = 11;
 const metadata_incarnation_extension_retirement_version: u16 = 9;
 const metadata_incarnation_extension_steps_version: u16 = 8;
 const metadata_incarnation_extension_timeline_version: u16 = 6;
@@ -59663,6 +59684,7 @@ const MetadataIncarnationRecord = struct {
     statement_split_steps: bool = false,
     statement_split_retirement: bool = false,
     statement_split_freeze: bool = false,
+    mounted_timeline: bool = false,
     statement_timeline: bool = false,
 
     incarnation: metadata_incarnation.MetadataClusterIncarnation,
@@ -59672,7 +59694,7 @@ const MetadataIncarnationRecord = struct {
     schema_reader_floor: metadata_table_manager.SchemaReaderFloor = .{},
 
     fn decoderFloor(self: @This()) u8 {
-        return if (self.statement_split_freeze) 63 else if (self.statement_split_retirement) 31 else if (self.statement_split_steps) 15 else if (self.statement_split) 7 else if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
+        return if (self.mounted_timeline) 127 else if (self.statement_split_freeze) 63 else if (self.statement_split_retirement) 31 else if (self.statement_split_steps) 15 else if (self.statement_split) 7 else if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
     }
 };
 
@@ -59971,7 +59993,8 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     var pos: usize = incarnation_len + metadata_incarnation_extension_magic.len;
     const extension_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
-    const freeze = extension_version == metadata_incarnation_extension_freeze_version;
+    const mounted = extension_version == metadata_incarnation_extension_mounted_version;
+    const freeze = mounted or extension_version == metadata_incarnation_extension_freeze_version;
     const retirement = freeze or extension_version == metadata_incarnation_extension_retirement_version;
     const steps = retirement or extension_version == metadata_incarnation_extension_steps_version;
     const split_decision = steps or extension_version == metadata_incarnation_extension_split_version;
@@ -59992,7 +60015,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     const expected_len = incarnation_len + minimum_extension_len + trailing_len + @as(usize, @intFromBool(frontier));
     if (encoded.len != expected_len) return error.InvalidMetadataIncarnation;
     // A version-bit change on an old schema record cannot activate the feature.
-    if (frontier and encoded[expected_len - 1] != @as(u8, if (freeze) 63 else if (retirement) 31 else if (steps) 15 else if (split_decision) 7 else if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
+    if (frontier and encoded[expected_len - 1] != @as(u8, if (mounted) 127 else if (freeze) 63 else if (retirement) 31 else if (steps) 15 else if (split_decision) 7 else if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
     const runtime_status_record_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
     if (runtime_status_record_version != 0 and
@@ -60026,6 +60049,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
         .statement_split_steps = steps,
         .statement_split_retirement = retirement,
         .statement_split_freeze = freeze,
+        .mounted_timeline = mounted,
         .statement_timeline = timeline,
         .runtime_status_record_version = runtime_status_record_version,
         .dense_native_storage_protocol_activated_version = dense_native_storage_protocol_activated_version,
@@ -60052,7 +60076,7 @@ fn writeMetadataIncarnationRecordTxn(
     pos += metadata_incarnation_extension_magic.len;
     const has_topology_floor = record.relational_topology_protocol_activated_version != 0;
     const has_reader_floor = record.statement_frontier or record.schema_reader_floor.active();
-    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_split_freeze) metadata_incarnation_extension_freeze_version else if (record.statement_split_retirement) metadata_incarnation_extension_retirement_version else if (record.statement_split_steps) metadata_incarnation_extension_steps_version else if (record.statement_split) metadata_incarnation_extension_split_version else if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
+    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.mounted_timeline) metadata_incarnation_extension_mounted_version else if (record.statement_split_freeze) metadata_incarnation_extension_freeze_version else if (record.statement_split_retirement) metadata_incarnation_extension_retirement_version else if (record.statement_split_steps) metadata_incarnation_extension_steps_version else if (record.statement_split) metadata_incarnation_extension_split_version else if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
     pos += @sizeOf(u16);
     std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], record.runtime_status_record_version, .little);
     pos += @sizeOf(u16);
@@ -60073,6 +60097,7 @@ fn writeMetadataIncarnationRecordTxn(
         std.mem.writeInt(u32, encoded[pos..][0..4], record.schema_reader_floor.encoding_version, .little);
         pos += 4;
     }
+    if (record.mounted_timeline and !record.statement_split_freeze) return error.InvalidMetadataIncarnation;
     if (record.statement_split_freeze and !record.statement_split_retirement) return error.InvalidMetadataIncarnation;
     if (record.statement_split_retirement and !record.statement_split_steps) return error.InvalidMetadataIncarnation;
     if (record.statement_split_steps and !record.statement_split) return error.InvalidMetadataIncarnation;
@@ -60563,12 +60588,14 @@ const TransitionTag = enum(u8) {
     remove_restore_job_if_matches = 53,
     publish_statement_frontier = 116,
     activate_statement_timeline = 118,
+    activate_mounted_timeline = 125,
     legacy_statement_split_step = 121,
     retire_statement_split_v3 = 122,
     advance_statement_split = 123,
     publish_statement_split = 120,
     decide_statement_split = 119,
     prepare_statement_timeline = 117,
+    prepare_mounted_timeline = 124,
     compare_and_set_backup_cohort = 61,
     compare_and_set_online_merge = 62,
     admit_online_merge = 63,
@@ -61216,6 +61243,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             try out.append(alloc, @backingInt(TransitionTag.activate_statement_timeline));
             try appendRequiredString(alloc, &out, bytes);
         },
+        .activate_mounted_timeline => |bytes| {
+            try validateTransitionCommandDataGroupIds(command);
+            try out.append(alloc, @backingInt(TransitionTag.activate_mounted_timeline));
+            try appendRequiredString(alloc, &out, bytes);
+        },
         .publish_statement_split => |bytes| {
             try validateTransitionCommandDataGroupIds(command);
             try out.append(alloc, @backingInt(TransitionTag.publish_statement_split));
@@ -61229,6 +61261,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .prepare_statement_timeline => |bytes| {
             try validateTransitionCommandDataGroupIds(command);
             try out.append(alloc, @backingInt(TransitionTag.prepare_statement_timeline));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .prepare_mounted_timeline => |bytes| {
+            try validateTransitionCommandDataGroupIds(command);
+            try out.append(alloc, @backingInt(TransitionTag.prepare_mounted_timeline));
             try appendRequiredString(alloc, &out, bytes);
         },
         .compare_and_set_backup_cohort => |record| {
@@ -62028,6 +62065,13 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             try validateTransitionCommandDataGroupIds(command);
             break :blk command;
         },
+        .activate_mounted_timeline => blk: {
+            const value = try readRequiredString(alloc, encoded, &pos);
+            errdefer alloc.free(value);
+            const command: TransitionCommand = .{ .activate_mounted_timeline = value };
+            try validateTransitionCommandDataGroupIds(command);
+            break :blk command;
+        },
         .publish_statement_split => blk: {
             const value = try readRequiredString(alloc, encoded, &pos);
             errdefer alloc.free(value);
@@ -62046,6 +62090,13 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             const value = try readRequiredString(alloc, encoded, &pos);
             errdefer alloc.free(value);
             const command: TransitionCommand = .{ .prepare_statement_timeline = value };
+            try validateTransitionCommandDataGroupIds(command);
+            break :blk command;
+        },
+        .prepare_mounted_timeline => blk: {
+            const value = try readRequiredString(alloc, encoded, &pos);
+            errdefer alloc.free(value);
+            const command: TransitionCommand = .{ .prepare_mounted_timeline = value };
             try validateTransitionCommandDataGroupIds(command);
             break :blk command;
         },
@@ -62782,26 +62833,50 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         _ = try wrong_intent.digest(a);
         const wrong_bytes = try std.json.Stringify.valueAlloc(a, wrong_intent, .{});
         defer a.free(wrong_bytes);
-        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, wrong_bytes, false, .mounted);
+        try store.applyTransitionCommandTxn(&txn, metadata_group, .{ .prepare_mounted_timeline = wrong_bytes });
         try std.testing.expect(try RaftApplyStore.stagingGet(&txn, key) == null);
-        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, bytes, false, .mounted);
+        var identity_buf: [160]u8 = undefined;
+        const metadata_key = try metadataIncarnationKeyForGroup(&identity_buf, metadata_group);
+        // Even a lost CAS has committed the decoder requirement.
+        try std.testing.expectEqual(127, (try decodeMetadataIncarnationRecord(try txn.get(metadata_key))).decoderFloor());
+        const wire = try encodeTransitionCommand(a, .{ .prepare_mounted_timeline = bytes });
+        defer a.free(wire);
+        try std.testing.expect(statementEntry(wire));
+        var decoded = (try decodeTransitionCommand(a, wire)).?;
+        defer decoded.deinit(a);
+        try std.testing.expectEqualStrings(bytes, decoded.prepare_mounted_timeline);
+        try store.applyTransitionCommandTxn(&txn, metadata_group, decoded);
         try std.testing.expectEqualStrings(bytes, (try RaftApplyStore.stagingGet(&txn, key)).?);
         var next = intent;
         next.placement_epoch = 1;
         next.previous = @splat(99);
         const stale = try std.json.Stringify.valueAlloc(a, next, .{});
         defer a.free(stale);
-        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, stale, false, .mounted);
+        try store.applyTransitionCommandTxn(&txn, metadata_group, .{ .prepare_mounted_timeline = stale });
         try std.testing.expectEqualStrings(bytes, (try RaftApplyStore.stagingGet(&txn, key)).?);
         next.previous = try intent.digest(a);
         const successor = try std.json.Stringify.valueAlloc(a, next, .{});
         defer a.free(successor);
-        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, successor, false, .mounted);
-        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, bytes, false, .mounted);
+        try store.applyTransitionCommandTxn(&txn, metadata_group, .{ .prepare_mounted_timeline = successor });
+        try store.applyTransitionCommandTxn(&txn, metadata_group, .{ .prepare_mounted_timeline = bytes });
         try std.testing.expectEqualStrings(successor, (try RaftApplyStore.stagingGet(&txn, key)).?);
         const fence = try store.loadTableTransitionFenceTxn(&txn, metadata_group, table_id);
         try std.testing.expectEqual(base.generation + 1, fence.generation);
         try std.testing.expectEqual(1, fence.active_count);
+        const ack = try statement_activation.Ack.mountedFixture(a, next, 0, roots[0], observation.quepaxa.?);
+        const final = try std.json.Stringify.valueAlloc(a, statement_activation.Activation{ .intent = next, .acknowledgments = &.{ack} }, .{});
+        defer a.free(final);
+        try store.applyTransitionCommandTxn(&txn, metadata_group, .{ .activate_statement_timeline = final });
+        try std.testing.expectEqualStrings(successor, (try RaftApplyStore.stagingGet(&txn, key)).?);
+        const activation_wire = try encodeTransitionCommand(a, .{ .activate_mounted_timeline = final });
+        defer a.free(activation_wire);
+        try std.testing.expect(statementEntry(activation_wire));
+        var activation = (try decodeTransitionCommand(a, activation_wire)).?;
+        defer activation.deinit(a);
+        try std.testing.expectEqualStrings(final, activation.activate_mounted_timeline);
+        try store.applyTransitionCommandTxn(&txn, metadata_group, activation);
+        try std.testing.expect((try StatementActivationReceipt.read((try RaftApplyStore.stagingGet(&txn, key)).?)) != null);
+        try std.testing.expectEqual(0, (try store.loadTableTransitionFenceTxn(&txn, metadata_group, table_id)).active_count);
     }
 
     const plan: handoff.ReturnPlan = .{
@@ -66773,6 +66848,10 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
             var key_buf: [192]u8 = undefined;
             const state = seen.get(try statementActivationKey(&key_buf, group_id, table_id)) orelse continue;
             if ((StatementActivationReceipt.read(state) catch return error.InvalidMetadataSnapshot) == null) continue;
+            // Placement genesis survives a return to Raft. Only a range
+            // still mounted at the cut requires the mounted codec.
+            if (!authority.?.mounted_timeline and seen.contains(try placementGenesisKeyForGroup(&key_buf, group_id, owner)) and
+                !seen.contains(try nativeReturnCutoverKey(&key_buf, group_id, owner))) return error.InvalidMetadataSnapshot;
             if (!std.mem.eql(u8, row.key, try rangeKeyForGroup(&key_buf, group_id, owner))) return error.InvalidMetadataSnapshot;
             const bucket = try cuts.getOrPut(cut_alloc, table_id);
             if (!bucket.found_existing) bucket.value_ptr.* = .empty;
@@ -66818,6 +66897,7 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: []c
                 continue;
             }
             const intent = statement_activation.decode(a, statement_activation.Intent, row.value) catch return error.InvalidMetadataSnapshot;
+            if (intent.usesQuePaxa() and !floor.mounted_timeline) return error.InvalidMetadataSnapshot;
             _ = intent.digest(a) catch return error.InvalidMetadataSnapshot;
             var key: [192]u8 = undefined;
             if (intent.metadata_group != group_id or !std.meta.eql(intent.incarnation, floor.incarnation) or

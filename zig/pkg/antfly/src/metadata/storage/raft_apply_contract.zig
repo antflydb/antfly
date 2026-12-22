@@ -437,6 +437,7 @@ pub const StatementProtocolObservation = struct {
     // Durable decoder requirements survive retirement of the last table.
     requires_timeline: bool = false,
     requires_split: bool = false,
+    requires_mounted: bool = false,
 };
 
 pub const ActivationCandidate = struct { id: u64, target: system_catalog.Target };

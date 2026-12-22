@@ -371,7 +371,7 @@ pub const RaftApplyStore = struct {
         return self.projection(u64, .{ .kind = .resolve_table_create_identity, .group_id = group_id, .arg0 = initial });
     }
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: physical_metadata.TransitionCommand) !void {
-        defer if (command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
+        defer if (command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline or command == .prepare_mounted_timeline or command == .activate_mounted_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
         const encoded = try physical_metadata.encodeTransitionCommand(self.alloc, command);
         defer self.alloc.free(encoded);
         _ = try self.projection(bool, .{ .kind = .standalone_command, .group_id = group_id, .key = .fromSlice(encoded) });

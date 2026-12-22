@@ -1384,6 +1384,19 @@ pub const Ack = struct {
         return signOrdered(a, intent, ordinal, installed, signer, null);
     }
 
+    pub fn mountedFixture(a: std.mem.Allocator, intent: Intent, ordinal: usize, signer: root_signing.State, prefix: QuePaxaPrefix) !Ack {
+        if (!@import("builtin").is_test) @compileError("synthetic baseline is test-only");
+        const route = intent.ranges[ordinal];
+        const binding = visibility.Binding{ .root = route.primary_root, .namespace = .{ .table_id = intent.table, .shard_id = route.shard, .range_id = route.range } };
+        const instant = Time.tick(intent.baseline);
+        return signOrdered(a, intent, ordinal, .{ .binding = binding, .progress = .{
+            .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = binding.domain().? },
+            .position = .{ .term = prefix.config.epoch, .index = prefix.index },
+            .closed = instant,
+            .last = instant,
+        } }, signer, prefix);
+    }
+
     fn signOrdered(a: std.mem.Allocator, intent: Intent, ordinal: usize, installed: visibility.InstalledBaseline, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Ack {
         if (ordinal >= intent.ranges.len) return error.InvalidTableTransitionFence;
         const route = intent.ranges[ordinal];
