@@ -26104,6 +26104,13 @@ static id<MTLComputeCommandEncoder> antfly_metal_stage_timing_compute_encoder(
     if (frame == NULL || frame->selected == 0 || frame->complete == 0 ||
         frame->buffer == nil || frame->reserved == 0)
     {
+        // A planned scope is an encoder like any other to the encoder trace;
+        // without this its kernels read as a gap before the next encoder.
+        id<MTLComputeCommandEncoder> timed =
+            runtime != NULL && runtime->active_frame_cb == command_buffer && runtime->active_stage_sample.selected == 0
+                ? antfly_metal_encoder_timing_encoder(runtime->device, command_buffer, concurrent)
+                : nil;
+        if (timed != nil) return timed;
         return concurrent
             ? [command_buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
             : [command_buffer computeCommandEncoder];
