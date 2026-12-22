@@ -26915,15 +26915,25 @@ pub const Node = struct {
         errdefer transcriber.deinit();
         const model_path = transcriber.model_path orelse return error.ModelNotFound;
         stage.* = .manifest;
-        // A warm single-directory checkpoint carries its generation's
-        // manifest and sessions: clone and reuse them instead of reading the
-        // model directory again on every request. The cached lookup checks
-        // the request's publication like a load does.
+        // A cold load decides the layout from the directory: an
+        // encoder/decoder pair runs as a composite, anything else binds the
+        // single-directory runtime and records that on it. A warm request of
+        // the same managed generation reuses that recorded decision, with the
+        // runtime's manifest, instead of reading the directory again; the
+        // cached lookup checks the request's publication like a load does.
+        // Without a recorded decision the request takes the cold path.
         var warm: ?model_manager_mod.ModelHandle = if (platform.env.getenvBool("ANTFLY_TRANSCRIBER_DISABLE_WARM_RUNTIME"))
             null
         else
             try self.model_manager.acquireCachedFromDirWithControl(model_path, control);
         defer if (warm) |*handle| handle.release();
+        if (warm) |*handle| {
+            const loaded = handle.get();
+            if (loaded.manifest.managed_publication == null or !loaded.transcriber_single_directory.load(.acquire)) {
+                handle.release();
+                warm = null;
+            }
+        }
         transcriber.manifest = if (warm) |*handle|
             try handle.get().manifest.clone(allocator)
         else
@@ -26950,8 +26960,7 @@ pub const Node = struct {
             return;
         }
         const enc_dec_mod = @import("../pipelines/encoder_decoder.zig");
-        const warm_whisper = if (warm) |*handle| session_factory.getWhisperConfig(handle.get().session) != null else false;
-        if (warm_whisper) {
+        if (warm != null) {
             transcriber.model_handle = warm;
             warm = null;
             try bindWhisperModel(transcriber, stage);
@@ -26974,6 +26983,7 @@ pub const Node = struct {
         } else |_| {
             transcriber.model_handle = try self.model_manager.acquireFromDirWithControl(model_path, control);
             try bindWhisperModel(transcriber, stage);
+            transcriber.model_handle.?.get().transcriber_single_directory.store(true, .release);
         }
     }
 

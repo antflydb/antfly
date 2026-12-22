@@ -776,6 +776,11 @@ pub const Runtime = struct {
     florence_reader_config: ?vision_config.RuntimeConfig = null,
     chat_tmpl: ?*ChatTemplate = null,
     whisper_prompt_cache: ?whisper_prompt.PromptCache = null,
+    /// Set once a cold transcriber load of this managed generation found no
+    /// encoder/decoder pair in its directory and bound this runtime instead.
+    /// A warm request then takes the same branch without re-reading the
+    /// directory; the generation fences the decision.
+    transcriber_single_directory: std.atomic.Value(bool) = .init(false),
     whisper_prompt_admission: ?runtime.tier.memory.AdmissionLease = null,
     /// The model shipped a chat template that we could not parse, so chat requests fall
     /// back to raw prompting. Distinct from `chat_tmpl == null` with no template at all.
