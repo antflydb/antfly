@@ -7078,21 +7078,65 @@ pub const IndexManager = struct {
             };
         }
 
-        fn generatedEmbeddingRequired(
+        pub const GeneratedInputs = struct {
             extracted: mapper.ExtractedWrite,
+            direct: []const []const u8 = &.{},
+
+            fn satisfied(self: *const @This(), kind: enrichment_types.GeneratedEnrichmentKind, index: []const u8) bool {
+                if (generatedConsumerSatisfied(self.extracted, kind, index)) return true;
+                for (self.direct) |name| if (std.mem.eql(u8, name, index)) return true;
+                return false;
+            }
+        };
+
+        /// Stored rows only need the identities of the supplied vectors.
+        /// Stream the same field checks as the live planner. A large array in
+        /// an unrelated field never needs a second JSON tree, and each vector
+        /// can be released immediately after validation.
+        pub fn storedReplayInputs(
+            self: *const WritePlanSnapshot,
+            a: Allocator,
+            extracted: mapper.ExtractedWrite,
+            names: *std.ArrayListUnmanaged([]const u8),
+        ) !?GeneratedInputs {
+            const raw = (try extracted.logicalJson()) orelse return null;
+            names.clearRetainingCapacity();
+            if (self.dense_fields.len != 0 and std.mem.indexOfScalar(u8, raw, '[') != null) {
+                for (self.dense_fields) |field| {
+                    if (hasExplicitDenseEmbedding(extracted.dense_embeddings, field.index_name)) continue;
+                    const vector = (try mapper.extractDenseVectorField(a, raw, field.field_name, field.dims)) orelse continue;
+                    a.free(vector);
+                    try names.append(a, field.index_name);
+                }
+            }
+            // A direct sparse vector needs an object inside the root.
+            // Preserve validation of malformed objects, even without arrays.
+            if (self.sparse_fields.len != 0 and std.mem.countScalar(u8, raw, '{') > 1) {
+                for (self.sparse_fields) |field| {
+                    if (hasExplicitSparseEmbedding(extracted.sparse_embeddings, field.index_name)) continue;
+                    var vector = (try mapper.extractSparseVectorField(a, raw, field.field_name)) orelse continue;
+                    vector.deinit(a);
+                    try names.append(a, field.index_name);
+                }
+            }
+            return .{ .extracted = extracted, .direct = names.items };
+        }
+
+        fn generatedEmbeddingRequired(
+            inputs: GeneratedInputs,
             request: enrichment_types.GeneratedEnrichmentRequest,
         ) bool {
             if (request.kind != .dense_embedding and request.kind != .sparse_embedding) return false;
             if (request.consumer_indexes.len == 0)
-                return !generatedConsumerSatisfied(extracted, request.kind, request.index_name);
+                return !inputs.satisfied(request.kind, request.index_name);
             for (request.consumer_indexes) |consumer|
-                if (!generatedConsumerSatisfied(extracted, request.kind, consumer)) return true;
+                if (!inputs.satisfied(request.kind, consumer)) return true;
             return false;
         }
 
         fn generatedChunkRequired(
             self: WritePlanSnapshot,
-            extracted: mapper.ExtractedWrite,
+            inputs: GeneratedInputs,
             template_index: usize,
         ) bool {
             const request = self.generated_templates[template_index];
@@ -7100,21 +7144,21 @@ pub const IndexManager = struct {
             if (request.independently_required or request.full_text_index or request.consumer_indexes.len > 0) return true;
             for (self.chunk_dependents[template_index]) |dependent_index| {
                 const consumer = self.generated_templates[dependent_index];
-                if (!generatedEmbeddingRequired(extracted, consumer)) continue;
+                if (!generatedEmbeddingRequired(inputs, consumer)) continue;
                 return true;
             }
             return false;
         }
 
-        fn generatedTemplateRequired(
+        pub fn generatedTemplateRequired(
             self: WritePlanSnapshot,
-            extracted: mapper.ExtractedWrite,
+            inputs: GeneratedInputs,
             template_index: usize,
         ) bool {
             const request = self.generated_templates[template_index];
             return switch (request.kind) {
-                .dense_embedding, .sparse_embedding => generatedEmbeddingRequired(extracted, request),
-                .chunk_text => self.generatedChunkRequired(extracted, template_index),
+                .dense_embedding, .sparse_embedding => generatedEmbeddingRequired(inputs, request),
+                .chunk_text => self.generatedChunkRequired(inputs, template_index),
                 // Asset enrichments are explicit producers in their own right,
                 // not merely implementation details of an index consumer.
                 .asset => true,
@@ -7137,7 +7181,7 @@ pub const IndexManager = struct {
                 requests.deinit(alloc);
             }
             for (self.generated_templates, 0..) |template, template_index| {
-                if (!self.generatedTemplateRequired(extracted, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
+                if (!self.generatedTemplateRequired(.{ .extracted = extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
 
                 var request = try enrichment_types.cloneGeneratedRequest(alloc, template);
                 errdefer enrichment_types.freeGeneratedRequest(alloc, request);
@@ -7216,7 +7260,7 @@ pub const IndexManager = struct {
             }
             for (self.generated_templates, 0..) |template, template_index| {
                 if (context) |control| try control.check();
-                if (!self.generatedTemplateRequired(extracted, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
+                if (!self.generatedTemplateRequired(.{ .extracted = extracted }, template_index) or !enrichment_types.appliesToDocument(template, doc_key)) continue;
                 // Charge request/coverage/pending bookkeeping before any
                 // descriptor or consumer-list allocation, including deferred
                 // producers whose work still has to be represented in replay.
