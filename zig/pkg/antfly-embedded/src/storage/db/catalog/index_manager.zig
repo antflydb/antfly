@@ -221,7 +221,6 @@ var hbc_defer_bulk_quantized_rebuild_cache: std.atomic.Value(u8) = .init(0);
 var bench_hbc_metrics_cache: std.atomic.Value(u8) = .init(0);
 var bench_text_metrics_cache: std.atomic.Value(u8) = .init(0);
 var bench_text_profile_cache: std.atomic.Value(u8) = .init(0);
-var bench_memory_attribution_cache: std.atomic.Value(u8) = .init(0);
 var bench_memory_layout_detail_cache: std.atomic.Value(u8) = .init(0);
 var bench_memory_attribution_every_cache: std.atomic.Value(usize) = .init(0);
 var bench_memory_attribution_counter: platform.atomic.Value(u64) = .init(0);
@@ -11066,6 +11065,7 @@ pub const IndexManager = struct {
         batch_segments: usize,
     ) void {
         if (!memoryAttributionSampleDue()) return;
+        hbc_mod.logBenchMemory(self.hbc_cache, self.resource_manager);
 
         const memory = process_memory.snapshot();
         const text_stats = self.snapshotTextMemoryAttributionWithDetail(memoryLayoutDetailEnabled());
@@ -20998,21 +20998,11 @@ pub const IndexManager = struct {
             const ids = try alloc.alloc(u64, ordinals.len);
             errdefer alloc.free(ids);
             const txn = try self.documentReadTxn();
-            var values: [256]?[]const u8 = undefined;
-            var start: usize = 0;
-            while (start < ids.len) {
-                const end = start + @min(values.len, ids.len - start);
-                const batch = values[0 .. end - start];
-                var permit = try resource_manager_mod.StorageIo.acquireFor(self.source.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.source.context.manager.io);
-                defer permit.release();
-                try readDenseOrdinalMappings(alloc, txn, self.entry.config.name, ordinals[start..end], batch);
-                for (ids[start..end], batch) |*id, raw| {
-                    const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
-                    if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
-                    id.* = std.mem.readInt(u64, bytes[0..8], .little);
-                }
-                start = end;
-            }
+            const manager = self.source.context.manager;
+            const allow_ranges = if (manager.resource_manager) |rm| rm.dense_snapshot_ordinal_ranges else false;
+            var reader = SnapshotOrdinalReader{ .alloc = alloc, .txn = txn, .index_name = self.entry.config.name };
+            defer reader.close();
+            try reader.readAll(ordinals, ids, allow_ranges, manager.resource_manager, manager.io);
             return ids;
         }
         pub fn lookupDocKey(self: *@This(), vector_id: u64) !?[]u8 {
@@ -34128,24 +34118,7 @@ pub const IndexManager = struct {
         return enabled;
     }
 
-    fn memoryAttributionEnabled() bool {
-        const cached = bench_memory_attribution_cache.load(.monotonic);
-        if (cached != 0) return cached == 2;
-        if (comptime builtin.os.tag == .freestanding) {
-            bench_memory_attribution_cache.store(1, .monotonic);
-            return false;
-        }
-        const raw_z = getenv("ANTFLY_BENCH_MEMORY_ATTRIBUTION") orelse {
-            bench_memory_attribution_cache.store(1, .monotonic);
-            return false;
-        };
-        const raw = std.mem.span(raw_z);
-        const enabled = !(std.mem.eql(u8, raw, "0") or
-            std.ascii.eqlIgnoreCase(raw, "false") or
-            std.ascii.eqlIgnoreCase(raw, "no"));
-        bench_memory_attribution_cache.store(if (enabled) 2 else 1, .monotonic);
-        return enabled;
-    }
+    const memoryAttributionEnabled = hbc_mod.memoryAttributionEnabled;
 
     fn memoryAttributionSampleDue() bool {
         if (!memoryAttributionEnabled()) return false;
@@ -38172,30 +38145,167 @@ pub const IndexManager = struct {
         return span <= ordinals.len + ordinals.len / 8;
     }
 
+    const snapshot_ordinal_batch = 256;
+
+    // Keep the existing per-permit batch bound. At most one additional
+    // ordinal per requested mapping allows interleaved tenant copies.
+    // Repeated ordinals need positional point lookups even in a tight span.
+    fn snapshotOrdinalRun(ordinals: []const doc_identity.DocOrdinal) bool {
+        if (ordinals.len != snapshot_ordinal_batch) return false;
+        if (ordinals[ordinals.len - 1] -| ordinals[0] >= 2 * snapshot_ordinal_batch) return false;
+        for (ordinals[1..], ordinals[0 .. ordinals.len - 1]) |next, prev| {
+            if (next <= prev) return false;
+        }
+        return true;
+    }
+
+    // Keep the merge cursor and its table leases across consecutive dense
+    // batches on the same pinned transaction. Seek each batch independently
+    // so a gap never adds unrequested work to either batch.
+    const SnapshotOrdinalReader = struct {
+        alloc: Allocator,
+        txn: *docstore_mod.DocStore.Txn,
+        index_name: []const u8,
+        stream: ?struct { first: []u8, cursor: docstore_mod.DocStore.Txn.CursorAdapter } = null,
+
+        const Pages = resource_manager_mod.ProjectionPageCache.Cache;
+        const page_ordinals = 5 * snapshot_ordinal_batch;
+
+        // Dense ordinal values are inline primary metadata. Sharing the
+        // decoded bytes requires a proof of the complete pinned backend
+        // view. Neither a live ordinal map nor the replay number suffices.
+        fn cacheContext(self: *@This(), rm: *resource_manager_mod.ResourceManager, ordinals: []const u32, dst: []u8) ?Pages.MappingScan {
+            const txn = if (self.txn.read) |*t| t else return null;
+            const version = txn.snapshotCacheKey(dst[2..]) orelse return null;
+            if (self.index_name.len > dst.len - 2 - version.len) return null;
+            std.mem.writeInt(u16, dst[0..2], @intCast(version.len), .little);
+            const source = dst[0 .. 2 + version.len + self.index_name.len];
+            @memcpy(source[2 + version.len ..], self.index_name);
+            const cache = rm.snapshotOrdinalCache() orelse return null;
+            return cache.mappingScan(source, ordinals);
+        }
+
+        fn readAll(self: *@This(), ordinals: []const u32, ids: []u64, allow_ranges: bool, rm: ?*resource_manager_mod.ResourceManager, io: ?std.Io) !void {
+            const StorageIo = resource_manager_mod.StorageIo;
+            var source: [512]u8 = undefined;
+            var cached = if (allow_ranges and rm != null and ordinals.len >= snapshot_ordinal_batch and snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch]))
+                self.cacheContext(rm.?, ordinals, &source)
+            else
+                null;
+            defer if (cached) |*scan| scan.finish();
+            var start: usize = 0;
+            while (start < ids.len) {
+                // A single cache page holds up to five complete batches.
+                // Consecutive slots avoid self-eviction on long filters.
+                const requested = @min(ids.len - start, page_ordinals);
+                const full = requested - requested % snapshot_ordinal_batch;
+                const end = start + if (full != 0) full else requested;
+                const pos = start;
+                var admit: ?Pages.Mapping = null;
+                if (cached) |*scan| if (full != 0) {
+                    switch (scan.copy(start / page_ordinals, ordinals[start..end], ids[start..end])) {
+                        .hit => {
+                            try StorageIo.checkCurrent();
+                            start = end;
+                            continue;
+                        },
+                        .admit => |key| admit = key,
+                        .miss => {},
+                    }
+                };
+                while (start < end) {
+                    const stop = start + @min(snapshot_ordinal_batch, end - start);
+                    var permit = try StorageIo.acquireFor(rm, StorageIo.current, io);
+                    defer permit.release();
+                    // Drop block pins before handing the slot to another
+                    // reader or queuing for the next one.
+                    defer if (permit.owner != null) self.close();
+                    const batch = ordinals[start..stop];
+                    const stream = allow_ranges and snapshotOrdinalRun(batch);
+                    if (!stream) admit = null;
+                    try self.read(batch, ids[start..stop], stream);
+                    start = stop;
+                }
+                if (admit) |key| cached.?.cache.putMapping(key, ids[pos..end]);
+            }
+        }
+
+        fn close(self: *@This()) void {
+            if (self.stream) |*s| {
+                s.cursor.close();
+                self.alloc.free(s.first);
+                self.stream = null;
+            }
+        }
+
+        fn read(self: *@This(), ordinals: []const doc_identity.DocOrdinal, ids: []u64, use_range: bool) !void {
+            std.debug.assert(ids.len == ordinals.len and ids.len <= snapshot_ordinal_batch);
+            if (use_range) {
+                const width = @sizeOf(doc_identity.DocOrdinal);
+                if (self.stream) |*s| {
+                    // The cursor borrows only the immutable prefix.
+                    std.mem.writeInt(doc_identity.DocOrdinal, s.first[s.first.len - width ..][0..width], ordinals[0], .big);
+                } else {
+                    const first = try denseOrdinalMappingKey(self.alloc, self.index_name, ordinals[0]);
+                    errdefer self.alloc.free(first);
+                    self.stream = .{
+                        .first = first,
+                        .cursor = try self.txn.openForwardPrefixCursor(first[0 .. first.len - width]),
+                    };
+                }
+                const s = &self.stream.?;
+                return scanDenseOrdinalRange(&s.cursor, s.first, ordinals, ids);
+            }
+
+            self.close();
+            var scratch: [snapshot_ordinal_batch]?[]const u8 = undefined;
+            const values = scratch[0..ids.len];
+            try readDenseOrdinalMappings(self.alloc, self.txn, self.index_name, ordinals, values);
+            for (ids, values) |*id, raw| {
+                const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
+                if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
+                id.* = std.mem.readInt(u64, bytes[0..8], .little);
+            }
+        }
+    };
+
     fn readDenseOrdinalRange(alloc: Allocator, txn: anytype, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8, storage: [][8]u8) !void {
         std.debug.assert(values.len == ordinals.len and storage.len == ordinals.len);
         @memset(values, null);
         const first = try denseOrdinalMappingKey(alloc, index_name, ordinals[0]);
         defer alloc.free(first);
-        const prefix = first[0 .. first.len - @sizeOf(doc_identity.DocOrdinal)];
         var cursor = try txn.openCursor();
         defer cursor.close();
+        try scanDenseOrdinalRange(&cursor, first, ordinals, .{ .values = values, .storage = storage });
+    }
+
+    // A detached snapshot requires every mapping in order. Decode directly
+    // into its output before advancing the cursor. The general lookup keeps
+    // gaps for legacy fallback and owns copies of the values it found.
+    fn scanDenseOrdinalRange(cursor: anytype, first: []const u8, ordinals: []const doc_identity.DocOrdinal, out: anytype) !void {
+        const snapshot = @TypeOf(out) == []u64;
+        const prefix = first[0 .. first.len - @sizeOf(doc_identity.DocOrdinal)];
         var row = try cursor.seekAtOrAfter(first);
         var pos: usize = 0;
         while (row) |kv| : (row = try cursor.next()) {
             if (!std.mem.startsWith(u8, kv.key, prefix)) break;
             if (kv.key.len != first.len) continue;
             const ordinal = std.mem.readInt(doc_identity.DocOrdinal, kv.key[prefix.len..][0..@sizeOf(doc_identity.DocOrdinal)], .big);
+            if (snapshot and ordinals[pos] < ordinal) return error.DenseSnapshotNeedsPrimary;
             while (pos < ordinals.len and ordinals[pos] < ordinal) pos += 1;
             if (pos == ordinals.len) break;
             if (ordinals[pos] != ordinal) continue;
             if (kv.value.len != 8) return error.InvalidDenseVectorMetadata;
-            // Cursor storage can be invalidated by next() or close().
-            @memcpy(&storage[pos], kv.value);
-            values[pos] = &storage[pos];
+            if (snapshot) {
+                out[pos] = std.mem.readInt(u64, kv.value[0..8], .little);
+            } else {
+                @memcpy(&out.storage[pos], kv.value);
+                out.values[pos] = &out.storage[pos];
+            }
             pos += 1;
             if (pos == ordinals.len) break;
         }
+        if (snapshot and pos != ordinals.len) return error.DenseSnapshotNeedsPrimary;
     }
 
     fn readDenseOrdinalMappings(alloc: Allocator, txn: anytype, index_name: []const u8, lookup_ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8) !void {
@@ -49148,6 +49258,192 @@ test "dense bulk-ingest uses recursive bulk build for large empty index batch" {
     try std.testing.expectEqual(before_profile.insert_calls, after_profile.insert_calls);
 }
 
+test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot reads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = IndexManager.snapshot_ordinal_batch;
+    var ordinals: [n]u32 = undefined;
+    var writes: [2 * n]docstore_mod.KVPair = undefined;
+    for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(i + 1);
+    for (&writes, 0..) |*write, i| {
+        const bytes = try a.create([8]u8);
+        std.mem.writeInt(u64, bytes, @intCast(3 * i + 7), .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "snapshot", @intCast(i + 1)), .value = bytes };
+    }
+    try store.putBatchWithReplay(null, &writes, &.{}, null);
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals));
+    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0 .. n - 1]));
+    var points: [n]u64 = undefined;
+    var ranges: [n]u64 = undefined;
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        var reader = IndexManager.SnapshotOrdinalReader{ .alloc = failing.allocator(), .txn = &txn, .index_name = "snapshot" };
+        defer reader.close();
+        try reader.read(&ordinals, &points, false);
+        // Opening the cursor after publication must still read the same
+        // transaction as the earlier point lookups.
+        try store.delete(writes[55].key);
+        try store.put(writes[57].key, "x");
+        try reader.read(&ordinals, &ranges, true);
+        try std.testing.expectEqualSlices(u64, &points, &ranges);
+        // A second full batch may repeat the last ordinal of the first.
+        // Reuse the seek key and the original snapshot across publication.
+        var following: [n]u32 = undefined;
+        for (&following, 0..) |*ordinal, i| ordinal.* = @intCast(n + i);
+        try store.delete(writes[n + 20].key);
+        failing.fail_index = failing.alloc_index;
+        try reader.read(&following, &ranges, true);
+        failing.fail_index = std.math.maxInt(usize);
+        for (ranges, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast(3 * (n + i - 1) + 7)), id);
+        try store.put(writes[n + 20].key, writes[n + 20].value);
+        var repeated = ordinals;
+        repeated[21] = repeated[20];
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&repeated));
+        try reader.read(&repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated));
+        try std.testing.expect(reader.stream == null);
+        try std.testing.expectEqual(points[20], ranges[21]);
+        var sparse = ordinals;
+        sparse[n - 1] = sparse[0] + 2 * n - 1;
+        try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse));
+        try reader.read(&sparse, &ranges, true);
+        try std.testing.expectEqual(3 * (2 * n - 1) + 7, ranges[n - 1]);
+        sparse[n - 1] = sparse[0] + 2 * n;
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse));
+    }
+    // An earlier missing mapping takes precedence over a later malformed
+    // value, just as it does in the positional point-read decoder.
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var reader = IndexManager.SnapshotOrdinalReader{ .alloc = alloc, .txn = &txn, .index_name = "snapshot" };
+        defer reader.close();
+        for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.read(&ordinals, &ranges, enabled));
+    }
+    try store.put(writes[55].key, "x");
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var reader = IndexManager.SnapshotOrdinalReader{ .alloc = alloc, .txn = &txn, .index_name = "snapshot" };
+    defer reader.close();
+    for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.InvalidDenseVectorMetadata, reader.read(&ordinals, &ranges, enabled));
+
+    // Even ordinals are outside this predicate. The malformed value at
+    // ordinal 56 must neither be decoded nor occupy a result position.
+    for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(2 * i + 1);
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals));
+    try reader.read(&ordinals, &points, false);
+    try reader.read(&ordinals, &ranges, true);
+    try std.testing.expectEqualSlices(u64, &points, &ranges);
+    for (ranges, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast(6 * i + 7)), id);
+}
+
+test "dense bulk-ingest populates primary ordinal pages for identical pinned sources only" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_ranges = true;
+    resources.storage_io.enabled = true;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = Reader.page_ordinals + IndexManager.snapshot_ordinal_batch;
+    const ordinals = try a.alloc(u32, n + 1);
+    const ids = try a.alloc(u64, ordinals.len);
+    const writes = try a.alloc(docstore_mod.KVPair, ordinals.len);
+    for (ordinals, writes, 0..) |*ordinal, *write, i| {
+        ordinal.* = @intCast(i + 1);
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, i + 100, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal.*), .value = value };
+    }
+    try store.putBatchWithReplay(null, writes, &.{}, null);
+    try store.sync(true);
+    const pages = resources.snapshotOrdinalCache().?;
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    for (0..3) |attempt| {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var reader = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+        defer reader.close();
+        @memset(ids, 0);
+        try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+        for (ids, 0..) |id, i| try std.testing.expectEqual(@as(u64, i + 100), id);
+        try std.testing.expectEqual(@as(u64, if (attempt == 2) 2 else 0), pages.hits.load(.monotonic));
+        try std.testing.expect(reader.stream == null);
+    }
+    var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
+    defer reader.close();
+    {
+        const StorageIo = resource_manager_mod.StorageIo;
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        StorageIo.request = .{ .deadline_ns = 0 };
+        const hits = pages.hits.load(.monotonic);
+        try std.testing.expectError(error.Canceled, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
+        try std.testing.expectEqual(hits + 1, pages.hits.load(.monotonic));
+    }
+    // Keep the placement sample unchanged. Alter the last key of
+    // the second page, immediately before the uncacheable tail.
+    const before_change = pages.hits.load(.monotonic);
+    ordinals[n - 1] += 1;
+    try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+    try std.testing.expectEqual(before_change + 1, pages.hits.load(.monotonic));
+    try std.testing.expectEqual(n + 100, ids[n - 1]);
+    try std.testing.expectEqual(n + 100, ids[n]);
+    ordinals[n - 1] -= 1;
+    const old_hits = pages.hits.load(.monotonic);
+    try reader.readAll(ordinals, ids, false, &resources, std.testing.io);
+    try std.testing.expectEqual(old_hits, pages.hits.load(.monotonic));
+
+    // Change one value without advancing the replay number. The old
+    // transaction may still hit while the new one must see the change.
+    try store.put(writes[0].key, writes[1].value);
+    for (0..3) |_| {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+        defer fresh.close();
+        try fresh.readAll(ordinals, ids, true, &resources, std.testing.io);
+        try std.testing.expectEqual(101, ids[0]);
+        try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+        try std.testing.expectEqual(100, ids[0]);
+    }
+    try store.put(writes[0].key, "short");
+    for ([_]bool{ false, true }) |flush| {
+        if (flush) try store.sync(true);
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+        defer fresh.close();
+        const misses = pages.misses.load(.monotonic);
+        try std.testing.expectError(error.InvalidDenseVectorMetadata, fresh.readAll(ordinals, ids, true, &resources, std.testing.io));
+        try std.testing.expectEqual(misses + 1, pages.misses.load(.monotonic));
+        try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+        try std.testing.expectEqual(100, ids[0]);
+    }
+    try std.testing.expect(Reader.Pages.reclaim(pages, std.math.maxInt(u64)) > 0);
+    try std.testing.expectEqual(0, pages.resident.load(.monotonic));
+}
+
 test "dense bulk-ingest populates primary ordinal vector cache before first lookup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -49267,6 +49563,29 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         try store.putBatchWithReplay(null, probe_rows, &.{}, null);
         const values = try a.alloc(?[]const u8, rows);
         const storage = try a.alloc([8]u8, rows);
+        // At each stride resolve the same 32K keys across disjoint
+        // residue classes. No skipped mapping can contribute a result.
+        const batch_size = IndexManager.snapshot_ordinal_batch;
+        var mapped: [batch_size]u64 = undefined;
+        var batch: [batch_size]doc_identity.DocOrdinal = undefined;
+        for ([_]usize{ 1, 2, 4, 8 }) |stride| {
+            for ([_]bool{ false, true, true, false, false, true }) |stream| {
+                var txn = try store.beginReadTxn();
+                defer txn.abort();
+                const start = platform_time.monotonicNs();
+                for (0..stride) |offset| {
+                    var reader = IndexManager.SnapshotOrdinalReader{ .alloc = a, .txn = &txn, .index_name = "bench" };
+                    defer reader.close();
+                    var pos = offset;
+                    while (pos < rows) : (pos += batch_size * stride) {
+                        for (&batch, 0..) |*v, i| v.* = ordinals[pos + i * stride];
+                        try reader.read(&batch, &mapped, stream);
+                        for (mapped, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast((pos + i * stride) * 7 + 1)), id);
+                    }
+                }
+                std.debug.print("snapshot_ordinal_range stream={} stride={} rows={} batch={} ns={}\n", .{ stream, stride, rows, batch_size, platform_time.monotonicNs() -| start });
+            }
+        }
         var runtime_store = try initRuntimeStore(alloc, &store);
         defer runtime_store.deinit();
         for ([_]bool{ false, true, true, false, false, true }) |stream| {
@@ -55047,7 +55366,8 @@ test "native projection build scratch reuses bounded memory and releases on fail
 
 test "native read scratch pool reuses pages and reclaims only idle leases" {
     const alloc = std.testing.allocator;
-    var resources = resource_manager_mod.ResourceManager.init(.{});
+    var resources = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    resources.post_ingest_reclaim = true;
     defer resources.deinit(alloc);
     const pool = try native_read_scratch_pool.Pool.create(alloc, &resources);
     defer pool.destroy();
@@ -55056,6 +55376,13 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     @memset(bytes, 73);
     pool.release(first);
     try std.testing.expect(resources.sliceStats(.dense_search_working_set).used_bytes > 0);
+    {
+        try std.testing.expect(pool.mutex.tryLock());
+        defer pool.mutex.unlock();
+        resources.foreground_write_quiet_until_ns.store(1, .release);
+        try std.testing.expectEqual(0, resources.trimAfterIngest());
+        try std.testing.expectEqual(1, pool.idle_count);
+    }
     const second = try pool.acquire();
     try std.testing.expectEqual(first, second);
     const reused = try second.allocator().alloc(u8, 1024);
@@ -55064,7 +55391,9 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     try std.testing.expectEqual(@as(u64, 0), pool.reclaim(std.math.maxInt(u64)));
     for (reused) |byte| try std.testing.expectEqual(@as(u8, 41), byte);
     pool.release(second);
-    try std.testing.expect(pool.reclaim(1) > 0);
+    resources.foreground_write_quiet_until_ns.store(2, .release);
+    resources.trim_resume_ns.store(0, .release);
+    try std.testing.expect(resources.trimAfterIngest() > 0);
     try std.testing.expectEqual(@as(u64, 0), resources.sliceStats(.dense_search_working_set).used_bytes);
 }
 
@@ -58529,17 +58858,52 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
     if (with_scope) {
         // Exercise the production scoped default with the broad experiment off.
         resources.dense_query_snapshot = false;
+        if (text_scope) {
+            // Exercise the actual wire defaults, including the result mode
+            // and the borrowed parsed predicate supplied by the decoder.
+            const contract = @import("../../../api/query_contract.zig");
+            var wire = try contract.parsePublicQueryRequest(alloc, null, "docs",
+                \\{"embeddings":{"dense_idx":[1,2]},"indexes":["dense_idx"],"limit":1,"fields":["tenant"],"filter_query":{"field":"tenant","term":"alpha"}}
+            );
+            defer wire.deinit(alloc);
+            var request = wire.req;
+            request.primary_text_index_name = "text";
+            var result = try db.searchWithDenseProfile(alloc, request);
+            defer result.result.deinit();
+            try std.testing.expectEqualStrings(expected_route, result.dense_profile.?.search_route);
+            try std.testing.expectEqual(1, result.result.hits.len);
+            try std.testing.expectEqualStrings("doc:a", result.result.hits[0].id);
+            try std.testing.expectEqualStrings("{\"tenant\":\"alpha\",\"body\":\"original\"}", result.result.hits[0].stored_data.?);
+        }
         var scoped: types.SearchRequest = .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .filter_doc_ids = &.{"doc:a"}, .filter_doc_ids_positive = true };
         if (projected) {
             scoped.include_stored = true;
             scoped.include_all_fields = false;
             scoped.defer_stored_projection = mode == .deferred;
             if (mode == .deferred) {
+                scoped.return_mode = .member;
                 scoped.privacy_policy_version = @splat(0);
                 scoped.response_table_name = "docs";
                 scoped.graph_owning_table = "docs";
             }
             scoped.fields = &.{"tenant"};
+        }
+        if (text_scope) {
+            // Member results are only interchangeable with parent results
+            // for a plain document index. Probe the catalog checks before
+            // the positive snapshot and concurrent publication below.
+            var names = [_][]u8{@constCast("other")};
+            defer entry.embedding_names = &.{};
+            defer entry.has_pdf_page_members = false;
+            defer entry.chunk_name = null;
+            entry.chunk_name = @constCast("chunks");
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
+            entry.chunk_name = null;
+            entry.has_pdf_page_members = true;
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
+            entry.has_pdf_page_members = false;
+            entry.embedding_names = &names;
+            try std.testing.expect((try db.trySnapshotDenseSearch(alloc, scoped, dense, true)) == null);
         }
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
         defer allowed.profiled.result.deinit();
@@ -58578,6 +58942,12 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
             tenant.filter_doc_ids = &.{};
             tenant.filter_doc_ids_positive = false;
             tenant.filter_query_json = "{\"term\":{\"tenant\":\"alpha\"}}";
+            // Shard decode attaches a parsed view to the deferred HTTP
+            // projection. It must neither keep apply held while ranking
+            // nor serve a different tenant after a filter rewrite.
+            const predicate = @import("../query/predicate.zig");
+            if (mode == .deferred) tenant.parsed_filter = try predicate.parseOwned(alloc, tenant.filter_query_json);
+            defer if (tenant.parsed_filter) |parsed| predicate.destroyOwned(alloc, parsed);
             if (text_scope) {
                 // Exact ID predicates use primary identity even if the named
                 // text index failed to open. Never consult it for these IDs.
@@ -58590,7 +58960,8 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                 try std.testing.expectEqualStrings(expected_route, exact.profiled.profile.search_route);
                 try std.testing.expectEqual(@as(usize, 1), exact.profiled.result.hits.len);
                 try std.testing.expectEqualStrings("doc:a", exact.profiled.result.hits[0].id);
-
+            }
+            if (mode == .deferred) {
                 // Prove eligibility before waiting on a post-capture hook.
                 // A fallback should fail with the actual route, not a timeout.
                 var check = try db.searchDenseProfiledWithCapturedRequest(alloc, tenant, dense);
