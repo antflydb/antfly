@@ -269,15 +269,21 @@ pub const Recorder = struct {
         const self: *Recorder = @ptrCast(@alignCast(p));
         const value = try self.inner.get(alloc, key);
         errdefer if (value) |v| alloc.free(v);
+        try self.recordRead(key, value);
+        return value;
+    }
+
+    /// An existing scan snapshot can supply the same precondition as a
+    /// point read without copying or re-reading its bytes from a newer view.
+    pub fn recordRead(self: *Recorder, key: []const u8, value: ?[]const u8) !void {
         const a = self.arena.allocator();
         const seen = try self.seen.getOrPut(a, key);
-        if (seen.found_existing) return value;
+        if (seen.found_existing) return;
         seen.key_ptr.* = try a.dupe(u8, key);
         try self.reads.append(a, .{
             .key = try hexAlloc(a, key),
             .digest = if (value) |v| try hexAlloc(a, &valueDigest(v)) else "",
         });
-        return value;
     }
 
     const ScanState = struct {

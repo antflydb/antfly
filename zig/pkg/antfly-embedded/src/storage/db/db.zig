@@ -3452,7 +3452,7 @@ const GraphReplacementProgress = struct { job: index_manager_mod.GraphReplacemen
 
 var next_query_schema_identity: std.atomic.Value(u64) = .init(1);
 
-const RetiredContextReader = struct { reader: *@import("context_source_db_reader.zig").RemoteReader, table_id: []u8 };
+const context_reader_mod = @import("context_source_db_reader.zig");
 
 pub const DB = struct {
     /// Content-only proof for this physical owner and immutable catalog cut.
@@ -3501,6 +3501,7 @@ pub const DB = struct {
     closed: bool = false,
     close_workers_drained: bool = false,
     stable_address: bool = false,
+    opening: bool = false,
     graph_cleanup_owner: @import("graph_cleanup_owner.zig").Owner = .{},
     group_source_owner: @import("group_source_owner.zig").Owner = .{},
     /// Borrowed from the native connection owner; stable across DB refreshes.
@@ -3555,12 +3556,12 @@ pub const DB = struct {
     resolver_workers_enabled: bool,
     secret_store: ?*common_secrets.FileStore,
     remote_content: ?*const scraping.RemoteContentConfig,
-    /// Immutable identity of this DB's table for context-source dependencies
-    /// (empty for a standalone single-table DB). Set by multi-table hosts.
-    context_source_table_id: []const u8 = "",
-    /// Host reader serving foreign table identities for context sources.
-    /// Without one, only this table's own documents can be context.
-    context_source_host_reader: ?@import("enrichment/context_resolution.zig").Reader = null,
+    /// The installed routing callbacks and table identity are pinned by
+    /// each runtime that uses them. Replacements are serialized by apply.
+    context_reader: ?*context_reader_mod.Installed = null,
+    /// Concurrent commits may both request background repair. Only one
+    /// owner scans or advances the persisted cursors at a time.
+    context_scan_mutex: std.atomic.Mutex = .unlocked,
     /// Host delivery of change notices to foreign dependent tables.
     context_notice_dispatcher: ?context_dependency_db.Dispatcher = null,
     /// Set when a replicated inbox append applied; cleared once drained.
@@ -3568,14 +3569,7 @@ pub const DB = struct {
     /// Durable rebuild intents may await journaling (always assumed after
     /// open, until a drain finds none).
     context_rebuild_intents_pending: std.atomic.Value(bool) = .init(true),
-    /// Distributed hosts: reader over the host's routed read source.
-    context_remote_reader: ?*@import("context_source_db_reader.zig").RemoteReader = null,
     context_topology_source: ?@import("context_host_json.zig").Topology = null,
-    context_remote_table_id: ?[]u8 = null,
-    /// Readers superseded by a re-install. Enrichment workers started before
-    /// it may still hold `reader()` of one (its own_table_id included), so
-    /// they stay valid until close; re-installs are rare.
-    context_retired_readers: std.ArrayListUnmanaged(RetiredContextReader) = .empty,
     enrichment_owner: EnrichmentOwner = .{},
     query_recovery_owner: DetachedEnrichmentRuntime = .{},
     // Keep one reconstruction service owner when live producers are removed.
@@ -4421,7 +4415,7 @@ pub const DB = struct {
     /// Low-level value-returning open. A returned value may move before its
     /// owner installs it, so this function cannot safely launch workers that
     /// retain `self`. Long-lived public owners should use `openOwned`; internal
-    /// containers must call `startQuarantineRetryWorkerIfNeeded` only after
+    /// containers must call `startResidentBackgroundWorkersIfNeeded` only after
     /// installing the value at its final address.
     pub fn open(alloc: Allocator, path: []const u8, requested_opts: OpenOptions) !DB {
         if (comptime storage_engine.enabled) return storage_engine.call("open", .{ alloc, path, requested_opts });
@@ -4836,6 +4830,7 @@ pub const DB = struct {
                 path, @tagName(local_execution.row_policy_gate.currentPhase()), monotonicTimeNs(),
             });
             var db = DB{
+                .opening = true,
                 .local_execution = local_execution,
                 .owned_sql_preparation_authority = sql_authority,
                 .owned_row_policy_authority_secret = policy_secret,
@@ -5301,6 +5296,7 @@ pub const DB = struct {
                         break :blk_cleanup false;
                     };
             }
+            db.opening = false;
             break :blk db;
         };
     }
@@ -6187,20 +6183,6 @@ pub const DB = struct {
         if (self.closed and !self.close_workers_drained) return;
         if (!self.closed) {
             self.closed = true;
-            if (self.context_remote_reader) |remote| {
-                remote.deinit();
-                self.alloc.destroy(remote);
-            }
-            self.context_remote_reader = null;
-            if (self.context_remote_table_id) |id| self.alloc.free(id);
-            self.context_remote_table_id = null;
-            for (self.context_retired_readers.items) |retired| {
-                retired.reader.deinit();
-                self.alloc.destroy(retired.reader);
-                self.alloc.free(retired.table_id);
-            }
-            self.context_retired_readers.deinit(self.alloc);
-            self.context_retired_readers = .empty;
             self.native_index_build_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
             self.schema_audit_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
             self.restore_decoder_cache.deinit(self.backend_runtime.filesystemIo() orelse std.Options.debug_io);
@@ -6230,6 +6212,7 @@ pub const DB = struct {
     pub fn startResidentBackgroundWorkersIfNeeded(self: *DB) void {
         if (comptime storage_engine.enabled) return storage_engine.call("startResidentBackgroundWorkersIfNeeded", .{self}) catch unreachable;
         self.stable_address = true;
+        self.bindContextOwner();
         // TTL callbacks retain only stable context, never this movable wrapper.
         // The resident probe observes their atomic outbox notification.
         if (self.local_execution.replication_async_effect_mirror != null or self.local_execution.context_replication.mirror != null) self.publication_recovery.watch(self.publicationOutboxRecoveryPort());
@@ -6753,9 +6736,18 @@ pub const DB = struct {
         runtime_cfg.root_incarnation = self.root_incarnation;
         if (runtime_cfg.secret_store == null) runtime_cfg.secret_store = self.secret_store;
         if (runtime_cfg.remote_content == null) runtime_cfg.remote_content = self.remote_content;
-        self.core.index_manager.context_drain = .{ .ptr = self, .drain_fn = drainContextHook };
-        if (runtime_cfg.context_source_reader == null) runtime_cfg.context_source_reader = self.context_source_host_reader orelse
-            @import("context_source_db_reader.zig").ownTable(DB, self, self.context_source_table_id);
+        self.bindContextOwner();
+        var pinned_reader: ?*context_reader_mod.Installed = null;
+        defer if (pinned_reader) |reader| reader.release();
+        if (runtime_cfg.context_source_reader == null) {
+            self.core.lockApplyShared();
+            defer self.core.unlockApplyShared();
+            if (self.context_reader) |reader| pinned_reader = reader.retain();
+            runtime_cfg.context_source_reader = if (pinned_reader) |reader|
+                reader.reader
+            else
+                context_reader_mod.ownTable(DB, &self.core.index_manager.context_owner, "");
+        }
         if (runtime_cfg.resource_manager == null) runtime_cfg.resource_manager = self.core.index_manager.resource_manager;
         if (runtime_cfg.io == null) runtime_cfg.io = self.backend_runtime.inferenceIo();
         runtime_cfg.relational_base_rows = relationalColumns(self) != null;
@@ -6805,6 +6797,8 @@ pub const DB = struct {
             .commit = commitArtifactUnitTurnFromEnrichment,
         });
         errdefer bundle.deinit(self.runtime_alloc);
+        bundle.lifetime.?.context_reader = pinned_reader;
+        pinned_reader = null;
         if (context.replication_async_effect_mirror != null or context.replication_write_gate != null or
             context.context_replication.mirror != null or context.context_replication.gate != null)
             bundle.runtime.?.publish_context_asset = publishContextAssetFromEnrichment;
@@ -7208,6 +7202,7 @@ pub const DB = struct {
 
     pub fn startOptionalRuntimes(self: *DB) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("startOptionalRuntimes", .{self});
+        if (!self.stable_address) self.bindContextOwner();
         try self.startResolverReplayRuntimesIfConfigured();
         if (self.enrichment_runtime) |runtime| {
             try runtime.start();
@@ -7506,6 +7501,8 @@ pub const DB = struct {
             // A bounded source mark owns a read transaction on core's backend.
             // Workers are stopped; release it before core destroys that backend.
             if (self.local_execution.source_vectors.load(.acquire)) |source| source.cancelMarking();
+            if (self.context_reader) |reader| reader.release();
+            self.context_reader = null;
             self.close_workers_drained = true;
         }
         if (close_failure) |failure| {
@@ -13537,6 +13534,7 @@ pub const DB = struct {
     pub fn batchInternal(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions) anyerror!void {
         if (req.logical_publication_control != null or req.logical_publication_gc != null) return error.OrderedApplyRequired;
         if (comptime storage_engine.enabled) return storage_engine.call("batchInternal", .{ self, req, profile, opts });
+        if (!self.stable_address) self.bindContextOwner();
         const profile_span = write_stage_profile.begin(.write);
         defer profile_span.end();
         if (self.text_merge_runtime) |runtime| runtime.mergeAtCapBeforeWrite();
@@ -15205,7 +15203,7 @@ pub const DB = struct {
 
     /// Table identity recorded in context-source lineage and subscriptions.
     pub fn contextSourceTableId(self: *const DB) []const u8 {
-        return self.context_source_table_id;
+        return self.core.index_manager.context_table_id;
     }
 
     /// Install the host's context-dependency topology: this table's immutable
@@ -15221,7 +15219,11 @@ pub const DB = struct {
         reader: ?@import("enrichment/context_resolution.zig").Reader,
         dispatcher: ?context_dependency_db.Dispatcher,
     ) !void {
-        try self.installContextDependencyHostInMemory(table_id, inbound, reader, dispatcher);
+        try self.installContextDependencyHostInMemory(table_id, inbound, reader, null, dispatcher);
+        try self.persistContextDependencyHost(table_id, inbound);
+    }
+
+    fn persistContextDependencyHost(self: *DB, table_id: []const u8, inbound: []const @import("enrichment/context_notices.zig").DeclaredConfig) !void {
         // Persist the topology so a reopened source table stages notices for
         // dependents in tables the host has not opened yet. A read-only
         // handle, or an unchanged topology, writes nothing.
@@ -15241,15 +15243,43 @@ pub const DB = struct {
         table_id: []const u8,
         inbound: []const @import("enrichment/context_notices.zig").DeclaredConfig,
         reader: ?@import("enrichment/context_resolution.zig").Reader,
+        source: ?context_reader_mod.ReadSource,
         dispatcher: ?context_dependency_db.Dispatcher,
     ) !void {
         self.core.lockApply();
         defer self.core.unlockApply();
+        const next = try self.prepareContextReaderLocked(table_id, reader, source);
+        errdefer next.release();
         try self.core.index_manager.setContextDependencyHost(table_id, inbound);
-        self.context_source_table_id = self.core.index_manager.context_table_id;
-        self.context_source_host_reader = reader;
+        self.installContextReaderLocked(next, dispatcher);
+    }
+
+    fn prepareContextReaderLocked(
+        self: *DB,
+        table_id: []const u8,
+        reader: ?@import("enrichment/context_resolution.zig").Reader,
+        source: ?context_reader_mod.ReadSource,
+    ) !*context_reader_mod.Installed {
+        const base = reader orelse context_reader_mod.ownTable(DB, &self.core.index_manager.context_owner, table_id);
+        if (self.context_reader) |current| {
+            if (std.mem.eql(u8, current.table_id, table_id) and std.mem.eql(u8, current.reader.own_table_id, base.own_table_id)) {
+                if (source) |route| {
+                    if (current.remote) |remote| if (std.meta.eql(remote.source, route)) return current.retain();
+                } else if (current.remote == null) {
+                    var comparable = base;
+                    comparable.own_table_id = current.reader.own_table_id;
+                    if (std.meta.eql(current.reader, comparable)) return current.retain();
+                }
+            }
+        }
+        return context_reader_mod.Installed.create(self.runtime_alloc, table_id, base, source);
+    }
+
+    fn installContextReaderLocked(self: *DB, next: *context_reader_mod.Installed, dispatcher: ?context_dependency_db.Dispatcher) void {
+        if (self.context_reader) |old| old.release();
+        self.context_reader = next;
         self.context_notice_dispatcher = dispatcher;
-        self.core.index_manager.context_drain = .{ .ptr = self, .drain_fn = drainContextHook };
+        self.bindContextOwner();
     }
 
     const context_dependency_host_key = "\x00\x00__metadata__:context_dependency:host";
@@ -15272,44 +15302,18 @@ pub const DB = struct {
 
     pub fn installContextHost(self: *DB, config: ContextHostConfig) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("installContextHost", .{ self, config });
-        var reader: ?@import("enrichment/context_resolution.zig").Reader = null;
-        if (config.read_source) |source| {
-            const Remote = @import("context_source_db_reader.zig").RemoteReader;
-            const unchanged = if (self.context_remote_reader) |existing|
-                existing.source.ptr == source.ptr and std.mem.eql(u8, existing.own_table_id, config.table_id)
-            else
-                false;
-            if (unchanged) {
-                // Same source and identity: keep the installed reader (and
-                // its scan continuations) rather than rebuilding it under
-                // workers that hold it.
-                reader = self.context_remote_reader.?.reader();
-            } else {
-                // Never mutate or free an installed reader in place: build a
-                // new one and retire the old until close. Every allocation
-                // happens before anything is swapped in.
-                const own_table_id = try self.alloc.dupe(u8, config.table_id);
-                errdefer self.alloc.free(own_table_id);
-                const remote = try self.alloc.create(Remote);
-                errdefer self.alloc.destroy(remote);
-                remote.* = .{ .source = source, .own_table_id = own_table_id, .cursor_alloc = self.alloc };
-                if (self.context_remote_reader) |old_reader| {
-                    try self.context_retired_readers.append(self.alloc, .{ .reader = old_reader, .table_id = self.context_remote_table_id.? });
-                }
-                self.context_remote_reader = remote;
-                self.context_remote_table_id = own_table_id;
-                reader = remote.reader();
-            }
-        }
         if (config.replication != null) {
-            // Topology is replicated state: restore what was committed and
-            // never write it locally.
-            self.context_source_host_reader = reader;
-            self.context_notice_dispatcher = config.dispatcher;
-            self.context_topology_source = config.topology;
+            // The installed route is supplied by the host. Inbound topology
+            // is replicated and must only be restored from committed state.
+            {
+                self.core.lockApply();
+                defer self.core.unlockApply();
+                const next = try self.prepareContextReaderLocked(config.table_id, null, config.read_source);
+                self.installContextReaderLocked(next, config.dispatcher);
+                self.context_topology_source = config.topology;
+            }
             self.setContextReplication(config.replication);
             try self.reloadContextTopology();
-            self.core.index_manager.context_drain = .{ .ptr = self, .drain_fn = drainContextHook };
             // Recover rebuilds whose plan committed before a crash. A failure
             // keeps the intents; the next applied command retries.
             if (!openModeRequiresReadOnlyBackends(self.open_mode)) self.drainContextRebuildIntents() catch |err| {
@@ -15317,7 +15321,8 @@ pub const DB = struct {
             };
             return;
         }
-        try self.setContextDependencyHost(config.table_id, config.inbound, reader, config.dispatcher);
+        try self.installContextDependencyHostInMemory(config.table_id, config.inbound, null, config.read_source, config.dispatcher);
+        try self.persistContextDependencyHost(config.table_id, config.inbound);
         self.setContextReplication(config.replication);
         // Recover rebuilds a local plan committed as intents before a crash.
         if (!openModeRequiresReadOnlyBackends(self.open_mode)) self.drainContextRebuildIntents() catch |err| {
@@ -15347,7 +15352,6 @@ pub const DB = struct {
         self.core.lockApply();
         defer self.core.unlockApply();
         try self.core.index_manager.setContextDependencyHost(parsed.value.table_id, parsed.value.inbound);
-        self.context_source_table_id = self.core.index_manager.context_table_id;
     }
 
     /// Leader: fetch the host topology and propose it when it changed. Newly
@@ -15379,11 +15383,11 @@ pub const DB = struct {
             previous: []const @import("enrichment/context_notices.zig").DeclaredConfig,
             fn run(p: *anyopaque, a: Allocator, reader: context_dependency_store.Reader, plan: *context_dependency_store.Plan) anyerror!void {
                 const pass: *@This() = @ptrCast(@alignCast(p));
-                _ = reader;
                 try plan.put(context_dependency_host_key, pass.encoded);
                 const notices = @import("enrichment/context_notices.zig");
-                var ordinal: u32 = 0x7000_0000;
-                const sequence = pass.db.core.nextDerivedSequence();
+                const lane = context_dependency_db.MaintenanceOutbox.topology;
+                var ordinal: u32 = @backingInt(lane);
+                const sequence = try lane.reserve(a, reader, plan, pass.db.core.nextDerivedSequence());
                 for (pass.topology.inbound) |d| {
                     const known = for (pass.previous) |old| {
                         if (std.mem.eql(u8, old.dependent_table_id, d.dependent_table_id) and std.mem.eql(u8, old.artifact, d.artifact) and std.mem.eql(u8, old.stored_json, d.stored_json)) break true;
@@ -15424,12 +15428,12 @@ pub const DB = struct {
         self.core.lockApply();
         defer self.core.unlockApply();
         self.core.index_manager.context_replication = replication;
-        self.core.index_manager.context_committer = if (replication != null) .{ .ptr = self, .commit_fn = commitContextPlanHook } else null;
+        self.core.index_manager.context_committer = if (replication != null) .{ .ptr = self.core, .commit_fn = commitContextPlanHook } else null;
     }
 
     fn commitContextPlanHook(ptr: *anyopaque, alloc: Allocator, planner: context_dependency_db.Planner) anyerror!void {
-        const self: *DB = @ptrCast(@alignCast(ptr));
-        return context_dependency_db.planAndCommit(alloc, self.core.store, self.core.index_manager, planner);
+        const core: *db_core.DBCore = @ptrCast(@alignCast(ptr));
+        return context_dependency_db.planAndCommit(alloc, core.store, core.index_manager, planner);
     }
 
     fn signalContextInbox(self: *DB) void {
@@ -15526,7 +15530,7 @@ pub const DB = struct {
         defer parsed.deinit();
         // Restoring reinstalls what is already stored: never write, so a
         // read-only handle can open a table with context topology.
-        try self.installContextDependencyHostInMemory(parsed.value.table_id, parsed.value.inbound, reader, dispatcher);
+        try self.installContextDependencyHostInMemory(parsed.value.table_id, parsed.value.inbound, reader, null, dispatcher);
         return true;
     }
 
@@ -15619,9 +15623,10 @@ pub const DB = struct {
     /// owners call this only on the active leader.
     pub fn drainContextNoticeOutbox(self: *DB, limit: usize) !context_dependency_db.DrainResult {
         var result = context_dependency_db.DrainResult{};
-        const entries = try context_dependency_db.readOutbox(self.alloc, self.core.store, if (limit == 0) 256 else limit);
+        const max_entries = if (limit == 0) 256 else limit;
+        const entries = try context_dependency_db.readOutbox(self.alloc, self.core.store, max_entries);
         defer @import("enrichment/context_notices.zig").freeOutbox(self.alloc, entries);
-        result.remaining = limit != 0 and entries.len == limit;
+        result.remaining = entries.len == max_entries;
         var local = std.ArrayListUnmanaged([]const u8).empty;
         defer local.deinit(self.alloc);
         var local_indices = std.ArrayListUnmanaged(usize).empty;
@@ -15631,7 +15636,13 @@ pub const DB = struct {
         // Replicated tables span groups: even own-table dependents may live in
         // another group, so every notice goes through the dispatcher (which
         // delivers to every group of the dependent table, this one included).
-        const replicated = self.core.index_manager.context_replication != null;
+        const replicated, const dispatcher_snapshot, const pinned_reader = blk: {
+            self.core.lockApplyShared();
+            defer self.core.unlockApplyShared();
+            break :blk .{ self.core.index_manager.context_replication != null, self.context_notice_dispatcher, if (self.context_reader) |reader| reader.retain() else null };
+        };
+        defer if (pinned_reader) |reader| reader.release();
+        const table_id = if (pinned_reader) |reader| reader.table_id else "";
         var ack_tokens: [][]const u8 = &.{};
         defer {
             for (ack_tokens) |t| self.alloc.free(t);
@@ -15643,19 +15654,20 @@ pub const DB = struct {
             for (entries, values) |entry, *v| v.* = entry.value;
             ack_tokens = try context_dependency_db.ackTokensAlloc(self.alloc, self.core.store, values);
         }
+        const deferred_delivery = if (replicated) context_dependency_db.active_collector else null;
         for (entries, 0..) |entry, entry_index| {
-            if (!replicated and try context_dependency_db.isLocalNotice(self.alloc, entry.value, self.context_source_table_id)) {
+            if (!replicated and try context_dependency_db.isLocalNotice(self.alloc, entry.value, table_id)) {
                 try local.append(self.alloc, entry.value);
                 try local_indices.append(self.alloc, entry_index);
                 continue;
             }
-            const dispatcher = self.context_notice_dispatcher orelse {
+            const dispatcher = dispatcher_snapshot orelse {
                 result.remaining = true;
                 continue;
             };
             const dependent = try context_dependency_db.dependentOf(self.alloc, entry.value);
             defer self.alloc.free(dependent);
-            if (context_dependency_db.active_collector) |collector| {
+            if (deferred_delivery) |collector| {
                 // Deferred: the host delivers, then acknowledges by content.
                 try collector.addDelivery(dependent, entry.value, ack_tokens[entry_index]);
                 result.delivered += 1;
@@ -15694,48 +15706,73 @@ pub const DB = struct {
         return result;
     }
 
-    fn drainContextHook(ptr: *anyopaque) void {
-        const self: *DB = @ptrCast(@alignCast(ptr));
+    /// DB.open returns a movable value. Publish its address only on
+    /// installation or when a standalone owner starts using it in place.
+    /// Workers launched during open must defer reads until then.
+    fn bindContextOwner(self: *DB) void {
+        if (self.opening) return;
+        const owner = &self.core.index_manager.context_owner;
+        if (owner.load(.monotonic) != @as(*anyopaque, self)) owner.store(self, .release);
+    }
+
+    fn drainGeneratedContextNotices(manager: *index_manager_mod.IndexManager) void {
+        const self: *DB = @ptrCast(@alignCast(manager.context_owner.load(.acquire) orelse return));
         self.drainContextNoticeOutboxBestEffort();
     }
 
+    /// Reconcile and backfill use the same exclusive cursor. Finish a
+    /// page after the row or byte target, admitting one large row so every
+    /// non-empty page can advance. Only our visitor may signal a page end.
+    const ContextPage = struct {
+        alloc: Allocator,
+        rows: std.ArrayListUnmanaged(@import("enrichment/context_notices.zig").RowChange) = .empty,
+        limit: u32,
+        bytes: usize = 0,
+        full: bool = false,
+
+        fn visit(raw: ?*anyopaque, entry: types.ScanVisitEntry) !void {
+            const page: *ContextPage = @ptrCast(@alignCast(raw.?));
+            const doc = entry.document_json orelse return;
+            try page.rows.append(page.alloc, .{ .key = try page.alloc.dupe(u8, entry.id), .next = try page.alloc.dupe(u8, doc) });
+            page.bytes +|= entry.id.len +| doc.len;
+            if (page.rows.items.len >= page.limit or page.bytes >= @import("enrichment/context_sources.zig").max_max_bytes) {
+                page.full = true;
+                return error.Canceled;
+            }
+        }
+
+        fn scan(db: *DB, scan_view: *docstore_mod.DocStore.Txn, arena: *std.heap.ArenaAllocator, from: []const u8, page_rows: u32) !ContextPage {
+            var page = ContextPage{ .alloc = arena.allocator(), .limit = if (page_rows == 0) 256 else page_rows };
+            db.scanVisitNative(db.alloc, from, "", .{ .include_documents = true, .resume_from_key = from.len != 0 }, .{ .context = &page, .visit = visit }, null, scan_view) catch |err| switch (err) {
+                error.Canceled => if (!page.full) return err,
+                else => return err,
+            };
+            return page;
+        }
+    };
+
     /// One bounded reconcile page while generated-record markers remain.
     pub fn advanceContextReconcile(self: *DB, page_rows: u32) !bool {
-        if (try context_dependency_db.settleReconciledMarkers(self.alloc, self.core.store)) return true;
-        const cursor = try context_dependency_db.reconcileCursorAlloc(self.alloc, self.core.store);
-        defer if (cursor) |value| self.alloc.free(value);
-        const Collect = struct {
-            alloc: Allocator,
-            rows: std.ArrayListUnmanaged(@import("enrichment/context_notices.zig").RowChange) = .empty,
-            limit: u32,
-            fn visit(raw: ?*anyopaque, entry: types.ScanVisitEntry) !void {
-                const c: *@This() = @ptrCast(@alignCast(raw.?));
-                const doc = entry.document_json orelse return;
-                const key = try c.alloc.dupe(u8, entry.id);
-                errdefer c.alloc.free(key);
-                try c.rows.append(c.alloc, .{ .key = key, .next = try c.alloc.dupe(u8, doc) });
-                if (c.rows.items.len >= c.limit) return error.Canceled;
-            }
-        };
-        var collect = Collect{ .alloc = self.alloc, .limit = if (page_rows == 0) 256 else page_rows };
-        defer {
-            for (collect.rows.items) |r| {
-                self.alloc.free(r.key);
-                if (r.next) |v| self.alloc.free(v);
-            }
-            collect.rows.deinit(self.alloc);
-        }
-        const from = cursor orelse "";
-        self.scanVisit(self.alloc, from, "", .{ .include_documents = true, .resume_from_key = from.len != 0 }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
-            error.Canceled => {},
-            else => return err,
-        };
+        if (!self.context_scan_mutex.tryLock()) return false;
+        defer self.context_scan_mutex.unlock();
+        var markers = try context_dependency_db.PendingMarkers.capture(self.alloc, self.core.store);
+        defer markers.deinit(self.alloc);
+        if (markers.keys.items.len == 0) return true;
+        if (markers.settled) return self.clearReconciledMarkers(&markers);
+        var specs = try context_dependency_db.captureSources(self.alloc, self.core.index_manager, self.core.apply_mutex);
+        defer specs.deinit();
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var scan_view = try self.core.store.beginReadTxn();
+        defer scan_view.abort();
+        const collect = try ContextPage.scan(self, &scan_view, &arena, markers.cursor orelse "", page_rows);
         // A replicated page is one bounded command; retry a shorter prefix
         // when the read set or effects do not fit.
         var rows = collect.rows.items;
         while (true) {
-            const done = rows.len == collect.rows.items.len and rows.len < collect.limit;
-            context_dependency_db.reconcilePage(self.alloc, self.core.store, self.core.index_manager, self.core.nextDerivedSequence(), rows, done) catch |err| switch (err) {
+            const done = rows.len == collect.rows.items.len and !collect.full;
+            context_dependency_db.reconcilePage(self.alloc, self.core.store, self.core.index_manager, &specs, self.core.nextDerivedSequence(), .{ .snapshot = &scan_view, .rows = rows }, done, &markers) catch |err| switch (err) {
+                error.ContextDependencyConflict => return false,
                 error.ContextBudgetExceeded => {
                     if (rows.len <= 1) return err;
                     rows = rows[0 .. rows.len / 2];
@@ -15743,8 +15780,17 @@ pub const DB = struct {
                 },
                 else => return err,
             };
-            return done;
+            // Deferred proposals have not applied yet. Their settlement
+            // record is checked when the next maintenance pass opens.
+            if (!done or context_dependency_db.active_collector != null) return false;
+            return self.clearReconciledMarkers(&markers);
         }
+    }
+
+    fn clearReconciledMarkers(self: *DB, markers: *const context_dependency_db.PendingMarkers) !bool {
+        if (markers.follower_value != null) self.core.lockApplyShared();
+        defer if (markers.follower_value != null) self.core.unlockApplyShared();
+        return markers.clear(self.alloc, self.core.store);
     }
 
     fn drainContextNoticeOutboxBestEffort(self: *DB) void {
@@ -15775,67 +15821,46 @@ pub const DB = struct {
         }
     }
 
-    const context_shadow_cursor_key = "\x00\x00__metadata__:context_dependency:shadows_cursor";
-
-    /// Advance the persisted shadow backfill by one page. Returns true when
-    /// shadows are complete for the current dependent field set.
+    /// Advance the persisted shadow backfill by one page. Snapshot the
+    /// declarations once for both cursor admission and page publication.
     pub fn advanceContextShadowBackfill(self: *DB, page_rows: u32) !bool {
-        {
-            var reader = try context_dependency_db.StoreReader.init(self.core.store);
-            defer reader.deinit();
-            if (try context_dependency_db.shadowsCompleteForCurrent(self.alloc, reader.reader(), self.core.index_manager)) return true;
-        }
-        const cursor = try self.core.getStoreValue(self.alloc, context_shadow_cursor_key);
-        defer if (cursor) |value| self.alloc.free(value);
-        const page = try self.backfillContextShadows(cursor orelse "", page_rows);
-        defer if (page.next_key) |key| self.alloc.free(key);
-        // Replicated owners commit the cursor with the page.
-        if (self.core.index_manager.context_replication != null) return page.done;
-        if (page.next_key) |key| {
-            try self.core.store.put(context_shadow_cursor_key, key);
-        } else {
-            try self.core.store.putBatch(&.{}, &.{context_shadow_cursor_key});
-        }
+        if (!self.context_scan_mutex.tryLock()) return false;
+        defer self.context_scan_mutex.unlock();
+        var specs = try context_dependency_db.captureSources(self.alloc, self.core.index_manager, self.core.apply_mutex);
+        defer specs.deinit();
+        const cursor = try context_dependency_db.shadowResumeAlloc(self.alloc, self.core.store, &specs) orelse return true;
+        defer self.alloc.free(cursor);
+        const page = self.backfillContextPage(&specs, cursor, page_rows, true) catch |err| switch (err) {
+            error.ContextDependencyConflict => return false,
+            else => return err,
+        };
         return page.done;
     }
+
+    const ShadowPage = struct { done: bool, next_key: ?[]u8 };
 
     /// Cover existing rows with shadows after a dependent declaration was
     /// added, one page per call. Returns true when the table is complete; until
     /// then writes to uncovered rows notify spec-wide (safe over-invalidation).
-    pub fn backfillContextShadows(self: *DB, resume_after: []const u8, page_rows: u32) !struct { done: bool, next_key: ?[]u8 } {
-        const Collect = struct {
-            alloc: Allocator,
-            rows: std.ArrayListUnmanaged(@import("enrichment/context_notices.zig").RowChange) = .empty,
-            limit: u32,
-            fn visit(raw: ?*anyopaque, entry: types.ScanVisitEntry) !void {
-                const c: *@This() = @ptrCast(@alignCast(raw.?));
-                const doc = entry.document_json orelse return;
-                const key = try c.alloc.dupe(u8, entry.id);
-                errdefer c.alloc.free(key);
-                try c.rows.append(c.alloc, .{ .key = key, .next = try c.alloc.dupe(u8, doc) });
-                if (c.rows.items.len >= c.limit) return error.Canceled;
-            }
-        };
-        var collect = Collect{ .alloc = self.alloc, .limit = if (page_rows == 0) 256 else page_rows };
-        defer {
-            for (collect.rows.items) |r| {
-                self.alloc.free(r.key);
-                if (r.next) |v| self.alloc.free(v);
-            }
-            collect.rows.deinit(self.alloc);
-        }
-        self.scanVisit(self.alloc, resume_after, "", .{ .include_documents = true, .resume_from_key = resume_after.len != 0 }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
-            error.Canceled => {},
-            else => return err,
-        };
+    pub fn backfillContextShadows(self: *DB, resume_after: []const u8, page_rows: u32) !ShadowPage {
+        var specs = try context_dependency_db.captureSources(self.alloc, self.core.index_manager, self.core.apply_mutex);
+        defer specs.deinit();
+        return self.backfillContextPage(&specs, resume_after, page_rows, false);
+    }
+
+    fn backfillContextPage(self: *DB, specs: *const @import("enrichment/context_notices.zig").SourceSpecs, resume_after: []const u8, page_rows: u32, automatic: bool) !ShadowPage {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var scan_view = try self.core.store.beginReadTxn();
+        defer scan_view.abort();
+        const collect = try ContextPage.scan(self, &scan_view, &arena, resume_after, page_rows);
         const replicated = self.core.index_manager.context_replication != null;
         // A replicated page is one bounded command; a page whose read set or
         // effects do not fit is retried on a shorter prefix of its rows.
         var rows = collect.rows.items;
         while (true) {
-            const done = rows.len == collect.rows.items.len and rows.len < collect.limit;
-            const next_cursor: ?[]const u8 = if (done or rows.len == 0) null else rows[rows.len - 1].key;
-            _ = context_dependency_db.backfillShadowPageWithCursor(self.alloc, self.core.store, self.core.index_manager, rows, if (replicated) context_shadow_cursor_key else null, if (replicated) next_cursor else null, done) catch |err| switch (err) {
+            const done = rows.len == collect.rows.items.len and !collect.full;
+            _ = context_dependency_db.backfillShadowPage(self.alloc, self.core.store, self.core.index_manager, specs, .{ .snapshot = &scan_view, .rows = rows }, automatic or replicated, done) catch |err| switch (err) {
                 error.ContextBudgetExceeded => {
                     if (rows.len <= 1) return err;
                     rows = rows[0 .. rows.len / 2];
@@ -15843,7 +15868,7 @@ pub const DB = struct {
                 },
                 else => return err,
             };
-            if (done) return .{ .done = true, .next_key = null };
+            if (done or automatic) return .{ .done = done, .next_key = null };
             return .{ .done = false, .next_key = try self.alloc.dupe(u8, rows[rows.len - 1].key) };
         }
     }
@@ -46477,6 +46502,7 @@ pub const DB = struct {
         deadline_ns: ?u64,
     ) !void {
         if (sequence == 0) return;
+        if (!self.stable_address) self.bindContextOwner();
         if (self.enrichment_runtime) |runtime| {
             if (!self.local_execution.optional_runtime_workers_enabled) {
                 if (deadline_ns == null and cancellation.ptr == null) {
@@ -48245,6 +48271,7 @@ pub const DB = struct {
     }
 
     fn runUntilIdleWithReplayDrainOptions(self: *DB, options: ReplayDrainOptions) !void {
+        if (!self.stable_address) self.bindContextOwner();
         _ = try self.retryPortableRuntimeActivationIfNeeded();
         // A managed-admission materialization can be left pending by
         // `recoverCommittedIndexAdmission` when an index's activation commit
@@ -72944,9 +72971,6 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     const work = if (admission == .work) admission.work else null;
     const unit_work = if (admission == .unit_work) admission.unit_work else null;
     const replay = if (admission == .replay) admission.replay else null;
-    // Generated artifacts and edges can be context inputs: record the intent
-    // durably before the record so a crash before staging is reconciled.
-    const context_token = try context_dependency_db.markGeneratedPending(ctx.alloc, ctx.store, ctx.index_manager, batch);
     var sync_targets = try collectManagedSyncTargets(ctx.alloc, ctx.index_manager, batch);
     defer sync_targets.deinit(ctx.alloc);
     var replication_mutation = acquireReplicationMutationSharedContext(ctx);
@@ -72968,6 +72992,7 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     }
     try enforceReplicationWriteGateContext(ctx);
     const sequence = ctx.store.reserveNextReplaySequence(1);
+    const marker = context_dependency_db.GeneratedMarker.prepare(ctx.store, ctx.index_manager, sequence, batch);
     const payload = if (replay) |page| blk: {
         try change_journal_mod.finalizePreparedRecordSequence(page.payload, sequence);
         break :blk page.payload;
@@ -73009,7 +73034,7 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
         };
         var guard: Guard = .{ .required = required };
         _ = try ctx.store.putBatchWithPromotionsReplayAndBuiltWrite(ctx.io, &.{}, &.{}, &.{}, .{ .sequence = sequence, .payload = payload }, null, .{ .ptr = &guard, .validate = Guard.validate });
-    } else try appendReplayWithArtifactSourceRevisionsContext(ctx, payload, sequence, batch);
+    } else try appendReplayWithArtifactSourceRevisionsContext(ctx, payload, sequence, batch, if (marker) |*m| m.write() else null);
     ctx.executor.commitBacklogAdmission(sequence, &backlog_admission);
     var deferred_replication_gates = ReplicationDeferredCommitGates.begin(replicationTransitionMutexFromContext(ctx));
     defer deferred_replication_gates.releaseTransition();
@@ -73030,12 +73055,12 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
         // durable; queue admission alone never credits producer completion.
         if (ctx.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
     }
-    if (context_token != null) {
-        context_dependency_db.stageGenerated(ctx.alloc, ctx.store, ctx.index_manager, sequence, batch, context_token) catch |err| {
+    if (marker) |*m| if (!m.follower) {
+        context_dependency_db.stageGenerated(ctx.alloc, ctx.store, ctx.index_manager, ctx.apply_mutex, sequence, batch, &m.key) catch |err| {
             std.log.warn("context artifact notices deferred to reconcile: {s}", .{@errorName(err)});
         };
-        if (ctx.index_manager.context_drain) |hook| hook.drain_fn(hook.ptr);
-    }
+        DB.drainGeneratedContextNotices(ctx.index_manager);
+    };
     return sequence;
 }
 
@@ -73161,7 +73186,7 @@ fn appendReplicatedDerivedEffectContext(ctx: *const BatchExecutionContext, chang
     return sequence;
 }
 
-fn appendReplayWithArtifactSourceRevisionsContext(ctx: *const BatchExecutionContext, payload: []const u8, sequence: u64, batch: derived_types.DerivedBatch) !void {
+fn appendReplayWithArtifactSourceRevisionsContext(ctx: *const BatchExecutionContext, payload: []const u8, sequence: u64, batch: derived_types.DerivedBatch, marker: ?docstore_mod.KVPair) !void {
     const requests = batch.generated_enrichment_refs;
     var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
     defer writes.deinit(ctx.alloc);
@@ -73201,6 +73226,7 @@ fn appendReplayWithArtifactSourceRevisionsContext(ctx: *const BatchExecutionCont
         };
         try writes.append(ctx.alloc, .{ .key = selected, .value = &floor });
     }
+    if (marker) |write| try writes.append(ctx.alloc, write);
     try ctx.store.putBatchWithReplay(
         ctx.io,
         writes.items,
@@ -75332,7 +75358,6 @@ fn appendGeneratedBatchFromEnrichment(
     if (artifact_delete_keys.len != 0)
         replay_batch.deleted_keys = try concatKeyViews(batch_ctx.alloc, batch.deleted_keys, artifact_delete_keys);
     defer if (artifact_delete_keys.len != 0) batch_ctx.alloc.free(replay_batch.deleted_keys);
-    const context_token = try context_dependency_db.markGeneratedPending(batch_ctx.alloc, batch_ctx.store, batch_ctx.index_manager, replay_batch);
     var sync_targets = try collectManagedSyncTargetsWithGeneratedSource(batch_ctx.alloc, batch_ctx.index_manager, replay_batch, if (batch.local_chunks != null) false else null);
     defer sync_targets.deinit(batch_ctx.alloc);
 
@@ -75574,6 +75599,11 @@ fn appendGeneratedBatchFromEnrichment(
     const append_split_delta = shouldAppendSplitDeltaForContext(&batch_ctx);
     var split_delta_reservation: ?resource_manager_mod.Reservation = null;
     defer if (split_delta_reservation) |*reservation| reservation.release();
+    // The local intent shares the generated write. It is not a user
+    // mutation and must stay out of the split delta.
+    const split_write_count = store_writes.items.len;
+    const marker = context_dependency_db.GeneratedMarker.prepare(batch_ctx.store, batch_ctx.index_manager, sequence, replay_batch);
+    if (marker) |*m| try store_writes.append(batch_ctx.alloc, m.write());
     var split_delta_builder: SplitDeltaBuilder = undefined;
     var publication_guard: PublicationGuard = undefined;
     const transactional_guard: ?docstore_mod.DocStore.TransactionalGuard = if (fence != null or source_guards.len > 0) blk: {
@@ -75588,7 +75618,7 @@ fn appendGeneratedBatchFromEnrichment(
         };
         split_delta_builder = .{
             .timestamp = currentTimeNs(),
-            .writes = store_writes.items,
+            .writes = store_writes.items[0..split_write_count],
             .deletes = store_delete_keys.items,
             .promotions = store_promotions,
             .resource_manager = batch_ctx.index_manager.resource_manager,
@@ -75631,12 +75661,12 @@ fn appendGeneratedBatchFromEnrichment(
     DB.notifyQueryVisibilityTargetAdvancedScopedContext(&batch_ctx, sequence, sync_targets);
     releaseReplicationMutationShared(&replication_mutation);
     try deferred_replication_gates.waitForDurabilityAndAuthority(batch_ctx.replication_write_gate);
-    if (context_token != null) {
-        context_dependency_db.stageGenerated(batch_ctx.alloc, batch_ctx.store, batch_ctx.index_manager, sequence, replay_batch, context_token) catch |err| {
+    if (marker) |*m| if (!m.follower) {
+        context_dependency_db.stageGenerated(batch_ctx.alloc, batch_ctx.store, batch_ctx.index_manager, batch_ctx.apply_mutex, sequence, replay_batch, &m.key) catch |err| {
             std.log.warn("context artifact notices deferred to reconcile: {s}", .{@errorName(err)});
         };
-        if (batch_ctx.index_manager.context_drain) |hook| hook.drain_fn(hook.ptr);
-    }
+        DB.drainGeneratedContextNotices(batch_ctx.index_manager);
+    };
     notifyResolverReplayRuntimesForCatalog(ctx.index_manager, ctx.resolution_runtime, ctx.promotion_runtime, sequence);
     if (ctx.executor.hasWorkers()) {
         ctx.executor.forceSequence(sequence);
@@ -187479,6 +187509,413 @@ fn contextSourcesTestDeclarationAlloc(alloc: Allocator, raw: []const u8) ![]u8 {
 fn contextSourcesTestCatchUp(db: *DB) !void {
     try db.enrichment_runtime.?.catchUpUntilForDrain(db.core.nextDerivedSequence());
     try db.runDerivedUntil(db.core.nextDerivedSequence());
+}
+
+test "db context sources keep current and retired readers through provider shutdown" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-reader-close");
+    defer tmp.cleanup();
+    const adapter = @import("context_host_json.zig");
+    const Probe = struct {
+        db: *DB,
+        pinned: ?*context_reader_mod.Installed = null,
+        observed: bool = false,
+        fn call(_: *anyopaque, _: Allocator, _: adapter.Op, _: []const u8) ![]u8 {
+            return error.UnexpectedHostCall;
+        }
+        fn produce(_: *anyopaque, _: Allocator, _: asset_producer_mod.Request) ![]u8 {
+            return error.UnexpectedProduce;
+        }
+        fn release(ptr: *anyopaque, _: Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // The provider releases after the last replay pass joins.
+            const current = self.db.context_reader orelse return;
+            const pinned = self.pinned orelse return;
+            self.observed = std.mem.eql(u8, current.reader.own_table_id, "current") and
+                std.mem.eql(u8, pinned.remote.?.own_table_id, "original") and pinned.refs.load(.acquire) == 1;
+        }
+    };
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    var probe = Probe{ .db = &db };
+    var host = adapter.Host{ .call = .{ .ptr = &probe, .call_fn = Probe.call } };
+    {
+        defer db.close();
+        try db.installContextHost(.{ .table_id = "original", .read_source = host.readSource() });
+        var config = enrichment_runtime_mod.Config{ .asset_producer = .{ .ptr = &probe, .vtable = &.{ .produce = Probe.produce, .deinit = Probe.release } } };
+        try db.initOptionalEnrichmentRuntime(&config);
+        probe.pinned = db.context_reader;
+        try db.installContextHost(.{ .table_id = "original", .read_source = host.readSource() });
+        try std.testing.expectEqual(probe.pinned, db.context_reader);
+        for (0..32) |i| {
+            const id = if (i % 2 == 0) "other" else "current";
+            try db.installContextHost(.{ .table_id = id, .read_source = host.readSource() });
+            try std.testing.expectEqual(@as(usize, 1), db.context_reader.?.refs.load(.acquire));
+        }
+        try std.testing.expectEqualStrings("original", db.enrichment_runtime.?.config.context_source_reader.?.own_table_id);
+    }
+    try std.testing.expect(probe.observed);
+}
+
+test "db context sources retain a local table identity across host refresh" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-local-refresh");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setContextDependencyHost("docs", &.{}, null, null);
+    var config = enrichment_runtime_mod.Config{ .enable_without_producers = true };
+    try db.initOptionalEnrichmentRuntime(&config);
+    const reader = db.enrichment_runtime.?.config.context_source_reader.?;
+    try db.setContextDependencyHost("docs", &.{}, null, null);
+    try std.testing.expectEqualStrings("docs", reader.own_table_id);
+    try std.testing.expect((try reader.lookup_fn(reader.ptr, alloc, "docs", "missing")) == null);
+    try db.setContextDependencyHost("other", &.{}, null, null);
+    try std.testing.expectEqualStrings("docs", reader.own_table_id);
+    try std.testing.expectError(error.ContextSourceTableUnavailable, reader.lookup_fn(reader.ptr, alloc, "docs", "missing"));
+}
+
+test "db context sources keep overlapping scans of the same filter independent" {
+    const alloc = std.testing.allocator;
+    const adapter = @import("context_host_json.zig");
+    const ctx = @import("enrichment/context_sources.zig");
+    const resolution = @import("enrichment/context_resolution.zig");
+    const Remote = @import("context_source_db_reader.zig").RemoteReader;
+    const Probe = struct {
+        remote: *Remote,
+        bindings: *const ctx.Bindings,
+        nested: bool = false,
+        resumes: usize = 0,
+
+        fn call(ptr: *anyopaque, a: Allocator, op: adapter.Op, request: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (op) {
+                .scan => {
+                    const resume_page = std.mem.indexOf(u8, request, "\"after\":\"a\"") != null;
+                    if (resume_page) self.resumes += 1;
+                    return adapter.encodePageAlloc(a, &.{.{ .key = @constCast(if (resume_page) "b" else "a"), .value = @constCast("{\"org\":\"o\"}") }}, resume_page);
+                },
+                .artifact_inputs_ready, .row_evidence_ready, .inherited_rows_ready => return a.dupe(u8, "1"),
+                .artifact_input_row_evidence => {
+                    // Interleave a second resolution between the first page
+                    // and its continuation without relying on thread timing.
+                    if (!self.nested) {
+                        self.nested = true;
+                        var nested = try resolution.resolveAlloc(std.testing.allocator, self.remote.reader(), self.bindings, .{ .page_rows = 1 });
+                        defer nested.deinit(std.testing.allocator);
+                        try std.testing.expectEqual(@as(usize, 2), nested.inputs.len);
+                    }
+                    return a.dupe(u8, "{\"capture\":{\"values_json\":\"{\\\"label\\\":\\\"yes\\\"}\",\"inherited_source_table_ids\":[],\"complete\":true},\"rows\":null}");
+                },
+                .query => return error.UnexpectedOffsetRescan,
+                else => return error.UnexpectedHostCall,
+            }
+        }
+    };
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"}},"fields":["_artifacts.label"]}}
+    , "");
+    defer config.deinit();
+    var bindings = try ctx.bindAlloc(alloc, &config, .{ .object = .empty });
+    defer bindings.deinit();
+    var remote: Remote = undefined;
+    var probe = Probe{ .remote = &remote, .bindings = &bindings };
+    var host = adapter.Host{ .call = .{ .ptr = &probe, .call_fn = Probe.call } };
+    remote = .{ .source = host.readSource(), .own_table_id = "docs" };
+    var result = try resolution.resolveAlloc(alloc, remote.reader(), &bindings, .{ .page_rows = 1 });
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), result.inputs.len);
+    try std.testing.expectEqual(@as(usize, 2), probe.resumes);
+}
+
+test "db context sources rejected replay cannot leave a generated marker" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-marker-reject");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["_artifacts.classify"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try std.testing.expect(db.core.index_manager.contextReadsGenerated());
+    var ctx = db.batchContext();
+    var payload: [0]u8 = .{};
+    try std.testing.expectError(error.InvalidBatchRequest, appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .changed_artifact_keys = &.{"unexpected"} }, .{
+        .replay = .{ .manager = ctx.index_manager, .generation = ctx.index_manager.writePlanGeneration(), .payload = &payload },
+    }));
+    const pending = try db.core.store.scanPrefix(alloc, context_dependency_db.pending_prefix);
+    defer docstore_mod.DocStore.freeResults(alloc, pending);
+    try std.testing.expectEqual(@as(usize, 0), pending.len);
+}
+
+test "db context sources reconcile only the markers covered by the entire scan" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-marker-generation");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "z", .value = "{}" } }, .sync_level = .write });
+    const marker = context_dependency_db.pending_prefix ++ "follower";
+    try db.core.store.put(marker, "one");
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    // A second record may change an already scanned document.
+    try db.core.store.put(marker, "two");
+    try std.testing.expect(!try db.advanceContextReconcile(2));
+    try std.testing.expect(try db.advanceContextReconcile(2));
+    // A later promotion must not reuse the preceding settle record.
+    try db.core.store.put(marker, "three");
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(2));
+    try std.testing.expect((try db.core.getStoreValue(alloc, marker)) == null);
+}
+
+test "db context sources retain each reconcile notice across pages without a foreground commit" {
+    const alloc = std.testing.allocator;
+    const notices = @import("enrichment/context_notices.zig");
+    var tmp = try TestDirectory.init("context-marker-outbox");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"name\":\"first\"}" },
+        .{ .key = "b", .value = "{\"name\":\"second\"}" },
+        .{ .key = "c", .value = "{\"name\":\"third\"}" },
+    }, .sync_level = .write });
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["name"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try db.core.store.put(context_dependency_db.pending_prefix ++ "old", "");
+    // A pre-upgrade cursor has no marker generation and must start over.
+    try db.core.store.put("\x00\x00__metadata__:context_dependency:reconcile_cursor", "b");
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(2));
+    const entries = try context_dependency_db.readOutbox(alloc, db.core.store, 10);
+    defer notices.freeOutbox(alloc, entries);
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    for (entries, [_][]const u8{ "a", "b", "c" }) |entry, key| {
+        var decoded = try notices.decodeNoticeAlloc(alloc, entry.value);
+        defer decoded.deinit();
+        try std.testing.expectEqualStrings(key, decoded.notice.key);
+    }
+}
+
+test "db context sources reconcile interrupted generated adjacency without row changes" {
+    const alloc = std.testing.allocator;
+    const notices = @import("enrichment/context_notices.zig");
+    var tmp = try TestDirectory.init("context-marker-edge");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"linked":{"query":{"graph_queries":{"g":{"index":"kg","traverse":{"include_generated":true}}}},"fields":["title"]},
+        \\ "direct":{"query":{"graph_queries":{"g":{"index":"kg","traverse":{}}}},"fields":["title"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try db.core.store.put(context_dependency_db.pending_prefix ++ "old", "");
+    try std.testing.expect(try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(1));
+    const entries = try context_dependency_db.readOutbox(alloc, db.core.store, 10);
+    defer notices.freeOutbox(alloc, entries);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    var decoded = try notices.decodeNoticeAlloc(alloc, entries[0].value);
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings("linked", decoded.notice.source_name);
+    try std.testing.expect(decoded.notice.all);
+    try std.testing.expectEqual(.edge_changed, decoded.notice.change);
+}
+
+test "db context sources bound each settlement and preserve later markers" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-marker-clear");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const prefix = context_dependency_db.pending_prefix;
+    const follower = prefix ++ "follower";
+    try db.core.store.put(follower, "before");
+    var old = try context_dependency_db.PendingMarkers.capture(alloc, db.core.store);
+    defer old.deinit(alloc);
+    try db.core.store.put(follower, "after");
+    try std.testing.expect(!try db.clearReconciledMarkers(&old));
+    var current = try context_dependency_db.PendingMarkers.capture(alloc, db.core.store);
+    defer current.deinit(alloc);
+    try std.testing.expectEqualStrings("after", current.follower_value.?);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const writes = try arena.allocator().alloc(docstore_mod.KVPair, 257);
+    for (writes, 0..) |*w, i| w.* = .{ .key = try std.fmt.allocPrint(arena.allocator(), prefix ++ "{x:0>16}", .{i}), .value = "" };
+    try db.core.store.putBatch(writes, &.{});
+    try std.testing.expect(!try db.clearReconciledMarkers(&current));
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(1));
+    const pending = try db.core.store.scanPrefix(alloc, prefix);
+    defer docstore_mod.DocStore.freeResults(alloc, pending);
+    try std.testing.expectEqual(@as(usize, 0), pending.len);
+}
+
+test "db context sources route local notices by the configured table with an anonymous reader" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-notice-identity");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const reader = context_reader_mod.ownTable(DB, &db.core.index_manager.context_owner, "");
+    try db.setContextDependencyHost("docs", &.{}, reader, null);
+    const notices = @import("enrichment/context_notices.zig");
+    const raw = try notices.encodeNoticeAlloc(alloc, .{
+        .dependent_table_id = "docs",
+        .source_table_id = "docs",
+        .source_name = "org",
+        .artifact = "summary",
+        .spec = @splat(0),
+        .key = "a",
+        .change = .document_changed,
+        .sequence = 1,
+        .refresh = .{},
+    });
+    defer alloc.free(raw);
+    try db.core.store.put(&notices.outboxKey(1, 0), raw);
+    const drained = try db.drainContextNoticeOutbox(1);
+    try std.testing.expectEqual(@as(usize, 1), drained.local);
+}
+
+test "db context sources reject a stale reconcile page without penalizing unrelated writes" {
+    const alloc = std.testing.allocator;
+    const notices = @import("enrichment/context_notices.zig");
+    var tmp = try TestDirectory.init("context-page-snapshot");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["name"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"name\":\"old\"}" }}, .sync_level = .write });
+    var specs = try context_dependency_db.captureSources(alloc, db.core.index_manager, db.core.apply_mutex);
+    defer specs.deinit();
+    var snapshot = try db.core.store.beginReadTxn();
+    defer snapshot.abort();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const page = try DB.ContextPage.scan(&db, &snapshot, &arena, "", 1);
+    try std.testing.expectEqual(@as(usize, 1), page.rows.items.len);
+    var markers = context_dependency_db.PendingMarkers{};
+    defer markers.deinit(alloc);
+    try db.batch(.{ .writes = &.{.{ .key = "b", .value = "{}" }}, .sync_level = .write });
+    try context_dependency_db.reconcilePage(alloc, db.core.store, db.core.index_manager, &specs, db.core.nextDerivedSequence(), .{ .snapshot = &snapshot, .rows = page.rows.items }, false, &markers);
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"name\":\"new\"}" }}, .sync_level = .write });
+    try std.testing.expectError(error.ContextDependencyConflict, context_dependency_db.reconcilePage(alloc, db.core.store, db.core.index_manager, &specs, db.core.nextDerivedSequence(), .{ .snapshot = &snapshot, .rows = page.rows.items }, true, &markers));
+    const key = try notices.shadowKeyAlloc(alloc, "a");
+    defer alloc.free(key);
+    const shadow = (try db.core.getStoreValue(alloc, key)) orelse return error.MissingShadow;
+    defer alloc.free(shadow);
+    try std.testing.expectEqualStrings("{\"name\":\"new\"}", shadow[32..]);
+}
+
+test "db context sources fence deferred backfills against deletes of uncovered documents" {
+    const alloc = std.testing.allocator;
+    const command_mod = @import("enrichment/context_dependency_command.zig");
+    var tmp = try TestDirectory.init("context-deferred-fence");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"name\":\"old\"}" }}, .sync_level = .write });
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["name"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    var pair = ContextReplicaPair{ .leader = &db, .follower = &db };
+    db.setContextReplication(.{ .ptr = &pair, .propose_fn = ContextReplicaPair.propose, .is_owner_fn = ContextReplicaPair.isLeader });
+    var collector = context_dependency_db.Collector{ .alloc = alloc };
+    defer collector.deinit();
+    {
+        context_dependency_db.active_collector = &collector;
+        defer context_dependency_db.active_collector = null;
+        _ = try db.advanceContextShadowBackfill(2);
+    }
+    try std.testing.expectEqual(@as(usize, 1), collector.commands.items.len);
+    var proposal = try std.json.parseFromSlice(command_mod.Command, alloc, collector.commands.items[0], .{});
+    defer proposal.deinit();
+    try db.batch(.{ .deletes = &.{"a"}, .sync_level = .write });
+    var batch = try db.core.store.beginWriteBatch();
+    defer batch.abort();
+    var txn = batch.asTxn();
+    try std.testing.expectEqual(.conflict, try command_mod.applyTxn(alloc, &txn, proposal.value));
+}
+
+test "db context sources restart a parked shadow page after a field change" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-shadow-generation");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"first\":1,\"second\":2}" },
+        .{ .key = "z", .value = "{\"first\":3,\"second\":4}" },
+    }, .sync_level = .write });
+    const key = try @import("enrichment/context_notices.zig").shadowKeyAlloc(alloc, "a");
+    defer alloc.free(key);
+    const initial = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["first"]}}
+    );
+    defer alloc.free(initial);
+    const changed = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["second"]}}
+    );
+    defer alloc.free(changed);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = initial }}, null, null);
+    try std.testing.expect(!try db.advanceContextShadowBackfill(1));
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = changed }}, null, null);
+    try std.testing.expect(!try db.advanceContextShadowBackfill(1));
+    const shadow = (try db.core.getStoreValue(alloc, key)) orelse return error.MissingShadow;
+    defer alloc.free(shadow);
+    try std.testing.expectEqualStrings("{\"second\":2}", shadow[32..]);
+    try std.testing.expect(try db.advanceContextShadowBackfill(2));
+}
+
+test "db context sources opened with producers survive adoption by a resident owner" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-reader-open");
+    defer tmp.cleanup();
+    var producer = GateAssetProducer{};
+    producer.allowAll();
+    const db = try alloc.create(DB);
+    defer alloc.destroy(db);
+    var opened = try DB.open(alloc, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .asset_producer = producer.interface() },
+    });
+    db.* = opened;
+    opened = undefined;
+    defer db.close();
+    const reader = db.enrichment_runtime.?.config.context_source_reader.?;
+    try std.testing.expectError(error.ContextSourceTableUnavailable, reader.lookup_fn(reader.ptr, alloc, "", "doc"));
+    DB.drainGeneratedContextNotices(db.core.index_manager);
+    db.startResidentBackgroundWorkersIfNeeded();
+    try std.testing.expectEqual(@as(?*anyopaque, db), db.core.index_manager.context_owner.load(.acquire));
+    try std.testing.expectError(error.ContextSourceTableUnavailable, reader.lookup_fn(reader.ptr, alloc, "foreign", "doc"));
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"organization":{"document":{"key_from":"/org"},"fields":["voice"]}}
+    );
+    defer alloc.free(declaration);
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "org", .value = "{\"voice\":\"warm\"}" },
+        .{ .key = "doc", .value = "{\"body\":\"hello\",\"org\":\"org\"}" },
+    }, .sync_level = .write });
+    try contextSourcesTestCatchUp(db);
+    var state = (try db.contextDependencyState(alloc, "doc", "summary")) orelse return error.MissingContextState;
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(context_dependency_store.Freshness.current, state.freshness);
+    try std.testing.expectEqual(@as(u64, 1), state.published_version);
 }
 
 test "db context sources invalidate and rebuild dependents on consumed input changes only" {

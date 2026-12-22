@@ -20718,10 +20718,8 @@ fn captureContextSources(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const plan = try contextPlan(&arena, alloc, pinned, request.context_sources_json);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-    defer parsed.deinit();
     const config_digest = plan.config_digest;
-    var bindings = plan.bind(alloc, request.doc_key, parsed.value) catch |err| switch (err) {
+    var bindings = plan.bindRaw(alloc, request.doc_key, raw, true) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.ContextBudgetExceeded, error.InvalidContextBinding => {
             recordContextFailure(runtime, request, artifact_name, null, &.{}, config_digest, @errorName(err)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
@@ -49518,13 +49516,12 @@ fn declaredSourceProof(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []con
         var arena = std.heap.ArenaAllocator.init(runtime.alloc);
         defer arena.deinit();
         const plan = try contextPlan(&arena, runtime.alloc, input.context_plan, input.entry.context_sources_json);
-        const parsed = try std.json.parseFromSlice(std.json.Value, runtime.alloc, raw, .{});
-        defer parsed.deinit();
-        const bindings = plan.bindingDigestAlloc(runtime.alloc, doc_key, parsed.value) catch |err| switch (err) {
+        var bindings = plan.bindRaw(runtime.alloc, doc_key, raw, false) catch |err| switch (err) {
             error.ContextBudgetExceeded, error.InvalidContextBinding => return error.EnrichmentSourceChanged,
             else => return err,
         };
-        proof.digest = contextSourceDigest(proof.digest, input.entry.context_sources_json, bindings);
+        defer bindings.deinit();
+        proof.digest = contextSourceDigest(proof.digest, input.entry.context_sources_json, bindings.digest());
     }
     if (input.entry.prior_context_json.len != 0) {
         const config = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, runtime.alloc, input.entry.prior_context_json, .{});

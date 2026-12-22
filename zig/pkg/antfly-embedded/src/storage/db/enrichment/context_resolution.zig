@@ -77,6 +77,9 @@ pub const Reader = struct {
     own_table_id: []const u8 = "",
     lookup_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8) anyerror!?[]u8,
     query_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter_query_json: []const u8, offset: u32, limit: u32) anyerror!Page,
+    /// Optional key-ordered continuation, exclusive of the previous page's
+    /// last key. Each resolution owns its cursor, even for identical filters.
+    scan_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, filter_query_json: []const u8, after: []const u8, limit: u32) anyerror!Page = null,
     /// Opaque position the subsequent reads are at least as fresh as.
     frontier_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8) anyerror![]u8 = null,
     /// Direct (non-generated) adjacency of one node, at most `limit` edges.
@@ -362,6 +365,22 @@ fn negotiateAudience(a: Allocator, reader: *Reader, bindings: *const ctx.Binding
     return attest;
 }
 
+/// Separate the provider's lineage from render-only projections and the
+/// current candidate. In particular, skipped rows cannot pin a page of JSON.
+const Workspace = struct {
+    alloc: Allocator,
+    keep: Allocator,
+    scratch: Allocator,
+    audience: *InputAudience,
+    capture_row_images: bool,
+    row_arena: std.heap.ArenaAllocator,
+
+    fn nextRow(self: *Workspace) Allocator {
+        _ = self.row_arena.reset(.{ .retain_with_limit = 256 * 1024 });
+        return self.row_arena.allocator();
+    }
+};
+
 /// Resolve every bound source and render the producer input. Errors:
 /// `RequiredContextMissing`, `ContextBudgetExceeded` (explicit refusal, never
 /// truncated output) and any host read error.
@@ -385,12 +404,30 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         }
     }
     const attest_ranked = try negotiateAudience(a, &reader, bindings);
-    var resolved = try a.alloc(ctx.ResolvedSource, bindings.items.len);
+    var audience: InputAudience = .{};
+    // A typical one-document resolution fits in this scratch buffer. The
+    // arena spills to the caller for larger rows and dies before publication.
+    var buffer: [2048]u8 align(8) = undefined;
+    var temporary = std.heap.ArenaAllocator.init(alloc);
+    defer temporary.deinit();
+    var small = std.heap.BufferFirstAllocator.init(&buffer, temporary.allocator());
+    const scratch = small.allocator();
+    var work = Workspace{ .alloc = alloc, .keep = a, .scratch = scratch, .row_arena = .init(alloc), .audience = &audience, .capture_row_images = capture_row_images };
+    defer work.row_arena.deinit();
+    var resolved = try scratch.alloc(ctx.ResolvedSource, bindings.items.len);
     var inputs = std.ArrayListUnmanaged(store.ManifestInput).empty;
     var queries = std.ArrayListUnmanaged(store.ManifestQuery).empty;
     var absent = std.ArrayListUnmanaged(store.ManifestInput).empty;
-    var frontiers = std.StringArrayHashMapUnmanaged([]const u8).empty;
-    var audience: InputAudience = .{};
+    const Position = struct {
+        table: []const u8,
+        value: []const u8,
+        fn lt(_: void, l: @This(), r: @This()) bool {
+            return std.mem.lessThan(u8, l.table, r.table);
+        }
+    };
+    // At most max_sources entries. Most resolutions read a single table.
+    const positions = try scratch.alloc(Position, bindings.items.len);
+    var frontier_count: usize = 0;
     var tuples = std.ArrayListUnmanaged(ctx.SubscriptionTuple).empty;
     var snapshot = false;
     var refresh_interval_ms: u64 = 0;
@@ -412,21 +449,28 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         // Results outlive the bindings and declaration: own every string.
         const source_name = try a.dupe(u8, source.name);
         const table_identity = try a.dupe(u8, reader.identity(source.table_id));
-        if (!frontiers.contains(table_identity)) {
-            const position: []const u8 = if (reader.frontier_fn) |f| try f(reader.ptr, a, source.table_id) else "";
-            try frontiers.put(a, table_identity, position);
+        for (positions[0..frontier_count]) |position| {
+            if (std.mem.eql(u8, position.table, table_identity)) break;
+        } else {
+            positions[frontier_count] = .{
+                .table = table_identity,
+                .value = if (reader.frontier_fn) |f| try f(reader.ptr, scratch, source.table_id) else "",
+            };
+            frontier_count += 1;
         }
         switch (source.kind) {
             .document => {
                 resolved[i] = .{ .bound = bound, .members = &.{} };
                 const key = try a.dupe(u8, bound.key orelse continue);
-                const raw = (try reader.lookup_fn(reader.ptr, a, source.table_id, key)) orelse {
+                const row = if (bindings.items.len == 1) scratch else work.nextRow();
+                const raw = (try reader.lookup_fn(reader.ptr, row, source.table_id, key)) orelse {
                     try absent.append(a, .{ .source = source_name, .table_id = table_identity, .key = key, .revision = @splat(0) });
                     continue;
                 };
-                const parsed = try logicalRow(a, reader, source, key, raw, &audience);
-                const member = ctx.ConsumedInput{ .key = key, .projection = try ctx.projectAlloc(a, parsed, source.fields) };
-                const members = try a.alloc(ctx.ConsumedInput, 1);
+                const parsed = try logicalRow(&work, row, reader, source, key, raw);
+                const member = ctx.ConsumedInput{ .key = key, .projection = try ctx.projectAlloc(scratch, parsed, source.fields) };
+                if (member.projection.len > source.max_bytes) return error.ContextBudgetExceeded;
+                const members = try scratch.alloc(ctx.ConsumedInput, 1);
                 members[0] = member;
                 resolved[i] = .{ .bound = bound, .members = members, .present = true };
                 try inputs.append(a, .{
@@ -437,28 +481,21 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                     .row_digest = if (capture_row_images) store.sourceRowDigest(raw) else null,
                 });
             },
-            .query => {
-                var ordered = false;
-                const members = try resolveQuery(a, alloc, reader, bound, limits, &tuples, &ordered, &audience, capture_row_images);
-                for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision(), .row_digest = m.row_digest });
-                try queries.append(a, .{
-                    .source = source_name,
-                    .table_id = table_identity,
-                    .query_identity = bound.query_identity,
-                    .member_count = @intCast(members.len),
-                    .membership = store.membershipDigest(members),
-                    .complete = true,
-                });
-                resolved[i] = .{ .bound = bound, .members = members, .ordered = ordered };
-            },
-            .graph => {
-                const members = try resolveGraph(a, alloc, reader, bound, &tuples, &audience, capture_row_images);
+            .query, .graph, .search => {
+                const members = switch (source.kind) {
+                    .query => try resolveQuery(&work, reader, bound, limits, &tuples),
+                    .graph => try resolveGraph(&work, reader, bound, &tuples),
+                    .search => try resolveSearch(&work, reader, bound, attest_ranked),
+                    .document => unreachable,
+                };
                 // Unreturned nodes can affect reachability even for an empty traversal.
-                if (attest_ranked) try audience.includeCorpus(a, table_identity);
-                for (members) |m| try inputs.append(a, .{
+                if (source.kind == .graph and attest_ranked) try audience.includeCorpus(a, table_identity);
+                const start = inputs.items.len;
+                try inputs.ensureUnusedCapacity(a, members.len);
+                for (members) |m| inputs.appendAssumeCapacity(.{
                     .source = source_name,
                     .table_id = table_identity,
-                    .key = m.key,
+                    .key = try a.dupe(u8, m.key),
                     .revision = m.revision(),
                     .row_digest = m.row_digest,
                 });
@@ -467,24 +504,10 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                     .table_id = table_identity,
                     .query_identity = bound.query_identity,
                     .member_count = @intCast(members.len),
-                    .membership = store.membershipDigest(members),
-                    .complete = true,
+                    .membership = store.membershipDigest(inputs.items[start..]),
+                    .complete = source.kind != .search,
                 });
-                resolved[i] = .{ .bound = bound, .members = members, .ordered = true };
-            },
-            .search => {
-                const members = try resolveSearch(a, alloc, reader, bound, &audience, capture_row_images, attest_ranked);
-                for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision(), .row_digest = m.row_digest });
-                try queries.append(a, .{
-                    .source = source_name,
-                    .table_id = table_identity,
-                    .query_identity = bound.query_identity,
-                    .member_count = @intCast(members.len),
-                    .membership = store.membershipDigest(members),
-                    // Ranked snapshot: complete for the declared k, never verified.
-                    .complete = false,
-                });
-                resolved[i] = .{ .bound = bound, .members = members, .ordered = true };
+                resolved[i] = .{ .bound = bound, .members = members, .ordered = source.kind != .query or source.order_by != null };
             },
         }
     }
@@ -502,20 +525,15 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     }
     // Frontier vector: one opaque position per table identity, never a scalar
     // pretending to order independent tables.
-    const SortCtx = struct {
-        keys: [][]const u8,
-        pub fn lessThan(self: @This(), l: usize, r: usize) bool {
-            return std.mem.lessThan(u8, self.keys[l], self.keys[r]);
-        }
-    };
-    frontiers.sort(SortCtx{ .keys = frontiers.keys() });
+    const frontiers = positions[0..frontier_count];
+    std.mem.sort(Position, frontiers, {}, Position.lt);
     var frontier = std.ArrayListUnmanaged(u8).empty;
     try frontier.append(a, '{');
-    for (frontiers.keys(), frontiers.values(), 0..) |k, v, i| {
+    for (frontiers, 0..) |position, i| {
         if (i != 0) try frontier.append(a, ',');
-        try ctx.appendJsonString(a, &frontier, k);
+        try ctx.appendJsonString(a, &frontier, position.table);
         try frontier.append(a, ':');
-        try ctx.appendJsonString(a, &frontier, v);
+        try ctx.appendJsonString(a, &frontier, position.value);
     }
     try frontier.append(a, '}');
     const inherited = audience.identities.keys();
@@ -568,6 +586,10 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         }
         rendered.fingerprint = hash.finalResult();
     }
+    const source_ids = if (record_audience and !audience.complete)
+        try std.mem.concat(a, []const u8, &.{ inherited, &.{store.incomplete_inherited_audience} })
+    else
+        inherited;
     return .{
         .arena = arena,
         .rendered = rendered,
@@ -575,10 +597,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         .queries = queries.items,
         .absent = absent.items,
         .frontier = frontier.items,
-        .inherited_source_table_ids = if (record_audience and !audience.complete)
-            try std.mem.concat(a, []const u8, &.{ inherited, &.{store.incomplete_inherited_audience} })
-        else
-            inherited,
+        .inherited_source_table_ids = source_ids,
         .inherited_audience_complete = audience.complete,
         .inherited_rows = inherited_rows,
         .tuples = blk: {
@@ -625,18 +644,27 @@ const InputAudience = struct {
         self.rows_complete = self.rows.items.len +| rows.len <= store.max_inherited_rows;
         for (rows) |row| self.row_key_bytes +|= row.key.len;
         self.rows_complete = self.rows_complete and self.row_key_bytes <= store.max_inherited_row_key_bytes;
-        if (self.rows_complete) try self.rows.appendSlice(a, rows);
+        // The provider's capture belongs to the current row. Only bounded
+        // lineage survives the row reset, including for discarded candidates.
+        if (!self.rows_complete) return;
+        try self.rows.ensureUnusedCapacity(a, rows.len);
+        for (rows) |row| self.rows.appendAssumeCapacity(.{
+            .table_id = try a.dupe(u8, row.table_id),
+            .key = try a.dupe(u8, row.key),
+            .row_digest = row.row_digest,
+        });
     }
 };
 
 /// Parse a row and, when the source reads generated artifacts, attach them
 /// under `_artifacts` so projections and predicates see one logical row.
-fn logicalRow(a: Allocator, reader: Reader, source: *const ctx.Source, key: []const u8, raw: []const u8, audience: *InputAudience) !std.json.Value {
-    var row = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+fn logicalRow(work: *Workspace, a: Allocator, reader: Reader, source: *const ctx.Source, key: []const u8, raw: []const u8) !std.json.Value {
+    const audience = work.audience;
+    var row = try ctx.readRow(a, source, raw);
     if (source.artifact_names.len == 0 or row != .object) return row;
     const values = if (reader.artifact_inputs_fn) |capture_fn| captured: {
         const capture = try capture_fn(reader.ptr, a, source.table_id, key, source.artifact_names);
-        try audience.include(a, capture);
+        try audience.include(work.keep, capture);
         break :captured capture.values_json;
     } else legacy: {
         audience.complete = false;
@@ -647,88 +675,210 @@ fn logicalRow(a: Allocator, reader: Reader, source: *const ctx.Source, key: []co
     return row;
 }
 
-const Candidate = struct {
-    key: []const u8,
-    row: std.json.Value,
-    row_digest: ?store.Digest,
+/// The worst retained result stays at the root. Eviction releases its owned
+/// bytes immediately, even on an ascending scan with a descending order.
+const TopN = struct {
+    const Candidate = struct {
+        key: []const u8, // borrowed from the deduplication set
+        order: ctx.OrderValue,
+        row_digest: ?store.Digest,
+        // One owned allocation with the canonical rank followed by the
+        // projection. An empty projection marks a byte-budget cutoff.
+        bytes: []u8,
+
+        fn projection(self: Candidate) []const u8 {
+            return self.bytes[self.order.json.len..];
+        }
+
+        fn worstFirst(descending: bool, l: Candidate, r: Candidate) std.math.Order {
+            return r.order.compare(r.key, l.order, l.key, descending);
+        }
+
+        fn free(self: Candidate, alloc: Allocator) void {
+            alloc.free(self.bytes);
+        }
+    };
+    const Queue = std.PriorityQueue(Candidate, bool, Candidate.worstFirst);
+    queue: Queue,
+    bytes: u64 = 0,
+
+    fn deinit(self: *TopN, alloc: Allocator) void {
+        for (self.queue.items) |item| item.free(alloc);
+        self.queue.deinit(alloc);
+    }
+
+    fn removeWorst(self: *TopN) Candidate {
+        const item = self.queue.pop().?;
+        self.bytes -= item.projection().len;
+        return item;
+    }
+
+    fn consider(self: *TopN, alloc: Allocator, tmp: Allocator, source: *const ctx.Source, key: []const u8, row: std.json.Value, row_digest: ?store.Digest) !void {
+        const order = source.order_by.?;
+        const value = ctx.resolveFieldPath(row, order.field) orelse std.json.Value.null;
+        var encoded = std.ArrayListUnmanaged(u8).empty;
+        // Compare numeric candidates without formatting and reparsing them.
+        // Non-scalars tie by key, so their contents never enter the rank.
+        var rank: ctx.OrderValue = switch (value) {
+            .integer => |n| .{ .json = "", .number = @floatFromInt(n) },
+            .float => |n| .{ .json = "", .number = n },
+            else => blk: {
+                switch (value) {
+                    .object, .array => try encoded.appendSlice(tmp, "{}"),
+                    else => try ctx.appendCanonicalValue(tmp, &encoded, value),
+                }
+                break :blk ctx.OrderValue.init(encoded.items);
+            },
+        };
+        const full = self.queue.count() == source.max_documents;
+        if (self.queue.peek()) |last| {
+            if ((full or last.projection().len == 0) and rank.compare(key, last.order, last.key, order.descending) != .lt) return;
+        }
+        if (encoded.items.len == 0) try ctx.appendCanonicalValue(tmp, &encoded, value);
+        const rank_len = encoded.items.len;
+        try ctx.appendProjection(tmp, &encoded, row, source.fields);
+        rank.json = encoded.items[0..rank_len];
+        if (encoded.items.len - rank_len > source.max_bytes) {
+            // This member cannot fit even by itself. Discard lower ranks
+            // before storing just the cutoff, without copying its payload.
+            while (self.queue.peek()) |last| {
+                if (rank.compare(key, last.order, last.key, order.descending) != .lt) break;
+                self.removeWorst().free(alloc);
+            }
+            encoded.shrinkRetainingCapacity(rank_len);
+        }
+        {
+            var owned: []u8 = if (self.queue.count() == source.max_documents) self.removeWorst().bytes else &.{};
+            errdefer alloc.free(owned);
+            owned = try alloc.realloc(owned, encoded.items.len);
+            @memcpy(owned, encoded.items);
+            rank.json = owned[0..rank_len];
+            try self.queue.push(alloc, .{ .key = key, .order = rank, .bytes = owned, .row_digest = row_digest });
+            self.bytes += owned.len - rank.json.len;
+        }
+        // A provisional winner can overflow the byte budget and later be
+        // displaced. Keep only the rank of the first non-fitting member.
+        // Every worse result is irrelevant even if more candidates arrive.
+        if (self.bytes > source.max_bytes) {
+            var cutoff = self.removeWorst();
+            while (self.bytes > source.max_bytes) {
+                cutoff.free(alloc);
+                cutoff = self.removeWorst();
+            }
+            errdefer cutoff.free(alloc);
+            cutoff.bytes = try alloc.realloc(cutoff.bytes, cutoff.order.json.len);
+            cutoff.order.json = cutoff.bytes;
+            try self.queue.push(alloc, cutoff);
+        }
+    }
+
+    fn finish(self: *TopN, work: *Workspace, bound: *const ctx.Bound, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple)) ![]ctx.ConsumedInput {
+        const last = self.queue.peek();
+        if (last != null and last.?.projection().len == 0) return error.ContextBudgetExceeded;
+        if (bound.source.isLive()) {
+            const full = self.queue.count() == bound.source.max_documents;
+            const boundary = if (last) |item| try std.json.parseFromSliceLeaky(std.json.Value, work.scratch, item.order.json, .{}) else null;
+            const residual = if (last) |item|
+                try ctx.withBoundaryAlloc(work.keep, bound.residual, boundary, item.key, full)
+            else
+                try work.keep.dupe(u8, bound.residual);
+            const ordered_tuples = try ctx.orderedTuplesAlloc(work.scratch, bound, boundary, full);
+            for (ordered_tuples) |t| try tuples.append(work.keep, .{ .spec = bound.spec, .tuple = t, .residual = residual });
+        }
+        const members = try work.scratch.alloc(ctx.ConsumedInput, self.queue.count());
+        while (self.queue.pop()) |item| {
+            defer item.free(work.alloc);
+            members[self.queue.count()] = .{ .key = item.key, .row_digest = item.row_digest, .projection = try work.scratch.dupe(u8, item.projection()) };
+        }
+        return members;
+    }
 };
 
 /// Bounded candidate scan with exact verification. Unordered results larger
 /// than `max_documents` fail; ordered results keep the declared top-N and
 /// record its boundary in the dependent's subscription value.
-fn resolveQuery(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, limits: Limits, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple), ordered: *bool, audience: *InputAudience, capture_row_images: bool) ![]ctx.ConsumedInput {
+fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limits: Limits, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple)) ![]ctx.ConsumedInput {
     const source = bound.source;
-    var matches = std.ArrayListUnmanaged(Candidate).empty;
+    const a = work.scratch;
+    const alloc = work.alloc;
+    var top = TopN{ .queue = .initContext(if (source.order_by) |order| order.descending else false) };
+    defer top.deinit(alloc);
+    var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
+    var bytes: u64 = 0;
     if (!bound.unsatisfiable) {
         const filter = try queryEnvelopeAlloc(a, bound);
         const budget: u32 = if (source.hasResidual()) source.max_candidates else @max(limits.scan_floor, source.max_documents *| limits.scan_factor);
         var offset: u32 = 0;
+        var after: []u8 = &.{};
+        defer alloc.free(after);
         var seen = std.StringHashMapUnmanaged(void).empty;
         while (true) {
-            if (offset >= budget) return error.ContextBudgetExceeded;
-            var page = try reader.query_fn(reader.ptr, alloc, source.table_id, filter, offset, @min(limits.page_rows, budget - offset + 1));
+            if (limits.page_rows == 0) return error.ContextBudgetExceeded;
+            const remaining = budget - offset;
+            const limit = @min(limits.page_rows, remaining +| 1);
+            var page = if (reader.scan_fn) |scan|
+                try scan(reader.ptr, alloc, source.table_id, filter, after, limit)
+            else
+                try reader.query_fn(reader.ptr, alloc, source.table_id, filter, offset, limit);
             defer page.deinit(alloc);
+            // The extra row only proves overflow, even on an exhausted page.
+            if (page.rows.len > remaining) return error.ContextBudgetExceeded;
             for (page.rows) |row| {
                 if (seen.contains(row.key)) continue;
-                // Equality prefilter first: artifact reads only for candidates.
-                const plain = try std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{});
-                if (source.artifact_names.len == 0 and !try ctx.rowMatchesKeyed(a, bound, row.key, plain, reader.row_filter)) continue;
-                const parsed = if (source.artifact_names.len == 0) plain else try logicalRow(a, reader, source, row.key, row.value, audience);
-                if (source.artifact_names.len != 0 and !try ctx.rowMatchesKeyed(a, bound, row.key, parsed, reader.row_filter)) continue;
+                const tmp = work.nextRow();
+                const parsed = try logicalRow(work, tmp, reader, source, row.key, row.value);
+                if (!try ctx.rowMatchesKeyed(tmp, bound, row.key, parsed, reader.row_filter)) continue;
                 const key = try a.dupe(u8, row.key);
                 try seen.put(a, key, {});
-                try matches.append(a, .{ .key = key, .row = parsed, .row_digest = row.lineageDigest(capture_row_images) });
-                if (source.order_by == null and matches.items.len > source.max_documents) return error.ContextBudgetExceeded;
+                if (source.order_by != null) {
+                    try top.consider(alloc, tmp, source, key, parsed, row.lineageDigest(work.capture_row_images));
+                } else {
+                    if (members.items.len == source.max_documents) return error.ContextBudgetExceeded;
+                    const member = ctx.ConsumedInput{ .key = key, .projection = try ctx.projectAlloc(a, parsed, source.fields), .row_digest = row.lineageDigest(work.capture_row_images) };
+                    try accountMember(&bytes, source.max_bytes, member);
+                    try members.append(a, member);
+                }
             }
             offset += @intCast(page.rows.len);
-            if (page.exhausted or page.rows.len == 0) break;
+            if (page.exhausted) break;
+            // A page can disappear between the key scan and hydration.
+            // Retrying is safe. Publishing a truncated membership is not.
+            if (page.rows.len == 0) return error.ContextSourceUnstable;
+            if (reader.scan_fn != null) {
+                const last = &page.rows[page.rows.len - 1];
+                if (!std.mem.lessThan(u8, after, last.key)) return error.ContextSourceUnstable;
+                alloc.free(after);
+                after = last.key;
+                last.key = &.{};
+            }
         }
     }
-    var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
-    if (source.order_by) |order| {
-        ordered.* = true;
-        const Sort = struct {
-            a: Allocator,
-            field: []const u8,
-            desc: bool,
-            fn lt(self: @This(), l: Candidate, r: Candidate) bool {
-                const rv = ctx.resolveFieldPath(r.row, self.field) orelse std.json.Value.null;
-                return ctx.orderCompare(self.a, ctx.resolveFieldPath(l.row, self.field), l.key, rv, r.key, self.desc) == .lt;
-            }
-        };
-        std.mem.sort(Candidate, matches.items, Sort{ .a = a, .field = order.field, .desc = order.descending }, Sort.lt);
-        const full = matches.items.len >= source.max_documents;
-        const kept = matches.items[0..@min(matches.items.len, source.max_documents)];
-        const residual = if (kept.len == 0)
-            try a.dupe(u8, bound.residual)
-        else
-            try ctx.withBoundaryAlloc(a, bound.residual, ctx.resolveFieldPath(kept[kept.len - 1].row, order.field), kept[kept.len - 1].key, full);
-        // A full top-N subscribes only to values ranking at or above its
-        // boundary (range-aware blocks); otherwise to the whole domain.
-        const boundary = if (kept.len == 0) null else ctx.resolveFieldPath(kept[kept.len - 1].row, order.field);
-        // Snapshot sources register nothing.
-        const ordered_tuples = if (source.isLive()) try ctx.orderedTuplesAlloc(a, bound, boundary, full and kept.len != 0) else &.{};
-        for (ordered_tuples) |t| try tuples.append(a, .{ .spec = bound.spec, .tuple = t, .residual = residual });
-        for (kept) |m| try members.append(a, .{ .key = m.key, .projection = try ctx.projectAlloc(a, m.row, source.fields), .row_digest = m.row_digest });
-    } else {
-        std.mem.sort(Candidate, matches.items, {}, struct {
-            fn lt(_: void, l: Candidate, r: Candidate) bool {
-                return std.mem.lessThan(u8, l.key, r.key);
-            }
-        }.lt);
-        for (matches.items) |m| try members.append(a, .{ .key = m.key, .projection = try ctx.projectAlloc(a, m.row, source.fields), .row_digest = m.row_digest });
-    }
+    if (source.order_by != null) return top.finish(work, bound, tuples);
+    std.mem.sort(ctx.ConsumedInput, members.items, {}, struct {
+        fn lt(_: void, l: ctx.ConsumedInput, r: ctx.ConsumedInput) bool {
+            return std.mem.lessThan(u8, l.key, r.key);
+        }
+    }.lt);
     return members.items;
+}
+
+/// A lower bound while collecting results. Rendering checks the exact JSON
+/// length including quoting, delimiters and the per-source envelope.
+fn accountMember(bytes: *u64, max: u64, member: ctx.ConsumedInput) !void {
+    bytes.* +|= member.key.len +| member.projection.len +| member.extra.len;
+    if (bytes.* > max) return error.ContextBudgetExceeded;
 }
 
 /// Bounded breadth-first traversal over direct edges. Every node whose
 /// adjacency was read subscribes to its graph tuple; every reached member
 /// subscribes to its document tuple (so its projection and creation count).
-fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple), audience: *InputAudience, capture_row_images: bool) ![]ctx.ConsumedInput {
+fn resolveGraph(work: *Workspace, reader: Reader, bound: *const ctx.Bound, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple)) ![]ctx.ConsumedInput {
     const source = bound.source;
+    const a = work.scratch;
+    const alloc = work.alloc;
     const g = source.graph;
     const start = bound.start orelse return &.{};
-    if (g.include_generated) audience.complete = false;
+    if (g.include_generated) work.audience.complete = false;
     const edges_fn = reader.edges_fn orelse return error.ContextGraphUnavailable;
     const Visit = struct { key: []const u8, depth: u8, edge_type: []const u8, outgoing: bool };
     var visited = std.StringArrayHashMapUnmanaged(Visit).empty;
@@ -744,7 +894,7 @@ fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
             }
         }.lt);
         for (frontier.items) |node| {
-            if (source.isLive()) try tuples.append(a, .{ .spec = bound.spec, .tuple = ctx.graphTuple(bound.spec, node) });
+            if (source.isLive()) try tuples.append(work.keep, .{ .spec = bound.spec, .tuple = ctx.graphTuple(bound.spec, node) });
             const edges = try edges_fn(reader.ptr, alloc, source.table_id, g.graph_index, node, g.edge_types, g.direction, .{ .limit = g.max_fanout + 1, .include_generated = g.include_generated });
             defer freeEdges(alloc, edges);
             if (edges.len > g.max_fanout) return error.ContextBudgetExceeded;
@@ -768,34 +918,41 @@ fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
         }
     }.lt);
     const filtered = source.conjuncts.len != 0 or source.tree.len != 0;
+    var bytes: u64 = 0;
     for (order.items) |v| {
         // Every reached row is watched, members or not: a filtered-out row
         // that starts matching (or a member that stops) invalidates too.
-        if (source.isLive()) try tuples.append(a, .{ .spec = bound.spec, .tuple = ctx.documentTuple(bound.spec, v.key) });
-        const raw = try reader.lookup_fn(reader.ptr, a, source.table_id, v.key);
-        const row: ?std.json.Value = if (raw) |doc| try logicalRow(a, reader, source, v.key, doc, audience) else null;
+        if (source.isLive()) try tuples.append(work.keep, .{ .spec = bound.spec, .tuple = ctx.documentTuple(bound.spec, v.key) });
+        const row_alloc = work.nextRow();
+        const raw = try reader.lookup_fn(reader.ptr, row_alloc, source.table_id, v.key);
+        const row: ?std.json.Value = if (raw) |doc| try logicalRow(work, row_alloc, reader, source, v.key, doc) else null;
         if (filtered) {
             const candidate = row orelse continue;
-            if (!try ctx.filterMatches(a, bound, v.key, candidate, reader.row_filter)) continue;
+            if (!try ctx.filterMatches(row_alloc, bound, v.key, candidate, reader.row_filter)) continue;
         }
         const projection = if (row) |value| try ctx.projectAlloc(a, value, source.fields) else "null";
         var extra = std.ArrayListUnmanaged(u8).empty;
         try extra.print(a, "\"depth\":{d},\"edge_type\":", .{v.depth});
         try ctx.appendJsonString(a, &extra, v.edge_type);
         try extra.appendSlice(a, if (v.outgoing) ",\"direction\":\"out\"" else ",\"direction\":\"in\"");
-        try members.append(a, .{
+        const member = ctx.ConsumedInput{
             .key = v.key,
             .projection = projection,
             .extra = extra.items,
-            .row_digest = if (capture_row_images and raw != null) store.sourceRowDigest(raw.?) else null,
-        });
+            .row_digest = if (work.capture_row_images and raw != null) store.sourceRowDigest(raw.?) else null,
+        };
+        try accountMember(&bytes, source.max_bytes, member);
+        try members.append(a, member);
     }
     return members.items;
 }
 
 /// Ranked snapshot retrieval in rank order.
-fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, audience: *InputAudience, capture_row_images: bool, attest: bool) ![]ctx.ConsumedInput {
+fn resolveSearch(work: *Workspace, reader: Reader, bound: *const ctx.Bound, attest: bool) ![]ctx.ConsumedInput {
     const source = bound.source;
+    const a = work.scratch;
+    const alloc = work.alloc;
+    const audience = work.audience;
     if (bound.unsatisfiable) {
         audience.complete = false;
         return &.{};
@@ -815,21 +972,18 @@ fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const c
     {
         // Include the corpus in the generation fingerprint and durable audience.
         // A top-k page can never prove membership for a filtered reader.
-        try audience.includeCorpus(a, identity);
+        try audience.includeCorpus(work.keep, identity);
     } else {
         audience.complete = false;
     }
-    var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
-    for (page.rows[0..@min(page.rows.len, s.k)], 0..) |row, rank| {
-        const parsed = try logicalRow(a, reader, source, row.key, row.value, audience);
-        try members.append(a, .{
-            .key = try a.dupe(u8, row.key),
-            .projection = try ctx.projectAlloc(a, parsed, source.fields),
-            .extra = try std.fmt.allocPrint(a, "\"rank\":{d}", .{rank + 1}),
-            .row_digest = row.lineageDigest(capture_row_images),
-        });
+    var bytes: u64 = 0;
+    const members = try a.alloc(ctx.ConsumedInput, @min(page.rows.len, s.k));
+    for (page.rows[0..members.len], members, 0..) |row, *member, rank| {
+        const parsed = try logicalRow(work, work.nextRow(), reader, source, row.key, row.value);
+        member.* = .{ .row_digest = row.lineageDigest(work.capture_row_images), .key = try a.dupe(u8, row.key), .projection = try ctx.projectAlloc(a, parsed, source.fields), .extra = try std.fmt.allocPrint(a, "\"rank\":{d}", .{rank + 1}) };
+        try accountMember(&bytes, source.max_bytes, member.*);
     }
-    return members.items;
+    return members;
 }
 
 // ---------------------------------------------------------------------------
@@ -996,7 +1150,20 @@ pub const MemoryTables = struct {
         const start = @min(offset, rows.items.len);
         const end = @min(rows.items.len, start + limit);
         const out = try alloc.alloc(Row, end - start);
-        for (rows.items[start..end], out) |row, *o| o.* = .{ .key = try alloc.dupe(u8, row.key), .value = try alloc.dupe(u8, row.value) };
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |row| {
+                alloc.free(row.key);
+                alloc.free(row.value);
+            }
+            alloc.free(out);
+        }
+        for (rows.items[start..end], out) |row, *o| {
+            const key = try alloc.dupe(u8, row.key);
+            errdefer alloc.free(key);
+            o.* = .{ .key = key, .value = try alloc.dupe(u8, row.value) };
+            filled += 1;
+        }
         return .{ .rows = out, .exhausted = end == rows.items.len };
     }
 
@@ -1139,6 +1306,26 @@ test "resolution binds inherited source identity changes even for identical gene
     try testing.expectError(error.ContextArtifactsUnavailable, resolveAlloc(alloc, reader, &bindings, .{}));
 }
 
+test "context audience owns inherited row evidence after candidate scratch reuse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var audience: InputAudience = .{};
+    var table = "srv:10".*;
+    var key = "item:1".*;
+    try audience.include(arena.allocator(), .{
+        .values_json = "{}",
+        .complete = true,
+        .inherited_source_table_ids = &.{&table},
+        .inherited_rows = &.{.{ .table_id = &table, .key = &key, .row_digest = @splat(1) }},
+    });
+    @memset(&table, 0);
+    @memset(&key, 0);
+    const rows = audience.qualifiedRows();
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("srv:10", rows[0].table_id);
+    try testing.expectEqualStrings("item:1", rows[0].key);
+}
+
 test "inherited rows change execution identity only after the publication floor" {
     const alloc = testing.allocator;
     var tables = MemoryTables{ .alloc = alloc };
@@ -1237,6 +1424,170 @@ test "prefilter pushes down only string conjuncts" {
         "{\"bool\":{\"filter\":[{\"bool\":{\"should\":[{\"match\":{\"field\":\"locale\",\"text\":\"en\"}},{\"match\":{\"field\":\"locale\",\"text\":\"fr\"}}]}},{\"match\":{\"field\":\"org\",\"text\":\"o\"}}]}}",
         filter,
     );
+}
+
+test "context resolution retains only projections and owned lineage across provider execution" {
+    const alloc = testing.allocator;
+    var result = blk: {
+        var tables = MemoryTables{ .alloc = alloc };
+        defer tables.deinit();
+        const padding = try alloc.alloc(u8, 128 * 1024);
+        defer alloc.free(padding);
+        @memset(padding, 'x');
+        const doc = try std.mem.concat(alloc, u8, &.{
+            "{\"meta\":{\"unused\":\"", padding, "\",\"title\":\"solar\"},\"org\":\"o\",\"at\":3}",
+        });
+        defer alloc.free(doc);
+        try tables.put("own", "n1", doc);
+        try tables.put("own", "n2", "{\"org\":\"o\",\"at\":1}");
+        try tables.put("edges:refs", "dep|cites|n1", "{}");
+        var config = try ctx.parsePublicJson(alloc,
+            \\{"d":{"document":{"key_from":"/id"},"fields":["meta.title"]},
+            \\ "g":{"query":{"graph_queries":{"g":{"index":"refs","traverse":{"max_depth":1}}}},"fields":["meta.title"]},
+            \\ "q":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"at","order":"desc"}},"fields":["meta.title"],"max_documents":1},
+            \\ "s":{"query":{"text":"solar","text_field":"meta.title","k":1},"fields":["meta.title"]}}
+        , "");
+        defer config.deinit();
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"id\":\"n1\"}", .{});
+        defer parsed.deinit();
+        var bindings = try ctx.bindForKeyAlloc(alloc, &config, "dep", parsed.value);
+        defer bindings.deinit();
+        break :blk try resolveAlloc(alloc, tables.reader("docs"), &bindings, .{ .page_rows = 1 });
+    };
+    defer result.deinit(alloc);
+
+    try testing.expectEqual(@as(usize, 4), result.inputs.len);
+    const revision = (ctx.ConsumedInput{ .key = "n1", .projection = "{\"meta.title\":\"solar\"}" }).revision();
+    for (result.inputs) |input| {
+        try testing.expectEqualStrings("docs", input.table_id);
+        try testing.expectEqualStrings("n1", input.key);
+        try testing.expectEqual(revision, input.revision);
+    }
+    try testing.expectEqual(@as(usize, 3), result.queries.len);
+    try testing.expectEqualStrings("q", result.queries[1].source);
+    try testing.expectEqualStrings("{\"docs\":\"pos:\"}", result.frontier);
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, result.rendered.json, "\"meta.title\":\"solar\""));
+    for (result.tuples) |tuple| {
+        if (std.mem.indexOf(u8, tuple.residual, "\"b\":{\"full\":true,\"k\":\"n1\",\"v\":3}") != null) break;
+    } else return error.MissingOrderedBoundary;
+    // The unprojected 128 KiB value and row trees must die before the provider runs.
+    try testing.expect(result.arena.queryCapacity() < 32 * 1024);
+}
+
+test "context resolution enforces the candidate budget on the last page" {
+    const alloc = testing.allocator;
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"at","order":"asc"}},"fields":["title"],"max_candidates":2,"max_documents":1}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(alloc, &config, "{}");
+    defer bindings.deinit();
+    try tables.put("own", "n1", "{\"org\":\"o\",\"at\":2}");
+    try tables.put("own", "n2", "{\"org\":\"o\",\"at\":1}");
+    var exact = try resolveAlloc(alloc, tables.reader(""), &bindings, .{});
+    defer exact.deinit(alloc);
+    try testing.expectEqualStrings("n2", exact.inputs[0].key);
+    try tables.put("own", "n3", "{\"org\":\"other\"}");
+    try testing.expectError(error.ContextBudgetExceeded, resolveAlloc(alloc, tables.reader(""), &bindings, .{}));
+}
+
+test "ordered context evicts oversized provisional winners and preserves tie order" {
+    const alloc = testing.allocator;
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"at","order":"desc"}},"fields":["title"],"max_documents":2,"max_bytes":128}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(alloc, &config, "{}");
+    defer bindings.deinit();
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    try tables.put("own", "a", "{\"org\":\"o\",\"at\":2,\"title\":\"" ++ &@as([512]u8, @splat('x')) ++ "\"}");
+    try tables.put("own", "b", "{\"org\":\"o\",\"at\":1,\"title\":\"small\"}");
+    try tables.put("own", "c", "{\"org\":\"o\",\"at\":3,\"title\":\"first\"}");
+    try testing.expectError(error.ContextBudgetExceeded, resolveAlloc(alloc, tables.reader(""), &bindings, .{ .page_rows = 1 }));
+    try tables.put("own", "d", "{\"org\":\"o\",\"at\":3.0,\"title\":\"second\"}");
+    try tables.put("own", "e", "{\"org\":\"o\",\"at\":3,\"title\":\"later\"}");
+    try tables.put("own", "f", "{\"org\":\"o\",\"at\":null}");
+    try tables.put("own", "g", "{\"org\":\"o\"}");
+    for ([_]u32{ 1, 2, 7 }) |page_rows| {
+        var result = try resolveAlloc(alloc, tables.reader(""), &bindings, .{ .page_rows = page_rows });
+        defer result.deinit(alloc);
+        try testing.expectEqual(@as(usize, 2), result.inputs.len);
+        try testing.expectEqualStrings("c", result.inputs[0].key);
+        try testing.expectEqualStrings("d", result.inputs[1].key);
+        try testing.expect(std.mem.indexOf(u8, result.tuples[0].residual, "\"b\":{\"full\":true,\"k\":\"d\",\"v\":3}") != null);
+    }
+}
+
+test "ordered context retains only the rank for an oversized provisional cutoff" {
+    const alloc = testing.allocator;
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"at","order":"asc"}},"fields":["title"],"max_documents":3,"max_bytes":96}}
+    , "");
+    defer config.deinit();
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var backing: [4096]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&backing);
+    const owned = bounded.allocator();
+    var top = TopN{ .queue = .initContext(false) };
+    defer top.deinit(owned);
+    const source = &config.sources[0];
+    for ([_][]const u8{
+        "{\"at\":{\"large\":\"" ++ &@as([8192]u8, @splat('x')) ++ "\"},\"title\":\"small\"}",
+        "{\"at\":2,\"title\":\"" ++ &@as([8192]u8, @splat('x')) ++ "\"}",
+        "{\"at\":3,\"title\":\"out\"}",
+        "{\"at\":1,\"title\":\"in\"}",
+    }, [_][]const u8{ "a", "b", "c", "d" }) |row, key| {
+        try top.consider(owned, a, source, key, try ctx.readRow(a, source, row), null);
+    }
+    try testing.expectEqual(@as(usize, 2), top.queue.count());
+    try testing.expectEqualStrings("b", top.queue.peek().?.key);
+    try testing.expectEqual(@as(usize, 0), top.queue.peek().?.projection().len);
+}
+
+test "context projections and order boundaries preserve valid numbers beyond f64 range" {
+    const alloc = testing.allocator;
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"at","order":"desc"}},"fields":["at"],"max_documents":1}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(alloc, &config, "{}");
+    defer bindings.deinit();
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    try tables.put("own", "a", "{\"org\":\"o\",\"at\":1e400}");
+    try tables.put("own", "b", "{\"org\":\"o\",\"at\":5}");
+    var result = try resolveAlloc(alloc, tables.reader(""), &bindings, .{});
+    defer result.deinit(alloc);
+    try testing.expectEqualStrings("a", result.inputs[0].key);
+    try testing.expect(std.mem.indexOf(u8, result.rendered.json, "\"at\":1e400") != null);
+    try testing.expect(std.mem.indexOf(u8, result.tuples[0].residual, "\"v\":1e400") != null);
+}
+
+test "ordered context releases partial pages and ranks on allocation failure" {
+    const alloc = testing.allocator;
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"name","order":"asc"}},"fields":["title"],"max_documents":1}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindJson(alloc, &config, "{}");
+    defer bindings.deinit();
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    try tables.put("own", "a", "{\"org\":\"o\",\"name\":\"z\",\"title\":\"A\"}");
+    try tables.put("own", "b", "{\"org\":\"o\",\"name\":\"\\n\",\"title\":\"B\",\"unused\":\"" ++ &@as([320]u8, @splat('x')) ++ "\"}");
+    const Case = struct {
+        fn run(a: Allocator, reader: Reader, b: *const ctx.Bindings) !void {
+            var result = try resolveAlloc(a, reader, b, .{ .page_rows = 1 });
+            defer result.deinit(a);
+            try testing.expectEqualStrings("b", result.inputs[0].key);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Case.run, .{ tables.reader(""), &bindings });
 }
 
 test "ordered top-N, graph traversal, and snapshot search resolve with exact subscriptions" {
