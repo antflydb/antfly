@@ -209,9 +209,11 @@ const TestModel = struct {
     /// `note` (hex digits) only varies the receipt revision, and with them the generation.
     fn publish(self: *TestModel, a: std.mem.Allocator, io: std.Io, declaration: []const u8, note: []const u8) ![32]u8 {
         try self.tmp.dir.writeFile(io, .{ .sub_path = "model/model_manifest.json", .data = declaration });
+        // A receipt must name a weight payload; the listing never opens it.
+        try self.tmp.dir.writeFile(io, .{ .sub_path = "model/model.safetensors", .data = "" });
         var revision: [40]u8 = @splat('0');
         @memcpy(revision[0..note.len], note);
-        const receipt = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .source = .{ .owner = "acme", .name = "model", .variant = "native", .resolved_revision = @as([]const u8, &revision) }, .artifacts = .{.{ .path = "model_manifest.json", .size = declaration.len }} }, .{});
+        const receipt = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .source = .{ .owner = "acme", .name = "model", .variant = "native", .resolved_revision = @as([]const u8, &revision) }, .artifacts = .{ .{ .path = "model_manifest.json", .size = declaration.len }, .{ .path = "model.safetensors", .size = @as(usize, 0) } } }, .{});
         defer a.free(receipt);
         try self.tmp.dir.writeFile(io, .{ .sub_path = "model/" ++ managed_receipt.complete_filename, .data = receipt });
         return (try managed_receipt.publicationGeneration(a, io, self.path)).?;
