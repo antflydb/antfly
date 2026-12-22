@@ -459,12 +459,8 @@ test "terminal PDF truncation reuse requires a complete failure inventory and un
     }
 }
 
-/// A failed merge or an inspection timeout with no attempted pages is
-/// never a stable source of prior OCR output.
-// Rebinding is only safe when the published manifest already attests to
-// these exact bytes. A stable locator or metadata fingerprint is insufficient.
-/// A receipt-only scan must bind the publication itself, in addition to
-/// checking the sidecar state and the navigation index.
+/// Validate the manifest identity before trusting its saved unit and chunk
+/// counts for receipt recovery or a new child producer.
 pub fn receiptCounts(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, fingerprint: []const u8) !?struct { units: u32, chunks: usize } {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();
@@ -475,6 +471,8 @@ pub fn receiptCounts(a: std.mem.Allocator, manifest: []const u8, doc: []const u8
     return .{ .units = std.math.cast(u32, h.unit_count) orelse return null, .chunks = std.math.cast(usize, h.chunk_count) orelse return null };
 }
 
+/// Rebinding is only safe when the published manifest already attests to
+/// these exact bytes. A stable locator or metadata fingerprint is insufficient.
 pub fn canRepairPageDigests(a: std.mem.Allocator, manifest: []const u8, doc: []const u8, artifact: []const u8, url: []const u8, fingerprint: []const u8, digest: *const [64]u8) !bool {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();
@@ -485,6 +483,8 @@ pub fn canRepairPageDigests(a: std.mem.Allocator, manifest: []const u8, doc: []c
         fingerprint.len != 0 and std.mem.eql(u8, h.source_fingerprint, fingerprint);
 }
 
+/// A failed merge or an inspection timeout with no attempted pages is
+/// never a stable source of prior OCR output.
 pub fn canResumePdf(a: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8) !bool {
     var parsed = try parseHeader(a, manifest);
     defer parsed.deinit();

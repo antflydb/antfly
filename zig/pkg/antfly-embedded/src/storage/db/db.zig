@@ -134540,6 +134540,57 @@ test "producer readiness local receipt migration adds only the requested chunks 
         defer a.free(retained);
         try std.testing.expectEqualStrings(page, retained);
     }
+
+    // A full write can inherit a parked scan for this document. Its source
+    // fingerprint may still match when a new producer needs the same page.
+    // Simulate a legacy sidecar that needs navigation metadata regenerated.
+    {
+        const state = try db.core.store.get(a, state_key);
+        defer a.free(state);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, state, .{});
+        defer parsed.deinit();
+        for ([_][]const u8{ "navigation_digest", "navigation_block_size", "navigation_block_count" }) |field|
+            try std.testing.expect(parsed.value.object.orderedRemove(field));
+        const legacy = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        defer a.free(legacy);
+        try db.core.store.put(state_key, legacy);
+    }
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\",\"note\":\"edited\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "early", "unrelated"));
+
+    const Probe = struct {
+        calls: usize = 0,
+        fn fail(raw: *anyopaque, _: Allocator, _: []const u8, _: @import("inference_chunker").Input, _: chunking_types_mod.Config, _: @import("antfly_inference_execution_context").RequestContext) ![]@import("inference_chunker").Chunk {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return error.BadUnitInput;
+        }
+    };
+    var probe = Probe{};
+    const prior_state = try db.core.store.get(a, state_key);
+    defer a.free(prior_state);
+    try db.addEnrichment(.{ .name = "broken", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"model\":\"fixed\",\"store_chunks\":true}" });
+    const repair = (try db.admitManagedIndex(.{ .name = "third", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"broken\"}]}" })) orelse return error.NoCatalogRepair;
+    const runtime = db.enrichment_runtime.?;
+    const prior_provider = runtime.config.chunk_provider;
+    runtime.config.chunk_provider = .{ .ptr = &probe, .boundary_dispatch = @import("../../chunking/provider.zig").CallbackBoundary.local_dispatch, .chunk_input_with_context_callback = @ptrCast(&Probe.fail) };
+    defer runtime.config.chunk_provider = prior_provider;
+    _ = try db.advanceIndexRepairIntent(a, repair, .{});
+    try std.testing.expectError(error.EnrichmentWorkerFailed, db.runUntilIdle());
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    const after = try db.core.store.get(a, state_key);
+    defer a.free(after);
+    try std.testing.expectEqualStrings(prior_state, after);
+    var failed = try db.listIndexEnrichmentFailures(a, "third");
+    defer failed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), failed.issues.len);
+    try std.testing.expectEqualStrings("BadUnitInput", failed.issues[0].generation_error);
+    for ([_][]const u8{ "pages", "one", "two" }) |healthy| {
+        var issues = try db.listIndexEnrichmentFailures(a, healthy);
+        defer issues.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), issues.issues.len);
+    }
 }
 
 fn removeTestExtractionReceipts(db: *DB, docs: []const []const u8) ![]u8 {
