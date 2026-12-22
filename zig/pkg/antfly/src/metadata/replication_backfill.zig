@@ -3014,7 +3014,7 @@ fn parseReplicationRoutesAlloc(alloc: Allocator, value: std.json.Value) ![]Parse
     for (value.array.items, 0..) |item, i| {
         if (item != .object) return error.InvalidReplicationSourceConfig;
         routes[i] = .{
-            .target_table = try parseRequiredStringFieldAlloc(alloc, item, "target_table"),
+            .target_table = try alloc.dupe(u8, try stored_destination_authorization.routeStorageTable(item)),
             .where_json = if (item.object.get("where")) |where_value|
                 if (where_value == .null) null else try std.json.Stringify.valueAlloc(alloc, where_value, .{})
             else

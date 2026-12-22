@@ -43288,7 +43288,7 @@ pub const ApplyStore = struct {
             var sealed = direct and try hasNativeRootCohortSealTxn(txn, group_id, table.name);
             if (source.object.get("routes")) |routes| {
                 if (routes == .array) for (routes.array.items) |route| {
-                    if (try hasNativeRootCohortSealTxn(txn, group_id, route.object.get("target_table").?.string)) {
+                    if (try hasNativeRootCohortSealTxn(txn, group_id, source_control.routeStorageTable(route) catch return false)) {
                         sealed = true;
                         break;
                     }

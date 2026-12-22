@@ -4602,6 +4602,7 @@ pub const MetadataHttpServer = struct {
         const raw_source_ordinal = requiredParam(ctx, "source_ordinal") catch return ctx.status(400).text("invalid replication source");
         const source_ordinal = std.fmt.parseInt(u32, raw_source_ordinal, 10) catch return ctx.status(400).text("invalid replication source");
         var result = self.tableOperations().reseedExactCutover(ctx.allocator, requestContext(ctx), table_name, source_ordinal) catch |err| return switch (err) {
+            error.StoredDestinationAuthorizationRevoked => ctx.status(403).text("replication destination authorization revoked"),
             error.TableNotFound, error.UnknownReplicationSource => ctx.status(404).text("not found"),
             error.InvalidReplicationSourceConfig, error.UnsupportedReplicationSource => ctx.status(400).text("invalid replication source"),
             error.TableGenerationChanged => ctx.status(409).text("table generation changed"),

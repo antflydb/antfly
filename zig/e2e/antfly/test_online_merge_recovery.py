@@ -4142,3 +4142,187 @@ def test_merge_admission_rejects_late_success(uncertain):
             clock=lambda: now[0],
             sleep=lambda delay: now.__setitem__(0, now[0] + delay),
         )
+
+
+@pytest.fixture
+def cdc_destination_policy(cdc_replication_spool, monkeypatch, tmp_path):
+    import hmac
+    import secrets
+
+    from test_standalone_trusted_principal import _token
+
+    path = tmp_path / "cdc-policy.json"
+    secret = secrets.token_hex(32)
+    subject = "cloud_api_key:cdc-fixture"
+    target = f"cdc_target_{time.time_ns()}"
+
+    def publish(allow):
+        now = int(time.time())
+        grants = [{"subject": subject, "expires": now + 300, "tables": [target]}]
+        body = json.dumps(
+            {
+                "issuer": "cloudaf",
+                "tenant": "instance",
+                "issued": now,
+                "expires": now + 300,
+                "excluded": [],
+                "grants": grants if allow else [],
+            }
+        )
+        signature = hmac.digest(
+            secret.encode(), b"antfly.destination-policy.v1\0" + body.encode(), "sha256"
+        )
+        tmp = path.with_suffix(".new")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "secrets": [
+                        {"key": "antfly.trusted_principal.secret", "value": secret},
+                        {"key": "antfly.trusted_principal.issuer", "value": "cloudaf"},
+                        {
+                            "key": "antfly.trusted_principal.destinations",
+                            "value": signature.hex() + "." + body,
+                        },
+                    ]
+                }
+            )
+        )
+        tmp.replace(path)
+
+    def with_policy(command):
+        def wrapped(*args, **kwargs):
+            return command(*args, **kwargs) + ["--secret-store-path", str(path)]
+
+        return wrapped
+
+    publish(True)
+    cls = backups.ThreeByThreeBackupCluster
+    for method in ("_metadata_command", "_data_command"):
+        monkeypatch.setattr(cls, method, with_policy(getattr(cls, method)))
+    table = f"cdc_origin_{time.time_ns()}"
+    token = _token(
+        secret,
+        tenant="instance",
+        subject=subject,
+        tables=[table],
+        operations=["admin"],
+        destination_tables=[target],
+    )
+    return table, target, token, publish
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("admission", ["managed", "create"])
+def test_cdc_destination_grant_survives_handoff_and_revocation(
+    cdc_destination_policy, pg_cdc_source, three_by_three_backup_cluster, admission
+):
+    table, target, token, publish = cdc_destination_policy
+    cluster = three_by_three_backup_cluster
+    provider = pg_cdc_source["table_name"]
+    source = {
+        "type": "postgres",
+        "dsn": cdc._pg_dsn(),
+        "postgres_table": provider,
+        "key_template": "id",
+        "slot_name": pg_cdc_source["slot_name"],
+        "publication_name": pg_cdc_source["publication_name"],
+        "require_exact_cutover": True,
+        "routes": [{"target_table": target, "key_template": "routed-{{id}}"}],
+    }
+    with requests.Session() as admin, requests.Session() as creator:
+        admin.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        creator.headers["X-Antfly-Trusted-Principal"] = token
+        backups._create_cluster_table_when_admitted(
+            cluster, admin, target, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(target, shard_count=1),
+            timeout_s=90,
+        )
+        definition = {"num_shards": 1}
+        if admission == "create":
+            definition["replication_sources"] = [source]
+        backups._create_cluster_table_when_admitted(cluster, creator, table, definition)
+        url = cluster.data_api_urls[0]
+        if admission == "managed":
+            managed = f"{url}/tables/{table}/sources/managed"
+            current = admin.get(managed, timeout=10)
+            assert current.ok, current.text
+            attached = creator.post(
+                managed,
+                json={
+                    "table_id": cluster.table_ids[table],
+                    "expected_sources_hash": current.json()["sources_hash"],
+                    "replication_sources": [source],
+                },
+                timeout=30,
+            )
+            assert attached.ok, (attached.status_code, attached.text)
+
+        def visible(index):
+            return backups._lookup_doc_from_url(
+                admin, url, target, f"routed-user-{index}", consistency="read_index"
+            )
+
+        first = wait_until(lambda: visible(1), timeout_s=90)
+        assert first and first["name"] == "Alice", cluster.debug_logs()
+        owner = cluster.wait_for_metadata_work_owner()
+        cluster.metadata_procs[owner].kill()
+        cluster.metadata_procs[owner].wait(timeout=10)
+        successor = cluster.wait_for_metadata_work_owner()
+        assert successor != owner
+        cdc._run_psql(f"insert into {provider} values ('user-2','Bob','gold')")
+        assert wait_until(lambda: visible(2), timeout_s=90), cluster.debug_logs()
+        publish(False)
+        cdc._run_psql(f"insert into {provider} values ('user-3','Carol','gold')")
+
+        def revoked():
+            snapshot = cluster.metadata_snapshot(successor, request_timeout_s=3)
+            return any(
+                int(row["table_id"]) == cluster.table_ids[table]
+                and row.get("last_error") == "StoredDestinationAuthorizationRevoked"
+                and row.get("failure_class") == "terminal"
+                for row in snapshot.get("replication_source_statuses", [])
+            )
+
+        assert wait_until(revoked, timeout_s=40), cluster.debug_logs()
+        response = admin.get(
+            f"{url}/tables/{target}/documents/routed-user-3",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert response.status_code == 404, response.text
+        assert visible(2)["name"] == "Bob"
+
+        snapshot = cluster.metadata_snapshot(successor, request_timeout_s=5)
+        physical = next(
+            item["name"]
+            for item in snapshot["tables"]
+            if int(item["table_id"]) == cluster.table_ids[table]
+        )
+
+        def reseed():
+            return requests.post(
+                f"{cluster.metadata_admin_urls[successor]}/internal/v1/tables/"
+                f"{quote(physical, safe='')}/replication-sources/0/reseed-exact-cutover",
+                headers=backups.internal_service_headers(),
+                timeout=30,
+            )
+
+        denied = reseed()
+        assert denied.status_code == 403, (denied.status_code, denied.text)
+        assert denied.text == "replication destination authorization revoked"
+        publish(True)
+        resumed = reseed()
+        assert resumed.status_code == 202, (
+            resumed.status_code,
+            resumed.text,
+            cluster.debug_logs(),
+        )
+        replacement = resumed.json()
+        pg_cdc_source["cleanup_slot_names"].append(replacement["slot_name"])
+        pg_cdc_source["cleanup_publication_names"].append(
+            replacement["publication_name"]
+        )
+        third = wait_until(lambda: visible(3), timeout_s=90)
+        assert third and third["name"] == "Carol", cluster.debug_logs()

@@ -16144,12 +16144,13 @@ pub const ApiHttpServer = struct {
             destination_authorization_principal,
         );
         const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
-        const sealed_replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const sealed_replication_sources_json = try self.sealCatalogReplicationSources(
             self.alloc,
             manifest.replication_sources_json,
             table_name,
             effective_destination_principal,
             destination_authorizer,
+            .{ .cancellation = cancellation },
         );
         self.alloc.free(manifest.replication_sources_json);
         manifest.replication_sources_json = sealed_replication_sources_json;
@@ -20341,12 +20342,13 @@ pub const ApiHttpServer = struct {
                 else => return error.InvalidBackupRequest,
             };
             const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
-            const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+            const sealed_replication_sources_json = self.sealCatalogReplicationSources(
                 self.alloc,
                 manifest.replication_sources_json,
                 table_name,
                 effective_destination_principal,
                 destination_authorizer,
+                request,
             ) catch return error.InvalidBackupRequest;
             self.alloc.free(manifest.replication_sources_json);
             manifest.replication_sources_json = sealed_replication_sources_json;
@@ -26304,10 +26306,20 @@ pub const ApiHttpServer = struct {
         plan.source_location = req.location;
         plan.source_connection = req.connection orelse return error.InvalidRequest;
         const authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
+        // A destination restored in this cohort may not be visible yet, or
+        // the old incarnation may still be serving until atomic publication.
+        var planned: stored_destination_authorization.RouteBindings = .empty;
+        for (plan.targets) |target| {
+            const binding = target.catalog_binding orelse continue;
+            const ns = logical_index.byId(.namespace, binding.parent_id) orelse return error.InvalidCatalogRecord;
+            const db = logical_index.byId(.database, ns.parent_id) orelse return error.InvalidCatalogRecord;
+            const logical: system_catalog.Target = .{ .database = db.name, .namespace = ns.name, .table = binding.name };
+            try planned.put(a, try logical.resourceNameAlloc(a), target.table.name);
+        }
         for (@constCast(plan.targets)) |*target| {
             const fingerprint = try stored_destination_authorization.destinationConfigFingerprintAlloc(a, target.table.replication_sources_json, target.table.indexes_json);
             const effective = try restoreDestinationPrincipal(a, target.table.replication_sources_json, target.table.indexes_json, if (principal.len != 0) fingerprint else "", principal);
-            target.table.replication_sources_json = try stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(a, target.table.replication_sources_json, target.table.name, effective, authorizer);
+            target.table.replication_sources_json = try self.sealReplicationSourcesWithPlan(a, target.table.replication_sources_json, target.table.name, effective, authorizer, context, &planned);
             target.table.indexes_json = try stored_destination_authorization.sealIndexesJsonForPrincipalAlloc(a, target.table.indexes_json, target.table.name, effective, authorizer);
         }
         for (@constCast(plan.targets)) |*target| if (target.replace) |*old| {
@@ -26997,12 +27009,13 @@ pub const ApiHttpServer = struct {
                     error.RestoreDestinationReauthorizationRequired => return error.RestoreDestinationReauthorizationRequired,
                     else => return error.InvalidRequest,
                 };
-                const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+                const sealed_replication_sources_json = self.sealCatalogReplicationSources(
                     op_alloc,
                     table_manifest.replication_sources_json,
                     table_name,
                     effective_destination_principal,
                     self.cfg.destinationAuthorizer(),
+                    .{},
                 ) catch return error.InvalidRequest;
                 op_alloc.free(table_manifest.replication_sources_json);
                 table_manifest.replication_sources_json = sealed_replication_sources_json;
@@ -28235,6 +28248,46 @@ pub const ApiHttpServer = struct {
         self.alloc.free(result);
     }
 
+    pub fn sealCatalogReplicationSources(self: *ApiHttpServer, alloc: std.mem.Allocator, json: []const u8, source_table: []const u8, principal: []const u8, authorizer: stored_destination_authorization.Authorizer, context: api_operation.RequestContext) ![]u8 {
+        return self.sealReplicationSourcesWithPlan(alloc, json, source_table, principal, authorizer, context, null);
+    }
+
+    fn sealReplicationSourcesWithPlan(self: *ApiHttpServer, alloc: std.mem.Allocator, json: []const u8, source_table: []const u8, principal: []const u8, authorizer: stored_destination_authorization.Authorizer, context: api_operation.RequestContext, planned: ?*const stored_destination_authorization.RouteBindings) ![]u8 {
+        const grants = stored_destination_authorization;
+        if (self.source.vtable.system_catalog == null or std.mem.eql(u8, json, "[]"))
+            return grants.sealReplicationSourcesJsonForPrincipalAlloc(alloc, json, source_table, principal, authorizer);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const sources = try std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{});
+        if (sources != .array) return error.InvalidReplicationSourceConfig;
+        var bindings: grants.RouteBindings = .empty;
+        for (sources.array.items) |source| {
+            if (source != .object) return error.InvalidReplicationSourceConfig;
+            const configured_routes = source.object.get("routes") orelse continue;
+            if (configured_routes == .null) continue;
+            if (configured_routes != .array) return error.InvalidReplicationSourceConfig;
+            for (configured_routes.array.items) |route| {
+                if (route != .object) return error.InvalidReplicationSourceConfig;
+                const name = route.object.get("target_table") orelse return error.InvalidReplicationSourceConfig;
+                if (name != .string) return error.InvalidReplicationSourceConfig;
+                if (bindings.contains(name.string)) continue;
+                if (planned) |destinations| if (destinations.get(name.string)) |storage| {
+                    try bindings.put(scratch, name.string, storage);
+                    continue;
+                };
+                const target = try system_catalog.Target.parse(name.string);
+                const bytes = self.source.systemCatalog(scratch, context, .{ .resolve = target }) catch |err| switch (err) {
+                    error.UnsupportedOperation => return grants.sealReplicationSourcesJsonForPrincipalAlloc(alloc, json, source_table, principal, authorizer),
+                    else => return err,
+                };
+                const resolved = (try std.json.parseFromSliceLeaky(?system_catalog.ResolvedTable, scratch, bytes, .{ .ignore_unknown_fields = true })) orelse return error.TableNotFound;
+                try bindings.put(scratch, name.string, resolved.name);
+            }
+        }
+        return grants.sealBoundReplicationSourcesAlloc(alloc, json, source_table, principal, authorizer, &bindings);
+    }
+
     fn executeMcpCreateTable(
         self: *ApiHttpServer,
         logical_name: []const u8,
@@ -28342,13 +28395,15 @@ pub const ApiHttpServer = struct {
 
         const destination_principal = destinationGrantPrincipal(authenticated_identity);
         const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
-        const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const sealed_replication_sources_json = self.sealCatalogReplicationSources(
             self.alloc,
             request.replication_sources_json orelse "[]",
             table_name,
             destination_principal,
             destination_authorizer,
+            .{},
         ) catch |err| switch (err) {
+            error.TableNotFound => return contextualJsonErrorResponse(self.alloc, 404, "replication destination not found"),
             error.StoredDestinationAuthorizationRevoked => return contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
             else => return err,
         };
@@ -30353,12 +30408,13 @@ pub const ApiHttpServer = struct {
 
         const principal = destinationGrantPrincipal(authenticated_identity);
         const destination_authorizer: stored_destination_authorization.Authorizer = self.cfg.destinationAuthorizer();
-        const sealed_replication_sources = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const sealed_replication_sources = self.sealCatalogReplicationSources(
             self.alloc,
             current.replication_sources_json,
             table_name,
             principal,
             destination_authorizer,
+            .{},
         ) catch |err| return switch (err) {
             error.StoredDestinationAuthorizationRevoked => contextualJsonErrorResponse(self.alloc, 403, "forbidden"),
             else => contextualJsonErrorResponse(self.alloc, 400, "invalid replication destination configuration"),
@@ -71973,6 +72029,21 @@ test "durable external destinations intersect signed permissions with current po
     defer a.free(cdc);
     try grants.authorizeIndexesJson(a, sealed, "docs", authorizer);
     try grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer);
+    const supplied =
+        \\[{"type":"postgres","routes":[{"target_table":"entities","_antfly_storage_table_v1":"table:untrusted"}]}]
+    ;
+    const unbound = try grants.sealReplicationSourcesJsonForPrincipalAlloc(a, supplied, "docs", principal, authorizer);
+    defer a.free(unbound);
+    try std.testing.expectEqualStrings(cdc, unbound);
+    var bindings: grants.RouteBindings = .empty;
+    defer bindings.deinit(a);
+    try bindings.put(a, "entities", "table:resolved");
+    const bound = try grants.sealBoundReplicationSourcesAlloc(a, supplied, "docs", principal, authorizer, &bindings);
+    defer a.free(bound);
+    try grants.authorizeReplicationSourcesJson(a, bound, "docs", authorizer);
+    const position = std.mem.indexOf(u8, bound, "table:resolved") orelse return error.MissingStorageBinding;
+    bound[position] = 'x';
+    try std.testing.expectError(error.StoredDestinationAuthorizationInvalid, grants.authorizeReplicationSourcesJson(a, bound, "docs", authorizer));
     try std.testing.expectError(error.StoredDestinationAuthorizationInvalid, grants.authorizeIndexesJson(a, sealed, "copy", authorizer));
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.sealIndexesJsonForPrincipalAlloc(a, indexes, "docs", "external:cloudaf:other:cloud_api_key:key", authorizer));
     // Ordinary credentials retain the last good snapshot. A missing or

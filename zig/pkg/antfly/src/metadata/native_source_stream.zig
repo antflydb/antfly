@@ -114,7 +114,7 @@ fn retireNativeReplicationSourceRoots(
     if (direct) try names.put(scratch, table.name, {});
     if (definition.object.get("routes")) |routes| {
         if (routes == .array) for (routes.array.items) |route| {
-            try names.put(scratch, route.object.get("target_table").?.string, {});
+            try names.put(scratch, try @import("source_control.zig").routeStorageTable(route), {});
         };
     }
 

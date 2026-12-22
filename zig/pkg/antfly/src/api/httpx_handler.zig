@@ -12262,13 +12262,15 @@ pub const AntflyApiHandler = struct {
         if (!destinations_allowed) return jsonErrorResponse(ctx, 403, "forbidden");
         const destination_principal = http_server_mod.destinationGrantPrincipal(authenticated_identity);
         const destination_authorizer: stored_destination_authorization.Authorizer = self.api_server.cfg.destinationAuthorizer();
-        const sealed_replication_sources_json = stored_destination_authorization.sealReplicationSourcesJsonForPrincipalAlloc(
+        const sealed_replication_sources_json = self.api_server.sealCatalogReplicationSources(
             alloc,
             create_req.replication_sources_json orelse "[]",
             decoded_table_name,
             destination_principal,
             destination_authorizer,
+            operationContext(ctx, authenticated_identity),
         ) catch |err| switch (err) {
+            error.TableNotFound => return jsonErrorResponse(ctx, 404, "replication destination not found"),
             error.StoredDestinationAuthorizationRevoked => return jsonErrorResponse(ctx, 403, "forbidden"),
             else => return err,
         };

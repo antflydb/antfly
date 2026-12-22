@@ -1395,6 +1395,8 @@ pub fn nativeBootstrapSourceId(table_id: u64, ordinal: u32, definition: Digest) 
 /// its writer transaction before closing legacy intake.
 pub const ProducerCounts = std.StringHashMapUnmanaged(usize);
 
+pub const routeStorageTable = @import("antfly_local_sources").api_stored_destination_authorization.routeStorageTable;
+
 pub fn nativeProducerCounts(a: A, scratch: A, tables: anytype, context: anytype) !ProducerCounts {
     var counts: ProducerCounts = .empty;
     for (tables) |table| {
@@ -1413,9 +1415,8 @@ pub fn nativeProducerCounts(a: A, scratch: A, tables: anytype, context: anytype)
             if (routes != .array) return error.InvalidSourceControl;
             for (routes.array.items) |route| {
                 if (route != .object) return error.InvalidSourceControl;
-                const target = route.object.get("target_table") orelse return error.InvalidSourceControl;
-                if (target != .string or target.string.len == 0) return error.InvalidSourceControl;
-                try countNativeProducer(a, &counts, target.string);
+                const target = routeStorageTable(route) catch return error.InvalidSourceControl;
+                try countNativeProducer(a, &counts, target);
             }
         }
     }
@@ -1441,9 +1442,8 @@ pub fn sourceMayWriteNativeDestination(source: std.json.Value, default_table: []
     var may_write = false;
     for (routes.array.items) |route| {
         if (route != .object) return error.InvalidReplicationSourceConfig;
-        const target = route.object.get("target_table") orelse return error.InvalidReplicationSourceConfig;
-        if (target != .string or target.string.len == 0) return error.InvalidReplicationSourceConfig;
-        may_write = may_write or std.mem.eql(u8, target.string, destination);
+        const target = try routeStorageTable(route);
+        may_write = may_write or std.mem.eql(u8, target, destination);
     }
     return may_write;
 }

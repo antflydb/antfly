@@ -2070,6 +2070,22 @@ reply or an unavailable receipt carries no such proof.
 [Resolver authority](../../pkg/antfly/src/metadata/resolver_authority.zig) ·
 [Forwarding checks](../../pkg/antfly/src/metadata/http_client.zig)
 
+PostgreSQL CDC routes keep the destination's public name for live permission
+checks. The catalog resolves the storage name at admission and includes it
+in the signed source configuration. Snapshot replay, streaming, producer
+counts and retirement use that binding. Reseeding preserves it. A staged
+restore resolves destinations within the restore plan before consulting
+the live catalog. A caller cannot supply a storage binding in a public route.
+
+The [hosted grant scenarios](../../e2e/antfly/test_online_merge_recovery.py)
+cover creating a source with its table and attaching one through the managed
+sources API. Both engines copied the initial row, lost the metadata worker,
+and delivered the next row through its successor. After grant revocation
+the source reported a terminal authorization error, a strong read confirmed
+the next row was absent, and reseed returned HTTP 403. Restoring the grant
+and reseeding delivered that row. These checks cover changes submitted after
+revocation and do not establish cancellation of an already admitted delivery.
+
 The release gates include broader shard merge and relocation coverage, production
 worker fencing across every publishing path, larger membership and
 reconfiguration histories, snapshot compaction, rolling restarts of the
