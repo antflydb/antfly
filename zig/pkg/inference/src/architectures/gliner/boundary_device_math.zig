@@ -130,10 +130,14 @@ pub const Context = struct {
     streamed_dispatches: u64 = 0,
     const max_segment_dispatches: usize = 64;
     const streamed_segment_dispatches: usize = 1024;
-    const stream_period_dispatches: usize = 16;
+    /// The device takes about as long per dispatch as an optimized host takes
+    /// to encode several, and a host that falls behind (a Debug build, a busy
+    /// machine) starves it: at 16 a Debug passage request took 82 ms against
+    /// 62 ms at 4, while 1 to 4 measured the same.
+    const stream_period_dispatches: usize = 4;
 
     /// `ANTFLY_METAL_GLINER_BOUNDARY_STREAM_PERIOD` sets the dispatches
-    /// between commits of a streamed segment (1 to 256, default 16).
+    /// between commits of a streamed segment (1 to 256, default 4).
     fn streamPeriod() usize {
         const value = platform.env.getenv("ANTFLY_METAL_GLINER_BOUNDARY_STREAM_PERIOD") orelse return stream_period_dispatches;
         const period = std.fmt.parseInt(usize, value, 10) catch return stream_period_dispatches;
