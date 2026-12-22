@@ -881,6 +881,10 @@ pub fn cacheMetadata(self: anytype, vector_id: u64, metadata: []const u8) ![]con
 }
 
 pub fn acquireSearchScratch(self: anytype) !ScratchHandle {
+    return acquireSearchScratchForConfig(self, &self.metadata);
+}
+
+pub fn acquireSearchScratchForConfig(self: anytype, geometry: anytype) !ScratchHandle {
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch) |scratch| {
         self.cached_scratch = null;
@@ -896,9 +900,9 @@ pub fn acquireSearchScratch(self: anytype) !ScratchHandle {
     }
     self.scratch_mu.unlock();
 
-    const dims: usize = @intCast(self.metadata.dims);
-    const branching_factor: usize = @intCast(self.metadata.branching_factor);
-    const leaf_size: usize = @intCast(self.metadata.leaf_size);
+    const dims: usize = @intCast(geometry.dims);
+    const branching_factor: usize = @intCast(geometry.branching_factor);
+    const leaf_size: usize = @intCast(geometry.leaf_size);
     const initial_bytes = try SearchScratch.initialBytes(dims, branching_factor, leaf_size);
     const pre_admitted = comptime @hasDecl(Index, "admitNewSearchScratchBytes") and
         @hasDecl(Index, "releaseSearchScratchBytes");
@@ -972,14 +976,15 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
 }
 
 fn deinitReleasedSearchScratch(self: anytype, handle: *ScratchHandle) void {
-    var scratch = handle.scratch;
+    // An overflow handle can own a full query's worth of storage. Keep
+    // the charge until all its allocations have actually been freed.
+    handle.scratch.deinit(self.alloc);
     const Index = @TypeOf(self.*);
     if (comptime @hasDecl(Index, "releaseSearchScratchBytes")) {
         self.releaseSearchScratchBytes(handle.accounted_bytes);
     } else if (comptime @hasDecl(Index, "observeSearchWorkspaceBytes")) {
         self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| handle.accounted_bytes);
     }
-    scratch.deinit(self.alloc);
 }
 
 pub fn transformVector(self: anytype, original: []const f32, transformed: []f32) []const f32 {

@@ -63,6 +63,9 @@ pub const FlatCentroidProbe = struct {
     /// Resolved using authenticated metadata before scan admission. The
     /// transaction's immutable generation lease owns these opaque pointers.
     native_scan_resolved: bool = false,
+    /// The current query already checked this mapping for refill advice.
+    /// This hint is never a substitute for verification or a retained lease.
+    refill_checked: bool = false,
     shared_hint: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     adjacent_span: @import("mapped_checksum_read.zig").AdjacentSpan = .{},
     native_scan_handle: ?NativeLeafScanHandle = null,

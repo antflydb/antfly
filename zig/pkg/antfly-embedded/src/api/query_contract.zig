@@ -498,6 +498,12 @@ pub const QueryResponseMeta = struct {
 
         total_ns: u64 = 0,
         index_lookup_ns: u64 = 0,
+        // Nested phases of constraint_ns. The total also includes remaining set algebra.
+        constraint_ns: u64 = 0,
+        constraint_docs_ns: u64 = 0,
+        constraint_ordinals_ns: u64 = 0,
+        constraint_keys_ns: u64 = 0,
+        constraint_intersect_ns: u64 = 0,
         hbc_search_ns: u64 = 0,
         hbc_index_search_ns: u64 = 0,
         hbc_setup_ns: u64 = 0,

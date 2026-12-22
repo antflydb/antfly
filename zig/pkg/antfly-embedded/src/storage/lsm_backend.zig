@@ -1261,6 +1261,32 @@ pub const Backend = struct {
     };
 
     const AtomicReadStats = struct {
+        // A persisted scan updates these counters for every row. Give
+        // readers independent cache lines and aggregate only on observation.
+        // Threads sharing a stripe still publish exact, live atomic counts.
+        const stripe_count = if (builtin.single_threaded) 1 else 16;
+        const CursorCounters = struct {
+            table_entry_parses: CounterU64 = .init(0),
+            table_entry_parse_ns: CounterU64 = .init(0),
+            cursor_block_reuses: CounterU64 = .init(0),
+            cursor_table_index_hits: CounterU64 = .init(0),
+            cursor_value_borrows: CounterU64 = .init(0),
+        };
+        const CursorStripe = struct {
+            counts: CursorCounters = .{},
+            // Keep the containing Backend at its natural alignment.
+            padding: [if (builtin.single_threaded) 0 else std.atomic.cache_line]u8 = undefined,
+        };
+        var next_stripe = std.atomic.Value(usize).init(0);
+        threadlocal var thread_stripe: usize = stripe_count;
+
+        inline fn cursorStripe(self: *AtomicReadStats) *CursorCounters {
+            if (comptime builtin.single_threaded) return &self.cursor[0].counts;
+            if (thread_stripe == stripe_count) thread_stripe = next_stripe.fetchAdd(1, .monotonic) % stripe_count;
+            return &self.cursor[thread_stripe].counts;
+        }
+
+        cursor: [stripe_count]CursorStripe = @splat(.{}),
         point_gets: CounterU64 = .init(0),
         get_many_sorted_calls: CounterU64 = .init(0),
         get_many_sorted_keys: CounterU64 = .init(0),
@@ -1292,8 +1318,6 @@ pub const Backend = struct {
         read_hint_attempts: CounterU64 = .init(0),
         read_hint_hits: CounterU64 = .init(0),
         read_hint_misses: CounterU64 = .init(0),
-        table_entry_parses: CounterU64 = .init(0),
-        table_entry_parse_ns: CounterU64 = .init(0),
         table_index_loads: CounterU64 = .init(0),
         table_index_load_ns: CounterU64 = .init(0),
         table_index_decodes: CounterU64 = .init(0),
@@ -1305,12 +1329,9 @@ pub const Backend = struct {
         shared_block_cache_misses: CounterU64 = .init(0),
         local_block_cache_hits: CounterU64 = .init(0),
         local_block_cache_misses: CounterU64 = .init(0),
-        cursor_block_reuses: CounterU64 = .init(0),
         cursor_block_loads: CounterU64 = .init(0),
         cursor_block_readaheads: CounterU64 = .init(0),
-        cursor_table_index_hits: CounterU64 = .init(0),
         cursor_table_index_misses: CounterU64 = .init(0),
-        cursor_value_borrows: CounterU64 = .init(0),
         cursor_value_copies: CounterU64 = .init(0),
         point_value_borrows: CounterU64 = .init(0),
         point_value_copies: CounterU64 = .init(0),
@@ -1320,7 +1341,7 @@ pub const Backend = struct {
         run_group_l0_runs: CounterU64 = .init(0),
 
         fn snapshot(self: *const AtomicReadStats) ReadStats {
-            return .{
+            var result: ReadStats = .{
                 .point_gets = self.point_gets.load(.monotonic),
                 .get_many_sorted_calls = self.get_many_sorted_calls.load(.monotonic),
                 .get_many_sorted_keys = self.get_many_sorted_keys.load(.monotonic),
@@ -1352,8 +1373,6 @@ pub const Backend = struct {
                 .read_hint_attempts = self.read_hint_attempts.load(.monotonic),
                 .read_hint_hits = self.read_hint_hits.load(.monotonic),
                 .read_hint_misses = self.read_hint_misses.load(.monotonic),
-                .table_entry_parses = self.table_entry_parses.load(.monotonic),
-                .table_entry_parse_ns = self.table_entry_parse_ns.load(.monotonic),
                 .table_index_loads = self.table_index_loads.load(.monotonic),
                 .table_index_load_ns = self.table_index_load_ns.load(.monotonic),
                 .table_index_decodes = self.table_index_decodes.load(.monotonic),
@@ -1365,12 +1384,9 @@ pub const Backend = struct {
                 .shared_block_cache_misses = self.shared_block_cache_misses.load(.monotonic),
                 .local_block_cache_hits = self.local_block_cache_hits.load(.monotonic),
                 .local_block_cache_misses = self.local_block_cache_misses.load(.monotonic),
-                .cursor_block_reuses = self.cursor_block_reuses.load(.monotonic),
                 .cursor_block_loads = self.cursor_block_loads.load(.monotonic),
                 .cursor_block_readaheads = self.cursor_block_readaheads.load(.monotonic),
-                .cursor_table_index_hits = self.cursor_table_index_hits.load(.monotonic),
                 .cursor_table_index_misses = self.cursor_table_index_misses.load(.monotonic),
-                .cursor_value_borrows = self.cursor_value_borrows.load(.monotonic),
                 .cursor_value_copies = self.cursor_value_copies.load(.monotonic),
                 .point_value_borrows = self.point_value_borrows.load(.monotonic),
                 .point_value_copies = self.point_value_copies.load(.monotonic),
@@ -1379,6 +1395,12 @@ pub const Backend = struct {
                 .run_group_total_runs = self.run_group_total_runs.load(.monotonic),
                 .run_group_l0_runs = self.run_group_l0_runs.load(.monotonic),
             };
+            for (&self.cursor) |*stripe| {
+                inline for (comptime std.meta.fieldNames(CursorCounters)) |field| {
+                    @field(result, field) +%= @field(stripe.counts, field).load(.monotonic);
+                }
+            }
+            return result;
         }
     };
 
@@ -1869,6 +1891,7 @@ pub const Backend = struct {
     mutable_wal_range: WalSegmentRange = .{},
     empty_mutable_snapshot: State = .{},
     mutable_read_snapshot: ?*State = null,
+    last_memtable_snapshot_id: u64 = 0,
     mutable_snapshot_reader_refs: std.ArrayListUnmanaged(MutableSnapshotReaderRef) = .empty,
     mutable_snapshot_reader_ref_by_state: std.AutoHashMapUnmanaged(*const State, usize) = .empty,
     immutable_memtables: std.ArrayListUnmanaged(*State) = .empty,
@@ -4116,6 +4139,11 @@ pub const Backend = struct {
         return snapshot;
     }
 
+    fn stampMemtable(self: *Backend, state: *State) void {
+        self.last_memtable_snapshot_id +|= 1;
+        state.snapshot_id = self.last_memtable_snapshot_id;
+    }
+
     pub fn snapshotMutableStateWithReason(self: *Backend, reason: MutableSnapshotReason) !*const State {
         if (self.mutable_read_snapshot) |snapshot| {
             self.retainMutableSnapshotReader(snapshot);
@@ -4136,6 +4164,7 @@ pub const Backend = struct {
             .readers = 1,
         });
         self.mutable_snapshot_reader_ref_by_state.putAssumeCapacity(snapshot, ref_index);
+        self.stampMemtable(snapshot);
         self.mutable_read_snapshot = snapshot;
         self.syncTrackedInMemoryStateUsageCurrentLocked();
         return snapshot;
@@ -5371,6 +5400,7 @@ pub const Backend = struct {
     }
 
     fn appendImmutableAssumeCapacity(self: *Backend, queued: *State, logical_bytes: u64) void {
+        self.stampMemtable(queued);
         self.immutable_memtables.appendAssumeCapacity(queued);
         self.immutable_wal_ranges.appendAssumeCapacity(self.mutable_wal_range);
         self.mutable_wal_range = .{};
@@ -7462,8 +7492,9 @@ pub const Backend = struct {
     }
 
     pub fn recordTableEntryParse(self: *Backend, elapsed_ns: u64) void {
-        _ = self.read_stats.table_entry_parses.fetchAdd(1, .monotonic);
-        _ = self.read_stats.table_entry_parse_ns.fetchAdd(elapsed_ns, .monotonic);
+        const counters = self.read_stats.cursorStripe();
+        _ = counters.table_entry_parses.fetchAdd(1, .monotonic);
+        _ = counters.table_entry_parse_ns.fetchAdd(elapsed_ns, .monotonic);
     }
 
     pub fn recordTableIndexLoad(self: *Backend, elapsed_ns: u64) void {
@@ -7503,7 +7534,7 @@ pub const Backend = struct {
     }
 
     pub fn recordCursorBlockReuse(self: *Backend) void {
-        _ = self.read_stats.cursor_block_reuses.fetchAdd(1, .monotonic);
+        _ = self.read_stats.cursorStripe().cursor_block_reuses.fetchAdd(1, .monotonic);
     }
 
     pub fn recordCursorBlockLoad(self: *Backend) void {
@@ -7515,7 +7546,7 @@ pub const Backend = struct {
     }
 
     pub fn recordCursorTableIndexHit(self: *Backend) void {
-        _ = self.read_stats.cursor_table_index_hits.fetchAdd(1, .monotonic);
+        _ = self.read_stats.cursorStripe().cursor_table_index_hits.fetchAdd(1, .monotonic);
     }
 
     pub fn recordCursorTableIndexMiss(self: *Backend) void {
@@ -7523,7 +7554,7 @@ pub const Backend = struct {
     }
 
     pub fn recordCursorValueBorrow(self: *Backend) void {
-        _ = self.read_stats.cursor_value_borrows.fetchAdd(1, .monotonic);
+        _ = self.read_stats.cursorStripe().cursor_value_borrows.fetchAdd(1, .monotonic);
     }
 
     pub fn recordCursorValueCopy(self: *Backend) void {
@@ -7875,7 +7906,20 @@ pub const Backend = struct {
     }
 
     fn reclaimLocalBlocks(raw: *anyopaque, target: u64) u64 {
+        return reclaimLocalBlockCache(raw, target, false);
+    }
+
+    fn trimIdleLocalBlocks(raw: *anyopaque, target: u64) u64 {
+        return reclaimLocalBlockCache(raw, target, true);
+    }
+
+    fn reclaimLocalBlockCache(raw: *anyopaque, target: u64, comptime idle: bool) u64 {
         const self: *Backend = @ptrCast(@alignCast(raw));
+        // Idle work can defer the final free and reservation release until
+        // readers can enter again. Close drains this callback before teardown.
+        var retired: [if (idle) max_local_cached_run_blocks else 0]CachedRunBlock = undefined;
+        var count: usize = 0;
+        defer for (retired[0..count]) |*entry| entry.deinit(self.allocator);
         // Resource reclamation may originate under a caller's subsystem lock.
         // Never wait for the backend, and never perform storage I/O here.
         if (self.closing.load(.acquire) or !self.mu.tryLock()) return 0;
@@ -7883,7 +7927,12 @@ pub const Backend = struct {
         if (self.closing.load(.acquire)) return 0;
         var released: u64 = 0;
         while (released < target and self.run_block_cache.items.len != 0) {
-            released +|= self.evictOldestLocalBlock();
+            if (idle) {
+                const victim = self.takeOldestLocalBlock(true) orelse break;
+                retired[count] = victim;
+                count += 1;
+                if (victim.payload.reservation) |credit| released +|= credit.reservedBytes();
+            } else released +|= self.evictOldestLocalBlock();
         }
         return released;
     }
@@ -7897,7 +7946,7 @@ pub const Backend = struct {
         }
         if (self.options.resource_manager) |manager| {
             // First read/cache admission occurs at the backend's stable address.
-            if (self.local_block_cache_reclaimer == null) self.local_block_cache_reclaimer = manager.registerReclaimer(.lsm_block_table_cache, self, reclaimLocalBlocks) catch return false;
+            if (self.local_block_cache_reclaimer == null) self.local_block_cache_reclaimer = manager.registerReclaimerWithOptions(.lsm_block_table_cache, self, reclaimLocalBlocks, .{ .trim = trimIdleLocalBlocks }) catch return false;
         }
         // Only reclaim when this owner can actually make admission succeed.
         // An impossible candidate or metadata OOM must preserve useful blocks.
@@ -9597,19 +9646,24 @@ pub const Backend = struct {
     }
 
     fn evictOldestLocalBlock(self: *Backend) u64 {
-        std.debug.assert(self.run_block_cache.items.len != 0);
-        var victim_index: usize = 0;
-        for (self.run_block_cache.items[1..], 1..) |cached, i| {
-            if (cached.last_access < self.run_block_cache.items[victim_index].last_access) victim_index = i;
-        }
-        var victim = self.run_block_cache.orderedRemove(victim_index);
-        self.run_block_cache_bytes -= victim.payload.bytes.len;
+        var victim = self.takeOldestLocalBlock(false).?;
         const released = if (victim.payload.refs.load(.acquire) == 1)
             (if (victim.payload.reservation) |credit| credit.reservedBytes() else 0)
         else
             0;
         victim.deinit(self.allocator);
         return released;
+    }
+
+    fn takeOldestLocalBlock(self: *Backend, comptime idle: bool) ?CachedRunBlock {
+        var victim_index: ?usize = null;
+        for (self.run_block_cache.items, 0..) |cached, i| {
+            if (idle and cached.payload.refs.load(.acquire) != 1) continue;
+            if (victim_index == null or cached.last_access < self.run_block_cache.items[victim_index.?].last_access) victim_index = i;
+        }
+        const victim = self.run_block_cache.orderedRemove(victim_index orelse return null);
+        self.run_block_cache_bytes -= victim.payload.bytes.len;
+        return victim;
     }
 
     fn evictCachedRunTableForRun(self: *Backend, path: []const u8, run_id: u64) void {
@@ -16282,6 +16336,67 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("doc:a", (try cursor.seekAtOrAfter("doc:a")).?.key);
         }
 
+        test "lsm backend read cache keys bind the run version, namespace and every pinned memtable" {
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/lsm-read-keys", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_memtables = 8,
+            });
+            defer backend.close();
+            var docs = try backend.runtimeStore(a, .{ .name = "docs" });
+            defer docs.deinit();
+            var other = try backend.runtimeStore(a, .{ .name = "also" });
+            defer other.deinit();
+            var buf: [128]u8 = undefined;
+            var tmp: [128]u8 = undefined;
+            {
+                var write = try docs.beginWrite();
+                try write.put("key", "base");
+                try write.commit();
+            }
+            try backend.sync(true);
+            var pinned = try docs.beginRead();
+            defer pinned.abort();
+            const key = pinned.snapshotCacheKey(&buf) orelse return error.MissingSnapshotKey;
+            try std.testing.expect(pinned.snapshotCacheKey(tmp[0 .. key.len - 1]) == null);
+            {
+                var read = try other.beginRead();
+                defer read.abort();
+                try std.testing.expect(!std.mem.eql(u8, key, read.snapshotCacheKey(&tmp).?));
+                var transient = try docs.beginReadWithBlockCacheAdmission(.transient);
+                defer transient.abort();
+                try std.testing.expect(transient.snapshotCacheKey(&tmp) == null);
+            }
+            var keys: [2][128]u8 = undefined;
+            var previous = key;
+            for (&keys, 0..) |*dst, i| {
+                var write = try docs.beginWrite();
+                if (i == 0) try write.put("key", "new") else try write.delete("key");
+                try write.commit();
+                try std.testing.expectEqual(i + 1, backend.activeImmutableMemtableCount());
+                var read = try docs.beginRead();
+                defer read.abort();
+                const next = read.snapshotCacheKey(dst).?;
+                try std.testing.expect(!std.mem.eql(u8, previous, next));
+                previous = next;
+                var fork = try read.forkRead();
+                defer fork.abort();
+                try std.testing.expectEqualSlices(u8, next, fork.snapshotCacheKey(&tmp).?);
+                if (i == 0) try std.testing.expectEqualStrings("new", try fork.get("key")) else try std.testing.expectError(error.NotFound, fork.get("key"));
+            }
+            try backend.sync(true);
+            var latest = try docs.beginRead();
+            defer latest.abort();
+            try std.testing.expect(!std.mem.eql(u8, key, latest.snapshotCacheKey(&tmp).?));
+            try std.testing.expectError(error.NotFound, latest.get("key"));
+            try std.testing.expectEqualSlices(u8, key, pinned.snapshotCacheKey(&tmp).?);
+            try std.testing.expectEqualStrings("base", try pinned.get("key"));
+        }
+
         test "lsm backend bulk ingest byte threshold uses byte multiplier" {
             var storage = storage_io.MemoryStorage.init(std.testing.allocator);
             defer storage.deinit();
@@ -19554,9 +19669,16 @@ fn implementationTests() type {
                 defer cur.close();
 
                 try std.testing.expectEqualStrings("doc:002", (try cur.seekAtOrAfter("doc:002")).?.key);
+                const before_next = backend.snapshotReadStats();
                 try std.testing.expectEqualStrings("doc:003", (try cur.next()).?.key);
                 try std.testing.expectEqualStrings("doc:004", (try cur.next()).?.key);
                 try std.testing.expectEqualStrings("doc:005", (try cur.next()).?.key);
+                // Advancing over this single run already parses each row
+                // to check the namespace. Keep the decoded view, including
+                // across block changes, and expose counts before close.
+                const after_next = backend.snapshotReadStats();
+                try std.testing.expectEqual(3, after_next.table_entry_parses - before_next.table_entry_parses);
+                try std.testing.expectEqual(3, after_next.cursor_value_borrows - before_next.cursor_value_borrows);
                 try std.testing.expect((try cur.next()) == null);
 
                 const after_forward_scan = backend.snapshotReadStats();
@@ -20224,6 +20346,41 @@ fn implementationTests() type {
                 try reopened.sync(true);
                 try std.testing.expect(reopened.next_run_id > next_run_id_after_first_write);
             }
+        }
+
+        test "lsm backend read stats preserve cursor totals across concurrent scans" {
+            if (comptime builtin.single_threaded) return error.SkipZigTest;
+            var backend = Backend.init(std.testing.allocator, .{});
+            defer backend.close();
+            const Reader = struct {
+                const count = 4096;
+                fn run(owner: *Backend) void {
+                    for (0..count) |_| {
+                        owner.recordTableEntryParse(17);
+                        owner.recordCursorTableIndexHit();
+                        owner.recordCursorBlockReuse();
+                        owner.recordCursorValueBorrow();
+                    }
+                }
+            };
+
+            var threads: [8]std.Thread = undefined;
+            {
+                var started: usize = 0;
+                defer for (threads[0..started]) |thread| thread.join();
+                for (&threads) |*thread| {
+                    thread.* = try std.Thread.spawn(.{}, Reader.run, .{&backend});
+                    started += 1;
+                }
+                Reader.run(&backend);
+            }
+            const total = (threads.len + 1) * Reader.count;
+            const stats = backend.snapshotReadStats();
+            try std.testing.expectEqual(total, stats.table_entry_parses);
+            try std.testing.expectEqual(17 * total, stats.table_entry_parse_ns);
+            try std.testing.expectEqual(total, stats.cursor_table_index_hits);
+            try std.testing.expectEqual(total, stats.cursor_block_reuses);
+            try std.testing.expectEqual(total, stats.cursor_value_borrows);
         }
 
         test "lsm backend read stats count point gets and sorted batches" {
@@ -29061,8 +29218,10 @@ test "lsm local hot compressed point reads promote and repeated batches deduplic
 }
 
 test "lsm local byte budget evicts cache ownership but charges pinned payload until final release" {
-    const a = std.testing.allocator;
-    var manager = resource_manager_mod.ResourceManager.init(.{});
+    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = std.testing.allocator };
+    const a = probe.allocator();
+    var manager = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    manager.post_ingest_reclaim = true;
     defer manager.deinit(a);
     var backend = Backend.init(a, .{ .resource_manager = &manager, .local_block_cache_bytes = 64, .local_block_cache_max_block_bytes = 64 });
     var open = true;
@@ -29075,6 +29234,18 @@ test "lsm local byte budget evicts cache ownership but charges pinned payload un
     defer if (pinned_open) pinned.release();
     const charge = 40 + @sizeOf(SharedBytes);
     try std.testing.expectEqual(@as(u64, charge), manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    // Voluntary trimming cannot recover any bytes from this lease. Normal
+    // replacement can still detach it to make space for the next block.
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expectEqual(1, backend.run_block_cache.items.len);
+    _ = try backend.putCachedRunBlock("/spare", 3, 0, 8, try a.dupe(u8, "neighbor"));
+    probe.mutex = &backend.mu;
+    try std.testing.expectEqual(8 + @sizeOf(SharedBytes), Backend.trimIdleLocalBlocks(&backend, 1));
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(charge, manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    try std.testing.expectEqual(1, backend.run_block_cache.items.len);
+    try std.testing.expectEqual(pinned, backend.run_block_cache.items[0].payload);
     const second = try a.alloc(u8, 40);
     @memset(second, 'b');
     _ = try backend.putCachedRunBlock("/second", 2, 0, 40, second);

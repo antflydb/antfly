@@ -316,18 +316,18 @@ pub const Recorder = struct {
     /// recorder's arena; encode before deinit).
     pub fn commandAlloc(self: *Recorder, plan: *const store.Plan) !Command {
         const a = self.arena.allocator();
-        if (plan.puts.items.len + plan.deletes.items.len > max_effects or self.readCount() > max_reads) return error.ContextBudgetExceeded;
-        const puts = try a.alloc(Command.Put, plan.puts.items.len);
+        if (plan.puts.count() + plan.deletes.count() > max_effects or self.readCount() > max_reads) return error.ContextBudgetExceeded;
+        const puts = try a.alloc(Command.Put, plan.puts.count());
         var evidence: store.IntentEvidence = .{};
-        for (plan.puts.items, puts) |e, *o| {
-            const current = try store.intentEvidence(a, e.key, e.value);
+        for (plan.puts.keys(), plan.puts.values(), puts) |key, value, *o| {
+            const current = try store.intentEvidence(a, key, value);
             evidence.inherited_audience = evidence.inherited_audience or current.inherited_audience;
             evidence.row_digests = evidence.row_digests or current.row_digests;
             evidence.inherited_rows = evidence.inherited_rows or current.inherited_rows;
-            o.* = .{ .key = try hexAlloc(a, e.key), .value = try hexAlloc(a, e.value) };
+            o.* = .{ .key = try hexAlloc(a, key), .value = try hexAlloc(a, value) };
         }
-        const deletes = try a.alloc([]const u8, plan.deletes.items.len);
-        for (plan.deletes.items, deletes) |k, *o| o.* = try hexAlloc(a, k);
+        const deletes = try a.alloc([]const u8, plan.deletes.count());
+        for (plan.deletes.keys(), deletes) |k, *o| o.* = try hexAlloc(a, k);
         return .{ .puts = puts, .deletes = deletes, .reads = self.reads.items, .scans = self.scans.items, .carries_inherited_audience = evidence.inherited_audience, .carries_row_digests = evidence.row_digests, .carries_inherited_rows = evidence.inherited_rows };
     }
 };

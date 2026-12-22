@@ -6559,19 +6559,49 @@ pub const Store = struct {
     /// so adopting the header and redo sequences is enough. Never holds both
     /// store locks at once.
     pub fn adoptWriterTip(self: *Store, writer: *Store) void {
-        lockStoreExclusive(writer);
-        const header = writer.file.header;
-        const redo_sequences: ?[2]u64 = if (writer.file.redo) |redo| .{ redo.durable_sequence, redo.checkpoint_sequence } else null;
-        writer.mutex.unlock();
+        _ = self.adoptWriterTipImpl(writer, false);
+    }
+
+    /// The owner holds the writer lease after a generated commit. Reuse
+    /// the published cut only when the two stores share the same file
+    /// and index inputs. Otherwise the owner must run its full comparison.
+    pub fn tryAdoptPublication(self: *Store, writer: *Store) bool {
+        return self.adoptWriterTipImpl(writer, true);
+    }
+
+    fn adoptWriterTipImpl(self: *Store, writer: *Store, comptime check_publication: bool) bool {
+        const tip = capture: {
+            lockStoreExclusive(writer);
+            defer writer.mutex.unlock();
+            const file = &writer.file;
+            if (check_publication and (writer.secret_store_uncertain or file.checkpoint_publication_uncertain or
+                file.transaction_header != null or file.durable_header != null or (file.redo != null and file.redo.?.unsynced_from != null))) return false;
+            break :capture .{
+                .header = file.header,
+                .identity = if (check_publication) file.dataIdentity() orelse return false else {},
+                .verified = check_publication and file.free_pages_verified,
+                .redo_sequences = if (file.redo) |redo| [2]u64{ redo.durable_sequence, redo.checkpoint_sequence } else null,
+            };
+        };
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        self.file.adoptIndexPublicationHeader(header) catch return;
-        if (redo_sequences) |sequences| if (self.file.redo) |*redo| {
+        if (check_publication) {
+            if (self.secret_store_uncertain or !std.meta.eql(self.file.dataIdentity() orelse return false, tip.identity)) return false;
+            const before = self.file.activeCheckpoint();
+            const after = tip.header.checkpoints[tip.header.active_checkpoint];
+            if (after.commit_sequence < before.commit_sequence or before.index_catalog_root_page != after.index_catalog_root_page or
+                !std.mem.eql(u8, &before.logical.indexes, &after.logical.indexes)) return false;
+        }
+        if (!self.file.tryAdoptIndexPublicationHeader(tip.header)) return false;
+        if (tip.redo_sequences) |sequences| if (self.file.redo) |*redo| {
             redo.durable_sequence = @max(redo.durable_sequence, sequences[0]);
             redo.checkpoint_sequence = @max(redo.checkpoint_sequence, sequences[1]);
         };
+        if (check_publication and tip.verified)
+            self.file.inheritAllocatorProofReceipt(.{ .header = tip.header, .identity = tip.identity }) catch {};
         self.assessment_cache = null;
         self.publishReadCheckpointAssumeLocked();
+        return true;
     }
 
     pub const BackgroundWriteAdmission = struct {
@@ -8391,8 +8421,18 @@ const RuntimeStore = struct {
         const io = store.file.runtime();
         if (!store.generation_lock.tryLockShared(io)) return error.WouldBlock;
         defer store.generation_lock.unlockShared(io);
-        var file = try store.file.openGenerationReader(store.allocator, io, .{ .read_only = true }, null);
+        // Recovery treats an unreadable checkpoint slot or manifest as a
+        // reason to try the older slot. Don't let that fallback consume a
+        // cancellation and certify a stale replay cut. Deliver cancellation
+        // at the boundaries of the short, nonblocking reader open instead.
+        try io.checkCancel();
+        var file = open: {
+            const previous = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(previous);
+            break :open try store.file.openGenerationReader(store.allocator, io, .{ .read_only = true }, null);
+        };
         errdefer file.close();
+        try io.checkCancel();
         // An independently restored path can reuse a replay generation. Its
         // checkpoint cannot certify visibility for the retained namespace.
         if (!file.sameDataFile(&store.file)) return error.EnrichmentSourceChanged;
@@ -10531,7 +10571,8 @@ fn appendReplayArtifactsForHint(
                 internal_keys.isResolutionArtifactKey(key),
             .resolution => internal_keys.isAssetArtifactKey(key),
             .promotion => internal_keys.isResolutionArtifactKey(key),
-            .enrichment, .full_text, .algebraic => false,
+            .enrichment => change_journal_mod.isEnrichmentReplayKey(key),
+            .full_text, .algebraic => false,
         };
         if (keep) try out.append(alloc, key);
     }
@@ -10555,6 +10596,7 @@ fn encodeReplayPayloadForHint(
     switch (hint) {
         .enrichment => {
             filtered.changed_doc_keys = record.changed_doc_keys;
+            filtered.changed_artifact_keys = artifact_keys.items;
         },
         .full_text, .algebraic => {
             filtered.changed_doc_keys = record.changed_doc_keys;
@@ -10814,11 +10856,17 @@ fn forEachReplayLane(
             // still needs.
             const mask = try change_journal_mod.encodedRecordHintMask(payload);
             if ((mask & change_journal_mod.singleHintMask(self.hint)) != 0) {
-                var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
-                defer decoded.deinit();
-                const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
-                defer self.store.allocator.free(filtered);
-                try self.inner_callback(self.inner_ctx, sequence, filtered);
+                // The shared journal already holds the exact enrichment
+                // projection for discovery. Borrow it through the callback.
+                if (self.hint == .enrichment and change_journal_mod.isEnrichmentProjection(payload)) {
+                    try self.inner_callback(self.inner_ctx, sequence, payload);
+                } else {
+                    var decoded = try change_journal_mod.decodeRecord(self.store.allocator, payload);
+                    defer decoded.deinit();
+                    const filtered = try encodeReplayPayloadForHint(self.store.allocator, decoded.record, self.hint);
+                    defer self.store.allocator.free(filtered);
+                    try self.inner_callback(self.inner_ctx, sequence, filtered);
+                }
                 self.stats.matched_entries += 1;
             }
             self.stats.scanned_entries += 1;

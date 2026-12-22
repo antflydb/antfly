@@ -7634,7 +7634,11 @@ pub fn storageOwnerTimestampedBatchAtRaftEntry(owner: ?*anyopaque, request: *con
     _ = storageOwnerTableName(handle, entry.table_name) orelse return .invalid_argument;
     var parsed = batch_api.parseInternalBatchRequest(handle.alloc, entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit(handle.alloc);
-    handle.db.applyOrderedTimestampedMutation(parsed.req, .{ .term = entry.raft_term, .index = entry.raft_index }, request.committed_at_ns, true) catch |err| {
+    // Match ordinary Raft apply. The coordinator owns the client wait.
+    // Replicas install the ordered write and its publication obligations.
+    var apply_req = parsed.req;
+    apply_req.sync_level = .write;
+    handle.db.applyOrderedTimestampedMutation(apply_req, .{ .term = entry.raft_term, .index = entry.raft_index }, request.committed_at_ns, true) catch |err| {
         return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
     };
     return .ok;

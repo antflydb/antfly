@@ -19,6 +19,7 @@ const std = @import("std");
 const extraction = @import("document_extraction.zig");
 const fingerprints = @import("document_unit_fingerprint.zig");
 const Allocator = std.mem.Allocator;
+const chunk_artifact_mod = @import("../../../chunking/chunk.zig");
 const documents = @import("antfly_documents");
 
 /// Only the new structure omits absent fields. Existing metadata still emits
@@ -307,6 +308,84 @@ fn validateCoordinates(unit: extraction.Unit) !void {
     if (unit.page_bbox) |box| try finiteBox(box);
     if (unit.ocr_confidence) |value| if (!std.math.isFinite(value)) return error.InvalidDocumentExtractionManifest;
     if (unit.transcript_confidence) |value| if (!std.math.isFinite(value)) return error.InvalidDocumentExtractionManifest;
+}
+
+/// The caller resets its scratch arena after staging the encoded row.
+/// All envelope fields are borrowed for this one serialization.
+pub fn encodeChunkAlloc(
+    alloc: Allocator,
+    doc_key: []const u8,
+    unit_key: []const u8,
+    unit_fingerprint: []const u8,
+    artifact_name: []const u8,
+    source_artifact_name: []const u8,
+    source_field: []const u8,
+    unit: extraction.Unit,
+    chunk: chunk_artifact_mod.Chunk,
+    include_payload: bool,
+    route: Route,
+) ![]u8 {
+    const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
+    var obj = std.json.ObjectMap.empty;
+    try obj.ensureTotalCapacity(alloc, 18);
+    obj.putAssumeCapacityNoClobber("_parent_doc_key", .{ .string = doc_key });
+    obj.putAssumeCapacityNoClobber("_parent_unit_key", .{ .string = unit_key });
+    obj.putAssumeCapacityNoClobber(@import("../../hierarchy_navigation.zig").unit_fingerprint_field, .{ .string = unit_fingerprint });
+    obj.putAssumeCapacityNoClobber("_parent_unit_id", .{ .string = unit.unit_id });
+    obj.putAssumeCapacityNoClobber("_artifact_name", .{ .string = artifact_name });
+    obj.putAssumeCapacityNoClobber("_source_artifact_name", .{ .string = source_artifact_name });
+    obj.putAssumeCapacityNoClobber("_source_field", .{ .string = source_field });
+    obj.putAssumeCapacityNoClobber("_artifact_range_id", .{ .string = route.range_id });
+    obj.putAssumeCapacityNoClobber("_artifact_range_kind", .{ .string = "chunk" });
+    obj.putAssumeCapacityNoClobber("_artifact_route_status", .{ .string = route.route_status });
+    obj.putAssumeCapacityNoClobber("_artifact_owner_group_id", .{ .integer = owner_group_id });
+    try chunk_artifact_mod.appendArtifactFieldsWithProvenance(alloc, &obj, source_field, chunk, include_payload, .{
+        .scope = .unit,
+        .parent_doc_key = doc_key,
+        .parent_unit_key = unit_key,
+        .parent_unit_id = unit.unit_id,
+        .source_artifact_name = source_artifact_name,
+        .document_char_base = unit.char_start,
+        .page_number = unit.page_number,
+        .page_label = unit.page_label,
+        .page_bbox = unit.page_bbox,
+        .page_rotation = unit.page_rotation,
+        .extraction_method = unit.method,
+        .extraction_status = unit.extraction_status,
+        .confidence = unit.ocr_confidence orelse unit.transcript_confidence,
+        .native_text_quality = if (unit.native_text_quality) |quality| .{
+            .too_short = quality.too_short,
+            .garbled = quality.garbled,
+            .font_corrupted = quality.font_corrupted,
+            .replacement_corrupted = quality.replacement_corrupted,
+            .single_char_word_ratio = quality.single_char_word_ratio,
+            .corrupted_line_ratio = quality.corrupted_line_ratio,
+            .replacement_char_ratio = quality.replacement_char_ratio,
+            .trimmed_len = quality.trimmed_len,
+            .non_whitespace_chars = quality.non_whitespace_chars,
+        } else null,
+        .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
+        .ocr_used = unit.ocr_used,
+        .ocr_attempted = unit.ocr_attempted,
+        .ocr_render_dpi = unit.ocr_render_dpi,
+        .ocr_render_policy = chunk_artifact_mod.RenderPolicyProvenance.from(unit.ocr_render_policy),
+        .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
+        .ocr_rendered_width = unit.ocr_rendered_width,
+        .ocr_rendered_height = unit.ocr_rendered_height,
+        .ocr_rendered_bytes = unit.ocr_rendered_bytes,
+        .ocr_failure_stage = unit.ocr_failure_stage,
+        .ocr_failure_retryable = unit.ocr_failure_retryable,
+        .ocr_trigger_reasons = unit.ocr_trigger_reasons,
+        .ocr_embedded_quality = unit.ocr_embedded_quality,
+        .ocr_output_quality = unit.ocr_output_quality,
+        .ocr_confidence = unit.ocr_confidence,
+        .ocr_bbox = unit.ocr_bbox,
+        .transcript_used = unit.transcript_used,
+        .transcript_confidence = unit.transcript_confidence,
+        .extraction_warning = unit.extraction_warning,
+    });
+    try chunk_artifact_mod.appendTranscriptSpans(alloc, &obj, unit.transcript_spans, chunk);
+    return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
 }
 
 pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, unit: extraction.Unit, unit_fingerprint: []const u8, source_url: []const u8, content_type: []const u8, route: Route) ![]u8 {

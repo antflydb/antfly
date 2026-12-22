@@ -173,24 +173,24 @@ pub fn stageForBatch(
         }
     }
 
-    try owned_keys.ensureUnusedCapacity(alloc, plan.puts.items.len);
-    try owned_values.ensureUnusedCapacity(alloc, plan.puts.items.len);
-    try store_writes.ensureUnusedCapacity(alloc, plan.puts.items.len);
-    try owned_delete_keys.ensureUnusedCapacity(alloc, plan.deletes.items.len);
-    try delete_keys.ensureUnusedCapacity(alloc, plan.deletes.items.len);
-    for (plan.puts.items) |e| {
-        const key = try alloc.dupe(u8, e.key);
-        errdefer alloc.free(key);
-        const value = try alloc.dupe(u8, e.value);
-        owned_keys.appendAssumeCapacity(key);
-        owned_values.appendAssumeCapacity(value);
+    try owned_keys.ensureUnusedCapacity(alloc, plan.puts.count());
+    try owned_values.ensureUnusedCapacity(alloc, plan.puts.count());
+    try store_writes.ensureUnusedCapacity(alloc, plan.puts.count());
+    try owned_delete_keys.ensureUnusedCapacity(alloc, plan.deletes.count());
+    try delete_keys.ensureUnusedCapacity(alloc, plan.deletes.count());
+    // All destinations have capacity. Move the owned mutations into this
+    // batch without a second allocation and copy of every key and value.
+    for (plan.puts.keys(), plan.puts.values()) |key, value| {
+        owned_keys.appendAssumeCapacity(@constCast(key));
+        owned_values.appendAssumeCapacity(@constCast(value));
         store_writes.appendAssumeCapacity(.{ .key = key, .value = value });
     }
-    for (plan.deletes.items) |k| {
-        const key = try alloc.dupe(u8, k);
-        owned_delete_keys.appendAssumeCapacity(key);
+    plan.puts.clearRetainingCapacity();
+    for (plan.deletes.keys()) |key| {
+        owned_delete_keys.appendAssumeCapacity(@constCast(key));
         delete_keys.appendAssumeCapacity(key);
     }
+    plan.deletes.clearRetainingCapacity();
 }
 
 // ---------------------------------------------------------------------------
@@ -945,7 +945,7 @@ fn planThreshold() usize {
 }
 
 fn planEffects(plan: *const store.Plan) usize {
-    return plan.puts.items.len + plan.deletes.items.len;
+    return plan.puts.count() + plan.deletes.count();
 }
 
 /// True once planning one more notice might not fit a replicated command:
@@ -1010,7 +1010,7 @@ pub fn applyNoticesConsuming(
                     // Same sequence keeps the continuation ordered before later
                     // notices. Replicated owners re-deliver to their own inbox.
                     if (self.manager.context_replication != null) {
-                        try plan.putOwned(try command_mod.inboxKeyAlloc(a, cont), try a.dupe(u8, cont));
+                        try plan.putOwnedKey(try command_mod.inboxKeyAlloc(a, cont), cont);
                     } else {
                         var h = std.hash.Wyhash.init(i);
                         h.update(cont);
@@ -1266,7 +1266,7 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             var plan = store.Plan.init(alloc);
             defer plan.deinit();
             try planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan);
-            if (plan.puts.items.len == 0 and plan.deletes.items.len == 0) return;
+            if (plan.isEmpty()) return;
             var command = try recorder.commandAlloc(&plan);
             var rebuilds_arena = std.heap.ArenaAllocator.init(alloc);
             defer rebuilds_arena.deinit();
@@ -1286,7 +1286,7 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             var plan = store.Plan.init(alloc);
             defer plan.deinit();
             try planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan);
-            if (plan.puts.items.len == 0 and plan.deletes.items.len == 0) return;
+            if (plan.isEmpty()) return;
             var command = try recorder.commandAlloc(&plan);
             var rebuilds_arena = std.heap.ArenaAllocator.init(alloc);
             defer rebuilds_arena.deinit();
@@ -1323,9 +1323,9 @@ fn planRebuildIntents(alloc: Allocator, plan: *store.Plan, refs: []const enrichm
 }
 
 fn commitPlan(alloc: Allocator, primary: *docstore_mod.DocStore, plan: *const store.Plan) !void {
-    if (plan.puts.items.len == 0 and plan.deletes.items.len == 0) return;
-    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.items.len);
+    if (plan.isEmpty()) return;
+    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.count());
     defer alloc.free(writes);
-    for (plan.puts.items, writes) |e, *w| w.* = .{ .key = e.key, .value = e.value };
-    try primary.putBatch(writes, plan.deletes.items);
+    for (plan.puts.keys(), plan.puts.values(), writes) |key, value, *w| w.* = .{ .key = key, .value = value };
+    try primary.putBatch(writes, plan.deletes.keys());
 }

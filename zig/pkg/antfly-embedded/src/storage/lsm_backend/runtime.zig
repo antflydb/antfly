@@ -2005,8 +2005,8 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 self.source_entries[0] = null;
                 return;
             }
-            if (source_index == 0 or self.immutableForSource(source_index) != null) {
-                self.positions[source_index] = try self.nextSourceIndex(source_index, current);
+            if (self.immutableForSource(source_index)) |state| {
+                self.positions[source_index] = nextIndexFrom(state, self.namespace, current);
                 self.source_entries[source_index] = if (self.positions[source_index]) |idx|
                     try self.sourceEntryAt(source_index, idx)
                 else
@@ -2015,8 +2015,8 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             }
 
             const run = try self.runForSource(source_index);
-            if (run.state != null) {
-                self.positions[source_index] = try self.nextSourceIndex(source_index, current);
+            if (run.state) |*state| {
+                self.positions[source_index] = nextIndexFrom(state, self.namespace, current);
                 self.source_entries[source_index] = if (self.positions[source_index]) |idx|
                     try self.sourceEntryAt(source_index, idx)
                 else
@@ -2024,24 +2024,15 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 return;
             }
 
-            if (run.path != null) {
-                self.positions[source_index] = try self.nextSourceIndex(source_index, current);
-                self.source_entries[source_index] = if (self.positions[source_index]) |idx|
-                    try self.sourceEntryAt(source_index, idx)
-                else
-                    null;
-                self.clearSourceKeyCopy(source_index);
-                if (self.positions[source_index] == null) {
-                    self.clearSourceBlock(source_index);
-                    if (self.resident_run_source == source_index) self.resident_run_source = null;
-                } else if (self.bounded_run_block_residency and self.resident_run_source != source_index) {
-                    try self.spillRunSource(source_index);
-                }
-                return;
-            }
-
-            const table = try tableForRunMaybeLocked(self.backend, run, self.backend_locked);
-            if (try table.nextPositionInNamespace(self.namespace.name, current)) |positioned| {
+            // A local namespace probe has already decoded the next entry.
+            // Keep its borrowed view under the same block lease as a seek.
+            const following = if (run.path != null)
+                try self.nextLocalPosition(source_index, run, current)
+            else blk: {
+                const table = try tableForRunMaybeLocked(self.backend, run, self.backend_locked);
+                break :blk try table.nextPositionInNamespace(self.namespace.name, current);
+            };
+            if (following) |positioned| {
                 self.positions[source_index] = positioned.index;
                 self.source_entries[source_index] = .{
                     .namespace_name = positioned.entry.namespace_name,
@@ -2053,28 +2044,15 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 self.positions[source_index] = null;
                 self.source_entries[source_index] = null;
             }
-        }
-
-        fn nextSourceIndex(self: *@This(), source_index: usize, current: usize) !?usize {
-            if (source_index == 0) return nextIndexFrom(self.mutable, self.namespace, current);
-            if (self.immutableForSource(source_index)) |state| return nextIndexFrom(state, self.namespace, current);
-
-            const run = try self.runForSource(source_index);
-            if (run.state) |*state| return nextIndexFrom(state, self.namespace, current);
-
             if (run.path != null) {
-                return try self.nextSourceIndexFromLocalIndex(source_index, run, current);
+                self.clearSourceKeyCopy(source_index);
+                if (following == null) {
+                    self.clearSourceBlock(source_index);
+                    if (self.resident_run_source == source_index) self.resident_run_source = null;
+                } else if (self.bounded_run_block_residency and self.resident_run_source != source_index) {
+                    try self.spillRunSource(source_index);
+                }
             }
-
-            const table = try tableForRunMaybeLocked(self.backend, run, self.backend_locked);
-            var idx = current + 1;
-            while (idx < table.entryCount()) : (idx += 1) {
-                const entry = try table.entryAt(idx);
-                const order = compareNamespace(.{ .name = entry.namespace_name }, self.namespace);
-                if (order == .eq) return idx;
-                if (order == .gt) return null;
-            }
-            return null;
         }
 
         fn findAtOrBefore(self: *@This(), target: []const u8, inclusive: bool) !?backend_adapter.Entry {
@@ -2623,12 +2601,12 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             return null;
         }
 
-        fn nextSourceIndexFromLocalIndex(
+        fn nextLocalPosition(
             self: *@This(),
             source_index: usize,
             run: *Run,
             current: usize,
-        ) !?usize {
+        ) !?lsm_table_file.BorrowedDecoded.PositionedEntry {
             const index = try self.tableIndexForRunSource(source_index, run);
             if (current + 1 >= index.entryCount()) return null;
             const scan_prefix = if (self.source_entries[source_index]) |entry|
@@ -2662,7 +2640,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                     const order = compareNamespace(.{ .name = entry.namespace_name }, self.namespace);
                     if (order == .eq) {
                         if (!self.keyBeforeUpper(entry.key)) return null;
-                        return probe;
+                        return .{ .index = probe, .entry = entry };
                     }
                     if (order == .gt) return null;
                 }
@@ -3475,6 +3453,26 @@ fn lowerBoundRunStart(keys: []const []const u8, namespace: backend_types.Namespa
 /// published LSM version. Mutable cache-index hints in Run are only accessed
 /// under the backend mutex; lazy Bloom ownership is disabled for these runs.
 pub const ReadVersion = struct {
+    const AtomicId = @import("antfly_platform").atomic.Value(u64);
+    var next_id: AtomicId = .init(1);
+
+    // Only a version used for decoded reuse needs an identity. A retired
+    // version can still serve its readers after its successor is published.
+    fn cacheId(self: *ReadVersion) ?u64 {
+        const current = self.cache_id.load(.monotonic);
+        if (current != 0) return current;
+        var fresh = self.serials.load(.monotonic);
+        while (true) {
+            if (fresh == std.math.maxInt(u64)) return null;
+            fresh = self.serials.cmpxchgWeak(fresh, fresh + 1, .monotonic, .monotonic) orelse break;
+        }
+        return self.cache_id.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
+    }
+
+    // Readers can reside in other linked runtime units. Always allocate
+    // from, and identify, the same process-lifetime serial source.
+    serials: *AtomicId = &next_id,
+    cache_id: AtomicId = .init(0),
     build_mu: std.Io.Mutex = .init,
     build_fallback_mu: std.atomic.Mutex = .unlocked,
     prepared: bool = true,
@@ -3871,6 +3869,31 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
 
         pub fn openReadScope(self: *@This(), allocator: Allocator) !ReadScope {
             return .{ .parent = self, .allocator = allocator };
+        }
+
+        /// Encode the actual immutable sources, including tombstones and
+        /// ordering. Never sample a live revision or retain a source address.
+        pub fn snapshotCacheKey(self: *const @This(), dst: []u8) ?[]const u8 {
+            const version = self.read_view.version orelse return null;
+            if (!self.namespace.retainDataBlocks() or self.owns_mutable_snapshot) return null;
+            const name = self.namespace.name orelse "";
+            const count = self.immutable_memtables.len;
+            if (dst.len < 33 or name.len > dst.len - 33 or count > (dst.len - 33 - name.len) / 8) return null;
+            std.mem.writeInt(u64, dst[0..8], @intFromPtr(version.serials), .little);
+            std.mem.writeInt(u64, dst[8..16], version.cacheId() orelse return null, .little);
+            const mutable = self.mutable_snapshot.snapshot_id;
+            if ((mutable == 0 and self.mutable_snapshot.entryCount() != 0) or mutable == std.math.maxInt(u64)) return null;
+            std.mem.writeInt(u64, dst[16..24], mutable, .little);
+            std.mem.writeInt(u64, dst[24..32], count, .little);
+            var pos: usize = 32;
+            for (self.immutable_memtables) |table| {
+                if (table.snapshot_id == 0 or table.snapshot_id == std.math.maxInt(u64)) return null;
+                std.mem.writeInt(u64, dst[pos..][0..8], table.snapshot_id, .little);
+                pos += 8;
+            }
+            dst[pos] = @intFromBool(self.namespace.name != null);
+            @memcpy(dst[pos + 1 ..][0..name.len], name);
+            return dst[0 .. pos + 1 + name.len];
         }
 
         pub fn open(backend: *BackendType, namespace: backend_types.Namespace) !@This() {

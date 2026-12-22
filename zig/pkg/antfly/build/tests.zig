@@ -4271,7 +4271,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     graph_cleanup_runtime_step.dependOn(&addFilteredTestRunArtifact(b, graph_cleanup_wire_tests).step);
     const leann_regression_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = selectTestFilters(b, &.{ "leann replication round", "leann", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
+        .filters = selectTestFilters(b, &.{ "leann", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("leann-regression-test", "Run LEANN storage, provenance, split and recovery regressions")
@@ -5374,9 +5374,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "cache falls back to a transient handle when retention exceeds the resource envelope",
         "cache transfers existing usage when resource manager changes",
         "shared LSM cache yields to foreground aggregate admission",
-        "shared LSM resource reclaimer never waits for active accounting",
+        "shared LSM resource reclaimer",
+        "native read scratch pool",
+        "leann managed reembed cache",
+        "external lake native chunk reclamation",
         "lsm backend resource manager throttles projected immutable state",
         "lsm backend resource manager reclaims local durable state before rejecting",
+        "lsm local byte budget evicts cache ownership but charges pinned payload until final release",
         "derived backlog tracker accounts payload and sequence ownership",
         "derived backlog tracker fails closed when sequence accounting allocation fails",
         "derived backlog tracker bounds sequence-only admission drain window",
@@ -5391,6 +5395,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "hbc standalone detached leases remain physically accounted until release",
         "hbc standalone cache yields to foreground aggregate admission",
         "hbc resource reclaimer never waits for an active cache owner",
+        "hbc idle trim skips borrowed entries while releasing cold neighbors",
+        "hbc shared cache idle trim",
+        "posting patch cache",
+        "hbc retains a bounded pool of concurrent search scratch",
+        "resource pressure reclaims retained flat search scratch",
+        "failed search scratch reservation keeps partially grown buffers accounted",
         "hbc concurrent vector admission samples at a full steady target",
         "hbc exact-route vector admission samples outside the search epoch",
         "hbc decoded residency lease reserves a complete query and bypasses mid-query sampling",
@@ -5418,6 +5428,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "adaptive HBC benefit retains miss cost through all-hit samples",
         "resource manager apportions reclaim across weighted cache owners",
         "resource manager invokes reclaimers without holding registry mutex",
+        "resource manager grows optional cache reservations",
+        "post-ingest trim",
         "foreground admission reclaims cache bytes and retries atomically",
         "classified batch chooses foreground requester when cache slice is first",
         "resource-managed mapped residency evicts cold segments and preserves hot mappings",
@@ -5608,7 +5620,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, rabitq_tests, "install-passage-rabitq-bench", "Build the scoped HBC precision comparison", "passage-rabitq-bench");
     const passage_page_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "cold reverse ordinal misses", "db dense filter hydration only looks up required hit ordinals", "sorted local passage probes reuse a compressed block within the batch", "flat routed search leaves the unrelated upper tree cold", "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "typed doc values coverage retries a failed", "eight cold proof readers", "contended immutable proof" },
+        .filters = &.{ "native dense constraints", "cold reverse ordinal misses", "db dense filter hydration only looks up required hit ordinals", "sorted local passage probes reuse a compressed block within the batch", "flat routed search leaves the unrelated upper tree cold", "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "typed doc values coverage retries a failed", "eight cold proof readers", "contended immutable proof" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_page_tests, "install-filtered-passage-bench", "Install the filtered passage query reproducer", "filtered-passage-bench");
@@ -9490,7 +9502,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const coverage_publication_tests = b.addTest(.{
         .name = "coverage-publication-tests",
         .root_module = db_test_mod,
-        .filters = &.{ "db managed admission cannot deadlock replay coverage deletion", "producer readiness local receipt migration", "db completed managed admission emits an initial build clear edge" },
+        .filters = &.{ "db managed admission cannot deadlock replay coverage deletion", "producer readiness local receipt migration", "replay source enrichment", "model aware media vector labels rebuild from stored vectors", "privacy local completed source replay rearms missing consumer receipts", "db completed managed admission emits an initial build clear edge" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-coverage-publication-test", "Verify replay coverage under catalog publication and receipt migration")

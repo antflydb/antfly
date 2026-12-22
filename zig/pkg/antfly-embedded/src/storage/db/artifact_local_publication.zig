@@ -26,6 +26,31 @@ pub fn legacyKey(a: A, artifact: []const u8) ![]u8 {
 pub fn key(a: A, artifact: []const u8) ![]u8 {
     return keys.documentMetadataKeyAlloc(a, prefix, compact_prefix, artifact);
 }
+/// A label scorer drops its read transaction before running the model.
+/// Keep a separate document-local version of the selected vector set. The
+/// local metadata prefix retires it with the document and keeps ordered
+/// publication positions in their own namespace.
+pub fn vectorVersionKey(a: A, document: []const u8, producer: []const u8) ![]u8 {
+    const set = try @import("artifact_vector_set.zig").keyAlloc(a, document, producer);
+    defer a.free(set);
+    return key(a, set);
+}
+
+pub fn vectorVersion(txn: anytype, version_key: []const u8) !u64 {
+    const bytes = txn.get(version_key) catch |err| if (err == error.NotFound) return 0 else return err;
+    if (bytes.len != 8) return error.InvalidArtifactPayload;
+    return std.mem.readInt(u64, bytes[0..8], .little);
+}
+
+pub fn advanceVectorVersion(a: A, txn: anytype, document: []const u8, producer: []const u8) !void {
+    const version_key = try vectorVersionKey(a, document, producer);
+    defer a.free(version_key);
+    const next = try std.math.add(u64, try vectorVersion(txn, version_key), 1);
+    var value: [8]u8 = undefined;
+    std.mem.writeInt(u64, &value, next, .little);
+    try txn.put(version_key, &value);
+}
+
 pub fn legacyRecipe(entry: anytype) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     inline for (.{ "producer_json", "source_field", "source_template", "source_artifact_name", "content_type", "neighbor_context_json", "prior_context_json", "group_source_json", "execution_json" }) |field| {
@@ -109,10 +134,14 @@ pub fn require(a: A, txn: anytype, artifact: []const u8, definition: [32]u8, par
 }
 
 pub fn requireCompatible(a: A, txn: anytype, artifact: []const u8, definition: [32]u8, legacy: ?[32]u8, parent: []const u8, output: []const u8) !void {
+    const expected = encode(definition, parent, output);
+    return requireCompatibleDigests(a, txn, artifact, definition, legacy, expected[32..64].*, expected[64..96].*);
+}
+
+pub fn requireCompatibleDigests(a: A, txn: anytype, artifact: []const u8, definition: [32]u8, legacy: ?[32]u8, parent: [32]u8, output: [32]u8) !void {
     const actual = keys.readDocumentMetadata(a, txn, prefix, compact_prefix, artifact) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
     if (actual.len != 96) return error.EnrichmentSourceChanged;
-    const expected = encode(definition, parent, output);
-    if (!std.mem.eql(u8, actual[32..], expected[32..])) return error.EnrichmentSourceChanged;
+    if (!std.mem.eql(u8, actual[32..64], &parent) or !std.mem.eql(u8, actual[64..96], &output)) return error.EnrichmentSourceChanged;
     if (std.mem.eql(u8, actual[0..32], &definition)) return;
     if (legacy) |old| if (std.mem.eql(u8, actual[0..32], &old)) return;
     const name = try compatibilityKey(a, actual[0..32].*);

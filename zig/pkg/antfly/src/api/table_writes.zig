@@ -30576,8 +30576,12 @@ fn catchUpManagedIndexCreate(
         return .retry;
     }
 
-    const requires_enrichment_replay = try db.core.indexRequiresEnrichmentReplay(index_name);
-    if (requires_enrichment_replay) {
+    // Text and graph admission already ran the durable producer scan. Only
+    // vector consumers need the legacy embedding catch-up below. A physical
+    // index name is not a producer name and can select an unrelated artifact.
+    const embedding = try managedIndexReplayEmbeddingAlloc(alloc, db, index_name);
+    defer if (embedding) |name| alloc.free(name);
+    if (embedding) |name| {
         // A completed managed dense generation already proves source outcome
         // coverage, durable replay convergence, physical artifact cardinality,
         // and a quiet HBC publication boundary. Re-forcing every stored source
@@ -30588,10 +30592,7 @@ fn catchUpManagedIndexCreate(
             return .complete;
         }
         if (db.enrichment_runtime != null) {
-            const appended = try db.reprocessGeneratedEnrichmentFromStoredDocsWithProgress(
-                alloc,
-                managedIndexEmbeddingArtifactName(db, index_name),
-            );
+            const appended = try db.reprocessGeneratedEnrichmentFromStoredDocsWithProgress(alloc, name);
             // No durable producer record means there is no future output edge
             // to publish. Treat empty and already-covered tables as complete
             // instead of installing a handoff that no worker can settle.
@@ -30616,7 +30617,7 @@ fn catchUpManagedIndexCreate(
         _ = try db.runDenseArtifactRebuildMaintenanceWithProgress(alloc, null, null);
         if (!try drainStandaloneManagedIndexRepairDependencies(db)) return .retry;
     }
-    if (requires_enrichment_replay) {
+    if (embedding != null) {
         const debt_remaining = try repairManagedEmbeddingArtifactsForIndex(alloc, db, index_name);
         if (debt_remaining) try markManagedIndexRepairRequired(alloc, db, index_name);
     }
@@ -30680,10 +30681,21 @@ fn drainManagedIndexReplayUntilConverged(
     return error.ManagedIndexReplayDidNotConverge;
 }
 
-fn managedIndexEmbeddingArtifactName(db: *db_mod.DB, index_name: []const u8) ?[]const u8 {
-    if (db.core.index_manager.denseEmbeddingName(index_name)) |name| return name;
-    if (db.core.index_manager.sparseEmbeddingName(index_name)) |name| return name;
-    return index_name;
+// Capture the kind and the producer in one catalog read. The replay can
+// span many pages and releases the catalog before touching storage.
+fn managedIndexReplayEmbeddingAlloc(alloc: std.mem.Allocator, db: *db_mod.DB, index_name: []const u8) !?[]u8 {
+    const manager = db.core.index_manager;
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    const cfg = manager.get(index_name) orelse return error.IndexNotFound;
+    if (cfg.kind != .dense_vector and cfg.kind != .sparse_vector) return null;
+    if (!try manager.requiresEnrichmentReplay(index_name)) return null;
+    const name = switch (cfg.kind) {
+        .dense_vector => manager.denseEmbeddingName(index_name),
+        .sparse_vector => manager.sparseEmbeddingName(index_name),
+        else => unreachable,
+    };
+    return try alloc.dupe(u8, name orelse index_name);
 }
 
 fn repairManagedEmbeddingArtifactsForIndex(
