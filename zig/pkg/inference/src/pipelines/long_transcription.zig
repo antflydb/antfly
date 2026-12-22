@@ -219,11 +219,15 @@ pub fn transcribeLong(
     var decode_observation: transcription.DecodeObservation = .{};
     const profile = platform.env.getenvBool("ANTFLY_INFERENCE_PROFILE_TRANSCRIPTION");
     const profile_start = if (profile) platform.time.monotonicNs() else 0;
-    defer if (profile) logDecodeObservation(&decode_observation, profile_start);
-    return transcribeLongObserved(allocator, transcriber, samples, sample_rate, options, &decode_observation) catch |err| {
+    // Stage sums over the windows; overlapped stages can exceed the elapsed time.
+    var profile_timing: transcription.Timing = .{};
+    defer if (profile) logDecodeObservation(&decode_observation, profile_start, profile_timing);
+    const result = transcribeLongObserved(allocator, transcriber, samples, sample_rate, options, &decode_observation) catch |err| {
         decode_observation.failure = err;
         return err;
     };
+    profile_timing = result.timing;
+    return result;
 }
 
 fn transcribeLongObserved(
@@ -266,7 +270,7 @@ fn transcribeLongObserved(
     var prefix = std.ArrayListUnmanaged(i32).empty;
     defer prefix.deinit(allocator);
 
-    for (windows) |window| {
+    for (windows, 0..) |window, index| {
         if (options.control) |control| try control.check();
         const window_samples = samples[window.start..window.end];
         if (window_samples.len == 0) continue;
@@ -274,6 +278,12 @@ fn transcribeLongObserved(
             decode_observation.skipSilent();
             continue;
         }
+        // A transcriber that can start on the following window while this
+        // one decodes is told which it is.
+        if (comptime @hasDecl(switch (@typeInfo(@TypeOf(transcriber))) {
+            .pointer => |pointer| pointer.child,
+            else => @TypeOf(transcriber),
+        }, "expectNext")) transcriber.expectNext(nextWindow(samples, windows[index + 1 ..], options));
         // Only the source-sample check establishes verified silence. A model
         // no-speech prediction over a window with activity is abstention.
         silent = false;
@@ -360,10 +370,22 @@ fn transcribeLongObserved(
     };
 }
 
+/// The first of `windows` the loop above transcribes: not empty and, when
+/// silent windows are skipped, not digital silence.
+fn nextWindow(samples: []const f32, windows: []const Window, options: Options) ?[]const f32 {
+    for (windows) |window| {
+        const window_samples = samples[window.start..window.end];
+        if (window_samples.len == 0) continue;
+        if (options.skip_silent_windows and (audio.digitalSilence(window_samples) catch return null)) continue;
+        return window_samples;
+    }
+    return null;
+}
+
 /// One optional record at the actual windowed invocation boundary. This is
 /// factual decode-owner metadata, not a decoding control or numerical trace.
-fn logDecodeObservation(value: *const transcription.DecodeObservation, start_ns: u64) void {
-    std.log.info("transcription_decode_profile: scope=invocation owner={x} start_ns={d} returned={} output_complete={} speech_recognized={} planned_windows={any} decoded_windows={d} observed_windows={d} unknown_windows={d} skipped_silent_windows={d} attempts_started={d} attempts_completed={d} fallback_attempts={d} accepted_windows={d} greedy_windows={d} silent_windows={d} truncated_windows={d} accepted_temperature_min={any} accepted_temperature_max={any} failure={any} overflowed={} proven_greedy_speech={}", .{ @intFromPtr(value), start_ns, value.returned, value.output_complete, value.speech_recognized, value.planned_windows, value.decoded_windows, value.observed_windows, value.unknown_windows, value.skipped_silent_windows, value.attempts_started, value.attempts_completed, value.fallback_attempts, value.accepted_windows, value.greedy_windows, value.silent_windows, value.truncated_windows, value.accepted_temperature_min, value.accepted_temperature_max, value.failure, value.overflowed, value.provenGreedySpeech() });
+fn logDecodeObservation(value: *const transcription.DecodeObservation, start_ns: u64, timing: transcription.Timing) void {
+    std.log.info("transcription_decode_profile: scope=invocation owner={x} start_ns={d} elapsed_ns={d} mel_ns={d} encoder_ns={d} decode_ns={d} returned={} output_complete={} speech_recognized={} planned_windows={any} decoded_windows={d} observed_windows={d} unknown_windows={d} skipped_silent_windows={d} attempts_started={d} attempts_completed={d} fallback_attempts={d} accepted_windows={d} greedy_windows={d} silent_windows={d} truncated_windows={d} accepted_temperature_min={any} accepted_temperature_max={any} failure={any} overflowed={} proven_greedy_speech={}", .{ @intFromPtr(value), start_ns, platform.time.monotonicNs() -| start_ns, timing.mel_ns, timing.encoder_ns, timing.decode_ns, value.returned, value.output_complete, value.speech_recognized, value.planned_windows, value.decoded_windows, value.observed_windows, value.unknown_windows, value.skipped_silent_windows, value.attempts_started, value.attempts_completed, value.fallback_attempts, value.accepted_windows, value.greedy_windows, value.silent_windows, value.truncated_windows, value.accepted_temperature_min, value.accepted_temperature_max, value.failure, value.overflowed, value.provenGreedySpeech() });
 }
 
 pub fn joinSegments(allocator: std.mem.Allocator, segments: []const Segment) ![]u8 {
@@ -543,6 +565,58 @@ test "long transcription stitches timed segments and skips silent windows" {
     // Words are estimated inside each window-level segment.
     try std.testing.expect(result.segments[0].words.len >= 1);
     try std.testing.expect(std.mem.startsWith(u8, result.segments[0].words[0].word, "hello1("));
+}
+
+test "long transcription names the next transcribed window before each call" {
+    const allocator = std.testing.allocator;
+    const rate: u32 = 1000;
+    const samples = try allocator.alloc(f32, rate * 70);
+    defer allocator.free(samples);
+    @memset(samples, 0);
+    tone(samples, rate, 0, 25);
+    tone(samples, rate, 45, 70);
+
+    const Ahead = struct {
+        inner: FakeTranscriber,
+        /// Named before the coming call, and before the one in progress.
+        pending: ?[]const f32 = null,
+        expected: ?[]const f32 = null,
+        hinted: bool = false,
+        hints: usize = 0,
+        matched: usize = 0,
+
+        pub fn encodePromptText(self: *@This(), a: std.mem.Allocator, text: []const u8) ![]i32 {
+            return self.inner.encodePromptText(a, text);
+        }
+        pub fn lockLanguage(self: *@This(), code: []const u8) bool {
+            return self.inner.lockLanguage(code);
+        }
+        pub fn expectNext(self: *@This(), next: ?[]const f32) void {
+            self.hinted = true;
+            self.pending = next;
+        }
+        pub fn transcribePcmConditioned(self: *@This(), window: []const f32, sample_rate: u32, prefix: []const i32) !transcription.TranscribeResult {
+            try std.testing.expect(self.hinted);
+            self.hinted = false;
+            // The window named during the last call is this one.
+            if (self.expected) |expected| {
+                try std.testing.expectEqual(expected.ptr, window.ptr);
+                try std.testing.expectEqual(expected.len, window.len);
+                self.matched += 1;
+            }
+            self.expected = self.pending;
+            if (self.pending != null) self.hints += 1;
+            return self.inner.transcribePcmConditioned(window, sample_rate, prefix);
+        }
+    };
+    var ahead = Ahead{ .inner = .{ .allocator = allocator } };
+    var result = try transcribeLong(allocator, &ahead, samples, rate, .{ .max_window_s = 20, .skip_silent_windows = true });
+    defer result.deinit();
+    // Every call but the last named its successor, silent windows left out.
+    try std.testing.expect(ahead.inner.calls >= 2);
+    try std.testing.expectEqual(ahead.inner.calls - 1, ahead.hints);
+    try std.testing.expectEqual(ahead.hints, ahead.matched);
+    try std.testing.expect(ahead.expected == null);
 }
 
 test "long transcription conditions each window on the prompt and the previous window" {

@@ -222,9 +222,9 @@ pub const LogMelPlan = struct {
         return @max(1, @min(@min(limit, 16), count / frames_per_worker));
     }
 
-    /// The frames of a range on several threads. False when the threads
-    /// could not start; the caller then computes the range serially.
-    fn rangeParallel(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize, out: []f32, n: usize) !bool {
+    /// The frames of a range in `n` shares, one per thread. A share whose
+    /// thread does not start runs on the calling thread.
+    fn rangeParallel(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize, out: []f32, n: usize) !void {
         const n_fft: usize = self.config.n_fft;
         var shares: [16]Share = undefined;
         var threads: [16]std.Thread = undefined;
@@ -259,7 +259,6 @@ pub const LogMelPlan = struct {
         for (started..n) |t| Share.run(&shares[t]);
         for (threads[1..started]) |thread| thread.join();
         for (shares[0..n]) |share| if (share.failed) return error.InvalidDimensions;
-        return true;
     }
 
     /// First sample a frame reads, including the pre-emphasis predecessor.
@@ -294,10 +293,9 @@ pub const LogMelPlan = struct {
         const n = workers(count);
         if (n > 1) {
             if (control) |active| try active.check();
-            if (try self.rangeParallel(allocator, pcm, pcm_start, total, first, count, out, n)) {
-                if (control) |active| try active.check();
-                return out;
-            }
+            try self.rangeParallel(allocator, pcm, pcm_start, total, first, count, out, n);
+            if (control) |active| try active.check();
+            return out;
         }
         for (0..count) |i| {
             if (i % 32 == 0) if (control) |active| try active.check();
@@ -404,7 +402,7 @@ test "log-mel rows split across threads equal the serial rows" {
     for ([_]usize{ 2, 3, 7 }) |n| {
         const split = try a.alloc(f32, count * 32);
         defer a.free(split);
-        try std.testing.expect(try plan.rangeParallel(a, samples, 0, samples.len, 0, count, split, n));
+        try plan.rangeParallel(a, samples, 0, samples.len, 0, count, split, n);
         try std.testing.expectEqualSlices(f32, serial, split);
     }
     // The default path splits a range this long.

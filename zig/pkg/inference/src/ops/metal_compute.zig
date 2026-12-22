@@ -20085,6 +20085,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .probabilities = probabilities, .log_mass = if (output.log_mass) |value| try self.takeTensor(value) else null };
     }
 
+    fn relativeScoreProbabilitiesF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, geometry: ops.RelativeScoreRows, scale: f32) anyerror!?CT {
+        const result = (try relativeScoreSoftmaxF32Op(ctx, content_ct, relative_ct, geometry, scale, false)) orelse return null;
+        if (result.log_mass) |mass| freeOp(ctx, mass);
+        return result.probabilities;
+    }
+
     fn mergeRelativeAttentionF32Op(ctx: *anyopaque, previous: ops.RelativeAttentionState, next: ops.RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?ops.RelativeAttentionState {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const values = [4]CT{ previous.context, next.context, previous.log_mass, next.log_mass };
@@ -41987,6 +41993,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.maskedMeanNormalizedRows = maskedMeanNormalizedRowsOp;
         vt.regions.vision.splitRotaryQkv = splitRotaryQkvOp;
         vt.relativeScoreSoftmaxF32 = relativeScoreSoftmaxF32Op;
+        vt.relativeScoreProbabilitiesF32 = relativeScoreProbabilitiesF32Op;
         vt.mergeRelativeAttentionF32 = mergeRelativeAttentionF32Op;
         vt.unmaskedAttentionTensorCore = scaledDotProductAttentionQwen3VlVisionOp;
         vt.regions.vision.setWorkspace = setVisionWorkspaceOp;

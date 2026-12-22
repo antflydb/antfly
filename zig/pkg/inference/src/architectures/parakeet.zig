@@ -45,6 +45,17 @@ pub const TranscribeOptions = struct {
     /// (`tdtGreedyDevice`); null chooses it for backends that prefer
     /// resident inputs (Metal, CUDA).
     tdt_device: ?bool = null,
+    /// The audio this caller transcribes next, if it knows: its encoder
+    /// forward runs while this audio decodes on the host
+    /// (`native_parakeet.Model.transcribePcmWithOptions`). Only the encoder
+    /// reads it, and only during this call.
+    next: ?[]const f32 = null,
+    /// Names the caller across calls so a prepared encoder forward is handed
+    /// only to the caller that asked for it. Zero prepares nothing.
+    ahead_owner: u64 = 0,
+    /// Whether a chunk's host decode overlaps the next chunk's encoder
+    /// forward; null takes `ANTFLY_PARAKEET_ENCODE_AHEAD`, else true.
+    encode_ahead: ?bool = null,
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
         if (self.max_tokens) |limit| if (count >= limit) return error.InferenceOutputTokensExceeded;
@@ -423,7 +434,7 @@ fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: Feature
             defer cb.free(conv);
             height = convOut(height, kernel, stride, padding);
             width = convOut(width, kernel, stride, padding);
-            break :blk try cb.relu(conv);
+            break :blk try reluImage(cb, conv, channels, height, width);
         };
         defer cb.free(hidden);
         for (1..config.subsamplingLayers()) |stage| {
@@ -440,9 +451,13 @@ fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: Feature
             defer cb.free(pw_w);
             const pw_b = try w.get("encoder.subsampling.layers.{d}.bias", .{dw_index + 1});
             defer cb.free(pw_b);
-            const pointwise = try cb.conv2d(depthwise, pw_w, pw_b, 1, channels, channels, height, width, 1, 1, 1, 1, 0, 0, 1);
-            defer cb.free(pointwise);
-            const next = try cb.relu(pointwise);
+            const next = if (cb.traits().pointwise_conv_as_linear and pointwiseLinear())
+                try pointwiseRelu(cb, depthwise, pw_w, pw_b, channels, height, width)
+            else direct: {
+                const pointwise = try cb.conv2d(depthwise, pw_w, pw_b, 1, channels, channels, height, width, 1, 1, 1, 1, 0, 0, 1);
+                defer cb.free(pointwise);
+                break :direct try reluImage(cb, pointwise, channels, height, width);
+            };
             cb.free(hidden);
             hidden = next;
         }
@@ -462,6 +477,48 @@ fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: Feature
     errdefer cb.free(x);
     try clock.lap("subsampling_ns");
     return .{ .hidden = x, .frames = height };
+}
+
+/// ReLU of `[1, channels, height, width]` through a two-dimensional view.
+/// A backend whose device activation takes rows would otherwise read the
+/// image back and run it on the host. `ANTFLY_PARAKEET_FLAT_RELU=0` applies
+/// it to the image as is.
+fn reluImage(cb: *const ComputeBackend, image: CT, channels: usize, height: usize, width: usize) !CT {
+    if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_FLAT_RELU", true)) return cb.relu(image);
+    const flat = try cb.primReshape(image, &shapeI64(.{ channels, height * width }));
+    defer cb.free(flat);
+    const active = try cb.relu(flat);
+    defer cb.free(active);
+    return cb.primReshape(active, &shapeI64(.{ 1, channels, height, width }));
+}
+
+/// `ANTFLY_PARAKEET_POINTWISE_LINEAR=0` keeps the subsampling 1x1
+/// convolutions on `conv2d`.
+fn pointwiseLinear() bool {
+    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_POINTWISE_LINEAR", true);
+}
+
+/// A 1x1 convolution and ReLU over `[1, channels, height, width]` as one
+/// linear over channel-last rows `[height * width, channels]`: the same
+/// products as `conv2d`, summed in the linear's order.
+fn pointwiseRelu(cb: *const ComputeBackend, input: CT, weight: CT, bias: CT, channels: usize, height: usize, width: usize) !CT {
+    const pixels = height * width;
+    const planes = try cb.primReshape(input, &shapeI64(.{ channels, pixels }));
+    defer cb.free(planes);
+    const rows = try cb.primTranspose(planes, &.{ 1, 0 }, &shapeI64(.{ channels, pixels }));
+    defer cb.free(rows);
+    // A lazy weight handle cannot be reshaped in place.
+    const resident = try cb.ensureDeviceResident(weight);
+    defer if (resident) |value| cb.free(value);
+    const matrix = try cb.primReshape(resident orelse weight, &shapeI64(.{ channels, channels }));
+    defer cb.free(matrix);
+    const projected = try cb.linear(rows, matrix, bias, pixels, channels, channels);
+    defer cb.free(projected);
+    const active = try cb.relu(projected);
+    defer cb.free(active);
+    const back = try cb.primTranspose(active, &.{ 1, 0 }, &shapeI64(.{ pixels, channels }));
+    defer cb.free(back);
+    return cb.primReshape(back, &shapeI64(.{ 1, channels, height, width }));
 }
 
 fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, t: usize, clock: *Clock, unprofiled: bool, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {

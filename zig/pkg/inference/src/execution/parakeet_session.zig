@@ -78,6 +78,13 @@ pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *con
     return .{ .ptr = self, .vtable = &vtable };
 }
 
+var ahead_owners: std.atomic.Value(u64) = .init(0);
+
+/// An id for one caller's run of windows (`TranscribeOptions.ahead_owner`).
+pub fn aheadOwner() u64 {
+    return ahead_owners.fetchAdd(1, .monotonic) +% 1;
+}
+
 pub fn sampleRate(session: Session) ?u32 {
     if (session.vtable != &vtable) return null;
     return owner(session.ptr).model.config.sampling_rate;
@@ -137,11 +144,19 @@ fn runGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").Shape
 }
 
 fn inputSamples(config: parakeet.Config, inputs: @import("../backends/session.zig").ShapeInputs) !usize {
-    if (inputs.len() != 2) return error.InvalidInputShape;
+    if (inputs.len() != 2 and inputs.len() != 4) return error.InvalidInputShape;
     const pcm = inputs.get(0);
     const limit = inputs.get(1);
     if (pcm.dtype != .f32 or pcm.shape.len != 2 or pcm.shape[0] != 1 or limit.dtype != .i64 or !std.mem.eql(i64, limit.shape, &.{1}))
         return error.InvalidInputShape;
+    if (inputs.len() == 4) {
+        // The window the caller transcribes next and the caller's id
+        // (`TranscribeOptions.next`, `ahead_owner`).
+        const next = inputs.get(2);
+        const ahead_owner = inputs.get(3);
+        if (next.dtype != .f32 or next.shape.len != 2 or next.shape[0] != 1 or ahead_owner.dtype != .i64 or !std.mem.eql(i64, ahead_owner.shape, &.{1}))
+            return error.InvalidInputShape;
+    }
     const samples = std.math.cast(usize, pcm.shape[1]) orelse return error.AudioTooLarge;
     if (samples > window_seconds * @as(usize, config.sampling_rate)) return error.AudioTooLong;
     return samples;
@@ -224,9 +239,18 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
     const limit = &inputs[1];
     if (limit.data.len != @sizeOf(i64) or !std.mem.isAligned(@intFromPtr(limit.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
     const max_tokens = if (limit.asInt64()[0] == -1) null else std.math.cast(usize, limit.asInt64()[0]) orelse return error.InvalidInputShape;
+    var next: ?[]const f32 = null;
+    var ahead_owner: u64 = 0;
+    if (inputs.len == 4) {
+        const id = &inputs[3];
+        if (id.data.len != @sizeOf(i64) or !std.mem.isAligned(@intFromPtr(id.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
+        // An empty next window names no audio.
+        if (inputs[2].data.len != 0) next = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
+        ahead_owner = @bitCast(id.asInt64()[0]);
+    }
     try control.lockWithPoll(&self.gate, 250 * std.time.ns_per_us);
     defer self.gate.unlock();
-    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens });
+    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .ahead_owner = ahead_owner });
     errdefer result.deinit(a);
     try control.check();
 

@@ -892,13 +892,39 @@ with the same transcript.
 |---|---|---|
 | TransNet V2 (`native_transnetv2.zig`) | one per window length; weights adopted from the backend | `ANTFLY_INFERENCE_PLAN`, `ModelOptions.plan` |
 | Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`, `web/diarization_api.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
-| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
+| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND`, `ANTFLY_PARAKEET_ENCODE_AHEAD` |
 
 The device front end exists only when plans are on. It then defaults on for
 Metal, CUDA and WebGPU and off for the native CPU backend, where the host
 front end is faster. If the device front end fails, the forward falls back
 to host features with a warning. Parakeet plans are off when section
 profiling is on.
+
+On Metal a guided Parakeet encoder forward is one segment. Three things
+ended it before, each with a switch that restores the old calls:
+
+- The relative-position scores returned a struct with an optional mass
+  tensor, which a plan cannot defer. `relativeScoreProbabilitiesF32` returns
+  the probabilities alone (`ANTFLY_RELATIVE_SCORE_PROBABILITIES=0`).
+- `relu` on the subsampling stage's four-dimensional images read them back
+  to the host. The stage applies it to a `[channels, height * width]` view
+  (`ANTFLY_PARAKEET_FLAT_RELU=0`).
+- The two 1x1 convolutions ran in the general convolution kernel, one
+  thread per output. Where the backend trait `pointwise_conv_as_linear` is
+  set they are a linear over `[height * width, channels]` rows
+  (`ANTFLY_PARAKEET_POINTWISE_LINEAR=0`).
+
+Decoding runs on a host backend, so a chunk's decode overlaps the next
+chunk's encoder forward: `transcribePcmWithOptions` starts the decode on a
+second thread and encodes the following chunk meanwhile. Across calls the
+caller names the next window (`TranscribeOptions.next`, set from
+`long_transcription`'s `expectNext` through the session's optional
+`next_pcm` and `ahead_owner` inputs); the forward waits on the model for
+the call that carries the same owner and the same samples. A second caller
+does not replace a waiting forward younger than two seconds, so interleaved
+requests fall back to encoding in turn instead of discarding each other's
+work. Tokens are unchanged: the same forward and the same decode run, in a
+different order. `ANTFLY_PARAKEET_ENCODE_AHEAD=0` runs them in turn.
 
 The server's diarization session (`execution/nemotron3_diarization_session.zig`)
 calls the model's `embed` and `stepLogits`, so served diarization takes the

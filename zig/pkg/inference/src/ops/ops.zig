@@ -167,11 +167,18 @@ pub const BackendTraits = struct {
     /// multiple instead of once per page, and a step's recording
     /// (`frames_are_recordings`) stays valid in between. 0 reserves nothing.
     planned_step_reserve_tokens: usize = 0,
+    /// Unmasked F32 attention over more than 256 rows has a query-tile
+    /// schedule (`scaledDotProductAttentionEmbeddingGemma2Vision`) faster
+    /// than the dense one's row per threadgroup.
+    tiled_unmasked_attention: bool = false,
+    /// A 1x1 convolution is faster as a linear over channel-last rows than
+    /// through `conv2d`.
+    pointwise_conv_as_linear: bool = false,
 
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true },
-            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true },
+            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true },
             .cuda => .{ .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
@@ -3536,6 +3543,9 @@ pub const ComputeBackend = struct {
     pub const VTable = struct {
         mergeRelativeAttentionF32: ?*const fn (ctx: *anyopaque, previous: RelativeAttentionState, next: RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?RelativeAttentionState = null,
         relativeScoreSoftmaxF32: ?*const fn (ctx: *anyopaque, content: CT, relative: CT, rows: RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?RelativeScoreSoftmax = null,
+        /// `relativeScoreSoftmaxF32` without the mass: one tensor, so a plan
+        /// can defer it instead of ending its segment.
+        relativeScoreProbabilitiesF32: ?*const fn (ctx: *anyopaque, content: CT, relative: CT, rows: RelativeScoreRows, scale: f32) anyerror!?CT = null,
         /// Semantic residual publication; omitted by native providers to retain
         /// their existing tuned add/scale operations.
         residual: ?*const fn (ctx: *anyopaque, request: ResidualOperation) anyerror!CT = null,
@@ -6398,8 +6408,13 @@ pub const ComputeBackend = struct {
     /// Softmax of two scaled F32 dot products. Relative column j of query i
     /// is read at queries-1-i+j from the unshifted head-major position plane.
     pub fn relativeScoreSoftmax(self: *const ComputeBackend, content: CT, relative: CT, queries: usize, keys: usize, heads: usize, scale: f32, publish_mass: bool) !?RelativeScoreSoftmax {
-        const launch = self.vtable.relativeScoreSoftmaxF32 orelse return null;
         const rows = RelativeScoreRows.init(queries, keys, heads) orelse return null;
+        // `ANTFLY_RELATIVE_SCORE_PROBABILITIES=0` keeps to the entry that
+        // returns the mass too, which ends a plan's segment at each call.
+        if (!publish_mass and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_RELATIVE_SCORE_PROBABILITIES", true)) if (self.vtable.relativeScoreProbabilitiesF32) |probabilities| {
+            return .{ .probabilities = try probabilities(self.ptr, content, relative, rows, scale) orelse return null };
+        };
+        const launch = self.vtable.relativeScoreSoftmaxF32 orelse return null;
         return launch(self.ptr, content, relative, rows, scale, publish_mass);
     }
 

@@ -365,7 +365,7 @@ fn tileAttention() bool {
 /// only (1.5e-6 at most on three minutes of speech). Other backends keep
 /// the attention they were qualified with.
 fn unmaskedAttention(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, heads: usize, head_dim: usize) !CT {
-    if (rows > 256 and cb.kind() == .metal and tileAttention())
+    if (rows > 256 and cb.traits().tiled_unmasked_attention and tileAttention())
         return cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, 1, rows, heads, head_dim);
     return cb.scaledDotProductAttention(q, k, v, &.{}, null, 1, rows, heads, head_dim);
 }

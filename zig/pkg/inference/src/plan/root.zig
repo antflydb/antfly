@@ -172,6 +172,7 @@ pub const Session = struct {
                     Forward.discard(context, result);
                     break :blk err;
                 };
+                if (stats_requested()) logStats(plan);
                 return result;
             };
             plan.abandon();

@@ -26816,6 +26816,14 @@ pub const Node = struct {
             };
         }
 
+        /// The window after the one transcribed next (`long_transcription`).
+        pub fn expectNext(self: *TranscriberPipeline, samples: ?[]const f32) void {
+            switch (self.*) {
+                .whisper => {},
+                .parakeet => |*pipeline| pipeline.expectNext(samples),
+            }
+        }
+
         pub fn transcribePcmConditionedObserved(self: *TranscriberPipeline, samples: []const f32, rate: u32, prefix: []const i32, observation: *transcription_mod.WindowDecodeObservation) !transcription_mod.TranscribeResult {
             return switch (self.*) {
                 .whisper => |*pipeline| pipeline.transcribePcmConditionedObserved(samples, rate, prefix, observation),
