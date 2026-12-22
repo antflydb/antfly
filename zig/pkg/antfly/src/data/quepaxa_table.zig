@@ -3914,6 +3914,25 @@ const QueuedRows = struct {
         return req.deletes[0];
     }
 
+    // Storage resolves each transform against the previous postimage in
+    // array order. Keep the full operations (including writer-specific
+    // increments and labels), never combine deltas or reorder by field.
+    fn chainableCounter(self: QueuedRows) bool {
+        if (self.req.transforms.len != 1 or self.control != null or self.proposal_receipt != null or self.index_root_generation != null) return false;
+        const transform = self.req.transforms[0];
+        if (transform.upsert) return false;
+        var increments = false;
+        for (transform.operations) |op| {
+            if (op.value_json == null or op.path.len == 0 or op.path[0] == '_' or std.mem.indexOfAny(u8, op.path, ".[]") != null) return false;
+            switch (op.op) {
+                .inc => increments = true,
+                .set => {},
+                else => return false,
+            }
+        }
+        return increments;
+    }
+
     fn matches(self: QueuedRows, other: QueuedRows) bool {
         const a = self.fence;
         const b = other.fence;
@@ -3945,8 +3964,14 @@ const RowBatch = struct {
     fn tryAppend(self: *RowBatch, candidate: *WriteQueue.Waiter) bool {
         const key = candidate.work.singleKey() orelse return false;
         if (!self.first.matches(candidate.work)) return false;
-        for (self.keys[0 .. self.count + 1]) |existing| {
-            if (std.mem.eql(u8, key, existing)) return false;
+        for (self.keys[0 .. self.count + 1], 0..) |existing, i| {
+            if (!std.mem.eql(u8, key, existing)) continue;
+            // All later occurrences already passed this check against the
+            // first. Writes and deletes occupy separate arrays and would
+            // otherwise silently reorder requests for the same document.
+            const prior = if (i == 0) self.first else self.followers[i - 1].work;
+            if (!prior.chainableCounter() or !candidate.work.chainableCounter()) return false;
+            break;
         }
         self.keys[self.count + 1] = key;
         self.followers[self.count] = candidate;
@@ -3995,6 +4020,56 @@ const RowBatch = struct {
         return false;
     }
 };
+
+test "QuePaxa coalesces ordered counter transforms without crossing a same-key barrier" {
+    const io = std.testing.io;
+    const first: QueuedRows = .{
+        .required_protocol = row_protocol,
+        .req = .{ .transforms = &.{.{ .key = "hot", .operations = &.{
+            .{ .op = .inc, .path = "count", .value_json = "1" },
+            .{ .op = .set, .path = "writer", .value_json = "1" },
+        } }}, .sync_level = .write },
+        .fence = .{ .metadata_group_id = 1, .catalog_revision = 2, .table_id = 3, .topology_epoch = 4, .route = .{
+            .group_id = 5,
+            .range_id = 6,
+            .identity_namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 6 },
+        } },
+        .deadline = 100,
+        .quorum = .{ .io = io, .clock = catalog.RoutingBudget.initIo(100, io), .cancellation = .none },
+    };
+    var next: WriteQueue.Waiter = .{ .work = first };
+    next.work.req.transforms = &.{.{ .key = "hot", .operations = &.{
+        .{ .op = .inc, .path = "count", .value_json = "2" },
+        .{ .op = .set, .path = "writer", .value_json = "2" },
+    } }};
+    var batch = RowBatch.init(first);
+    try std.testing.expect(batch.tryAppend(&next));
+    var third: WriteQueue.Waiter = .{ .work = first };
+    try std.testing.expect(batch.tryAppend(&third));
+    const ordered = batch.combined().req.transforms;
+    try std.testing.expectEqual(@as(usize, 3), ordered.len);
+    for (ordered, [_][]const u8{ "1", "2", "1" }) |transform, expected| {
+        try std.testing.expectEqualStrings("hot", transform.key);
+        try std.testing.expectEqualStrings(expected, transform.operations[0].value_json.?);
+        try std.testing.expectEqualStrings(expected, transform.operations[1].value_json.?);
+    }
+    var blocked: WriteQueue.Waiter = .{ .work = first };
+    blocked.work.req.transforms = &.{};
+    blocked.work.req.deletes = &.{"hot"};
+    try std.testing.expect(!batch.tryAppend(&blocked));
+    blocked.work.req = .{ .writes = &.{.{ .key = "hot", .value = "{}" }}, .sync_level = .write };
+    try std.testing.expect(!batch.tryAppend(&blocked));
+    var reversed = RowBatch.init(blocked.work);
+    try std.testing.expect(!reversed.tryAppend(&next));
+    blocked.work.req = first.req;
+    blocked.work.req.transforms = &.{.{ .key = "hot", .operations = ordered[0].operations, .upsert = true }};
+    try std.testing.expect(!batch.tryAppend(&blocked));
+    blocked.work.req.transforms = &.{.{ .key = "hot", .operations = &.{.{ .op = .inc, .path = "_edges.x", .value_json = "1" }} }};
+    try std.testing.expect(!batch.tryAppend(&blocked));
+    blocked.work.req = first.req;
+    blocked.work.fence.catalog_revision += 1;
+    try std.testing.expect(!batch.tryAppend(&blocked));
+}
 
 test "QuePaxa coalesces passive cancellation and preserves the earliest deadline" {
     const io = std.testing.io;

@@ -1258,10 +1258,25 @@ test "QuePaxa routed rows survive a linked owner restart" {
         defer private_read.deinit(a);
         try std.testing.expectEqual(@as(u16, 404), private_read.status);
         if (pass == 0) {
-            var inserted = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"abc\":{\"count\":8}},\"sync_level\":\"full_index\"}" });
+            var inserted = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"abc\":{\"count\":5}},\"sync_level\":\"full_index\"}" });
             defer inserted.deinit(a);
             if (inserted.status != 201) std.debug.print("QuePaxa HTTP batch returned {d}: {s}\n", .{ inserted.status, inserted.body });
             try std.testing.expectEqual(@as(u16, 201), inserted.status);
+            // The queue sends repeated counter transforms in one ordered
+            // command. The second must see the first postimage, including
+            // after reopening the owner and replaying the identified +1.
+            const prior = log.committed;
+            var chained = try execute(a, &api, .{
+                .method = .POST,
+                .uri = "/tables/docs/batch",
+                .content_type = "application/json",
+                .body =
+                \\{"transforms":[{"key":"abc","operations":[{"op":"$inc","path":"count","value":1}]},{"key":"abc","operations":[{"op":"$inc","path":"count","value":2}]}],"sync_level":"write"}
+                ,
+            });
+            defer chained.deinit(a);
+            try std.testing.expectEqual(@as(u16, 201), chained.status);
+            try std.testing.expectEqual(prior + 1, log.committed);
         }
         {
             const increment = "{\"transforms\":[{\"key\":\"abc\",\"operations\":[{\"op\":\"$inc\",\"path\":\"count\",\"value\":1}]}],\"sync_level\":\"write\"}";
@@ -1312,7 +1327,9 @@ test "QuePaxa routed rows survive a linked owner restart" {
         try std.testing.expectEqual(observed_before, fixture.observed_calls.load(.monotonic));
         try std.testing.expectEqual(authoritative_before + 1, fixture.authoritative_calls.load(.monotonic));
         try std.testing.expectError(error.UnknownGroup, mount.readSafetyBarrier().waitReadSafe(cfg.group + 1, "misrouted"));
-        try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 6), try sink.appliedIndex(cfg.group));
+        // Activation, insert, chained transforms and the identified increment.
+        // The second pass also recovers three later decisions.
+        try std.testing.expectEqual(@as(u64, if (pass == 0) 4 else 7), try sink.appliedIndex(cfg.group));
         fixture.catalog_leader_lost.store(true, .release);
         // A raw NotLeader from this barrier would let a lease read serve the local row.
         try std.testing.expectError(error.CatalogRoutingUnavailable, bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "abc", .{}, .leader_lease));
