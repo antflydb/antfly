@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1128 at `5c32784971` returned 2,310 correct reads over 600 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1126–1128 passed internal and public deadline gates. Run 1111 still has one unattributed 503. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1128 retired 624 decisions. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1165 at `e07105fe58` returned 15,171 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1165 passed internal and public deadline gates. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1165 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
@@ -74,6 +74,41 @@ Main split acceptance requires a preserved document namespace, independent
 child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
+
+### December 22 independent-window qualification
+
+- [x] Main `e07105fe58`, run 1164, `scripts/ci/zig-statement-ladder.sh recovery`.
+  All 115 components and all ten local workloads passed. No component
+  skipped or reported a leak. The Python harness also passed 22 unit tests.
+  Small took 20.37 s (263 reads, 65 forced scans, 9 retired decisions).
+  Medium took 47.20 s (208 reads, 33 forced scans, 35 retired decisions).
+  Both reported zero internal waits or statement errors and no pending
+  decisions. The medium workload sustained 7.50 reads/s, p99 1,301 ms
+  for reads and 1,053 ms for batches. Two commits overlapped a forced scan.
+- [x] The isolated commit and projection pauses passed in 18.11 and
+  23.23 s. Continuous and paced empty-table probes passed in 5.47 and
+  5.78 s, including one rejected stale topology followed by a fresh cut.
+  Restart passed in 17.95 s. Crash after prepare, commit and seal passed
+  without resubmission in 335.66, 29.74 and 30.50 s respectively. During
+  the real expiry interval 61 prepared reads preceded abort and retirement.
+  These runs do not establish the cause of run 1162's activation timeout.
+- [x] Run 1165 passed the release workload on the same executable, SHA-256
+  `ca6d0bc56f5bd56d46329e09f20b3a35a257ec95d94992721deef7120458d687`.
+  Over 1,200 replacements across 16 shards and 120,000 rows, four
+  readers completed 15,171 exact histogram checks in 2,088.397 s
+  (7.26/s). The 14,577 materialized reads had p99 1,324 ms and the
+  594 forced scans had p99 5,020 ms. Up to seven commits completed
+  during a scan. All 1,224 decisions retired with zero pending, no
+  internal waits or statement failures. Co-sampled RSS and allocated
+  disk peaked at 1,806,032 and 689,912 KiB. Eleven metadata WAL drops
+  occurred. After 60 s idle and a resumed query, combined RSS and disk
+  were 593,264 and 589,260 KiB.
+- [ ] Repeat on an idle host. Overall read p99 was 3,793 ms, batch
+  p99 was 7,019 ms and a single batch took 10,083 ms. At batch 730
+  the one-minute load was 23.43 on 14 CPUs. A nearby sample showed
+  six concurrent external Zig processes and 7,567 MiB of swap in use.
+  This is a pressure result. It cannot isolate the impact of parallel
+  acquisition. Keep automatic activation disabled pending the remaining gates.
 
 ### December 21 recovery and restore gates
 
