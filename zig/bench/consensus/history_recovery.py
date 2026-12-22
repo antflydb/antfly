@@ -207,7 +207,18 @@ def check_transfer_manifest(inventory, script, archive, report, target):
 
 
 def audit_history_transfer(
-    cli, path, ring, pin, ready, credentials, *, owner, envelope, voter
+    cli,
+    path,
+    ring,
+    pin,
+    ready,
+    credentials,
+    *,
+    root,
+    incarnation,
+    application,
+    envelope,
+    voter,
 ):
     """The envelope still opens if the snapshot or peer key is wrong."""
     script = (
@@ -215,17 +226,18 @@ def audit_history_transfer(
     )
     history = history_inventory(path, pin, ready, voter, 3)
     assert "snapshot_index" in history
-    entry = dict(
-        ref="retired",
-        format="directory_key",
-        owner=owner,
-        path=str((path / "wal/directory.key").resolve(strict=True)),
-        sha256=envelope["sha256"],
-        quepaxa_history=history,
+    from recovery.quepaxa_history import collect_archive
+
+    candidate = collect_archive(
+        root, voter, incarnation.encode().hex(), application, history, ref="retired"
     )
+    (entry,) = candidate["copies"]
+    assert entry["owner"] == envelope["key_dependency"]["member"]
+    assert entry["sha256"] == envelope["sha256"]
+    assert Path(entry["path"]) == (path / "wal/directory.key").resolve(strict=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
         inventory = Path(scratch) / "inventory.json"
-        inventory.write_text(json.dumps(dict(version=1, copies=[entry])))
+        inventory.write_text(json.dumps(candidate))
 
         def check(env, expected, key=envelope["wrapping_key_id"]):
             run = subprocess.run(

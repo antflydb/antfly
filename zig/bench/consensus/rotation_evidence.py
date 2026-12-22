@@ -92,6 +92,7 @@ def audit_rotation(
     credentials,
     evidence_name="rotation-evidence",
     replica_roots=None,
+    collected=None,
 ):
     """Pin original keys and all physical copies before restarting any voter."""
     directory = root / evidence_name
@@ -146,6 +147,19 @@ def audit_rotation(
     for path, owner, ring in retained:
         retained_keys[include(path, owner, ring)] = key_id(ring)
 
+    if collected is not None:
+        # Preserve drill-specific profile and roster names while feeding the
+        # collector's physical identities and pins to native replay.
+        observed = {row["path"]: row for row in collected}
+        assert len(observed) == len(collected) == len(copies)
+        for index, expected in enumerate(copies):
+            row = observed.pop(expected["path"])
+            bound = dict(
+                row, ref=expected["ref"], recovery_profile=expected["recovery_profile"]
+            )
+            assert bound == expected, expected["path"]
+            copies[index] = bound
+        assert not observed
     inventory = directory / "inventory.json"
     inventory.write_text(json.dumps(dict(version=1, copies=copies)))
     rings = directory / "profiles.json"

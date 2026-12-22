@@ -40,6 +40,13 @@ class Shard:
         ):
             raise ValueError("invalid QuePaxa group, application or epoch")
 
+    def wal_owner(self, node, incarnation_hex):
+        _validate_voter(node, incarnation_hex)
+        return (
+            f"quepaxa-wal/{incarnation_hex}/{self.application}/"
+            f"{self.group}/{self.epoch}/{node}"
+        )
+
     def history_owner(self, node, incarnation_hex):
         _validate_voter(node, incarnation_hex)
         return (
@@ -104,7 +111,7 @@ def data_directories(node, incarnation_hex, root, shards):
         prefix = f"group-{group}"
         suffix = "" if shard.epoch == 1 else f"-quepaxa-epoch-{shard.epoch}"
         wal = f"{prefix}/node-{node}{suffix}/wal"
-        owner = f"quepaxa-wal/{incarnation_hex}/{shard.application}/{group}/{shard.epoch}/{node}"
+        owner = shard.wal_owner(node, incarnation_hex)
         primary = hashlib.sha256(
             b"antfly/embedded/directory-table-owner/v1\0"
             + f"antfly/quepaxa/table-root/v1/{root}".encode()

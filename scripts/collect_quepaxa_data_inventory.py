@@ -80,17 +80,29 @@ def collect(
         if root not in disks:
             raise ValueError("history references an undeclared disk")
         archives.setdefault(root, []).append((application, profile, pin))
+    retained_roots = {Path(entry[1]).absolute() for entry in retained}
     root_nodes = {}
 
     def targets(node, scope, root, root_id, wal, data, primary):
         if root_nodes.setdefault(root_id, node) != node:
             raise ValueError("same data root claimed by multiple voters")
         profiles = {"wal": wal, "data": data, "primary": primary}
+        history = list(history_targets(node, scope, archives.get(root, ())))
+        # A drained voter replaces its original WAL with a sealed archive.
+        # An outage leaves that WAL intact. Require exact owner agreement
+        # and account for every envelope in either case.
+        sealed = {target.predecessor_owner for _, target, _ in history}
         for target in data_directories(
             node, scope, root_id, shards or placements[root]
         ):
+            if target.role == "wal" and target.owner in sealed:
+                if root not in retained_roots:
+                    raise ValueError(
+                        "active QuePaxa WAL cannot be a sealed predecessor"
+                    )
+                continue
             yield target.path, target, profiles[target.role]
-        yield from history_targets(node, scope, archives.get(root, ()))
+        yield from history
 
     return collect_replicas(
         incarnation,

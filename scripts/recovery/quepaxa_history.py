@@ -15,12 +15,17 @@
 
 """Pin sealed predecessor WALs to independently approved QuePaxa ready cuts."""
 
+import json
 from pathlib import Path
 from typing import NamedTuple
 
 from recovery.evidence import pin_inventory_file
 from recovery.quepaxa import Shard
-from verify_retained_backup_keys import require_history_pin
+from verify_retained_backup_keys import (
+    directory_envelope_members,
+    inventory,
+    require_history_pin,
+)
 
 
 class HistoryDirectory(NamedTuple):
@@ -28,6 +33,7 @@ class HistoryDirectory(NamedTuple):
     path: str
     owner: str
     quepaxa_history: dict
+    predecessor_owner: str
 
 
 def history_targets(node, scope, histories):
@@ -50,7 +56,11 @@ def history_targets(node, scope, histories):
         require_history_pin(
             {"path": f"{path}/directory.key", "owner": owner, "quepaxa_history": pin}
         )
-        yield path, HistoryDirectory("history", path, owner, pin), profile
+        yield (
+            path,
+            HistoryDirectory("history", path, owner, pin, shard.wal_owner(node, scope)),
+            profile,
+        )
 
 
 def history_fields(root, target, generations, cache):
@@ -67,3 +77,34 @@ def history_fields(root, target, generations, cache):
     if digest != target.quepaxa_history["manifest_sha256"]:
         raise ValueError("QuePaxa history manifest differs from the approved pin")
     return {"quepaxa_history": target.quepaxa_history}
+
+
+def collect_archive(root, node, scope, application, pin, *, ref):
+    """Inventory a single sealed archive for replay with an explicit keyring.
+
+    Only the archive subtree is covered. A voter retirement still requires
+    the entire stopped disk inventory, including its other generations.
+    """
+    ((_, target, _),) = history_targets(node, scope, [(application, "archive", pin)])
+    root = Path(root).absolute()
+    archive = (root / target.path).parent
+    snapshot = directory_envelope_members(archive, track_payloads=True)
+    envelopes, required, generations, snapshots = snapshot
+    envelope = archive / "wal/directory.key"
+    if envelopes != {envelope} or not required <= envelopes or snapshots:
+        raise ValueError("expected a single sealed QuePaxa archive WAL")
+    cache = {}
+    _, digest = pin_inventory_file(envelope, generations[envelope], cache)
+    row = dict(
+        ref=ref,
+        format="directory_key",
+        path=str(envelope),
+        owner=target.owner,
+        sha256=digest,
+        **history_fields(root, target, generations, cache),
+    )
+    manifest = {"version": 1, "copies": [row]}
+    inventory(json.dumps(manifest))
+    if directory_envelope_members(archive, track_payloads=True) != snapshot:
+        raise ValueError("QuePaxa archive changed during collection")
+    return manifest

@@ -3827,6 +3827,8 @@ def assert_initial_placement(
         predecessor_envelopes,
         archived,
         recover,
+        *,
+        split_child=None,
     ):
         """Audit both sides of retained rotation against the same stopped roots."""
         from rotation_evidence import audit_rotation
@@ -3878,6 +3880,45 @@ def assert_initial_placement(
             )
             retained.append((path, owner, previous[retired][kind]))
             replacement[path] = retired_rings[kind]
+
+        def collect_stopped():
+            from collect_quepaxa_data_inventory import collect
+
+            disks = {}
+            placements = []
+            for voter in previous:
+                root = (cluster.root / f"data-{voter}" / "data" / "replicas").resolve(
+                    strict=True
+                )
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                disks[voter] = (
+                    str(voter),
+                    root,
+                    identity[12:28].hex(),
+                    "WAL",
+                    "DATA",
+                    "PRIMARY",
+                )
+                placements.append(
+                    (root, Shard(group, application, 1 if voter == retired else 2))
+                )
+                if voter != retired and split_child is not None:
+                    placements.append((root, split_child))
+            result = collect(
+                incarnation,
+                list(live),
+                [],
+                [disks[v] for v in live],
+                [disks[retired]],
+                disk_shards=placements,
+                retired_members=[retired],
+                histories=[
+                    (disks[pin["node"]][1], application, "WAL", pin)
+                    for pin in histories.values()
+                ],
+            )
+            return result["copies"]
+
         audit_args = (
             verify_encrypted_replacement,
             cluster.root,
@@ -3888,7 +3929,11 @@ def assert_initial_placement(
             live,
         )
         reconcile = audit_rotation(
-            *audit_args, retained, histories, credentials=cluster.credentials
+            *audit_args,
+            retained,
+            histories,
+            credentials=cluster.credentials,
+            collected=collect_stopped(),
         )
         final = recover()
         historical = {}
@@ -3964,6 +4009,7 @@ def assert_initial_placement(
             *audit_args,
             refreshed,
             histories,
+            collected=collect_stopped(),
             credentials=cluster.credentials,
             evidence_name="retained-rotation-evidence",
         )
@@ -6130,6 +6176,7 @@ def assert_initial_placement(
                     predecessor_envelopes,
                     archived,
                     recover_rotated_split,
+                    split_child=Shard(child, next(iter(child_apps))),
                 )
                 require_encrypted_contents(
                     before,
@@ -6207,9 +6254,9 @@ def assert_initial_placement(
             assert check_history(*donor_args, controls=True) == envelope
             handoff = audit_history_transfer(
                 *donor_args,
-                owner=Shard(group, application, 1).history_owner(
-                    donor, incarnation.encode().hex()
-                ),
+                root=cluster.root / f"data-{donor}" / "data" / "replicas",
+                incarnation=incarnation,
+                application=application,
                 envelope=envelope,
                 voter=donor,
             )
@@ -6429,7 +6476,12 @@ def assert_initial_placement(
                     envelope = verified[archive_wal]
                     assert check_history(*archive_args, controls=True) == envelope
                     evidence = audit_history_transfer(
-                        *archive_args, owner=owner, envelope=envelope, voter=retiring
+                        *archive_args,
+                        root=cluster.root / f"data-{retiring}" / "data" / "replicas",
+                        incarnation=incarnation,
+                        application=application,
+                        envelope=envelope,
+                        voter=retiring,
                     )
                     assert evidence["compacted"]
                     evidence["full_history_handoff"] = handoff

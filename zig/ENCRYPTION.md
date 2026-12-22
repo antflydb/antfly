@@ -10790,18 +10790,34 @@ just the shard primary and change journal can leave the API unable to start
 after withdrawal of the previous primary key. Inventory the session store
 once per physical root, including offline copies.
 
-Local stripped Debug five-voter drills covered an indexed relational outage
-and a document voter drain. Each checked 30 live envelopes across the
-successor roster. Ten historical copies blocked retirement, including
-the retired session directory. After rewrapping retained copies and
-replaying the sealed archives (four for the outage and five for the drain),
-both inventories reported zero remaining dependencies on the previous
-wrapping keys.
+The packaged five-voter drills on encrypted APFS used stripped Debug CLI
+`d6145b7f2d00` for both document and indexed relational tables. Each mode
+covered planned drain and outage. Before and after rewrap the drill
+compared the stopped-disk collector's inventory with the independently
+tracked owners, envelope hashes and pinned history cuts. The native
+verifier replayed five archives for a drain and four for an outage.
+Each run reconciled 30 live envelopes and ten retained copies, including
+the retired session directory. Dependencies on the old wrapping keys
+fell from ten to zero within those six roots. Backups and copies on other
+volumes still need their own recovery evidence.
 
 The document and indexed relational drills also replaced a voter, split
 the successor shard, then restarted a metadata quorum and a data quorum.
 Registration inherited the split's decoder 357 floor. Both ranges recovered
-and accepted reads.
+and accepted reads. With CLI `d6145b7f2d00`, each mode reconciled 30 live
+directories including the split child and eight retained copies. The
+verifier replayed both sealed archives. After rewrap, the four tested
+roots had no remaining dependencies on the old wrapping keys.
+
+The same CLI passed repeated compacted replacement in both modes.
+The [archive collector](../scripts/recovery/quepaxa_history.py) pinned
+the full WAL with its handoff at index 4 and the compacted WAL with a
+snapshot at index 4 and a sealed cut at index 7. Native verification
+identified payload, primary and witness dependencies on the transfer
+key. Incorrect transfer and peer keys failed verification. Cold recovery
+rejected a damaged snapshot and succeeded after the fixture restored
+its bytes. This audit covers each selected archive subtree. It does
+not establish retirement readiness for the whole disk.
 
 The [packaged split drill](bench/consensus/packaged_voter_recovery.py)
 passed in both modes with stripped Debug arm64 packages on Linux
@@ -11485,6 +11501,16 @@ approved `quepaxa_history` JSON object from the retention register. The
 node and ready cut, derives the scoped archive path and owner, and
 checks the pinned SHA-256 of `archive.v1.json`. The retained-key verifier
 must still replay the WAL and verify any required transfer snapshot.
+
+On a drained disk, declare the predecessor assignment with
+`--disk-shard` and its sealed WAL with `--history`. Only on a
+`--retained` disk can the archive take the place of that assignment's
+original WAL. The incarnation, node, application, group and epoch must
+match. If the outage left the WAL in place, supply the assignment without
+a history pin for that WAL. The collector rejects a missing live journal
+and refuses to ignore an extra original WAL alongside its replacement.
+An active successor can retain an earlier epoch's sealed WAL in addition
+to its active journal.
 
 Each disk contributes two shared stores (apply and transaction sessions)
 plus four stores per shard (WAL, apply, table and change journal). The

@@ -315,3 +315,59 @@ def test_missing_history_wal_does_not_erase_dependency(tmp_path):
     (archive / "archive.v1.json").write_bytes(b"retained")
     with pytest.raises(ValueError, match="history manifest"):
         collector.collect(SCOPE, [4], SHARDS, [voter])
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "active", "wrong_application", "missing", "duplicate"]
+)
+def test_drained_replica_requires_matching_sealed_wal(tmp_path, fault):
+    live = replica(tmp_path, 4)
+    retired = replica(tmp_path, 7, "07" * 16)
+    disk = retired[1]
+    predecessor = disk / "group-12/node-7-quepaxa-epoch-2"
+    if fault != "duplicate":
+        shutil.rmtree(predecessor / "wal")
+    archive = disk / "quepaxa-history-archives" / SCOPE.encode().hex() / "12-2"
+    (archive / "wal").mkdir(parents=True)
+    (archive / "wal/directory.key").write_bytes(b"sealed")
+    manifest = b"closed epoch"
+    (archive / "archive.v1.json").write_bytes(manifest)
+    pin = dict(
+        manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+        node=7,
+        voters=3,
+        compacted=False,
+        ready=dict(
+            group=12,
+            predecessor_epoch=2,
+            plan_digest=[1] * 32,
+            cut=dict(index=10, hash=[2] * 32),
+        ),
+    )
+
+    def collect():
+        app = 99 if fault == "wrong_application" else 91
+        active = fault == "active"
+        return collector.collect(
+            SCOPE,
+            [4, 7] if active else [4],
+            SHARDS,
+            [live, retired] if active else [live],
+            [] if active else [retired],
+            retired_members=[] if active else [7],
+            histories=[] if fault == "missing" else [(disk, app, "archive", pin)],
+        )
+
+    if fault:
+        with pytest.raises(ValueError):
+            collect()
+        return
+    rows = collect()["copies"]
+    assert len(rows) == 20
+    sealed = [row for row in rows if "quepaxa_history" in row]
+    assert len(sealed) == 1 and sealed[0]["quepaxa_history"] == pin
+    assert sealed[0]["recovery_profile"] == "archive"
+    assert sealed[0]["owner"] == SHARDS[0].history_owner(7, SCOPE.encode().hex())
+    assert all(
+        row["owner"] != SHARDS[0].wal_owner(7, SCOPE.encode().hex()) for row in rows
+    )

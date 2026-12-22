@@ -116,3 +116,42 @@ def test_bad_history_target(pin, fault):
         histories.append((92, "another", pin))
     with pytest.raises(ValueError):
         list(history_targets(4, SCOPE, histories))
+
+
+@pytest.mark.parametrize("fault", [None, "extra", "changed", "wrong_node", "wrong_cut"])
+def test_collect_single_archive(archive, pin, fault, monkeypatch):
+    from recovery import quepaxa_history as history
+
+    if fault == "extra":
+        extra = archive / ARCHIVE / "unexpected"
+        extra.mkdir()
+        (extra / "directory.key").touch()
+    elif fault == "changed":
+        original = history.pin_inventory_file
+
+        def mutate(path, generation, cache):
+            result = original(path, generation, cache)
+            if path.name == "archive.v1.json":
+                (path.parent / "wal/new-record").write_bytes(b"change")
+            return result
+
+        monkeypatch.setattr(history, "pin_inventory_file", mutate)
+    elif fault == "wrong_node":
+        pin["node"] = 5
+    elif fault == "wrong_cut":
+        pin["ready"]["cut"]["index"] = 0
+
+    def collect():
+        return history.collect_archive(archive, 4, SCOPE, 91, pin, ref="sealed")
+
+    if fault:
+        with pytest.raises(ValueError):
+            collect()
+        return
+    manifest = collect()
+    inventory(json.dumps(manifest))
+    (entry,) = manifest["copies"]
+    assert entry["ref"] == "sealed"
+    assert entry["sha256"] == hashlib.sha256(b"envelope").hexdigest()
+    assert entry["quepaxa_history"] == pin
+    assert entry["path"] == str(archive / ARCHIVE / "wal/directory.key")
