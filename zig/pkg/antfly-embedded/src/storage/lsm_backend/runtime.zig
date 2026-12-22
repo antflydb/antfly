@@ -3442,6 +3442,26 @@ fn lowerBoundRunStart(keys: []const []const u8, namespace: backend_types.Namespa
 /// published LSM version. Mutable cache-index hints in Run are only accessed
 /// under the backend mutex; lazy Bloom ownership is disabled for these runs.
 pub const ReadVersion = struct {
+    const AtomicId = @import("antfly_platform").atomic.Value(u64);
+    var next_id: AtomicId = .init(1);
+
+    // Only a version used for decoded reuse needs an identity. A retired
+    // version can still serve its readers after its successor is published.
+    fn cacheId(self: *ReadVersion) ?u64 {
+        const current = self.cache_id.load(.monotonic);
+        if (current != 0) return current;
+        var fresh = self.serials.load(.monotonic);
+        while (true) {
+            if (fresh == std.math.maxInt(u64)) return null;
+            fresh = self.serials.cmpxchgWeak(fresh, fresh + 1, .monotonic, .monotonic) orelse break;
+        }
+        return self.cache_id.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
+    }
+
+    // Readers can reside in other linked runtime units. Always allocate
+    // from, and identify, the same process-lifetime serial source.
+    serials: *AtomicId = &next_id,
+    cache_id: AtomicId = .init(0),
     build_mu: std.Io.Mutex = .init,
     build_fallback_mu: std.atomic.Mutex = .unlocked,
     prepared: bool = true,
@@ -3838,6 +3858,31 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
 
         pub fn openReadScope(self: *@This(), allocator: Allocator) !ReadScope {
             return .{ .parent = self, .allocator = allocator };
+        }
+
+        /// Encode the actual immutable sources, including tombstones and
+        /// ordering. Never sample a live revision or retain a source address.
+        pub fn snapshotCacheKey(self: *const @This(), dst: []u8) ?[]const u8 {
+            const version = self.read_view.version orelse return null;
+            if (!self.namespace.retainDataBlocks() or self.owns_mutable_snapshot) return null;
+            const name = self.namespace.name orelse "";
+            const count = self.immutable_memtables.len;
+            if (dst.len < 33 or name.len > dst.len - 33 or count > (dst.len - 33 - name.len) / 8) return null;
+            std.mem.writeInt(u64, dst[0..8], @intFromPtr(version.serials), .little);
+            std.mem.writeInt(u64, dst[8..16], version.cacheId() orelse return null, .little);
+            const mutable = self.mutable_snapshot.snapshot_id;
+            if ((mutable == 0 and self.mutable_snapshot.entryCount() != 0) or mutable == std.math.maxInt(u64)) return null;
+            std.mem.writeInt(u64, dst[16..24], mutable, .little);
+            std.mem.writeInt(u64, dst[24..32], count, .little);
+            var pos: usize = 32;
+            for (self.immutable_memtables) |table| {
+                if (table.snapshot_id == 0 or table.snapshot_id == std.math.maxInt(u64)) return null;
+                std.mem.writeInt(u64, dst[pos..][0..8], table.snapshot_id, .little);
+                pos += 8;
+            }
+            dst[pos] = @intFromBool(self.namespace.name != null);
+            @memcpy(dst[pos + 1 ..][0..name.len], name);
+            return dst[0 .. pos + 1 + name.len];
         }
 
         pub fn open(backend: *BackendType, namespace: backend_types.Namespace) !@This() {

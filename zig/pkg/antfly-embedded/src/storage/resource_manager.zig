@@ -1274,6 +1274,12 @@ pub const StorageIo = struct {
         return acquireControlled(manager, class, io, request);
     }
 
+    /// A memory hit does not occupy an I/O slot, but must still honor
+    /// the interactive request's cancellation and deadline.
+    pub fn checkCurrent() error{Canceled}!void {
+        if (current == .interactive and Request.expired(&request)) return error.Canceled;
+    }
+
     pub fn acquireControlled(manager: ?*ResourceManager, class: Class, io: ?std.Io, control: Request) error{Canceled}!Lease {
         const m = manager orelse return .{};
         if (!m.storage_io.enabled) return .{};
@@ -1833,20 +1839,25 @@ pub const ResourceManager = struct {
 
     pub fn projectionPageCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
         if (!self.dense_projection_pages_enabled) return null;
-        return self.vectorPageCache();
+        return self.vectorPageCache(false);
     }
 
     pub fn exactPayloadCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
         if (!self.dense_exact_cache_enabled) return null;
-        return self.vectorPageCache();
+        return self.vectorPageCache(false);
     }
 
-    fn vectorPageCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
+    pub fn snapshotOrdinalCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
+        if (!self.dense_snapshot_ordinal_ranges) return null;
+        return self.vectorPageCache(true);
+    }
+
+    fn vectorPageCache(self: *ResourceManager, comptime optional: bool) ?*ProjectionPageCache.Cache {
         if (self.dense_projection_pages.load(.acquire)) |cache| return cache;
         if (!self.dense_projection_pages_mutex.tryLock()) return null;
         defer self.dense_projection_pages_mutex.unlock();
         if (self.dense_projection_pages.load(.acquire)) |cache| return cache;
-        const cache = ProjectionPageCache.Cache.create(self) catch return null;
+        const cache = ProjectionPageCache.Cache.createWithAdmission(self, optional) catch return null;
         self.dense_projection_pages.store(cache, .release);
         return cache;
     }
