@@ -66881,8 +66881,6 @@ const documentExtractionRangeIdAlloc = local_mutation.documentExtractionRangeIdA
 
 const documentExtractionKeyIndex = local_mutation.documentExtractionKeyIndex;
 
-const documentExtractionManifestGeneration = local_mutation.documentExtractionManifestGeneration;
-
 const jsonObjectStringDup = document_child_range_manifest.jsonObjectStringDup;
 const jsonObjectOptionalStringDup = document_child_range_manifest.jsonObjectOptionalStringDup;
 const jsonObjectOptionalNestedStringDup = document_child_range_manifest.jsonObjectOptionalNestedStringDup;
@@ -67048,8 +67046,6 @@ fn documentArtifactManifestFromJsonAlloc(
         .last_error_message = last_error_message,
     };
 }
-
-const documentExtractionManifestHasLastError = local_mutation.documentExtractionManifestHasLastError;
 
 const appendJsonFieldName = local_mutation.appendJsonFieldName;
 
@@ -135054,6 +135050,15 @@ test "producer readiness local receipt migration protects unverified extraction 
     defer alloc.free(key);
     const old = try db.core.store.get(alloc, key);
     defer alloc.free(old);
+    // A nullable error field is absence of an error. The completion
+    // proof and the final coverage writer must make the same decision.
+    const verified = try internal_keys.artifactNamedPrefixAlloc(alloc, "verified", "asset", "units");
+    defer alloc.free(verified);
+    const clean = try db.core.store.get(alloc, verified);
+    defer alloc.free(clean);
+    const nullable = try std.mem.concat(alloc, u8, &.{ "{\"last_error\":null,", clean[1..] });
+    defer alloc.free(nullable);
+    try db.core.store.put(verified, nullable);
     // A matching sidecar alone must not legitimize an older publication.
     const prefix = "\"source_fingerprint\":\"";
     const pos = (std.mem.indexOf(u8, old, prefix) orelse return error.MissingManifestFingerprint) + prefix.len;

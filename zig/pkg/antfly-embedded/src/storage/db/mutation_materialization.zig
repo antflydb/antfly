@@ -128,7 +128,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const DocumentArtifactChildRangeOutboxDrainResult = execution_resources.DocumentArtifactChildRangeOutboxDrainResult;
         const DocumentExtractionCatalogView = execution_resources.DocumentExtractionCatalogView;
         const DocumentExtractionChunkView = execution_resources.DocumentExtractionChunkView;
-        const ChunkReceipt = @import("enrichment/document_extraction_completion.zig").ChunkReceipt;
+        const extraction_completion = @import("enrichment/document_extraction_completion.zig");
+        const ChunkReceipt = extraction_completion.ChunkReceipt;
         const DocumentExtractionEmbeddingView = execution_resources.DocumentExtractionEmbeddingView;
         const DocumentExtractionPreviousState = execution_resources.DocumentExtractionPreviousState;
         const DocumentExtractionRangeRoute = execution_resources.DocumentExtractionRangeRoute;
@@ -7405,8 +7406,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const retained_manifest = if (selected_manifest == null) try S.ownerField(db, "core").*.getStoreValue(alloc, key) else null;
                 defer if (retained_manifest) |value| alloc.free(value);
                 if (selected_manifest orelse retained_manifest) |manifest| {
-                    const failed = try documentExtractionManifestHasLastError(alloc, manifest) or
-                        try enrichment_runtime_mod.documentExtractionEmptyCoverageIsTerminalFailure(alloc, manifest);
+                    const failed = try enrichment_runtime_mod.documentExtractionEmptyCoverageIsTerminalFailure(alloc, manifest);
                     if (failed and precompute_mode == .direct) return error.CommitRequirementFailed;
                     try appendPrecomputedArtifactCoverageOutcomesForStages(db, alloc, coverage_outcomes, request, if (failed) .terminal_failed else .produced, !document_extraction_view.children_pending);
                 }
@@ -8798,23 +8798,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             existing_state: ?[]const u8,
             existing_manifest: ?[]const u8,
             manifest_key: []const u8,
-            generation: u64,
+            header: ?*const extraction_completion.ManifestHeader,
+            execution: []const u8,
             artifact_writes: anytype,
             artifact_delete_keys: anytype,
         ) !bool {
             const state = existing_state orelse return false;
             const manifest = existing_manifest orelse return false;
+            const retained = header orelse return false;
+            if (!retained.matches(doc_key, artifact_name, fingerprint) or
+                !try extraction_completion.reusableHeader(alloc, retained, manifest, fingerprint, execution)) return false;
             const saved = ChunkReceipt.read(alloc, state) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return false,
             };
             defer saved.deinit();
             if (!saved.value.current(fingerprint)) return false;
-            const has_error = documentExtractionManifestHasLastError(alloc, manifest) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => true,
-            };
-            if (has_error) return false;
             // The parent may predate a child. Leave that work to replay
             // against retained pages, including for a full-index write.
             if (children.receipts.len != 0) {
@@ -8826,7 +8825,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     break;
                 }
             }
-            try appendDocumentExtractionNavigationBackfill(alloc, db, doc_key, artifact_name, fingerprint, state, saved.value, generation, artifact_writes, artifact_delete_keys);
+            try appendDocumentExtractionNavigationBackfill(alloc, db, doc_key, artifact_name, fingerprint, state, saved.value, retained.generation, artifact_writes, artifact_delete_keys);
             try appendPreparedArtifactCopy(alloc, artifact_writes, manifest_key, manifest);
             return true;
         }
@@ -8901,20 +8900,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 else => return err,
             };
             defer if (existing_manifest) |value| alloc.free(value);
-            var previous_child_ranges: []types.DocumentArtifactChildRange = &.{};
-            defer freeDocumentArtifactChildRanges(alloc, previous_child_ranges);
-            if (existing_manifest) |value| {
-                previous_child_ranges = documentArtifactChildRangesFromManifestJsonAlloc(alloc, value) catch |err| switch (err) {
+            const parsed_manifest = if (existing_manifest) |value|
+                extraction_completion.parseHeader(alloc, value) catch |err| switch (err) {
                     error.OutOfMemory => return err,
-                    else => &.{},
-                };
-            }
-
-            const from_generation = if (existing_manifest) |value|
-                documentExtractionManifestGeneration(alloc, value) catch 0
+                    else => null,
+                }
             else
-                0;
-            const to_generation = from_generation + 1;
+                null;
+            defer if (parsed_manifest) |parsed| parsed.deinit();
+            const published = if (parsed_manifest) |*parsed| &parsed.value else null;
+            const from_generation = if (published) |h| h.generation else 0;
             const must_force = force_reprocess and (request.reprocess_generation == 0 or from_generation < request.reprocess_generation);
 
             const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config);
@@ -8978,7 +8973,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // identity: a seed keeps it (`keep`, reported as conflict)
                     // or replaces it; generation simply reuses it.
                     const keep = if (extraction_seed) |seed| seed.policy == .keep else true;
-                    if (keep and !has_unit_chunk_seeds and try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) {
+                    if (keep and !has_unit_chunk_seeds and try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, published, request.execution_json, artifact_writes, artifact_delete_keys)) {
                         if (extraction_seed) |seed| seed.result.* = .{ .outcome = .conflict, .existing_origin = .generated };
                         return;
                     }
@@ -9046,8 +9041,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const binding = try S.ownerField(db, "core").*.getStoreValue(alloc, binding_key);
                 defer if (binding) |bytes| alloc.free(bytes);
                 if (artifact_seed_chunks.extractionBindingFingerprint(binding, source_url, config_json)) |fingerprint| {
-                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys)) return;
+                    if (try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, fingerprint, children, existing_state, existing_manifest, manifest_key, published, request.execution_json, artifact_writes, artifact_delete_keys)) return;
                 }
+            }
+
+            // A metadata hit has already returned without reading child
+            // ranges or constructing the next generation.
+            const to_generation = try std.math.add(u64, from_generation, 1);
+            var previous_child_ranges: []types.DocumentArtifactChildRange = &.{};
+            defer freeDocumentArtifactChildRanges(alloc, previous_child_ranges);
+            if (existing_manifest) |value| {
+                previous_child_ranges = documentArtifactChildRangesFromManifestJsonAlloc(alloc, value) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => &.{},
+                };
             }
 
             // See the matching log in enrichment_runtime.zig's
@@ -9142,7 +9149,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             if (metadata_fingerprint == null and !must_force and !has_unit_chunk_seeds and (extraction_seed == null or extraction_seed.?.policy == .keep) and
-                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, children, existing_state, existing_manifest, manifest_key, from_generation, artifact_writes, artifact_delete_keys))
+                try reuseDocumentExtractionByFingerprint(alloc, db, request.doc_key, artifact_name, source_fingerprint, children, existing_state, existing_manifest, manifest_key, published, request.execution_json, artifact_writes, artifact_delete_keys))
             {
                 // The same seeded text was accepted before: unchanged.
                 if (extraction_seed) |seed| seed.result.* = .{ .outcome = .unchanged, .existing_origin = .seeded };
@@ -9436,27 +9443,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(new_state);
             const navigation_summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, request.doc_key, artifact_name);
             defer alloc.free(navigation_summary_key);
-            const existing_navigation_summary = try S.ownerField(db, "core").*.getStoreValue(alloc, navigation_summary_key);
-            defer if (existing_navigation_summary) |value| alloc.free(value);
 
             var previous_state = DocumentExtractionPreviousState{};
             defer previous_state.deinit(alloc);
-
-            if (existing_state) |state| {
-                // Unit-scoped seeds rewrite chunks and vectors the state
-                // does not describe; they never take the unchanged shortcut.
-                if (!force_reprocess and !has_unit_chunk_seeds and existing_navigation_summary != null and
-                    std.mem.eql(u8, state, new_state) and
-                    try hierarchy_navigation.indexMetadataMatches(alloc, state, existing_navigation_summary.?, from_generation))
-                {
-                    if (existing_manifest) |value| {
-                        if (!(try documentExtractionManifestHasLastError(alloc, value))) {
-                            try appendPreparedArtifactCopy(alloc, artifact_writes, manifest_key, value);
-                            return;
-                        }
-                    }
-                }
-            }
             if (existing_state != null or existing_manifest != null) {
                 previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, request.doc_key, artifact_name, existing_state);
                 for (previous_state.unit_keys) |previous_key| {
@@ -10387,22 +10376,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (std.mem.eql(u8, candidate, key)) return i;
             }
             return null;
-        }
-
-        pub fn documentExtractionManifestGeneration(alloc: Allocator, manifest: []const u8) !u64 {
-            var parsed = std.json.parseFromSlice(std.json.Value, alloc, manifest, .{}) catch return 0;
-            defer parsed.deinit();
-            if (parsed.value != .object) return 0;
-            const generation = parsed.value.object.get("generation") orelse return 0;
-            if (generation != .integer or generation.integer < 0) return error.InvalidDocumentExtractionManifest;
-            return std.math.cast(u64, generation.integer) orelse return error.InvalidDocumentExtractionManifest;
-        }
-
-        pub fn documentExtractionManifestHasLastError(alloc: Allocator, manifest_json: []const u8) !bool {
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, manifest_json, .{});
-            defer parsed.deinit();
-            if (parsed.value != .object) return false;
-            return parsed.value.object.get("last_error") != null;
         }
 
         pub fn documentExtractionManifestPayloadAlloc(

@@ -515,8 +515,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const directGraphNeighborContextHintsAlloc = materialization.directGraphNeighborContextHintsAlloc;
         pub const documentExtractionFailureManifestPayloadAlloc = materialization.documentExtractionFailureManifestPayloadAlloc;
         pub const documentExtractionKeyIndex = materialization.documentExtractionKeyIndex;
-        pub const documentExtractionManifestGeneration = materialization.documentExtractionManifestGeneration;
-        pub const documentExtractionManifestHasLastError = materialization.documentExtractionManifestHasLastError;
         pub const documentExtractionManifestPayloadAlloc = materialization.documentExtractionManifestPayloadAlloc;
         pub const documentExtractionRangeEnd = materialization.documentExtractionRangeEnd;
         pub const documentExtractionRangeIdAlloc = materialization.documentExtractionRangeIdAlloc;
