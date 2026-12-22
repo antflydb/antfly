@@ -33,6 +33,7 @@ pub const Cache = struct {
         offset: usize = 0,
         // A nonzero length distinguishes decoded mappings from file bytes.
         source_len: usize = 0,
+        ordinal_window: ?u32 = null,
         probation_file: u64 = 0,
         probation_offset: usize = 0,
         exact_history: [4]u64 = @splat(0),
@@ -146,6 +147,56 @@ pub const Cache = struct {
         hash: u64,
         source: []const u8,
         ordinals: []const u32,
+        window: ?u32 = null,
+
+        // 512 bytes of source identity, 240 bytes of validity bits and
+        // 15,360 bytes of decoded IDs fit in one existing charged page.
+        pub const width = 1920;
+        const mask_len = width / 8;
+
+        fn windowMatches(self: Mapping, slot: *const Entry, bytes: []const u8) bool {
+            return slot.ordinal_window == self.window and slot.source_len == self.source.len and
+                std.mem.eql(u8, bytes[0..self.source.len], self.source);
+        }
+
+        // Valid bits prove individual mappings, never document eligibility.
+        // Only consult positions supplied by this request's current filter.
+        fn readWindow(self: Mapping, bytes: []const u8, out: []u8) bool {
+            const mask = bytes[self.source.len..][0..mask_len];
+            const values = bytes[self.source.len + mask_len ..];
+            for (self.ordinals) |ordinal| {
+                const pos = ordinal % width;
+                if (ordinal / width != self.window.?) return false;
+                if (mask[pos / 8] & (@as(u8, 1) << @intCast(pos % 8)) == 0) return false;
+            }
+            for (self.ordinals, 0..) |ordinal, i| {
+                const pos = ordinal % width;
+                @memcpy(out[i * 8 ..][0..8], values[pos * 8 ..][0..8]);
+            }
+            return true;
+        }
+
+        fn fillWindow(self: Mapping, slot: *Entry, dest: []u8, ids: []const u8) void {
+            const mask = dest[self.source.len..][0..mask_len];
+            // A freshly allocated page or a different source must never
+            // inherit validity from an evicted page, even on a hash collision.
+            if (slot.bytes == null or !self.windowMatches(slot, dest)) {
+                @memcpy(dest[0..self.source.len], self.source);
+                @memset(mask, 0);
+            }
+            const values = dest[self.source.len + mask_len ..];
+            for (self.ordinals, 0..) |ordinal, i| {
+                const pos = ordinal % width;
+                if (ordinal / width != self.window.?) continue;
+                @memcpy(values[pos * 8 ..][0..8], ids[i * 8 ..][0..8]);
+                mask[pos / 8] |= @as(u8, 1) << @intCast(pos % 8);
+            }
+            slot.file = 0;
+            slot.offset = 0;
+            slot.source_len = self.source.len;
+            slot.ordinal_window = self.window;
+            slot.valid = dest.len;
+        }
 
         // Sample the whole filter once so common first ordinals don't
         // alias every page. Consecutive pages use consecutive slots.
@@ -156,6 +207,8 @@ pub const Cache = struct {
         }
 
         fn matches(self: Mapping, slot: *const Entry, bytes: []const u8, out: []u8) bool {
+            if (self.window != null) return self.windowMatches(slot, bytes) and self.readWindow(bytes, out);
+            if (slot.ordinal_window != null) return false;
             const selection = std.mem.sliceAsBytes(self.ordinals);
             if (slot.source_len != self.source.len or slot.valid != self.source.len + selection.len + out.len) return false;
             if (!std.mem.eql(u8, bytes[0..self.source.len], self.source)) return false;
@@ -171,6 +224,7 @@ pub const Cache = struct {
         cache: *Cache,
         source: []const u8,
         base: u64,
+        windows: bool = false,
         hits: u64 = 0,
         misses: u64 = 0,
 
@@ -178,7 +232,17 @@ pub const Cache = struct {
             // Visit each slot at most once. Wrapping can evict the scan's
             // own probation history before the next access.
             if (page >= slot_count) return .miss;
-            const key: Mapping = .{ .hash = self.base +% page, .source = self.source, .ordinals = ordinals };
+            const window = if (self.windows) ordinals[0] / Mapping.width else null;
+            if (window) |w| {
+                // A window must never conflate the same position in two ranges.
+                if (ordinals[ordinals.len - 1] / Mapping.width != w) return .miss;
+            }
+            const key: Mapping = .{
+                .hash = self.base +% (window orelse page),
+                .source = self.source,
+                .ordinals = ordinals,
+                .window = window,
+            };
             const found = self.cache.copyMapping(key, ids);
             if (found == .hit) {
                 self.hits += 1;
@@ -199,6 +263,17 @@ pub const Cache = struct {
         return .{ .cache = self, .source = source, .base = Mapping.placement(source, ordinals) };
     }
 
+    /// Use aligned ranges only for reasonably dense ordered scans that
+    /// fit without wrapping. Keep compact selections for scattered keys.
+    pub fn windowScan(self: *Cache, source: []const u8, ordinals: []const u32) MappingScan {
+        const first = ordinals[0];
+        const last = ordinals[ordinals.len - 1];
+        if (last / Mapping.width - first / Mapping.width >= slot_count or
+            (last - first) / 8 >= ordinals.len or source.len > 512)
+            return self.mappingScan(source, ordinals);
+        return .{ .cache = self, .source = source, .base = std.hash.Wyhash.hash(0, source), .windows = true };
+    }
+
     fn copyMapping(self: *Cache, key: Mapping, ids: []u64) Lookup {
         std.debug.assert(key.source.len != 0 and key.ordinals.len == ids.len);
         return self.lookup(0, 0, 0, std.mem.sliceAsBytes(ids), true, key);
@@ -211,6 +286,12 @@ pub const Cache = struct {
         if (!slot.tryPin()) return .miss;
         if (slot.bytes) |bytes| {
             const hit = if (mapping) key.matches(slot, bytes, out) else slot.contains(file, offset, within, out.len);
+            // A resident window with holes has already passed admission.
+            // Refill it only after a successful authoritative lookup.
+            if (mapping and !hit and key.window != null and key.windowMatches(slot, bytes)) {
+                slot.unpin();
+                return .admit;
+            }
             if (hit) {
                 if (!mapping) @memcpy(out, bytes[within..][0..out.len]);
                 // Defer history reset to the next exclusive miss so hot
@@ -225,7 +306,7 @@ pub const Cache = struct {
         // Different page keys can share a placement sample. Count repeat
         // accesses to the same key only, and hash the page only on misses.
         const cold_hash = if (mapping)
-            std.hash.Wyhash.hash(std.hash.Wyhash.hash(hash, key.source), std.mem.sliceAsBytes(key.ordinals))
+            if (key.window != null) hash else std.hash.Wyhash.hash(std.hash.Wyhash.hash(hash, key.source), std.mem.sliceAsBytes(key.ordinals))
         else
             hash;
         if (!slot.tryClaim(1)) {
@@ -272,7 +353,10 @@ pub const Cache = struct {
 
     pub fn putMapping(self: *Cache, key: Mapping, ids: []const u64) void {
         std.debug.assert(key.source.len != 0 and key.ordinals.len == ids.len);
-        const len = key.source.len + ids.len * (@sizeOf(u32) + @sizeOf(u64));
+        const len = if (key.window != null)
+            key.source.len + Mapping.mask_len + Mapping.width * @sizeOf(u64)
+        else
+            key.source.len + ids.len * (@sizeOf(u32) + @sizeOf(u64));
         if (len > page_size) return;
         self.putSized(0, 0, std.mem.sliceAsBytes(ids), std.mem.alignForward(usize, len, std.heap.pageSize()), key);
     }
@@ -280,6 +364,7 @@ pub const Cache = struct {
     fn fill(slot: *Entry, destination: []u8, file: u64, offset: usize, bytes: []const u8, key: anytype) void {
         var pos: usize = 0;
         if (@TypeOf(key) == Mapping) {
+            if (key.window != null) return key.fillWindow(slot, destination, bytes);
             const selection = std.mem.sliceAsBytes(key.ordinals);
             @memcpy(destination[0..key.source.len], key.source);
             @memcpy(destination[key.source.len..][0..selection.len], selection);
@@ -287,6 +372,7 @@ pub const Cache = struct {
             pos = key.source.len + selection.len;
         } else slot.source_len = 0;
         @memcpy(destination[pos..][0..bytes.len], bytes);
+        slot.ordinal_window = null;
         slot.file = file;
         slot.offset = offset;
         slot.valid = pos + bytes.len;
@@ -737,4 +823,57 @@ test "projection page cache exact probation protects hot offsets and replaces st
     try std.testing.expectEqual(.miss, cache.copyExact(1, 0, &out));
     try std.testing.expectEqual(.hit, cache.copyExact(1, other, &out));
     try std.testing.expectEqualStrings("b", &out);
+}
+
+test "projection page cache ordinal validity survives partial fills and expires on reuse" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    const width = Cache.Mapping.width;
+    const key: Cache.Mapping = .{ .hash = 7, .source = "one", .ordinals = &.{ 0, width - 1 }, .window = 0 };
+    cache.putMapping(key, &.{ 0, 98 });
+    const resident = cache.resident.load(.monotonic);
+    try std.testing.expectEqual(page_size, resident);
+    var out: [2]u64 = .{ 71, 72 };
+    var other = key;
+    other.ordinals = &.{ 0, 7 };
+    try std.testing.expectEqual(.admit, cache.copyMapping(other, &out));
+    try std.testing.expectEqualSlices(u64, &.{ 71, 72 }, &out);
+    const slot = &cache.entries[7];
+    try std.testing.expect(slot.tryPin());
+    cache.putMapping(other, &.{ 0, 88 });
+    try std.testing.expectEqual(0, Cache.reclaim(cache, page_size));
+    slot.unpin();
+    try std.testing.expectEqual(.admit, cache.copyMapping(other, &out));
+    cache.putMapping(other, &.{ 0, 88 });
+    try std.testing.expectEqual(resident, cache.resident.load(.monotonic));
+    other.ordinals = &.{ 7, width - 1 };
+    try std.testing.expectEqual(.hit, cache.copyMapping(other, &out));
+    try std.testing.expectEqualSlices(u64, &.{ 88, 98 }, &out);
+    other.source = "two";
+    cache.putMapping(other, &.{ 7, 99 });
+    try std.testing.expect(cache.copyMapping(key, &out) != .hit);
+    other.ordinals = key.ordinals;
+    try std.testing.expect(cache.copyMapping(other, &out) != .hit);
+    other.window = 1;
+    other.ordinals = &.{ width, width + 1 };
+    cache.putMapping(other, &.{ 24, 25 });
+    try std.testing.expectEqual(.hit, cache.copyMapping(other, &out));
+    try std.testing.expectEqualSlices(u64, &.{ 24, 25 }, &out);
+    try std.testing.expectEqual(resident, Cache.reclaim(cache, page_size));
+    other.ordinals = &.{ width + 1, width + 2 };
+    cache.putMapping(other, &.{ 25, 26 });
+    other.ordinals = &.{ width, width + 1 };
+    try std.testing.expect(cache.copyMapping(other, &out) != .hit);
+    // Reuse of a range slot by the original compact format and file
+    // pages must clear the type tag in both directions.
+    cache.putMapping(key, &.{ 0, 98 });
+    var compact = key;
+    compact.window = null;
+    cache.putMapping(compact, &.{ 100, 101 });
+    try std.testing.expect(cache.copyMapping(key, &out) != .hit);
+    try std.testing.expectEqual(.hit, cache.copyMapping(compact, &out));
+    try std.testing.expectEqualSlices(u64, &.{ 100, 101 }, &out);
 }
