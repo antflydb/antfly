@@ -466,6 +466,97 @@ fn writePublicationAttempts(backend: anytype) u64 {
     return if (@hasField(@TypeOf(backend.*), "write_publication_attempts")) backend.write_publication_attempts else 0;
 }
 
+// Both transaction APIs must make the same decision before touching the
+// backend queue. A small or duplicate batch belongs in the mutable overlay.
+fn tryCommitDirectBulkAppends(self: anytype) !bool {
+    const BackendType = @TypeOf(self.backend.*);
+    const entries = self.bulk_appends.entryCount();
+    if (entries == 0) return false;
+    if (self.mutable.entryCount() != 0) {
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
+    if (self.batch_options.mode != .bulk_ingest) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackNonBulk")) self.backend.recordBulkAppendFallbackNonBulk(entries);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    if (!@hasDecl(BackendType, "ingestSortedState") or !@hasDecl(BackendType, "shouldDirectIngestBulkState")) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackUnsupported")) self.backend.recordBulkAppendFallbackUnsupported(entries);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    if (self.bulk_index.entries.count() != entries) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackDuplicateKeys")) self.backend.recordBulkAppendFallbackDuplicateKeys(entries, 0);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    // Check size before sorting or draining the previous tail. Otherwise
+    // each sub-threshold append manufactures a separate SST or immutable.
+    if (@hasDecl(BackendType, "shouldTryDirectBulkAppend") and !self.backend.shouldTryDirectBulkAppend(&self.bulk_appends)) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, 0);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+
+    const can_queue = @hasDecl(BackendType, "canQueueDirectBulkStateWithPendingImmutable") and
+        self.backend.canQueueDirectBulkStateWithPendingImmutable();
+    if (self.backend.mutable.entryCount() != 0 or (self.backend.activeImmutableMemtableCount() != 0 and !can_queue)) {
+        if (!@hasDecl(BackendType, "drainMutableBeforeBulkAppendDirectIngest") or
+            !try self.backend.drainMutableBeforeBulkAppendDirectIngest() or
+            self.backend.mutable.entryCount() != 0 or (self.backend.activeImmutableMemtableCount() != 0 and !can_queue))
+        {
+            if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
+            try self.drainBulkAppendsToMutable();
+            return false;
+        }
+    }
+
+    const sort_start_ns = platform_time.monotonicNs();
+    state_mod.sortStateEntries(&self.bulk_appends);
+    const sort_ns = elapsedNs(sort_start_ns);
+    std.debug.assert(bulkStateEntriesAreUnique(&self.bulk_appends));
+    if (!@hasDecl(BackendType, "shouldTryDirectBulkAppend") and !self.backend.shouldDirectIngestBulkState(&self.bulk_appends)) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, sort_ns);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+
+    try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
+    if (!try tryAppendDirectBulkWal(self.backend, &self.bulk_appends)) {
+        if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
+        try self.drainBulkAppendsToMutable();
+        return false;
+    }
+    errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
+    const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
+        try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
+    else
+        false;
+    if (!queued and @hasDecl(BackendType, "ingestOwnedSortedState")) {
+        try self.backend.ingestOwnedSortedState(&self.bulk_appends);
+    } else if (!queued) {
+        try self.backend.ingestSortedState(&self.bulk_appends);
+    }
+    if (@hasDecl(BackendType, "recordBulkAppendSuccess")) self.backend.recordBulkAppendSuccess(entries, sort_ns);
+    self.bulk_appends.deinit(self.allocator);
+    self.bulk_appends = .{};
+    return true;
+}
+
+fn bulkStateEntriesAreUnique(state: *const State) bool {
+    if (state.entryCount() <= 1) return true;
+    var cursor: State.EntryCursor = .{};
+    var previous = cursor.at(state, 0);
+    for (1..state.entryCount()) |i| {
+        const entry = cursor.at(state, i);
+        if (compareEntryTo(previous, state_mod.namespaceOf(entry), entry.key) == .eq) return false;
+        previous = entry;
+    }
+    return true;
+}
+
 fn tryAppendDirectBulkWal(backend: anytype, state: anytype) !bool {
     const BackendType = @TypeOf(backend.*);
     if (@hasDecl(BackendType, "tryAppendDirectBulkWal")) return backend.tryAppendDirectBulkWal(state);
@@ -4907,7 +4998,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 }
                 admission.release();
             };
-            const direct_ingested_bulk_appends = try self.tryCommitDirectBulkAppends();
+            const direct_ingested_bulk_appends = try tryCommitDirectBulkAppends(self);
             var committed_write = direct_ingested_bulk_appends;
             const direct_ingested_bulk_state = try self.tryCommitDirectBulkIngest();
             if (!direct_ingested_bulk_state) {
@@ -4965,99 +5056,6 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             if (self.bulk_appends.entryCount() == 0) return;
             try state_mod.applyStateMoveToMutable(&self.mutable, self.allocator, &self.bulk_appends);
             self.bulk_index.clear();
-        }
-
-        fn tryCommitDirectBulkAppends(self: *@This()) !bool {
-            const entries = self.bulk_appends.entryCount();
-            if (entries == 0) return false;
-            if (self.batch_options.mode != .bulk_ingest) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackNonBulk")) self.backend.recordBulkAppendFallbackNonBulk(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (!@hasDecl(BackendType, "ingestSortedState") or !@hasDecl(BackendType, "shouldDirectIngestBulkState")) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackUnsupported")) self.backend.recordBulkAppendFallbackUnsupported(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            const can_queue_pending_immutable = @hasDecl(BackendType, "canQueueDirectBulkStateWithPendingImmutable") and
-                self.backend.canQueueDirectBulkStateWithPendingImmutable();
-            if ((self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable)) and
-                @hasDecl(BackendType, "drainMutableBeforeBulkAppendDirectIngest"))
-            {
-                if (!try self.backend.drainMutableBeforeBulkAppendDirectIngest()) {
-                    if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                    if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                    try self.drainBulkAppendsToMutable();
-                    return false;
-                }
-            }
-            if (self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable))
-            {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (self.mutable.entryCount() > 0) {
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-
-            const duplicate_check_start_ns = platform_time.monotonicNs();
-            if (self.bulk_index.entries.count() != entries) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackDuplicateKeys")) self.backend.recordBulkAppendFallbackDuplicateKeys(entries, elapsedNs(duplicate_check_start_ns));
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            const sort_start_ns = platform_time.monotonicNs();
-            state_mod.sortStateEntries(&self.bulk_appends);
-            const sort_ns = elapsedNs(sort_start_ns);
-            std.debug.assert(bulkStateEntriesAreUnique(&self.bulk_appends));
-            if (!self.backend.shouldDirectIngestBulkState(&self.bulk_appends)) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, sort_ns);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
-            if (!try tryAppendDirectBulkWal(self.backend, &self.bulk_appends)) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-            const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
-                try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
-            else
-                false;
-            if (!queued and @hasDecl(BackendType, "ingestOwnedSortedState")) {
-                try self.backend.ingestOwnedSortedState(&self.bulk_appends);
-            } else if (!queued) {
-                try self.backend.ingestSortedState(&self.bulk_appends);
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendSuccess")) self.backend.recordBulkAppendSuccess(entries, sort_ns);
-            self.bulk_appends.deinit(self.allocator);
-            self.bulk_appends = .{};
-            return true;
-        }
-
-        fn bulkStateEntriesAreUnique(state: *const State) bool {
-            if (state.entryCount() <= 1) return true;
-            var cursor: State.EntryCursor = .{};
-            var previous = cursor.at(state, 0);
-            for (1..state.entryCount()) |i| {
-                const entry = cursor.at(state, i);
-                if (compareEntryTo(previous, state_mod.namespaceOf(entry), entry.key) == .eq) return false;
-                previous = entry;
-            }
-            return true;
         }
 
         fn tryCommitDirectBulkIngest(self: *@This()) !bool {
@@ -9489,7 +9487,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 }
                 admission.release();
             };
-            const direct_ingested_bulk_appends = try self.tryCommitDirectBulkAppends();
+            const direct_ingested_bulk_appends = try tryCommitDirectBulkAppends(self);
             var committed_write = direct_ingested_bulk_appends;
             const direct_ingested_bulk_state = try self.tryCommitDirectBulkIngest();
             if (!direct_ingested_bulk_state) {
@@ -9548,99 +9546,6 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             if (self.bulk_appends.entryCount() == 0) return;
             try state_mod.applyStateMoveToMutable(&self.mutable, self.allocator, &self.bulk_appends);
             self.bulk_index.clear();
-        }
-
-        fn tryCommitDirectBulkAppends(self: *@This()) !bool {
-            const entries = self.bulk_appends.entryCount();
-            if (entries == 0) return false;
-            if (self.batch_options.mode != .bulk_ingest) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackNonBulk")) self.backend.recordBulkAppendFallbackNonBulk(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (!@hasDecl(BackendType, "ingestSortedState") or !@hasDecl(BackendType, "shouldDirectIngestBulkState")) {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackUnsupported")) self.backend.recordBulkAppendFallbackUnsupported(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            const can_queue_pending_immutable = @hasDecl(BackendType, "canQueueDirectBulkStateWithPendingImmutable") and
-                self.backend.canQueueDirectBulkStateWithPendingImmutable();
-            if ((self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable)) and
-                @hasDecl(BackendType, "drainMutableBeforeBulkAppendDirectIngest"))
-            {
-                if (!try self.backend.drainMutableBeforeBulkAppendDirectIngest()) {
-                    if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                    if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                    try self.drainBulkAppendsToMutable();
-                    return false;
-                }
-            }
-            if (self.backend.mutable.entryCount() != 0 or
-                (self.backend.activeImmutableMemtableCount() != 0 and !can_queue_pending_immutable))
-            {
-                if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (self.mutable.entryCount() > 0) {
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendAttempt")) self.backend.recordBulkAppendAttempt(entries);
-
-            const duplicate_check_start_ns = platform_time.monotonicNs();
-            if (self.bulk_index.entries.count() != entries) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackDuplicateKeys")) self.backend.recordBulkAppendFallbackDuplicateKeys(entries, elapsedNs(duplicate_check_start_ns));
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            const sort_start_ns = platform_time.monotonicNs();
-            state_mod.sortStateEntries(&self.bulk_appends);
-            const sort_ns = elapsedNs(sort_start_ns);
-            std.debug.assert(bulkStateEntriesAreUnique(&self.bulk_appends));
-            if (!self.backend.shouldDirectIngestBulkState(&self.bulk_appends)) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBelowThreshold")) self.backend.recordBulkAppendFallbackBelowThreshold(entries, sort_ns);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-
-            try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
-            if (!try tryAppendDirectBulkWal(self.backend, &self.bulk_appends)) {
-                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
-                try self.drainBulkAppendsToMutable();
-                return false;
-            }
-            errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
-            const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
-                try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
-            else
-                false;
-            if (!queued and @hasDecl(BackendType, "ingestOwnedSortedState")) {
-                try self.backend.ingestOwnedSortedState(&self.bulk_appends);
-            } else if (!queued) {
-                try self.backend.ingestSortedState(&self.bulk_appends);
-            }
-            if (@hasDecl(BackendType, "recordBulkAppendSuccess")) self.backend.recordBulkAppendSuccess(entries, sort_ns);
-            self.bulk_appends.deinit(self.allocator);
-            self.bulk_appends = .{};
-            return true;
-        }
-
-        fn bulkStateEntriesAreUnique(state: *const State) bool {
-            if (state.entryCount() <= 1) return true;
-            var cursor: State.EntryCursor = .{};
-            var previous = cursor.at(state, 0);
-            for (1..state.entryCount()) |i| {
-                const entry = cursor.at(state, i);
-                if (compareEntryTo(previous, state_mod.namespaceOf(entry), entry.key) == .eq) return false;
-                previous = entry;
-            }
-            return true;
         }
 
         fn tryCommitDirectBulkIngest(self: *@This()) !bool {
