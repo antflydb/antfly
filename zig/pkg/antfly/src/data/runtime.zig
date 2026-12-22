@@ -36573,10 +36573,11 @@ const RemoteMetadataSource = struct {
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(bounded.cancellation);
         const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = try requestDeadlineOnClock(bounded, self.awakeNs(), 5 * std.time.ns_per_s), .cancellation = &cancellation, .io = self.io };
         var last_error: anyerror = error.ReadUnavailable;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
             try bounded.ensureActive();
             try ensureBudgetActive(budget);
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            const index = endpoints.index(attempt);
             var client = self.metadataClient(alloc);
             const command = client.authorizeSourceScopeIntent(self.base_uris[index], intent, bounded) catch |err| switch (err) {
                 error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.ChangefeedCapabilityUnsupported => {
@@ -36644,24 +36645,34 @@ const RemoteMetadataSource = struct {
         return @intCast(@divTrunc(now_ns, std.time.ns_per_ms));
     }
 
-    fn metadataApiIndexForAttempt(self: *RemoteMetadataSource, attempt: usize) usize {
+    // Take one snapshot per pass. A probe miss or a concurrent request
+    // can move affinity for the next pass without repeating or skipping
+    // peers on the current one. The mutex is never held during I/O.
+    const EndpointOrder = struct {
+        first: usize,
+        count: usize,
+
+        fn index(self: EndpointOrder, attempt: usize) usize {
+            return (self.first + attempt) % self.count;
+        }
+    };
+
+    fn metadataAuthorityOrder(self: *RemoteMetadataSource) EndpointOrder {
         lockAtomic(&self.cache_mutex);
-        const start = self.preferred_authority_uri_index % self.base_uris.len;
-        self.cache_mutex.unlock();
-        return (start + attempt) % self.base_uris.len;
+        defer self.cache_mutex.unlock();
+        return .{ .first = self.preferred_authority_uri_index, .count = self.base_uris.len };
     }
 
-    fn metadataReadApiIndexForAttemptWithBudget(self: *RemoteMetadataSource, attempt: usize, budget: ?antfly.metadata_http_client.RequestBudget) !usize {
+    fn metadataReadOrderWithBudget(self: *RemoteMetadataSource, budget: ?antfly.metadata_http_client.RequestBudget) !EndpointOrder {
         try self.lockWithBudget(&self.cache_mutex, budget);
         defer self.cache_mutex.unlock();
-        return (self.preferred_read_uri_index + attempt) % self.base_uris.len;
+        return .{ .first = self.preferred_read_uri_index, .count = self.base_uris.len };
     }
 
-    fn metadataReadApiIndexForAttempt(self: *RemoteMetadataSource, attempt: usize) usize {
+    fn metadataReadOrder(self: *RemoteMetadataSource) EndpointOrder {
         lockAtomic(&self.cache_mutex);
-        const start = self.preferred_read_uri_index % self.base_uris.len;
-        self.cache_mutex.unlock();
-        return (start + attempt) % self.base_uris.len;
+        defer self.cache_mutex.unlock();
+        return .{ .first = self.preferred_read_uri_index, .count = self.base_uris.len };
     }
 
     fn noteMetadataAuthoritySuccess(self: *RemoteMetadataSource, index: usize) void {
@@ -37547,10 +37558,11 @@ const RemoteMetadataSource = struct {
             .io = self.io,
         };
         var last_error: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
             try request.ensureActive();
             try ensureBudgetActive(budget);
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var client = self.metadataClient(alloc);
             var response = client.fetchRestoreStagingAuthority(self.base_uris[index], authority_request, budget) catch |err| {
                 switch (err) {
@@ -37690,10 +37702,10 @@ const RemoteMetadataSource = struct {
 
     fn withMetadataApiClientBudget(self: *RemoteMetadataSource, comptime T: type, comptime callFn: anytype, ctx: anytype, budget: ?antfly.metadata_http_client.RequestBudget) !T {
         var last_err: anyerror = error.MissingMetadataApi;
-        const start = self.metadataApiIndexForAttempt(0);
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
             try ensureBudgetActive(budget);
-            const index = (start + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             // Reserve a share for every remaining peer. Both discovery and
             // publication consume this same endpoint budget, so one stalled
             // route cannot starve a reachable leader on every worker turn.
@@ -37768,13 +37780,13 @@ const RemoteMetadataSource = struct {
         // Snapshot the starting preference once. Other metadata requests can
         // update affinity while this discovery is in flight; they must not
         // make it skip an endpoint or probe the same endpoint twice.
-        const start_index = self.metadataApiIndexForAttempt(0);
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
             if (request) |control| try control.ensureActive();
             const now_ns = self.awakeNs();
             if (now_ns >= deadline_ns)
                 return replay_proof_error;
-            const index = (start_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             // A slow or unavailable topology endpoint cannot consume the whole
             // mutation budget. Give every remaining endpoint a turn and
             // reserve one share for delivery to the discovered authority.
@@ -37970,9 +37982,10 @@ const RemoteMetadataSource = struct {
         };
         var last_err: anyerror = error.MissingMetadataApi;
         var unsupported_count: usize = 0;
+        const endpoints = self.metadataReadOrder();
         endpoint_attempts: for (0..self.base_uris.len) |attempt| {
             try request.ensureActive();
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             const attempt_now_ns = self.awakeNs();
             if (self.linearizableSnapshotCapabilitySuppressed(index, attempt_now_ns)) {
                 unsupported_count += 1;
@@ -38049,8 +38062,10 @@ const RemoteMetadataSource = struct {
         budget: ?antfly.metadata_http_client.RequestBudget,
     ) !antfly.metadata_api.MetadataHead {
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            try ensureBudgetActive(budget);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -38073,8 +38088,9 @@ const RemoteMetadataSource = struct {
     fn remoteStatus(ptr: *anyopaque) !antfly.metadata_api.MetadataStatus {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataReadOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -38106,9 +38122,10 @@ const RemoteMetadataSource = struct {
 
     fn fetchProvisioningSnapshotForHeadWithBudget(self: *RemoteMetadataSource, expected: antfly.metadata_api.MetadataHead, node_id: u64, budget: antfly.metadata_http_client.RequestBudget) !std.json.Parsed(@import("../metadata/restore_staging.zig").ProvisioningSnapshot) {
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
             try ensureBudgetActive(budget);
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            const index = endpoints.index(attempt);
             var client = self.metadataClient(self.alloc);
             var parsed = client.fetchProvisioningSnapshot(self.base_uris[index], node_id, budget) catch |err| {
                 if (err == error.UnsupportedOperation) return err;
@@ -38193,8 +38210,10 @@ const RemoteMetadataSource = struct {
 
     fn fetchSnapshotRemoteViewWithBudget(self: *RemoteMetadataSource, expected_head: antfly.metadata_api.MetadataHead, budget: ?antfly.metadata_http_client.RequestBudget, view: ControlView) !antfly.metadata_api.AdminSnapshot {
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            try ensureBudgetActive(budget);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -38575,13 +38594,13 @@ const RemoteMetadataSource = struct {
     fn fetchAuthoritativeRoutingToken(self: *RemoteMetadataSource, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !?antfly.metadata_api.CatalogRoutingChangeToken {
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         const end = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        const first_index = try self.metadataReadApiIndexForAttemptWithBudget(0, .{ .deadline_ns = end, .io = self.io, .cancellation = &signal });
+        const endpoints = try self.metadataReadOrderWithBudget(.{ .deadline_ns = end, .io = self.io, .cancellation = &signal });
         var last_err: anyerror = error.MissingMetadataApi;
         var unsupported = false;
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
             const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), end, self.base_uris.len - attempt), .io = self.io, .cancellation = &signal };
-            const index = (first_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var client = self.metadataClient(arena.allocator());
@@ -38802,12 +38821,12 @@ const RemoteMetadataSource = struct {
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         const deadline_ns = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
         const outer_budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = deadline_ns, .io = self.io, .cancellation = &signal };
-        const first_index = try self.metadataReadApiIndexForAttemptWithBudget(0, outer_budget);
+        const endpoints = try self.metadataReadOrderWithBudget(outer_budget);
         var last_err: anyerror = error.MissingMetadataApi;
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return if (err == error.Cancelled or err == error.Canceled) error.Canceled else error.CatalogRoutingSnapshotTimeout;
-            const index = (first_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline_ns, self.base_uris.len - attempt), .io = self.io, .cancellation = &signal };
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
@@ -38852,7 +38871,7 @@ const RemoteMetadataSource = struct {
         const incarnation = head.metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
         var input = unbound;
         input.bind(head.metadata_group_id, incarnation);
-        const first = try self.metadataReadApiIndexForAttemptWithBudget(0, budget);
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         var last_error: anyerror = error.MissingMetadataApi;
         // A mutation gets exactly one selected peer. An unknown outcome must
         // return to the durable owner for reconciliation, never peer failover.
@@ -38860,7 +38879,7 @@ const RemoteMetadataSource = struct {
         for (0..attempts) |attempt| {
             try request.ensureActive();
             try ensureBudgetActive(budget);
-            const index = (first + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             var attempt_request = request;
             if (!mutation) attempt_request.deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), request.deadline_ns.?, attempts - attempt);
             var client = self.metadataClient(a);
@@ -38975,9 +38994,10 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| .{ .deadline_ns = deadline, .io = self.io } else null;
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
         for (0..self.base_uris.len) |attempt| {
             ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             const budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt), .io = self.io } else null;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
@@ -39055,12 +39075,12 @@ const RemoteMetadataSource = struct {
         defer legacy_endpoints.deinit(self.alloc);
         // Other requests may update shared affinity while this one probes.
         // Pin this request's order so each endpoint gets exactly one turn.
-        const start_index = self.metadataReadApiIndexForAttemptWithBudget(0, outer_budget) catch |err|
+        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch |err|
             return normalizeCatalogRoutingSnapshotError(err);
         for (0..self.base_uris.len) |attempt| {
             try budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
-            const index = (start_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             const attempt_budget: antfly.metadata_http_client.RequestBudget = .{
                 .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt + legacy_endpoints.items.len),
                 .io = self.io,
@@ -39162,10 +39182,11 @@ const RemoteMetadataSource = struct {
         else
             null;
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
-            const index = self.metadataReadApiIndexForAttemptWithBudget(attempt, outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
+            const index = endpoints.index(attempt);
             const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| blk: {
                 const now_ns = self.awakeNs();
                 break :blk .{ .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline, self.base_uris.len - attempt), .io = self.io, .cancellation = &signal };
@@ -39532,7 +39553,7 @@ const RemoteMetadataSource = struct {
         const probe_deadline_ns = catalogRoutingProbeDeadline(now_ns, deadline_ns, probe_interval_ns);
         const final_probe = probe_deadline_ns == deadline_ns;
         const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = probe_deadline_ns, .io = self.io };
-        const index = self.metadataReadApiIndexForAttempt(0);
+        const index = self.metadataReadOrder().first;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var metadata_client = self.metadataClient(arena.allocator());
@@ -39596,10 +39617,11 @@ const RemoteMetadataSource = struct {
         const request = antfly.metadata_api.CatalogRouteResolveRequest{ .query = routeQueryForWire(table_name, query) };
         var legacy_count: usize = 0;
         var incompatible_count: usize = 0;
+        const endpoints = self.metadataReadOrderWithBudget(.{ .deadline_ns = deadline_ns, .io = self.io }) catch return .timed_out;
         for (0..self.base_uris.len) |attempt| {
             const now_ns = self.awakeNs();
             if (now_ns >= deadline_ns) return .timed_out;
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             const budget = antfly.metadata_http_client.RequestBudget{
                 .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline_ns, self.base_uris.len - attempt),
                 .io = self.io,
@@ -39752,8 +39774,9 @@ const RemoteMetadataSource = struct {
     ) !bool {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.NotLeader;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -39773,8 +39796,9 @@ const RemoteMetadataSource = struct {
     ) !bool {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.NotLeader;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -39794,8 +39818,9 @@ const RemoteMetadataSource = struct {
     ) !antfly.metadata_api.CatalogGroupRetirementValidation {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.NotLeader;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -39825,13 +39850,13 @@ const RemoteMetadataSource = struct {
         // Pin the endpoint order for each pass. Concurrent successful calls
         // may change affinity, but must not cause this read to skip a peer.
         while (true) {
-            const first = self.metadataApiIndexForAttempt(0);
+            const endpoints = self.metadataAuthorityOrder();
             var terminal_error: ?anyerror = null;
             for (0..self.base_uris.len) |attempt| {
                 try request.ensureActive();
                 const remaining_ns = deadline -| self.awakeNs();
                 if (remaining_ns == 0) return error.DeadlineExceeded;
-                const index = (first + attempt) % self.base_uris.len;
+                const index = endpoints.index(attempt);
                 var client = self.metadataClient(alloc);
                 var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
                 const attempt_ms: u32 = @intCast(@min(
@@ -39839,8 +39864,10 @@ const RemoteMetadataSource = struct {
                     @max(1, remaining_ns / std.time.ns_per_ms),
                 ));
                 const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
+                    // Legacy selectors and an unavailable capability proof
+                    // both pause this read. Neither is a DDL admission result.
                     if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability()) switch (err) {
-                        error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return error.TableTopologyProtocolUpgradeRequired,
+                        error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return error.SqlStatementReadUnavailable,
                         else => {},
                     };
                     // The coordinator can retry this optional selector as a
@@ -39880,7 +39907,7 @@ const RemoteMetadataSource = struct {
                 // A predecessor may answer locally without checking its peers.
                 // A successful body alone cannot qualify the read on QuePaxa.
                 if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability() and read.sql_snapshot_version < self.sql_snapshot_floor)
-                    return error.TableTopologyProtocolUpgradeRequired;
+                    return error.SqlStatementReadUnavailable;
                 self.noteMetadataAuthoritySuccess(index);
                 if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
                 return read.body;
@@ -63122,6 +63149,52 @@ fn consumerTests() type {
             try std.testing.expectEqualSlices(usize, &[_]usize{9}, leaderless_discovery.fallbacks());
         }
 
+        test "remote metadata source pins read affinity for a whole pass" {
+            const a = std.testing.allocator;
+            const Stub = struct {
+                source: *RemoteMetadataSource = undefined,
+                calls: [2]usize = .{ 0, 0 },
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const first = std.mem.startsWith(u8, req.uri, "http://first.invalid/");
+                    self.calls[@intFromBool(!first)] += 1;
+                    const incarnation = "11111111111111111111111111111111".*;
+                    if (std.mem.endsWith(u8, req.uri, antfly.metadata_http_routes.Routes.head)) {
+                        if (first) {
+                            // A concurrent success moved the shared cursor while
+                            // this read lost its connection to a restarting peer.
+                            self.source.noteMetadataReadSuccess(1);
+                            return error.InvalidResponse;
+                        }
+                        const head: antfly.metadata_api.MetadataHead = .{ .metadata_group_id = 9, .metadata_incarnation = incarnation, .metadata_epoch = 7 };
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, head, .{}) };
+                    }
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, antfly.metadata_http_routes.Routes.internal_await_route));
+                    const reply: antfly.metadata_api.CatalogRouteResolveResult = .{
+                        .disposition = if (first) .timed_out else .not_found,
+                        .token = .{ .metadata_group_id = 9, .metadata_incarnation = incarnation, .revision = 7 },
+                    };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, reply, .{}) };
+                }
+            };
+            var stub: Stub = .{};
+            const executor: antfly.common.http.RequestExecutor = .{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } };
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://first.invalid", "http://second.invalid" }, &.{executor}, std.Io.Threaded.global_single_threaded.io());
+            defer source.deinit();
+            stub.source = &source;
+            for (source.routing_protocol_states) |*state| state.* = .{ .protocol = .compact_v2, .checked_at_ns = source.awakeNs() };
+            // A timeout moves affinity for future reads only. The second
+            // peer's authoritative miss must still reach this caller.
+            const result = try source.awaitRemoteRoute(a, "orders", .table, source.awakeNs() + std.time.ns_per_s, std.time.ns_per_ms, .linearizable);
+            try std.testing.expect(result == .publication_not_observed);
+            try std.testing.expectEqual([_]usize{ 1, 1 }, stub.calls);
+            source.noteMetadataReadSuccess(0);
+            const head = try source.fetchRemoteHead(null);
+            try std.testing.expectEqual(7, head.metadata_epoch);
+            try std.testing.expectEqual([_]usize{ 2, 2 }, stub.calls);
+        }
+
         test "remote metadata source retains mutation authority across cache invalidation" {
             var backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(std.testing.allocator, .{});
             defer backend_runtime.deinit();
@@ -63133,20 +63206,20 @@ fn consumerTests() type {
             defer source.deinit();
 
             source.noteMetadataAuthoritySuccess(2);
-            try std.testing.expectEqual(@as(usize, 2), source.metadataApiIndexForAttempt(0));
-            try std.testing.expectEqual(@as(usize, 2), source.metadataReadApiIndexForAttempt(0));
-            try std.testing.expectEqual(@as(usize, 0), source.metadataApiIndexForAttempt(1));
-            try std.testing.expectEqual(@as(usize, 1), source.metadataApiIndexForAttempt(2));
+            try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
+            try std.testing.expectEqual(@as(usize, 2), source.metadataReadOrder().first);
+            try std.testing.expectEqual(@as(usize, 0), source.metadataAuthorityOrder().index(1));
+            try std.testing.expectEqual(@as(usize, 1), source.metadataAuthorityOrder().index(2));
 
             source.cached_head = .{ .metadata_group_id = 9, .metadata_epoch = 17 };
             source.invalidateCache();
             try std.testing.expectEqual(@as(u64, 1), source.snapshot_fence_generation);
-            try std.testing.expectEqual(@as(usize, 2), source.metadataApiIndexForAttempt(0));
+            try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
             try std.testing.expect(source.statusSource().vtable.linearizable_snapshot != null);
 
             source.noteMetadataReadSuccess(1);
-            try std.testing.expectEqual(@as(usize, 2), source.metadataApiIndexForAttempt(0));
-            try std.testing.expectEqual(@as(usize, 1), source.metadataReadApiIndexForAttempt(0));
+            try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
+            try std.testing.expectEqual(@as(usize, 1), source.metadataReadOrder().first);
         }
 
         test "remote metadata snapshot refresh waiters share publication and retain their budgets" {
