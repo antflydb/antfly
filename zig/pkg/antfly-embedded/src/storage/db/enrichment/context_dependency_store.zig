@@ -808,7 +808,7 @@ pub const Entry = struct { key: []const u8, value: []const u8 };
 /// duration of the callback.
 pub const Reader = struct {
     ptr: *anyopaque,
-    get_fn: *const fn (ptr: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8,
+    view_fn: *const fn (ptr: *anyopaque, key: []const u8) anyerror!?[]const u8,
     scan_fn: *const fn (ptr: *anyopaque, lower: []const u8, upper: []const u8, visitor: Visitor) anyerror!void,
     /// Size of the recorded read set when this reader records one (replicated
     /// planning); null for plain readers.
@@ -819,8 +819,15 @@ pub const Reader = struct {
         visit_fn: *const fn (ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!bool,
     };
 
+    /// Borrow until the next operation on this reader or its underlying
+    /// transaction. Use get for values that must outlive that point.
+    pub fn view(self: Reader, key: []const u8) !?[]const u8 {
+        return self.view_fn(self.ptr, key);
+    }
+
     pub fn get(self: Reader, alloc: Allocator, key: []const u8) !?[]u8 {
-        return self.get_fn(self.ptr, alloc, key);
+        const value = try self.view(key) orelse return null;
+        return try alloc.dupe(u8, value);
     }
 
     pub fn readCount(self: Reader) usize {
@@ -848,16 +855,15 @@ pub fn TxnReader(comptime Txn: type) type {
         txn: *Txn,
 
         pub fn reader(self: *@This()) Reader {
-            return .{ .ptr = self, .get_fn = getImpl, .scan_fn = scanImpl };
+            return .{ .ptr = self, .view_fn = viewImpl, .scan_fn = scanImpl };
         }
 
-        fn getImpl(p: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+        fn viewImpl(p: *anyopaque, key: []const u8) anyerror!?[]const u8 {
             const self: *@This() = @ptrCast(@alignCast(p));
-            const value = self.txn.get(key) catch |err| switch (err) {
+            return self.txn.get(key) catch |err| switch (err) {
                 error.NotFound => return null,
                 else => return err,
             };
-            return try alloc.dupe(u8, value);
         }
 
         fn scanImpl(p: *anyopaque, lower: []const u8, upper: []const u8, visitor: Reader.Visitor) anyerror!void {
@@ -2026,14 +2032,14 @@ pub const MemoryStore = struct {
     }
 
     pub fn reader(self: *MemoryStore) Reader {
-        return .{ .ptr = self, .get_fn = getImpl, .scan_fn = scanImpl };
+        return .{ .ptr = self, .view_fn = viewImpl, .scan_fn = scanImpl };
     }
 
-    fn getImpl(p: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+    fn viewImpl(p: *anyopaque, key: []const u8) anyerror!?[]const u8 {
         const self: *MemoryStore = @ptrCast(@alignCast(p));
         const at = self.find(key);
         if (!at.found) return null;
-        return try alloc.dupe(u8, self.map.items[at.index].value);
+        return self.map.items[at.index].value;
     }
 
     fn scanImpl(p: *anyopaque, lower: []const u8, upper: []const u8, visitor: Reader.Visitor) anyerror!void {

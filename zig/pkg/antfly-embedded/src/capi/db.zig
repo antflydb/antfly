@@ -10526,7 +10526,7 @@ pub fn antfly_db_add_enrichment_json(
     var config = indexes_api.parseArtifactEnrichment(handle.alloc, parsed.value, null) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer config.deinit(handle.alloc);
     const context_dependencies = @import("context_dependencies.zig");
-    context_dependencies.resolveEnrichment(handle, handle.alloc, config_json.bytes(), &config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    context_dependencies.resolveEnrichment(handle, handle.alloc, parsed.value, &config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     // A derived enrichment without its own sources can still close a loop
     // through what its source artifact reads.
     if (config.context_sources_json.len != 0 or config.source_artifact_name.len != 0) {

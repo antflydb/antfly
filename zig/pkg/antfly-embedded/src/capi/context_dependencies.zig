@@ -272,34 +272,53 @@ pub fn deinitHosts(handle: *h.Handle) void {
     handle.context_dependency_hosts = .empty;
 }
 
-/// Install identity, reader, dispatcher and inbound dependents on every open
-/// table of the handle. Call after a table opens and after any enrichment
-/// change; never opens namespaces itself.
+const OpenTable = struct { db: *db_mod.DB, identity: []const u8 };
+
+fn openTables(a: std.mem.Allocator, root: *h.Handle) ![]OpenTable {
+    const open = try a.alloc(OpenTable, root.embedded_tables.count() + 1);
+    open[0] = .{ .db = &root.db, .identity = root_identity };
+    var it = root.embedded_tables.valueIterator();
+    for (open[1..]) |*slot| {
+        const table = it.next().?.*;
+        slot.* = .{ .db = &table.db, .identity = try identityAlloc(a, table.id) };
+    }
+    return open;
+}
+
+/// The catalog can change once we release each table's lease. Copy only
+/// the inputs needed for topology or for a generated-input cycle check.
+fn declarations(a: std.mem.Allocator, open: []const OpenTable, include_streams: bool) ![]const ctx.DeclaredEnrichment {
+    var declared = std.ArrayListUnmanaged(ctx.DeclaredEnrichment).empty;
+    for (open) |table| {
+        const manager = table.db.core.index_manager;
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        for (manager.enrichments.items) |entry| {
+            const stream = if (include_streams) entry.source_artifact_name else "";
+            const stored = if (entry.kind == .asset) entry.context_sources_json else "";
+            if (stream.len == 0 and stored.len == 0) continue;
+            try declared.append(a, .{
+                .table_id = table.identity,
+                .name = try a.dupe(u8, entry.name),
+                .source_artifact = try a.dupe(u8, stream),
+                .context_sources_json = try a.dupe(u8, stored),
+            });
+        }
+    }
+    return declared.items;
+}
+
+/// Recompute every source's inbound dependencies before replacing any
+/// host. An unavailable table retains its last persisted declarations.
 pub fn sync(handle: *h.Handle) !void {
     const root = rootOf(handle);
     const alloc = root.alloc;
-    // Inbound dependents are recomputed from every table's catalog and
-    // persisted on each source; a namespace left unopened here would drop
-    // its declarations from every source's stored topology.
     try tables.ensureDiscovered(root);
-    var dbs = std.ArrayListUnmanaged(*db_mod.DB).empty;
-    defer dbs.deinit(alloc);
-    try dbs.append(alloc, &root.db);
-    var it = root.embedded_tables.valueIterator();
-    while (it.next()) |table| try dbs.append(alloc, &table.*.db);
-
-    // Gather every declared context configuration with its dependent identity.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var declared = std.ArrayListUnmanaged(notices.DeclaredConfig).empty;
-    for (dbs.items) |db| {
-        const identity = (try identityForDb(a, root, db)) orelse continue;
-        for (db.core.index_manager.enrichments.items) |entry| {
-            if (entry.kind != .asset or entry.context_sources_json.len == 0) continue;
-            try declared.append(a, .{ .dependent_table_id = identity, .artifact = try a.dupe(u8, entry.name), .stored_json = try a.dupe(u8, entry.context_sources_json) });
-        }
-    }
+    const open = try openTables(a, root);
+    const inbound_index = try ctx.InboundIndex.build(a, alloc, try declarations(a, open, false));
     // Tables that failed to open this time: their declarations are unknown,
     // not removed, so each source keeps what it last persisted for them.
     var unavailable = std.StringHashMapUnmanaged(void).empty;
@@ -308,26 +327,25 @@ pub fn sync(handle: *h.Handle) !void {
         const id = root.embedded_table_records.get(name.*) orelse continue;
         try unavailable.put(a, try identityAlloc(a, id), {});
     }
-    for (dbs.items) |db| {
-        const identity = (try identityForDb(a, root, db)) orelse continue;
+    for (open) |table| {
+        const db = table.db;
+        const identity = table.identity;
         var inbound = std.ArrayListUnmanaged(notices.DeclaredConfig).empty;
-        for (declared.items) |d| {
-            if (std.mem.eql(u8, d.dependent_table_id, identity)) continue; // own: from its catalog
-            var config = ctx.parseStoredJson(a, d.stored_json) catch continue;
-            defer config.deinit();
-            for (config.sources) |source| if (std.mem.eql(u8, source.table_id, identity)) {
-                try inbound.append(a, d);
-                break;
-            };
+        for (inbound_index.get(identity)) |d| try inbound.append(a, .{
+            .dependent_table_id = d.table_id,
+            .artifact = d.name,
+            .stored_json = d.context_sources_json,
+        });
+        const persisted = if (unavailable.count() != 0) try db.contextPersistedInboundAlloc(alloc) else null;
+        defer if (persisted) |p| p.deinit();
+        if (persisted) |p| {
+            for (p.value.inbound) |d| if (unavailable.contains(d.dependent_table_id)) try inbound.append(a, d);
         }
-        if (unavailable.count() != 0) if (try db.contextPersistedInboundAlloc(a)) |persisted| {
-            for (persisted.value.inbound) |d| if (unavailable.contains(d.dependent_table_id)) try inbound.append(a, d);
-        };
         const reader = try registryFor(root, db, identity);
         try db.setContextDependencyHost(identity, inbound.items, reader, .{ .ptr = root, .deliver = deliver });
     }
     // Deliver anything staged while a dependent was unavailable.
-    for (dbs.items) |db| _ = db.drainContextNoticeOutbox(256) catch {};
+    for (open) |table| _ = table.db.drainContextNoticeOutbox(256) catch {};
 }
 
 /// Restore the persisted topology on a freshly opened table before any write
@@ -341,19 +359,17 @@ pub fn attach(handle: *h.Handle, db: *db_mod.DB, identity: []const u8) !void {
 /// Canonicalize a Lite enrichment's context sources with table names
 /// resolved to identities. Public `context_sources`/`refresh` objects take
 /// precedence; a stored form is re-resolved (never trusted).
-pub fn resolveEnrichment(handle: *h.Handle, alloc: std.mem.Allocator, raw_json: []const u8, cfg: *db_mod.types.EnrichmentConfig) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const resolved: ?[]u8 = if (parsed.value.object.get("context_sources")) |sources|
-        (if (sources == .null) null else try ctx.canonicalFromPublicAlloc(alloc, sources, parsed.value.object.get("refresh"), resolver(handle), @import("../api/indexes.zig").contextFilterLowering()))
+pub fn resolveEnrichment(handle: *h.Handle, alloc: std.mem.Allocator, value: std.json.Value, cfg: *db_mod.types.EnrichmentConfig) !void {
+    if (value != .object) return;
+    const resolved: ?[]u8 = if (value.object.get("context_sources")) |sources|
+        (if (sources == .null) null else try ctx.canonicalFromPublicAlloc(alloc, sources, value.object.get("refresh"), resolver(handle), @import("../api/indexes.zig").contextFilterLowering()))
     else if (cfg.context_sources_json.len != 0)
         try ctx.reresolveStoredAlloc(alloc, cfg.context_sources_json, resolver(handle))
     else
         null;
-    if (resolved) |value| {
+    if (resolved) |stored| {
         if (cfg.context_sources_json.len != 0) alloc.free(cfg.context_sources_json);
-        cfg.context_sources_json = value;
+        cfg.context_sources_json = stored;
     }
 }
 
@@ -365,36 +381,11 @@ pub fn rejectCrossTableCycle(handle: *h.Handle, owner: *db_mod.DB, candidate: db
     var arena = std.heap.ArenaAllocator.init(root.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const owner_id = (try identityForDb(a, root, owner)) orelse return;
-    const Node = struct { table: []const u8, name: []const u8 };
-    var stack = std.ArrayListUnmanaged(Node).empty;
-    var seen = std.StringHashMapUnmanaged(void).empty;
-    // Seed with what the candidate reads.
-    try pushReads(a, &stack, owner_id, candidate.context_sources_json, "");
-    if (candidate.source_artifact_name.len != 0) try stack.append(a, .{ .table = owner_id, .name = candidate.source_artifact_name });
-    var steps: usize = 0;
-    while (stack.pop()) |node| {
-        steps += 1;
-        if (steps > 10_000) return error.ContextSourceFeedbackCycle;
-        if (std.mem.eql(u8, node.table, owner_id) and std.mem.eql(u8, node.name, candidate.name)) return error.ContextSourceFeedbackCycle;
-        const id = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ node.table, node.name });
-        if ((try seen.getOrPut(a, id)).found_existing) continue;
-        const db = dbForIdentity(root, node.table) orelse continue;
-        for (db.core.index_manager.enrichments.items) |entry| {
-            if (!std.mem.eql(u8, entry.name, node.name)) continue;
-            if (entry.source_artifact_name.len != 0) try stack.append(a, .{ .table = node.table, .name = entry.source_artifact_name });
-            if (entry.context_sources_json.len != 0) try pushReads(a, &stack, node.table, entry.context_sources_json, "");
-        }
-    }
-}
-
-fn pushReads(a: std.mem.Allocator, stack: anytype, table: []const u8, stored: []const u8, _: []const u8) !void {
-    var config = ctx.parseStoredJson(a, stored) catch return;
-    defer config.deinit();
-    for (config.sources) |source| {
-        const target = if (source.table_id.len == 0) table else source.table_id;
-        for (source.artifact_names) |name| try stack.append(a, .{ .table = try a.dupe(u8, target), .name = try a.dupe(u8, name) });
-    }
+    const open = try openTables(a, root);
+    const owner_id = for (open) |table| {
+        if (table.db == owner) break table.identity;
+    } else return;
+    try ctx.rejectCrossTableCycle(root.alloc, try declarations(a, open, true), owner_id, candidate.name, candidate.context_sources_json, candidate.source_artifact_name);
 }
 
 /// Re-resolve already parsed configs (index-shorthand path).
@@ -840,6 +831,6 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
         \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"orgs":{"document":{"table":"orgs","key_from":"/org"},"fields":["_artifacts.orgsum"]}}}
     ;
-    try std.testing.expect(api.antfly_db_add_enrichment_json(id, .fromSlice(rootsum)) != .ok);
+    try std.testing.expectEqual(h.capi.ErrorCode.invalid_argument, api.antfly_db_add_enrichment_json(id, .fromSlice(rootsum)));
     try std.testing.expect(handle.db.core.index_manager.getEnrichment(.asset, "rootsum") == null);
 }

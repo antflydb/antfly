@@ -68,32 +68,47 @@ pub const StoreReader = struct {
     primary: *docstore_mod.DocStore,
     probe: Txn,
     scan: ?Txn = null,
+    leased: bool = false,
+    payloads: std.heap.ArenaAllocator,
 
     pub fn init(primary: *docstore_mod.DocStore) !StoreReader {
-        return .{ .primary = primary, .probe = try primary.beginProbeTxn() };
+        return .{ .primary = primary, .probe = try primary.beginProbeTxn(), .payloads = .init(primary.alloc) };
     }
 
     pub fn deinit(self: *StoreReader) void {
         if (self.scan) |*txn| txn.abort();
         self.probe.abort();
+        self.payloads.deinit();
         self.* = undefined;
     }
 
     pub fn reader(self: *StoreReader) store.Reader {
-        return .{ .ptr = self, .get_fn = getImpl, .scan_fn = scanImpl };
+        return .{ .ptr = self, .view_fn = viewImpl, .scan_fn = scanImpl };
     }
 
-    fn getImpl(p: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+    // Each lookup can pin a block or materialize an external vector. The
+    // next operation ends the previous view, even when the probe lives for
+    // a full batch. Backends with transaction-scoped views release on abort.
+    fn endView(self: *StoreReader) !void {
+        if (!self.leased) return;
+        _ = try self.probe.releasePhysicalProbeResults();
+        if (self.probe.payload_session != null) _ = self.payloads.reset(.{ .retain_with_limit = 64 * 1024 });
+        self.leased = false;
+    }
+
+    fn viewImpl(p: *anyopaque, key: []const u8) anyerror!?[]const u8 {
         const self: *StoreReader = @ptrCast(@alignCast(p));
-        const value = self.probe.get(key) catch |err| switch (err) {
+        try self.endView();
+        self.leased = true;
+        return self.probe.getLeasedWithScratch(key, self.payloads.allocator()) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
-        return try alloc.dupe(u8, value);
     }
 
     fn scanImpl(p: *anyopaque, lower: []const u8, upper: []const u8, visitor: store.Reader.Visitor) anyerror!void {
         const self: *StoreReader = @ptrCast(@alignCast(p));
+        try self.endView();
         if (self.scan == null) self.scan = try self.primary.beginCurrentScanTxn();
         var cursor = try self.scan.?.openCursor();
         defer cursor.close();
@@ -195,19 +210,33 @@ pub fn stageForBatch(
 // Generated data as context input
 // ---------------------------------------------------------------------------
 
-const ArtifactKind = notices.SourceSpecs.ArtifactKind;
+const Artifact = notices.SourceSpecs.Artifact;
 
-fn classifyArtifacts(manager: anytype, names: []const []const u8, kinds: []ArtifactKind) void {
-    for (names, kinds) |name, *kind| {
-        kind.* = if (manager.getEnrichment(.asset, name) != null)
+fn classifyArtifacts(manager: anytype, names: []const []const u8, artifacts: []Artifact) void {
+    for (names, artifacts) |name, *artifact| {
+        artifact.* = .{ .kind = if (manager.getEnrichment(.asset, name) != null)
             .asset
         else if (manager.getEnrichment(.embedding, name) != null)
             .embedding
         else if (manager.getEnrichment(.chunk, name) != null)
             .chunk
         else
-            .missing;
+            .missing };
     }
+}
+
+/// Resolve field paths once for the entire batch. Selecting a parent
+/// consumes its full value even when another binding selects a child.
+fn artifactFields(a: Allocator, fields: []const []const u8, name: []const u8) ![]const []const u8 {
+    var paths = std.ArrayListUnmanaged([]const u8).empty;
+    for (fields) |field| {
+        const target = ctx.artifactOfField(field) orelse continue;
+        if (!std.mem.eql(u8, name, target)) continue;
+        const end = ctx.artifacts_prefix.len + name.len;
+        if (field.len == end) return &.{};
+        try paths.append(a, field[end + 1 ..]);
+    }
+    return paths.items;
 }
 
 fn buildSourcesLocked(alloc: Allocator, manager: anytype, declared: []const notices.DeclaredConfig) !notices.SourceSpecs {
@@ -215,14 +244,12 @@ fn buildSourcesLocked(alloc: Allocator, manager: anytype, declared: []const noti
     errdefer specs.deinit();
     if (specs.artifact_names.len != 0) {
         const a = specs.configs[0].arena.allocator();
-        const kinds = try a.alloc(ArtifactKind, specs.artifact_names.len);
-        classifyArtifacts(manager, specs.artifact_names, kinds);
-        specs.artifact_kinds = kinds;
-        var paths = std.ArrayListUnmanaged([]const u8).empty;
-        for (specs.union_fields) |field| if (ctx.artifactOfField(field) != null) {
-            try paths.append(a, field["_artifacts.".len..]);
-        };
-        specs.artifact_fields = paths.items;
+        const artifacts = try a.alloc(Artifact, specs.artifact_names.len);
+        classifyArtifacts(manager, specs.artifact_names, artifacts);
+        for (specs.artifact_names, artifacts) |name, *artifact| {
+            artifact.fields = try artifactFields(a, specs.union_fields, name);
+        }
+        specs.artifacts = artifacts;
     }
     return specs;
 }
@@ -231,24 +258,30 @@ fn buildSourcesLocked(alloc: Allocator, manager: anytype, declared: []const noti
 /// render as parsed JSON (or a JSON string), chunk streams as an array of
 /// payloads in chunk order, and document embeddings as a vector.
 pub fn artifactValuesJsonAlloc(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8) ![]u8 {
-    var local: [ctx.max_fields]ArtifactKind = undefined;
-    const kinds = if (names.len <= local.len) local[0..names.len] else try alloc.alloc(ArtifactKind, names.len);
-    defer if (names.len > local.len) alloc.free(kinds);
+    var local: [ctx.max_fields]Artifact = undefined;
+    const artifacts = if (names.len <= local.len) local[0..names.len] else try alloc.alloc(Artifact, names.len);
+    defer if (names.len > local.len) alloc.free(artifacts);
     {
         manager.catalog_mutex.lockShared();
         defer manager.catalog_mutex.unlockShared();
-        classifyArtifacts(manager, names, kinds);
+        classifyArtifacts(manager, names, artifacts);
     }
     var reader = try StoreReader.init(primary);
     defer reader.deinit();
-    return artifactValuesFromReaderAlloc(alloc, reader.reader(), doc_key, names, kinds);
+    return artifactValuesFromReaderAlloc(alloc, reader.reader(), doc_key, names, artifacts);
 }
 
-fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: []const u8) !void {
-    const public = try @import("../hierarchy_navigation.zig").publicArtifactPayloadAlloc(alloc, raw);
-    defer alloc.free(public);
+fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: []const u8, fields: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
+    const public = (try @import("../hierarchy_navigation.zig").sanitizedArtifactPayloadAlloc(arena.allocator(), raw)) orelse raw;
+    if (fields.len != 0) {
+        // Select after removing private metadata. Opaque text, missing
+        // fields and non-objects have no descendants to project.
+        const value = try ctx.readShadowRow(arena.allocator(), public, fields) orelse return;
+        if (value.object.count() != 0) try ctx.appendCanonicalValue(alloc, out, value);
+        return;
+    }
     if (std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), public, .{})) |value| {
         try ctx.appendCanonicalValue(alloc, out, value);
     } else |err| {
@@ -257,27 +290,28 @@ fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: [
     }
 }
 
-fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key: []const u8, names: []const []const u8, kinds: []const ArtifactKind) ![]u8 {
+fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key: []const u8, names: []const []const u8, artifacts: []const Artifact) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.append(alloc, '{');
-    for (names, kinds, 0..) |name, kind, i| {
-        if (i != 0) try out.append(alloc, ',');
+    for (names, artifacts) |name, artifact| {
+        const kind = artifact.kind;
+        if (artifact.fields.len != 0 and kind != .asset) continue;
+        const before = out.items.len;
+        if (before != 1) try out.append(alloc, ',');
         try ctx.appendJsonString(alloc, &out, name);
         try out.append(alloc, ':');
         const start = out.items.len;
         if (kind == .asset) {
             const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", name);
             defer alloc.free(key);
-            if (try reader.get(alloc, key)) |raw| {
-                defer alloc.free(raw);
-                try appendPayloadValue(alloc, &out, raw);
+            if (try reader.view(key)) |raw| {
+                try appendPayloadValue(alloc, &out, raw, artifact.fields);
             }
         } else if (kind == .embedding) {
             const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc_key, name);
             defer alloc.free(key);
-            if (try reader.get(alloc, key)) |raw| {
-                defer alloc.free(raw);
+            if (try reader.view(key)) |raw| {
                 if (artifact_codec.denseEmbeddingVectorView(raw) catch null) |vector| {
                     try out.append(alloc, '[');
                     for (vector, 0..) |f, j| {
@@ -296,10 +330,12 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key
                 alloc: Allocator,
                 out: *std.ArrayListUnmanaged(u8),
                 start: usize,
-                fn visit(p: *anyopaque, _: []const u8, value: []const u8) anyerror!bool {
+                fn visit(p: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
+                    // A vector derived from a chunk shares its key prefix.
+                    if (!internal_keys.isChunkArtifactRecordKey(key)) return true;
                     const self: *@This() = @ptrCast(@alignCast(p));
                     if (self.out.items.len != self.start + 1) try self.out.append(self.alloc, ',');
-                    try appendPayloadValue(self.alloc, self.out, value);
+                    try appendPayloadValue(self.alloc, self.out, value, &.{});
                     // A member cannot render a chunk array larger than the
                     // maximum source budget. Never publish a partial array.
                     // Stop normally so replicated readers record the prefix
@@ -313,7 +349,9 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key
             if (out.items.len - start >= ctx.max_max_bytes) return error.ContextBudgetExceeded;
             try out.append(alloc, ']');
         }
-        if (out.items.len == start) try out.appendSlice(alloc, "null");
+        if (out.items.len == start) {
+            if (artifact.fields.len == 0) try out.appendSlice(alloc, "null") else out.shrinkRetainingCapacity(before);
+        }
     }
     try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
@@ -340,8 +378,8 @@ const ShadowProjection = struct {
         var row = try ctx.readShadowRow(a, raw, specs.union_fields) orelse return null;
         if (specs.artifact_names.len == 0) return row;
 
-        const values = try artifactValuesFromReaderAlloc(a, reader, change.key, specs.artifact_names, specs.artifact_kinds);
-        const projected = try ctx.readShadowRow(a, values, specs.artifact_fields) orelse return error.InvalidDependencyState;
+        const values = try artifactValuesFromReaderAlloc(a, reader, change.key, specs.artifact_names, specs.artifacts);
+        const projected = try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{});
         if (projected.object.count() != 0) {
             try row.object.put(a, "_artifacts", projected);
         } else {
@@ -781,18 +819,17 @@ pub fn shadowResumeAlloc(alloc: Allocator, primary: *docstore_mod.DocStore, spec
 
 /// Write the page, its cursor and the covered field digest atomically for
 /// local and replicated owners alike.
-pub fn backfillShadowPage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, specs: *const notices.SourceSpecs, page: ScannedPage, persist_cursor: bool, complete: bool) !usize {
+pub fn backfillShadowPage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, specs: *const notices.SourceSpecs, page: ScannedPage, complete: bool) !usize {
     if (specs.isEmpty()) return 0;
     const Pass = struct {
         specs: *const notices.SourceSpecs,
         rows: []const notices.RowChange,
-        persist_cursor: bool,
         complete: bool,
         written: usize = 0,
         fn run(p: *anyopaque, a: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.written = try notices.planBackfillRows(a, reader, plan, self.specs, self.rows, ShadowProjection{});
-            if (self.persist_cursor) try shadow_position.stage(plan, self.specs.fields_digest, if (self.complete) null else self.rows[self.rows.len - 1].key);
+            try shadow_position.stage(plan, self.specs.fields_digest, if (self.complete) null else self.rows[self.rows.len - 1].key);
             if (self.complete) {
                 try plan.put(shadows_complete_key, &self.specs.fields_digest);
             } else if (self.written != 0) {
@@ -805,7 +842,7 @@ pub fn backfillShadowPage(alloc: Allocator, primary: *docstore_mod.DocStore, man
             }
         }
     };
-    var pass = Pass{ .specs = specs, .rows = page.rows, .persist_cursor = persist_cursor, .complete = complete };
+    var pass = Pass{ .specs = specs, .rows = page.rows, .complete = complete };
     try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run, .page = page });
     return pass.written;
 }
@@ -1269,7 +1306,10 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             if (planner.page) |page| try page.checkRows(alloc, &recorder);
             var plan = store.Plan.init(alloc);
             defer plan.deinit();
-            try planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan);
+            planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan) catch |err| {
+                if (err != error.ContextDependencyConflict or planner.page != null or attempt + 1 == max_plan_attempts) return err;
+                continue;
+            };
             if (plan.isEmpty()) return;
             var command = try recorder.commandAlloc(&plan);
             var rebuilds_arena = std.heap.ArenaAllocator.init(alloc);

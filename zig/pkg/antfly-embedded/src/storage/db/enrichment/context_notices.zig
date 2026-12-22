@@ -94,12 +94,15 @@ pub const SourceSpecs = struct {
     artifact_names: []const []const u8 = &.{},
     /// Captured together with the declarations. Looking up the live
     /// enrichment catalog during storage reads would race index DDL.
-    artifact_kinds: []const ArtifactKind = &.{},
-    artifact_fields: []const []const u8 = &.{},
+    artifacts: []const Artifact = &.{},
     /// Some graph spec traverses field-derived or generated edges.
     generated_edges: bool = false,
 
-    pub const ArtifactKind = enum { asset, embedding, chunk, missing };
+    pub const Artifact = struct {
+        kind: enum { asset, embedding, chunk, missing },
+        /// Relative paths for a nested projection, empty for a whole value.
+        fields: []const []const u8 = &.{},
+    };
 
     pub fn deinit(self: *SourceSpecs) void {
         for (self.configs) |*c| c.deinit();

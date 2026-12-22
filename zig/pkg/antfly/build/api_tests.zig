@@ -2107,6 +2107,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned table write source drop table",
             "provisioned table drop cache drain",
             "provisioned writer cache starts DB workers after stable entry installation",
+            "writer cache rejects invalid context topology before publishing a replicated owner",
             "table write source restore acquires lifecycle unless caller reserves it",
             "provisioned native backup restore repeats through shared read and write owners",
             "native backup coordinator quiescence retry is bounded",

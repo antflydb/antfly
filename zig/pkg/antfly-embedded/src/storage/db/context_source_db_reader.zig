@@ -235,14 +235,9 @@ pub fn Adapter(comptime DB: type) type {
         }
 
         fn queryPage(db: *DB, alloc: Allocator, envelope: []const u8, offset: u32, after: []const u8, limit: u32) !context_resolution.Page {
-            var fields: [2]?[]const u8 = undefined;
-            @import("antfly-json").objectFields(alloc, envelope, &.{ "search", "scan" }, &fields) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidContextBinding,
-            };
-            const search_filter = fields[0] orelse return error.InvalidContextBinding;
-            const scan_value = fields[1] orelse "null";
-            const scan_filter = if (std.mem.eql(u8, scan_value, "null")) "" else scan_value;
+            const filters = try context_resolution.queryFilters(alloc, envelope);
+            const search_filter = filters.search orelse return error.InvalidContextBinding;
+            const scan_filter = filters.scan;
             // Once a table scan starts it stays in primary-key order even
             // if a text index becomes available between pages.
             if (after.len != 0) return scanPage(db, alloc, scan_filter, 0, after, limit);

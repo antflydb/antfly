@@ -2626,18 +2626,18 @@ pub const ProvisionedTableWriteCache = struct {
         ttl_binding: server_coordinated_ttl.Binding = .{},
         visibility_binding: server_query_visibility.Binding = .{},
 
-        /// Installs the context host on `db` for this owner's group.
-        fn installContext(self: *RuntimeHookState, db: *db_mod.DB, table_name: []const u8) void {
-            if (self.context_host == null) return;
+        /// Installed once at the DB's final address, before worker activation.
+        fn installContext(self: *RuntimeHookState, db: *db_mod.DB, table_name: []const u8, host: *@import("context_host.zig").Host) !void {
+            self.context_host = host;
             self.context_table_name = table_name;
             self.context_adapter = .{ .call = .{ .ptr = self, .call_fn = contextCall } };
-            db.installContextHost(.{
+            try db.installContextHost(.{
                 .table_id = "",
                 .read_source = self.context_adapter.readSource(),
                 .dispatcher = self.context_adapter.dispatcher(),
                 .replication = self.context_adapter.replication(),
                 .topology = self.context_adapter.topology(),
-            }) catch |err| std.log.warn("context host install deferred table={s} group_id={d} err={s}", .{ table_name, self.group_id, @errorName(err) });
+            });
         }
 
         fn contextCall(ptr: *anyopaque, alloc: std.mem.Allocator, op: @import("antfly_local_sources").storage_db_context_host_json.Op, request: []const u8) anyerror![]u8 {
@@ -2667,15 +2667,11 @@ pub const ProvisionedTableWriteCache = struct {
         db.setResolutionCandidateSource(self.resolution_candidate_source);
         db.setEntitySink(self.entity_sink);
         if (owner_state) |state| {
-            state.group_id = group_id;
+            std.debug.assert(state.group_id == group_id);
             state.leadership_source = self.promotion_leadership_source;
             state.ttl_binding.set(group_id, self.coordinated_ttl);
             db.setCoordinatedTtl(state.ttl_binding.port());
             db.setPromotionOwner(state.owner());
-            if (state.context_host != self.context_host or state.context_table_name.ptr != table_name.ptr) {
-                state.context_host = self.context_host;
-                state.installContext(db, table_name);
-            }
         } else {
             db.setCoordinatedTtl(null);
             db.setPromotionOwner(null);
@@ -2730,6 +2726,20 @@ pub const ProvisionedTableWriteCache = struct {
             }
         }
         cached.deinit(self.alloc);
+    }
+
+    /// Changing replication routes on a running DB would race its workers.
+    /// Keep issued leases on their original owner and reopen on next use.
+    /// Entry installation reserves the retirement slots before publication.
+    fn rebindContextLocked(self: *ProvisionedTableWriteCache, host: ?*@import("context_host.zig").Host) bool {
+        if (self.context_host == host) return false;
+        self.context_host = host;
+        if (self.entries.items.len == 0) return false;
+        lockAtomic(&self.entry_lifecycle_mutex);
+        defer self.entry_lifecycle_mutex.unlock();
+        for (self.entries.items) |entry| self.retireEntryAssumeLifecycleLocked(entry);
+        self.entries.clearRetainingCapacity();
+        return true;
     }
 
     fn refreshRuntimeHooksLocked(self: *ProvisionedTableWriteCache) void {
@@ -3392,8 +3402,6 @@ pub const ProvisionedTableWriteCache = struct {
         }
 
         _ = self.miss_count.fetchAdd(1, .monotonic);
-        const owned_table_name = try self.alloc.dupe(u8, table_name);
-        errdefer self.alloc.free(owned_table_name);
         var opened = try openDbForMode(
             self.alloc,
             path,
@@ -3416,43 +3424,80 @@ pub const ProvisionedTableWriteCache = struct {
             table_name,
             self.online_source_authority,
         );
-        errdefer opened.db.close();
-        const start_bulk_session = opened.start_bulk_session and self.bulkIngestSessionReadyForTable(table_name);
-        if (start_bulk_session) {
-            try opened.db.beginBulkIngestSession();
-            errdefer opened.db.abortBulkIngestSession();
-        }
-        try self.reserveInstalledEntryLifecycleCapacityLocked(1);
-        const owned_entry = try self.alloc.create(Entry);
-        errdefer self.alloc.destroy(owned_entry);
-        owned_entry.* = .{
+        return self.installEntryLocked(&opened.db, .{
             .group_id = group_id,
             .lsm_root_generation = lsm_root_generation,
-            .hot_standby_write_gate_generation = hotStandbyWriteGateCurrentGeneration(self.replication_write_gate),
-            .table_name = owned_table_name,
-            .managed_config_fingerprint = managedConfigFingerprint(metadata.indexes_json),
-            .db = opened.db,
-            .schema_json = if (metadata.schema_json) |value| try self.alloc.dupe(u8, value) else null,
-            .active_leases = 1,
-            .bulk_ingest_session_open = start_bulk_session,
+            .table_name = table_name,
+            .indexes_json = metadata.indexes_json,
+            .schema = .{ .copy = metadata.schema_json },
+            .start_bulk_session = opened.start_bulk_session and self.bulkIngestSessionReadyForTable(table_name),
+        });
+    }
+
+    const EntryInstall = struct {
+        group_id: u64,
+        lsm_root_generation: u64,
+        table_name: []const u8,
+        indexes_json: ?[]const u8,
+        schema: union(enum) { copy: ?[]const u8, take: *PreparedOpen },
+        start_bulk_session: bool = false,
+        seeded: bool = false,
+    };
+
+    /// Consumes the opened DB on every path. Once moved, only the final
+    /// address may own callbacks, start workers or close the DB.
+    fn installEntryLocked(self: *ProvisionedTableWriteCache, db: *db_mod.DB, args: EntryInstall) !CachedDb {
+        const entry = blk: {
+            errdefer db.close();
+            try self.reserveInstalledEntryLifecycleCapacityLocked(1);
+            try self.entries.ensureUnusedCapacity(self.alloc, 1);
+            const name = try self.alloc.dupe(u8, args.table_name);
+            errdefer self.alloc.free(name);
+            const owner = try self.alloc.create(Entry);
+            errdefer self.alloc.destroy(owner);
+            const schema = switch (args.schema) {
+                .copy => |value| if (value) |json| try self.alloc.dupe(u8, json) else null,
+                .take => |prepared| take: {
+                    const json = prepared.schema_json;
+                    prepared.schema_json = null;
+                    break :take json;
+                },
+            };
+            owner.* = .{
+                .group_id = args.group_id,
+                .lsm_root_generation = args.lsm_root_generation,
+                .hot_standby_write_gate_generation = hotStandbyWriteGateCurrentGeneration(self.replication_write_gate),
+                .table_name = name,
+                .runtime_hook_state = .{ .group_id = args.group_id },
+                .managed_config_fingerprint = managedConfigFingerprint(args.indexes_json),
+                .db = db.*,
+                .schema_json = schema,
+                .active_leases = @intFromBool(!args.seeded),
+                .allow_generation_adoption = args.seeded,
+                .allow_active_generation_adoption = args.seeded,
+            };
+            break :blk owner;
         };
-        self.applyRuntimeHooksToDb(&owned_entry.db, owned_entry.table_name, group_id, &owned_entry.runtime_hook_state);
-        try owned_entry.db.activateResolverReplayRuntimes();
-        try self.entries.append(self.alloc, owned_entry);
-        // Artifact-issue mutations invalidate their compact status summary in
-        // the same primary-store batch. Rebuild it on the stable, long-lived
-        // cache owner so healthy repair does not remain indeterminate until an
-        // unrelated reopen. Read-only and short-lived catch-up DBs are gated
-        // out by the DB worker itself.
-        owned_entry.db.startResidentBackgroundWorkersIfNeeded();
-        var cached = CachedDb{
-            .cache = self,
-            .entry = owned_entry,
-            .db = &owned_entry.db,
-            .schema_json = owned_entry.schema_json,
-        };
-        errdefer self.retireFailedOpenLocked(&cached);
-        return cached;
+        errdefer {
+            if (entry.bulk_ingest_session_open) entry.db.abortBulkIngestSession();
+            entry.db.close();
+            if (entry.schema_json) |value| self.alloc.free(value);
+            self.alloc.free(entry.table_name);
+            self.alloc.destroy(entry);
+        }
+        if (args.start_bulk_session) {
+            try entry.db.beginBulkIngestSession();
+            entry.bulk_ingest_session_open = true;
+        }
+        self.applyRuntimeHooksToDb(&entry.db, entry.table_name, entry.group_id, &entry.runtime_hook_state);
+        if (self.context_host) |host| try entry.runtime_hook_state.installContext(&entry.db, entry.table_name, host);
+        try entry.db.activateResolverReplayRuntimes();
+        if (args.seeded) try self.replaceTableMetadataLocked(entry.table_name, args.indexes_json.?, entry.schema_json.?);
+        self.entries.appendAssumeCapacity(entry);
+        // Resident workers must use the stable, long-lived owner. The DB
+        // gates read-only and short-lived catch-up modes itself.
+        entry.db.startResidentBackgroundWorkersIfNeeded();
+        return .{ .cache = self, .entry = entry, .db = &entry.db, .schema_json = entry.schema_json };
     }
 
     fn adoptSeededEntryGenerationLocked(self: *ProvisionedTableWriteCache, entry: *Entry, lsm_root_generation: u64) bool {
@@ -3780,46 +3825,17 @@ pub const ProvisionedTableWriteCache = struct {
 
         var db = opened.* orelse unreachable;
         opened.* = null;
-        errdefer db.close();
-
-        const start_bulk_session = switch (mode) {
-            .default, .default_async, .writer_no_replay => self.bulkIngestSessionReadyForTable(table_name),
-            .startup_catch_up, .restore_repair, .query_readonly, .status_only => false,
-        };
-        if (start_bulk_session) {
-            try db.beginBulkIngestSession();
-            errdefer db.abortBulkIngestSession();
-        }
-
-        const owned_table_name = try self.alloc.dupe(u8, table_name);
-        errdefer self.alloc.free(owned_table_name);
-        try self.reserveInstalledEntryLifecycleCapacityLocked(1);
-        const owned_entry = try self.alloc.create(Entry);
-        errdefer self.alloc.destroy(owned_entry);
-        owned_entry.* = .{
+        return self.installEntryLocked(&db, .{
             .group_id = group_id,
             .lsm_root_generation = lsm_root_generation,
-            .hot_standby_write_gate_generation = hotStandbyWriteGateCurrentGeneration(self.replication_write_gate),
-            .table_name = owned_table_name,
-            .managed_config_fingerprint = managedConfigFingerprint(prepared.indexes_json),
-            .db = db,
-            .schema_json = prepared.schema_json,
-            .active_leases = 1,
-            .bulk_ingest_session_open = start_bulk_session,
-        };
-        self.applyRuntimeHooksToDb(&owned_entry.db, owned_entry.table_name, group_id, &owned_entry.runtime_hook_state);
-        try owned_entry.db.activateResolverReplayRuntimes();
-        prepared.schema_json = null;
-        errdefer owned_entry.deinit(self.alloc, self.backend_runtime);
-        try self.entries.append(self.alloc, owned_entry);
-        owned_entry.db.startResidentBackgroundWorkersIfNeeded();
-        opened.* = null;
-        return .{
-            .cache = self,
-            .entry = owned_entry,
-            .db = &owned_entry.db,
-            .schema_json = owned_entry.schema_json,
-        };
+            .table_name = table_name,
+            .indexes_json = prepared.indexes_json,
+            .schema = .{ .take = prepared },
+            .start_bulk_session = switch (mode) {
+                .default, .default_async, .writer_no_replay => self.bulkIngestSessionReadyForTable(table_name),
+                .startup_catch_up, .restore_repair, .query_readonly, .status_only => false,
+            },
+        });
     }
 
     fn seedCreatedDbLocked(
@@ -3845,34 +3861,14 @@ pub const ProvisionedTableWriteCache = struct {
 
         var db = opened.* orelse unreachable;
         opened.* = null;
-        errdefer db.close();
-
-        const owned_table_name = try self.alloc.dupe(u8, table_name);
-        errdefer self.alloc.free(owned_table_name);
-        const owned_schema_json = try self.alloc.dupe(u8, schema_json);
-        errdefer self.alloc.free(owned_schema_json);
-        try self.reserveInstalledEntryLifecycleCapacityLocked(1);
-        const owned_entry = try self.alloc.create(Entry);
-        errdefer self.alloc.destroy(owned_entry);
-        owned_entry.* = .{
+        _ = try self.installEntryLocked(&db, .{
             .group_id = group_id,
             .lsm_root_generation = lsm_root_generation,
-            .hot_standby_write_gate_generation = hotStandbyWriteGateCurrentGeneration(self.replication_write_gate),
-            .table_name = owned_table_name,
-            .managed_config_fingerprint = managedConfigFingerprint(indexes_json),
-            .db = db,
-            .schema_json = owned_schema_json,
-            .active_leases = 0,
-            .allow_generation_adoption = true,
-            .allow_active_generation_adoption = true,
-        };
-        self.applyRuntimeHooksToDb(&owned_entry.db, owned_entry.table_name, group_id, &owned_entry.runtime_hook_state);
-        try owned_entry.db.activateResolverReplayRuntimes();
-        errdefer owned_entry.deinit(self.alloc, self.backend_runtime);
-
-        try self.replaceTableMetadataLocked(table_name, indexes_json, schema_json);
-        try self.entries.append(self.alloc, owned_entry);
-        owned_entry.db.startResidentBackgroundWorkersIfNeeded();
+            .table_name = table_name,
+            .indexes_json = indexes_json,
+            .schema = .{ .copy = schema_json },
+            .seeded = true,
+        });
     }
 
     pub fn getLocked(
@@ -4672,7 +4668,7 @@ pub const ProvisionedTableWriteCache = struct {
         table_name: []const u8,
         generation_source: ?table_reads.GroupVisibleRootGenerationSource,
     ) !usize {
-        if (self.alloc.ptr != dest.alloc.ptr or self.alloc.vtable != dest.alloc.vtable) {
+        if (self.context_host != dest.context_host or self.alloc.ptr != dest.alloc.ptr or self.alloc.vtable != dest.alloc.vtable) {
             return self.retireAdoptableEntriesForTableLocked(table_name);
         }
 
@@ -7932,12 +7928,11 @@ pub const ProvisionedTableWriteSource = struct {
     ) void {
         cache.lockOpenMutex();
         defer cache.unlockOpenMutex();
+        var drain = false;
+        defer if (drain) cache.drainPendingClosesAssumeOpenMutexHeld();
         lockAtomic(&self.local_db_mutex);
         defer self.local_db_mutex.unlock();
-        if (cache.context_host != self.context_host) {
-            cache.context_host = self.context_host;
-            cache.refreshRuntimeHooksLocked();
-        }
+        if (comptime !control_only_storage_sources) drain = cache.rebindContextLocked(self.context_host);
         cache.online_source_authority = self.online_source_authority;
         cache.setRuntimeHooksLocked(
             self.resolution_candidate_source,
@@ -7953,14 +7948,13 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         group_id: u64,
         owner_state: *ProvisionedTableWriteCache.RuntimeHookState,
-    ) void {
+    ) !void {
         db.setResolutionCandidateSource(self.resolution_candidate_source);
         db.setEntitySink(self.entity_sink);
         owner_state.group_id = group_id;
         owner_state.leadership_source = self.promotion_leadership_source;
         db.setPromotionOwner(owner_state.owner());
-        owner_state.context_host = self.context_host;
-        owner_state.installContext(db, table_name);
+        if (self.context_host) |host| try owner_state.installContext(db, table_name, host);
         // Cold repair owners must report the same durable pending/clear edges
         // as resident writers. DB.close() clears this hook with a callback
         // barrier before table_name leaves the caller's scope.
@@ -15019,7 +15013,7 @@ pub const ProvisionedTableWriteSource = struct {
                 };
             errdefer if (uncached_db) |*owned| owned.close();
             try validateProvisionedDbIdentityNamespaceExpected(identity_namespace, &uncached_db.?);
-            self.applyRuntimeHooksToUncachedDb(&uncached_db.?, table_name, group_id, &uncached_runtime_hook_state);
+            try self.applyRuntimeHooksToUncachedDb(&uncached_db.?, table_name, group_id, &uncached_runtime_hook_state);
             break :db_blk &uncached_db.?;
         };
         defer if (uncached_db) |*owned| owned.close();
@@ -54548,6 +54542,67 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 1), statuses.items.len);
             try std.testing.expectEqual(@as(usize, 1), statuses.items[0].stats.indexes.len);
             try std.testing.expectEqualStrings("semantic_idx", statuses.items[0].stats.indexes[0].name);
+        }
+
+        test "writer cache rejects invalid context topology before publishing a replicated owner" {
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/bad-context-owner", .{tmp.sub_path});
+            defer alloc.free(path);
+
+            // Loading local topology must succeed before any remote callback.
+            var host = @import("context_host.zig").Host{ .primitives = undefined };
+            defer host.deinit();
+            var source = ProvisionedTableWriteSource.init(path, table_catalog.emptyCatalogSource());
+            defer source.deinit();
+            var cache = ProvisionedTableWriteCache.init(alloc);
+            defer cache.deinit();
+            source.bindWriteCaches(&cache, null);
+            _ = source.withContextHost(&host);
+            const key = "\x00\x00__metadata__:context_dependency:host";
+            for ([_]bool{ true, false }) |seed| {
+                var db: ?db_mod.DB = try db_mod.DB.open(alloc, path, .{ .start_optional_runtimes = false, .start_index_workers = false });
+                defer if (db) |*owner| owner.close();
+                try db.?.core.store.put(key, "{");
+                if (seed) {
+                    try std.testing.expectError(error.InvalidContextTopology, cache.seedCreatedDbLocked(&db, 7001, 0, "docs", "{}", "{}"));
+                } else {
+                    var prepared: ProvisionedTableWriteCache.PreparedOpen = .{ .schema_json = try alloc.dupe(u8, "{}") };
+                    defer prepared.deinit(alloc);
+                    if (cache.adoptPreparedOpenLocked(&db, 7001, 0, "docs", .default, &prepared)) |lease| {
+                        var unexpected = lease;
+                        unexpected.deinit(alloc);
+                        return error.TestUnexpectedResult;
+                    } else |err| try std.testing.expectEqual(error.InvalidContextTopology, err);
+                }
+                try std.testing.expect(db == null);
+                try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+            }
+
+            // A failed install must release the writer and permit recovery.
+            var db: ?db_mod.DB = try db_mod.DB.open(alloc, path, .{ .start_optional_runtimes = false, .start_index_workers = false });
+            defer if (db) |*owner| owner.close();
+            try db.?.core.store.put(key, "{\"table_id\":\"srv:7\",\"inbound\":[]}");
+            try cache.seedCreatedDbLocked(&db, 7001, 0, "docs", "{}", "{}");
+            try std.testing.expectEqual(@as(usize, 1), cache.entries.items.len);
+            const entry = cache.entries.items[0];
+            try std.testing.expect(entry.db.core.index_manager.context_replication != null);
+
+            // An unchanged route stays hot. A real change leaves a borrowed
+            // owner intact until the final lease is returned.
+            _ = source.withContextHost(&host);
+            try std.testing.expectEqual(entry, cache.entries.items[0]);
+            {
+                var lease = cache.leaseEntryLocked(entry);
+                defer lease.deinit(alloc);
+                _ = source.withContextHost(null);
+                try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+                try std.testing.expect(lease.entry.?.retired);
+                try std.testing.expectEqual(&host, lease.entry.?.runtime_hook_state.context_host.?);
+            }
+            cache.drainPendingCloses();
+            try std.testing.expectEqual(@as(usize, 0), cache.closing_entries.items.len);
         }
 
         test "provisioned writer cache starts DB workers after stable entry installation" {

@@ -99,7 +99,10 @@ pub fn dependentTablesAlloc(a: Allocator, tables: []const TableInfo, collect: Co
         const configs = try collect.collect_fn(a, t.indexes_json);
         const reads = for (configs) |cfg| {
             if (cfg.context_sources_json.len == 0) continue;
-            var config = ctx.parseStoredJson(a, cfg.context_sources_json) catch continue;
+            var config = ctx.parseStoredJson(a, cfg.context_sources_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
             defer config.deinit();
             const hit = for (config.sources) |src| {
                 if (if (src.table_id.len == 0) t.table_id == source.table_id else std.mem.eql(u8, src.table_id, source_identity)) break true;
@@ -151,6 +154,10 @@ pub fn topologyFromDeclaredAlloc(alloc: Allocator, tables: []const TableInfo, de
     const own = findByName(tables, table_name) orelse return error.ContextSourceTableUnavailable;
     const own_identity = try identityAlloc(a, own.table_id);
     const inbound = try ctx.inboundDeclarationsAlloc(a, declared, own_identity);
+    return encodeTopology(alloc, a, own_identity, inbound);
+}
+
+fn encodeTopology(alloc: Allocator, a: Allocator, own_identity: []const u8, inbound: []const ctx.DeclaredEnrichment) ![]u8 {
     const wire = try a.alloc(notices.DeclaredConfig, inbound.len);
     for (inbound, wire) |d, *w| w.* = .{ .dependent_table_id = d.table_id, .artifact = d.name, .stored_json = d.context_sources_json };
     // Deterministic order: the replicated topology compares byte-for-byte.
@@ -334,7 +341,7 @@ pub const Host = struct {
         digest: [32]u8 = @splat(0),
         valid: bool = false,
         arena: ?std.heap.ArenaAllocator = null,
-        declared: []const ctx.DeclaredEnrichment = &.{},
+        inbound: ctx.InboundIndex = .{},
         any_context_sources: bool = false,
         checked_at_ns: u64 = 0,
 
@@ -376,9 +383,10 @@ pub const Host = struct {
             for (declared) |d| if (d.context_sources_json.len != 0) {
                 any = true;
             };
+            const inbound = try ctx.InboundIndex.build(owned, alloc, declared);
             if (self.arena) |*old| old.deinit();
             self.arena = arena;
-            self.declared = declared;
+            self.inbound = inbound;
             self.any_context_sources = any;
             self.digest = digest;
             self.valid = true;
@@ -389,7 +397,7 @@ pub const Host = struct {
         self.cache.lock();
         if (self.cache.arena) |*arena| arena.deinit();
         self.cache.arena = null;
-        self.cache.declared = &.{};
+        self.cache.inbound = .{};
         self.cache.valid = false;
         self.cache.mutex.unlock();
     }
@@ -522,7 +530,9 @@ pub const Host = struct {
                 self.cache.lock();
                 defer self.cache.mutex.unlock();
                 try self.cache.refreshLocked(cache_allocator, tables, p.collect);
-                return topologyFromDeclaredAlloc(alloc, tables, self.cache.declared, table_name);
+                const own = findByName(tables, table_name) orelse return error.ContextSourceTableUnavailable;
+                const identity = try identityAlloc(a, own.table_id);
+                return encodeTopology(alloc, a, identity, self.cache.inbound.get(identity));
             },
         }
     }
@@ -545,11 +555,7 @@ pub const Host = struct {
 };
 
 fn scanFilter(a: Allocator, envelope_json: []const u8) ![]const u8 {
-    const envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, envelope_json, .{});
-    if (envelope != .object) return "";
-    const v = envelope.object.get("scan") orelse return "";
-    if (v == .null) return "";
-    return std.json.Stringify.valueAlloc(a, v, .{});
+    return (try local.storage_db_enrichment_context_resolution.queryFilters(a, envelope_json)).scan;
 }
 
 /// Keys of the rows matching the storage filter (evaluated by every group),
@@ -895,6 +901,12 @@ test "context host caches catalog declarations until the catalog changes" {
     try std.testing.expect(test_collect_calls > parsed_once);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"dependent_table_id\":\"srv:9\"") != null);
     try std.testing.expect(try host.anyContextSources(alloc, 1 + 2 * std.time.ns_per_s, std.time.ns_per_s));
+    const parsed_twice = test_collect_calls;
+    try std.testing.expectEqualStrings("brief", host.cache.inbound.get("srv:7")[0].name);
+    const again = try host.call(alloc, @backingInt(host_json.Op.topology), 1, "orgs", "");
+    defer alloc.free(again);
+    try std.testing.expectEqualStrings(out, again);
+    try std.testing.expectEqual(parsed_twice, test_collect_calls);
 }
 
 test "distributed admission refuses snapshot searches that need a query embedding" {

@@ -15524,13 +15524,18 @@ pub const DB = struct {
 
     const ShadowPage = struct { done: bool, next_key: ?[]u8 };
 
-    /// Cover existing rows with shadows after a dependent declaration was
-    /// added, one page per call. Returns true when the table is complete; until
-    /// then writes to uncovered rows notify spec-wide (safe over-invalidation).
+    /// Cover existing rows one page at a time. Manual and background
+    /// callers share a durable cursor scoped to the current field set.
+    /// A stale continuation must never certify a skipped prefix.
     pub fn backfillContextShadows(self: *DB, resume_after: []const u8, page_rows: u32) !ShadowPage {
+        if (!self.context_scan_mutex.tryLock()) return error.ContextDependencyConflict;
+        defer self.context_scan_mutex.unlock();
         var specs = try context_dependency_db.captureSources(self.alloc, self.core.index_manager, self.core.apply_mutex);
         defer specs.deinit();
-        return self.backfillContextPage(&specs, resume_after, page_rows, false);
+        if (resume_after.len == 0) return self.backfillContextPage(&specs, "", page_rows, false);
+        const cursor = try context_dependency_db.shadowResumeAlloc(self.alloc, self.core.store, &specs) orelse return .{ .done = true, .next_key = null };
+        defer self.alloc.free(cursor);
+        return self.backfillContextPage(&specs, cursor, page_rows, false);
     }
 
     fn backfillContextPage(self: *DB, specs: *const @import("enrichment/context_notices.zig").SourceSpecs, resume_after: []const u8, page_rows: u32, automatic: bool) !ShadowPage {
@@ -15539,13 +15544,12 @@ pub const DB = struct {
         var scan_view = try self.core.store.beginReadTxn();
         defer scan_view.abort();
         const collect = try ContextPage.scan(self, &scan_view, &arena, resume_after, page_rows);
-        const replicated = self.core.index_manager.context_replication != null;
         // A replicated page is one bounded command; a page whose read set or
         // effects do not fit is retried on a shorter prefix of its rows.
         var rows = collect.rows.items;
         while (true) {
             const done = rows.len == collect.rows.items.len and !collect.full;
-            _ = context_dependency_db.backfillShadowPage(self.alloc, self.core.store, self.core.index_manager, specs, .{ .snapshot = &scan_view, .rows = rows }, automatic or replicated, done) catch |err| switch (err) {
+            _ = context_dependency_db.backfillShadowPage(self.alloc, self.core.store, self.core.index_manager, specs, .{ .snapshot = &scan_view, .rows = rows }, done) catch |err| switch (err) {
                 error.ContextBudgetExceeded => {
                     if (rows.len <= 1) return err;
                     rows = rows[0 .. rows.len / 2];
@@ -55050,16 +55054,15 @@ pub const DB = struct {
     fn scanRelationalRowsVisit(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, visitor: types.ScanVisitor) !void {
         const session = try self.openRelationalReadSession(alloc, from_key, to_key, opts);
         defer session.deinit();
-        const reader = &session.reader;
+        const schema_version = session.schemaVersion();
         const limit = if (opts.limit == 0) @as(u32, 128) else opts.limit;
         var delivered: usize = 0;
         var remaining_bytes: usize = 16 * 1024 * 1024;
         while (delivered < limit) {
-            try session.checkpoint();
-            if (opts.cancellation) |cancellation| if (cancellation.isCancelled()) return error.Canceled;
-            if (opts.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
             if (remaining_bytes == 0) return error.RelationalRowResultTooLarge;
-            var page = try reader.nextPage(alloc, self.backend_runtime.io(), .{ .rows = @min(128, limit - delivered), .output_bytes = remaining_bytes });
+            // The owner and the linked client both enforce the session's
+            // page target, deadline and cancellation at this boundary.
+            var page = try session.nextPage(alloc, self.backend_runtime.io(), .{ .rows = @min(128, limit - delivered), .output_bytes = remaining_bytes });
             defer page.deinit();
             for (page.rows) |row| {
                 try session.checkpoint();
@@ -55068,7 +55071,7 @@ pub const DB = struct {
                     .id = row.key,
                     .hash = row.version,
                     .content_hash = if (opts.include_content_hashes) row.semantic_hash else null,
-                    .relational_schema_version = reader.active.version(),
+                    .relational_schema_version = schema_version,
                     .relational_cursor = row.cursor,
                     .json_null_fields = row.json_null_fields,
                     .document_json = if (opts.include_documents) row.json else null,
@@ -183476,11 +183479,11 @@ test "db context sources keep generated projection scratch bounded to one row" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const padding = try a.alloc(u8, 64 * 1024);
+    const padding = try a.alloc(u8, 1024 * 1024);
     @memset(padding, 'x');
     const payload = try std.mem.concat(a, u8, &.{ "{\"label\":\"yes\",\"unused\":\"", padding, "\"}" });
-    var writes: [64]docstore_mod.KVPair = undefined;
-    for (0..32) |i| {
+    var writes: [20]docstore_mod.KVPair = undefined;
+    for (0..10) |i| {
         const doc = try std.fmt.allocPrint(a, "row{d}", .{i});
         writes[2 * i] = .{ .key = try internal_keys.documentKeyAlloc(a, doc), .value = "{\"body\":\"short\"}" };
         writes[2 * i + 1] = .{ .key = try internal_keys.artifactNamedPrefixAlloc(a, doc, "asset", "classify"), .value = payload };
@@ -183490,7 +183493,7 @@ test "db context sources keep generated projection scratch bounded to one row" {
         \\{"org":{"document":{"key_from":"/org"},"fields":["_artifacts.classify.label","body"]}}
     );
     try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
-    var bounded = @import("../test_allocator.zig").BoundedAllocator.init(alloc, 4 * 1024 * 1024);
+    var bounded = @import("../test_allocator.zig").BoundedAllocator.init(alloc, 2 * 1024 * 1024);
     defer std.debug.assert(bounded.deinit() == 0);
     {
         const original = db.alloc;
@@ -183502,6 +183505,46 @@ test "db context sources keep generated projection scratch bounded to one row" {
     const skey = try @import("enrichment/context_notices.zig").shadowKeyAlloc(a, "row9");
     const shadow = (try db.core.getStoreValue(a, skey)) orelse return error.MissingShadow;
     try std.testing.expectEqualStrings("{\"_artifacts\":{\"classify\":{\"label\":\"yes\"}},\"body\":\"short\"}", shadow[32..]);
+}
+
+test "db context sources lease generated point values and keep the replicated read fence" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-artifact-lease");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .primary_backend = .{ .lsm_memory = .{ .flush_threshold = 1 } },
+    });
+    defer db.close();
+    const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc", "asset", "classify");
+    defer alloc.free(key);
+    const payload = &@as([4096]u8, @splat('x'));
+    try db.core.store.put(key, payload);
+    const backend = db.core.primary_store_owner.lsmBackend().?;
+    // An immutable memory run supports direct borrowing. A compressed
+    // disk block may require an owned decode even for a short lease.
+    try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
+    const command = @import("enrichment/context_dependency_command.zig");
+    var source = try context_dependency_db.StoreReader.init(db.core.store);
+    defer source.deinit();
+    var recorder = command.Recorder.init(alloc, source.reader());
+    defer recorder.deinit();
+    const reader = recorder.reader();
+    const before = backend.snapshotReadStats();
+    for (0..16) |_| try std.testing.expectEqualSlices(u8, payload, (try reader.view(key)).?);
+    const after = backend.snapshotReadStats();
+    try std.testing.expectEqual(before.point_value_copies, after.point_value_copies);
+    try std.testing.expectEqual(before.point_value_borrows + 16, after.point_value_borrows);
+    try std.testing.expectEqual(@as(usize, 1), reader.readCount());
+    var plan = context_dependency_store.Plan.init(alloc);
+    defer plan.deinit();
+    try plan.put(context_dependency_db.shadows_complete_key, &@as([32]u8, @splat(1)));
+    const proposal = try recorder.commandAlloc(&plan);
+    try db.core.store.put(key, "updated");
+    var txn = try db.core.store.beginWriteTxn();
+    defer txn.abort();
+    try std.testing.expectEqual(.conflict, try command.applyTxn(alloc, &txn, proposal));
 }
 
 test "db context sources include the tail of long chunk streams" {
@@ -183520,9 +183563,22 @@ test "db context sources include the tail of long chunk streams" {
         .value = if (i == 4096) "42" else "0",
     };
     try db.core.store.putBatch(writes, &.{});
+    // Derived vectors share their chunk's prefix, but are separate inputs.
+    try db.core.store.put(try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, writes[1].key, "vec"), "99");
     const values = try context_reader_mod.Adapter(DB).artifacts(&db, a, "doc", &.{"chunks"});
     try std.testing.expect(std.mem.endsWith(u8, values, ",42]}"));
     try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, values, ","));
+
+    // The resolver owns a row arena. Parsing thousands of structured
+    // payloads must not leave every chunk's parse tree in that arena.
+    for (writes) |*w| w.value = "{\"b\":2,\"a\":1}";
+    try db.core.store.putBatch(writes, &.{});
+    var bounded = @import("../test_allocator.zig").BoundedAllocator.init(alloc, 512 * 1024);
+    defer std.debug.assert(bounded.deinit() == 0);
+    var row_arena = std.heap.ArenaAllocator.init(bounded.allocator());
+    defer row_arena.deinit();
+    const objects = try context_reader_mod.Adapter(DB).artifacts(&db, row_arena.allocator(), "doc", &.{"chunks"});
+    try std.testing.expectEqual(@as(usize, 4097), std.mem.count(u8, objects, "{\"a\":1,\"b\":2}"));
 }
 
 test "db context sources retain a local table identity across host refresh" {
@@ -183925,6 +183981,22 @@ test "db context sources restart a parked shadow page after a field change" {
     const repaired = (try db.core.getStoreValue(alloc, key)) orelse return error.MissingShadow;
     defer alloc.free(repaired);
     try std.testing.expectEqualStrings("{\"second\":2}", repaired[32..]);
+
+    // A caller-supplied continuation from the previous field set cannot
+    // mark the new one complete without covering its first row.
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = initial }}, null, null);
+    const first = try db.backfillContextShadows("a", 1);
+    defer if (first.next_key) |next| alloc.free(next);
+    try std.testing.expectEqualStrings("a", first.next_key.?);
+    const last = try db.backfillContextShadows(first.next_key.?, 2);
+    defer if (last.next_key) |next| alloc.free(next);
+    try std.testing.expect(last.done);
+    const current = (try db.core.getStoreValue(alloc, key)) orelse return error.MissingShadow;
+    defer alloc.free(current);
+    try std.testing.expectEqualStrings("{\"first\":1}", current[32..]);
+    try std.testing.expect(db.context_scan_mutex.tryLock());
+    defer db.context_scan_mutex.unlock();
+    try std.testing.expectError(error.ContextDependencyConflict, db.backfillContextShadows("", 1));
 }
 
 test "db context sources opened with producers survive adoption by a resident owner" {
@@ -184399,6 +184471,50 @@ fn contextTestDependencyFamiliesAlloc(db: *DB, alloc: Allocator) ![]u8 {
         try out.print(alloc, "{s}:{d}:{d}:{s};", .{ doc, state.generation, state.published_generation, @tagName(state.freshness) });
     }
     return out.toOwnedSlice(alloc);
+}
+
+test "db replicated context replans mixed point reads before proposing" {
+    const alloc = std.testing.allocator;
+    var l = try TestDirectory.init("context-probe-leader");
+    defer l.cleanup();
+    var f = try TestDirectory.init("context-probe-follower");
+    defer f.cleanup();
+    var leader = try DB.open(alloc, l.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer leader.close();
+    var follower = try DB.open(alloc, f.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer follower.close();
+    var pair = ContextReplicaPair{ .leader = &leader, .follower = &follower };
+    leader.setContextReplication(.{ .ptr = &pair, .propose_fn = ContextReplicaPair.propose, .is_owner_fn = ContextReplicaPair.isLeader });
+    const Pass = struct {
+        db: *DB,
+        attempts: usize = 0,
+        const key = context_dependency_db.shadows_complete_key;
+        const original = &@as([32]u8, @splat(1));
+        const changed = &@as([32]u8, @splat(2));
+        fn run(ptr: *anyopaque, a: Allocator, reader: context_dependency_store.Reader, plan: *context_dependency_store.Plan) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempts += 1;
+            try std.testing.expectEqualSlices(u8, original, (try reader.view(key)).?);
+            if (self.attempts == 1) try self.db.core.store.put(key, changed);
+            const next = reader.get(a, key);
+            // Return to the first value before the proposal can be validated.
+            if (self.attempts == 1) try self.db.core.store.put(key, original);
+            const value = (try next).?;
+            defer a.free(value);
+            try plan.put(key, value);
+        }
+    };
+    for ([_]*DB{ &leader, &follower }) |db| try db.core.store.put(Pass.key, Pass.original);
+    var pass = Pass{ .db = &leader };
+    const index = pair.index;
+    try leader.core.index_manager.context_committer.?.commit(alloc, .{ .ptr = &pass, .plan_fn = Pass.run });
+    try std.testing.expectEqual(@as(usize, 2), pass.attempts);
+    try std.testing.expectEqual(index + 1, pair.index);
+    for ([_]*DB{ &leader, &follower }) |db| {
+        const result = (try db.core.getStoreValue(alloc, Pass.key)).?;
+        defer alloc.free(result);
+        try std.testing.expectEqualSlices(u8, Pass.original, result);
+    }
 }
 
 test "db replicated context dependencies apply leader plans identically on every replica" {

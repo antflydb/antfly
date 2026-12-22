@@ -1116,10 +1116,16 @@ pub const DocStore = struct {
         /// Short-lived value lease, released when this transaction aborts.
         /// Immutable LSM bytes may be pinned rather than copied.
         pub fn getLeased(self: *Txn, key: []const u8) ![]const u8 {
+            return self.getLeasedWithScratch(key, null);
+        }
+
+        /// A probe may resolve external vector payloads into the caller's
+        /// scratch. The result is borrowed until scratch or the lease ends.
+        pub fn getLeasedWithScratch(self: *Txn, key: []const u8, scratch: ?Allocator) ![]const u8 {
             if (self.probe) |*probe| {
                 const physical = try probe.getLeased(key);
                 const value = try self.resolveRowValue(key, physical);
-                if (self.payload_session) |session| return try session.get(key, value);
+                if (self.payload_session) |session| return try session.getAlloc(scratch orelse session.arena.allocator(), key, value);
                 if (artifact_payload.isEmbeddingKey(key) and artifact_payload.isReference(value))
                     return error.VectorMigrationReadEpochChanged;
                 return value;
