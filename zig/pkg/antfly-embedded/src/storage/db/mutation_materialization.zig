@@ -1444,7 +1444,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 else => return err,
             };
             defer if (existing_state) |value| alloc.free(value);
-            if (existing_state != null) {
+            if (existing_state != null or retained: {
+                var probe = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                defer probe.abort();
+                break :retained try probe.contains(manifest_key);
+            }) {
                 var previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, doc_key, artifact_name, existing_state);
                 defer previous_state.deinit(alloc);
                 for (previous_state.unit_keys) |previous_key| {
@@ -1453,10 +1457,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (previous_state.chunk_keys) |previous_key| {
                     try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
                 }
-                var block_index: u32 = 0;
-                while (block_index < previous_state.navigation_block_count) : (block_index += 1) {
-                    try appendPreparedOwnedDelete(alloc, artifact_delete_keys, try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, block_index));
-                }
+                try appendObsoleteNavigationDeletes(alloc, doc_key, artifact_name, previous_state, 0, artifact_delete_keys);
             }
             try appendPreparedOwnedDelete(alloc, artifact_delete_keys, try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, doc_key, artifact_name));
             try artifact_delete_keys.append(alloc, state_key);
@@ -1482,7 +1483,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !void {
             var previous_state = DocumentExtractionPreviousState{};
             defer previous_state.deinit(alloc);
-            if (existing_state != null) {
+            if (existing_state != null or from_generation != 0) {
                 previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, doc_key, artifact_name, existing_state);
             }
 
@@ -1594,6 +1595,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try out.append(alloc, '}');
         }
 
+        fn appendObsoleteNavigationDeletes(
+            alloc: Allocator,
+            doc_key: []const u8,
+            artifact_name: []const u8,
+            previous: DocumentExtractionPreviousState,
+            keep: u32,
+            deletes: anytype,
+        ) !void {
+            if (previous.navigation_block_keys.len > 0) {
+                for (previous.navigation_block_keys) |key| {
+                    if (try DocumentExtractionPreviousState.navigationBlockIndex(key) >= keep) try appendOwnedKey(alloc, deletes, key);
+                }
+                return;
+            }
+            var index = keep;
+            while (index < previous.navigation_block_count) : (index += 1) {
+                try appendPreparedOwnedDelete(alloc, deletes, try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, index));
+            }
+        }
+
         pub fn appendDocumentExtractionNavigationBackfill(
             alloc: Allocator,
             db: anytype,
@@ -1614,30 +1635,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (try hierarchy_navigation.matchingBlockCount(alloc, header, summary, generation) != null) return;
             }
 
-            const unit_keys = try documentExtractionStateUnitKeysAlloc(alloc, state);
-            defer freeOwnedConstKeySlice(alloc, unit_keys);
-            const chunk_keys = try documentExtractionStateChunkKeysAlloc(alloc, state);
-            defer freeOwnedConstKeySlice(alloc, chunk_keys);
-            const descriptors = try documentExtractionStateUnitDescriptorsAlloc(alloc, state);
-            defer freeDocumentExtractionUnitDescriptors(alloc, descriptors);
-            if (descriptors.len != unit_keys.len) return error.InvalidDocumentExtractionState;
-
-            for (descriptors, unit_keys) |*descriptor, unit_key| {
-                if (!std.mem.eql(u8, descriptor.key, unit_key)) return error.InvalidDocumentExtractionState;
-                var unit_ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, descriptor.key)) orelse
-                    return error.InvalidDocumentExtractionState;
-                defer unit_ref.deinit(alloc);
-                if (unit_ref.kind != .asset or unit_ref.unit_id == null or
-                    !std.mem.eql(u8, unit_ref.document_id, doc_key) or
-                    !std.mem.eql(u8, unit_ref.name, artifact_name))
-                {
-                    return error.InvalidDocumentExtractionState;
-                }
+            var saved = try DocumentExtractionPreviousState.decodeForArtifact(alloc, state, doc_key, artifact_name, S.ownerField(db, "core").*.index_manager);
+            defer saved.deinit(alloc);
+            const unit_keys = saved.unit_keys;
+            const chunk_keys = saved.chunk_keys;
+            const descriptors = saved.unit_descriptors;
+            for (descriptors) |*descriptor| {
                 if (descriptor.fingerprint.len == 0) {
                     const stored = try S.ownerField(db, "core").*.getStoreValue(alloc, descriptor.key) orelse
                         return error.InvalidDocumentExtractionState;
                     defer alloc.free(stored);
-                    descriptor.fingerprint = try documentExtractionStoredUnitFingerprintAlloc(alloc, stored);
+                    descriptor.fingerprint = try documentExtractionStoredUnitFingerprintAlloc(saved.decoded.?.allocator(), stored);
                 }
             }
 
@@ -1673,15 +1681,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try appendPreparedArtifactCopy(alloc, artifact_writes, block_key, block_value);
             }
 
-            const previous_block_count = try documentExtractionStateNavigationBlockCount(alloc, state);
-            var obsolete_block = block_count;
-            while (obsolete_block < previous_block_count) : (obsolete_block += 1) {
-                try appendPreparedOwnedDelete(
-                    alloc,
-                    artifact_delete_keys,
-                    try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, obsolete_block),
-                );
-            }
+            var txn = try S.ownerField(db, "core").*.store.beginReadTxn();
+            defer txn.abort();
+            const obsolete = try DocumentExtractionPreviousState.scanNavigationBlockKeysFrom(alloc, &txn, doc_key, artifact_name, block_count);
+            defer freeOwnedConstKeySlice(alloc, obsolete);
+            for (obsolete) |key| try appendOwnedKey(alloc, artifact_delete_keys, key);
             const state_key = try assetStateKeyAlloc(alloc, doc_key, artifact_name);
             defer alloc.free(state_key);
             try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, indexed_state);
@@ -6809,8 +6813,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         }
                     }
                 }
-
-                previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, request.doc_key, artifact_name, state);
+            }
+            if (existing_state != null or existing_manifest != null) {
+                previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, request.doc_key, artifact_name, existing_state);
                 for (previous_state.unit_keys) |previous_key| {
                     if (containsDeleteKey(desired_unit_keys.items, previous_key)) continue;
                     try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
@@ -6819,7 +6824,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (containsDeleteKey(desired_chunk_keys.items, previous_key)) continue;
                     try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
                 }
-                if (previous_state.recovered_from_store_scan) {
+                if (existing_state != null and previous_state.recovered_from_store_scan) {
                     try appendOwnedKey(alloc, artifact_delete_keys, state_key);
                 }
             }
@@ -6856,19 +6861,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer alloc.free(block_value);
                 try appendPreparedArtifactCopy(alloc, artifact_writes, block_key, block_value);
             }
-            var obsolete_navigation_block = navigation_block_count;
-            while (obsolete_navigation_block < previous_state.navigation_block_count) : (obsolete_navigation_block += 1) {
-                try appendPreparedOwnedDelete(
-                    alloc,
-                    artifact_delete_keys,
-                    try internal_keys.documentUnitNavigationBlockKeyAlloc(
-                        alloc,
-                        request.doc_key,
-                        artifact_name,
-                        obsolete_navigation_block,
-                    ),
-                );
-            }
+            try appendObsoleteNavigationDeletes(alloc, request.doc_key, artifact_name, previous_state, navigation_block_count, artifact_delete_keys);
 
             const text_indexes: []const []const u8 = request.consumer_indexes;
 
@@ -8002,15 +7995,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 initialized += 1;
             }
             return out;
-        }
-
-        pub fn documentExtractionStateNavigationBlockCount(alloc: Allocator, state: []const u8) !u32 {
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, state, .{});
-            defer parsed.deinit();
-            if (parsed.value != .object) return 0;
-            const value = parsed.value.object.get("navigation_block_count") orelse return 0;
-            if (value != .integer) return error.InvalidDocumentExtractionState;
-            return std.math.cast(u32, value.integer) orelse error.InvalidDocumentExtractionState;
         }
 
         pub fn documentExtractionStateUnitDescriptorFallbackAlloc(alloc: Allocator, object: std.json.ObjectMap) ![]DocumentExtractionUnitDescriptor {
@@ -9393,27 +9377,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             existing_state: ?[]const u8,
         ) !DocumentExtractionPreviousState {
             if (existing_state) |state| {
-                if (loadDocumentExtractionPreviousStateFromJson(alloc, state)) |parsed| {
+                if (DocumentExtractionPreviousState.decodeForArtifact(alloc, state, doc_key, artifact_name, S.ownerField(db, "core").*.index_manager)) |parsed| {
                     return parsed;
                 } else |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => {},
+                    error.InvalidDocumentExtractionState => {},
+                    else => return err,
                 }
             }
-            var recovered = try scanDocumentExtractionPreviousStateFromStore(alloc, db, view, doc_key, artifact_name);
-            recovered.recovered_from_store_scan = existing_state != null;
-            return recovered;
+            return scanDocumentExtractionPreviousStateFromStore(alloc, db, view, doc_key, artifact_name);
         }
 
-        pub fn loadDocumentExtractionPreviousStateFromJson(alloc: Allocator, state: []const u8) !DocumentExtractionPreviousState {
-            var out = DocumentExtractionPreviousState{};
-            errdefer out.deinit(alloc);
-            out.unit_keys = try documentExtractionStateUnitKeysAlloc(alloc, state);
-            out.unit_descriptors = try documentExtractionStateUnitDescriptorsAlloc(alloc, state);
-            out.chunk_keys = try documentExtractionStateChunkKeysAlloc(alloc, state);
-            out.navigation_block_count = try documentExtractionStateNavigationBlockCount(alloc, state);
-            return out;
-        }
+        pub const loadDocumentExtractionPreviousStateFromJson = DocumentExtractionPreviousState.decode;
 
         pub fn loadGraphAssetStateKeysAlloc(
             alloc: Allocator,
@@ -12008,53 +11982,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             doc_key: []const u8,
             artifact_name: []const u8,
         ) !DocumentExtractionPreviousState {
-            var out = DocumentExtractionPreviousState{};
-            errdefer out.deinit(alloc);
-
-            var unit_keys = std.ArrayListUnmanaged([]const u8).empty;
-            errdefer {
-                for (unit_keys.items) |key| alloc.free(@constCast(key));
-                unit_keys.deinit(alloc);
+            const core = S.ownerField(db, "core").*;
+            // Direct precomputation defers chunkers, but a replacement must
+            // still retire their previously published rows.
+            if (view.children_pending and view.chunks.len == 0) {
+                var pin = try core.index_manager.acquireWritePlanSnapshot();
+                defer pin.release();
+                var txn = try core.store.beginReadTxn();
+                defer txn.abort();
+                return DocumentExtractionPreviousState.recover(alloc, &txn, doc_key, artifact_name, pin.plan().unit_chunks);
             }
-            const unit_prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", artifact_name);
-            defer alloc.free(unit_prefix);
-            const unit_rows = try S.ownerField(db, "core").*.store.scanPrefix(alloc, unit_prefix);
-            defer docstore_mod.DocStore.freeResults(alloc, unit_rows);
-            for (unit_rows) |entry| {
-                if (std.mem.eql(u8, entry.key, unit_prefix)) continue;
-                if (internal_keys.isDerivedEmbeddingArtifactKey(entry.key)) continue;
-                try appendOwnedKey(alloc, &unit_keys, entry.key);
-            }
-
-            var chunk_keys = std.ArrayListUnmanaged([]const u8).empty;
-            errdefer {
-                for (chunk_keys.items) |key| alloc.free(@constCast(key));
-                chunk_keys.deinit(alloc);
-            }
-            for (view.chunks) |entry| {
-                const chunk_prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", entry.name);
-                defer alloc.free(chunk_prefix);
-                const chunk_rows = try S.ownerField(db, "core").*.store.scanPrefix(alloc, chunk_prefix);
-                defer docstore_mod.DocStore.freeResults(alloc, chunk_rows);
-                for (chunk_rows) |row| {
-                    if (!internal_keys.isChunkArtifactRecordKey(row.key)) continue;
-                    try appendOwnedKey(alloc, &chunk_keys, row.key);
-                }
-            }
-
-            out.unit_keys = try unit_keys.toOwnedSlice(alloc);
-            out.chunk_keys = try chunk_keys.toOwnedSlice(alloc);
-            out.unit_descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, out.unit_keys.len);
-            for (out.unit_descriptors) |*descriptor| {
-                descriptor.* = .{ .key = "", .fingerprint = "" };
-            }
-            for (out.unit_descriptors, out.unit_keys) |*descriptor, key| {
-                descriptor.* = .{
-                    .key = try alloc.dupe(u8, key),
-                    .fingerprint = "",
-                };
-            }
-            return out;
+            var txn = try core.store.beginReadTxn();
+            defer txn.abort();
+            return DocumentExtractionPreviousState.recover(alloc, &txn, doc_key, artifact_name, view.chunks);
         }
 
         pub fn scanMaterializedChunkSourceStoreBatch(

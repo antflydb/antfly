@@ -37,6 +37,16 @@ pub const BorrowedRead = struct {
 };
 
 pub fn Cursor(comptime Txn: type) type {
+    return CursorImpl(Txn, false);
+}
+
+/// Inventory and retirement need member keys only. Head values still
+/// select the generation and its count, including authoritative absence.
+pub fn KeyCursor(comptime Txn: type) type {
+    return CursorImpl(Txn, true);
+}
+
+fn CursorImpl(comptime Txn: type, comptime keys_only: bool) type {
     return struct {
         const Self = @This();
         const Generation = generations.View(Txn);
@@ -79,6 +89,7 @@ pub fn Cursor(comptime Txn: type) type {
             if (producer) |name| try keys.appendEncodedComponent(&prefix, alloc, name);
             self.head_prefix = try prefix.toOwnedSlice(alloc);
             self.legacy_cursor = try txn.openPhysicalCursorAdapter();
+            if (keys_only) self.legacy_cursor.?.setKeysOnly();
             self.head_cursor = try txn.openPhysicalCursorAdapter();
             self.legacy = self.inLegacyRange(try self.legacy_cursor.?.seekAtOrAfter(self.legacy_prefix));
             try self.loadHead(try self.head_cursor.?.seekAtOrAfter(self.head_prefix));
@@ -153,7 +164,14 @@ pub fn Cursor(comptime Txn: type) type {
             try self.loadHead(entry);
             if (same_scope) {
                 try self.skipLegacyScope();
-                self.members = try self.view.?.openCursor(self.alloc, ordinal +| 1);
+                try self.openMembers(ordinal +| 1);
+            }
+        }
+
+        fn openMembers(self: *Self, ordinal: u32) !void {
+            self.members = try self.view.?.openCursor(self.alloc, ordinal);
+            if (keys_only) {
+                if (self.members.?.physical) |*cursor| cursor.setKeysOnly();
             }
         }
 
@@ -199,7 +217,7 @@ pub fn Cursor(comptime Txn: type) type {
             try self.loadHead(head);
             if (position.members_open) {
                 if (position.ordinal > self.view.?.plan.spec.output.count) return error.ArtifactCatalogCorrupt;
-                self.members = try self.view.?.openCursor(self.alloc, position.ordinal);
+                try self.openMembers(position.ordinal);
             }
             self.legacy = if (position.legacy.len != 0) self.inLegacyRange(try self.legacy_cursor.?.seekAtOrAfter(position.legacy)) else null;
             if (position.legacy.len != 0 and (self.legacy == null or !std.mem.eql(u8, self.legacy.?.key, position.legacy))) return error.EnrichmentSourceChanged;
@@ -260,7 +278,7 @@ pub fn Cursor(comptime Txn: type) type {
                 if (self.view != null and (self.legacy == null or std.mem.order(u8, self.logical_key, self.legacy.?.key) != .gt)) {
                     // The leaf-kind successor preserves neighboring units.
                     try self.skipLegacyScope();
-                    self.members = try self.view.?.openCursor(self.alloc, 0);
+                    try self.openMembers(0);
                     budget.visit(self.view.?.plan.head_key.len);
                     continue;
                 }
@@ -274,6 +292,61 @@ pub fn Cursor(comptime Txn: type) type {
             }
         }
     };
+}
+
+test "producer readiness local receipt migration reads generation heads and skips chunk payloads" {
+    const a = std.testing.allocator;
+    const chunks = @import("artifact_chunk_manifest.zig");
+    const scope = try chunks.scopedKeyAlloc(a, "doc", "chunks", "page");
+    defer a.free(scope);
+    var builder = chunks.Builder.init();
+    try builder.append(0, "replacement");
+    const spec = try generations.Spec.init(.{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) }, scope, @splat(3), builder.finish(), 1);
+    var plan = try generations.Plan.init(a, scope, spec);
+    defer plan.deinit();
+    const logical = try keys.documentUnitChunkArtifactKeyAlloc(a, "doc", "chunks", "page", 0);
+    defer a.free(logical);
+    const encoded = spec.encode();
+    const Txn = struct {
+        head: Entry,
+        legacy: []const u8,
+        opened: usize = 0,
+        const Owner = @This();
+
+        pub const CursorAdapter = struct {
+            owner: *Owner,
+            kind: enum { legacy, head, member },
+            keys_only: bool = false,
+            pub fn setKeysOnly(self: *@This()) void {
+                self.keys_only = true;
+            }
+            pub fn close(_: *@This()) void {}
+            pub fn seekAtOrAfter(self: *@This(), key: []const u8) !?Entry {
+                if (self.kind == .head) return if (self.keys_only) error.MissingHead else self.owner.head;
+                if (!self.keys_only) return error.UnexpectedPayload;
+                if (self.kind == .member) return .{ .key = key, .value = "" };
+                return if (std.mem.order(u8, self.owner.legacy, key) == .lt) null else .{ .key = self.owner.legacy, .value = "" };
+            }
+            pub fn next(_: *@This()) !?Entry {
+                return null;
+            }
+        };
+        pub fn openPhysicalCursorAdapter(self: *Owner) !CursorAdapter {
+            self.opened += 1;
+            return .{ .owner = self, .kind = switch (self.opened) {
+                1 => .legacy,
+                2 => .head,
+                3 => .member,
+                else => return error.UnexpectedCursor,
+            } };
+        }
+    };
+    var txn = Txn{ .head = .{ .key = plan.head_key, .value = &encoded }, .legacy = logical };
+    var cursor = try KeyCursor(Txn).openNamed(a, &txn, "doc", "chunks");
+    defer cursor.close();
+    try std.testing.expectEqualSlices(u8, logical, (try cursor.next()).?.key);
+    try std.testing.expect(try cursor.next() == null);
+    try std.testing.expectEqual(@as(usize, 3), txn.opened);
 }
 
 test "ordered artifact inventory empty generation skips legacy scope with one seek and no member walk" {
