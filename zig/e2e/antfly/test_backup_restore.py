@@ -4665,7 +4665,12 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
     last_status = {}
 
     def ready(api):
-        response = session.get(f"{api}/tables/{table}/indexes/generated", timeout=5)
+        try:
+            response = session.get(f"{api}/tables/{table}/indexes/generated", timeout=5)
+        except (requests.Timeout, requests.ConnectionError) as error:
+            # Retry only the status read within the existing readiness deadline.
+            last_status[api] = {"status_read": type(error).__name__}
+            return None
         if response.status_code in (404, 409, 503):
             return None
         body = _check_response(response)
@@ -4674,6 +4679,17 @@ def _exercise_generated_vectors(cluster, session, provider, *, chunked):
             name: status.get(name)
             for name in (
                 "backfill_state",
+                "backfill_progress",
+                "enrichment_runtime",
+                "replay_applied_sequence",
+                "replay_target_sequence",
+                "projection_checkpoint_status",
+                "projection_checkpoint_applied_sequence",
+                "dense_publish_pending",
+                "dense_vector_projection_pending",
+                "catch_up_active",
+                "replay_catch_up_required",
+                "readiness_state",
                 "source_coverage",
                 "publication",
                 "milestones",

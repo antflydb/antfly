@@ -39452,7 +39452,14 @@ fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.G
             return error.ArtifactPublicationPending;
     }
     if (runtime.artifact_publication_dispatcher) |dispatcher| {
-        const work = try dispatcher.acquireWork();
+        const work = dispatcher.acquireWork() catch |err| {
+            // A follower may already have applied the owner's publication.
+            // It still has to bind the provider revision before checking
+            // acceptance. Missing or stale receipts must not start inference.
+            if (err != error.ArtifactPublicationPending or captured == null) return err;
+            captured.?.observation_only = true;
+            return captured;
+        };
         if (captured) |*token| {
             token.work_token = work;
         } else if (work != null) {
@@ -39473,7 +39480,10 @@ fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_inp
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
-        if (!try token.accepted(&read)) return false;
+        if (!try token.accepted(&read)) {
+            if (token.observation_only) return error.ArtifactPublicationPending;
+            return false;
+        }
     }
     if (try runtime.publication_flights.reconcile(runtime, baseVectorFlightOwner(token)))
         return error.ArtifactPublicationPending;
@@ -52094,6 +52104,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         provider_calls: usize = 0,
         generation: u8 = 1,
         work_generation: u8 = 1,
+        follower: bool = false,
         handoff_on_embed: bool = false,
         stale_submissions: usize = 0,
         pressure_on_dispatch: ?struct { runtime: *EnrichmentRuntime, manager: *resource_manager_mod.ResourceManager } = null,
@@ -52110,6 +52121,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         }
         fn acquire(ptr: *anyopaque, token: *publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.follower) return @import("kernel_error_identity").statusFromError(error.NotLeader);
             token.* = @splat(self.work_generation);
             return .ok;
         }
@@ -52258,6 +52270,10 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         try expect.expectEqual(@as(usize, 0), harness.publications);
     }
     if (fenced) {
+        harness.follower = true;
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        try expect.expectEqual(@as(usize, 0), harness.provider_calls);
+        harness.follower = false;
         harness.handoff_on_embed = true;
         try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
         try expect.expectEqual(@as(usize, 1), harness.provider_calls);
@@ -52292,6 +52308,16 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
     }
     try Step.run(runtime, dense, request, &cache, &sources, &window);
     try expect.expectEqual(@as(usize, 1), harness.provider_calls);
+    if (fenced) {
+        harness.follower = true;
+        defer harness.follower = false;
+        try Step.run(runtime, dense, request, &cache, &sources, &window);
+        harness.generation += 1;
+        defer harness.generation -= 1;
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        try expect.expectEqual(@as(usize, 1), harness.provider_calls);
+        try expect.expectEqual(@as(usize, 1), harness.publications);
+    }
     // Updating operational policy must preserve the exact authority and the
     // accepted causal proof, not just a high-level config hash.
     var policy_cfg = (try db.getEnrichment(alloc, .embedding, "model")).?;

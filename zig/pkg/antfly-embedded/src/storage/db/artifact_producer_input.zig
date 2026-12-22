@@ -90,6 +90,8 @@ pub const Token = struct {
     effect_protocol: u16 = 14,
     /// Process-local authority from before the provider attempt.
     work_token: ?publication.WorkToken = null,
+    /// A replica without an assignment may verify an existing receipt only.
+    observation_only: bool = false,
 
     pub fn deinit(self: *@This()) void {
         if (self.output_guard) |guard| self.alloc.free(@constCast(guard.key));

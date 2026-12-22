@@ -12515,6 +12515,15 @@ fence. They cannot replay the provider or create a replacement through
 that verification path. These runs do not cover generated vectors
 across membership changes.
 
+After the bounded context replay merge, stripped Debug CLI
+`9512fbe31253` passed both Raft cases, chunked QuePaxa and both
+standalone chunked restores. Generated QuePaxa intermittently remained
+queryable with both source documents covered and both vectors searchable
+while the dense projection was still pending. A follower without a work
+assignment may verify a current receipt after resolving the model
+revision. The focused producer test checks that a changed revision
+cannot trigger inference through this path.
+
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
 [journal policy](pkg/antfly/src/storage/replica_protection.zig) reserves
