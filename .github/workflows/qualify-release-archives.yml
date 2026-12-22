@@ -138,6 +138,7 @@ jobs:
             scripts/ci/prepare_zig_dependencies.py
             scripts/ci/zig-dependencies.json
             scripts/packaging/build_zig_release_archive.sh
+            scripts/packaging/stage_server_symbols.sh
             scripts/packaging/verify_native_archives.py
           sparse-checkout-cone-mode: false
 
@@ -148,6 +149,7 @@ jobs:
 
       - name: Build source-declared runtime archives
         env:
+          ANTFLY_RELEASE_SYMBOLS_DIR: ${{ github.workspace }}/dist/release-symbols
           RELEASE_TAG: v0.0.0-qualification
           RUNTIME_PRODUCTS: ${{ needs.plan.outputs.products }}
           BUILD_CONTRACT_SCHEMA: ${{ needs.plan.outputs.build_contract_schema }}

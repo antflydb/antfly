@@ -1367,6 +1367,7 @@ pub const ManifestJournal = struct {
 
     fn persistAttempt(self: *@This(), backend: anytype, root_dir: []const u8, runs: []const Run) !Result {
         const allocator = backend.allocator;
+        if (backend.next_run_id < self.next_run_id) return error.InvalidManifest;
         const current = if (backend.manifest_publish_allow_concurrency and !backend.run_directory_dirty) backend.run_directory else null;
         // Count suffix bytes, not the checkpoint itself: large stores must
         // not checkpoint on every edit merely because their base exceeds 8 MiB.

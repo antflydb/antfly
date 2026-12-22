@@ -15,6 +15,7 @@
 
 """Exercise release assembly with fixture binaries and real product licenses."""
 
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,78 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReleaseLicenseTests(unittest.TestCase):
+    @unittest.skipUnless(
+        all(
+            shutil.which(tool)
+            for tool in ("zig", "llvm-strip", "llvm-nm", "llvm-dwarfdump")
+        ),
+        "Zig and LLVM tools required",
+    )
+    def test_staged_server_has_matching_symbols(self):
+        cache = ROOT / "zig/.zig-cache"
+        cache.mkdir(exist_ok=True)
+        for target in ("aarch64-macos.15.0", "x86_64-linux-musl"):
+            with (
+                self.subTest(target=target),
+                tempfile.TemporaryDirectory(dir=cache) as tmp,
+            ):
+                root = Path(tmp)
+                source = root / "probe.zig"
+                source.write_text(
+                    'const std = @import("std");\n'
+                    'noinline fn probeFrame() void { std.debug.print("probe", .{}); }\n'
+                    "pub fn main() void { probeFrame(); }\n"
+                )
+                linked = root / "linked"
+                subprocess.run(
+                    [
+                        "zig",
+                        "build-exe",
+                        "-O",
+                        "fast",
+                        "-fno-strip",
+                        "-target",
+                        target,
+                        f"-femit-bin={linked}",
+                        str(source),
+                    ],
+                    cwd=ROOT / "zig",
+                    check=True,
+                )
+                staged = root / "antfly"
+                symbols = root / "symbols"
+                subprocess.run(
+                    [
+                        "bash",
+                        ROOT / "scripts/packaging/stage_server_symbols.sh",
+                        target,
+                        linked,
+                        staged,
+                        symbols,
+                        "true",
+                    ],
+                    check=True,
+                )
+                saved = symbols / "antfly"
+                self.assertEqual(saved.read_bytes(), linked.read_bytes())
+                self.assertIn(
+                    b"probeFrame", subprocess.check_output(["llvm-nm", saved])
+                )
+                self.assertNotIn(
+                    b"probeFrame", subprocess.check_output(["llvm-nm", staged])
+                )
+                digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+                self.assertEqual(
+                    (symbols / "antfly.sha256").read_text(), f"{digest}  antfly\n"
+                )
+                if "macos" in target:
+                    uuid = (symbols / "uuid.txt").read_text().strip()
+                    for path in (staged, saved):
+                        info = subprocess.check_output(
+                            ["llvm-dwarfdump", "--uuid", path], text=True
+                        )
+                        self.assertEqual(uuid, info.split()[1])
+
     def test_removed_cli_products_are_rejected_before_building(self):
         for product in ("lite", "inference"):
             with self.subTest(product=product):

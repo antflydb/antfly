@@ -39,6 +39,19 @@ pub const RunMeta = struct {
     oldest_tombstone_unix_ns: u64 = 0,
     visibility_id: u64 = 0,
     gc_requested: bool = false,
+
+    /// Split runs can inherit an older visibility ID. The allocator uses the
+    /// physical ID for the next SST path, independent of read ordering.
+    pub fn validateIds(id: u64, visibility_id: u64, next_run_id: u64) !void {
+        if (id == 0 or id >= next_run_id or visibility_id >= next_run_id) return error.InvalidManifest;
+    }
+
+    /// Both checkpoint and edit writers must enforce the record invariants
+    /// checked by streaming replay before publishing a checksummed frame.
+    pub fn validateForJournal(run: RunMeta, next_run_id: u64) !void {
+        try validateIds(run.id, run.visibility_id, next_run_id);
+        if (run.path.len == 0 or (run.tombstone_count orelse 0) > run.entry_count) return error.InvalidManifest;
+    }
 };
 
 pub const ObsoletePathMeta = struct {
@@ -288,10 +301,10 @@ pub fn decodeAlloc(allocator: std.mem.Allocator, raw: []const u8) anyerror!Owned
         const tombstone_count = if (found_version >= 11) try readTombstoneCount(body, &cursor, entry_count) else null;
         const oldest_tombstone_unix_ns = if (found_version >= 11) try readU64(body, &cursor) else 0;
         const visibility_id = if (found_version >= 11) try readU64(body, &cursor) else legacy_l0_sequence;
-        if (visibility_id >= next_run_id) return error.InvalidManifest;
+        try RunMeta.validateIds(id, visibility_id, next_run_id);
         const gc_requested = if (found_version >= 11) try readU32(body, &cursor) else 0;
         if (gc_requested > 1) return error.InvalidManifest;
-        if (id == 0 or path_len == 0) return error.InvalidManifest;
+        if (path_len == 0) return error.InvalidManifest;
 
         const path = try allocator.dupe(u8, try readSlice(body, &cursor, path_len));
         errdefer allocator.free(path);
@@ -380,10 +393,10 @@ pub fn decodeBorrowedOwnedAlloc(allocator: std.mem.Allocator, raw: []u8) anyerro
         const tombstone_count = if (found_version >= 11) try readTombstoneCount(body, &cursor, entry_count) else null;
         const oldest_tombstone_unix_ns = if (found_version >= 11) try readU64(body, &cursor) else 0;
         const visibility_id = if (found_version >= 11) try readU64(body, &cursor) else legacy_l0_sequence;
-        if (visibility_id >= next_run_id) return error.InvalidManifest;
+        try RunMeta.validateIds(id, visibility_id, next_run_id);
         const gc_requested = if (found_version >= 11) try readU32(body, &cursor) else 0;
         if (gc_requested > 1) return error.InvalidManifest;
-        if (id == 0 or path_len == 0) return error.InvalidManifest;
+        if (path_len == 0) return error.InvalidManifest;
 
         run.* = .{
             .id = id,
@@ -428,6 +441,8 @@ pub fn borrowedRunMeta(run: BorrowedRunMeta) RunMeta {
 /// an incomplete final append from corruption of a complete record.
 pub fn encodeJournalFrameAlloc(allocator: std.mem.Allocator, sequence: u64, checkpoint: bool, removed_runs: []const u64, removed_paths: []const []const u8, manifest: Manifest) ![]u8 {
     if (checkpoint and (removed_runs.len != 0 or removed_paths.len != 0)) return error.InvalidManifest;
+    for (manifest.runs) |run| try run.validateForJournal(manifest.next_run_id);
+    for (manifest.obsolete_paths) |entry| if (entry.path.len == 0) return error.InvalidManifest;
     const encoded = try encodeAlloc(allocator, manifest);
     defer allocator.free(encoded);
     var body: std.ArrayListUnmanaged(u8) = .empty;
@@ -606,6 +621,11 @@ test "manifest tombstone counts round trip and reject impossible values" {
     var split_borrowed = try decodeBorrowedOwnedAlloc(allocator, try allocator.dupe(u8, split_encoded));
     defer split_borrowed.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 1), split_borrowed.runs[0].visibility_id);
+    // A valid visibility ID cannot make a reused physical ID safe.
+    const collision = try encodeAlloc(allocator, .{ .next_run_id = 7, .runs = &runs });
+    defer allocator.free(collision);
+    try std.testing.expectError(error.InvalidManifest, decodeAlloc(allocator, collision));
+    try std.testing.expectError(error.InvalidManifest, decodeBorrowedOwnedAlloc(allocator, collision));
     runs[0].visibility_id = 8;
     const invalid_visibility = try encodeAlloc(allocator, .{ .next_run_id = 8, .runs = &runs });
     defer allocator.free(invalid_visibility);

@@ -60,7 +60,11 @@ class ReleasePromotionTests(unittest.TestCase):
             checkout = text.split("          sparse-checkout: |\n", 1)[1].split(
                 "          sparse-checkout-cone-mode:", 1
             )[0]
-            for tool in ("build_zig_release_archive.sh", "verify_native_archives.py"):
+            for tool in (
+                "build_zig_release_archive.sh",
+                "stage_server_symbols.sh",
+                "verify_native_archives.py",
+            ):
                 self.assertIn("scripts/packaging/" + tool, checkout)
             step = text.split(
                 "      - name: Build source-declared runtime archives\n", 1
@@ -72,6 +76,7 @@ class ReleasePromotionTests(unittest.TestCase):
             )
             self.assertIn(f"path: {controller}\n", text)
             self.assertIn(f"CONTROLLER_ROOT: {controller}\n", step)
+            self.assertIn("ANTFLY_RELEASE_SYMBOLS_DIR:", step)
             self.assertIn("PLATFORM: ${{ toJSON(matrix) }}", step)
             self.assertIn(".outputs.build_contract_schema }}", step)
             compiler = text.split("      - name: Install glibc-linked Zig\n", 1)[

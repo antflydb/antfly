@@ -52,7 +52,7 @@ pub const Validation = struct {
         if (backend.manifestCoordinationIo()) |io| try io.checkCancel();
         if (self.phase == .certificate and self.changes == null) {
             const current = try backend.planningDirectory();
-            if (current.tree.root == self.directory.tree.root) return .valid;
+            if (current.samePublication(self.directory)) return .valid;
             self.latest = try current.fork(backend.allocator);
             self.changes = .init(self.directory, self.latest.?);
             self.rebases += 1;
@@ -83,7 +83,7 @@ pub const Validation = struct {
             self.changes = null;
         };
         if (self.phase == .certificate and self.changes == null and
-            (try backend.planningDirectory()).tree.root == self.directory.tree.root) return .valid;
+            (try backend.planningDirectory()).samePublication(self.directory)) return .valid;
         return .pending;
     }
 
