@@ -11487,7 +11487,7 @@ pub const MetadataHttpService = struct {
         const now = platform_time.monotonicNs();
         const attempt_deadline = now +| @min(2 * std.time.ns_per_s, (deadline -| now) / 2);
         const ack = try @import("../api/distributed_txn.zig").fetchStatementInstall(&client, selected.api_url, range.group, current.name, intent.table, digest, attempt_deadline);
-        try ack.verify(digest, range, selected.replica_root_public_key);
+        try ack.verifyPlacement(digest, range, selected.replica_root_public_key);
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         return ack;
     }
@@ -11898,7 +11898,7 @@ pub const MetadataHttpService = struct {
                 // A placement miss must not start a repair while another
                 // member of this same batch reports cancellation or OOM.
                 var failure: ?anyerror = null;
-                for (slots[0..count], replies[first..][0..count]) |slot, *ack| {
+                for (slots[0..count], replies[first..][0..count], plan.ranges[first..][0..count]) |slot, *ack, route| {
                     ack.* = slot.result catch |err| switch (err) {
                         error.Canceled, error.Cancelled, error.OutOfMemory => return err,
                         else => {
@@ -11906,7 +11906,7 @@ pub const MetadataHttpService = struct {
                             continue;
                         },
                     };
-                    if (ack.term == 0 or ack.index == 0) return error.InvalidTimelinePosition;
+                    try ack.validatePosition(route);
                 }
                 if (failure) |err| {
                     if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;

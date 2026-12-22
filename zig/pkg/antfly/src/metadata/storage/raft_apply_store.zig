@@ -35560,6 +35560,61 @@ pub const RaftApplyStore = struct {
     }
 
     fn statementPlacementKey(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, item: anytype) !?[32]u8 {
+        return self.statementSignerTxn(txn, group, incarnation, item, null);
+    }
+
+    const VoterBinding = struct { table: u64, config: statement_activation.QuePaxaConfig };
+
+    fn statementPreparationKey(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, table: u64, route: statement_activation.Range) !?[32]u8 {
+        return self.statementSignerTxn(txn, group, incarnation, route, if (route.quepaxa) |config| .{ .table = table, .config = config } else null);
+    }
+
+    // Resolve the application and ordered voter roster from replicated
+    // storage. Peer lists and a signed prefix alone cannot identify an
+    // active configuration across replacement or a native return.
+    fn statementVoterMatchesTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, placement: raft_reconciler.PlacementIntent, current: metadata_table_manager.StoreRecord, binding: VoterBinding) !bool {
+        if (!current.live or current.drain_requested) return false;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const shard = placement.record.group_id;
+        var buf: [256]u8 = undefined;
+        if (try stagingGet(txn, try nativeReturnCutoverKey(&buf, group, shard)) != null) return false;
+        const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, group, shard) orelse return false).value;
+        if (genesis.table_id != binding.table or genesis.fk_reservation != null or
+            genesis.split_reservation != null or genesis.restore_reservation != null) return false;
+        const range = try decodeRangeRecord(a, (try stagingGet(txn, try rangeKeyForGroup(&buf, group, shard))) orelse return false);
+        if (range.table_id != binding.table or range.group_id != shard) return false;
+        const table = try decodeTableRecord(a, (try stagingGet(txn, try tableKeyForGroup(&buf, group, binding.table))) orelse return false);
+        if (table.table_id != binding.table) return false;
+        const application = try @import("../../replication/quepaxa_table_identity.zig").routed(group, incarnation, binding.table, table.name);
+        const active = try self.latestQuePaxaSuccessorCutTxn(txn, group, shard);
+        const epoch = if (active) |cut| std.math.add(u64, cut.predecessor_epoch, 1) catch return false else 1;
+        if (binding.config.application != application or binding.config.epoch != epoch) return false;
+        if (try stagingGet(txn, try quepaxaSuccessorPlanKey(&buf, group, shard, epoch)) != null) return false;
+        const serving = if (active) |cut| blk: {
+            const raw = (try stagingGet(txn, try quepaxaSuccessorPlanKey(&buf, group, shard, cut.predecessor_epoch))) orelse return false;
+            const plan = (try successor_plan.Plan.decode(a, raw)).value;
+            const next = successor_plan.Serving{ .plan = plan, .ready = cut };
+            try next.validate();
+            if (plan.metadata_group != group or plan.group != shard or plan.table_id != binding.table or
+                plan.application != application or !std.meta.eql(plan.metadata_incarnation, incarnation)) return false;
+            const updated = next.genesis();
+            if (!updated.matchesSuccessorPlacement(placement)) return false;
+            break :blk updated;
+        } else blk: {
+            if (!genesis.matchesPlacement(placement)) return false;
+            break :blk genesis;
+        };
+        const member = serving.members[@intCast(placement.record.replica_id - 1)];
+        if (current.node_id != member.node_id or current.store_id != member.store_id or
+            current.replica_root_incarnation != member.root_incarnation or
+            !std.meta.eql(current.replica_root_public_key, member.root_public_key)) return false;
+        // matchesPlacementRoster has checked every ordinal against genesis.
+        return std.meta.eql(binding.config, try statement_activation.QuePaxaConfig.init(epoch, application, placement.peer_node_ids));
+    }
+
+    fn statementSignerTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, item: anytype, binding: ?VoterBinding) !?[32]u8 {
         const expected = item.placement;
         var buf: [192]u8 = undefined;
         const key = try placementKeyForGroup(&buf, group, item.group, expected.node);
@@ -35567,7 +35622,7 @@ pub const RaftApplyStore = struct {
         defer raft_reconciler.freeIntentOwned(self.alloc, placement);
         // Repeat the driver's eligibility check at durable apply. A
         // placement can transition protocols after owner discovery.
-        if (placement.record.bootstrap_mode == .quepaxa_genesis) return null;
+        if ((placement.record.bootstrap_mode == .quepaxa_genesis) != (binding != null)) return null;
         if (placement.serving_state != .serving or placement.record.group_id != item.group or
             placement.record.local_node_id != expected.node or placement.store_id != expected.store or
             placement.record.replica_id != expected.replica or placement.record.metadata_version != expected.version or
@@ -35577,6 +35632,7 @@ pub const RaftApplyStore = struct {
         const current = (try self.loadStoreHeaderTxn(txn, group, expected.store)) orelse return null;
         defer metadata_table_manager.freeStore(self.alloc, current);
         if (current.node_id != expected.node or current.store_id != expected.store or current.replica_root_incarnation != expected.root) return null;
+        if (binding) |voter| if (!try self.statementVoterMatchesTxn(txn, group, incarnation, placement, current, voter)) return null;
         const enrolled = self.storeRootEnrollmentPresentTxn(txn, group, .{
             .metadata_incarnation = incarnation,
             .node_id = expected.node,
@@ -36049,14 +36105,14 @@ pub const RaftApplyStore = struct {
                 intent.placement_epoch != prior.placement_epoch + 1 or
                 !std.meta.eql(intent.previous orelse return, try prior.digest(a))) return;
         } else if (intent.placement_epoch != 0) return;
-        // Until the configuration-aware placement validator is selected,
-        // never admit a QuePaxa preparation through the Raft-only key path.
+        // Signer validation alone does not qualify automatic activation.
+        // Require the full transaction and recovery path before rollout.
         if (intent.usesQuePaxa()) return;
         const base = try self.statementRouteAtFenceTxn(txn, group, intent.incarnation, intent.table, intent.ranges, &.{}, .{}, pending != null) orelse return;
         if (base.generation != intent.generation + @as(u64, @intFromBool(pending != null)) or !std.meta.eql(base.definition, intent.definition)) return;
         for (intent.ranges, 0..) |route, i| {
-            const public_key = (try self.statementPlacementKey(txn, group, intent.incarnation, route)) orelse return;
-            if (activate) cmd.acknowledgments[i].verify(digest, route, public_key) catch return;
+            const public_key = (try self.statementPreparationKey(txn, group, intent.incarnation, intent.table, route)) orelse return;
+            if (activate) cmd.acknowledgments[i].verifyPlacement(digest, route, public_key) catch return;
         }
         if (try self.fkTableLockKindTxn(txn, group, intent.table) != null) return;
         if (try restoreStagingLocksTableTxn(txn, group, intent.table) or try backupCohortLocksTableTxn(txn, group, intent.table)) return;
@@ -62616,6 +62672,49 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     defer a.free(initial_bytes);
     try store.applyStandaloneCommand(metadata_group, .{ .apply_initial_placements = initial_bytes });
 
+    const enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(.{
+        .metadata_incarnation = incarnation,
+        .store_id = 101,
+        .node_id = 1,
+        .root_incarnation = roots[0].root_incarnation,
+        .public_key = roots[0].public_key,
+    }, roots[0].seed), .{});
+    defer a.free(enrollment);
+    const candidate = statement_activation.Range{
+        .group = group,
+        .shard = group,
+        .range = group,
+        .bounds = @splat(3),
+        .primary_root = 1,
+        .placement = .{ .node = 1, .store = 101, .replica = 1, .version = 1, .root = roots[0].root_incarnation },
+        .quepaxa = try statement_activation.QuePaxaConfig.init(1, try identity.routed(metadata_group, incarnation, table_id, "docs"), &source_voters),
+    };
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate) == null);
+    }
+    try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = enrollment });
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        const selected = try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate);
+        try std.testing.expectEqualDeep(@as(?[32]u8, roots[0].public_key), selected);
+        try std.testing.expect(try store.statementPlacementKey(&txn, metadata_group, incarnation, candidate) == null);
+        for (0..6) |i| {
+            var wrong = candidate;
+            switch (i) {
+                0 => wrong.quepaxa.?.epoch += 1,
+                1 => wrong.quepaxa.?.application ^= 1,
+                2 => wrong.quepaxa.?.roster[0] ^= 1,
+                3 => wrong.placement.version += 1,
+                4 => wrong.placement.root += 1,
+                else => wrong.quepaxa = null,
+            }
+            try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, wrong) == null);
+        }
+    }
+
     const plan: handoff.ReturnPlan = .{
         .migration = 1,
         .source_group = group,
@@ -62690,6 +62789,11 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     try T.expectPlacement(&store, &target_voters, .native_raft_return, digest);
     try T.apply(&store, 4, command);
     try T.expectPlacement(&store, &target_voters, .native_raft_return, digest);
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate) == null);
+    }
     const previous_source = try store.quepaxaReplicaAdmissionJson(a, metadata_group, .{ .group_id = group, .node_id = 1, .store_id = 101 });
     defer a.free(previous_source);
     try std.testing.expectEqualStrings("null", previous_source);

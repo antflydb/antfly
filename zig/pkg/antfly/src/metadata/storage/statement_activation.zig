@@ -1400,12 +1400,30 @@ pub const Ack = struct {
         root_signing.verify(public_key, &payload, self.signature) catch return error.InvalidTimelineBaseline;
     }
 
-    pub fn verifyPrefix(self: Ack, digest: [32]u8, route: Range, public_key: [32]u8, expected: QuePaxaPrefix) !void {
-        if (self.term != 0 or self.index != expected.index or
-            !std.meta.eql(self.quepaxa orelse return error.InvalidTimelineOwner, expected))
-            return error.InvalidTimelinePosition;
-        const payload = try prefixMessage(digest, route, expected);
+    /// Delivery can check the ordered position before the replicated
+    /// owner resolves the enrolled signing key. This grants no authority.
+    pub fn validatePosition(self: Ack, route: Range) !void {
+        if (self.index == 0) return error.InvalidTimelinePosition;
+        if (route.quepaxa) |expected| {
+            const prefix = self.quepaxa orelse return error.InvalidTimelineOwner;
+            if (self.term != 0 or self.index != prefix.index) return error.InvalidTimelinePosition;
+            if (!std.meta.eql(prefix.config, expected)) return error.InvalidTimelineOwner;
+        } else if (self.quepaxa != null or self.term == 0) return error.InvalidTimelinePosition;
+    }
+
+    /// The storage owner attests the exact installed prefix. Metadata
+    /// independently checks the active configuration and enrolled key.
+    pub fn verifyPlacement(self: Ack, digest: [32]u8, route: Range, public_key: [32]u8) !void {
+        try self.validatePosition(route);
+        const prefix = self.quepaxa orelse return self.verify(digest, route, public_key);
+        const payload = try prefixMessage(digest, route, prefix);
         root_signing.verify(public_key, &payload, self.signature) catch return error.InvalidTimelineBaseline;
+    }
+
+    pub fn verifyPrefix(self: Ack, digest: [32]u8, route: Range, public_key: [32]u8, expected: QuePaxaPrefix) !void {
+        if (!std.meta.eql(self.quepaxa orelse return error.InvalidTimelineOwner, expected))
+            return error.InvalidTimelinePosition;
+        try self.verifyPlacement(digest, route, public_key);
     }
 };
 
@@ -1482,6 +1500,18 @@ test "metadata raft apply store statement frontier distinguishes a voter prefix 
     } };
     const digest = try plan.digest(a);
     const ack = try Ack.signOrdered(a, plan, 0, receipt, signer, prefix);
+    try ack.verifyPlacement(digest, route, signer.public_key);
+    try std.testing.expectError(error.InvalidTimelinePosition, ack.verifyPlacement(digest, legacy, signer.public_key));
+    var wrong_owner = route;
+    wrong_owner.quepaxa = other;
+    try std.testing.expectError(error.InvalidTimelineOwner, ack.verifyPlacement(digest, wrong_owner, signer.public_key));
+    var mixed = ack;
+    mixed.term = 2;
+    try std.testing.expectError(error.InvalidTimelinePosition, mixed.verifyPlacement(digest, route, signer.public_key));
+    mixed = ack;
+    mixed.index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, mixed.verifyPlacement(digest, route, signer.public_key));
+    try std.testing.expectError(error.InvalidTimelineBaseline, ack.verifyPlacement(@splat(1), route, signer.public_key));
     try ack.verifyPrefix(digest, route, signer.public_key, prefix);
     try std.testing.expectError(error.InvalidTimelineOwner, ack.verify(digest, legacy, signer.public_key));
     try std.testing.expectError(error.InvalidTimelineOwner, Ack.sign(a, plan, 0, receipt, signer));
