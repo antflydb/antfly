@@ -14628,6 +14628,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (descriptor.operation == .add_mul_scalar and !metal_runtime.assignedAddMulScalarAvailable(self.provider_impl)) return false;
         const dense_attention = descriptor.operation == .dense_attention_rows or descriptor.operation == .dense_attention_prefix;
         var attention_geometry: ?ops.kernel_descriptor.DenseAttentionRows = null;
+        var attention_shared_decode = false;
         var attention_workspace: ops.kernel_descriptor.WorkspaceRequirement = .{};
         if (dense_attention) {
             if (request.auxiliaries.len != 0 or !directRouteSupported(ctx, descriptor)) return false;
@@ -14643,7 +14644,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return error.InvalidAssignedWorkspace;
             if (request.attention) |binding| {
                 if (binding.attn_or_mask != null or binding.attention_sink.hasMetadata()) return false;
-                if (binding.dense_attention_rows) |rows| if (rows.mask != null) return false;
+                if (binding.dense_attention_rows) |rows| {
+                    if (rows.mask != null) return false;
+                    attention_shared_decode = rows.shared_decode_schedule;
+                }
+                if (binding.dense_attention_prefix) |prefix| attention_shared_decode = attention_shared_decode or prefix.shared_decode_schedule;
             }
             attention_geometry = switch (descriptor.operation) {
                 .dense_attention_rows => |rows| rows,
@@ -14822,6 +14827,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     out_tensor,
                     if (request.workspace) |workspace| toBuf(workspace).metal_tensor orelse return error.InvalidAssignedWorkspace else null,
                     attention_workspace.byte_size,
+                    attention_shared_decode,
                 );
                 break :blk true;
             },
@@ -56785,7 +56791,7 @@ test "Metal exact F16 linear scope lifts the size limit and restores the enclosi
     try std.testing.expect(MetalCompute.compactExactF16(a, &.{1.0e6}) == null);
 }
 
-test "Metal dense F32 cross attention runs the shared decode schedule for one and several queries" {
+test "Metal exact F16 linear scope stores a round-tripping weight in F16 and any other in F32" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -56793,14 +56799,66 @@ test "Metal dense F32 cross attention runs the shared decode schedule for one an
     defer context.deinit(a);
     const compute = context.metal_hosted.compute;
     const cb = compute.ownedComputeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    const dim = 64;
+    const Case = struct { inside_scope: bool, inexact_at: ?usize, expected: metal_runtime_mod.DenseLinearSlotDtype };
+    // One value F16 cannot hold keeps the whole weight F32, wherever it is.
+    const cases = [_]Case{
+        .{ .inside_scope = true, .inexact_at = null, .expected = .f16 },
+        .{ .inside_scope = true, .inexact_at = 0, .expected = .f32 },
+        .{ .inside_scope = true, .inexact_at = dim * dim - 1, .expected = .f32 },
+        .{ .inside_scope = false, .inexact_at = null, .expected = .f32 },
+    };
+    // Slots are keyed by the weight's storage, so every case keeps its own.
+    const storage = try a.alloc([dim * dim]f32, cases.len);
+    defer a.free(storage);
+    var shapes: [cases.len][2]i64 = @splat(.{ dim, dim });
+    var entries: [cases.len]gpu_hosted_store_mod.LazyWeightEntry = undefined;
+    var bufs: [cases.len]MetalCompute.Buf = undefined;
+    for (cases, 0..) |case, index| {
+        // A borrowed checkpoint matrix: every value is a small multiple of 1/64.
+        const values: []f32 = &storage[index];
+        for (values, 0..) |*value, element| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((element + index) % 257)) - 128)) / 64.0;
+        if (case.inexact_at) |element| values[element] = 0.1;
+        entries[index] = .{
+            .tensor_ref = .{ .name = "weight" },
+            .host_loaded = .{ .tensor = .{
+                .data = std.mem.sliceAsBytes(values),
+                .shape = &shapes[index],
+                .dtype = .f32,
+                .name = "weight",
+                .allocator = a,
+                .owns_data = false,
+                .owns_shape = false,
+            } },
+        };
+        bufs[index] = .{ .data = values, .allocator = a, .owned = false, .lazy_entry = &entries[index], .owns_lazy_pin = true, .logical_shape = &shapes[index] };
+        const scope = if (case.inside_scope) MetalCompute.beginExactF16LinearScope(&cb) orelse return error.SkipZigTest else null;
+        defer if (scope) |active| active.deinit();
+        const slot = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = @ptrCast(&bufs[index]), .bias = null, .in_dim = dim, .out_dim = dim })) orelse return error.LinearSlotPreparationDeclined;
+        try std.testing.expectEqual(@backingInt(case.expected), metal_runtime_mod.antfly_metal_decode_runtime_linear_slot_dtype(runtime, slot));
+    }
+}
+
+test "Metal planned cross attention runs the shared decode schedule only for a caller that asks" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    const functions = cb.vtable.kernels.?;
     const runtime = compute.provider_impl.raw_decode_runtime;
+    const route = @import("../execution/kernel_route.zig");
+    const Shape = @import("ml").graph.Shape;
     const heads = 3;
     const dim = 64;
     const width = heads * dim;
     var prng = std.Random.DefaultPrng.init(0x5eed_d3c0);
     const random = prng.random();
     // 1500 keys is a ragged last chunk; 256 is the schedule's floor.
-    for ([_]usize{ 256, 1500 }) |keys| {
+    for ([_]u32{ 256, 1500 }) |keys| {
         const k_values = try a.alloc(f32, keys * width);
         defer a.free(k_values);
         const v_values = try a.alloc(f32, keys * width);
@@ -56811,19 +56869,15 @@ test "Metal dense F32 cross attention runs the shared decode schedule for one an
         defer cb.free(k);
         const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ @intCast(keys), width }));
         defer cb.free(v);
-        for ([_]usize{ 1, 4 }) |queries| {
+        const key_shape = Shape.init(.f32, &.{ keys, width });
+        for ([_]u32{ 1, 4 }) |queries| {
             const q_values = try a.alloc(f32, queries * width);
             defer a.free(q_values);
             for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
             const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ @intCast(queries), width }));
             defer cb.free(q);
-            const before = metal_runtime_mod.runtimeMemorySnapshot(runtime);
-            const output = try cb.crossAttention(q, k, v, null, 1, queries, keys, heads, dim);
-            defer cb.free(output);
-            const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
-            try std.testing.expectEqual(before.shared_decode_attention_calls + queries, after.shared_decode_attention_calls);
-            const actual = try cb.toFloat32(output, a);
-            defer a.free(actual);
+            const expected = try a.alloc(f32, queries * width);
+            defer a.free(expected);
             const scores = try a.alloc(f64, keys);
             defer a.free(scores);
             for (0..queries) |row| for (0..heads) |head| {
@@ -56842,9 +56896,56 @@ test "Metal dense F32 cross attention runs the shared decode schedule for one an
                 for (0..dim) |e| {
                     var value: f64 = 0;
                     for (scores, 0..) |score, key| value += score * v_values[key * width + head * dim + e];
-                    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value / denom)), actual[row * width + head * dim + e], 2e-5);
+                    expected[row * width + head * dim + e] = @floatCast(value / denom);
                 }
             };
+            const query_shape = Shape.init(.f32, &.{ queries, width });
+            const descriptor: ops.kernel_descriptor.Descriptor = .{
+                .operation = .{ .dense_attention_rows = .{ .kind = .cross, .query_rows = queries, .key_rows = keys, .num_heads = heads, .head_dim = dim, .all_keys_visible = true } },
+                .input_count = 3,
+                .input_shapes = .{ query_shape, key_shape, key_shape },
+                .output_shape = query_shape,
+            };
+            const out_bytes = queries * width * @sizeOf(f32);
+            const bindings = [_]route.Binding{
+                .{ .imported_host = .{ .logical = query_shape, .target = .metal } },
+                .{ .imported_host = .{ .logical = key_shape, .target = .metal } },
+                .{ .imported_host = .{ .logical = key_shape, .target = .metal } },
+            };
+            var selected = (try functions.prepareKernelRoute.?(cb.ptr, .{
+                .allocator = a,
+                .implementation = .{ .context = cb.ptr, .table = cb.vtable },
+                .descriptor = &descriptor,
+                .inputs = &bindings,
+                .output = .{ .node = 1, .allocation = 0, .epoch = 0, .logical = query_shape, .writable_bytes = out_bytes },
+            })) orelse return error.MissingOwnedPreparedRoute;
+            defer selected.deinit();
+            const scratch_bytes = selected.requirements.workspace.byte_size;
+            const lease = (try ops.physical_storage.Lease.create(a, cb, out_bytes)).?;
+            defer lease.release();
+            const scratch_lease = (try ops.physical_storage.Lease.create(a, cb, scratch_bytes)).?;
+            defer scratch_lease.release();
+            const output = (try functions.physicalTensorView.?(cb.ptr, .{ .storage = lease, .shape = &.{ @intCast(queries), width } })).?;
+            defer cb.free(output);
+            const scratch = (try functions.physicalTensorView.?(cb.ptr, .{ .storage = scratch_lease, .shape = &.{@intCast(scratch_bytes / @sizeOf(f32))} })).?;
+            defer cb.free(scratch);
+            var invocation: ops.kernel_descriptor.Invocation = .{ .descriptor = &descriptor, .inputs = &.{ q, k, v }, .output = output, .workspace = scratch, .prepared_route = &selected };
+            var attention: @import("../graph/backend_contracts.zig").AttentionContext = .{ .total_sequence_len = keys, .query_sequence_len = queries, .kv_sequence_len = keys };
+            // No binding and a binding that does not ask keep the split
+            // kernels; the asking caller takes one launch pair per query row.
+            for ([_]?bool{ null, false, true }) |asked| {
+                if (asked) |shared| {
+                    attention.dense_attention_rows = .{ .shared_decode_schedule = shared };
+                    invocation.attention = &attention;
+                }
+                const before = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+                try std.testing.expect(try functions.runAssignedKernel.?(cb.ptr, invocation));
+                const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+                try std.testing.expectEqual(before.shared_decode_attention_calls + @as(u64, if (asked orelse false) queries else 0), after.shared_decode_attention_calls);
+                const actual = try cb.toFloat32(output, a);
+                defer a.free(actual);
+                for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-5);
+            }
         }
     }
 }

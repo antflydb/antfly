@@ -47498,7 +47498,8 @@ static int antfly_metal_apply_attention_f32_device_batched(
     size_t key_mask_bytes,
     bool planned_storage,
     void *workspace_handle,
-    size_t workspace_bytes
+    size_t workspace_bytes,
+    bool shared_decode_schedule
 ) {
     if (runtime == NULL || q_handle == NULL || k_handle == NULL || v_handle == NULL || output_handle == NULL) return -1;
     if (runtime->attention_f32_pipeline == nil) return -2;
@@ -47605,7 +47606,8 @@ static int antfly_metal_apply_attention_f32_device_batched(
             }
         }
         if (!planned_storage && (use_split || use_split_multi)) split_partials = runtime->attention_split_partials_buffer;
-        if ((use_split || use_split_multi) && split_partials != nil &&
+        // Only for a caller that asked: the schedule sums in another order.
+        if (shared_decode_schedule && (use_split || use_split_multi) && split_partials != nil &&
             antfly_metal_shared_decode_dense_f32_fits(runtime, batch, kv_len, num_heads, num_kv_heads, head_dim,
                 query_position_offset, kv_position_offset, sliding_window, key_mask != NULL, per_query_bytes))
         {
@@ -47731,7 +47733,7 @@ int antfly_metal_decode_runtime_apply_attention_f32_device_batched(
 ) {
     return antfly_metal_apply_attention_f32_device_batched(runtime, q_handle, q_offset, k_handle, k_offset,
         v_handle, v_offset, batch, q_len, kv_len, num_heads, num_kv_heads, head_dim,
-        query_position_offset, kv_position_offset, sliding_window, total_sequence_len, output_handle, output_offset, NULL, 0, false, NULL, 0);
+        query_position_offset, kv_position_offset, sliding_window, total_sequence_len, output_handle, output_offset, NULL, 0, false, NULL, 0, false);
 }
 
 int antfly_metal_masked_cross_attention(antfly_metal_decode_runtime *runtime,
@@ -47739,16 +47741,16 @@ int antfly_metal_masked_cross_attention(antfly_metal_decode_runtime *runtime,
     size_t heads, size_t head_dim, void *out, size_t oo, const uint8_t *key_mask, size_t key_mask_bytes) {
     if (key_mask == NULL) return -7;
     return antfly_metal_apply_attention_f32_device_batched(runtime, q, qo, k, ko, v, vo, batch,
-        queries, keys, heads, heads, head_dim, 0, 0, 0, keys, out, oo, key_mask, key_mask_bytes, false, NULL, 0);
+        queries, keys, heads, heads, head_dim, 0, 0, 0, keys, out, oo, key_mask, key_mask_bytes, false, NULL, 0, false);
 }
 
 int antfly_metal_cross_attention_planned(antfly_metal_decode_runtime *runtime,
     void *q, size_t qo, void *k, size_t ko, void *v, size_t vo, size_t queries, size_t keys,
-    size_t heads, size_t dim, void *out, size_t oo, void *workspace, size_t workspace_bytes) {
+    size_t heads, size_t dim, void *out, size_t oo, void *workspace, size_t workspace_bytes, bool shared_decode_schedule) {
     size_t total;
     if (__builtin_add_overflow(keys, queries, &total)) return -5;
     return antfly_metal_apply_attention_f32_device_batched(runtime, q, qo, k, ko, v, vo, 1,
-        queries, keys, heads, heads, dim, keys, 0, 0, total, out, oo, NULL, 0, true, workspace, workspace_bytes);
+        queries, keys, heads, heads, dim, keys, 0, 0, total, out, oo, NULL, 0, true, workspace, workspace_bytes, shared_decode_schedule);
 }
 
 int antfly_metal_decode_runtime_florence_window_pack_f32_device(

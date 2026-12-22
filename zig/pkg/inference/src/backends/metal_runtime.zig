@@ -3727,6 +3727,7 @@ pub fn decoderRuntimeDenseAttentionInto(
     out: MetalTensor,
     workspace: ?MetalTensor,
     workspace_bytes: usize,
+    shared_decode_schedule: bool,
 ) !void {
     const inputs = [_]MetalTensor{ q, k, v, out };
     for (inputs) |tensor| {
@@ -3761,6 +3762,7 @@ pub fn decoderRuntimeDenseAttentionInto(
             out.deviceByteOffset(),
             if (workspace) |tensor| tensor.deviceHandle() else null,
             workspace_bytes,
+            shared_decode_schedule,
         ));
     }
     try attentionDeviceCompleted(antfly_metal_dense_attention_planned(
@@ -21731,7 +21733,7 @@ pub extern fn antfly_metal_decode_runtime_apply_attention_f32(
     output: [*c]f32,
 ) c_int;
 extern fn antfly_metal_cross_attention_workspace(runtime: *RawMetalDecodeRuntime, queries: usize, keys: usize, heads: usize, dim: usize, live_prefix: bool, bytes: *usize) c_int;
-extern fn antfly_metal_cross_attention_planned(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, output: ?*anyopaque, output_offset: usize, workspace: ?*anyopaque, workspace_bytes: usize) c_int;
+extern fn antfly_metal_cross_attention_planned(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, output: ?*anyopaque, output_offset: usize, workspace: ?*anyopaque, workspace_bytes: usize, shared_decode_schedule: bool) c_int;
 pub extern fn antfly_metal_dense_suffix_attention_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 extern fn antfly_metal_dense_attention_workspace(runtime: *RawMetalDecodeRuntime, q_rows: usize, k_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, bytes: *usize) c_int;
 extern fn antfly_metal_dense_attention_planned(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, q_rows: usize, k_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, out: ?*anyopaque, oo: usize, workspace: ?*anyopaque, workspace_offset: usize, workspace_bytes: usize) c_int;
