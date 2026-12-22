@@ -7121,6 +7121,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_overlay():
+            # The two lengths disclose independent protected comparisons.
+            return reads.execute(
+                "SELECT overlay('abc' PLACING repeat(chr(88), "
+                "CASE WHEN r.notes = %s THEN 2 ELSE 1 END) FROM 2 FOR "
+                "CASE WHEN l.notes = %s THEN 2 ELSE 1 END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_numeric_label():
             # Only the separator and the divisor depend on private inputs.
             return reads.execute(
@@ -7576,6 +7589,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ("ab", "ba"),
             ]
             assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
+            assert protected_overlay() == [("aXX",), ("aXc",), ("aXc",)]
             assert protected_numeric_label() == [("rows-3",), ("rows/1",), ("rows/1",)]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
@@ -7791,6 +7805,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text_part,
             protected_text_slice,
             protected_padding,
+            protected_overlay,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,
@@ -7910,6 +7925,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text_part,
             protected_text_slice,
             protected_padding,
+            protected_overlay,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,
@@ -8024,6 +8040,26 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 assert reads.execute(
                     prefix_query, (prefix,), prepare=True
                 ).fetchall() == [row for row in rows if row[0].startswith(prefix)]
+
+        for expression in (
+            "left(_id, 2)",
+            "substr(_id, 1, 2)",
+            "substring(_id, 1, 2)",
+            "split_part(_id, '-', 1)",
+        ):
+            query = f"SELECT _id, visits, notes FROM range_records WHERE {expression} = %s ORDER BY _id"
+
+            def part(key):
+                return (
+                    key.split("-", 1)[0]
+                    if expression.startswith("split_part")
+                    else key[:2]
+                )
+
+            for prefix in ("", "0", "0-", part(split_key), "z-", "missing"):
+                assert reads.execute(query, (prefix,), prepare=True).fetchall() == [
+                    row for row in rows if part(row[0]) == prefix
+                ]
 
         for operator, pattern, expected in (
             ("LIKE", "0-lower", rows[:1]),
@@ -8620,6 +8656,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text_part,
             protected_text_slice,
             protected_padding,
+            protected_overlay,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,

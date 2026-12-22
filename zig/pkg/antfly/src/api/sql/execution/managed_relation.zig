@@ -82,6 +82,7 @@ const ScalarInputs = struct {
             .abs,       .ceil,         .floor,        .round,      .trunc,
             .sign,      .sqrt,         .power,        .mod,        .concat,
             .concat_ws, .lpad,         .rpad,         .initcap,    .ascii,
+            .overlay,   .repeat,       .chr,
         }) |builtin| {
             if (std.mem.eql(u8, name, @tagName(builtin))) return builtin;
         }
@@ -1649,5 +1650,32 @@ test "managed text padding binds private width and fill inputs" {
     try ScalarInputs.visitProjection(inputs, &padded);
     try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
     const malformed: Scalar = .{ .call = .{ .name = "rpad", .args = &.{&label} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+}
+
+test "managed overlay binds private repetition and optional removal count" {
+    const Scalar = local.sql_ast.Scalar;
+    const text: Scalar = .{ .literal = .{ .string = "abc" } };
+    const code: Scalar = .{ .literal = .{ .integer = 88 } };
+    const character: Scalar = .{ .call = .{ .name = "chr", .args = &.{&code} } };
+    const copies: Scalar = .{ .column = "copies" };
+    const replacement: Scalar = .{ .call = .{ .name = "repeat", .args = &.{ &character, &copies } } };
+    const start: Scalar = .{ .literal = .{ .integer = 2 } };
+    const length: Scalar = .{ .column = "removed" };
+    const args = [_]*const Scalar{ &text, &replacement, &start, &length };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "copies", "unused", "removed" },
+        .selected = &selected,
+    };
+    const implicit: Scalar = .{ .call = .{ .name = "overlay", .args = args[0..3] } };
+    try ScalarInputs.visitProjection(inputs, &implicit);
+    try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and !selected.isSet(2));
+    const explicit: Scalar = .{ .call = .{ .name = "overlay", .args = &args } };
+    try ScalarInputs.visitProjection(inputs, &explicit);
+    try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
+    const malformed: Scalar = .{ .call = .{ .name = "overlay", .args = args[0..2] } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }
