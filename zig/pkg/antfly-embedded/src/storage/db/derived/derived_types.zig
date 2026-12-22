@@ -72,7 +72,19 @@ pub const DerivedSparseEmbeddingWrite = struct {
     values: []const f32,
 };
 
+/// Borrowed only for the local writer call. Logical retirements are in
+/// DerivedBatch.deleted_keys. Physical deletes can additionally include
+/// optional receipts or rows whose virtual chunk identity survives.
+pub const LocalChunkReplacement = struct {
+    writes: []const @import("../../docstore.zig").KVPair,
+    deletes: []const []const u8,
+    text_keys: []const []const u8,
+};
+
 pub const DerivedBatch = struct {
+    /// Request-local. Neither the durable codec nor batch clones carry
+    /// pending primary mutations into projection replay.
+    local_chunks: ?*const LocalChunkReplacement = null,
     sequence: u64 = 0,
     documents: []const DerivedDocument = &.{},
     deleted_keys: []const []const u8 = &.{},

@@ -62065,6 +62065,9 @@ fn appendGeneratedBatchFromEnrichment(
 ) !enrichment_runtime_mod.GeneratedRecordCommit {
     const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.read_only) return error.ReadOnly;
+    if (batch.local_chunks != null and (source_guards.len != 1 or source_guards[0].local_chunks == null or
+        artifact_promotions.len != 0 or artifact_delete_keys.len != 0))
+        return error.InvalidGeneratedSourceGuard;
     if (artifact_promotions.len == 0 and artifact_delete_keys.len == 0 and source_guards.len == 0 and fence == null)
         return .{ .sequence = try appendDerivedBatchFromEnrichment(ctx_ptr, batch) };
 
@@ -62074,11 +62077,11 @@ fn appendGeneratedBatchFromEnrichment(
     try enforceReplicationWriteGateContext(&batch_ctx);
     var snapshot_replay = try acquireSnapshotReplayContext(&batch_ctx);
     defer if (snapshot_replay) |*lease| lease.release();
-    const replay_deleted_keys = try concatKeyViews(batch_ctx.alloc, batch.deleted_keys, artifact_delete_keys);
-    defer batch_ctx.alloc.free(replay_deleted_keys);
     var replay_batch = batch;
-    replay_batch.deleted_keys = replay_deleted_keys;
-    var sync_targets = try collectManagedSyncTargets(batch_ctx.alloc, batch_ctx.index_manager, replay_batch);
+    if (artifact_delete_keys.len != 0)
+        replay_batch.deleted_keys = try concatKeyViews(batch_ctx.alloc, batch.deleted_keys, artifact_delete_keys);
+    defer if (artifact_delete_keys.len != 0) batch_ctx.alloc.free(replay_batch.deleted_keys);
+    var sync_targets = try collectManagedSyncTargetsWithGeneratedSource(batch_ctx.alloc, batch_ctx.index_manager, replay_batch, if (batch.local_chunks != null) false else null);
     defer sync_targets.deinit(batch_ctx.alloc);
 
     var staged_key_set = std.StringHashMapUnmanaged(void).empty;
@@ -62162,6 +62165,14 @@ fn appendGeneratedBatchFromEnrichment(
         );
     }
 
+    if (batch.local_chunks) |chunks| {
+        // No asset source markers or vector promotions for standalone
+        // chunk rows. Keep the physical batch in the guarded replay commit.
+        try store_writes.ensureUnusedCapacity(batch_ctx.alloc, chunks.writes.len + 1);
+        store_writes.appendSliceAssumeCapacity(chunks.writes);
+        try store_delete_keys.appendSlice(batch_ctx.alloc, chunks.deletes);
+    }
+
     try lockApplyForPortableRuntimeContext(&batch_ctx);
     var apply_mutex_held = true;
     errdefer if (apply_mutex_held) batch_ctx.apply_mutex.unlockExclusive();
@@ -62175,7 +62186,20 @@ fn appendGeneratedBatchFromEnrichment(
     try requireArtifactProducerMutableContext(&batch_ctx);
     try enforceReplicationWriteGateContext(&batch_ctx);
     const sequence = batch_ctx.store.reserveNextReplaySequence(1);
-    const payload = try encodeChangeRecordPayload(&batch_ctx, replay_batch, sequence);
+    // Prepared ordinals are unique and disjoint from the retired rows.
+    // Encode their borrowed keys directly. A generated text deletion must
+    // survive restart without withdrawing independently served embeddings.
+    const payload = if (batch.local_chunks) |chunks|
+        try change_journal_mod.encodeRecord(batch_ctx.alloc, .{
+            .sequence = sequence,
+            .target_hints = &.{ .full_text, .graph },
+            .changed_doc_keys = chunks.text_keys,
+            .deleted_doc_keys = batch.deleted_keys,
+            .overwritten_doc_keys = batch.overwritten_doc_keys,
+            .changed_artifact_keys = batch.changed_artifact_keys,
+        })
+    else
+        try encodeChangeRecordPayload(&batch_ctx, replay_batch, sequence);
     defer batch_ctx.alloc.free(payload);
     var owned_counter_keys = std.ArrayListUnmanaged([]u8).empty;
     defer {
@@ -62187,7 +62211,7 @@ fn appendGeneratedBatchFromEnrichment(
         for (owned_counter_values.items) |value| batch_ctx.alloc.free(value);
         owned_counter_values.deinit(batch_ctx.alloc);
     }
-    try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, store_delete_keys.items, store_promotions, batch.changed_artifact_keys, &owned_counter_keys, &owned_counter_values);
+    try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, store_delete_keys.items, store_promotions, if (batch.local_chunks == null) batch.changed_artifact_keys else &.{}, &owned_counter_keys, &owned_counter_values);
     try DB.appendDenseArtifactCounterMutationsWithPromotions(
         batch_ctx.alloc,
         batch_ctx.store,
