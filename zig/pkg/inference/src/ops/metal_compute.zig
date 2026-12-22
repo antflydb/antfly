@@ -49103,12 +49103,13 @@ test "metal_compute: layer norm forward matches native across hidden widths" {
 
     const allocator = std.testing.allocator;
     const dims = [_]usize{ 768, 320, 192, 100, 48, 33 };
-    const rows: usize = 6;
+    // One row takes the same threaded reduction as several rows.
+    const row_counts = [_]usize{ 6, 1 };
     const eps: f32 = 1e-7;
 
     var worst_overall: f32 = 0.0;
     var worst_dim: usize = 0;
-    for (dims) |dim| {
+    for (row_counts) |rows| for (dims) |dim| {
         const total = rows * dim;
         const x = try allocator.alloc(f32, total);
         defer allocator.free(x);
@@ -49168,7 +49169,7 @@ test "metal_compute: layer norm forward matches native across hidden widths" {
                 baseline = try allocator.dupe(f32, metal_data);
             }
         }
-    }
+    };
     std.debug.print(
         "\n[audit] layerNorm forward max|delta|={d} (worst dim={d})\n",
         .{ worst_overall, worst_dim },

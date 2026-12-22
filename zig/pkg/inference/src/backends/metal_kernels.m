@@ -49867,6 +49867,16 @@ int antfly_metal_layer_norm_buffers_ready(antfly_metal_decode_runtime *runtime) 
     return runtime != NULL && runtime->layer_norm_pipeline != nil;
 }
 
+// A single decode row takes the row-moments tree (one 256-thread group)
+// instead of the serial one-thread kernel: 768 columns cost about 150 us of
+// GPU time serially, and a decoder block runs three norms per token.
+// ANTFLY_METAL_DISABLE_SINGLE_ROW_LAYER_NORM_TREE=1 restores the serial kernel.
+static BOOL antfly_metal_layer_norm_rows_tree(size_t rows, size_t hidden_size) {
+    static int single_row = -1;
+    if (single_row < 0) single_row = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SINGLE_ROW_LAYER_NORM_TREE")) ? 0 : 1;
+    return hidden_size >= 128 && (rows > 1 || (rows == 1 && single_row == 1));
+}
+
 int antfly_metal_layer_norm_buffers(
     antfly_metal_decode_runtime *runtime,
     void *input_handle, size_t input_offset,
@@ -49909,7 +49919,7 @@ int antfly_metal_layer_norm_buffers(
         BOOL encoder_owned = YES;
         id<MTLComputeCommandEncoder> encoder = antfly_metal_scoped_compute_encoder_for(runtime, command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_RMS_NORM, &encoder_owned);
         if (encoder == nil) return -11;
-        const BOOL use_rows_pipeline = rows > 1 && hidden_size >= 128 && runtime->layer_norm_rows_pipeline != nil;
+        const BOOL use_rows_pipeline = antfly_metal_layer_norm_rows_tree(rows, hidden_size) && runtime->layer_norm_rows_pipeline != nil;
         antfly_metal_set_compute_pipeline(encoder, (use_rows_pipeline ? runtime->layer_norm_rows_pipeline : runtime->layer_norm_pipeline));
         antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, weight_buffer, weight_offset, bias_buffer, bias_offset, output_buffer, output_offset, &params, sizeof(params));
         if (use_rows_pipeline) {
@@ -50035,7 +50045,7 @@ int antfly_metal_residual_layer_norm_buffers(
         id<MTLComputeCommandEncoder> encoder = antfly_metal_scoped_compute_encoder_for(runtime, command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_RMS_NORM, &encoder_owned);
         if (encoder == nil) return -11;
         id<MTLComputePipelineState> rows_pipeline = sum_buffer ? runtime->layer_norm_add_sum_rows_pipeline : runtime->layer_norm_add_rows_pipeline;
-        const BOOL use_rows_pipeline = rows > 1 && hidden_size >= 128 && rows_pipeline != nil;
+        const BOOL use_rows_pipeline = antfly_metal_layer_norm_rows_tree(rows, hidden_size) && rows_pipeline != nil;
         antfly_metal_set_compute_pipeline(encoder, use_rows_pipeline ? rows_pipeline : scalar_pipeline);
         if (sum_buffer) {
             antfly_metal_bind_six_buffers_only(encoder, a_buffer, a_offset, b_buffer, b_offset, weight_buffer, weight_offset, bias_buffer, bias_offset, sum_buffer, sum_offset, output_buffer, output_offset);
