@@ -8187,12 +8187,27 @@ interval. The original pattern still runs before LIMIT. Leading wildcards,
 negation, case folding, escapes and patterns over 1,024 bytes disable
 this optimization.
 
+When both inclusive bounds resolve to the same routable key, the planner
+requests a point read. It still checks the original predicate, since the
+key can fall in a gap between two members of an `IN` list. The existing
+snapshot barrier for joins and public filtering before decryption still
+apply.
+
 Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
 `starts_with`, `strpos`, `replace`, `split_part`, `LIKE`, `ILIKE`,
 `substring` / `substr`, `left`, `right`, `trim` / `btrim`, `ltrim`, `rtrim`,
 `reverse`, `translate`, `char_length` and `character_length`. All operands
 require the corresponding grants, including a protected pattern,
 encoding, delimiter or slice bound inside a conditional.
+The same checks cover `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`,
+`sqrt`, `power`, `mod`, `concat` and `concat_ws`, including the separator
+and each variadic input.
+
+Stripped Debug CLI `1e49aad19346` passed the six-process range test with
+exact and wildcard LIKE parameters across a split. A prepared left join
+drew the separator and divisor from protected inputs on opposite sides
+and lost access when either decrypt grant was revoked. The SQL planner
+test verified point selection and residual rejection inside an IN gap.
 
 Stripped Debug CLI `d36683b6f5d0` passed the six-process managed range
 test with prepared LIKE and ILIKE patterns across a shard split and
@@ -9984,8 +9999,15 @@ with SQLSTATE `39000`. Antfly charges the SQL work budget while measuring
 the packet and checks for cancellation during reassembly.
 After verifying OpenPGP integrity, Antfly accepts ZIP, ZLIB and
 algorithm-zero containers. Algorithm zero carries an uncompressed
-literal packet. PostgreSQL 18.7 also decoded both definite-length and
-indeterminate-length fixtures. The codec suite covers fragmented input.
+literal packet. After authenticating the message, the reader concatenates
+consecutive literal packets, including literals inside one leading
+compressed container and any following it. It applies CRLF conversion
+per packet and enforces the output budget across all packets. A binary
+packet anywhere in the sequence prevents a text read. PostgreSQL 18.7
+also decoded both definite-length and indeterminate-length fixtures.
+Stripped Debug CLI `1e49aad19346` passed the prepared Pgwire comparison
+with PostgreSQL for multiple literals across a ZLIB boundary, split
+CRLF and a binary packet following text. The codec suite covers fragmented input.
 Stripped Debug CLI `cf9be55b654a` passed the Pgwire interoperability test
 with these fixtures.
 Compression and decompression use the SQL work budget,
@@ -10673,6 +10695,15 @@ transfer. The drill verifies the new snapshot with both the WAL and
 transfer keys, reopens the recipient and checks its rows before allowing
 the outgoing node to reconcile.
 
+The one-shard Raft replacement drill creates the graph index on an
+empty table, confirms both directions before changing membership, and
+redirects the edge on a recovered majority. Drain and outage passed on
+encrypted APFS with stripped Debug CLIs `051c8cdcb2ed` and `1e49aad19346`.
+Creating the
+index after the first document write intermittently left the reverse
+edge missing before replacement, even with `full_index`. Concurrent
+backfill during index creation remains unqualified.
+
 Stripped ReleaseFast CLI `825e11933b23` passed the expanded one-shard
 outage drill on encrypted APFS. Serving placement intents can appear
 while Raft still requires four voters. The drill now waits for every
@@ -10725,8 +10756,11 @@ passed with replica-wide plaintext marker scans.
 #### Shared replica protection
 
 Raft and QuePaxa use the same [journal binding](pkg/antfly/src/storage/replica_protection.zig)
-for encrypted LSM logs. Binding requires synchronous writes and a single
-keyring. Only provisioning can create a missing enrollment. Recovery
+for encrypted LSM logs. The shared table scope binds the root incarnation,
+group, frozen import and associated change journal. Each backend retains
+its existing owner domains. Snapshot capture carries the backend together
+with its transfer authority through export, restore and audit.
+Binding requires synchronous writes and a single keyring. Only provisioning can create a missing enrollment. Recovery
 requires an existing enrollment and retained copies open read-only.
 Raft snapshot rotation parses the canonical WAL owner. QuePaxa binds
 the incarnation, application, group, epoch and node under separate WAL,
@@ -10953,6 +10987,27 @@ Each run reconciled 30 live envelopes and ten retained copies, including
 the retired session directory. Dependencies on the old wrapping keys
 fell from ten to zero within those six roots. Backups and copies on other
 volumes still need their own recovery evidence.
+
+The encrypted five-voter document drill also follows an edge from the
+original roster through two redirects. The first runs on a cold majority
+containing the replacement. The second runs after rolling rewrap. The
+drill checks the active edge and all superseded reverse entries across
+overlapping majorities and full cold recovery. The
+[shared index verifier](../scripts/recovery/encrypted_indexes.py) uses
+the successor keyring to authenticate the forward and reverse graph
+stores and the full-text segments on every stopped successor.
+Stripped Debug CLI `1e49aad19346` passed both scenarios on encrypted
+APFS. Each verified 30 live and 10 retained envelopes across six roots.
+Rewrapping the retained copies reduced old-key dependencies there from
+ten to zero. The drill replayed five sealed archives after a drain and
+four after an outage.
+
+Published indexes can remain under `.repair-shadow-*` directories.
+The [inventory collector](../scripts/recovery/evidence.py) binds a repaired
+index WAL to its enclosing physical table envelope, including a staged
+restore's own key. A missing primary key blocks retirement even if a
+different generation is still available. Archived consensus WALs require
+their own envelopes.
 
 The document and indexed relational drills also replaced a voter, split
 the successor shard, then restarted a metadata quorum and a data quorum.
@@ -12312,7 +12367,7 @@ vector and graph tests](e2e/antfly/test_backup_restore.py) on Raft and
 QuePaxa. The vector tests check local rows on three voters and ranked
 results through each API before and after two cold restarts. The second
 write reverses the expected ranking. With the processes stopped, the
-[physical checks](e2e/antfly/encrypted_indexes.py) authenticate dense
+[physical checks](../scripts/recovery/encrypted_indexes.py) authenticate dense
 posting controls, segments and committed WAL extents, plus sparse runs
 and WALs. Routed searches alone cannot prove local index readiness.
 
@@ -12404,7 +12459,7 @@ that a deleted row was absent on every voter and its unique sparse term
 returned no hits while the adjacent term still resolved. Each backend
 also passed the resident and immediate index tests without rotation.
 
-The [stopped-replica audit](e2e/antfly/encrypted_indexes.py) enumerates
+The [stopped-replica audit](../scripts/recovery/encrypted_indexes.py) enumerates
 dense posting segments independently of `CURRENT` and compares each
 referenced segment with the checksum in its authenticated descriptor.
 Repair directories can retain nonempty WALs after a control advances.
