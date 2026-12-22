@@ -809,6 +809,26 @@ const StepProfile = struct {
 
 const Submission = @import("../execution/submission.zig").Scope;
 
+/// Host-side accounting of one decoder construction, enabled with
+/// ANTFLY_WHISPER_TRACE_SETUP=1. Each mark prints the time since the
+/// previous one; diagnosis only.
+pub const SetupTrace = struct {
+    enabled: bool,
+    last_ns: u64,
+
+    pub fn begin() SetupTrace {
+        const enabled = platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP");
+        return .{ .enabled = enabled, .last_ns = if (enabled) platform.time.monotonicNs() else 0 };
+    }
+
+    pub fn mark(self: *SetupTrace, comptime label: []const u8) void {
+        if (!self.enabled) return;
+        const now = platform.time.monotonicNs();
+        std.debug.print("whisper_setup: " ++ label ++ " us={d}\n", .{(now -| self.last_ns) / std.time.ns_per_us});
+        self.last_ns = now;
+    }
+};
+
 fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool, planned_compute: bool) !Submission {
     // Metal's decoder frames: a backend whose frames hold buffers until
     // submission. A plan's backend has no frames of its own.
@@ -1571,6 +1591,7 @@ pub const PreparedSingleToken = struct {
         const geometry = try CacheGeometry.init(config, rows);
         if (config.decoder_attention_heads == 0 or config.d_model % config.decoder_attention_heads != 0 or rows > std.math.maxInt(i32) or geometry.capacity > std.math.maxInt(i32) or config.d_model > std.math.maxInt(i32) or config.decoder_ffn_dim > std.math.maxInt(i32) or config.vocab_size > std.math.maxInt(i32) or embed_shape.dims[0] <= 0 or position_shape.dims[0] <= 0) return null;
         if (spec.phase != .decode or spec.geometry.query_rows != 1) return error.DenseDefinitionChanged;
+        var trace = SetupTrace.begin();
         const slabs = try a.alloc(Slab, config.decoder_layers);
         var built: usize = 0;
         errdefer {
@@ -1592,8 +1613,11 @@ pub const PreparedSingleToken = struct {
             slab.* = .{ .k = pair.k, .v = pair.v, .cross_k = cross.k, .cross_v = cross.v };
             built += 1;
         }
+        trace.mark("program.slabs");
         try validateCrossDestinations(cb, source_data, config, encoder, rows, weights, slabs);
+        trace.mark("program.validate_cross");
         const authored = try authorPhase(cb, source_data, a, config, rows, weights, slabs, preparation, spec, storage);
+        trace.mark("program.author_phase");
         errdefer authored.schedule.deinit(.{ .outside_execution = true });
         const cache_layers = try a.alloc(DecodeCache.LayerCache, config.decoder_layers);
         errdefer a.free(cache_layers);
