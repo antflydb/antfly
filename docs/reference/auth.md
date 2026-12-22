@@ -543,7 +543,8 @@ The tenant key declaration installs the row policy. Converting a populated
 table is a separate, resumable operation. First verify the owner column
 against an independent assignment. Every row must have a valid tenant.
 Retain a backup and stable application keys. A conversion changes legacy
-physical `_id` values. An already scoped key stays intact. An ordinary
+physical `_id` values. Legacy IDs must be nonempty UTF-8 strings of at
+most 4,096 bytes. An already scoped key stays intact. An ordinary
 conversion requires a declared, non-temporal primary key containing the
 tenant column directly. SQL clients should use those primary key columns.
 Choose `running_mapped` if consumers need to translate old physical IDs.

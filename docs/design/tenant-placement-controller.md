@@ -184,8 +184,10 @@ by a page. Keep mappings through external reference migration and backup
 recovery. The SQL and document read paths never consult this index.
 
 One durable `r1/<table>/<tenant-prefix>state` record owns a primary-order
-cursor, schema, policy cut, generation and worker. Each page visits at
-most 32 rows and honors smaller transfer limits. For each legacy row the
+cursor, schema, policy cut, generation and worker. A legacy ID can occupy
+up to 4,096 UTF-8 bytes. The ticket budget includes its worst-case JSON
+escaping so a committed cursor remains readable after restart. Each page
+visits at most 32 rows and honors smaller transfer limits. For each legacy row the
 worker checks complete tenant visibility and ownership, prepares a delete
 with the exact source version and digest and an insert with an absence
 guard, then submits normalized SQL images to the normal integrity path.

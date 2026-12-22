@@ -3091,7 +3091,9 @@ def test_tenant_document_rekey(tenant_cluster):
         data["old-other"] = {"account": "t1", "label": "other"}
         taken = _native_key("t0", "old-4")
         data[taken] = {"account": "t0", "label": "already-scoped"}
-        data["z" * 800] = {"account": "t0", "label": "long"}
+        # The first scan page ends on a full-size ID which expands sixfold
+        # in JSON. Both preflight and resume have to read this checkpoint.
+        data["b" + "\x1f" * 4095] = {"account": "t0", "label": "long"}
         _seed_cluster_docs_when_writable(c, admin, "tenant_docs", data)
         entry = _install_tenant_policy(
             c,
@@ -3170,7 +3172,7 @@ def test_tenant_document_rekey(tenant_cluster):
     assert len({r[0] for r in rows}) == 7
     assert all(r[0].startswith("t/dDA/") and len(r[0]) <= 1024 for r in rows)
     before = state()
-    assert int(before["mapping_count"]) == 6 and int(before["mapping_bytes"]) > 800
+    assert int(before["mapping_count"]) == 6 and int(before["mapping_bytes"]) > 16384
     table = int(before["table_id"])
     generation = int(before["generation"])
 

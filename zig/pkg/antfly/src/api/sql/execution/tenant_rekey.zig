@@ -115,7 +115,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     const inspecting = task.phase == .inspecting;
     var last = task.after;
     for (page.rows) |row| {
-        if (!std.mem.lessThan(u8, last, row.id) or row.id.len > 4096 or row.stale_frozen_birth) return error.InvalidSqlBackendResponse;
+        if (!std.mem.lessThan(u8, last, row.id) or row.id.len > managed.max_legacy_key_bytes or row.stale_frozen_birth) return error.InvalidSqlBackendResponse;
         last = row.id;
         if (inspecting) task.scanned = try std.math.add(u64, task.scanned, 1);
         if (x.key(row.id)) |_| continue else |_| {}
@@ -146,7 +146,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     // A filtered page can be empty without being the end of the scan.
     const done = page.after == null and (task.phase == .validating or (inspecting and task.preflight));
     if (page.after) |after| {
-        if (!std.mem.lessThan(u8, task.after, after) or std.mem.lessThan(u8, after, last) or after.len > 4096) return error.InvalidSqlBackendResponse;
+        if (!std.mem.lessThan(u8, task.after, after) or std.mem.lessThan(u8, after, last) or after.len > managed.max_legacy_key_bytes) return error.InvalidSqlBackendResponse;
         task.after = after;
     } else {
         task.after = "";

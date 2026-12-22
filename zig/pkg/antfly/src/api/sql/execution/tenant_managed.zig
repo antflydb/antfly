@@ -42,6 +42,11 @@ pub const Retention = struct {
     removed: u64 = 0,
 };
 
+pub const max_legacy_key_bytes = 4096;
+// A scan cursor can contain a full legacy ID. JSON may use six bytes per
+// byte of the ID. Reserve a separate envelope for the remaining fields.
+const max_ticket_bytes = 6 * max_legacy_key_bytes + 4096;
+
 pub const Task = struct {
     retention: ?Retention = null,
     stage: Stage = .none,
@@ -77,7 +82,9 @@ pub const Task = struct {
     }
 
     pub fn persist(self: Task, a: A, tx: *docs.Control, id: S) !void {
+        try validateTask(self);
         const encoded = try std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = false });
+        if (encoded.len > max_ticket_bytes) return error.SqlProgramLimitExceeded;
         try tx.writes.append(a, .{ .key = id, .value = encoded });
         Process.record(.ticket_bytes, id.len + encoded.len);
     }
@@ -117,7 +124,7 @@ pub const Mapping = struct { old: S, new: S };
 /// The grant control table is private. Bound the index key even for long
 /// legacy IDs and compare the original bytes again at lookup.
 pub fn mappingKey(a: A, root: u64, prefix: S, old: S) !S {
-    if (old.len == 0 or old.len > 4096 or !std.unicode.utf8ValidateSlice(old)) return error.InvalidSqlParameters;
+    if (old.len == 0 or old.len > max_legacy_key_bytes or !std.unicode.utf8ValidateSlice(old)) return error.InvalidSqlParameters;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(old, &digest, .{});
     return std.fmt.allocPrint(a, "rm1/{d}/{s}{x}", .{ root, prefix, &digest });
@@ -132,14 +139,52 @@ pub fn managed(id: S) bool {
 }
 
 pub fn parse(a: A, row: Row) !Task {
-    if (row.json.len > 16384) return error.SqlProgramLimitExceeded;
+    if (row.json.len > max_ticket_bytes) return error.SqlProgramLimitExceeded;
     const task = try std.json.parseFromSliceLeaky(Task, a, row.json, .{});
-    if (task.root == 0 or task.target == 0 or task.generation == 0 or task.worker.len > 256 or task.source.len > 63 or task.after.len > 4096) return error.InvalidConfig;
+    try validateTask(task);
+    return task;
+}
+
+fn validateTask(task: Task) !void {
+    if (task.root == 0 or task.target == 0 or task.generation == 0 or task.worker.len > 256 or task.source.len > 63 or
+        task.after.len > max_legacy_key_bytes or !std.unicode.utf8ValidateSlice(task.after)) return error.InvalidConfig;
     if (task.retention) |r| {
         if (!task.mapped or r.removed > task.rows or (r.acknowledged_at_ms == 0 and (r.retain_until_ms != 0 or r.removed != 0)) or
             (r.acknowledged_at_ms != 0 and (task.phase != .ready or r.retain_until_ms <= r.acknowledged_at_ms))) return error.InvalidConfig;
     }
-    return task;
+}
+
+test "mounted SQL original joins migration checkpoints round-trip escaped legacy cursors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const legacy: [4097]u8 = @splat(0x1f);
+    const cursor = legacy[0..4096];
+    const task = Task{
+        .root = 17,
+        .target = 17,
+        .generation = 1,
+        .worker = "basic:worker",
+        .source = "documents",
+        .migration = true,
+        .writer_version = 1,
+        .mapped = true,
+        .phase = .copying,
+        .after = cursor,
+    };
+    var tx = docs.Control{};
+    try task.persist(a, &tx, "r1/17/t/YQ/state");
+    const encoded = tx.writes.items[0].value;
+    const decoded = try parse(a, .{ .version = 1, .json = try a.dupe(u8, encoded) });
+    try std.testing.expectEqualStrings(cursor, decoded.after);
+
+    var invalid = task;
+    invalid.after = &legacy;
+    try std.testing.expectError(error.InvalidConfig, invalid.persist(a, &tx, "r1/17/t/YQ/state"));
+    invalid.after = "\xff";
+    try std.testing.expectError(error.InvalidConfig, invalid.persist(a, &tx, "r1/17/t/YQ/state"));
+    try std.testing.expectEqual(1, tx.writes.items.len);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, parse(a, .{ .version = 1, .json = try a.alloc(u8, max_ticket_bytes + 1) }));
 }
 
 pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S, row: Row, budget: *local.sql_memory_budget) !void {
