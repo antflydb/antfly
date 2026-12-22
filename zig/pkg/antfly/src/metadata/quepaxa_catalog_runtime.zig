@@ -146,6 +146,7 @@ pub fn Server(comptime voters: usize) type {
         peer_listener: transport.HttpxRuntime,
         service_auth: ServiceAuth,
         ready: std.atomic.Value(bool) = .init(false),
+        stopping: std.atomic.Value(bool) = .init(false),
         wal_recovery_required: std.atomic.Value(bool) = .init(false),
         work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
 
@@ -250,10 +251,19 @@ pub fn Server(comptime voters: usize) type {
                 _ = try self.host.compactLiveCatalog(root, key, threshold);
         }
 
+        pub fn stopWorkers(self: *Self) void {
+            // An inner RPC can consume the group's cancellation or turn it
+            // into a transient catalog error. No worker may start another
+            // round while the supervisor is joining the group.
+            self.ready.store(false, .release);
+            self.stopping.store(true, .release);
+        }
+
         pub fn runCatalogCheckpointMaintenance(self: *Self, io: std.Io, root: []const u8, key: [32]u8) void {
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 std.Io.sleep(io, .fromSeconds(2), .awake) catch return;
+                if (self.stopping.load(.acquire)) return;
                 self.maintainCatalogCheckpoint(root, key) catch |err| {
                     switch (err) {
                         error.Canceled => return,
@@ -310,7 +320,7 @@ pub fn Server(comptime voters: usize) type {
             const phases = [_]catalog_http.ReplicationSourceRound{ .snapshot, .streaming };
             var generation: u64 = 0;
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 if (group.localWork()) |owner| {
                     if (owner.generation != generation) {
                         generation = owner.generation;
@@ -318,7 +328,8 @@ pub fn Server(comptime voters: usize) type {
                         history_policy_cache = .{};
                     }
                     for (phases, &cursors) |phase, *cursor| {
-                        const request: RequestContext = .{ .deadline_ns = time.monotonicNs() +| backfill.default_runtime_quantum_ns };
+                        if (self.stopping.load(.acquire)) return;
+                        const request: RequestContext = .{ .cancellation = .fromAtomic(&self.stopping), .deadline_ns = time.monotonicNs() +| backfill.default_runtime_quantum_ns };
                         if (catalog_http.runReplicationSourceRound(group, owner, &delivery, .{
                             .alloc = self.alloc,
                             .io = io,
@@ -365,7 +376,7 @@ pub fn Server(comptime voters: usize) type {
             var scope_after: u64 = 0;
             var source_after: u96 = 0;
             var next_source_ns: u64 = 0;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                     last_error = null;
                     break :owner local;
@@ -444,6 +455,7 @@ pub fn Server(comptime voters: usize) type {
                     // Drain short bootstrap jobs promptly without starving
                     // the other catalog workers on a large upgrade.
                     for (0..8) |_| {
+                        if (self.stopping.load(.acquire)) return;
                         const advanced = self.host.voter.catalog.reconcileResolverNamespaces(token) catch |err| switch (err) {
                             error.Canceled, error.Cancelled => return,
                             error.NotLeader, error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => break,
@@ -469,6 +481,7 @@ pub fn Server(comptime voters: usize) type {
                         },
                     }
                     const request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                        .cancellation = .fromAtomic(&self.stopping),
                         .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
                         .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
                     };
@@ -485,6 +498,7 @@ pub fn Server(comptime voters: usize) type {
                         },
                     }
                     const notification_request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                        .cancellation = .fromAtomic(&self.stopping),
                         .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
                         .setting_admin = true,
                     };
@@ -544,7 +558,7 @@ pub fn Server(comptime voters: usize) type {
             var coordinator: @import("relational_index/worker.zig").Coordinator = .{};
             defer coordinator.deinit(io);
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 const owner = catalog.localWork() orelse {
                     // Release volatile plans when ownership leaves this node.
                     if (coordinator.authority != null) {
@@ -645,8 +659,9 @@ pub fn Server(comptime voters: usize) type {
             var collection_after: ?PublicationWorker.CollectionCursor = null;
             var collection_turn = false;
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 io.sleep(.fromMilliseconds(500), .awake) catch return;
+                if (self.stopping.load(.acquire)) return;
                 const owner = catalog.localWork() orelse continue;
                 if (owner.generation != generation) {
                     generation = owner.generation;
@@ -654,7 +669,7 @@ pub fn Server(comptime voters: usize) type {
                     collection_after = null;
                 }
                 const source = catalog_http.publicationWorkerSource(catalog, owner);
-                const context: RequestContext = .{ .setting_admin = true, .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s };
+                const context: RequestContext = .{ .setting_admin = true, .cancellation = .fromAtomic(&self.stopping), .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s };
                 collection_turn = !collection_turn;
                 if (collection_turn) {
                     const collected = PublicationWorker.stepCollection(self.alloc, source, driver, &collection_after, context) catch |err| switch (err) {
@@ -688,13 +703,14 @@ pub fn Server(comptime voters: usize) type {
             var after: ?@import("changefeed_control.zig").Id = null;
             var generation: u64 = 0;
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 if (catalog.acquireWork()) |owner| {
                     if (generation != owner.generation) {
                         after = null;
                         generation = owner.generation;
                     }
                     const request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                        .cancellation = .fromAtomic(&self.stopping),
                         .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s,
                         .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
                     };
@@ -729,7 +745,7 @@ pub fn Server(comptime voters: usize) type {
             var cursor: splitting.Reconciler = .{};
             var last_admission_error: ?anyerror = null;
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 {
                     var arena = std.heap.ArenaAllocator.init(self.alloc);
                     defer arena.deinit();
@@ -764,7 +780,7 @@ pub fn Server(comptime voters: usize) type {
             const catalog = &self.host.voter.catalog;
             var reconciliation: @import("quepaxa_online_merge.zig").Reconciler = .{};
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 const worked = self.stepOnlineMerge(catalog, &reconciliation) catch |err| retry: {
                     if (err == error.Canceled or err == error.Cancelled) return;
                     if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
@@ -800,7 +816,7 @@ pub fn Server(comptime voters: usize) type {
                 .range_planner = if (self.host.profile.initial_placement_backend == .quepaxa and config.max_shard_size_bytes != 0) &planner else null,
             };
             var last_error: ?anyerror = null;
-            while (true) {
+            while (!self.stopping.load(.acquire)) {
                 const worked = self.reconcileSuccessorStep(&cursor, client) catch |err| retry: {
                     if (err == error.Canceled) return;
                     if (err != error.NotLeader and (last_error == null or last_error.? != err))

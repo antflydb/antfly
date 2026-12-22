@@ -1736,7 +1736,10 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
     var placement_at_ms: u64 = 0;
     var last_catalog_storage_error: ?anyerror = null;
     var workers: std.Io.Group = .init;
-    defer workers.cancel(io);
+    defer {
+        server.stopWorkers();
+        workers.cancel(io);
+    }
     try workers.concurrent(io, Runtime.runCatalogCheckpointMaintenance, .{ server, io, options.root, options.key });
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
