@@ -14405,7 +14405,15 @@ const SharedPdfWindowScheduler = struct {
         }
     };
 
+    fn checksReceipt(self: *const @This(), artifact: []const u8) bool {
+        const group = self.receipt_group orelse return false;
+        return group.receiptConsumers(artifact) != null;
+    }
+
     fn prepareTextConsumer(self: *@This(), consumer: *Consumer, request: enrichment_types.GeneratedEnrichmentRequest, raw: []const u8) !void {
+        // Even source selection can execute remote template helpers. Only
+        // the ordered owner may inspect a receipt or start a missing output.
+        if (self.checksReceipt(requestArtifactName(request))) return;
         const alloc = self.runtime.alloc;
         var outer = try asset_producer_mod.parseProducerConfig(alloc, request.producer_json);
         defer outer.deinit(alloc);
@@ -14421,11 +14429,6 @@ const SharedPdfWindowScheduler = struct {
         const source_url = try extractEnrichmentSource(self.runtime, extractAssetSourceValue, alloc, raw, request) orelse return;
         defer alloc.free(source_url);
         consumer.source_identity = PreparedDocumentSourceCache.sourceIdentity(source_url);
-        // Do not pre-execute a receipt check or mark it complete here.
-        // Its ordered owner must validate the manifest and publish the outcome.
-        if (self.receipt_group) |group| {
-            if (group.receiptConsumers(requestArtifactName(request)) != null) return;
-        }
         switch (try self.textConsumerReuse(request, source_url, outer.config_json, consumer.config)) {
             .complete => {
                 try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
@@ -14527,6 +14530,7 @@ const SharedPdfWindowScheduler = struct {
         if (config.routes.len != 0 or config.route_preset != .mixed_files) return false;
         for (self.requests, 0..) |request, index| {
             if (index == self.current or request.kind != .asset or self.completed(index)) continue;
+            if (self.checksReceipt(requestArtifactName(request))) continue;
             var outer = asset_producer_mod.parseProducerConfig(self.runtime.alloc, request.producer_json) catch continue;
             defer outer.deinit(self.runtime.alloc);
             if (outer.type != .document_extraction) continue;
@@ -15377,6 +15381,37 @@ test "shared PDF enrollment skips completed metadata and byte fingerprints befor
     };
     const url = "https://example.test/source.pdf";
     const source = "%PDF-already-completed";
+    // The stub rejects remote helpers. Receipt-only peers must not even
+    // evaluate them when another PDF owner asks about a shared window.
+    {
+        const request = enrichment_types.GeneratedEnrichmentRequest{
+            .kind = .asset,
+            .doc_key = "source",
+            .index_name = "reader",
+            .artifact_name = "reader",
+            .source_field = "",
+            .source_template = "{{remoteText url=url}}",
+            .producer_json =
+            \\{"type":"document_extraction","config":{"ocr":{"reader":{"provider":"antfly","model":"test-reader"}}}}
+            ,
+        };
+        var group = enrichment_worker.PendingDocumentGroup{ .doc_key = "source", .sequence = 7, .producers = .empty };
+        defer group.producers.?.deinit(alloc);
+        var owners: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer owners.deinit(alloc);
+        try owners.append(alloc, "text");
+        try group.producers.?.put(alloc, "reader", owners);
+        var scheduler = SharedPdfWindowScheduler.init(&runtime, &.{ request, request }, 7);
+        defer scheduler.deinit();
+        scheduler.receipt_group = &group;
+        scheduler.current = 0;
+        var peer = SharedPdfWindowScheduler.Consumer{};
+        defer if (peer.owned_config) peer.config.deinit(alloc);
+        const raw = "{\"url\":\"https://example.test/source.pdf\"}";
+        try scheduler.prepareConsumer(&peer, request, raw);
+        try std.testing.expect(!peer.enabled and !peer.completed);
+        try std.testing.expect(!try scheduler.hasPageTextPeer(raw, url, .{}));
+    }
     var cache = PreparedDocumentSourceCache.init(&runtime);
     defer cache.deinit();
     var lease = try cache.adoptOwned(url, null, .{ .content_type = try alloc.dupe(u8, "application/pdf"), .data = try alloc.dupe(u8, source) });
@@ -19887,18 +19922,56 @@ fn runGeneratedCatchUpQuanta(
 
 fn receiptRequested(runtime: *EnrichmentRuntime, artifact: []const u8) bool {
     const shared = runtime.shared_pdf_windows orelse return false;
-    const group = shared.receipt_group orelse return false;
-    return group.receiptConsumers(artifact) != null;
+    return shared.checksReceipt(artifact);
 }
 
 fn hasExtractionEvidence(runtime: *EnrichmentRuntime, manifest: []const u8, state: []const u8) !bool {
     var read = try runtime.store.beginProbe();
     defer read.abort();
-    for ([_][]const u8{ manifest, state }) |key| {
-        _ = read.get(key) catch |err| if (err == error.NotFound) continue else return err;
-        return true;
+    return try read.contains(manifest) or try read.contains(state);
+}
+
+fn extractReceiptSource(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, raw: []const u8, manifest: []const u8) !?[]const u8 {
+    // Field reads are already local. Pay for a presence probe only if the
+    // source is too large under the current policy, or a template may fetch.
+    if (request.source_template.len == 0) {
+        return extractAssetSourceValue(runtime.alloc, runtime.config, raw, request) catch |err| {
+            if (err != error.StreamTooLong) return err;
+            const state = try assetStateKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request));
+            defer runtime.alloc.free(state);
+            if (try hasExtractionEvidence(runtime, manifest, state)) return error.ExtractionReprocessRequired;
+            return err;
+        };
     }
-    return false;
+    const state = try assetStateKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request));
+    defer runtime.alloc.free(state);
+    if (!try hasExtractionEvidence(runtime, manifest, state))
+        return extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request);
+    return extractEnrichmentSource(runtime, extractLocalReceiptTemplate, runtime.alloc, raw, request);
+}
+
+fn extractLocalReceiptTemplate(alloc: Allocator, config: Config, raw: []const u8, request: enrichment_types.GeneratedEnrichmentRequest) !?[]const u8 {
+    const inspection = @import("../../../template_inspection.zig");
+    const owner: asset_producer_mod.InvocationContext = .{ .deadline_ns = config.source_deadline_ns, .cancellation = config.cancellation };
+    try checkPreparedSourceOwner(owner);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const local = inspection.renderLocally(arena.allocator(), request.source_template, raw);
+    try checkPreparedSourceOwner(owner);
+    const rendered = (local catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.ExtractionReprocessRequired,
+    }) orelse return error.ExtractionReprocessRequired;
+    if (rendered.len == 0) return error.ExtractionReprocessRequired;
+    inspection.validateRenderedTemplate(arena.allocator(), rendered) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.ExtractionReprocessRequired,
+    };
+    document_extraction_mod.validateInlineSourceSize(config.remote_content, rendered) catch |err| {
+        if (err == error.StreamTooLong) return error.ExtractionReprocessRequired;
+        return err;
+    };
+    return try alloc.dupe(u8, rendered);
 }
 
 fn processAsset(
@@ -20043,7 +20116,10 @@ fn processAsset(
             }
         };
         break :blk bytes;
-    } else try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request)) orelse {
+    } else if (producer_cfg.type == .document_extraction and receiptRequested(runtime, artifact_name))
+        try extractReceiptSource(runtime, request, raw, key)
+    else
+        try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request)) orelse {
         if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
         const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
         defer runtime.alloc.free(state_key);
@@ -59609,6 +59685,7 @@ test "enrichment source template failures recheck caller authority before classi
         try std.testing.expectError(error.EnrichmentWaitTimeout, extractAssetSourceValue(a, config, "{}", request));
         renderer.revoked = false;
         try std.testing.expectError(error.EnrichmentWaitTimeout, renderSourceParts(a, config, "{}", request, null));
+        try std.testing.expectError(error.EnrichmentWaitTimeout, extractLocalReceiptTemplate(a, config, "{}", request));
     }
 }
 

@@ -134461,11 +134461,91 @@ test "producer readiness local receipt migration isolates page and chunk admissi
     defer alloc.free(generated);
 }
 
+fn removeTestExtractionReceipts(db: *DB, docs: []const []const u8) ![]u8 {
+    const alloc = std.testing.allocator;
+    const readiness = @import("artifact_producer_readiness.zig");
+    var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    const scope = try readiness.localScopeAlloc(alloc, "text", "units", plan.plan());
+    defer alloc.free(scope);
+    const generation = db.core.index_manager.coverageGenerationForIndex("text").?;
+    const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, generation, "produced");
+    errdefer alloc.free(count);
+    for (docs) |key| {
+        const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, scope, generation, key);
+        defer alloc.free(marker);
+        const revision = try readiness.localReceiptRevisionKeyAlloc(alloc, marker);
+        defer alloc.free(revision);
+        try db.core.store.delete(marker);
+        try db.core.store.delete(revision);
+    }
+    try db.core.store.delete(count);
+    return count;
+}
+
+test "producer readiness local receipt migration evaluates only local extraction template branches" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        calls: usize = 0,
+        fn render(ptr: ?*anyopaque, a: Allocator, _: []const u8, _: []const u8, _: template_remote.RenderConfig) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.calls += 1;
+            return a.dupe(u8, "data:text/plain,silver%20submarine");
+        }
+    };
+    var probe = Probe{};
+    template_remote.setHostRenderer(.{ .ctx = &probe, .render_json_to_text = Probe.render });
+    defer template_remote.setHostRenderer(null);
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .template = "{{#if remote}}{{remoteText url=remote}}{{else}}{{{url}}}{{/if}}",
+        .content_type = "application/json",
+        .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+        ,
+    });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "remote", .value = "{\"remote\":\"https://example.test/source\",\"version\":\"1\",\"mime\":\"text/plain\"}" },
+        .{ .key = "local", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" },
+    }, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try std.testing.expect(probe.calls > 0);
+    probe.calls = 0;
+    const count = try removeTestExtractionReceipts(&db, &.{ "local", "remote" });
+    defer alloc.free(count);
+    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(alloc, &.{"units"}, true, null, 128, .{ .receipt_index = "text" });
+    defer page.deinit(alloc);
+    const result = db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expectError(error.EnrichmentWorkerFailed, result);
+    var issues = try db.listIndexEnrichmentFailures(alloc, "text");
+    defer issues.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), issues.issues.len);
+    try std.testing.expectEqualStrings("remote", issues.issues[0].doc_key);
+    try std.testing.expectEqualStrings("ExtractionReprocessRequired", issues.issues[0].generation_error);
+    const produced = try db.core.store.get(alloc, count);
+    defer alloc.free(produced);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, produced[0..8], .little));
+}
+
 test "producer readiness local receipt migration protects unverified extraction and reuses a bound manifest" {
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("db");
     defer directory.cleanup();
+    var remote_content = scraping.RemoteContentConfig{ .security = .{ .max_download_size_bytes = 16 } };
     var db = try DB.open(alloc, directory.path(), .{
+        .remote_content = &remote_content,
         .start_index_workers = false,
         .start_optional_runtime_workers = false,
         .ttl_cleanup = .{ .enabled = false },
@@ -134484,28 +134564,13 @@ test "producer readiness local receipt migration protects unverified extraction 
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
     try db.addIndex(.{ .name = "healthy", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
     const row = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}";
-    const docs = [_][]const u8{ "verified", "legacy", "absent", "empty", "malformed", "sidecar", "count", "summary", "checksum" };
+    const docs = [_][]const u8{ "verified", "legacy", "absent", "empty", "malformed", "sidecar", "count", "summary", "checksum", "oversize" };
     var writes: [docs.len]types.BatchWrite = undefined;
     for (docs, &writes) |doc, *write| write.* = .{ .key = doc, .value = row };
     try db.batch(.{ .writes = &writes, .sync_level = .full_index });
     try db.runUntilIdle();
-    const readiness = @import("artifact_producer_readiness.zig");
-    var plan = try db.core.index_manager.acquireWritePlanSnapshot();
-    defer plan.release();
-    const scope = try readiness.localScopeAlloc(alloc, "text", "units", plan.plan());
-    defer alloc.free(scope);
-    const generation = db.core.index_manager.coverageGenerationForIndex("text").?;
-    const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, generation, "produced");
+    const count = try removeTestExtractionReceipts(&db, &docs);
     defer alloc.free(count);
-    for (docs) |key| {
-        const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, scope, generation, key);
-        defer alloc.free(marker);
-        const revision = try readiness.localReceiptRevisionKeyAlloc(alloc, marker);
-        defer alloc.free(revision);
-        try db.core.store.delete(marker);
-        try db.core.store.delete(revision);
-    }
-    try db.core.store.delete(count);
     const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "legacy", "asset", "units");
     defer alloc.free(key);
     const old = try db.core.store.get(alloc, key);
@@ -134517,7 +134582,12 @@ test "producer readiness local receipt migration protects unverified extraction 
     try db.core.store.put(key, old);
     // Simulate restored rows whose source is no longer available, without
     // adding an ordinary mutation wake that would authorize deletion.
-    for ([_][]const u8{ "absent", "empty", "checksum" }, [_][]const u8{ "{}", "{\"url\":\"\"}", "{\"url\":\"data:text/plain,silver%20submarine\",\"checksum\":\"invalid\"}" }) |doc, raw| {
+    for ([_][]const u8{ "absent", "empty", "checksum", "oversize" }, [_][]const u8{
+        "{}",
+        "{\"url\":\"\"}",
+        "{\"url\":\"data:text/plain,silver%20submarine\",\"checksum\":\"invalid\"}",
+        "{\"url\":\"data:text/plain,silver%20submarine%20extended\"}",
+    }) |doc, raw| {
         const primary = try internal_keys.documentKeyAlloc(alloc, doc);
         defer alloc.free(primary);
         try db.core.store.put(primary, raw);
@@ -134576,7 +134646,7 @@ test "producer readiness local receipt migration protects unverified extraction 
     defer issues.deinit(alloc);
     try std.testing.expectEqual(docs.len - 1, issues.issues.len);
     for (issues.issues) |issue| try std.testing.expectEqualStrings("ExtractionReprocessRequired", issue.generation_error);
-    for ([_][]const u8{ "absent", "empty", "malformed", "checksum" }) |doc| {
+    for ([_][]const u8{ "absent", "empty", "malformed", "checksum", "oversize" }) |doc| {
         const manifest = try internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", "units");
         defer alloc.free(manifest);
         const retained = try db.core.store.get(alloc, manifest);

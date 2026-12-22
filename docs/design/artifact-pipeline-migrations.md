@@ -101,6 +101,8 @@ retain their original behavior.
 When a document extraction already exists, receipt recovery checks the source
 and recipe fingerprint, publication identity, saved unit descriptors and
 navigation summary. It leaves the navigation blocks and saved state intact.
+Source templates run locally for this check. A conditional branch that
+needs a remote helper requires an explicit reprocess.
 If it cannot prove reuse locally, it preserves the output and
 records `ExtractionReprocessRequired` in the repair inventory. Compare the
 source and the published text before requesting an explicit reprocess. A
