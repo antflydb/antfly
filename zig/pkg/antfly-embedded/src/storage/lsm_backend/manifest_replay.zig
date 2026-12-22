@@ -110,7 +110,7 @@ const Reader = struct {
         return if (len == 0) null else try self.bytes(len);
     }
 
-    fn run(self: *Reader, version: u32) !manifest.OwnedRunMeta {
+    fn run(self: *Reader, version: u32, next_id: u64) !manifest.OwnedRunMeta {
         const id = try self.int(u64);
         const legacy_sequence = if (version == 10) try self.int(u64) else id;
         var out: manifest.OwnedRunMeta = .{
@@ -146,7 +146,8 @@ const Reader = struct {
             if (gc > 1) return error.InvalidManifest;
             out.gc_requested = gc != 0;
         }
-        if (out.id == 0 or path_len == 0) return error.InvalidManifest;
+        try manifest.RunMeta.validateIds(out.id, out.visibility_id, next_id);
+        if (path_len == 0) return error.InvalidManifest;
         out.path = try self.bytes(path_len);
         out.smallest_namespace_name = try self.optionalBytes(lower_ns_len);
         out.smallest_key = try self.bytes(lower_len);
@@ -240,9 +241,8 @@ const Reader = struct {
         if (runs > self.remaining.? / @as(u64, if (version >= 11) 112 else if (version >= 10) 92 else 84) or paths > self.remaining.? / 12) return error.InvalidManifest;
         self.diagnostic.check = "frame_run_metadata";
         for (0..runs) |_| {
-            var entry = try self.run(version);
+            var entry = try self.run(version, next_id);
             errdefer entry.deinit(self.allocator);
-            if (entry.visibility_id >= next_id) return error.InvalidManifest;
             const slot = try catalog.runs.getOrPut(self.allocator, entry.id);
             if (slot.found_existing) slot.value_ptr.deinit(self.allocator);
             slot.value_ptr.* = entry;
@@ -407,7 +407,7 @@ test "streaming replay validates large records with bounded reads and allocation
     checked_vtable.read_file_alloc = Checked.file;
     checked_vtable.read_file_range_into = Checked.range;
     const checked: storage_io.Storage = .{ .ptr = storage.ptr, .vtable = &checked_vtable };
-    try std.testing.checkAllAllocationFailures(allocator, Checked.check, .{ checked, descriptor });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(allocator, Checked.check, .{ checked, descriptor });
     try std.testing.expectError(error.UnboundedManifestRead, set.load(allocator, checked, root, descriptor, 2 * 1024 * 1024));
     // Corruption after earlier valid records still discards the entire catalog.
     const checkpoint = try set.pathAlloc(allocator, root, 4, .checkpoint);
@@ -568,7 +568,20 @@ test "streaming replay ignores only a torn final frame and never applies part of
         try Tail.write(allocator, storage, segment, committed, &.{second[0..len]});
         try Tail.expectCommitted(allocator, storage, descriptor, committed.len, len);
     }
-    try std.testing.checkAllAllocationFailures(allocator, Tail.expectCommitted, .{ checked, descriptor, committed.len, second.len - 1 });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(allocator, Tail.expectCommitted, .{ checked, descriptor, committed.len, second.len - 1 });
+
+    // A writer predating run-ID checks could emit a checksummed edit whose
+    // next file ID aliases a live SST. Keep its sequence and both CRCs valid.
+    const collision = try allocator.dupe(u8, second);
+    defer allocator.free(collision);
+    const payload = collision[24 .. collision.len - 4];
+    const body = payload[16 .. payload.len - 4]; // one removed run, no removed paths
+    std.mem.writeInt(u64, body[12..20], 4, .little);
+    std.mem.writeInt(u32, payload[payload.len - 4 ..][0..4], Crc32.hash(body), .little);
+    std.mem.writeInt(u32, collision[collision.len - 4 ..][0..4], Crc32.hash(payload), .little);
+    try Tail.write(allocator, storage, segment, committed, &.{collision});
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_run_metadata", diagnostic.check);
 
     // A complete frame is authoritative even when it ends at EOF.
     const damaged = try allocator.dupe(u8, second);
