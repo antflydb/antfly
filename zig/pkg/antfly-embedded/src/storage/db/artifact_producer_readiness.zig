@@ -792,14 +792,25 @@ pub const LocalCoverage = struct {
         targets: []const Target = &.{},
         text_indexes: [][]u8 = &.{},
         feeds_graph: bool = false,
+        needs_inventory: bool = false,
     };
     const Route = struct {
         ordinal: ?u32 = null,
+        vector_indexes: std.ArrayList([]const u8) = .empty,
         feeds_graph: bool = false,
+        needs_inventory: bool = false,
         targets: std.ArrayList(Target) = .empty,
     };
     by_producer: std.StringHashMapUnmanaged(Route) = .empty,
     label_inputs: std.StringHashMapUnmanaged([32]u8) = .empty,
+
+    has_inventory: bool = false,
+
+    pub fn needsInventory(self: *const @This(), name: []const u8) bool {
+        if (!self.has_inventory) return false;
+        const route = self.by_producer.getPtr(name) orelse return false;
+        return route.needs_inventory;
+    }
 
     fn scopeFor(self: *const @This(), plan: *const Plan, index: []const u8, source: []const u8, budget: ?*@import("artifact_scan_budget.zig").Budget) !?[]const u8 {
         const route = self.by_producer.getPtr(localSourceOwner(plan, source)) orelse return null;
@@ -834,7 +845,7 @@ pub const LocalCoverage = struct {
             const node = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
             break :resolved node.template orelse return error.ArtifactCatalogDrift;
         };
-        return .{ .targets = route.targets.items, .text_indexes = plan.generated_templates[ordinal].consumer_indexes, .feeds_graph = route.feeds_graph };
+        return .{ .targets = route.targets.items, .text_indexes = plan.generated_templates[ordinal].consumer_indexes, .feeds_graph = route.feeds_graph, .needs_inventory = route.needs_inventory };
     }
 
     pub fn init(manager: *const Manager, plan: *Plan, templates: []const @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !@This() {
@@ -884,7 +895,55 @@ pub const LocalCoverage = struct {
                 try result.by_producer.putNoClobber(plan.arena.allocator(), name, .{ .ordinal = ordinal });
             }
         }
+        // A transcript reads the chunk inventory directly. Vector labels
+        // reach the same inventory through their selected embedding.
+        for (templates) |template| {
+            const name = template.upstream_artifact_name;
+            if (template.kind != .asset or name.len == 0) continue;
+            const chunks = switch (plan.enrichment_kinds.get(name) orelse continue) {
+                .chunk => name,
+                .embedding => (manager.getEnrichment(.embedding, name) orelse continue).source_artifact_name,
+                .asset => continue,
+            };
+            if (result.by_producer.getPtr(chunks)) |route| {
+                route.needs_inventory = true;
+                result.has_inventory = true;
+            }
+        }
+        try result.bindVectorActivity(manager, plan.arena.allocator());
         return result;
+    }
+
+    // Walk each consumer back to its sources once per catalog generation.
+    // The temporary links borrow the locked catalog. Only names escape.
+    fn bindVectorActivity(self: *@This(), manager: *const Manager, a: std.mem.Allocator) !void {
+        if (manager.dense_indexes.items.len == 0 and manager.sparse_indexes.items.len == 0) return;
+        var parents = std.StringHashMapUnmanaged([]const u8).empty;
+        defer parents.deinit(manager.alloc);
+        for (manager.enrichments.items) |entry| {
+            if (entry.source_artifact_name.len != 0) try parents.put(manager.alloc, entry.name, entry.source_artifact_name);
+        }
+        inline for (.{ manager.dense_indexes.items, manager.sparse_indexes.items }) |indexes| {
+            for (indexes) |entry| {
+                if (entry.chunk_name) |name| try self.addVectorActivity(a, &parents, name, entry.config.name);
+                if (entry.embedding_name) |name| try self.addVectorActivity(a, &parents, name, entry.config.name);
+                for (entry.embedding_names) |name| try self.addVectorActivity(a, &parents, name, entry.config.name);
+            }
+        }
+    }
+
+    fn addVectorActivity(self: *@This(), a: std.mem.Allocator, parents: *const std.StringHashMapUnmanaged([]const u8), start: []const u8, index: []const u8) !void {
+        var source = start;
+        for (0..parents.count() + 1) |_| {
+            if (self.by_producer.getPtr(source)) |route| {
+                // An index can refer to the same chunker through multiple
+                // embeddings. Its references are visited consecutively.
+                const names = &route.vector_indexes;
+                if (names.items.len == 0 or !std.mem.eql(u8, names.items[names.items.len - 1], index))
+                    try names.append(a, try a.dupe(u8, index));
+            }
+            source = parents.get(source) orelse break;
+        }
     }
 
     fn add(self: *@This(), plan: *Plan, config: @import("types.zig").IndexConfig, name: []const u8, count_sources: usize) !void {

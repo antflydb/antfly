@@ -7150,7 +7150,7 @@ fn shouldStoreChunkArtifacts(
     return config.isModelAware() or config.store_chunks or config.full_text_index_json.len != 0;
 }
 
-fn retainChunkPayload(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, has_text: bool) !bool {
+pub fn retainChunkPayload(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, has_text: bool) !bool {
     if (has_text or request.chunker_json.len == 0) return true;
     var config = try chunking_types_mod.parseConfigFromSlice(alloc, request.chunker_json);
     defer config.deinit(alloc);
@@ -7163,7 +7163,6 @@ const model_chunk_client = @import("../../../chunking/inference.zig");
 
 const WorkerChunkCacheEntry = struct {
     render_receipt: ?[32]u8 = null,
-    upstream_digest: ?[32]u8 = null,
     media_pass_scope: ?[]u8 = null,
     media_pass_input_digest: ?[32]u8 = null,
     key: []u8,
@@ -7175,6 +7174,7 @@ const WorkerChunkSource = struct {
     render_receipt: ?[32]u8 = null,
     seed_record_digest: ?[32]u8 = null,
     upstream_digest: ?[32]u8 = null,
+    upstream_proof: ?DeclaredSource = null,
     chunks: []const chunker_mod.Chunk,
     source_record_digest: ?[32]u8,
 };
@@ -7278,6 +7278,7 @@ const AssetProducerBatchItem = struct {
     /// When the provider used additional definitions beyond its request,
     /// a replacement of the upstream catalog invalidates its output too.
     catalog_generation: ?u64 = null,
+    inventory: ?*const ChunkInventoryFence = null,
     request: enrichment_types.GeneratedEnrichmentRequest,
     producer_type: asset_producer_mod.ProducerType,
     config_json: []u8,
@@ -7287,6 +7288,7 @@ const AssetProducerBatchItem = struct {
     // Captured from stored upstream bytes before projection/context rendering.
     // Producer input and upstream publication identity are different domains.
     upstream_digest: ?[32]u8 = null,
+    upstream_proof: ?DeclaredSource = null,
     artifact_key: []u8,
     state_key: []u8,
     state_value: []u8,
@@ -7485,10 +7487,51 @@ fn assetProducerBatchItemBytes(item: AssetProducerBatchItem) usize {
     );
 }
 
+const ChunkActivity = struct {
+    names: []const []const u8 = &.{},
+    pin: ?index_manager_mod.IndexManager.WritePlanSnapshotView = null,
+    owned: ?[][]u8 = null,
+
+    fn capture(runtime: *EnrichmentRuntime, a: Allocator, name: []const u8) @This() {
+        const manager = runtime.index_manager;
+        if (manager.cachedWritePlanSnapshot()) |view| {
+            if (view.plan().local_coverage.by_producer.getPtr(name)) |route| {
+                return .{ .pin = view, .names = route.vector_indexes.items };
+            }
+            var unused = view;
+            unused.release();
+        }
+        // Ad hoc chunkers may have no replay template. Activity counters
+        // are optional, and must not hold a catalog lock across inference.
+        if (!manager.catalog_mutex.tryLockShared()) return .{};
+        defer manager.catalog_mutex.unlockShared();
+        if (manager.dense_indexes.items.len == 0 and manager.sparse_indexes.items.len == 0) return .{};
+        const names = manager.vectorIndexesForChunk(a, name) catch return .{};
+        return .{ .owned = names, .names = names };
+    }
+
+    fn deinit(self: *@This(), a: Allocator) void {
+        if (self.pin) |*pin| pin.release();
+        if (self.owned) |names| freeOwnedIndexNames(a, names);
+    }
+};
+
 fn workerChunkCacheKey(
     alloc: Allocator,
     request: enrichment_types.GeneratedEnrichmentRequest,
 ) ![]u8 {
+    return workerChunkCacheKeyWithInputs(alloc, request, 0, null, null);
+}
+
+fn workerChunkCacheKeyWithInputs(
+    alloc: Allocator,
+    request: enrichment_types.GeneratedEnrichmentRequest,
+    epoch: u64,
+    upstream: ?[32]u8,
+    seed: ?[32]u8,
+) ![]u8 {
+    var catalog: [@sizeOf(u64)]u8 = undefined;
+    std.mem.writeInt(u64, &catalog, epoch, .big);
     var chunk_size: [@sizeOf(u32)]u8 = undefined;
     var chunk_overlap: [@sizeOf(u32)]u8 = undefined;
     var generation: [@sizeOf(u64)]u8 = undefined;
@@ -7504,22 +7547,28 @@ fn workerChunkCacheKey(
         &chunk_overlap,
         request.chunker_json,
         &generation,
+        &catalog,
+        if (upstream) |*digest| digest else "",
+        if (seed) |*digest| digest else "",
     });
 }
 
 fn workerChunkCacheTupleKeyAlloc(alloc: Allocator, components: []const []const u8) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-
+    var size: usize = 0;
     for (components) |component| {
         if (component.len > std.math.maxInt(u32)) return error.KeyComponentTooLarge;
-        var len_buf: [@sizeOf(u32)]u8 = undefined;
-        std.mem.writeInt(u32, &len_buf, @intCast(component.len), .big);
-        try out.appendSlice(alloc, &len_buf);
-        try out.appendSlice(alloc, component);
+        size = std.math.add(usize, size, @sizeOf(u32)) catch return error.KeyComponentTooLarge;
+        size = std.math.add(usize, size, component.len) catch return error.KeyComponentTooLarge;
     }
-
-    return try out.toOwnedSlice(alloc);
+    const out = try alloc.alloc(u8, size);
+    var tail = out;
+    for (components) |component| {
+        std.mem.writeInt(u32, tail[0..4], @intCast(component.len), .big);
+        tail = tail[4..];
+        @memcpy(tail[0..component.len], component);
+        tail = tail[component.len..];
+    }
+    return out;
 }
 
 test "enrichment worker chunk cache keys preserve embedded separators" {
@@ -8179,24 +8228,28 @@ fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allo
 
 fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, cache: *std.ArrayListUnmanaged(WorkerChunkCacheEntry), probe: ?*const @import("inference_chunker").types.ChunkPage, prepared_sources: ?*PreparedDocumentSourceCache, provider: ?ChunkProvider, mode: ChunkPreparationMode, seed_record: ?[]const u8, seed_digest: ?[32]u8) !WorkerChunkSource {
     const seed_chunks = @import("../artifact_seed_chunks.zig");
+    const upstream_name = request.upstream_artifact_name;
+    const privacy_version = upstreamPrivacyVersion(upstream_name);
+    var asset_input: ?LocalAssetInput = if (upstream_name.len != 0) try LocalAssetInput.capture(runtime, alloc, upstream_name) else null;
+    defer if (asset_input) |*input| input.deinit(alloc);
     var upstream_raw: ?[]u8 = null;
     defer if (upstream_raw) |bytes| alloc.free(bytes);
-    if (request.upstream_artifact_name.len != 0) {
-        const upstream = runtime.index_manager.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
-        var producer = try asset_producer_mod.parseProducerConfig(alloc, upstream.producer_json);
-        defer producer.deinit(alloc);
-        const privacy_source = @import("../../../privacy/document.zig").isProtectedArtifactName(upstream.name) or @import("../../../privacy/document.zig").consumerPolicyVersion(upstream.name) != null;
-        if (!privacy_source and (!asset_producer_mod.supportsScalarTextProjection(producer.type, upstream.content_type) or request.source_field.len == 0 or request.source_template.len != 0)) return error.InvalidEnrichmentConfig;
-        const key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", upstream.name);
-        defer alloc.free(key);
-        upstream_raw = try storeGetOptionalWithAllocator(runtime, alloc, key, false);
+    var upstream_key: ?[]u8 = null;
+    defer if (upstream_key) |key| alloc.free(key);
+    var media_output = false;
+    if (asset_input) |*input| {
+        const upstream = &input.entry;
+        if (privacy_version == null) {
+            var producer = try asset_producer_mod.parseProducerConfig(alloc, upstream.producer_json);
+            defer producer.deinit(alloc);
+            if (!asset_producer_mod.supportsScalarTextProjection(producer.type, upstream.content_type) or request.source_field.len == 0 or request.source_template.len != 0) return error.InvalidEnrichmentConfig;
+            media_output = producer.type == .media_output;
+        }
+        upstream_key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", upstream_name);
+        upstream_raw = try storeGetOptionalWithAllocator(runtime, alloc, upstream_key.?, false);
     }
-    const original_cache_key = try workerChunkCacheKey(alloc, request);
-    const cache_key = if (upstream_raw != null or seed_digest != null) key: {
-        defer alloc.free(original_cache_key);
-        const upstream = if (upstream_raw) |bytes| sourceRecordDigest(bytes) else null;
-        break :key try workerChunkCacheTupleKeyAlloc(alloc, &.{ original_cache_key, if (upstream) |*value| value else "", if (seed_digest) |*value| value else "" });
-    } else original_cache_key;
+    const upstream_digest = if (upstream_raw) |bytes| sourceRecordDigest(bytes) else null;
+    const cache_key = try workerChunkCacheKeyWithInputs(alloc, request, if (asset_input) |*input| input.generation else 0, upstream_digest, seed_digest);
     errdefer alloc.free(cache_key);
 
     const doc_store_key = try documentSourceStoreKeyWithAllocator(runtime, alloc, request.doc_key);
@@ -8205,15 +8258,19 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
     defer if (raw) |value| alloc.free(value);
     const source_digest: ?[32]u8 = if (raw) |value| sourceRecordDigest(value) else null;
     errdefer if (mode == .worker) if (source_digest) |digest| if (runtime.retry_scheduler) |scheduler| scheduler.rememberSource(runtime, requestFailureFingerprint(request), digest);
-    if (upstream_raw) |bytes| if (raw) |parent| {
-        const privacy = @import("../../../privacy/document.zig");
-        if (!privacy.isProtectedArtifactName(request.upstream_artifact_name) and privacy.consumerPolicyVersion(request.upstream_artifact_name) == null) {
-            var read = try runtime.store.beginProbe();
-            defer read.abort();
-            if (try ordered_publication.authority(&read) == null and !externalAsset(runtime, request.upstream_artifact_name)) {
-                const upstream_source_text = try declaredSourceTextAlloc(runtime, request.doc_key, parent, request.upstream_artifact_name);
-                defer runtime.alloc.free(upstream_source_text);
-                try requireLocalAssetSourceWithAllocator(runtime, alloc, &read, request.doc_key, request.upstream_artifact_name, upstream_source_text, bytes);
+    var upstream_proof: ?DeclaredSource = null;
+    // The receipt may be replaced or withdrawn independently of the
+    // output bytes. Validate it before serving any cached chunks.
+    if (upstream_digest) |output_digest| if (source_digest) |parent_digest| {
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        if (try ordered_publication.authority(&read) == null) {
+            if (privacy_version) |version| {
+                try requirePrivateUpstream(alloc, &read, upstream_key.?, version, parent_digest, output_digest);
+            } else if (!asset_input.?.external()) {
+                const proof = try declaredSourceProof(runtime, &read, request.doc_key, raw.?, parent_digest, &asset_input.?);
+                try asset_input.?.require(alloc, &read, upstream_key.?, proof.digest, output_digest);
+                upstream_proof = proof;
             }
         }
     };
@@ -8228,7 +8285,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
             if (!std.mem.eql(u8, &entry.source_record_digest.?, &digest)) continue;
         }
         alloc.free(cache_key);
-        return .{ .chunks = entry.chunks, .source_record_digest = entry.source_record_digest, .upstream_digest = entry.upstream_digest, .render_receipt = entry.render_receipt };
+        return .{ .chunks = entry.chunks, .source_record_digest = entry.source_record_digest, .upstream_digest = if (source_digest != null) upstream_digest else null, .upstream_proof = upstream_proof, .render_receipt = entry.render_receipt };
     }
     if (raw == null) {
         if (mode == .worker) {
@@ -8250,7 +8307,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
         // parents. Prove that absence from the captured primary, rather than
         // retrying a producer that intentionally published no output forever.
         // Nested upstreams and nonempty inputs still require publication proof.
-        const upstream = runtime.index_manager.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
+        const upstream = &asset_input.?.entry;
         if (upstream.source_artifact_name.len != 0) return error.ArtifactPublicationPending;
         var root_request = request;
         root_request.kind = .asset;
@@ -8264,26 +8321,15 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
         return .{ .chunks = empty, .source_record_digest = source_digest };
     }
     if (upstream_raw) |bytes| {
-        const privacy = @import("../../../privacy/document.zig");
-        if (privacy.isProtectedArtifactName(request.upstream_artifact_name) or privacy.consumerPolicyVersion(request.upstream_artifact_name) != null) {
-            // Local chunk publication must bind the captured primary input to
-            // a current sanitized upstream, rather than stamp stale bytes
-            // with the digest of a newer primary write.
-            var read = try runtime.store.beginProbe();
-            defer read.abort();
-            if (try ordered_publication.authority(&read) == null) {
-                const root_key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", request.upstream_artifact_name);
-                defer alloc.free(root_key);
-                const version = privacy.consumerPolicyVersion(request.upstream_artifact_name) orelse request.upstream_artifact_name[privacy.protected_artifact_prefix.len..][0..64].*;
-                try @import("../../../privacy/local_publication.zig").require(alloc, &read, root_key, version, raw.?, bytes);
-            }
-            const sanitized = if (privacy.isProtectedArtifactName(request.upstream_artifact_name))
-                try @import("../../../privacy/consumer.zig").document(alloc, bytes)
-            else
-                try alloc.dupe(u8, bytes);
-            defer alloc.free(sanitized);
-            const text = if (request.source_field.len == 0 and request.source_template.len == 0) try alloc.dupe(u8, sanitized) else try extractEnrichmentSource(runtime, extractSourceText, alloc, sanitized, request);
-            defer if (text) |value| alloc.free(value);
+        if (privacy_version != null) {
+            const protected = @import("../../../privacy/document.zig").isProtectedArtifactName(upstream_name);
+            const sanitized = if (protected) try @import("../../../privacy/consumer.zig").document(alloc, bytes) else bytes;
+            defer if (protected) alloc.free(sanitized);
+            const project = request.source_field.len != 0 or request.source_template.len != 0;
+            const text = if (project) try extractEnrichmentSource(runtime, extractSourceText, alloc, sanitized, request) else sanitized;
+            defer if (project) {
+                if (text) |value| alloc.free(value);
+            };
             const chunks = if (text) |value|
                 if (request.chunker_json.len > 0)
                     try chunkTextWithProviderForEnrichment(runtime, alloc, value, request.chunker_json, provider)
@@ -8293,19 +8339,14 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
                 try alloc.alloc(chunker_mod.Chunk, 0);
             errdefer chunker_mod.freeChunks(alloc, chunks);
             try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest });
-            return .{ .chunks = chunks, .source_record_digest = source_digest };
+            return .{ .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = upstream_digest, .upstream_proof = upstream_proof };
         }
-        const upstream = runtime.index_manager.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
-        var producer = try asset_producer_mod.parseProducerConfig(alloc, upstream.producer_json);
-        defer producer.deinit(alloc);
-        if (producer.type != .media_output) {
+        if (!media_output) {
             // Local consumers require a storage-authored receipt above; ordered
             // consumers additionally carry readUpstream causal publication guards.
-            const document = if (std.mem.eql(u8, upstream.content_type, "text/plain"))
-                try std.json.Stringify.valueAlloc(alloc, .{ .text = bytes }, .{})
-            else
-                try alloc.dupe(u8, bytes);
-            defer alloc.free(document);
+            const plain = std.mem.eql(u8, asset_input.?.entry.content_type, "text/plain");
+            const document = if (plain) try std.json.Stringify.valueAlloc(alloc, .{ .text = bytes }, .{}) else bytes;
+            defer if (plain) alloc.free(document);
             const text = try extractEnrichmentSource(runtime, extractSourceText, alloc, document, request);
             defer if (text) |value| alloc.free(value);
             const seeded = if (text) |value| try seed_chunks.chunksForInputAlloc(chunker_mod, alloc, seed_record, value, request) else null;
@@ -8320,8 +8361,8 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
                 try alloc.alloc(chunker_mod.Chunk, 0);
             errdefer chunker_mod.freeChunks(alloc, chunks);
             const receipt = if (seeded != null and seed_chunks.needsRenderReceipt(request)) try seed_chunks.renderReceipt(alloc, document, request) else null;
-            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = sourceRecordDigest(bytes), .render_receipt = receipt });
-            return .{ .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = sourceRecordDigest(bytes), .render_receipt = receipt };
+            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest, .render_receipt = receipt });
+            return .{ .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = upstream_digest, .upstream_proof = upstream_proof, .render_receipt = receipt };
         }
         var asset = try std.json.parseFromSlice(struct { text: []const u8 }, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer asset.deinit();
@@ -8332,7 +8373,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
         errdefer chunker_mod.freeChunks(alloc, chunks);
         try @import("media_output.zig").stampTranscriptChunks(alloc, chunks, bytes, request.upstream_artifact_name);
         try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest });
-        return .{ .chunks = chunks, .source_record_digest = source_digest };
+        return .{ .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = upstream_digest, .upstream_proof = upstream_proof };
     }
 
     // Seeded text collections also override a model-aware chunker. Resolve the
@@ -8391,11 +8432,11 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
     };
     defer if (seed_record == null) alloc.free(source_text);
 
-    const activity_indexes = runtime.index_manager.vectorIndexesForChunk(alloc, requestArtifactName(request)) catch null;
-    defer if (activity_indexes) |names| freeOwnedIndexNames(alloc, names);
+    var activity = ChunkActivity.capture(runtime, alloc, requestArtifactName(request));
+    defer activity.deinit(alloc);
     var chunks_created: usize = 0;
-    if (activity_indexes) |names| updateIndexPreparation(runtime, names, true, 0);
-    defer if (activity_indexes) |names| updateIndexPreparation(runtime, names, false, chunks_created);
+    if (activity.names.len != 0) updateIndexPreparation(runtime, activity.names, true, 0);
+    defer if (activity.names.len != 0) updateIndexPreparation(runtime, activity.names, false, chunks_created);
     const chunks = if (request.chunker_json.len > 0)
         try chunkTextWithProviderForEnrichment(runtime, alloc, source_text, request.chunker_json, provider)
     else
@@ -8409,7 +8450,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
     try cache.append(alloc, .{
         .key = cache_key,
         .chunks = chunks,
-        .source_record_digest = sourceRecordDigest(raw.?),
+        .source_record_digest = source_digest,
     });
     return .{ .chunks = chunks, .source_record_digest = source_digest };
 }
@@ -20194,6 +20235,8 @@ fn processAsset(
     // artifact lands re-plans this consumer, so the pipeline converges
     // without bespoke retry state.
     const consumes_upstream = request.upstream_artifact_name.len > 0;
+    var upstream_digest: ?[32]u8 = null;
+    var upstream_proof: ?DeclaredSource = null;
     var source_text = (if (consumes_upstream) blk: {
         const upstream_key = try internal_keys.artifactNamedPrefixAlloc(
             runtime.alloc,
@@ -20204,7 +20247,12 @@ fn processAsset(
         defer runtime.alloc.free(upstream_key);
         // Only seeds write an externally maintained upstream: the consumer
         // binds to its bytes (fenced by digest), not a producer receipt.
-        const external_upstream = externalAsset(runtime, request.upstream_artifact_name);
+        var upstream = LocalAssetInput.capture(runtime, runtime.alloc, request.upstream_artifact_name) catch |err| switch (err) {
+            error.InvalidEnrichmentConfig => return error.EnrichmentSourceChanged,
+            else => return err,
+        };
+        defer upstream.deinit(runtime.alloc);
+        const external_upstream = upstream.external();
         if (context) |*value| {
             var read = try runtime.store.beginProbe();
             defer read.abort();
@@ -20216,16 +20264,19 @@ fn processAsset(
         }
         const bytes = try storeGetOptionalAllocWithRetry(runtime, upstream_key);
         errdefer if (bytes) |value| runtime.alloc.free(value);
-        if (bytes) |value| if (!external_upstream) {
-            const privacy = @import("../../../privacy/document.zig");
-            if (!privacy.isProtectedArtifactName(request.upstream_artifact_name) and privacy.consumerPolicyVersion(request.upstream_artifact_name) == null) {
-                var read = try runtime.store.beginProbe();
-                defer read.abort();
-                const upstream_source_text = try declaredSourceTextAlloc(runtime, request.doc_key, raw, request.upstream_artifact_name);
-                defer runtime.alloc.free(upstream_source_text);
-                try requireLocalAssetSource(runtime, &read, request.doc_key, request.upstream_artifact_name, upstream_source_text, value);
+        if (bytes) |value| {
+            const digest = sourceRecordDigest(value);
+            upstream_digest = digest;
+            var read = try runtime.store.beginProbe();
+            defer read.abort();
+            if (upstreamPrivacyVersion(request.upstream_artifact_name)) |version| {
+                try requirePrivateUpstream(runtime.alloc, &read, upstream_key, version, sourceRecordDigest(raw), digest);
+            } else if (!external_upstream) {
+                const proof = try declaredSourceProof(runtime, &read, request.doc_key, raw, sourceRecordDigest(raw), &upstream);
+                try upstream.require(runtime.alloc, &read, upstream_key, proof.digest, digest);
+                upstream_proof = proof;
             }
-        };
+        }
         break :blk bytes;
     } else try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, raw, request)) orelse {
         if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
@@ -20242,23 +20293,6 @@ fn processAsset(
     };
     var source_text_owned = true;
     defer if (source_text_owned) runtime.alloc.free(@constCast(source_text));
-    const upstream_digest: ?[32]u8 = digest: {
-        const privacy = @import("../../../privacy/document.zig");
-        if (context != null or !consumes_upstream or privacy.isProtectedArtifactName(request.upstream_artifact_name) or privacy.consumerPolicyVersion(request.upstream_artifact_name) != null) break :digest null;
-        break :digest sourceRecordDigest(source_text);
-    };
-    if (consumes_upstream and context == null) {
-        const privacy = @import("../../../privacy/document.zig");
-        const root = privacy.isProtectedArtifactName(request.upstream_artifact_name);
-        const version = if (root) @as(?[64]u8, request.upstream_artifact_name[privacy.protected_artifact_prefix.len..][0..64].*) else privacy.consumerPolicyVersion(request.upstream_artifact_name);
-        if (version) |expected| {
-            var read = try runtime.store.beginProbe();
-            defer read.abort();
-            const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", request.upstream_artifact_name);
-            defer runtime.alloc.free(upstream_key);
-            try @import("../../../privacy/local_publication.zig").require(runtime.alloc, &read, upstream_key, expected, raw, source_text);
-        }
-    }
     if (consumes_upstream and @import("../../../privacy/document.zig").isProtectedArtifactName(request.upstream_artifact_name)) {
         const sanitized = try @import("../../../privacy/consumer.zig").document(runtime.alloc, source_text);
         runtime.alloc.free(@constCast(source_text));
@@ -20274,7 +20308,7 @@ fn processAsset(
             if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
             const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
             defer runtime.alloc.free(state_key);
-            retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+            retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest, .upstream_proof = upstream_proof }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
             try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
             try publication.queue(runtime, window, request, .skipped);
@@ -20298,7 +20332,7 @@ fn processAsset(
         if (context) |*value| return enqueueAssetProducerOutput(runtime, request, value, key, null, scope);
         const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
         defer runtime.alloc.free(state_key);
-        retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+        retireLocalAssetOutput(runtime, request, key, state_key, .{ .catalog_generation = publication.generation(), .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest, .upstream_proof = upstream_proof }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
@@ -20337,7 +20371,7 @@ fn processAsset(
         defer runtime.alloc.free(receipt_key);
         const producer_recipe = local.requestRecipe(request);
         const receipt = local.encode(producer_recipe, reuse_parent, source_text);
-        storePutBatchGuardedWithRetry(runtime, &.{ .{ .key = key, .value = source_text }, .{ .key = receipt_key, .value = &receipt } }, &.{}, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest, .catalog_generation = publication.generation(), .producer_name = artifact_name, .producer_recipe = producer_recipe }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+        storePutBatchGuardedWithRetry(runtime, &.{ .{ .key = key, .value = source_text }, .{ .key = receipt_key, .value = &receipt } }, &.{}, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest, .upstream_proof = upstream_proof, .catalog_generation = publication.generation(), .producer_name = artifact_name, .producer_recipe = producer_recipe }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
         try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         try appendInlineFullTextDocumentToWindow(runtime, window, key, source_text, text_indexes);
         try materializeGraphAssetForRuntime(runtime, request, source_text, raw, window, scope);
@@ -20523,7 +20557,9 @@ fn processAsset(
         .raw_doc = if (context == null) raw else @constCast(""),
         .source_text = source_text,
         .source_parts_json = source_parts_json,
+        .catalog_generation = if (context == null and consumes_upstream) publication.generation() else null,
         .upstream_digest = upstream_digest,
+        .upstream_proof = upstream_proof,
         .artifact_key = key,
         .state_key = state_key,
         .state_value = state_value,
@@ -22161,11 +22197,52 @@ fn repairMediaOutputPage(runtime: *EnrichmentRuntime, request: enrichment_types.
     return retry;
 }
 
+/// Media repair and label scoring release their reads before publication.
+/// Retain just the validated inventory, independent of the member count.
+/// Ordered producers already carry the same observation on their token.
+const ChunkInventoryFence = struct {
+    const inventory = @import("../artifact_chunk_manifest.zig");
+    key: []const u8,
+    bytes: [inventory.encoded_len]u8,
+    vectors: ?struct {
+        producer: []const u8,
+        generation: u64,
+        key: []const u8,
+        version: u64,
+        primary: ?u64,
+    } = null,
+
+    fn capture(self: *@This(), a: Allocator, read: anytype, token: ?*@import("../artifact_producer_context.zig").Token, key: []const u8) !inventory.Manifest {
+        const raw = if (token) |context|
+            (try @import("../artifact_asset_publication.zig").readUpstream(a, context, read, key)) orelse return error.ArtifactPublicationPending
+        else
+            read.get(key) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+        defer if (token != null) a.free(raw);
+        const manifest = try inventory.Manifest.decode(raw);
+        self.* = .{ .key = key, .bytes = raw[0..inventory.encoded_len].* };
+        return manifest;
+    }
+
+    fn validate(self: *const @This(), a: Allocator, txn: anytype, doc: []const u8) !void {
+        const current = txn.get(self.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+        if (!std.mem.eql(u8, current, &self.bytes)) return error.EnrichmentSourceChanged;
+        if (self.vectors) |vectors| {
+            // Foreground seeds and delete/recreate can replace vectors
+            // under the same document bytes and reset the local version.
+            if (try @import("../artifact_producer_readiness.zig").localPrimaryRevision(a, txn, doc) != vectors.primary) return error.EnrichmentSourceChanged;
+            if (try @import("../artifact_local_publication.zig").vectorVersion(txn, vectors.key) != vectors.version) return error.EnrichmentSourceChanged;
+            try @import("../artifact_reprocess_intent.zig").requireEmbeddingGeneration(a, txn, doc, vectors.producer, vectors.generation);
+        }
+    }
+};
+
 fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, config_json: []const u8, token: ?*@import("../artifact_producer_context.zig").Token, raw_doc: []const u8, output_key: []const u8, window: *GeneratedReplayWindow, shared: *PreparedDocumentSourceCache, scope: ?*FailureScope) !void {
     const a = runtime.alloc;
     var config = try @import("media_output.zig").parse(a, config_json);
     defer config.deinit();
-    const upstream = runtime.index_manager.getEnrichment(.chunk, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
+    var plan = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    const upstream = plan.plan().seed_catalog.getEnrichment(.chunk, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
     var chunk_config = try chunking_types_mod.parseConfigFromSlice(a, upstream.chunker_json);
     defer chunk_config.deinit(a);
     var desired_outputs = try std.json.parseFromSlice(@import("inference_chunker").outputs.Config, a, chunk_config.outputs_json, .{});
@@ -22219,15 +22296,12 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
     var collected = @import("media_output.zig").PageCollector{ .a = a };
     defer collected.deinit();
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    var inventory_fence: ChunkInventoryFence = undefined;
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
         const manifest_key = try @import("../artifact_chunk_manifest.zig").keyAlloc(scratch, request.doc_key, upstream.name);
-        const manifest_raw = if (token) |context| try @import("../artifact_asset_publication.zig").readUpstream(scratch, context, &read, manifest_key) else blk: {
-            const borrowed = read.get(manifest_key) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
-            break :blk try scratch.dupe(u8, borrowed);
-        };
-        const manifest = try @import("../artifact_chunk_manifest.zig").Manifest.decode(manifest_raw orelse return error.ArtifactPublicationPending);
+        const manifest = try inventory_fence.capture(scratch, &read, token, manifest_key);
         if (manifest.count != prepared.chunks.len) return error.ArtifactPublicationPending;
         digest.update(&manifest.content_digest);
     }
@@ -22286,7 +22360,7 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
     const fingerprint = std.fmt.bytesToHex(digest.finalResult(), .lower);
     const state = try assetStateValueAlloc(a, &fingerprint, null, request.producer_json);
     defer a.free(state);
-    var item = AssetProducerBatchItem{ .request = request, .producer_type = .media_output, .config_json = @constCast(config_json), .raw_doc = @constCast(raw_doc), .source_text = &fingerprint, .artifact_key = @constCast(output_key), .state_key = state_key, .state_value = state };
+    var item = AssetProducerBatchItem{ .request = request, .inventory = &inventory_fence, .catalog_generation = plan.generation(), .producer_type = .media_output, .config_json = @constCast(config_json), .raw_doc = @constCast(raw_doc), .source_text = &fingerprint, .artifact_key = @constCast(output_key), .state_key = state_key, .state_value = state };
     try applyAssetProducerBatchOutput(runtime, &item, produced, window, scope);
     if (collected.status == .failed) try recordIsolatedRequestError(runtime, window, request, error.RequiredMediaOutputFailed);
     retireMediaPassForAssetRequest(runtime, request) catch |err| return FailureScope.assetPublicationFailure(scope, err);
@@ -22353,22 +22427,27 @@ fn processVectorLabels(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
     }
     var source_hash = std.crypto.hash.sha2.Sha256.init(.{});
     var fused_identity: ?[64]u8 = null;
+    var inventory_fence: ChunkInventoryFence = undefined;
+    const local = @import("../artifact_local_publication.zig");
+    const version_key = if (token == null) try local.vectorVersionKey(a, request.doc_key, upstream.name) else null;
+    defer if (version_key) |key| a.free(key);
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
-        const manifest_raw = if (token) |context| try @import("../artifact_asset_publication.zig").readUpstream(a, context, &read, manifest_key) else blk: {
-            const borrowed = read.get(manifest_key) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
-            break :blk try a.dupe(u8, borrowed);
-        };
-        defer if (manifest_raw) |bytes| a.free(bytes);
-        const manifest = try @import("../artifact_chunk_manifest.zig").Manifest.decode(manifest_raw orelse return error.ArtifactPublicationPending);
+        const manifest = try inventory_fence.capture(a, &read, token, manifest_key);
         source_hash.update(&manifest.content_digest);
         if (token) |context| {
             const witness = try vector_set.keyAlloc(a, request.doc_key, upstream.name);
             defer a.free(witness);
             const raw = read.get(witness) catch |err| if (err == error.NotFound) null else return err;
             try context.observe(witness, raw, try ordered_publication.artifactRevision(&read, context.namespace, witness));
-        }
+        } else inventory_fence.vectors = .{
+            .producer = upstream.name,
+            .generation = source_request.reprocess_generation,
+            .key = version_key.?,
+            .version = try local.vectorVersion(&read, version_key.?),
+            .primary = try @import("../artifact_producer_readiness.zig").localPrimaryRevision(a, &read, request.doc_key),
+        };
         try vectors.ensureTotalCapacity(a, manifest.count);
         for (0..manifest.count) |ordinal| {
             const member = try internal_keys.chunkArtifactKeyAlloc(a, request.doc_key, upstream.source_artifact_name, @intCast(ordinal));
@@ -22504,7 +22583,7 @@ fn processVectorLabels(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
     const fingerprint = std.fmt.bytesToHex(source_hash.finalResult(), .lower);
     const state = try assetStateValueAlloc(a, &fingerprint, null, request.producer_json);
     defer a.free(state);
-    var item = AssetProducerBatchItem{ .request = request, .catalog_generation = pin.generation(), .producer_type = .vector_labels, .config_json = @constCast(config_json), .raw_doc = @constCast(raw_doc), .source_text = &fingerprint, .artifact_key = @constCast(output_key), .state_key = state_key, .state_value = state };
+    var item = AssetProducerBatchItem{ .request = request, .inventory = &inventory_fence, .catalog_generation = pin.generation(), .producer_type = .vector_labels, .config_json = @constCast(config_json), .raw_doc = @constCast(raw_doc), .source_text = &fingerprint, .artifact_key = @constCast(output_key), .state_key = state_key, .state_value = state };
     try applyAssetProducerBatchOutput(runtime, &item, produced, window, scope);
 }
 
@@ -22818,7 +22897,9 @@ fn applyAssetProducerBatchOutput(
     // index extracts relations from this artifact, in which case the
     // receipt must track the exact primary revision instead (see
     // `IndexManager.artifactFeedsGraph`'s doc comment).
-    const receipt_parent = if (publication.projection.feeds_graph) item.raw_doc else item.source_text;
+    // Media output's private state hashes chunk receipts. Downstream
+    // text and asset readers can verify the primary, not the private pass.
+    const receipt_parent = if (publication.projection.feeds_graph or item.producer_type == .media_output) item.raw_doc else item.source_text;
     const receipt = local.encode(producer_recipe, receipt_parent, validated);
     try writes.append(runtime.alloc, .{ .key = receipt_key, .value = &receipt });
     // If this local write is refused (e.g. ordered authority arrived while
@@ -22826,7 +22907,7 @@ fn applyAssetProducerBatchOutput(
     // producing them again.
     const recorded = try submittedOutputKey(item);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .catalog_generation = publication.generation(), .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .catalog_generation = publication.generation(), .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .upstream_proof = item.upstream_proof, .inventory = item.inventory, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
 
     try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
@@ -39387,6 +39468,7 @@ fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *c
     // exact durable catalog snapshot, without taking catalog locks in a txn.
     const catalog_digest = try plan.publicationCatalogDigest(txn);
     try @import("../artifact_inventory.zig").requirePublicationDigest(txn, catalog_digest);
+    var last_version: ?usize = null;
     for (writes, 0..) |write, i| {
         if (!plan.generated_definitions.contains(write.generation_guard.definition)) continue;
         try @import("../artifact_publication.zig").requireLegacyMaterialization(txn, write.key);
@@ -39396,6 +39478,19 @@ fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *c
         const pair = KVPair{ .key = write.key, .value = write.value };
         try updateDenseArtifactTargetCountersTxn(runtime, txn, &.{pair}, &.{});
         try txn.put(write.key, write.value);
+        // One version per consecutive document/producer in the accepted
+        // batch. Ordinary embeddings pay no key construction or I/O.
+        if (plan.local_coverage.label_inputs.count() != 0) {
+            const name = write.generation_guard.artifact_name;
+            const same = if (last_version) |j|
+                std.mem.eql(u8, writes[j].doc_key, write.doc_key) and std.mem.eql(u8, writes[j].generation_guard.artifact_name, name)
+            else
+                false;
+            if (!same and plan.local_coverage.label_inputs.contains(name)) {
+                try @import("../artifact_local_publication.zig").advanceVectorVersion(runtime.alloc, txn, write.doc_key, name);
+                last_version = i;
+            }
+        }
         accepted[i] = true;
     }
     try txn.commit();
@@ -40869,15 +40964,15 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         var read = try runtime.store.beginProbe();
         defer read.abort();
         if (try ordered_publication.authority(&read) == null) return false;
+        var plan = try runtime.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
         // Unit-derived streams have a separate scope/manifest lifecycle.
         if (request.upstream_artifact_name.len != 0) {
-            const upstream = runtime.index_manager.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
+            const upstream = plan.plan().seed_catalog.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
             var producer = try asset_producer_mod.parseProducerConfig(runtime.alloc, upstream.producer_json);
             defer producer.deinit(runtime.alloc);
             if (!asset_producer_mod.supportsScalarTextProjection(producer.type, upstream.content_type) and !@import("../../../privacy/document.zig").isProtectedArtifactName(upstream.name) and @import("../../../privacy/document.zig").consumerPolicyVersion(upstream.name) == null) return error.OnlineMergeArtifactTailsUnsupported;
         }
-        var plan = try runtime.index_manager.acquireWritePlanSnapshot();
-        defer plan.release();
         const source_key = try documentSourceStoreKeyAlloc(runtime, request.doc_key);
         defer runtime.alloc.free(source_key);
         const stored = read.get(source_key) catch |err| if (err == error.NotFound) null else return err;
@@ -40895,7 +40990,8 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
             const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", request.upstream_artifact_name);
             defer runtime.alloc.free(upstream_key);
             const assets = @import("../artifact_asset_publication.zig");
-            const upstream = if (externalAsset(runtime, request.upstream_artifact_name))
+            const definition = plan.plan().seed_catalog.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.EnrichmentSourceChanged;
+            const upstream = if (@import("../catalog/enrichment_catalog.zig").externallyMaintained(definition.*))
                 try assets.readExternalUpstream(runtime.alloc, &token, &read, upstream_key)
             else
                 try assets.readUpstream(runtime.alloc, &token, &read, upstream_key);
@@ -41180,16 +41276,22 @@ fn processChunkText(
 
     const artifact_name = requestArtifactName(request);
     const text_indexes = publication.projection.text_indexes;
-    const persist_chunks = try shouldStoreChunkArtifacts(runtime.alloc, request, text_indexes.len != 0);
-    // A text consumer always requires durable members. Ephemeral vector
-    // producers need only the desired identities for cleanup.
-    var prepared_chunks: ?@import("../artifact_chunk_manifest.zig").PreparedRows = if (chunks.len != 0 and persist_chunks)
-        if (try retainChunkPayload(runtime.alloc, request, text_indexes.len != 0))
-            try @import("../artifact_chunk_manifest.zig").PreparedRows.init(runtime.alloc, request.doc_key, artifact_name, request.source_field, chunks)
+    const inventory = @import("../artifact_chunk_manifest.zig");
+    const needs_inventory = publication.projection.needs_inventory;
+    const persist_chunks = needs_inventory or try shouldStoreChunkArtifacts(runtime.alloc, request, text_indexes.len != 0);
+    var prepared_chunks: ?inventory.PreparedRows = if (chunks.len != 0 and persist_chunks) blk: {
+        const payload = try retainChunkPayload(runtime.alloc, request, text_indexes.len != 0);
+        // Most standalone projections only consume the rows. They need
+        // dense ordinals, but no second pass hashing the encoded payloads.
+        if (!needs_inventory) {
+            if (chunks[0].chunk_id != 0) return error.InvalidBatchRequest;
+            break :blk try inventory.PreparedRows.initPage(runtime.alloc, request.doc_key, artifact_name, request.source_field, chunks, payload);
+        }
+        break :blk if (payload)
+            try inventory.PreparedRows.init(runtime.alloc, request.doc_key, artifact_name, request.source_field, chunks)
         else
-            try @import("../artifact_chunk_manifest.zig").PreparedRows.initRecipes(runtime.alloc, request.doc_key, artifact_name, request.source_field, chunks)
-    else
-        null;
+            try inventory.PreparedRows.initRecipes(runtime.alloc, request.doc_key, artifact_name, request.source_field, chunks);
+    } else null;
     defer if (prepared_chunks) |*prepared| prepared.deinit();
     var stale = try StaleChunkRows.scan(runtime.alloc, &runtime.store, request.doc_key, artifact_name, chunks, persist_chunks);
     defer stale.deinit(runtime.alloc);
@@ -41203,6 +41305,8 @@ fn processChunkText(
         .artifact_fence = .{ .digest = chunk_source.seed_record_digest },
         .upstream_name = request.upstream_artifact_name,
         .upstream_digest = chunk_source.upstream_digest,
+        .upstream_proof = chunk_source.upstream_proof,
+        .upstream_absent = request.upstream_artifact_name.len != 0 and chunk_source.source_record_digest != null and chunk_source.upstream_digest == null,
     };
     const seed_records = @import("../artifact_seed_chunks.zig");
     const render_key = if (chunk_source.seed_record_digest != null and seed_records.needsRenderReceipt(request))
@@ -41216,11 +41320,25 @@ fn processChunkText(
         .{ .key = render_key.?, .value = &chunk_source.render_receipt.? }
     else
         null;
+    var manifest: ?KVPair = null;
+    defer if (manifest) |row| runtime.alloc.free(row.key);
+    var encoded: [inventory.encoded_len]u8 = undefined;
+    if (needs_inventory) {
+        const key = try inventory.keyAlloc(runtime.alloc, request.doc_key, artifact_name);
+        errdefer runtime.alloc.free(key);
+        if (guard.digest != null) {
+            const current = if (prepared_chunks) |prepared| prepared.manifest.? else inventory.Builder.init().finish();
+            encoded = current.encode();
+            manifest = .{ .key = key, .value = &encoded };
+        } else {
+            try stale.deletes.append(runtime.alloc, key);
+        }
+    }
     const stored = if (prepared_chunks) |prepared| prepared.mutations else &.{};
     // The scanner drains generated writes before the next request. Commit
     // while these buffers are alive so replay can borrow the prepared rows.
     const previous = replaceActiveFailureFingerprint(runtime, 0);
-    try persistChunkRows(runtime, guard, artifact_name, stored, &stale, chunks, text_indexes, receipt);
+    try persistChunkRows(runtime, guard, artifact_name, stored, &stale, chunks, text_indexes, manifest, receipt);
     try publication.queue(runtime, window, request, if (chunks.len == 0) .skipped else .produced);
     if (stored.len != 0 or stale.retired.items.len != 0) {
         const completed = if (runtime.retry_error_has_request_identity) 0 else previous;
@@ -44696,14 +44814,15 @@ fn persistChunkRows(
     stale: *const StaleChunkRows,
     chunks: []const chunker_mod.Chunk,
     text_indexes: []const []const u8,
+    manifest: ?KVPair,
     receipt: ?KVPair,
 ) !void {
     const deletes = stale.deletes.items;
-    if (rows.len == 0 and deletes.len == 0 and receipt == null) return;
+    if (rows.len == 0 and deletes.len == 0 and manifest == null and receipt == null) return;
     const a = runtime.alloc;
     const version = @import("../../../privacy/document.zig").consumerPolicyVersion(name);
     const witness_count = if (version != null) rows.len else 0;
-    const writes = try a.alloc(KVPair, rows.len + witness_count + @as(usize, @intFromBool(receipt != null)));
+    const writes = try a.alloc(KVPair, rows.len + witness_count + @as(usize, @intFromBool(manifest != null)) + @as(usize, @intFromBool(receipt != null)));
     defer a.free(writes);
     const witnesses = try a.alloc([192]u8, witness_count);
     defer a.free(witnesses);
@@ -44722,6 +44841,7 @@ fn persistChunkRows(
         }
     }
     if (receipt) |kv| writes[used] = kv;
+    if (manifest) |kv| writes[writes.len - 1] = kv;
     const retired = stale.retired.items;
     if (rows.len == 0 and retired.len == 0)
         return storePutBatchGuardedWithRetry(runtime, writes, deletes, guard);
@@ -44780,13 +44900,10 @@ const StaleChunkRows = struct {
     fn scan(a: Allocator, store: *backend_erased.Store, doc: []const u8, name: []const u8, chunks: []const chunker_mod.Chunk, persist: bool) !@This() {
         const prefix = try internal_keys.artifactNamedPrefixAlloc(a, doc, "chunk", name);
         defer a.free(prefix);
-        // Prepared rows use dense ordinals. An ephemeral provider may
-        // supply sparse IDs, so index only its out-of-position members.
-        var extra: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer extra.deinit(a);
-        if (!persist) for (chunks, 0..) |chunk, i| {
-            if (chunk.chunk_id != i) try extra.put(a, chunk.chunk_id, {});
-        };
+        const Desired = @import("../artifact_chunk_cursor.zig").DesiredMembers;
+        // Persisted rows were already validated as dense by PreparedRows.
+        var members = if (persist) Desired{ .chunks = chunks } else try Desired.init(a, chunks);
+        defer members.deinit(a);
 
         var result = StaleChunkRows{};
         errdefer result.deinit(a);
@@ -44799,16 +44916,7 @@ const StaleChunkRows = struct {
         var row = try cursor.seekAtOrAfter(prefix);
         while (row) |entry| : (row = try cursor.next()) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-            const suffix = entry.key[prefix.len..];
-            const desired = if (suffix.len == 5 and suffix[0] == internal_keys.chunk_record_kind) blk: {
-                const id = std.mem.readInt(u32, suffix[1..5], .big);
-                break :blk (id < chunks.len and chunks[id].chunk_id == id) or extra.contains(id);
-            } else blk: {
-                // Unit and media members can predate a recipe change.
-                // Embedding records belong to their separate publisher.
-                if (!internal_keys.isChunkArtifactRecordKey(entry.key)) continue;
-                break :blk false;
-            };
+            const desired = members.contains(entry.key, prefix.len) orelse continue;
             if (persist and desired) continue;
             try @import("../owned_keys.zig").appendOwnedKey(a, &result.deletes, entry.key);
             if (!desired) try result.retired.append(a, result.deletes.items[result.deletes.items.len - 1]);
@@ -46934,6 +47042,289 @@ test "producer readiness local receipt migration scans only retired chunk keys a
     try std.testing.checkAllAllocationFailures(a, Case.run, .{store});
 }
 
+test "producer readiness local receipt migration rechecks absent chunk input before cleanup" {
+    const Race = struct {
+        db: *ExtractionReplayTest.DB,
+        previous: GeneratedRecordWriter,
+        ctx: *anyopaque,
+        upstream: []const u8,
+        raced: bool = false,
+
+        fn publish(ptr: *anyopaque, batch: derived_types.DerivedBatch, promotions: []const GeneratedArtifactPromotion, deletes: []const []const u8, guards: []const GeneratedSourceGuard, fence: ?GeneratedWriteFence) !GeneratedRecordCommit {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.db.core.store.put(self.upstream, "new text");
+            self.raced = true;
+            return self.previous(self.ctx, batch, promotions, deletes, guards, fence);
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "root", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "text", .source_artifact_name = "root", .chunk_size = 8 });
+    try db.addIndex(.{ .name = "words", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"parts\"}]}" });
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const member = try internal_keys.chunkArtifactKeyAlloc(a, "doc", "parts", 0);
+    defer a.free(member);
+    const upstream = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "root");
+    defer a.free(upstream);
+    try db.core.store.put(primary, "{}");
+    try db.core.store.put(member, "retained");
+    var pin = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    var request = for (pin.plan().generated_templates) |candidate| {
+        if (candidate.kind == .chunk_text and std.mem.eql(u8, requestArtifactName(candidate), "parts")) break candidate;
+    } else return error.MissingChunkTemplate;
+    request.doc_key = "doc";
+    request.sequence = db.core.nextDerivedSequence();
+    const runtime = db.enrichment_runtime.?;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    var race = Race{ .db = &db, .ctx = runtime.write_ctx, .previous = runtime.write_fn, .upstream = upstream };
+    runtime.write_fn = Race.publish;
+    runtime.write_ctx = &race;
+    defer {
+        runtime.write_fn = race.previous;
+        runtime.write_ctx = race.ctx;
+    }
+    var cache = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(runtime.alloc, &cache);
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    try std.testing.expectError(error.EnrichmentSourceChanged, processChunkText(runtime, request, &cache, &window, null));
+    try std.testing.expect(race.raced);
+    const retained = try db.core.store.get(a, member);
+    defer a.free(retained);
+    try std.testing.expectEqualStrings("retained", retained);
+}
+
+test "producer readiness local receipt migration rechecks sanitized input on cache hits and commit" {
+    const a = std.testing.allocator;
+    const privacy = @import("../../../privacy/local_publication.zig");
+    const version: [64]u8 = @splat('a');
+    const upstream_name = "_privacy_" ++ version ++ "_summary";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = upstream_name, .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    const runtime = db.enrichment_runtime.?;
+    const raw = "{\"body\":\"original\"}";
+    const sanitized = "redacted";
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const upstream = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", upstream_name);
+    defer a.free(upstream);
+    const receipt = try privacy.key(a, upstream);
+    defer a.free(receipt);
+    try db.core.store.put(primary, raw);
+    try db.core.store.put(upstream, sanitized);
+    try db.core.store.put(receipt, &privacy.encode(version, raw, sanitized));
+    const request = enrichment_types.GeneratedEnrichmentRequest{ .kind = .chunk_text, .doc_key = "doc", .index_name = "parts", .artifact_name = "parts", .upstream_artifact_name = upstream_name, .source_field = "", .chunk_size = 32 };
+    var cache = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(runtime.alloc, &cache);
+    const source = try getOrCreateRequestChunks(runtime, request, &cache);
+    try std.testing.expectEqual(@as(usize, 1), source.chunks.len);
+    const guard = LocalSourceFence{ .doc_key = "doc", .digest = source.source_record_digest, .upstream_name = upstream_name, .upstream_digest = source.upstream_digest };
+    {
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        try validateLocalSourceFence(runtime, &read, guard);
+    }
+    // Identical bytes no longer have a valid witness for this primary.
+    try db.core.store.put(receipt, &privacy.encode(version, "different", sanitized));
+    try std.testing.expectError(error.PrivacyStale, getOrCreateRequestChunks(runtime, request, &cache));
+    var read = try runtime.store.beginProbe();
+    defer read.abort();
+    try std.testing.expectError(error.PrivacyStale, validateLocalSourceFence(runtime, &read, guard));
+}
+
+test "producer readiness local receipt migration chunks a graph asset using its published parent" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "relations_v1", .kind = .asset, .field = "relations", .content_type = "application/json", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addIndex(.{
+        .name = "relations_graph",
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation"}}
+        ,
+    });
+    const runtime = db.enrichment_runtime.?;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    try db.core.store.put(primary, "{\"relations\":{\"text\":\"known\",\"relations\":[]}}");
+    var pin = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    var producer = for (pin.plan().generated_templates) |candidate| {
+        if (candidate.kind == .asset and std.mem.eql(u8, requestArtifactName(candidate), "relations_v1")) break candidate;
+    } else return error.MissingAssetTemplate;
+    producer.doc_key = "doc";
+    producer.sequence = db.core.nextDerivedSequence();
+    var batch = PreparedAssetBatch{};
+    defer batch.deinit(runtime.alloc);
+    var prepared = PreparedDocumentSourceCache.init(runtime);
+    defer prepared.deinit();
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    var scope = FailureScope{};
+    scope.enterRequest(producer);
+    try processAsset(runtime, producer, &batch, &prepared, &window, &scope);
+    var cache = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(runtime.alloc, &cache);
+    const request = enrichment_types.GeneratedEnrichmentRequest{ .kind = .chunk_text, .doc_key = "doc", .index_name = "parts", .artifact_name = "parts", .upstream_artifact_name = "relations_v1", .source_field = "text", .chunk_size = 32 };
+    const source = try getOrCreateRequestChunks(runtime, request, &cache);
+    try std.testing.expectEqual(@as(usize, 1), source.chunks.len);
+    try std.testing.expectEqualStrings("known", source.chunks[0].text.?);
+    const guard = LocalSourceFence{ .doc_key = "doc", .digest = source.source_record_digest, .upstream_name = request.upstream_artifact_name, .upstream_digest = source.upstream_digest, .upstream_proof = source.upstream_proof };
+    {
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        try validateLocalSourceFence(runtime, &read, guard);
+    }
+    try db.core.store.put(primary, "{\"age\":1,\"relations\":{\"text\":\"known\",\"relations\":[]}}");
+    try std.testing.expectError(error.EnrichmentSourceChanged, getOrCreateRequestChunks(runtime, request, &cache));
+}
+
+test "producer readiness local receipt migration publishes the inventory needed by vector labels" {
+    const a = std.testing.allocator;
+    const inventory = @import("../artifact_chunk_manifest.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "clips", .kind = .chunk, .field = "body", .chunk_size = 8 });
+    try db.addEnrichment(.{ .name = "vectors", .kind = .embedding, .field = "body", .source_artifact_name = "clips", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"vectors\"}" });
+    try db.addEnrichment(.{ .name = "labels", .kind = .asset, .source_artifact_name = "vectors", .producer_json = "{\"type\":\"vector_labels\",\"config\":{\"labels\":[{\"label\":\"speech\"}]}}" });
+    try db.addIndex(.{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"vectors\"}]}" });
+    const runtime = db.enrichment_runtime.?;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    var pin = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    var request = for (pin.plan().generated_templates) |candidate| {
+        if (candidate.kind == .chunk_text and std.mem.eql(u8, requestArtifactName(candidate), "clips")) break candidate;
+    } else return error.MissingChunkTemplate;
+    request.doc_key = "doc";
+    var activity = ChunkActivity.capture(runtime, a, "clips");
+    defer activity.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), activity.names.len);
+    try std.testing.expectEqualStrings("semantic", activity.names[0]);
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const manifest_key = try inventory.keyAlloc(a, "doc", "clips");
+    defer a.free(manifest_key);
+    const member = try internal_keys.chunkArtifactKeyAlloc(a, "doc", "clips", 0);
+    defer a.free(member);
+    var cache = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(runtime.alloc, &cache);
+    for ([_]?[]const u8{ "{\"body\":\"one\"}", "{}", null }, 0..) |input, i| {
+        if (input) |value| try db.core.store.put(primary, value) else try db.core.store.delete(primary);
+        request.sequence = db.core.nextDerivedSequence();
+        var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+        defer window.deinit();
+        try processChunkText(runtime, request, &cache, &window, null);
+        try flushGeneratedReplayWindow(runtime, &window);
+        if (input == null) {
+            try std.testing.expectError(error.NotFound, db.core.store.get(a, manifest_key));
+            continue;
+        }
+        const encoded = try db.core.store.get(a, manifest_key);
+        defer a.free(encoded);
+        var expected = inventory.Builder.init();
+        if (i == 0) {
+            const payload = try db.core.store.get(a, member);
+            defer a.free(payload);
+            try expected.append(0, payload);
+            const vector = try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, member, "vectors");
+            defer a.free(vector);
+            const label_key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "labels");
+            defer a.free(label_key);
+            var label_request = for (pin.plan().generated_templates) |candidate| {
+                if (candidate.kind == .asset and std.mem.eql(u8, requestArtifactName(candidate), "labels")) break candidate;
+            } else return error.MissingLabelTemplate;
+            label_request.doc_key = "doc";
+            const embedding = for (pin.plan().generated_templates) |candidate| {
+                if (candidate.kind == .dense_embedding and std.mem.eql(u8, requestEmbeddingName(candidate), "vectors")) break candidate;
+            } else return error.MissingEmbeddingTemplate;
+            const first = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, 7, &.{ 0.9, 0.1 });
+            defer a.free(first);
+            const second = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, 8, &.{ 0.1, 0.9 });
+            defer a.free(second);
+            const Race = struct {
+                target: *EnrichmentRuntime,
+                manifest: []const u8,
+                write: GuardedEmbeddingWrite,
+                change: enum { members, vectors, seeded, none } = .none,
+
+                fn storeVector(self: *@This(), bytes: []const u8) !void {
+                    self.write.value = bytes;
+                    var accepted: [1]bool = undefined;
+                    try storeGuardedEmbeddingsWithRetry(self.target, &.{self.write}, &accepted);
+                    try std.testing.expect(accepted[0]);
+                }
+
+                fn embed(ptr: *anyopaque, allocator: Allocator, _: []const u8, _: []const u8, _: u32) ![]f32 {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    switch (self.change) {
+                        .members => try storePutWithRetry(self.target, self.manifest, &inventory.Builder.init().finish().encode()),
+                        .vectors => try self.storeVector(self.write.value),
+                        // Inline vector seeds advance the primary revision
+                        // even when the stored source bytes stay identical.
+                        .seeded => {
+                            const key = try @import("../artifact_producer_readiness.zig").localPrimaryRevisionKeyAlloc(allocator, "doc");
+                            defer allocator.free(key);
+                            var revision: [8]u8 = undefined;
+                            std.mem.writeInt(u64, &revision, 42, .little);
+                            try storePutBatchWithRetry(self.target, &.{ .{ .key = self.write.key, .value = self.write.value }, .{ .key = key, .value = &revision } }, &.{});
+                        },
+                        .none => {},
+                    }
+                    return allocator.dupe(f32, &.{ 1, 0 });
+                }
+            };
+            var race = Race{ .target = runtime, .manifest = manifest_key, .write = .{
+                .key = vector,
+                .value = first,
+                .source_key = member,
+                .source_digest = sourceRecordDigest(payload),
+                .parent_key = primary,
+                .doc_key = "doc",
+                .source_sequence = 0,
+                .generation_guard = EmbeddingGenerationGuard.fromRequest(embedding),
+            } };
+            const original = runtime.config.dense_embedder;
+            defer runtime.config.dense_embedder = original;
+            runtime.config.dense_embedder = .{ .ptr = &race, .dense_embed_fn = Race.embed };
+            try race.storeVector(first);
+            const config = "{\"labels\":[{\"label\":\"speech\"}]}";
+            race.change = .members;
+            try std.testing.expectError(error.EnrichmentSourceChanged, processVectorLabels(runtime, label_request, config, null, input.?, label_key, &window, null));
+            try std.testing.expectError(error.NotFound, db.core.store.get(a, label_key));
+            try db.core.store.put(manifest_key, encoded);
+            race.change = .vectors;
+            race.write.value = second;
+            try std.testing.expectError(error.EnrichmentSourceChanged, processVectorLabels(runtime, label_request, config, null, input.?, label_key, &window, null));
+            try std.testing.expectError(error.NotFound, db.core.store.get(a, label_key));
+            race.change = .seeded;
+            race.write.value = first;
+            try std.testing.expectError(error.EnrichmentSourceChanged, processVectorLabels(runtime, label_request, config, null, input.?, label_key, &window, null));
+            try std.testing.expectError(error.NotFound, db.core.store.get(a, label_key));
+            race.change = .none;
+            try processVectorLabels(runtime, label_request, config, null, input.?, label_key, &window, null);
+            const labels = try db.core.store.get(a, label_key);
+            defer a.free(labels);
+            try std.testing.expect(std.mem.indexOf(u8, labels, "speech") != null);
+        } else try std.testing.expectError(error.NotFound, db.core.store.get(a, member));
+        try std.testing.expectEqualDeep(expected.finish(), try inventory.Manifest.decode(encoded));
+    }
+}
+
 test "producer readiness local receipt migration journals standalone chunk retirements atomically" {
     const Race = struct {
         db: *ExtractionReplayTest.DB,
@@ -46977,6 +47368,15 @@ test "producer readiness local receipt migration journals standalone chunk retir
             try flushGeneratedReplayWindow(runtime, &window);
         }
 
+        fn revision(db: *ExtractionReplayTest.DB) !u64 {
+            const alloc = std.testing.allocator;
+            const key = try internal_keys.artifactSourceRevisionKeyAlloc(alloc, "parts");
+            defer alloc.free(key);
+            const bytes = try db.core.store.get(alloc, key);
+            defer alloc.free(bytes);
+            return std.mem.readInt(u64, bytes[0..8], .big);
+        }
+
         fn count(db: *ExtractionReplayTest.DB) !u32 {
             var hits = try db.search(std.testing.allocator, .{ .index_name = "words", .full_text = .{ .match_all = {} }, .return_mode = .chunk });
             defer hits.deinit();
@@ -46995,6 +47395,7 @@ test "producer readiness local receipt migration journals standalone chunk retir
     try std.testing.expect(try Probe.count(&db) > 1);
     const tail = try internal_keys.chunkArtifactKeyAlloc(a, "doc", "parts", 1);
     defer a.free(tail);
+    const initial_revision = try Probe.revision(&db);
     const original = try db.core.store.get(a, tail);
     defer a.free(original);
     // Rebuild just this producer. No parent overwrite can hide a lost
@@ -47030,7 +47431,10 @@ test "producer readiness local receipt migration journals standalone chunk retir
     const pending = db.core.store.get(a, tail) catch |err| return if (err == error.NotFound) error.LostChunkRetirement else err;
     defer a.free(pending);
     try std.testing.expectEqualStrings(original, pending);
+    try std.testing.expectEqual(initial_revision, try Probe.revision(&db));
     try Probe.publish(runtime, request);
+    const shortened_revision = try Probe.revision(&db);
+    try std.testing.expect(shortened_revision > initial_revision);
     try std.testing.expectError(error.NotFound, db.core.store.get(a, tail));
     const source = db.core.batchExecutionResources().replay_source;
     for ([_]change_journal_mod.TargetHint{ .full_text, .graph, .dense_vector, .sparse_vector }) |hint| {
@@ -47047,6 +47451,7 @@ test "producer readiness local receipt migration journals standalone chunk retir
     try db.core.store.put(primary, "{}");
     request.sequence = db.core.nextDerivedSequence();
     try Probe.publish(runtime, request);
+    try std.testing.expect(try Probe.revision(&db) > shortened_revision);
     try db.runUntilIdle();
     try std.testing.expectEqual(@as(u32, 0), try Probe.count(&db));
 }
@@ -48806,6 +49211,7 @@ fn artifactOutputFence(runtime: *EnrichmentRuntime, key: []const u8) !ArtifactOu
 
 const LocalSourceFence = struct {
     catalog_generation: ?u64 = null,
+    inventory: ?*const ChunkInventoryFence = null,
     doc_key: []const u8,
     digest: ?[32]u8,
     /// Late-result fence on the producer's own output row (`artifact_key`):
@@ -48815,6 +49221,7 @@ const LocalSourceFence = struct {
     artifact_fence: ?ArtifactOutputFence = null,
     upstream_name: []const u8 = "",
     upstream_digest: ?[32]u8 = null,
+    upstream_proof: ?DeclaredSource = null,
     upstream_absent: bool = false,
     producer_name: []const u8 = "",
     producer_recipe: ?[32]u8 = null,
@@ -48823,118 +49230,131 @@ const LocalSourceFence = struct {
     dependency: ?ContextDependencyFence = null,
 };
 
-/// Recomputes what `name`'s own asset producer currently declares as its
-/// source text from `raw` -- the same quantity `processAsset`'s own
-/// self-check sites (the `.copy` branch, the generic producer branch, and
-/// `applyAssetProducerBatchOutput`) now encode their receipt's "parent"
-/// against (see their comments), rather than the whole primary document.
-/// `requireLocalAssetSource`'s callers that validate a *different*
-/// artifact's (`name`'s) receipt -- not their own -- must pass this, not
-/// `raw` directly, or the comparison permanently mismatches for any
-/// producer whose declared source narrows `raw` (almost all of them):
-/// the stored receipt was encoded against the producer's own source text,
-/// never against the whole document.
-///
-/// `name` can itself be a `source_artifact_name`-consuming producer (an
-/// asset chained off another asset, e.g. a `.copy` mirroring a `generator`'s
-/// output). In that shape its declared source is not extracted from `raw`
-/// at all -- it is whatever its own upstream most recently published
-/// (optionally narrowed by its own source_field/source_template on top of
-/// that, exactly as `processAsset`'s `consumes_upstream` block builds
-/// `source_text`) -- so this walks the chain one hop at a time rather than
-/// extracting from `raw` directly. A bounded hop count guards against a
-/// misconfigured catalog cycle; it is not expected to ever bind in practice
-/// (the catalog itself has no such cycles).
-///
-/// A grouped-source producer (`group_source_json` set) synthesizes its
-/// input from more than this helper can reconstruct here; fall back to
-/// `raw` there (and on any extraction error, or a missing upstream output)
-/// rather than guess -- a false "changed" signal only costs one harmless
-/// extra check, where a false "unchanged" would wrongly accept a stale
-/// witness.
-fn declaredSourceTextAlloc(runtime: *EnrichmentRuntime, doc_key: []const u8, raw: []const u8, name: []const u8) ![]const u8 {
-    const entry = runtime.index_manager.getEnrichment(.asset, name) orelse return try runtime.alloc.dupe(u8, raw);
-    // `name`'s own source, and the value any source_field/source_template
-    // of its own narrows: `raw` directly, unless `name` itself consumes
-    // another asset (`source_artifact_name` set) rather than a field of
-    // `raw` -- mirrored from the same `consumes_upstream` shape in
-    // `processAsset`. One hop is enough regardless of how deep the chain
-    // above `name` goes: whatever `name`'s own immediate upstream most
-    // recently published is already the correct narrowing input, however
-    // that upstream itself arrived at it. A group root has no upstream
-    // asset of its own (`source_artifact_name` is empty), so this also
-    // narrows it the same way: its catalog `source_field` is the literal
-    // "_group_unit" key (see index_manager's group-kind compilation), and
-    // extracting that from `raw` below reproduces exactly the bytes
-    // `processAsset` hashed as both parent and output when it wrote this
-    // artifact's receipt. Returning `raw` unnarrowed here, as a prior
-    // version of this function did, hashed the whole grouped-unit document
-    // as "parent" while the receipt was written against only the
-    // "_group_unit" sub-object, so this check never matched and the
-    // consumer never advanced past `error.EnrichmentSourceChanged`.
+/// A worker can outlive the catalog lock. Borrow a pinned definition on
+/// the normal path and take an owned copy for cold or ad hoc requests.
+const LocalAssetInput = struct {
+    const ConfigType = @import("../catalog/enrichment_catalog.zig").EnrichmentConfig;
+    const View = index_manager_mod.IndexManager.WritePlanSnapshotView;
+    pin: ?View = null,
+    entry: ConfigType,
+    generation: u64,
+    feeds_graph: bool,
+
+    fn capture(runtime: *EnrichmentRuntime, a: Allocator, name: []const u8) !@This() {
+        const manager = runtime.index_manager;
+        if (manager.cachedWritePlanSnapshot()) |view| {
+            const plan = view.plan();
+            if (plan.seed_catalog.getEnrichment(.asset, name)) |entry| return .{
+                .pin = view,
+                .entry = entry.*,
+                .generation = view.generation(),
+                .feeds_graph = if (plan.local_coverage.by_producer.getPtr(name)) |route| route.feeds_graph else false,
+            };
+            var unused = view;
+            unused.release();
+        }
+        if (!manager.catalog_mutex.tryLockShared()) return error.WriterLocked;
+        defer manager.catalog_mutex.unlockShared();
+        const entry = manager.getEnrichment(.asset, name) orelse return error.InvalidEnrichmentConfig;
+        return .{
+            .entry = try ConfigType.clone(a, entry.*),
+            .generation = manager.writePlanGeneration(),
+            .feeds_graph = manager.artifactFeedsGraph(name),
+        };
+    }
+
+    fn deinit(self: *@This(), a: Allocator) void {
+        if (self.pin) |*pin| pin.release() else self.entry.deinit(a);
+    }
+
+    fn external(self: *const @This()) bool {
+        return @import("../catalog/enrichment_catalog.zig").externallyMaintained(self.entry);
+    }
+
+    fn require(self: *const @This(), a: Allocator, txn: anytype, key: []const u8, parent_digest: [32]u8, output_digest: [32]u8) !void {
+        if (try @import("../../source_authority.zig").maintenanceMode(txn) != .local) return error.ArtifactPublicationPending;
+        const local = @import("../artifact_local_publication.zig");
+        const legacy = if (self.entry.execution_json.len != 0 or self.entry.context_sources_json.len != 0) local.legacyRecipe(&self.entry) else null;
+        try local.requireCompatibleDigests(a, txn, key, local.recipe(&self.entry), legacy, parent_digest, output_digest);
+    }
+};
+
+fn upstreamPrivacyVersion(name: []const u8) ?[64]u8 {
+    const privacy = @import("../../../privacy/document.zig");
+    if (privacy.isProtectedArtifactName(name)) return name[privacy.protected_artifact_prefix.len..][0..64].*;
+    return privacy.consumerPolicyVersion(name);
+}
+
+fn requirePrivateUpstream(a: Allocator, txn: anytype, key: []const u8, version: [64]u8, parent_digest: [32]u8, output_digest: [32]u8) !void {
+    const local = @import("../../../privacy/local_publication.zig");
+    const expected = try local.expectedOutputFingerprint(a, txn, key, version, std.fmt.bytesToHex(parent_digest, .lower));
+    if (!std.mem.eql(u8, &expected, &std.fmt.bytesToHex(output_digest, .lower))) return error.PrivacyStale;
+}
+
+fn requireLocalAssetSource(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []const u8, name: []const u8, parent: []const u8, output: []const u8) !void {
+    var input = try LocalAssetInput.capture(runtime, runtime.alloc, name);
+    defer input.deinit(runtime.alloc);
+    const key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, doc_key, "asset", name);
+    defer runtime.alloc.free(key);
+    try input.require(runtime.alloc, txn, key, sourceRecordDigest(parent), sourceRecordDigest(output));
+}
+
+/// The producer receipt covers its rendered input, except for graph
+/// sources which bind the entire primary. Compute this outside the writer.
+/// At commit the primary, optional direct parent, output and receipt must
+/// still match. A template or graph callback must never run under apply.
+const DeclaredSource = struct {
+    digest: [32]u8,
+    parent_asset_digest: ?[32]u8 = null,
+};
+
+fn declaredSourceProof(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []const u8, raw: []const u8, primary_digest: [32]u8, input: *const LocalAssetInput) !DeclaredSource {
+    if (input.feeds_graph) return .{ .digest = primary_digest };
+    const entry = &input.entry;
+    if (entry.source_artifact_name.len != 0 and try enrichment_config_validation.assetSourceChainEndsHere(runtime.alloc, entry.producer_json))
+        return .{ .digest = primary_digest };
+    var proof = DeclaredSource{ .digest = primary_digest };
+    // Group roots narrow the primary to "_group_unit". A chained asset
+    // narrows the stored output of its immediate upstream instead.
     const source_input = if (entry.source_artifact_name.len == 0) raw else blk: {
         const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, doc_key, "asset", entry.source_artifact_name);
         defer runtime.alloc.free(upstream_key);
-        break :blk (try storeGetOptionalAllocWithRetry(runtime, upstream_key)) orelse return try runtime.alloc.dupe(u8, raw);
+        const bytes = txn.get(upstream_key) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+        proof.parent_asset_digest = sourceRecordDigest(bytes);
+        break :blk bytes;
     };
-    defer if (entry.source_artifact_name.len != 0) runtime.alloc.free(@constCast(source_input));
-    const base: []const u8 = base: {
-        if (entry.source_field.len == 0 and entry.source_template.len == 0) break :base try runtime.alloc.dupe(u8, source_input);
-        const synthetic = enrichment_types.GeneratedEnrichmentRequest{
-            .kind = .asset,
-            .index_name = "",
-            .doc_key = "",
-            .source_field = entry.source_field,
-            .source_template = entry.source_template,
-        };
-        const extracted = extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, source_input, synthetic) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return try runtime.alloc.dupe(u8, raw),
-        };
-        break :base extracted orelse return try runtime.alloc.dupe(u8, raw);
+    const synthetic = enrichment_types.GeneratedEnrichmentRequest{
+        .kind = .asset,
+        .index_name = "",
+        .doc_key = doc_key,
+        .source_field = entry.source_field,
+        .source_template = entry.source_template,
     };
-    // Mirrors `processAsset`'s own composition: a non-`.copy` producer with
-    // neighbor-context configured joins its same-shard graph adjacency onto
-    // its source text before that text is ever hashed into a receipt (see
-    // the `.copy` early return above that comment in `processAsset`, and
-    // the `std.mem.join(alloc, "\n", &.{ source_text, block })` just below
-    // it) -- so the declared source `name` actually wrote its receipt
-    // against already includes this block, not just the extracted field.
-    if (entry.neighbor_context_json.len == 0) return base;
-    const producer_cfg = asset_producer_mod.parseProducerConfig(runtime.alloc, entry.producer_json) catch return base;
-    defer @constCast(&producer_cfg).deinit(runtime.alloc);
-    if (producer_cfg.type == .copy or !enrichment_config_validation.producerConsumesPromptText(producer_cfg.type)) return base;
-    const neighbor_request = enrichment_types.GeneratedEnrichmentRequest{
+    const narrow = entry.source_field.len != 0 or entry.source_template.len != 0;
+    const base = if (narrow)
+        (try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, source_input, synthetic)) orelse return error.EnrichmentSourceChanged
+    else
+        source_input;
+    defer if (narrow) runtime.alloc.free(base);
+    proof.digest = if (narrow) sourceRecordDigest(base) else proof.parent_asset_digest orelse primary_digest;
+    if (entry.neighbor_context_json.len == 0) return proof;
+    var producer = try asset_producer_mod.parseProducerConfig(runtime.alloc, entry.producer_json);
+    defer producer.deinit(runtime.alloc);
+    if (producer.type == .copy or !enrichment_config_validation.producerConsumesPromptText(producer.type)) return proof;
+    const block = (try neighborContextBlockAlloc(runtime, .{
         .kind = .asset,
         .index_name = "",
         .doc_key = doc_key,
         .source_field = "",
         .neighbor_context_json = entry.neighbor_context_json,
-    };
-    const block = (neighborContextBlockAlloc(runtime, neighbor_request) catch return base) orelse return base;
+    })) orelse return proof;
     defer runtime.alloc.free(block);
-    defer runtime.alloc.free(@constCast(base));
-    return try std.mem.join(runtime.alloc, "\n", &.{ base, block });
-}
-
-/// An asset only seeds write (no producer, no input). Consumers bind to its
-/// output bytes, since there is no producer receipt or provenance to name.
-fn externalAsset(runtime: *EnrichmentRuntime, name: []const u8) bool {
-    const entry = runtime.index_manager.getEnrichment(.asset, name) orelse return false;
-    return @import("../catalog/enrichment_catalog.zig").externallyMaintained(entry.*);
-}
-
-fn requireLocalAssetSource(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []const u8, name: []const u8, parent: []const u8, output: []const u8) !void {
-    return requireLocalAssetSourceWithAllocator(runtime, runtime.alloc, txn, doc_key, name, parent, output);
-}
-
-fn requireLocalAssetSourceWithAllocator(runtime: *EnrichmentRuntime, alloc: Allocator, txn: anytype, doc_key: []const u8, name: []const u8, parent: []const u8, output: []const u8) !void {
-    if (try @import("../../source_authority.zig").maintenanceMode(txn) != .local) return error.ArtifactPublicationPending;
-    const local = @import("../artifact_local_publication.zig");
-    const entry = runtime.index_manager.getEnrichment(.asset, name) orelse return error.InvalidEnrichmentConfig;
-    const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", name);
-    defer alloc.free(key);
-    try local.requireCompatible(alloc, txn, key, local.recipe(entry), local.legacyRecipe(entry), parent, output);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(base);
+    h.update("\n");
+    h.update(block);
+    proof.digest = h.finalResult();
+    return proof;
 }
 
 fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: LocalSourceFence) !void {
@@ -48958,9 +49378,14 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
     const key = try documentSourceStoreKeyAlloc(runtime, guard.doc_key);
     defer runtime.alloc.free(key);
     const stored = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
-    const logical = if (stored) |bytes| try materializeProducerInput(runtime.index_manager, runtime.alloc, key, bytes) else null;
-    defer if (logical) |bytes| runtime.alloc.free(bytes);
+    const relational = if (stored != null and internal_keys.isRelationalRowKey(key))
+        try materializeProducerInput(runtime.index_manager, runtime.alloc, key, stored.?)
+    else
+        null;
+    defer if (relational) |bytes| runtime.alloc.free(bytes);
+    const logical: ?[]const u8 = if (relational) |bytes| bytes else stored;
     if (!std.meta.eql(guard.digest, if (logical) |bytes| sourceRecordDigest(bytes) else @as(?[32]u8, null))) return error.EnrichmentSourceChanged;
+    if (guard.inventory) |inventory| try inventory.validate(runtime.alloc, txn, guard.doc_key);
     if (guard.upstream_absent) {
         const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, guard.doc_key, "asset", guard.upstream_name);
         defer runtime.alloc.free(upstream_key);
@@ -48972,12 +49397,20 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
         defer runtime.alloc.free(upstream_key);
         const output = txn.get(upstream_key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
         if (!std.mem.eql(u8, &expected, &sourceRecordDigest(output))) return error.EnrichmentSourceChanged;
-        // Only seeds write an externally maintained asset: its output digest,
-        // checked above, is the whole binding.
-        if (externalAsset(runtime, guard.upstream_name)) return;
-        const upstream_source_text = try declaredSourceTextAlloc(runtime, guard.doc_key, logical orelse return error.EnrichmentSourceChanged, guard.upstream_name);
-        defer runtime.alloc.free(upstream_source_text);
-        try requireLocalAssetSource(runtime, txn, guard.doc_key, guard.upstream_name, upstream_source_text, output);
+        const primary = guard.digest orelse return error.EnrichmentSourceChanged;
+        if (upstreamPrivacyVersion(guard.upstream_name)) |version|
+            return requirePrivateUpstream(runtime.alloc, txn, upstream_key, version, primary, expected);
+        var input = try LocalAssetInput.capture(runtime, runtime.alloc, guard.upstream_name);
+        defer input.deinit(runtime.alloc);
+        if (input.external()) return;
+        const proof = guard.upstream_proof orelse return error.EnrichmentSourceChanged;
+        if (proof.parent_asset_digest) |parent_digest| {
+            const parent_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, guard.doc_key, "asset", input.entry.source_artifact_name);
+            defer runtime.alloc.free(parent_key);
+            const parent = txn.get(parent_key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+            if (!std.mem.eql(u8, &parent_digest, &sourceRecordDigest(parent))) return error.EnrichmentSourceChanged;
+        }
+        try input.require(runtime.alloc, txn, upstream_key, proof.digest, expected);
     }
 }
 
@@ -54879,7 +55312,7 @@ test "generic contextual asset publication keeps raw upstream identity" {
     // "upstream" is a `.copy` producer with `field: "name"`: its own
     // receipt is encoded against the extracted field value ("Black
     // Mountain College"), not the whole raw primary document -- see
-    // declaredSourceTextAlloc's doc comment and the .copy branch in
+    // declaredSourceProof's doc comment and the .copy branch in
     // processAsset it mirrors.
     const parent = "Black Mountain College";
     const raw_upstream = "upstream input";
@@ -57748,6 +58181,13 @@ test "model aware media output repairs retain healthy vectors and persist indepe
     var streamed_output = try std.json.parseFromSlice(struct { text: []const u8, chunks: []const output_types.Row }, alloc, streamed, .{ .ignore_unknown_fields = true });
     defer streamed_output.deinit();
     try std.testing.expectEqualStrings("hello hello hello", streamed_output.value.text);
+    var transcript_cache = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(alloc, &transcript_cache);
+    const consumer = enrichment_types.GeneratedEnrichmentRequest{ .kind = .chunk_text, .index_name = "spoken", .artifact_name = "words", .doc_key = "doc", .source_field = "text", .upstream_artifact_name = "transcript", .chunk_size = 128 };
+    const projected = try getOrCreateRequestChunks(&runtime, consumer, &transcript_cache);
+    try std.testing.expectEqual(@as(usize, 1), projected.chunks.len);
+    try std.testing.expectEqualStrings(streamed_output.value.text, projected.chunks[0].text.?);
+    try std.testing.expectEqual(sourceRecordDigest(streamed), projected.upstream_digest.?);
     try std.testing.expectEqual(@as(usize, 3), streamed_output.value.chunks.len);
     for (shared.media_chunks.items) |entry| for (entry.chunks) |chunk| {
         try std.testing.expect(chunk.metadata.?.embedding == null);
@@ -57758,6 +58198,7 @@ test "model aware media output repairs retain healthy vectors and persist indepe
     // Clearing a previously populated source publishes accepted empty output.
     const empty_raw = "{\"body\":null}";
     try storePutWithRetry(&runtime, source_key, empty_raw);
+    try std.testing.expectError(error.EnrichmentSourceChanged, getOrCreateRequestChunks(&runtime, consumer, &transcript_cache));
     try storePutWithRetry(&runtime, manifest_key, &Inventory.Builder.init().finish().encode());
     asset_request.sequence += 1;
     try processMediaOutput(&runtime, asset_request, "{\"output_name\":\"speech\"}", null, empty_raw, asset_key, &stream_window, &shared, null);
@@ -62118,7 +62559,7 @@ test "generic scalar chunks reject stale upstream and fence seed replacements" {
     // "units" is a `.copy` producer with `field: "body"`: its receipt is
     // encoded against the extracted field value, not the whole raw parent
     // document -- `bytes` ("old revision content") is exactly that
-    // extraction from `old_parent`. See declaredSourceTextAlloc's doc
+    // extraction from `old_parent`. See declaredSourceProof's doc
     // comment.
     const receipt = local.encode(local.recipe(entry), bytes, bytes);
     try storePutWithRetry(&runtime, receipt_key, &receipt);
@@ -62157,8 +62598,8 @@ test "generic scalar chunks reject stale upstream and fence seed replacements" {
 // index_manager's `source_field = "_group_unit"` for `.kind == .group`),
 // exactly like any other `.copy` producer's `field` narrows its receipt to
 // the extracted value rather than the whole raw document (see the sibling
-// test above and declaredSourceTextAlloc's doc comment). Before the fix,
-// `declaredSourceTextAlloc` special-cased `entry.group_source_json.len > 0`
+// test above and declaredSourceProof's doc comment). Before the fix,
+// `declaredSourceProof` special-cased `entry.group_source_json.len > 0`
 // to return the whole raw group-unit document unnarrowed, which never
 // matched the receipt a group root's own production actually wrote -- a
 // downstream consumer's upstream check failed with `EnrichmentSourceChanged`

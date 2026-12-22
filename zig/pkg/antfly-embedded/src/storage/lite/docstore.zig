@@ -6524,19 +6524,49 @@ pub const Store = struct {
     /// so adopting the header and redo sequences is enough. Never holds both
     /// store locks at once.
     pub fn adoptWriterTip(self: *Store, writer: *Store) void {
-        lockStoreExclusive(writer);
-        const header = writer.file.header;
-        const redo_sequences: ?[2]u64 = if (writer.file.redo) |redo| .{ redo.durable_sequence, redo.checkpoint_sequence } else null;
-        writer.mutex.unlock();
+        _ = self.adoptWriterTipImpl(writer, false);
+    }
+
+    /// The owner holds the writer lease after a generated commit. Reuse
+    /// the published cut only when the two stores share the same file
+    /// and index inputs. Otherwise the owner must run its full comparison.
+    pub fn tryAdoptPublication(self: *Store, writer: *Store) bool {
+        return self.adoptWriterTipImpl(writer, true);
+    }
+
+    fn adoptWriterTipImpl(self: *Store, writer: *Store, comptime check_publication: bool) bool {
+        const tip = capture: {
+            lockStoreExclusive(writer);
+            defer writer.mutex.unlock();
+            const file = &writer.file;
+            if (check_publication and (writer.secret_store_uncertain or file.checkpoint_publication_uncertain or
+                file.transaction_header != null or file.durable_header != null or (file.redo != null and file.redo.?.unsynced_from != null))) return false;
+            break :capture .{
+                .header = file.header,
+                .identity = if (check_publication) file.dataIdentity() orelse return false else {},
+                .verified = check_publication and file.free_pages_verified,
+                .redo_sequences = if (file.redo) |redo| [2]u64{ redo.durable_sequence, redo.checkpoint_sequence } else null,
+            };
+        };
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        self.file.adoptIndexPublicationHeader(header) catch return;
-        if (redo_sequences) |sequences| if (self.file.redo) |*redo| {
+        if (check_publication) {
+            if (self.secret_store_uncertain or !std.meta.eql(self.file.dataIdentity() orelse return false, tip.identity)) return false;
+            const before = self.file.activeCheckpoint();
+            const after = tip.header.checkpoints[tip.header.active_checkpoint];
+            if (after.commit_sequence < before.commit_sequence or before.index_catalog_root_page != after.index_catalog_root_page or
+                !std.mem.eql(u8, &before.logical.indexes, &after.logical.indexes)) return false;
+        }
+        if (!self.file.tryAdoptIndexPublicationHeader(tip.header)) return false;
+        if (tip.redo_sequences) |sequences| if (self.file.redo) |*redo| {
             redo.durable_sequence = @max(redo.durable_sequence, sequences[0]);
             redo.checkpoint_sequence = @max(redo.checkpoint_sequence, sequences[1]);
         };
+        if (check_publication and tip.verified)
+            self.file.inheritAllocatorProofReceipt(.{ .header = tip.header, .identity = tip.identity }) catch {};
         self.assessment_cache = null;
         self.publishReadCheckpointAssumeLocked();
+        return true;
     }
 
     pub const BackgroundWriteAdmission = struct {

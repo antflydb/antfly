@@ -2229,14 +2229,10 @@ pub const PrecomputedCoverageCandidate = struct {
 
 pub const GeneratedBatchWritePlan = struct {
     alloc: Allocator,
-    // Map buffers and strings borrow the request's pinned plan.
-    seed_catalog: @import("catalog/enrichment_catalog.zig").SeedCatalog = .{},
-    // Borrowed from the request's pinned write-plan lease. Direct preparation
-    // expands only one window, never the full document/producer cross product.
-    catalog: ?index_manager_mod.IndexManager.WritePlanSnapshot = null,
+    // The same lease owns the templates, seed definitions and chunk
+    // inventory routes. It outlives every row and direct request window.
+    catalog: ?*const index_manager_mod.IndexManager.WritePlanSnapshot = null,
     rows: []index_manager_mod.IndexManager.WritePlanSnapshot.BorrowedGeneratedRowPlan,
-    /// Admission capability captured from the same pinned catalog as the rows.
-    direct_gate_supported: bool = true,
     initialized: usize = 0,
 
     pub fn deinit(self: *GeneratedBatchWritePlan) void {

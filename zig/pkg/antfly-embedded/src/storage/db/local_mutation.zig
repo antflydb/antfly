@@ -437,7 +437,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const bytesToHexAlloc = materialization.bytesToHexAlloc;
         pub const cachedEnvUsize = commit.cachedEnvUsize;
         pub const cachedOptionalEnvUsize = commit.cachedOptionalEnvUsize;
-        pub const chunkArtifactKeysForChunksAlloc = materialization.chunkArtifactKeysForChunksAlloc;
         pub const chunkCacheTupleKeyAlloc = materialization.chunkCacheTupleKeyAlloc;
         pub const chunkEmbeddingSourcesForRequest = materialization.chunkEmbeddingSourcesForRequest;
         pub const clampReplayTruncationForRepairPins = commit.clampReplayTruncationForRepairPins;
@@ -562,7 +561,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const flushPendingSparseChunkEmbedding = materialization.flushPendingSparseChunkEmbedding;
         pub const flushPrecomputeAssetProducerBatch = materialization.flushPrecomputeAssetProducerBatch;
         pub const flushPrecomputeAssetProducerBatchSequential = materialization.flushPrecomputeAssetProducerBatchSequential;
-        pub const freeChunkArtifactKeys = materialization.freeChunkArtifactKeys;
         pub const freeDocumentExtractionUnitDescriptors = preparation.freeDocumentExtractionUnitDescriptors;
         pub const freeGraphWrites = materialization.freeGraphWrites;
         pub const freeOwnedConstKeySlice = preparation.freeOwnedConstKeySlice;

@@ -66194,17 +66194,18 @@ test "db computeEnrichments inline chunk embedding cleanup pages across embeddin
         for (chunk_deletes.items) |key| alloc.free(key);
         chunk_deletes.deinit(alloc);
     }
-    try appendStaleChunkArtifactDeleteKeys(alloc, &db, "doc:a", "chunks", &.{retained_chunk}, &chunk_deletes);
+    var pending = execution_resources.PendingChunkDeleteIndex{};
+    defer pending.deinit(alloc);
+    const desired = &[_]chunker_mod.Chunk{.{ .chunk_id = 269 }};
+    try appendStaleChunkArtifactDeleteKeys(alloc, &db, "doc:a", "chunks", desired, &pending, &chunk_deletes);
+    // Replanning the same document leaves exactly one copy of each key.
+    try appendStaleChunkArtifactDeleteKeys(alloc, &db, "doc:a", "chunks", desired, &pending, &chunk_deletes);
     try std.testing.expectEqual(@as(usize, 269), chunk_deletes.items.len);
     try std.testing.expect(!sliceContainsKey(chunk_deletes.items, retained_chunk));
     try std.testing.expect(!sliceContainsKey(chunk_deletes.items, stale_sparse_key));
 }
 
 const appendStalePrecomputedChunkEmbeddingDeletes = local_mutation.appendStalePrecomputedChunkEmbeddingDeletes;
-
-const chunkArtifactKeysForChunksAlloc = local_mutation.chunkArtifactKeysForChunksAlloc;
-
-const freeChunkArtifactKeys = local_mutation.freeChunkArtifactKeys;
 
 fn containsKey(keys: []const []u8, target: []const u8) bool {
     for (keys) |key| {
@@ -72773,7 +72774,7 @@ fn appendGeneratedBatchFromEnrichment(
     const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.read_only) return error.ReadOnly;
     if (batch.local_chunks != null and (source_guards.len != 1 or source_guards[0].local_chunks == null or
-        artifact_promotions.len != 0 or artifact_delete_keys.len != 0))
+        batch.changed_artifact_keys.len == 0 or artifact_promotions.len != 0 or artifact_delete_keys.len != 0))
         return error.InvalidGeneratedSourceGuard;
     if (artifact_promotions.len == 0 and artifact_delete_keys.len == 0 and source_guards.len == 0 and fence == null)
         return .{ .sequence = try appendDerivedBatchFromEnrichment(ctx_ptr, batch) };
@@ -72877,7 +72878,6 @@ fn appendGeneratedBatchFromEnrichment(
         // No asset source markers or vector promotions for standalone
         // chunk rows. Keep the physical batch in the guarded replay commit.
         try store_writes.ensureUnusedCapacity(batch_ctx.alloc, chunks.writes.len + 1);
-        store_writes.appendSliceAssumeCapacity(chunks.writes);
         try store_delete_keys.appendSlice(batch_ctx.alloc, chunks.deletes);
     }
 
@@ -72919,17 +72919,25 @@ fn appendGeneratedBatchFromEnrichment(
         for (owned_counter_values.items) |value| batch_ctx.alloc.free(value);
         owned_counter_values.deinit(batch_ctx.alloc);
     }
-    try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, store_delete_keys.items, store_promotions, if (batch.local_chunks == null) batch.changed_artifact_keys else &.{}, &owned_counter_keys, &owned_counter_values);
-    try DB.appendDenseArtifactCounterMutationsWithPromotions(
-        batch_ctx.alloc,
-        batch_ctx.store,
-        batch_ctx.index_manager,
-        &store_writes,
-        store_delete_keys.items,
-        artifact_promotions,
-        &owned_counter_keys,
-        &owned_counter_values,
-    );
+    if (batch.local_chunks) |chunks| {
+        // Members and retirements name a single producer. Stage its one
+        // revision before appending the borrowed rows so the apply lock
+        // covers neither an ordinal scan nor dense-counter decoding.
+        try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, &.{}, &.{}, batch.changed_artifact_keys[0..1], &owned_counter_keys, &owned_counter_values);
+        store_writes.appendSliceAssumeCapacity(chunks.writes);
+    } else {
+        try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, store_delete_keys.items, store_promotions, batch.changed_artifact_keys, &owned_counter_keys, &owned_counter_values);
+        try DB.appendDenseArtifactCounterMutationsWithPromotions(
+            batch_ctx.alloc,
+            batch_ctx.store,
+            batch_ctx.index_manager,
+            &store_writes,
+            store_delete_keys.items,
+            artifact_promotions,
+            &owned_counter_keys,
+            &owned_counter_values,
+        );
+    }
     const SplitDeltaBuilder = struct {
         timestamp: u64,
         writes: []const docstore_mod.KVPair,
@@ -135397,6 +135405,67 @@ test "producer readiness local receipt migration binds vector replay to its cata
         .seed_json = "{\"field\":\"legacy_summary\",\"format\":\"text\",\"on_missing\":\"pending\"}",
     });
     try std.testing.expectEqual(@as(usize, 0), try db.reprocessGeneratedEnrichmentFromStoredDocs(a, "waiting"));
+}
+
+test "producer readiness local receipt migration keeps foreground chunks available to label replay" {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_chunk_manifest.zig");
+    var directory = try TestDirectory.init("foreground-labels");
+    defer directory.cleanup();
+    var embedder = CountingDenseEmbedder{};
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .dense_embedder = embedder.interface() },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "clips", .kind = .chunk, .field = "body", .chunk_size = 8 });
+    try db.addEnrichment(.{ .name = "vectors", .kind = .embedding, .field = "body", .source_artifact_name = "clips", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"vectors\"}" });
+    try db.addEnrichment(.{ .name = "labels", .kind = .asset, .source_artifact_name = "vectors", .producer_json = "{\"type\":\"vector_labels\",\"config\":{\"labels\":[{\"label\":\"speech\"}]}}" });
+    try db.addIndex(.{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"vectors\"}]}" });
+    try db.addIndex(.{ .name = "words", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"clips\"}]}" });
+    const member = try internal_keys.chunkArtifactKeyAlloc(a, "doc", "clips", 0);
+    defer a.free(member);
+    const manifest = try inventory.keyAlloc(a, "doc", "clips");
+    defer a.free(manifest);
+    const label_key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "labels");
+    defer a.free(label_key);
+    const first = "{\"body\":\"hello\"}";
+    for ([_][]const u8{ first, "{}" }, 0..) |row, i| {
+        var req = types.BatchRequest{ .writes = &.{.{ .key = "doc", .value = row }}, .sync_level = .write, .commit_requires = .direct_enrichments };
+        const packet = try db.prepareDirectEnrichments(a, req);
+        defer a.free(packet);
+        req.prepared_enrichments_json = packet;
+        try db.batch(req);
+        var set = inventory.Builder.init();
+        if (i == 0) {
+            const payload = try db.core.store.get(a, member);
+            defer a.free(payload);
+            try set.append(0, payload);
+        } else try std.testing.expectError(error.NotFound, db.core.store.get(a, member));
+        const encoded = try db.core.store.get(a, manifest);
+        defer a.free(encoded);
+        try std.testing.expectEqualDeep(set.finish(), try inventory.Manifest.decode(encoded));
+        try db.enrichment_runtime.?.catchUpUntilForDrain(db.core.nextDerivedSequence());
+        const labels = try db.core.store.get(a, label_key);
+        defer a.free(labels);
+        const expected = if (i == 0) "\"parent_count\":1" else "\"parent_count\":0";
+        try std.testing.expect(std.mem.indexOf(u8, labels, expected) != null);
+    }
+
+    // Synchronous preparation cannot read a vector set as an asset. Leave
+    // the consumer queued for the committed inventory and keep old labels.
+    var extracted = [_]mapper.ExtractedWrite{try mapper.extractWrite(a, "doc", first)};
+    defer extracted[0].deinit(a);
+    var prepared = try prepareGeneratedEnrichments(&db, a, .{
+        .writes = &.{.{ .key = "doc", .value = first }},
+    }, &extracted, .all, &.{}, .all, null, null);
+    defer prepared.deinit(a);
+    for (prepared.artifact_delete_keys) |key| if (std.mem.eql(u8, key, label_key)) return error.DeletedLabelBeforeReplay;
+    for (prepared.generated_enrichment_refs) |ref| {
+        if (ref.kind == .asset and std.mem.eql(u8, ref.artifact_name, "labels")) return;
+    }
+    return error.MissingLabelReplay;
 }
 
 test "producer readiness local receipt migration follows vector labels without waking a sibling embedding" {
