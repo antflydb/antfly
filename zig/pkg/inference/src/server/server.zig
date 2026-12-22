@@ -19244,7 +19244,18 @@ pub const Node = struct {
         // ANTFLY_INFERENCE_PLANNED_BATCH=0 restores exclusive requests.
         // CUDA's own cooperative path is the default there; opening this to
         // CUDA takes an explicit ANTFLY_INFERENCE_PLANNED_BATCH_CUDA=1 for
-        // qualification, so CUDA's default admission is unchanged.
+        // qualification, so CUDA's default admission is unchanged. Do not
+        // flip this in production: two sequences replay correctly (a CUDA
+        // frame declines once per step key while ropePerItem's per-item
+        // position upload is unsafe to capture, then runs unframed; see
+        // ropePerItem/uploadTempU32Pair in cuda_compute.zig and the
+        // declineFrame sites in plan/compute.zig), but three or more
+        // concurrent requests fail every claimed step with
+        // error.InvalidBatchDecodeState once a fresh prefill has to join
+        // already-batched decode rows -- not yet root-caused past: the
+        // failure fans out from one claimed step to every item in it
+        // (generation.zig's FailedStepPublisher), so the step's forward
+        // itself failed, not any single request.
         const planned_cooperative = !cooperative_cuda and native_transfer == null and !selected_kv and
             (backend_kind == .metal or (backend_kind == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_PLANNED_BATCH_CUDA"))) and
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
