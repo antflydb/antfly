@@ -7994,21 +7994,111 @@ pub const ExactDateHistograms = struct {
         return .{ .arena = arena, .requests = requests, .bins = bins, .control = control };
     }
 
-    pub fn collect(self: *@This(), scratch: Allocator, id: []const u8, stored: []const u8) !void {
+    fn acceptKey(self: *@This(), id: []const u8) !void {
         // The coordinator can prove disjointness from two keys only when
         // every owner observes strictly increasing logical document IDs.
         if (id.len == 0 or std.mem.order(u8, self.last.items, id) != .lt) return error.StatementScanRequired;
         if (self.first.len == 0) self.first = try self.arena.dupe(u8, id);
         self.last.clearRetainingCapacity();
         try self.last.appendSlice(self.arena, id);
+    }
+
+    fn add(self: *@This(), bin: *search_agg_mod.SignedDateHistogramAgg, ns: i128) !void {
+        const before = bin.buckets.count();
+        try bin.collect(ns);
+        if (bin.buckets.count() != before) try self.budget.charge(1, 0);
+    }
+
+    pub fn collect(self: *@This(), scratch: Allocator, id: []const u8, stored: []const u8) !void {
+        try self.acceptKey(id);
         for (self.requests, self.bins) |h, *bin| {
             try self.control.check();
             const ns = try extractTimestampFieldFromStoredJson(scratch, stored, h.field) orelse continue;
-            const before = bin.buckets.count();
-            try bin.collect(ns);
-            if (bin.buckets.count() != before) try self.budget.charge(1, 0);
+            try self.add(bin, ns);
         }
     }
+
+    /// One typed column per distinct timestamp path, reused for the next
+    /// visible page. The row arena and borrowed documents can be released
+    /// immediately after projection, including for repeated intervals.
+    pub const ProjectedBatch = struct {
+        const View = @import("query/json_view.zig").View;
+        const Selector = @import("query/json_projection_plan.zig").Selector;
+        pub const capacity = 64;
+        selector: *const Selector,
+        fields: []const []const u8,
+        slots: []const usize,
+        columns: [][capacity]?i128,
+        workspace: View.PreparationWorkspace,
+        used: usize = 0,
+
+        pub fn init(a: Allocator, fold: *ExactDateHistograms, filters: anytype) !?@This() {
+            // Bound column memory independently of the output cell budget.
+            // Dotted paths retain the ordinary stored field traversal.
+            if (fold.requests.len > 32) return null;
+            const arena = fold.arena;
+            var fields: std.StringArrayHashMapUnmanaged(void) = .empty;
+            const slots = try arena.alloc(usize, fold.requests.len);
+            for (fold.requests, slots) |h, *slot| {
+                if (std.mem.indexOfScalar(u8, h.field, '.') != null) return null;
+                slot.* = (try fields.getOrPut(arena, h.field)).index;
+            }
+            const selector = try filters.projectionWithFields(arena, fields.keys()) orelse return null;
+            return .{
+                .selector = selector,
+                .fields = fields.keys(),
+                .slots = slots,
+                .columns = try arena.alloc([capacity]?i128, fields.count()),
+                .workspace = .init(a),
+            };
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.workspace.deinit();
+        }
+
+        /// Null asks for the ordinary exact path for this row. Decline
+        /// before accepting a key or modifying any histogram.
+        pub fn project(self: *@This(), fold: *ExactDateHistograms, filters: anytype, scratch: Allocator, id: []const u8, stored: []const u8) !?bool {
+            try fold.control.check();
+            const raw = std.mem.trim(u8, stored, " \r\n\t");
+            if (raw.len == 0 or raw[0] != '{') return null;
+            var view = View.init(scratch, raw);
+            view.parse_numbers = true;
+            var scanner = std.json.Scanner.initCompleteInput(scratch, raw);
+            defer scanner.deinit();
+            view.prepareProjectionValueWithWorkspace(self.selector, .all, .object_only, .{ .defer_fanout = true }, &scanner, raw, &self.workspace) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+            if ((scanner.next() catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            }) != .end_of_document) return null;
+            if (!try filters.matchesView(scratch, id, &view)) return false;
+            std.debug.assert(self.used < capacity);
+            for (self.fields, self.columns) |name, *column| {
+                const node = try view.field(&view.root, name) orelse {
+                    column[self.used] = null;
+                    continue;
+                };
+                column[self.used] = timestampFromValue(try view.materialize(node));
+            }
+            try fold.acceptKey(id);
+            self.used += 1;
+            return true;
+        }
+
+        pub fn drain(self: *@This(), fold: *ExactDateHistograms) !void {
+            for (fold.bins, self.slots) |*bin, slot| {
+                try fold.control.check();
+                for (self.columns[slot][0..self.used]) |value| {
+                    if (value) |ns| try fold.add(bin, ns);
+                }
+            }
+            self.used = 0;
+        }
+    };
 
     pub fn finish(self: *@This()) ![]const []const Cell {
         const histograms = try self.arena.alloc([]const Cell, self.bins.len);
@@ -8025,6 +8115,80 @@ pub const ExactDateHistograms = struct {
         return histograms;
     }
 };
+
+test "time series projected batches preserve scoped exact predicates and hourly bins across scratch resets" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var include = try Matcher.init(a,
+        \\{"range":{"amount":{"gt":9007199254740992}}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"/meta/status":"blocked"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), &include, &exclude);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "hours", .type = "date_histogram", .field = "at", .calendar_interval = "hour", .min_doc_count = 1 },
+        .{ .name = "days", .type = "date_histogram", .field = "at", .calendar_interval = "day", .min_doc_count = 1 },
+        .{ .name = "other_hours", .type = "date_histogram", .field = "other", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var actual = try ExactDateHistograms.init(arena.allocator(), &requests, .{});
+    var expected = try ExactDateHistograms.init(arena.allocator(), &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expectEqual(2, batch.columns.len);
+    const rows = [_][]const u8{
+        \\{"at":"2026-12-01T00:15:00Z","amount":9007199254740992}
+        ,
+        \\{"at":"2026-12-01T00:15:00Z","other":-1,"amount":9007199254740993}
+        ,
+        \\{"at":0,"meta":{"status":"blocked"},"amount":9007199254740993}
+        ,
+        \\{"at":"2026-12-01T01:15:00Z","amount":9007199254740993}
+        ,
+        \\{"other":0,"amount":9007199254740993}
+        ,
+    };
+    for (rows, 0..) |row, i| {
+        const id = "abcde"[i..][0..1];
+        const temp = scratch.allocator();
+        const matched = try filters.matchesStored(temp, id, row);
+        if (matched) try expected.collect(temp, id, row);
+        try std.testing.expectEqual(matched, (try batch.project(&actual, &filters, temp, id, row)).?);
+        _ = scratch.reset(.free_all);
+        if (i == 2) try batch.drain(&actual);
+    }
+    try batch.drain(&actual);
+    try std.testing.expectEqualStrings("b", actual.first);
+    try std.testing.expectEqualStrings("e", actual.last.items);
+    const bins = try actual.finish();
+    try std.testing.expectEqual(2, bins[0].len);
+    try std.testing.expectEqual(2, bins[1][0].count);
+    try std.testing.expectEqual(2, bins[2].len);
+    try std.testing.expectEqualDeep(try expected.finish(), bins);
+}
+
+test "time series projected batches decline unsupported paths and scalar roots before counting" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), null, null);
+    var nested = try ExactDateHistograms.init(arena.allocator(), &.{.{ .name = "h", .type = "date_histogram", .field = "nested.at", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
+    try std.testing.expect(try ExactDateHistograms.ProjectedBatch.init(a, &nested, &filters) == null);
+    var scalar = try ExactDateHistograms.init(arena.allocator(), &.{.{ .name = "h", .type = "date_histogram", .field = "body", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &scalar, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expect(try batch.project(&scalar, &filters, arena.allocator(), "a", "0") == null);
+    try std.testing.expectEqual(0, batch.used);
+    try scalar.collect(arena.allocator(), "a", "0");
+    try std.testing.expectEqual(1, (try scalar.finish())[0][0].count);
+}
 
 test "time series primary histogram reduction keeps ordered boundaries even for missing dates" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -16625,7 +16789,10 @@ fn extractNumericFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, fie
 fn extractTimestampFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, field_path: []const u8) !?i128 {
     var field = try storedFieldValue(alloc, raw_json, field_path) orelse return null;
     defer field.deinit();
-    const value = field.value;
+    return timestampFromValue(field.value);
+}
+
+fn timestampFromValue(value: std.json.Value) ?i128 {
     return switch (value) {
         .integer => value.integer,
         .float => null,

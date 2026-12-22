@@ -63478,12 +63478,14 @@ pub const DB = struct {
             visibility.exclusion_query_json = "";
             visibility.exclusion_text = null;
             const scope = ordinal_scope orelse try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, &BindingMap.empty);
+            const Batch = aggregations_mod.ExactDateHistograms.ProjectedBatch;
             const Scan = struct {
                 pin: *RankedStatement,
                 filter: doc_set.ResolvedDocFilter,
                 predicates: Matcher.RowFilters,
                 membership: bool,
                 fold: ?*aggregations_mod.ExactDateHistograms,
+                batch: ?Batch,
                 total: u32 = 0,
                 limit: usize,
                 hits: std.ArrayListUnmanaged(types.SearchHit) = .empty,
@@ -63493,18 +63495,22 @@ pub const DB = struct {
                 // A cursor entry is borrowed until its next advance. Retain
                 // at most one bounded page until identity and scope checks.
                 // A noncanonical row forces the whole page through hydration.
-                bodies: [64]?[]u8 = undefined,
+                bodies: [Batch.capacity]?[]u8 = undefined,
                 canonical: bool = true,
                 pending: std.heap.ArenaAllocator,
-                keys: [64][]const u8 = undefined,
-                ordinals: [64]doc_identity.DocOrdinal = undefined,
+                keys: [Batch.capacity][]const u8 = undefined,
+                ordinals: [Batch.capacity]doc_identity.DocOrdinal = undefined,
                 used: usize = 0,
                 input_bytes: usize = 0,
 
-                fn accept(collector: *@This(), id: []const u8, ordinal: doc_identity.DocOrdinal, doc: ?[]const u8) !void {
+                fn countRow(collector: *@This()) !void {
                     collector.total = std.math.add(u32, collector.total, 1) catch return error.QueryCandidateBudgetExceeded;
+                    if (collector.fold != null and collector.total > collector.limit) return error.QueryCandidateBudgetExceeded;
+                }
+
+                fn accept(collector: *@This(), id: []const u8, ordinal: doc_identity.DocOrdinal, doc: ?[]const u8) !void {
+                    try collector.countRow();
                     if (collector.fold) |reduction| {
-                        if (collector.total > collector.limit) return error.QueryCandidateBudgetExceeded;
                         return reduction.collect(collector.scratch.allocator(), id, doc orelse return error.CatalogGenerationChanged);
                     }
                     // Primary keys arrive in ascending ID order. Continue
@@ -63561,9 +63567,18 @@ pub const DB = struct {
                             if (!collector.scratch.reset(.{ .retain_with_limit = 256 * 1024 })) _ = collector.scratch.reset(.free_all);
                         }
                         const doc = value orelse return error.CatalogGenerationChanged;
+                        // The page is visible and authorized. Only typed
+                        // timestamps survive the per-row scratch reset.
+                        if (collector.batch) |*projected| {
+                            if (try projected.project(collector.fold.?, &collector.predicates, temp, id, doc)) |matched| {
+                                if (matched) try collector.countRow();
+                                continue;
+                            }
+                        }
                         if (!try collector.predicates.matchesStored(temp, id, doc)) continue;
                         try collector.accept(id, ordinal, doc);
                     }
+                    if (collector.batch) |*projected| try projected.drain(collector.fold.?);
                     collector.used = 0;
                     collector.canonical = true;
                     collector.input_bytes = 0;
@@ -63597,17 +63612,20 @@ pub const DB = struct {
                     return .@"continue";
                 }
             };
+            const predicates = try Matcher.RowFilters.init(arena, if (include) |*plan| plan else null, if (exclude) |*plan| plan else null);
             var collector = Scan{
                 .pin = statement,
                 .limit = req.limit,
                 .filter = scope,
-                .predicates = try Matcher.RowFilters.init(arena, if (include) |*plan| plan else null, if (exclude) |*plan| plan else null),
+                .predicates = predicates,
+                .batch = if (histograms) |fold| try Batch.init(a, fold, &predicates) else null,
                 .membership = membership,
                 .fold = histograms,
                 .alloc = a,
                 .scratch = .init(a),
                 .pending = .init(a),
             };
+            defer if (collector.batch) |*projected| projected.deinit();
             defer collector.scratch.deinit();
             defer collector.pending.deinit();
             errdefer {

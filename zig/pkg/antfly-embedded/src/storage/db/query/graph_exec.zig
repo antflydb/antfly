@@ -2604,6 +2604,31 @@ pub const PreparedPatternFilter = struct {
             return plans;
         }
 
+        /// Extend both predicate selectors with the fields consumed by a
+        /// downstream row operator. Borrowed field names live for the scan.
+        pub fn projectionWithFields(self: *const RowFilters, arena: Allocator, fields: []const []const u8) !?*const @import("json_projection_plan.zig").Selector {
+            const projection = @import("json_projection_plan.zig");
+            var paths: std.ArrayListUnmanaged(projection.Path) = .empty;
+            for ([_]?*const PreparedPatternFilter{ self.positive, self.negative }) |maybe| {
+                const plan = maybe orelse continue;
+                if (plan.selector == null) return null;
+                try plan.compiled.collectPaths(arena, &paths);
+            }
+            for (fields, 0..) |_, i| try paths.append(arena, .{ .parts = fields[i..][0..1] });
+            return projection.compile(arena, paths.items) catch |err| switch (err) {
+                error.InvalidQueryRequest => null,
+                else => return err,
+            };
+        }
+
+        /// The caller prepares the union selector with the same numeric
+        /// and duplicate-key policy as matchesProjected.
+        pub fn matchesView(self: *const RowFilters, scratch: Allocator, key: []const u8, view: *JsonView) !bool {
+            if (self.positive) |plan| if (!try plan.compiled.matchesWith(scratch, key, view)) return false;
+            if (self.negative) |plan| if (try plan.compiled.matchesWith(scratch, key, view)) return false;
+            return true;
+        }
+
         pub fn matchesStored(self: *const RowFilters, scratch: Allocator, key: []const u8, stored: []const u8) !bool {
             if (self.combined) |combined| {
                 if (try matchesProjected(combined, self.selector, scratch, key, stored)) |matched| return matched;

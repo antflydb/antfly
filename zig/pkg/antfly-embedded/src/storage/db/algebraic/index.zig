@@ -17952,6 +17952,12 @@ pub const Index = struct {
             mat.join != null or mat.measure != null or mat.time == null or mat.bucket == null or
             mat.axes.len != 0 or !std.mem.eql(u8, mat.op, "count") or self.materializationLawId(mat, .count) != .count)
             return null;
+        for (mat.group_by) |name| {
+            const field = self.fieldConfig(name, .group) orelse return null;
+            // Projection facts use configured names. An alias resolving to
+            // another field is not proof that the group was absent.
+            if (!std.mem.eql(u8, name, field.name)) return null;
+        }
         // Both passes and each input cell count against the statement's
         // existing allowance, including changes rejected by the predicate.
         if (base.len > budget.remaining_cells or changes.len > (budget.remaining_cells - base.len) / 2) return null;
@@ -17976,7 +17982,7 @@ pub const Index = struct {
         // Remove every old contribution before adding any new ones. A new
         // row must never conceal an underflow in a different row's removal.
         for ([_]bool{ true, false }) |remove| {
-            for (changes) |change| {
+            changed: for (changes) |change| {
                 try budget.control.check();
                 defer _ = scratch.reset(.retain_capacity);
                 const tmp = scratch.allocator();
@@ -17995,10 +18001,17 @@ pub const Index = struct {
                     };
                     if (raw.len > budget.remaining_bytes) return null;
                     budget.remaining_bytes -= raw.len;
-                    break :blk fact_mod.decodeListAlloc(tmp, raw) catch |err| switch (err) {
+                    const prior = fact_mod.decodeListAlloc(tmp, raw) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => return null,
                     };
+                    // Match applyDirectMaterializationFromFacts. A decoded
+                    // row missing a required group has no contribution.
+                    // A missing fact *record* still requires insertion proof.
+                    for (mat.group_by) |name| {
+                        if (fact_mod.findScalar(prior.facts, .group, name) == null) continue :changed;
+                    }
+                    break :blk prior;
                 } else blk: {
                     const doc = change.document orelse continue;
                     if (doc.len > budget.remaining_bytes) return null;
@@ -18008,10 +18021,24 @@ pub const Index = struct {
                         else => return null,
                     };
                     if (root != .object) return null;
-                    break :blk fact_mod.projectDocumentAlloc(tmp, specs, root) catch |err| switch (err) {
+                    const projected = fact_mod.projectDocumentAlloc(tmp, specs, root) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => return null,
                     };
+                    // Only absence is definitive. Require the direct write
+                    // and replay projections to agree on scalar type and
+                    // value (fact projection can coerce numeric strings).
+                    for (mat.group_by) |name| {
+                        const field = self.fieldConfig(name, .group) orelse return null;
+                        const value = valueAtPath(root, field.path) orelse {
+                            if (std.mem.indexOfScalar(u8, field.path, '.') != null) return null;
+                            continue :changed;
+                        };
+                        const direct = (try token.scalarTokenFromFieldValueAlloc(tmp, field.type, value)) orelse return null;
+                        const scalar = fact_mod.findScalar(projected.facts, .group, name) orelse return null;
+                        if (!std.mem.eql(u8, direct, scalar)) return null;
+                    }
+                    break :blk projected;
                 };
                 const axis = (self.temporalCountAxisAlloc(facts.facts, mat) catch |err| switch (err) {
                     error.OutOfMemory => return err,
@@ -31001,6 +31028,82 @@ test "algebraic adaptive backfill supports configured join tensors" {
     var expr_after_delete = (try idx.adaptiveMaterializedExpressionRawValueForRecommendationAlloc(&store, recommendation, axes, null)).?;
     defer expr_after_delete.deinit(idx.alloc);
     try std.testing.expectEqual(@as(f64, 32), try algebra.parseF64(expr_after_delete.raw.?));
+}
+
+test "time series pinned count delta applies compound group selection to each contribution" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings",
+        \\ "group_fields":[{"name":"region","path":"region","type":"string"},{"name":"kind","path":"kind","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["region","kind"],"time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"west\",\"kind\":\"alert\"}";
+    const late = "{\"ts\":\"2026-11-06T13:01:00Z\",\"region\":\"west\",\"kind\":\"alert\"}";
+    const east = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"east\",\"kind\":\"alert\"}";
+    const sparse = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"west\"}";
+    const info = "{\"ts\":\"2026-11-06T13:01:00Z\",\"region\":\"west\",\"kind\":\"info\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .action = .upsert, .cleaned_value = early },
+        .{ .key = "b", .action = .upsert, .cleaned_value = early },
+        .{ .key = "c", .action = .upsert, .cleaned_value = east },
+        .{ .key = "d", .action = .upsert, .cleaned_value = sparse },
+        .{ .key = "e", .action = .upsert, .cleaned_value = late },
+    } });
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    var budget = TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&read, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    const Selection = struct {
+        region: []const u8,
+        kind: []const u8,
+        pub fn accept(self: @This(), tmp: Allocator, axis: []const u8) !bool {
+            const parts = try token.decodeTupleAlloc(tmp, axis);
+            const group = try token.decodeTupleAlloc(tmp, parts[1]);
+            return std.mem.eql(u8, group[0], self.region) and std.mem.eql(u8, group[1], self.kind);
+        }
+    };
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const selection = Selection{
+        .region = try index.constraintTokenAlloc(tmp, "region", "west"),
+        .kind = try index.constraintTokenAlloc(tmp, "kind", "alert"),
+    };
+    var base = std.ArrayList(distributed_mod.Partial).empty;
+    var late_axis: ?[]const u8 = null;
+    for (rows) |row| {
+        if (!try selection.accept(tmp, row.group_key)) continue;
+        const value = row.values[0].?;
+        if (std.mem.eql(u8, value, "1")) late_axis = row.group_key;
+        try base.append(tmp, .{ .canonical_axis = row.group_key, .metric = "rows", .law_id = .count, .value = value });
+    }
+    try std.testing.expectEqual(2, base.items.len);
+    // Both early rows leave the selected group. A previously excluded
+    // region and a row with no prior group both enter the later bucket.
+    const changes = [_]TemporalChange{
+        .{ .key = "a", .document = sparse },
+        .{ .key = "b", .document = info },
+        .{ .key = "c", .document = late },
+        .{ .key = "d", .document = late },
+    };
+    const result = (try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &changes, &budget, selection)).?;
+    defer distributed_mod.freePartials(a, result);
+    try std.testing.expectEqual(1, result.len);
+    try std.testing.expectEqualStrings(late_axis.?, result[0].canonical_axis);
+    try std.testing.expectEqualStrings("3", result[0].value);
+    const unsupported = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"west\",\"kind\":[\"alert\"]}";
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &.{.{ .key = "a", .document = unsupported }}, &budget, selection) == null);
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &.{.{ .key = "unknown", .document = sparse }}, &budget, selection) == null);
 }
 
 test "time series pinned count delta removes old contributions before adding final documents" {
