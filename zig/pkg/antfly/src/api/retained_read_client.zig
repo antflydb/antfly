@@ -32,8 +32,11 @@ fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), st
     // its precise admission failure only before a handle exists. The
     // caller must recertify the route, never reuse the rejected client.
     if (operation == .admit) {
-        if (std.mem.eql(u8, body, "UnknownGroup")) return error.UnknownGroup;
-        if (std.mem.eql(u8, body, "StorageReadTemporarilyUnavailable")) return error.StorageReadTemporarilyUnavailable;
+        // A remote voter can lose leadership between discovery and its
+        // read barrier. Match local admission without replaying a cursor.
+        inline for (.{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |failure| {
+            if (std.mem.eql(u8, body, @errorName(failure))) return failure;
+        }
     }
     // A remote nonblocking capture must report the same contention as
     // a local one. The cohort owns cleanup and the bounded wait budget.
@@ -905,10 +908,10 @@ fn consumerTests() type {
                 };
                 try std.testing.expectEqual(@as(?anyerror, if (expected) error.ReadUnavailable else null), unpublishedAdmissionError(operation, 503, true, "ReadUnavailable"));
                 try std.testing.expectEqual(@as(?anyerror, if (pressure) error.Backpressured else null), unpublishedAdmissionError(operation, 503, true, "Backpressured"));
-                for ([_]anyerror{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable }) |failure| {
+                for ([_]anyerror{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |failure| {
                     try std.testing.expectEqual(@as(?anyerror, if (operation == .admit) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
                 }
-                for ([_][]const u8{ "ReadUnavailable", "Backpressured", "UnknownGroup", "StorageReadTemporarilyUnavailable" }) |reason| {
+                for ([_][]const u8{ "ReadUnavailable", "Backpressured", "UnknownGroup", "StorageReadTemporarilyUnavailable", "NotLeader", "GroupLeaderUnavailable", "LeaderUnavailable" }) |reason| {
                     try std.testing.expect(unpublishedAdmissionError(operation, 503, false, reason) == null);
                     try std.testing.expect(unpublishedAdmissionError(operation, 409, true, reason) == null);
                 }
@@ -1267,6 +1270,10 @@ fn consumerTests() type {
                 .{ .status = 409 },
                 .{ .body = "RelationalCheckViolation\n" },
                 .{ .body = "PrivateProviderSecret" },
+                .{ .operation = .admit, .status = 503, .body = "NotLeader", .expected = error.NotLeader },
+                .{ .operation = .admit, .status = 503, .body = "NotLeader", .ack = false },
+                .{ .operation = .admit, .status = 409, .body = "NotLeader" },
+                .{ .operation = .next, .status = 503, .body = "NotLeader" },
                 .{ .operation = .admit, .status = 503, .body = "UnknownGroup", .expected = error.UnknownGroup },
                 .{ .operation = .admit, .status = 503, .body = "UnknownGroup", .ack = false },
                 .{ .operation = .admit, .status = 503, .body = "StorageReadTemporarilyUnavailable", .expected = error.StorageReadTemporarilyUnavailable },
