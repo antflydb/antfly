@@ -1478,6 +1478,8 @@ pub const ResourceManager = struct {
     /// unpublished output while WAL flushes and manifest installation drain.
     physical_maintenance_stopping: std.atomic.Value(bool) = .init(false),
 
+    // The upper bit records overlap until the last caller takes a
+    // fresh clock sample. Zero still means idle to all observers.
     foreground_query_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_query_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_write_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -2284,22 +2286,38 @@ pub const ResourceManager = struct {
         _ = self.foreground_query_sessions.fetchAdd(1, .release);
     }
 
+    const foreground_overlap = @as(u64, 1) << 63;
+
     // Keep the last session visible while sampling and publishing its
     // deadline. Otherwise an idle poll can see zero active callers and
     // complete the previous write epoch in the middle of this release.
     fn finishForegroundSession(self: *ResourceManager, comptime kind: enum { query, write }) void {
         const sessions = if (kind == .write) &self.foreground_write_sessions else &self.foreground_query_sessions;
-        var active = sessions.load(.monotonic);
-        // Overlapping callers need no clock read. Only subtract early if
-        // another caller will still own the final deadline publication.
-        while (active > 1) {
-            active = sessions.cmpxchgWeak(active, active - 1, .acq_rel, .monotonic) orelse return;
-        }
-        std.debug.assert(active == 1);
         const deadline = if (kind == .write) &self.foreground_write_quiet_until_ns else &self.foreground_query_quiet_until_ns;
         const delay = if (kind == .write) foreground_write_maintenance_quiet_ns else foreground_query_maintenance_quiet_ns;
-        deadline.store(platform_time.monotonicNs() +| delay, .release);
-        _ = sessions.fetchSub(1, .acq_rel);
+
+        var state = sessions.load(.monotonic);
+        while (true) {
+            const active = state & ~foreground_overlap;
+            std.debug.assert(active != 0);
+            if (active > 1) {
+                // Invalidate any sample already in flight, even if the
+                // active count goes from one to two and back to one.
+                const next = foreground_overlap | (active - 1);
+                state = sessions.cmpxchgWeak(state, next, .acq_rel, .monotonic) orelse return;
+                continue;
+            }
+            // Only a caller that overlapped needs to clear the bit.
+            // A lone request still uses one RMW to finish.
+            if (state != 1) {
+                if (sessions.cmpxchgWeak(state, 1, .acq_rel, .monotonic)) |changed| {
+                    state = changed;
+                    continue;
+                }
+            }
+            deadline.store(platform_time.monotonicNs() +| delay, .release);
+            state = sessions.cmpxchgStrong(1, 0, .release, .monotonic) orelse return;
+        }
     }
 
     pub fn finishForegroundQuery(self: *ResourceManager) void {
@@ -3322,10 +3340,14 @@ pub const ResourceManager = struct {
     pub fn tryReserveOptional(self: *ResourceManager, slice: Slice, bytes: u64) ?Reservation {
         if (bytes == 0 or !self.mutex.tryLock()) return null;
         defer self.mutex.unlock();
-        const state = &self.slices[sliceIndex(slice)];
-        if (pressureFor(state.budget, state.used_bytes +| bytes) != .normal or
-            pressureFor(self.memory.budget, self.memory.used_bytes +| bytes) != .normal) return null;
+        if (!self.optionalFitsLocked(slice, bytes)) return null;
         return self.reserveOnceLocked(slice, bytes) catch null;
+    }
+
+    fn optionalFitsLocked(self: *const ResourceManager, slice: Slice, bytes: u64) bool {
+        const state = &self.slices[sliceIndex(slice)];
+        return pressureFor(state.budget, state.used_bytes +| bytes) == .normal and
+            pressureFor(self.memory.budget, self.memory.used_bytes +| bytes) == .normal;
     }
 
     fn reserveOnce(self: *ResourceManager, slice: Slice, bytes: u64) !Reservation {
@@ -3415,7 +3437,10 @@ pub const ResourceManager = struct {
         if (additional_bytes == 0) return;
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        try self.growReservationLocked(reservation, additional_bytes, max_hard_limit_multiple);
+    }
 
+    fn growReservationLocked(self: *ResourceManager, reservation: *Reservation, additional_bytes: u64, max_hard_limit_multiple: u64) !void {
         const owned = try self.reservationIdentityLocked(reservation);
         const state = &self.slices[sliceIndex(reservation.slice)];
         const next = std.math.add(u64, state.used_bytes, additional_bytes) catch {
@@ -4570,6 +4595,19 @@ pub const Reservation = struct {
         );
     }
 
+    /// Grow an optional cache charge in place. A declined fill keeps
+    /// the original allocation and never queues for the accounting lock.
+    pub fn tryGrowOptional(self: *Reservation, additional_bytes: u64) bool {
+        if (self.released or !self.host_charge) return false;
+        if (additional_bytes == 0) return true;
+        const manager = self.manager;
+        if (!manager.mutex.tryLock()) return false;
+        defer manager.mutex.unlock();
+        if (!manager.optionalFitsLocked(self.slice, additional_bytes)) return false;
+        manager.growReservationLocked(self, additional_bytes, 1) catch return false;
+        return true;
+    }
+
     pub fn shrink(self: *Reservation, bytes: u64) void {
         if (self.released or bytes == 0) return;
         _ = self.manager.shrinkReservation(self, bytes);
@@ -5458,6 +5496,35 @@ test "resource manager tracks reservations and releases" {
     reservation.release();
     stats = manager.snapshot();
     try std.testing.expectEqual(@as(u64, 0), stats.slices[sliceIndex(.full_text_pending_segments)].used_bytes);
+}
+
+test "resource manager grows optional cache reservations without waiting or crossing soft limits" {
+    var budgets = Options.defaultBudgets();
+    budgets[sliceIndex(.hbc_node_metadata_cache)] = .{ .soft_limit_bytes = 64 };
+    var manager = ResourceManager.init(.{ .budgets = budgets, .memory_budget = .{ .soft_limit_bytes = 80 } });
+    defer manager.deinit(std.testing.allocator);
+    var cache = manager.tryReserveOptional(.hbc_node_metadata_cache, 32).?;
+    defer cache.release();
+    const identity = cache.identity;
+    {
+        try std.testing.expect(manager.mutex.tryLock());
+        defer manager.mutex.unlock();
+        try std.testing.expect(!cache.tryGrowOptional(1));
+    }
+    var workspace = try manager.reserve(.dense_search_working_set, 32);
+    defer workspace.release();
+    try std.testing.expect(!cache.tryGrowOptional(17));
+    try std.testing.expect(cache.tryGrowOptional(16));
+    workspace.release();
+    try std.testing.expect(!cache.tryGrowOptional(17));
+    try std.testing.expect(cache.tryGrowOptional(16));
+    try std.testing.expectEqual(identity, cache.identity);
+    try std.testing.expectEqual(64, cache.bytes);
+    try std.testing.expectEqual(64, manager.snapshot().memory.used_bytes);
+    cache.release();
+    try std.testing.expect(!cache.tryGrowOptional(1));
+    try std.testing.expectEqual(0, manager.snapshot().memory.used_bytes);
+    try std.testing.expectEqual(0, manager.snapshot().memory.accounting_errors);
 }
 
 test "batch reservation is atomic across inference resource slices" {
@@ -6505,7 +6572,7 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     var writer = manager.beginForegroundWrite();
     var overlapping = manager.beginForegroundWrite();
     overlapping.release();
-    try std.testing.expectEqual(1, manager.foreground_write_sessions.load(.acquire));
+    try std.testing.expectEqual(ResourceManager.foreground_overlap | 1, manager.foreground_write_sessions.load(.acquire));
     try std.testing.expectEqual(0, manager.foreground_write_quiet_until_ns.load(.acquire));
     writer.release();
     const epoch = manager.foreground_write_quiet_until_ns.load(.acquire);
