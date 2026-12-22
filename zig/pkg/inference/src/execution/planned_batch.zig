@@ -23,6 +23,7 @@
 //! batch size and takes the positions as dynamic inputs.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
 const gpt_mod = @import("../models/gpt.zig");
@@ -172,21 +173,41 @@ pub const PlannedBatch = struct {
         const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views };
         var backend = self.plan.backend();
         var attempt: usize = 0;
+        // ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY also splits a step's wall
+        // time between `gpt_arch.forward` (host encode, GPU execution and the
+        // logits readback together) and this function's own bookkeeping
+        // (`plan.end`, `unpermuteRows`), so a host-bound step is attributed
+        // to one side or the other rather than left at the whole-step total
+        // `decoder_step_executor.zig`'s call site already reports.
+        const traced = platform.env.getenvBool("ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY");
         while (true) : (attempt += 1) {
             self.plan.beginDynamic(plan_mod.key("gpt-plain-batch", &.{items.len}), positions[0..items.len]);
             const failure: anyerror = blk: {
+                const forward_started_ns = if (traced) platform.time.monotonicNs() else 0;
                 const out = gpt_arch.forward(&backend, allocator, config.*, sorted_ids[0..items.len], items.len, 1, &ctx) catch |err| break :blk err;
+                const forward_ns = if (traced) platform.time.monotonicNs() -| forward_started_ns else 0;
+                const end_started_ns = if (traced) platform.time.monotonicNs() else 0;
                 self.plan.end() catch |err| {
                     allocator.free(out);
                     break :blk err;
                 };
+                const end_ns = if (traced) platform.time.monotonicNs() -| end_started_ns else 0;
                 for (caches[0..items.len], positions[0..items.len]) |cache, position| cache.positions = position + 1;
                 self.steps += 1;
                 if (self.steps % 64 == 0 and plan_mod.stats_requested()) plan_mod.logStats(self.plan);
-                return unpermuteRows(allocator, out, perm[0..items.len]) catch |err| {
+                const unpermute_started_ns = if (traced) platform.time.monotonicNs() else 0;
+                const result = unpermuteRows(allocator, out, perm[0..items.len]) catch |err| {
                     allocator.free(out);
                     return err;
                 };
+                if (traced) {
+                    const unpermute_ns = platform.time.monotonicNs() -| unpermute_started_ns;
+                    std.debug.print(
+                        "metal_planned_step_breakdown: rows={d} forward_us={d} plan_end_us={d} unpermute_us={d}\n",
+                        .{ items.len, @divTrunc(forward_ns, std.time.ns_per_us), @divTrunc(end_ns, std.time.ns_per_us), @divTrunc(unpermute_ns, std.time.ns_per_us) },
+                    );
+                }
+                return result;
             };
             self.plan.abandon();
             if (self.plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;

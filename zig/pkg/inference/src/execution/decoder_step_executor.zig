@@ -33,6 +33,19 @@ const PendingDecodeBatchWork = work_mod.Decode;
 const PendingPrefillBatchWork = work_mod.Prefill;
 const state_runtime = @import("decode_state_runtime.zig");
 const NativeDecodeState = state_runtime.NativeDecodeState;
+const metal_runtime_mod = @import("../backends/metal_runtime.zig");
+
+/// `ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY` only: the previous planned
+/// step's end timestamp (wall-clock start + its measured wall_ns), so the
+/// next step can report the gap between them — the host time outside
+/// `forward()` itself (dispatch/sampling/publish plus whatever scheduler
+/// admission elapses before the next step's `forward()` call), and also
+/// what the GPU sees as its idle gap between command buffers. Diagnostic
+/// only, a single global is adequate (one active planned-batch pipeline at
+/// a time in practice), and it is never read or written unless the env var
+/// is set.
+var last_planned_step_end_ns: u64 = 0;
+
 const BorrowedDecodeStateRuntime = state_runtime.BorrowedDecodeStateRuntime;
 const decode_batch = @import("decode_batch.zig");
 const MixedBatchDecodeItem = decode_batch.Item;
@@ -313,7 +326,17 @@ pub const Executor = struct {
                 self.lighton_cuda_execution_id, prefill_items, claimed.len - prefill_items, result.second_greedy_tokens != null or result.verified_greedy != null, elapsed,
             });
         }
+        // ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY: everything `forward()`
+        // does not cover between one step's Metal work and the next's —
+        // per-row sampling/argmax, token publication and waking each
+        // request's consumer, inside `publication.publish` below.
+        const dispatch_traced = platform.env.getenvBool("ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY");
+        const dispatch_started_ns = if (dispatch_traced) platform.time.monotonicNs() else 0;
         publication.publish(claimed, result, current);
+        if (dispatch_traced) std.debug.print(
+            "metal_planned_step_dispatch: rows={d} publish_us={d}\n",
+            .{ claimed.len, @divTrunc(platform.time.monotonicNs() -| dispatch_started_ns, std.time.ns_per_us) },
+        );
     }
 
     fn batchBinding(self: *const Executor) ?@import("invocation_observation.zig").Binding {
@@ -2023,7 +2046,41 @@ pub const Executor = struct {
         var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
         var metadata_allocator = std.heap.FixedBufferAllocator.init(&metadata);
         if (self.planned_batch) |batch| if (max_query_seq_len == 1 and !has_prefill and @import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items)) {
+            // ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY: a planned step's wall
+            // time against the GPU-busy time of the Metal work it encoded,
+            // so a host-bound step (wall >> gpu_busy) is visible without a
+            // profiler. Mirrors ANTFLY_METAL_TRACE_PREFILL_GPU_BUSY's
+            // telemetry-snapshot pattern in pipelines/generation.zig.
+            // Under host contention, neighbouring steps' command buffers can
+            // overlap on the GPU, so a snapshot delta can attribute another
+            // step's busy time to this one and gpu_busy can exceed wall for
+            // an individual step; read it as a per-window signal over many
+            // steps, not a trustworthy per-step one.
+            const trace_step_gpu_busy = comptime build_options.enable_metal;
+            var step_gpu_busy_before: [if (trace_step_gpu_busy) metal_runtime_mod.metal_telemetry_count else 0]u64 = undefined;
+            const step_traced = trace_step_gpu_busy and platform.env.getenvBool("ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY");
+            if (step_traced) metal_runtime_mod.antfly_metal_telemetry_snapshot(&step_gpu_busy_before);
+            const step_started_ns = if (step_traced) platform.time.monotonicNs() else 0;
+            const gap_since_prev_ns = if (step_traced and last_planned_step_end_ns != 0) step_started_ns -| last_planned_step_end_ns else 0;
             const logits = try batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids);
+            if (step_traced) {
+                const wall_ns = platform.time.monotonicNs() -| step_started_ns;
+                last_planned_step_end_ns = step_started_ns +| wall_ns;
+                var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
+                metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
+                const vocab_bytes = items.len * @as(usize, self.context.gpt_config.vocab_size) * @sizeOf(f32);
+                std.debug.print(
+                    "metal_planned_step_gpu_busy: rows={d} wall_us={d} gpu_busy_us={d} command_buffers_completed={d} vocab_bytes={d} gap_since_prev_us={d}\n",
+                    .{
+                        items.len,
+                        @divTrunc(wall_ns, std.time.ns_per_us),
+                        @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_us),
+                        after[metal_runtime_mod.metal_telemetry_command_completed_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_command_completed_index],
+                        vocab_bytes,
+                        @divTrunc(gap_since_prev_ns, std.time.ns_per_us),
+                    },
+                );
+            }
             return .{ .logits = logits, .max_query_seq_len = 1 };
         };
         var owned_ctx = try decode_batch.buildMixed(if (prepared_decode) metadata_allocator.allocator() else self.context.allocator, items);
