@@ -132,9 +132,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const ChunkReceipt = extraction_completion.ChunkReceipt;
         const DocumentExtractionEmbeddingView = execution_resources.DocumentExtractionEmbeddingView;
         const DocumentExtractionPreviousState = execution_resources.DocumentExtractionPreviousState;
-        const DocumentExtractionRangeRoute = execution_resources.DocumentExtractionRangeRoute;
         const DocumentExtractionUnitDescriptor = execution_resources.DocumentExtractionUnitDescriptor;
         const extraction_merge = @import("document_extraction_merge.zig");
+        const child_ranges_mod = @import("document_child_range_manifest.zig");
         const EmbeddingArtifactOrigin = execution_resources.EmbeddingArtifactOrigin;
         const EnrichmentTerminalFailureMarkerWrite = execution_resources.EnrichmentTerminalFailureMarkerWrite;
         const GeneratedEmbeddingMemo = execution_resources.GeneratedEmbeddingMemo;
@@ -183,7 +183,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const freeGraphWriteFields = D.freeGraphWriteFields;
         const graphWritesFromArtifactParsedPageAlloc = D.graphWritesFromArtifactParsedPageAlloc;
         const hierarchy_navigation_block_size = D.hierarchy_navigation_block_size;
-        const hierarchy_navigation_unit_fingerprint_field = D.hierarchy_navigation_unit_fingerprint_field;
         const jsonStringField = D.jsonStringField;
         const remoteRenderConfig = D.remoteRenderConfig;
         const replayDocumentStoreKeyAlloc = D.replayDocumentStoreKeyAlloc;
@@ -1542,6 +1541,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             units: []const document_extraction_mod.Unit,
             previous_child_ranges: []const types.DocumentArtifactChildRange,
         ) !void {
+            var ranges = child_ranges_mod.Cursor.init(previous_child_ranges, range_kind, artifact_name);
             var start: usize = 0;
             while (start < keys.len) {
                 const end = documentExtractionRangeEnd(keys.len, units, start);
@@ -1552,9 +1552,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 var first = true;
                 try out.append(alloc, '{');
-                const range_id = try std.fmt.allocPrint(alloc, "range:{d:0>6}", .{range_index.*});
-                defer alloc.free(range_id);
-                const previous_range = findDocumentArtifactChildRange(previous_child_ranges, range_id, range_kind, artifact_name);
+                const entry = ranges.at(range_index.*);
+                const range_id = entry.id;
+                const previous_range = entry.previous;
                 try appendJsonFieldString(alloc, out, &first, "range_id", range_id);
                 try appendJsonFieldString(alloc, out, &first, "range_kind", range_kind);
                 try appendJsonFieldString(alloc, out, &first, "artifact_name", artifact_name);
@@ -1726,9 +1726,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             unit_key: []const u8,
             unit_fingerprint: []const u8,
             unit: document_extraction_mod.Unit,
-            desired_chunk_keys: []const []const u8,
+            can_reuse: bool,
+            desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
             chunk_range_base_index: usize,
-            previous_child_ranges: []const types.DocumentArtifactChildRange,
+            chunk_routes: *child_ranges_mod.Cursor,
             artifact_writes: anytype,
             documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
             dense_embeddings: *std.ArrayListUnmanaged(derived_types.DerivedDenseEmbeddingWrite),
@@ -1744,6 +1745,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (chunks.len == 0) continue;
 
                 const text_indexes = entry.text_indexes;
+                var arena_state = std.heap.ArenaAllocator.init(alloc);
+                defer arena_state.deinit();
+                const scratch = arena_state.allocator();
+
+                // Keep just one producer's chunks alive. Verify that producer
+                // before acquiring its embedders, then reuse the same keys for
+                // either stored projections or the replacement batch.
+                const first = desired_chunk_keys.items.len;
+                try desired_chunk_keys.ensureUnusedCapacity(alloc, chunks.len);
+                var current = can_reuse;
+                for (chunks) |chunk| {
+                    if (!chunk.isText()) continue;
+                    const i = desired_chunk_keys.items.len;
+                    const key = try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, chunk.chunk_id);
+                    desired_chunk_keys.appendAssumeCapacity(key);
+                    if (!current) continue;
+                    defer _ = arena_state.reset(.retain_capacity);
+                    const route = chunk_routes.route(chunk_range_base_index + i / document_extraction_range_target_children);
+                    const expected = try buildDocumentUnitChunkPayloadAlloc(scratch, doc_key, unit_key, unit_fingerprint, entry.name, source_artifact_name, entry.source_field, unit, chunk, true, route);
+                    current = try storedPayloadMatches(scratch, db, key, expected) and try documentUnitChunkEmbeddingArtifactsPresent(alloc, db, &entry, key);
+                }
+                if (current) {
+                    if (text_indexes.len != 0) for (desired_chunk_keys.items[first..]) |key| {
+                        try appendStoredFullTextDocument(alloc, documents, key, text_indexes);
+                    };
+                    continue;
+                }
 
                 // Resolve, once per chunk-producing entry rather than once per chunk,
                 // which embedding enrichments consume these chunks. The per-chunk
@@ -1773,17 +1801,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     for (sparse_pending.items) |*pending| pending.revision = @as(?[32]u8, try preparation_memo.sparseRevision(provider, pending.embedding_name));
                 }
 
-                var arena_state = std.heap.ArenaAllocator.init(alloc);
-                defer arena_state.deinit();
-                const scratch = arena_state.allocator();
-
+                var ordinal = first;
                 for (chunks) |chunk| {
                     if (!chunk.isText()) continue;
-                    const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id));
-                    defer alloc.free(chunk_key);
-                    const chunk_key_index = documentExtractionKeyIndex(desired_chunk_keys, chunk_key) orelse return error.DocumentExtractionChunkRangeMissing;
-                    const chunk_range_id = try documentExtractionRangeIdAlloc(scratch, chunk_range_base_index + (chunk_key_index / document_extraction_range_target_children));
-                    const chunk_route = documentExtractionRangeRoute(previous_child_ranges, chunk_range_id, "chunk", "derived_chunks");
+                    const chunk_key = desired_chunk_keys.items[ordinal];
+                    const chunk_route = chunk_routes.route(chunk_range_base_index + ordinal / document_extraction_range_target_children);
+                    ordinal += 1;
                     const payload = try buildDocumentUnitChunkPayloadAlloc(scratch, doc_key, unit_key, unit_fingerprint, entry.name, source_artifact_name, entry.source_field, unit, chunk, true, chunk_route);
                     try appendPreparedArtifactCopy(alloc, artifact_writes, chunk_key, payload);
 
@@ -1811,41 +1834,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try flushPendingSparseChunkEmbedding(alloc, runtime.?, sparse_embedder.?, pending, artifact_writes, sparse_embeddings);
                 }
             }
-        }
-
-        pub fn appendDocumentUnitStoredChunkFullTextDocuments(
-            alloc: Allocator,
-            view: *const DocumentExtractionCatalogView,
-            doc_key: []const u8,
-            unit: document_extraction_mod.Unit,
-            documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
-        ) !void {
-            for (view.chunks) |entry| {
-                if (entry.text_indexes.len == 0) continue;
-
-                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
-                defer chunker_mod.freeChunks(alloc, chunks);
-
-                for (chunks) |chunk| {
-                    if (!chunk.isText()) continue;
-                    const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id));
-                    defer alloc.free(chunk_key);
-                    try appendStoredFullTextDocument(alloc, documents, chunk_key, entry.text_indexes);
-                }
-            }
-        }
-
-        pub fn appendDocumentUnitStoredFullTextDocuments(
-            alloc: Allocator,
-            view: *const DocumentExtractionCatalogView,
-            doc_key: []const u8,
-            unit_key: []const u8,
-            unit: document_extraction_mod.Unit,
-            unit_text_indexes: []const []const u8,
-            documents: *std.ArrayListUnmanaged(derived_types.DerivedDocument),
-        ) !void {
-            try appendStoredFullTextDocument(alloc, documents, unit_key, unit_text_indexes);
-            try appendDocumentUnitStoredChunkFullTextDocuments(alloc, view, doc_key, unit, documents);
         }
 
         pub fn appendEmbeddingArtifactWrite(
@@ -5732,80 +5720,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        pub fn buildDocumentUnitChunkPayloadAlloc(
-            alloc: Allocator,
-            doc_key: []const u8,
-            unit_key: []const u8,
-            unit_fingerprint: []const u8,
-            artifact_name: []const u8,
-            source_artifact_name: []const u8,
-            source_field: []const u8,
-            unit: document_extraction_mod.Unit,
-            chunk: chunker_mod.Chunk,
-            include_payload: bool,
-            route: DocumentExtractionRangeRoute,
-        ) ![]u8 {
-            const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
-            var obj = std.json.ObjectMap.empty;
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_doc_key"), .{ .string = try alloc.dupe(u8, doc_key) });
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_unit_key"), .{ .string = try alloc.dupe(u8, unit_key) });
-            try obj.put(alloc, try alloc.dupe(u8, hierarchy_navigation_unit_fingerprint_field), .{ .string = try alloc.dupe(u8, unit_fingerprint) });
-            try obj.put(alloc, try alloc.dupe(u8, "_parent_unit_id"), .{ .string = try alloc.dupe(u8, unit.unit_id) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_name"), .{ .string = try alloc.dupe(u8, artifact_name) });
-            try obj.put(alloc, try alloc.dupe(u8, "_source_artifact_name"), .{ .string = try alloc.dupe(u8, source_artifact_name) });
-            try obj.put(alloc, try alloc.dupe(u8, "_source_field"), .{ .string = try alloc.dupe(u8, source_field) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_range_id"), .{ .string = try alloc.dupe(u8, route.range_id) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_range_kind"), .{ .string = try alloc.dupe(u8, "chunk") });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_route_status"), .{ .string = try alloc.dupe(u8, route.route_status) });
-            try obj.put(alloc, try alloc.dupe(u8, "_artifact_owner_group_id"), .{ .integer = owner_group_id });
-            try chunk_artifact_mod.appendArtifactFieldsWithProvenance(alloc, &obj, source_field, chunk, include_payload, .{
-                .scope = .unit,
-                .parent_doc_key = doc_key,
-                .parent_unit_key = unit_key,
-                .parent_unit_id = unit.unit_id,
-                .source_artifact_name = source_artifact_name,
-                .document_char_base = unit.char_start,
-                .page_number = unit.page_number,
-                .page_label = unit.page_label,
-                .page_bbox = unit.page_bbox,
-                .page_rotation = unit.page_rotation,
-                .extraction_method = unit.method,
-                .extraction_status = unit.extraction_status,
-                .confidence = documentUnitConfidence(unit),
-                .native_text_quality = if (unit.native_text_quality) |quality| .{
-                    .too_short = quality.too_short,
-                    .garbled = quality.garbled,
-                    .font_corrupted = quality.font_corrupted,
-                    .replacement_corrupted = quality.replacement_corrupted,
-                    .single_char_word_ratio = quality.single_char_word_ratio,
-                    .corrupted_line_ratio = quality.corrupted_line_ratio,
-                    .replacement_char_ratio = quality.replacement_char_ratio,
-                    .trimmed_len = quality.trimmed_len,
-                    .non_whitespace_chars = quality.non_whitespace_chars,
-                } else null,
-                .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
-                .ocr_used = unit.ocr_used,
-                .ocr_attempted = unit.ocr_attempted,
-                .ocr_render_dpi = unit.ocr_render_dpi,
-                .ocr_render_policy = chunk_artifact_mod.RenderPolicyProvenance.from(unit.ocr_render_policy),
-                .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
-                .ocr_rendered_width = unit.ocr_rendered_width,
-                .ocr_rendered_height = unit.ocr_rendered_height,
-                .ocr_rendered_bytes = unit.ocr_rendered_bytes,
-                .ocr_failure_stage = unit.ocr_failure_stage,
-                .ocr_failure_retryable = unit.ocr_failure_retryable,
-                .ocr_trigger_reasons = unit.ocr_trigger_reasons,
-                .ocr_embedded_quality = unit.ocr_embedded_quality,
-                .ocr_output_quality = unit.ocr_output_quality,
-                .ocr_confidence = unit.ocr_confidence,
-                .ocr_bbox = unit.ocr_bbox,
-                .transcript_used = unit.transcript_used,
-                .transcript_confidence = unit.transcript_confidence,
-                .extraction_warning = unit.extraction_warning,
-            });
-            try chunk_artifact_mod.appendTranscriptSpans(alloc, &obj, unit.transcript_spans, chunk);
-            return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
-        }
+        const buildDocumentUnitChunkPayloadAlloc = @import("enrichment/document_unit_payload.zig").encodeChunkAlloc;
 
         pub fn bytesToHexAlloc(alloc: Allocator, bytes: []const u8) ![]u8 {
             const out = try alloc.alloc(u8, bytes.len * 2);
@@ -6244,27 +6159,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn collectDocumentExtractionDesiredKeys(
             alloc: Allocator,
-            view: *const DocumentExtractionCatalogView,
             doc_key: []const u8,
             artifact_name: []const u8,
             units: []const document_extraction_mod.Unit,
             desired_unit_keys: *std.ArrayListUnmanaged([]const u8),
             desired_unit_fingerprints: *std.ArrayListUnmanaged([]const u8),
-            desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
         ) !void {
             try desired_unit_keys.ensureUnusedCapacity(alloc, units.len);
             try desired_unit_fingerprints.ensureUnusedCapacity(alloc, units.len);
             for (units) |unit| {
                 desired_unit_keys.appendAssumeCapacity(try internal_keys.documentUnitArtifactKeyAlloc(alloc, doc_key, artifact_name, unit.unit_id));
                 desired_unit_fingerprints.appendAssumeCapacity(try documentExtractionUnitFingerprintAlloc(alloc, unit));
-                for (view.chunks) |entry| {
-                    const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
-                    defer chunker_mod.freeChunks(alloc, chunks);
-                    try desired_chunk_keys.ensureUnusedCapacity(alloc, chunks.len);
-                    for (chunks) |chunk| {
-                        desired_chunk_keys.appendAssumeCapacity(try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id)));
-                    }
-                }
             }
         }
 
@@ -9294,7 +9199,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 desired_chunk_keys.deinit(alloc);
             }
 
-            try collectDocumentExtractionDesiredKeys(alloc, view, request.doc_key, artifact_name, extraction.units, &desired_unit_keys, &desired_unit_fingerprints, &desired_chunk_keys);
+            try collectDocumentExtractionDesiredKeys(alloc, request.doc_key, artifact_name, extraction.units, &desired_unit_keys, &desired_unit_fingerprints);
 
             const desired_unit_descriptors = try documentExtractionUnitDescriptorsFromKeysAlloc(alloc, desired_unit_keys.items, desired_unit_fingerprints.items);
             defer alloc.free(desired_unit_descriptors);
@@ -9305,19 +9210,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.InvalidDocumentExtractionState;
             const navigation_block_count = hierarchyNavigationBlockCount(navigation_unit_count);
 
-            const new_state = try documentExtractionStateValueForStagesAlloc(
-                alloc,
-                view.children_pending,
-                source_fingerprint,
-                desired_unit_keys.items,
-                desired_unit_descriptors,
-                desired_chunk_keys.items,
-                children.receipts,
-                navigation_digest,
-                navigation_block_count,
-                true,
-            );
-            defer alloc.free(new_state);
             const navigation_summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, request.doc_key, artifact_name);
             defer alloc.free(navigation_summary_key);
 
@@ -9326,20 +9218,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer previous_state.deinit(alloc);
             if (existing_state != null or existing_manifest != null) {
                 previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, request.doc_key, artifact_name, existing_state);
-                const Retire = struct {
-                    a: Allocator,
-                    keys: @TypeOf(artifact_delete_keys),
-
-                    pub fn remove(self: @This(), key: []const u8) !void {
-                        try appendOwnedKey(self.a, self.keys, key);
-                    }
-                };
-                const retire = Retire{ .a = alloc, .keys = artifact_delete_keys };
-                try operations.retire(alloc, .unit, previous_state.unit_keys, desired_unit_keys.items, retire);
-                try operations.retire(alloc, .chunk, previous_state.chunk_keys, desired_chunk_keys.items, retire);
-                if (existing_state != null and previous_state.recovered_from_store_scan) {
-                    try appendOwnedKey(alloc, artifact_delete_keys, state_key);
-                }
             }
 
             // Persist compact, directly addressable hierarchy metadata with the same
@@ -9374,11 +9252,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer alloc.free(block_value);
                 try appendPreparedArtifactCopy(alloc, artifact_writes, block_key, block_value);
             }
-            try appendObsoleteNavigationDeletes(alloc, request.doc_key, artifact_name, previous_state, navigation_block_count, artifact_delete_keys);
 
             const text_indexes: []const []const u8 = request.consumer_indexes;
 
             const chunk_range_base_index = documentExtractionUnitRangeCount(extraction.units);
+            var unit_routes = child_ranges_mod.Cursor.init(previous_child_ranges, "unit", artifact_name);
+            var chunk_routes = child_ranges_mod.Cursor.init(previous_child_ranges, "chunk", "derived_chunks");
             var prior = extraction_merge.Units{ .entries = previous_state.unit_descriptors };
             defer prior.deinit(alloc);
             var range_index: usize = 0;
@@ -9389,32 +9268,62 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (unit_index != 0) range_index += 1;
                     range_end = documentExtractionRangeEnd(extraction.units.len, extraction.units, unit_index);
                 }
-                const unit_range_id = try documentExtractionRangeIdAlloc(alloc, range_index);
-                defer alloc.free(unit_range_id);
-                const unit_route = documentExtractionRangeRoute(previous_child_ranges, unit_range_id, "unit", artifact_name);
                 const unit_unchanged = try prior.contains(alloc, unit_index, unit_descriptor);
                 operations.include(unit_key, unit_unchanged);
-                if (unit_unchanged and unit_vector_seeds.items.len == 0 and
-                    try documentUnitCanSkipLocalWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges))
+                const can_reuse = unit_unchanged and unit_vector_seeds.items.len == 0;
                 {
-                    if (force_reprocess) {
-                        const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_route);
-                        defer alloc.free(payload);
+                    // The logical fingerprint excludes source URL, content type and
+                    // placement. Never reuse an old envelope with stale provenance.
+                    const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_routes.route(range_index));
+                    defer alloc.free(payload);
+                    if (can_reuse and !force_reprocess) {
+                        // Refresh metadata in the same commit. The text is
+                        // stable, so replay still needs only the stored key.
+                        if (!try storedPayloadMatches(alloc, db, unit_key, payload))
+                            try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
+                        try appendStoredFullTextDocument(alloc, documents, unit_key, text_indexes);
+                    } else {
                         try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
                         try appendInlineFullTextDocument(alloc, documents, unit_key, payload, text_indexes);
-                        try appendDocumentUnitStoredChunkFullTextDocuments(alloc, view, request.doc_key, unit, documents);
-                    } else {
-                        try appendDocumentUnitStoredFullTextDocuments(alloc, view, request.doc_key, unit_key, unit, text_indexes, documents);
                     }
-                    continue;
                 }
-                const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_route);
-                defer alloc.free(payload);
-                try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
-                try appendInlineFullTextDocument(alloc, documents, unit_key, payload, text_indexes);
 
-                try appendDocumentUnitChunkWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges, artifact_writes, documents, dense_embeddings, sparse_embeddings, preparation_memo, unit_vector_seeds.items, if (extraction_seed) |seed| seed.policy else .keep, if (extraction_seed) |seed| seed.unit_vector_results else null);
+                try appendDocumentUnitChunkWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, can_reuse, &desired_chunk_keys, chunk_range_base_index, &chunk_routes, artifact_writes, documents, dense_embeddings, sparse_embeddings, preparation_memo, unit_vector_seeds.items, if (extraction_seed) |seed| seed.policy else .keep, if (extraction_seed) |seed| seed.unit_vector_results else null);
             }
+
+            // Retire and serialize exactly the text chunks materialized
+            // above. No second chunking pass or per-key inventory search.
+            if (existing_state != null or existing_manifest != null) {
+                const Retire = struct {
+                    a: Allocator,
+                    keys: @TypeOf(artifact_delete_keys),
+
+                    pub fn remove(self: @This(), key: []const u8) !void {
+                        try appendOwnedKey(self.a, self.keys, key);
+                    }
+                };
+                const retire = Retire{ .a = alloc, .keys = artifact_delete_keys };
+                try operations.retire(alloc, .unit, previous_state.unit_keys, desired_unit_keys.items, retire);
+                try operations.retire(alloc, .chunk, previous_state.chunk_keys, desired_chunk_keys.items, retire);
+                if (existing_state != null and previous_state.recovered_from_store_scan) {
+                    try appendOwnedKey(alloc, artifact_delete_keys, state_key);
+                }
+            }
+            try appendObsoleteNavigationDeletes(alloc, request.doc_key, artifact_name, previous_state, navigation_block_count, artifact_delete_keys);
+
+            const new_state = try documentExtractionStateValueForStagesAlloc(
+                alloc,
+                view.children_pending,
+                source_fingerprint,
+                desired_unit_keys.items,
+                desired_unit_descriptors,
+                desired_chunk_keys.items,
+                children.receipts,
+                navigation_digest,
+                navigation_block_count,
+                true,
+            );
+            defer alloc.free(new_state);
 
             const manifest = try documentExtractionManifestPayloadAlloc(
                 alloc,
@@ -10199,13 +10108,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try out.toOwnedSlice(alloc);
         }
 
-        pub fn documentExtractionKeyIndex(keys: []const []const u8, key: []const u8) ?usize {
-            for (keys, 0..) |candidate, i| {
-                if (std.mem.eql(u8, candidate, key)) return i;
-            }
-            return null;
-        }
-
         pub fn documentExtractionManifestPayloadAlloc(
             alloc: Allocator,
             doc_key: []const u8,
@@ -10351,24 +10253,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 end += 1;
             }
             return end;
-        }
-
-        pub fn documentExtractionRangeIdAlloc(alloc: Allocator, range_index: usize) ![]u8 {
-            return try std.fmt.allocPrint(alloc, "range:{d:0>6}", .{range_index});
-        }
-
-        pub fn documentExtractionRangeRoute(
-            ranges: []const types.DocumentArtifactChildRange,
-            range_id: []const u8,
-            range_kind: []const u8,
-            artifact_name: []const u8,
-        ) DocumentExtractionRangeRoute {
-            const range = findDocumentArtifactChildRange(ranges, range_id, range_kind, artifact_name) orelse return .{ .range_id = range_id };
-            return .{
-                .range_id = range_id,
-                .route_status = range.route_status orelse "local_committed",
-                .owner_group_id = range.owner_group_id orelse 0,
-            };
         }
 
         pub fn documentExtractionSplitBoundary(range_kind: []const u8) []const u8 {
@@ -10638,46 +10522,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try internal_keys.documentRangeLowerAlloc(alloc, raw_key);
         }
 
-        pub fn documentUnitCanSkipLocalWrites(
-            alloc: Allocator,
-            db: anytype,
-            view: *const DocumentExtractionCatalogView,
-            doc_key: []const u8,
-            source_artifact_name: []const u8,
-            unit_key: []const u8,
-            unit_fingerprint: []const u8,
-            unit: document_extraction_mod.Unit,
-            desired_chunk_keys: []const []const u8,
-            chunk_range_base_index: usize,
-            previous_child_ranges: []const types.DocumentArtifactChildRange,
-        ) !bool {
-            if (!(try storeKeyExists(alloc, db, unit_key))) return false;
-
-            for (view.chunks) |entry| {
-                const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
-                defer chunker_mod.freeChunks(alloc, chunks);
-
-                var arena_state = std.heap.ArenaAllocator.init(alloc);
-                defer arena_state.deinit();
-                const scratch = arena_state.allocator();
-
-                for (chunks) |chunk| {
-                    if (!chunk.isText()) continue;
-                    defer _ = arena_state.reset(.retain_capacity);
-                    const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(scratch, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id));
-                    const chunk_key_index = documentExtractionKeyIndex(desired_chunk_keys, chunk_key) orelse return false;
-                    const stored = (S.ownerField(db, "core").*.getStoreValue(scratch, chunk_key) catch |err| switch (err) {
-                        error.NotFound => return false,
-                        else => return err,
-                    }) orelse return false;
-                    const chunk_range_id = try documentExtractionRangeIdAlloc(scratch, chunk_range_base_index + (chunk_key_index / document_extraction_range_target_children));
-                    const chunk_route = documentExtractionRangeRoute(previous_child_ranges, chunk_range_id, "chunk", "derived_chunks");
-                    const expected = try buildDocumentUnitChunkPayloadAlloc(scratch, doc_key, unit_key, unit_fingerprint, entry.name, source_artifact_name, entry.source_field, unit, chunk, true, chunk_route);
-                    if (!std.mem.eql(u8, stored, expected)) return false;
-                    if (!(try documentUnitChunkEmbeddingArtifactsPresent(alloc, db, &entry, chunk_key))) return false;
-                }
-            }
-            return true;
+        fn storedPayloadMatches(alloc: Allocator, db: anytype, key: []const u8, expected: []const u8) !bool {
+            const stored = (S.ownerField(db, "core").*.getStoreValue(alloc, key) catch |err| switch (err) {
+                error.NotFound => return false,
+                else => return err,
+            }) orelse return false;
+            defer alloc.free(stored);
+            return std.mem.eql(u8, stored, expected);
         }
 
         pub fn documentUnitChunkEmbeddingArtifactsPresent(
@@ -10702,26 +10553,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return true;
         }
 
-        pub fn documentUnitConfidence(unit: document_extraction_mod.Unit) ?f64 {
-            return unit.ocr_confidence orelse unit.transcript_confidence;
-        }
-
-        pub fn documentUnitPayloadAlloc(
-            alloc: Allocator,
-            doc_key: []const u8,
-            artifact_name: []const u8,
-            unit: document_extraction_mod.Unit,
-            unit_fingerprint: []const u8,
-            source_url: []const u8,
-            content_type: []const u8,
-            route: DocumentExtractionRangeRoute,
-        ) ![]u8 {
-            return @import("enrichment/document_unit_payload.zig").encodeAlloc(alloc, doc_key, artifact_name, unit, unit_fingerprint, source_url, content_type, .{
-                .range_id = route.range_id,
-                .owner_group_id = route.owner_group_id,
-                .route_status = route.route_status,
-            });
-        }
+        pub const documentUnitPayloadAlloc = @import("enrichment/document_unit_payload.zig").encodeAlloc;
 
         pub fn dupeConsumerIndexNames(alloc: Allocator, names: []const []const u8) ![][]u8 {
             const out = try alloc.alloc([]u8, names.len);
@@ -11064,23 +10896,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .writes = try changed_writes.toOwnedSlice(alloc),
                 .deletes = try changed_deletes.toOwnedSlice(alloc),
             };
-        }
-
-        pub fn findDocumentArtifactChildRange(
-            ranges: []const types.DocumentArtifactChildRange,
-            range_id: []const u8,
-            range_kind: []const u8,
-            artifact_name: []const u8,
-        ) ?*const types.DocumentArtifactChildRange {
-            for (ranges) |*range| {
-                if (std.mem.eql(u8, range.range_id, range_id) and
-                    std.mem.eql(u8, range.range_kind, range_kind) and
-                    std.mem.eql(u8, range.artifact_name, artifact_name))
-                {
-                    return range;
-                }
-            }
-            return null;
         }
 
         pub fn findOrAppendMentionEdgeAggregate(

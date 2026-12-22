@@ -66723,8 +66723,6 @@ const DocumentExtractionUnitDescriptor = execution_resources.DocumentExtractionU
 
 const DocumentExtractionPreviousState = execution_resources.DocumentExtractionPreviousState;
 
-const DocumentExtractionRangeRoute = execution_resources.DocumentExtractionRangeRoute;
-
 const loadDocumentExtractionPreviousState = local_mutation.loadDocumentExtractionPreviousState;
 
 const loadDocumentExtractionPreviousStateFromJson = local_mutation.loadDocumentExtractionPreviousStateFromJson;
@@ -66741,18 +66739,12 @@ const appendInlineFullTextDocument = local_mutation.appendInlineFullTextDocument
 
 const appendFullTextDeleteDocument = local_mutation.appendFullTextDeleteDocument;
 
-const appendDocumentUnitStoredFullTextDocuments = local_mutation.appendDocumentUnitStoredFullTextDocuments;
-
-const appendDocumentUnitStoredChunkFullTextDocuments = local_mutation.appendDocumentUnitStoredChunkFullTextDocuments;
-
 const storeKeyExists = local_mutation.storeKeyExists;
 
 /// A unit may skip its local writes only when every chunk the current chunk
 /// enrichments would produce is already stored byte-for-byte. Key existence
 /// alone is not enough: after a chunker config change the old chunk ids can
 /// still exist while holding the previous configuration's text.
-const documentUnitCanSkipLocalWrites = local_mutation.documentUnitCanSkipLocalWrites;
-
 const documentUnitChunkEmbeddingArtifactsPresent = local_mutation.documentUnitChunkEmbeddingArtifactsPresent;
 
 /// One provider-embedding enrichment (a `kind == .embedding` entry) consuming
@@ -66785,8 +66777,6 @@ const appendChunkToPendingSparseChunkEmbedding = local_mutation.appendChunkToPen
 const flushPendingSparseChunkEmbedding = local_mutation.flushPendingSparseChunkEmbedding;
 
 const appendDocumentUnitChunkWrites = local_mutation.appendDocumentUnitChunkWrites;
-
-const buildDocumentUnitChunkPayloadAlloc = local_mutation.buildDocumentUnitChunkPayloadAlloc;
 
 const documentExtractionUnitFingerprintAlloc = local_mutation.documentExtractionUnitFingerprintAlloc;
 
@@ -66861,8 +66851,6 @@ fn documentExtractionUnitKeyStillPresent(
 
 const documentUnitPayloadAlloc = local_mutation.documentUnitPayloadAlloc;
 
-const documentUnitConfidence = local_mutation.documentUnitConfidence;
-
 const document_extraction_range_target_children = 256;
 const document_extraction_range_target_text_bytes = 1024 * 1024;
 
@@ -66874,10 +66862,6 @@ fn documentExtractionRangeCount(key_count: usize) usize {
 const documentExtractionUnitRangeCount = local_mutation.documentExtractionUnitRangeCount;
 
 const documentExtractionUnitRangeIndex = local_mutation.documentExtractionUnitRangeIndex;
-
-const documentExtractionRangeIdAlloc = local_mutation.documentExtractionRangeIdAlloc;
-
-const documentExtractionKeyIndex = local_mutation.documentExtractionKeyIndex;
 
 const jsonObjectStringDup = document_child_range_manifest.jsonObjectStringDup;
 const jsonObjectOptionalStringDup = document_child_range_manifest.jsonObjectOptionalStringDup;
@@ -67066,10 +67050,6 @@ const appendDocumentExtractionKeyRanges = local_mutation.appendDocumentExtractio
 const documentExtractionSplitBoundary = local_mutation.documentExtractionSplitBoundary;
 
 const documentExtractionRangeEnd = local_mutation.documentExtractionRangeEnd;
-
-const findDocumentArtifactChildRange = local_mutation.findDocumentArtifactChildRange;
-
-const documentExtractionRangeRoute = local_mutation.documentExtractionRangeRoute;
 
 const documentExtractionManifestPayloadAlloc = local_mutation.documentExtractionManifestPayloadAlloc;
 

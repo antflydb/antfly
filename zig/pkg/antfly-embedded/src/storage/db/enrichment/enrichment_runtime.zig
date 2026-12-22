@@ -16618,7 +16618,6 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
             .alloc = alloc,
             .runtime = &runtime,
             .config = config,
-            .unit_seeds = undefined,
             .batch_policy = undefined,
             .source_url = "",
             .source_bytes = "",
@@ -16627,7 +16626,6 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
             .artifact_name = "",
             .desired_unit_keys = undefined,
             .desired_unit_fingerprints = undefined,
-            .desired_chunk_keys = undefined,
             .unit_text_lengths = undefined,
             .resource_tracker = undefined,
             .generated_units = undefined,
@@ -23216,23 +23214,24 @@ const ExtractionReuse = struct {
             } else return error.InvalidDocumentExtractionManifest;
         }
         if (units != saved.unit_keys.len or chunks != saved.chunk_keys.len) return error.InvalidDocumentExtractionManifest;
+        var keys = std.ArrayListUnmanaged([]const u8).empty;
+        try keys.appendSlice(a, saved.chunk_keys);
+        defer {
+            for (keys.items[saved.chunk_keys.len..]) |key| a.free(key);
+            keys.deinit(a);
+        }
         var writer = RetainedChunkWriter{
             .runtime = runtime,
             .doc_key = doc,
             .artifact_name = artifact,
             .chunk_entries = plan.entries.items,
             .unit_seeds = &seeds,
-            .previous_child_ranges = ranges,
+            .chunk_routes = child_ranges_mod.Cursor.init(ranges, "chunk", "derived_chunks"),
             .chunk_range_base_index = unit_ranges,
-            .next_chunk_key_index = saved.chunk_keys.len,
             .publication_spool = &spool,
-            .keys = .empty,
+            .keys = &keys,
+            .key_alloc = a,
         };
-        try writer.keys.appendSlice(a, saved.chunk_keys);
-        defer {
-            for (writer.keys.items[saved.chunk_keys.len..]) |key| a.free(key);
-            writer.keys.deinit(a);
-        }
         // Decode only one page and its chunk payloads at a time. Durable
         // staging is private until every requested chunker has succeeded.
         for (saved.unit_descriptors) |descriptor| {
@@ -23243,19 +23242,19 @@ const ExtractionReuse = struct {
             defer a.free(bytes);
             var page = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = doc, .producer = artifact, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint });
             defer page.deinit();
-            try appendRuntimeDocumentUnitChunkWrites(&writer, a, descriptor.key, descriptor.fingerprint, page.unit, 0, 0);
+            try appendRuntimeDocumentUnitChunkWrites(&writer, a, descriptor.key, descriptor.fingerprint, page.unit, 0);
         }
         if (plan.generation != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
-        const pending = saved.publishing_chunks and try self.recoverChunks(a, plan, &spool, writer.keys.items[saved.chunk_keys.len..]);
-        const new_state = try ExtractionPublication.retainMarker(a, pending, try documentExtractionStateValueAlloc(a, fingerprint, saved.unit_keys, saved.unit_descriptors, writer.keys.items, plan.receipts.items, saved.navigation_digest, saved.navigation_block_count, true));
+        const pending = saved.publishing_chunks and try self.recoverChunks(a, plan, &spool, keys.items[saved.chunk_keys.len..]);
+        const new_state = try ExtractionPublication.retainMarker(a, pending, try documentExtractionStateValueAlloc(a, fingerprint, saved.unit_keys, saved.unit_descriptors, keys.items, plan.receipts.items, saved.navigation_digest, saved.navigation_block_count, true));
         spool.inventory = .{ .key = self.state_key, .previous = self.state, .partial = if (saved.publishing_chunks) .marked else .chunks };
         defer a.free(new_state);
         // No new keys still means a successful evaluation. Publish only the
         // child recipes and keep the caller's navigation generation valid.
-        const added = writer.keys.items.len != saved.chunk_keys.len;
+        const added = keys.items.len != saved.chunk_keys.len;
         var manifest_bytes: usize = 0;
         if (added) {
-            const updated = try manifestWithAddedChunks(a, manifest, saved, writer.keys.items, ranges, unit_ranges, artifact, self.header.generation, next);
+            const updated = try manifestWithAddedChunks(a, manifest, saved, keys.items, ranges, unit_ranges, artifact, self.header.generation, next);
             defer a.free(updated);
             const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(a, doc, artifact);
             defer a.free(summary_key);
@@ -23841,8 +23840,6 @@ fn processDocumentExtractionAsset(
     var chunk_plan = try UnitChunkPlan.capture(runtime, collection_alloc, request.doc_key, artifact_name, selection, null);
     defer chunk_plan.deinit(collection_alloc);
 
-    var unit_seeds = try ExtractionUnitSeeds.load(runtime, collection_alloc, request.doc_key, chunk_plan.entries.items);
-    defer unit_seeds.deinit(collection_alloc);
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
     const resume_pdf = reprocess.only_incomplete and source_is_pdf and same_pdf and !repair_retained and existing_state != null and existing_manifest != null and
@@ -23857,7 +23854,6 @@ fn processDocumentExtractionAsset(
     if (resume_pdf and (previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
         return error.OcrResumeRequiresFullReprocess;
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
-        .chunk_entries = chunk_plan.entries.items,
         .remaining_review = if (reprocess.review_only) published.quality.selected(reprocess.review_mask) else 0,
         .review_mask = reprocess.review_mask,
         .review_only = reprocess.review_only,
@@ -23866,7 +23862,6 @@ fn processDocumentExtractionAsset(
         .resume_recovery = resume_pdf and !reprocess.review_only and try extraction_completion.reusableHeader(collection_alloc, prior, existing_manifest.?, source_fingerprint, request.execution_json),
         .expected_failed_pages = if (resume_pdf) published.failed_ocr else 0,
         .resume_units = if (previous_state.recovered_from_store_scan) &.{} else previous_state.unit_descriptors,
-        .unit_seeds = &unit_seeds,
         .retain_published_units = repair_retained,
         .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) pdf_sha256 else null,
         .runtime = runtime,
@@ -23880,7 +23875,6 @@ fn processDocumentExtractionAsset(
         .artifact_name = artifact_name,
         .desired_unit_keys = &desired_unit_keys,
         .desired_unit_fingerprints = &desired_unit_fingerprints,
-        .desired_chunk_keys = &desired_chunk_keys,
         .unit_text_lengths = &unit_text_lengths,
         .resource_tracker = &resource_tracker,
         .generated_units = &generated_units,
@@ -24019,23 +24013,6 @@ fn processDocumentExtractionAsset(
         return error.InvalidDocumentExtractionState;
     const navigation_block_count = hierarchy_navigation.blockCount(navigation_unit_count);
 
-    const new_state = documentExtractionStateValueAlloc(
-        collection_alloc,
-        source_fingerprint,
-        desired_unit_keys.items,
-        desired_unit_descriptors,
-        desired_chunk_keys.items,
-        chunk_plan.receipts.items,
-        navigation_digest,
-        navigation_block_count,
-        true,
-    ) catch |err| {
-        if (err == error.OutOfMemory and collection_budgeted != null and collection_budgeted.?.denied())
-            return documentExtractionBudgetDenialError(&collection_budgeted.?);
-        return err;
-    };
-    defer collection_alloc.free(new_state);
-
     // Reuse was decided against the manifest above. Identical child
     // metadata alone cannot complete an interrupted or failed generation.
     var writes = std.ArrayListUnmanaged(KVPair).empty;
@@ -24060,6 +24037,122 @@ fn processDocumentExtractionAsset(
             previous_state = try scanRuntimeDocumentExtractionPreviousStateFromStore(runtime, request.doc_key, artifact_name);
         }
     }
+
+    const empty_units: [0]document_extraction_mod.Unit = .{};
+    const ocr_failure_details = try collection_alloc.alloc(
+        document_extraction_mod.OcrFailureDetail,
+        collect_ctx.ocr_failure_summaries.items.len,
+    );
+    defer collection_alloc.free(ocr_failure_details);
+    for (collect_ctx.ocr_failure_summaries.items, 0..) |*summary, index| {
+        ocr_failure_details[index] = summary.borrowed();
+    }
+    const streamed_extraction = document_extraction_mod.Result{
+        .reprocess_sequence = if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
+        .execution_json = request.execution_json,
+        .content_type = collect_ctx.info.content_type,
+        .route_type = collect_ctx.info.route_type,
+        .unsupported_reason = collect_ctx.info.unsupported_reason,
+        .units = @constCast(empty_units[0..]),
+        .pdf_sha256 = if (retained_route != null) published.pdf_sha256 else if (source_is_pdf) pdf_sha256 else null,
+        .quality_counts = collect_ctx.quality_counts,
+        .ocr_attempted_count = collect_ctx.ocr_attempted_count,
+        .ocr_selected_count = collect_ctx.ocr_selected_count,
+        .ocr_retained_embedded_count = collect_ctx.ocr_retained_embedded_count,
+        .ocr_failed_count = collect_ctx.ocr_failed_count,
+        .incomplete_unit_count = collect_ctx.incomplete_unit_count,
+        .retryable_incomplete_unit_count = collect_ctx.retryable_incomplete_unit_count,
+        .ocr_retryable_failed_count = collect_ctx.ocr_retryable_failed_count,
+        .retryable_unit_error = if (collect_ctx.retryable_unit_error) |*code| code.slice() else null,
+        .ocr_failed_page_numbers = collect_ctx.ocr_failed_page_numbers.items,
+        .ocr_failure_details = ocr_failure_details,
+    };
+
+    var unit_seeds = try ExtractionUnitSeeds.load(runtime, collection_alloc, request.doc_key, chunk_plan.entries.items);
+    defer unit_seeds.deinit(collection_alloc);
+    var store_ctx = RuntimeDocumentExtractionMaterializeContext{
+        .chunk_entries = chunk_plan.entries.items,
+        .repair_publication = repair_publication,
+        .prior_units = previous_state.unit_descriptors,
+        .unit_seeds = &unit_seeds,
+        .runtime = runtime,
+        .config = config,
+        .source_url = source_url,
+        .doc_key = request.doc_key,
+        .artifact_name = artifact_name,
+        .info = collect_ctx.info,
+        .desired_unit_keys = desired_unit_keys.items,
+        .desired_unit_descriptors = desired_unit_descriptors,
+        .keys = &desired_chunk_keys,
+        .key_alloc = collection_alloc,
+        .unit_text_lengths = unit_text_lengths.items,
+        .unit_id_offset = internal_keys.documentUnitIdOffset(request.doc_key, "asset", artifact_name),
+        .unit_routes = child_ranges_mod.Cursor.init(previous_child_ranges, "unit", artifact_name),
+        .chunk_routes = child_ranges_mod.Cursor.init(previous_child_ranges, "chunk", "derived_chunks"),
+        .text_indexes = request.consumer_indexes,
+        .window_bytes = runtimeDocumentExtractionWindowBytes(window),
+        .publication_spool = &publication_spool,
+        .resource_tracker = &resource_tracker,
+        .generated_units = if (unit_spool == null) &generated_units else null,
+        .unit_alloc = runtime.alloc,
+    };
+    store_ctx.pdf_inspection_reserved = unit_spool != null;
+    const store_extraction_result = if (unit_spool) |*spool|
+        spool.replay(collect_ctx.info.streamInfo(), store_ctx.sink(), &resource_tracker)
+    else
+        document_extraction_mod.extractDownloadedStreaming(runtime.alloc, downloaded.*, source_url, config, store_ctx.sink());
+    store_extraction_result catch |raw_err| {
+        config.pdf_decode_limits = configured_pdf_decode_limits;
+        config.pdf_render_max_inflight_bytes = configured_pdf_render_inflight_bytes;
+        const err: anyerror = if (raw_err == error.OutOfMemory and pdf_inspection_reservation.limit_exceeded)
+            error.DocumentExtractionWorkingSetTooLarge
+        else if (raw_err == error.OutOfMemory and collection_budgeted != null and collection_budgeted.?.denied())
+            documentExtractionBudgetDenialError(&collection_budgeted.?)
+        else
+            raw_err;
+        if (repair_retained or try scope.shouldYield(runtime, err)) return err;
+        if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
+        try writeDocumentExtractionFailureManifest(
+            &reuse,
+            &source_guard,
+            source_url,
+            source_fingerprint,
+            collect_ctx.info.content_type,
+            @errorName(err),
+            "document extraction materialization failed",
+            document_extraction_mod.failureStage(err, "document_materialization"),
+            previous_child_ranges,
+            if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
+        );
+        recordIsolatedRequestErrorFor(runtime, window, request, err, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
+        return false;
+    };
+    config.pdf_decode_limits = configured_pdf_decode_limits;
+    config.pdf_render_max_inflight_bytes = configured_pdf_render_inflight_bytes;
+    // No final artifact or search mutation has occurred above. Freeze the
+    // complete attempt-private publication plan only after every unit and
+    // chunk has materialized successfully.
+    try publication_spool.seal();
+    // Release the last unit and pending rows before charging the inventory
+    // and retirement keys, including for a single oversized final page.
+    try store_ctx.accountWorkingSet(0);
+
+    const new_state = documentExtractionStateValueAlloc(
+        collection_alloc,
+        source_fingerprint,
+        desired_unit_keys.items,
+        desired_unit_descriptors,
+        desired_chunk_keys.items,
+        chunk_plan.receipts.items,
+        navigation_digest,
+        navigation_block_count,
+        true,
+    ) catch |err| {
+        if (err == error.OutOfMemory and collection_budgeted != null and collection_budgeted.?.denied())
+            return documentExtractionBudgetDenialError(&collection_budgeted.?);
+        return err;
+    };
+    defer collection_alloc.free(new_state);
 
     const Retire = struct {
         tracker: *RuntimeDocumentExtractionResourceTracker,
@@ -24100,99 +24193,6 @@ fn processDocumentExtractionAsset(
             &deletes,
         );
     }
-
-    const empty_units: [0]document_extraction_mod.Unit = .{};
-    const ocr_failure_details = try collection_alloc.alloc(
-        document_extraction_mod.OcrFailureDetail,
-        collect_ctx.ocr_failure_summaries.items.len,
-    );
-    defer collection_alloc.free(ocr_failure_details);
-    for (collect_ctx.ocr_failure_summaries.items, 0..) |*summary, index| {
-        ocr_failure_details[index] = summary.borrowed();
-    }
-    const streamed_extraction = document_extraction_mod.Result{
-        .reprocess_sequence = if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-        .execution_json = request.execution_json,
-        .content_type = collect_ctx.info.content_type,
-        .route_type = collect_ctx.info.route_type,
-        .unsupported_reason = collect_ctx.info.unsupported_reason,
-        .units = @constCast(empty_units[0..]),
-        .pdf_sha256 = if (retained_route != null) published.pdf_sha256 else if (source_is_pdf) pdf_sha256 else null,
-        .quality_counts = collect_ctx.quality_counts,
-        .ocr_attempted_count = collect_ctx.ocr_attempted_count,
-        .ocr_selected_count = collect_ctx.ocr_selected_count,
-        .ocr_retained_embedded_count = collect_ctx.ocr_retained_embedded_count,
-        .ocr_failed_count = collect_ctx.ocr_failed_count,
-        .incomplete_unit_count = collect_ctx.incomplete_unit_count,
-        .retryable_incomplete_unit_count = collect_ctx.retryable_incomplete_unit_count,
-        .ocr_retryable_failed_count = collect_ctx.ocr_retryable_failed_count,
-        .retryable_unit_error = if (collect_ctx.retryable_unit_error) |*code| code.slice() else null,
-        .ocr_failed_page_numbers = collect_ctx.ocr_failed_page_numbers.items,
-        .ocr_failure_details = ocr_failure_details,
-    };
-
-    const max_window_items = window.itemLimit();
-    var store_ctx = RuntimeDocumentExtractionMaterializeContext{
-        .chunk_entries = chunk_plan.entries.items,
-        .repair_publication = repair_publication,
-        .prior_units = previous_state.unit_descriptors,
-        .unit_seeds = &unit_seeds,
-        .runtime = runtime,
-        .config = config,
-        .source_url = source_url,
-        .doc_key = request.doc_key,
-        .artifact_name = artifact_name,
-        .info = collect_ctx.info,
-        .desired_unit_keys = desired_unit_keys.items,
-        .desired_unit_descriptors = desired_unit_descriptors,
-        .desired_chunk_keys = desired_chunk_keys.items,
-        .unit_text_lengths = unit_text_lengths.items,
-        .previous_child_ranges = previous_child_ranges,
-        .text_indexes = request.consumer_indexes,
-        .writes = &writes,
-        .deletes = &deletes,
-        .window = window,
-        .max_window_items = max_window_items,
-        .publication_spool = &publication_spool,
-        .resource_tracker = &resource_tracker,
-        .generated_units = if (unit_spool == null) &generated_units else null,
-        .unit_alloc = runtime.alloc,
-    };
-    store_ctx.pdf_inspection_reserved = unit_spool != null;
-    const store_extraction_result = if (unit_spool) |*spool|
-        spool.replay(collect_ctx.info.streamInfo(), store_ctx.sink(), &resource_tracker)
-    else
-        document_extraction_mod.extractDownloadedStreaming(runtime.alloc, downloaded.*, source_url, config, store_ctx.sink());
-    store_extraction_result catch |raw_err| {
-        config.pdf_decode_limits = configured_pdf_decode_limits;
-        config.pdf_render_max_inflight_bytes = configured_pdf_render_inflight_bytes;
-        const err: anyerror = if (raw_err == error.OutOfMemory and pdf_inspection_reservation.limit_exceeded)
-            error.DocumentExtractionWorkingSetTooLarge
-        else
-            raw_err;
-        if (repair_retained or try scope.shouldYield(runtime, err)) return err;
-        if (protect_ocr or err == error.OcrResumeRequiresFullReprocess) return err;
-        try writeDocumentExtractionFailureManifest(
-            &reuse,
-            &source_guard,
-            source_url,
-            source_fingerprint,
-            collect_ctx.info.content_type,
-            @errorName(err),
-            "document extraction materialization failed",
-            document_extraction_mod.failureStage(err, "document_materialization"),
-            previous_child_ranges,
-            if (reprocess.sequence != 0) reprocess.sequence else published.reprocess_sequence,
-        );
-        recordIsolatedRequestErrorFor(runtime, window, request, err, scope.attemptNumber(runtime)) catch |save_err| return FailureScope.assetPublicationFailure(scope, save_err);
-        return false;
-    };
-    config.pdf_decode_limits = configured_pdf_decode_limits;
-    config.pdf_render_max_inflight_bytes = configured_pdf_render_inflight_bytes;
-    // No final artifact or search mutation has occurred above. Freeze the
-    // complete attempt-private publication plan only after every unit and
-    // chunk has materialized successfully.
-    try publication_spool.seal();
 
     const manifest = try documentExtractionManifestPayloadAlloc(
         runtime.alloc,
@@ -24242,6 +24242,7 @@ fn processDocumentExtractionAsset(
     };
     clearRuntimeKVBatch(runtime, &writes, &deletes);
     try publication_spool.seal();
+    try resource_tracker.updateWorkingSetWithPrivateBytes(0, 0, &writes, &deletes, window, publication_spool.pendingWorkingSetBytes());
 
     // Each replay window atomically promotes its staged artifacts and appends
     // matching derived/outbox records. Private record reads are closed before
@@ -24250,7 +24251,7 @@ fn processDocumentExtractionAsset(
     const publication_result: anyerror!void = blk: {
         if (chunk_plan.generation != runtime.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
         extraction_lease_guard.check() catch |err| break :blk err;
-        publication_spool.replay(runtime, window, max_window_items, &resource_tracker, source_guard) catch |err|
+        publication_spool.replay(runtime, window, window.itemLimit(), &resource_tracker, source_guard) catch |err|
             break :blk scope.publicationFailure(err);
         break :blk scope.publish(runtime, window, false);
     };
@@ -31564,35 +31565,6 @@ fn runtimeDocumentGeneratedTextPartsJsonAlloc(
     }, .{});
 }
 
-fn collectRuntimeDocumentExtractionDesiredKeysForUnit(
-    runtime: *EnrichmentRuntime,
-    entries: []const UnitChunkConfig,
-    unit_seeds: *const ExtractionUnitSeeds,
-    alloc: Allocator,
-    doc_key: []const u8,
-    artifact_name: []const u8,
-    unit: document_extraction_mod.Unit,
-    desired_unit_keys: *std.ArrayListUnmanaged([]const u8),
-    desired_unit_fingerprints: *std.ArrayListUnmanaged([]const u8),
-    desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
-) !void {
-    try desired_unit_keys.ensureUnusedCapacity(alloc, 1);
-    desired_unit_keys.appendAssumeCapacity(try internal_keys.documentUnitArtifactKeyAlloc(alloc, doc_key, artifact_name, unit.unit_id));
-    try desired_unit_fingerprints.ensureUnusedCapacity(alloc, 1);
-    desired_unit_fingerprints.appendAssumeCapacity(try documentExtractionUnitFingerprintAlloc(alloc, unit));
-    for (entries) |entry| {
-        const chunks = (try unit_seeds.chunksForAlloc(alloc, entry, unit)) orelse if (entry.chunker_json.len > 0)
-            try chunkTextWithProviderForEnrichment(runtime, alloc, unit.text, entry.chunker_json, runtime.config.chunk_provider)
-        else
-            try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
-        defer chunker_mod.freeChunks(alloc, chunks);
-        for (chunks) |chunk| {
-            try desired_chunk_keys.ensureUnusedCapacity(alloc, 1);
-            desired_chunk_keys.appendAssumeCapacity(try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id)));
-        }
-    }
-}
-
 const RuntimeDocumentExtractionStreamInfo = struct {
     content_type: []u8 = &.{},
     route_type: []u8 = &.{},
@@ -31803,7 +31775,6 @@ test "OCR resume retains successful blank and embedded pages but rejects inconsi
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {
-    chunk_entries: []const UnitChunkConfig = &.{},
     overlays: std.AutoHashMapUnmanaged(u32, *const @import("../artifact_seeds.zig").ExtractionUnit) = .empty,
     quality_counts: document_extraction_mod.QualityCounts = .{},
     recovery_ready: ?bool = null,
@@ -31821,7 +31792,6 @@ const RuntimeDocumentExtractionCollectContext = struct {
     retain_published_units: bool = false,
     fresh_pdf_sha256: ?[64]u8 = null,
     runtime: *EnrichmentRuntime,
-    unit_seeds: *const ExtractionUnitSeeds,
     /// Owns every retained collection allocation and charges its actual
     /// allocator capacity directly to the document-extraction resource slice.
     alloc: Allocator,
@@ -31837,7 +31807,6 @@ const RuntimeDocumentExtractionCollectContext = struct {
     info: RuntimeDocumentExtractionStreamInfo = .{},
     desired_unit_keys: *std.ArrayListUnmanaged([]const u8),
     desired_unit_fingerprints: *std.ArrayListUnmanaged([]const u8),
-    desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
     unit_text_lengths: *std.ArrayListUnmanaged(usize),
     resource_tracker: *RuntimeDocumentExtractionResourceTracker,
     generated_units: *RuntimeGeneratedUnitCache,
@@ -32393,7 +32362,12 @@ const RuntimeDocumentExtractionCollectContext = struct {
         // Retained collection state is already charged by `self.alloc`; this
         // tracker covers only the borrowed current unit and local download.
         try self.resource_tracker.setBytes(addUsizeSaturating(self.resource_tracker.locallyAccountedDownloadedBytes(), current_unit_bytes));
-        try collectRuntimeDocumentExtractionDesiredKeysForUnit(self.runtime, self.chunk_entries, self.unit_seeds, self.alloc, self.doc_key, self.artifact_name, unit, self.desired_unit_keys, self.desired_unit_fingerprints, self.desired_chunk_keys);
+        // Range layout needs the complete unit list, but chunk ordinals
+        // come from the single materialization pass over the final units.
+        try self.desired_unit_keys.ensureUnusedCapacity(self.alloc, 1);
+        self.desired_unit_keys.appendAssumeCapacity(try internal_keys.documentUnitArtifactKeyAlloc(self.alloc, self.doc_key, self.artifact_name, unit.unit_id));
+        try self.desired_unit_fingerprints.ensureUnusedCapacity(self.alloc, 1);
+        self.desired_unit_fingerprints.appendAssumeCapacity(try documentExtractionUnitFingerprintAlloc(self.alloc, unit));
         try self.unit_text_lengths.append(self.alloc, unit.text.len);
         if (self.unit_spool) |spool| try spool.append(unit);
     }
@@ -34231,14 +34205,15 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
     info: RuntimeDocumentExtractionStreamInfo,
     desired_unit_keys: []const []const u8,
     desired_unit_descriptors: []const DocumentExtractionUnitDescriptor,
-    desired_chunk_keys: []const []const u8,
+    keys: *std.ArrayListUnmanaged([]const u8),
+    key_alloc: Allocator,
     unit_text_lengths: []const usize,
-    previous_child_ranges: []const types.DocumentArtifactChildRange,
+    unit_id_offset: usize,
+    unit_routes: child_ranges_mod.Cursor,
+    chunk_routes: child_ranges_mod.Cursor,
     text_indexes: []const []const u8,
-    writes: *std.ArrayListUnmanaged(KVPair),
-    deletes: *std.ArrayListUnmanaged([]const u8),
-    window: *GeneratedReplayWindow,
-    max_window_items: usize,
+    // Nothing is promoted until the whole private spool is sealed.
+    window_bytes: usize,
     publication_spool: *RuntimeDocumentPublicationSpool,
     resource_tracker: *RuntimeDocumentExtractionResourceTracker,
     generated_units: ?*const RuntimeGeneratedUnitCache,
@@ -34249,7 +34224,6 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
     chunk_range_base_index: usize = 0,
     unit_range_index: usize = 0,
     unit_range_end: usize = 0,
-    next_chunk_key_index: usize = 0,
     resolved_char_cursor: usize = 0,
 
     fn sink(self: *@This()) document_extraction_mod.UnitSink {
@@ -34263,7 +34237,6 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
                 self.unit_text_lengths,
                 0,
             );
-        self.next_chunk_key_index = 0;
         return .{
             .ptr = self,
             .on_begin = onBegin,
@@ -34274,20 +34247,9 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
 
     fn onBegin(_: *anyopaque, _: document_extraction_mod.StreamInfo) anyerror!void {}
 
-    fn accountWorkingSet(self: *@This(), unit_bytes: usize, generated_cache_bytes: usize) !void {
-        try self.resource_tracker.updateWorkingSetWithPrivateBytes(
-            unit_bytes,
-            generated_cache_bytes,
-            self.writes,
-            self.deletes,
-            self.window,
-            self.publication_spool.pendingWorkingSetBytes(),
-        );
-    }
-
-    fn accountAndFlushReplay(self: *@This(), unit_bytes: usize, generated_cache_bytes: usize) !void {
-        try self.accountWorkingSet(unit_bytes, generated_cache_bytes);
-        _ = self.max_window_items;
+    fn accountWorkingSet(self: *@This(), unit_bytes: usize) !void {
+        const base = self.resource_tracker.locallyAccountedDownloadedBytes() +| self.window_bytes;
+        try self.resource_tracker.setBytes(base +| unit_bytes +| self.publication_spool.pendingWorkingSetBytes());
     }
 
     fn onUnit(ptr: *anyopaque, unit: *document_extraction_mod.Unit) anyerror!void {
@@ -34318,19 +34280,18 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
             return error.DocumentExtractionOffsetOverflow;
         unit.char_end = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
         const unit_working_bytes: usize = if (self.pdf_inspection_reserved) 0 else runtimeDocumentExtractionUnitOwnedBytes(unit.*);
-        // The generated cache is retained on the collection budget allocator,
-        // so its live capacity is already present in the resource manager.
-        const generated_cache_bytes: usize = 0;
-        try self.accountWorkingSet(unit_working_bytes, generated_cache_bytes);
+        // The generated cache is already charged by the collection allocator.
+        try self.accountWorkingSet(unit_working_bytes);
 
         if (self.unit_index >= self.desired_unit_keys.len or
             self.unit_index >= self.unit_text_lengths.len or
             self.unit_index >= self.unit_range_end)
             return error.DocumentExtractionMaterializationOrderMismatch;
         const unit_key = self.desired_unit_keys[self.unit_index];
-        const unit_range_id = try documentExtractionRangeIdAlloc(working_alloc, self.unit_range_index);
-        defer working_alloc.free(unit_range_id);
-        const unit_route = documentExtractionRangeRoute(self.previous_child_ranges, unit_range_id, "unit", self.artifact_name);
+        if (unit.text.len != self.unit_text_lengths[self.unit_index] or
+            !internal_keys.componentEquals(unit_key, self.unit_id_offset, unit.unit_id))
+            return error.DocumentExtractionMaterializationOrderMismatch;
+        const unit_route = self.unit_routes.route(self.unit_range_index);
         const transition: ?@import("document_unit_payload.zig").RepairTransition = if (self.repair_publication) |publication| blk: {
             if (self.unit_index >= self.prior_units.len) return error.InvalidDocumentExtractionState;
             const prior = self.prior_units[self.unit_index];
@@ -34356,8 +34317,7 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
             self.text_indexes,
             true,
         );
-        try self.accountWorkingSet(unit_working_bytes, generated_cache_bytes);
-        try self.accountAndFlushReplay(unit_working_bytes, generated_cache_bytes);
+        try self.accountWorkingSet(unit_working_bytes);
 
         try appendRuntimeDocumentUnitChunkWrites(
             self,
@@ -34366,7 +34326,6 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
             self.desired_unit_descriptors[self.unit_index].fingerprint,
             unit.*,
             unit_working_bytes,
-            generated_cache_bytes,
         );
         self.unit_index += 1;
         if (self.unit_index == self.unit_range_end and self.unit_index < self.unit_text_lengths.len) {
@@ -34377,27 +34336,11 @@ const RuntimeDocumentExtractionMaterializeContext = struct {
                 self.unit_index,
             );
         }
-        try self.accountWorkingSet(unit_working_bytes, generated_cache_bytes);
-
-        try self.accountAndFlushReplay(unit_working_bytes, generated_cache_bytes);
-        try self.accountWorkingSet(unit_working_bytes, generated_cache_bytes);
-    }
-
-    fn recordChunkKey(self: *@This(), _: Allocator, key: []const u8) !void {
-        const i = self.next_chunk_key_index;
-        if (i >= self.desired_chunk_keys.len or !std.mem.eql(u8, self.desired_chunk_keys[i], key))
-            return error.DocumentExtractionMaterializationOrderMismatch;
-    }
-
-    fn accountChunk(self: *@This(), unit_bytes: usize, generated_cache_bytes: usize) !void {
-        try self.accountAndFlushReplay(unit_bytes, generated_cache_bytes);
-        try self.accountWorkingSet(unit_bytes, generated_cache_bytes);
     }
 
     fn onEnd(ptr: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (self.unit_index != self.desired_unit_keys.len or
-            self.next_chunk_key_index != self.desired_chunk_keys.len)
+        if (self.unit_index != self.desired_unit_keys.len)
             return error.DocumentExtractionMaterializationOrderMismatch;
     }
 };
@@ -34519,27 +34462,22 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
     try enqueueProducerEffects(runtime, &input.token, effects, null);
 }
 
-/// Appending a producer to retained units discovers keys while staging.
-/// Fresh extractions validate the same writes against their collection pass.
+/// Retained and fresh units use the same publication pass. The saved key
+/// prefix is borrowed, so new producers continue at the next ordinal.
 const RetainedChunkWriter = struct {
     runtime: *EnrichmentRuntime,
     doc_key: []const u8,
     artifact_name: []const u8,
     chunk_entries: []const UnitChunkConfig,
     unit_seeds: *const ExtractionUnitSeeds,
-    previous_child_ranges: []const types.DocumentArtifactChildRange,
+    chunk_routes: child_ranges_mod.Cursor,
     chunk_range_base_index: usize,
-    next_chunk_key_index: usize,
     publication_spool: *RuntimeDocumentPublicationSpool,
-    keys: std.ArrayListUnmanaged([]const u8),
-
-    fn recordChunkKey(self: *@This(), a: Allocator, key: []const u8) !void {
-        try self.keys.ensureUnusedCapacity(a, 1);
-        self.keys.appendAssumeCapacity(try a.dupe(u8, key));
-    }
+    keys: *std.ArrayListUnmanaged([]const u8),
+    key_alloc: Allocator,
 
     // The budgeted allocator owns both the unit and its private spool.
-    fn accountChunk(_: *@This(), _: usize, _: usize) !void {}
+    fn accountWorkingSet(_: *@This(), _: usize) !void {}
 };
 
 fn appendRuntimeDocumentUnitChunkWrites(
@@ -34549,7 +34487,6 @@ fn appendRuntimeDocumentUnitChunkWrites(
     unit_fingerprint: []const u8,
     unit: document_extraction_mod.Unit,
     unit_working_bytes: usize,
-    generated_cache_bytes: usize,
 ) !void {
     for (context.chunk_entries) |entry| {
         const seeded_unit_chunks = try context.unit_seeds.chunksForAlloc(working_alloc, entry, unit);
@@ -34567,14 +34504,13 @@ fn appendRuntimeDocumentUnitChunkWrites(
         defer arena_state.deinit();
         const scratch = arena_state.allocator();
 
+        try context.keys.ensureUnusedCapacity(context.key_alloc, chunks.len);
         for (chunks) |chunk| {
             if (!chunk.isText()) continue;
-            const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(working_alloc, context.doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id));
-            defer working_alloc.free(chunk_key);
-            const chunk_key_index = context.next_chunk_key_index;
-            try context.recordChunkKey(working_alloc, chunk_key);
-            const chunk_range_id = try documentExtractionRangeIdAlloc(scratch, context.chunk_range_base_index + (chunk_key_index / document_extraction_range_target_children));
-            const chunk_route = documentExtractionRangeRoute(context.previous_child_ranges, chunk_range_id, "chunk", "derived_chunks");
+            const chunk_key_index = context.keys.items.len;
+            const chunk_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(context.key_alloc, context.doc_key, entry.name, unit.unit_id, chunk.chunk_id);
+            context.keys.appendAssumeCapacity(chunk_key);
+            const chunk_route = context.chunk_routes.route(context.chunk_range_base_index + chunk_key_index / document_extraction_range_target_children);
             const payload = try buildDocumentUnitChunkPayloadAlloc(scratch, context.doc_key, unit_key, unit_fingerprint, entry.name, context.artifact_name, entry.source_field, unit, chunk, true, chunk_route);
             try context.publication_spool.stageUpsert(
                 chunk_key,
@@ -34582,89 +34518,14 @@ fn appendRuntimeDocumentUnitChunkWrites(
                 text_indexes,
                 true,
             );
-            context.next_chunk_key_index += 1;
-
-            try context.accountChunk(unit_working_bytes, generated_cache_bytes);
+            try context.accountWorkingSet(unit_working_bytes);
 
             _ = arena_state.reset(.retain_capacity);
         }
     }
 }
 
-fn buildDocumentUnitChunkPayloadAlloc(
-    alloc: Allocator,
-    doc_key: []const u8,
-    unit_key: []const u8,
-    unit_fingerprint: []const u8,
-    artifact_name: []const u8,
-    source_artifact_name: []const u8,
-    source_field: []const u8,
-    unit: document_extraction_mod.Unit,
-    chunk: chunker_mod.Chunk,
-    include_payload: bool,
-    route: DocumentExtractionRangeRoute,
-) ![]u8 {
-    const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
-    var obj = std.json.ObjectMap.empty;
-    try obj.put(alloc, try alloc.dupe(u8, "_parent_doc_key"), .{ .string = try alloc.dupe(u8, doc_key) });
-    try obj.put(alloc, try alloc.dupe(u8, "_parent_unit_key"), .{ .string = try alloc.dupe(u8, unit_key) });
-    try obj.put(alloc, try alloc.dupe(u8, hierarchy_navigation.unit_fingerprint_field), .{ .string = try alloc.dupe(u8, unit_fingerprint) });
-    try obj.put(alloc, try alloc.dupe(u8, "_parent_unit_id"), .{ .string = try alloc.dupe(u8, unit.unit_id) });
-    try obj.put(alloc, try alloc.dupe(u8, "_artifact_name"), .{ .string = try alloc.dupe(u8, artifact_name) });
-    try obj.put(alloc, try alloc.dupe(u8, "_source_artifact_name"), .{ .string = try alloc.dupe(u8, source_artifact_name) });
-    try obj.put(alloc, try alloc.dupe(u8, "_source_field"), .{ .string = try alloc.dupe(u8, source_field) });
-    try obj.put(alloc, try alloc.dupe(u8, "_artifact_range_id"), .{ .string = try alloc.dupe(u8, route.range_id) });
-    try obj.put(alloc, try alloc.dupe(u8, "_artifact_range_kind"), .{ .string = try alloc.dupe(u8, "chunk") });
-    try obj.put(alloc, try alloc.dupe(u8, "_artifact_route_status"), .{ .string = try alloc.dupe(u8, route.route_status) });
-    try obj.put(alloc, try alloc.dupe(u8, "_artifact_owner_group_id"), .{ .integer = owner_group_id });
-    try chunk_artifact_mod.appendArtifactFieldsWithProvenance(alloc, &obj, source_field, chunk, include_payload, .{
-        .scope = .unit,
-        .parent_doc_key = doc_key,
-        .parent_unit_key = unit_key,
-        .parent_unit_id = unit.unit_id,
-        .source_artifact_name = source_artifact_name,
-        .document_char_base = unit.char_start,
-        .page_number = unit.page_number,
-        .page_label = unit.page_label,
-        .page_bbox = unit.page_bbox,
-        .page_rotation = unit.page_rotation,
-        .extraction_method = unit.method,
-        .extraction_status = unit.extraction_status,
-        .confidence = documentUnitConfidence(unit),
-        .native_text_quality = if (unit.native_text_quality) |quality| .{
-            .too_short = quality.too_short,
-            .garbled = quality.garbled,
-            .font_corrupted = quality.font_corrupted,
-            .replacement_corrupted = quality.replacement_corrupted,
-            .single_char_word_ratio = quality.single_char_word_ratio,
-            .corrupted_line_ratio = quality.corrupted_line_ratio,
-            .replacement_char_ratio = quality.replacement_char_ratio,
-            .trimmed_len = quality.trimmed_len,
-            .non_whitespace_chars = quality.non_whitespace_chars,
-        } else null,
-        .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
-        .ocr_used = unit.ocr_used,
-        .ocr_attempted = unit.ocr_attempted,
-        .ocr_render_dpi = unit.ocr_render_dpi,
-        .ocr_render_policy = chunk_artifact_mod.RenderPolicyProvenance.from(unit.ocr_render_policy),
-        .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
-        .ocr_rendered_width = unit.ocr_rendered_width,
-        .ocr_rendered_height = unit.ocr_rendered_height,
-        .ocr_rendered_bytes = unit.ocr_rendered_bytes,
-        .ocr_failure_stage = unit.ocr_failure_stage,
-        .ocr_failure_retryable = unit.ocr_failure_retryable,
-        .ocr_trigger_reasons = unit.ocr_trigger_reasons,
-        .ocr_embedded_quality = unit.ocr_embedded_quality,
-        .ocr_output_quality = unit.ocr_output_quality,
-        .ocr_confidence = unit.ocr_confidence,
-        .ocr_bbox = unit.ocr_bbox,
-        .transcript_used = unit.transcript_used,
-        .transcript_confidence = unit.transcript_confidence,
-        .extraction_warning = unit.extraction_warning,
-    });
-    try chunk_artifact_mod.appendTranscriptSpans(alloc, &obj, unit.transcript_spans, chunk);
-    return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
-}
+const buildDocumentUnitChunkPayloadAlloc = @import("document_unit_payload.zig").encodeChunkAlloc;
 
 test "document unit chunk publication preserves observed glyph mappings" {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -43765,7 +43626,6 @@ fn hexBytesAlloc(alloc: Allocator, bytes: []const u8) ![]u8 {
 
 const DocumentExtractionUnitDescriptor = @import("../execution_resources.zig").DocumentExtractionUnitDescriptor;
 const extraction_merge = @import("../document_extraction_merge.zig");
-const DocumentExtractionRangeRoute = @import("document_unit_payload.zig").Route;
 const RuntimeDocumentExtractionPreviousState = @import("../execution_resources.zig").DocumentExtractionPreviousState;
 const loadRuntimeDocumentExtractionPreviousStateFromJson = RuntimeDocumentExtractionPreviousState.decode;
 const freeDocumentExtractionUnitDescriptors = @import("../execution_resources.zig").freeDocumentExtractionUnitDescriptors;
@@ -44169,10 +44029,6 @@ fn documentExtractionUnitKeyStillPresent(
 
 const documentUnitPayloadAlloc = @import("document_unit_payload.zig").encodeAlloc;
 
-fn documentUnitConfidence(unit: document_extraction_mod.Unit) ?f64 {
-    return unit.ocr_confidence orelse unit.transcript_confidence;
-}
-
 const document_extraction_range_target_children = 256;
 const document_extraction_range_target_text_bytes = 1024 * 1024;
 
@@ -44210,10 +44066,6 @@ fn documentExtractionUnitRangeCountFromTextLengths(unit_text_lengths: []const us
         start = documentExtractionRangeEndFromTextLengths(unit_text_lengths.len, unit_text_lengths, start);
     }
     return count;
-}
-
-fn documentExtractionRangeIdAlloc(alloc: Allocator, range_index: usize) ![]u8 {
-    return try std.fmt.allocPrint(alloc, "range:{d:0>6}", .{range_index});
 }
 
 pub fn documentExtractionEmptyCoverageIsTerminalFailure(alloc: Allocator, manifest_json: []const u8) !bool {
@@ -44449,6 +44301,7 @@ fn appendDocumentExtractionKeyRanges(
     unit_text_lengths: []const usize,
     previous_child_ranges: []const types.DocumentArtifactChildRange,
 ) !void {
+    var ranges = child_ranges_mod.Cursor.init(previous_child_ranges, range_kind, artifact_name);
     var start: usize = 0;
     while (start < keys.len) {
         const end = documentExtractionRangeEndWithTextLengths(keys.len, units, unit_text_lengths, start);
@@ -44459,9 +44312,9 @@ fn appendDocumentExtractionKeyRanges(
         }
         var first = true;
         try out.append(alloc, '{');
-        const range_id = try std.fmt.allocPrint(alloc, "range:{d:0>6}", .{range_index.*});
-        defer alloc.free(range_id);
-        const previous_range = findDocumentArtifactChildRange(previous_child_ranges, range_id, range_kind, artifact_name);
+        const entry = ranges.at(range_index.*);
+        const range_id = entry.id;
+        const previous_range = entry.previous;
         try appendJsonFieldString(alloc, out, &first, "range_id", range_id);
         try appendJsonFieldString(alloc, out, &first, "range_kind", range_kind);
         try appendJsonFieldString(alloc, out, &first, "artifact_name", artifact_name);
@@ -44541,37 +44394,6 @@ fn documentExtractionRangeEndFromTextLengths(
         end += 1;
     }
     return end;
-}
-
-fn findDocumentArtifactChildRange(
-    ranges: []const types.DocumentArtifactChildRange,
-    range_id: []const u8,
-    range_kind: []const u8,
-    artifact_name: []const u8,
-) ?*const types.DocumentArtifactChildRange {
-    for (ranges) |*range| {
-        if (std.mem.eql(u8, range.range_id, range_id) and
-            std.mem.eql(u8, range.range_kind, range_kind) and
-            std.mem.eql(u8, range.artifact_name, artifact_name))
-        {
-            return range;
-        }
-    }
-    return null;
-}
-
-fn documentExtractionRangeRoute(
-    ranges: []const types.DocumentArtifactChildRange,
-    range_id: []const u8,
-    range_kind: []const u8,
-    artifact_name: []const u8,
-) DocumentExtractionRangeRoute {
-    const range = findDocumentArtifactChildRange(ranges, range_id, range_kind, artifact_name) orelse return .{ .range_id = range_id };
-    return .{
-        .range_id = range_id,
-        .route_status = range.route_status orelse "local_committed",
-        .owner_group_id = range.owner_group_id orelse 0,
-    };
 }
 
 const DocumentExtractionLastError = struct {
@@ -46911,6 +46733,179 @@ test "producer readiness local receipt migration refuses an inconsistent publica
         defer parsed.deinit();
         try std.testing.expectEqual(generation + 1, parsed.value.generation);
         try std.testing.expect(extraction_completion.receiptCounts(&parsed.value, "doc", "units", saved.value.fingerprint.?) != null);
+    }
+}
+
+test "producer readiness local receipt migration invokes each unit chunk provider once on first publication" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "filtered", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"model\":\"fixed\",\"store_chunks\":true}" });
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    try db.core.store.put(primary, ExtractionReplayTest.source);
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn empty(raw: *anyopaque, alloc: Allocator, _: []const u8, _: @import("inference_chunker").Input, _: chunking_types_mod.Config, _: inference_request_context.RequestContext) ![]@import("inference_chunker").Chunk {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls > 1) return error.BadUnitInput;
+            return alloc.alloc(@import("inference_chunker").Chunk, 0);
+        }
+    };
+    var probe = Probe{};
+    const runtime = db.enrichment_runtime.?;
+    const previous = runtime.config.chunk_provider;
+    runtime.config.chunk_provider = .{ .ptr = &probe, .boundary_dispatch = @import("../../../chunking/provider.zig").CallbackBoundary.local_dispatch, .chunk_input_with_context_callback = @ptrCast(&Probe.empty) };
+    defer runtime.config.chunk_provider = previous;
+    var group = enrichment_worker.PendingDocumentGroup{ .doc_key = "doc", .sequence = db.core.nextDerivedSequence(), .producers = .empty };
+    defer group.producers.?.deinit(a);
+    try group.producers.?.put(a, "units", .{ .one = "pages" });
+    try group.producers.?.put(a, "filtered", .{ .one = "pages" });
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc, .receipt_group = &group };
+    defer window.deinit();
+    try ExtractionReplayTest.process(&db, &window);
+    try flushGeneratedReplayWindow(runtime, &window);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    const state = try assetStateKeyAlloc(a, "doc", "units");
+    defer a.free(state);
+    const value = try db.core.store.get(a, state);
+    defer a.free(value);
+    const saved = try ChunkReceipt.read(a, value);
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(usize, 1), saved.value.chunk_producers.len);
+    try std.testing.expectEqualStrings("filtered", saved.value.chunk_producers[0].name);
+    try ExtractionReplayTest.process(&db, &window);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+}
+
+test "producer readiness local receipt migration releases chunks when the output list cannot grow" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            // Production normally uses a different chunker than unit tests.
+            const production = @import("chunker.zig");
+            const chunks = try production.chunkText(a, "abcdefghij klmnopqrst uvwxyz 0123456789 ABCDEFGHIJ KLMNOPQRST UVWXYZ", 4, 1);
+            defer production.freeChunks(a, chunks);
+            try std.testing.expect(chunks.len > 16);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "producer readiness local receipt migration refreshes unit provenance across equivalent sources" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = ExtractionReplayTest.source }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const key = try assetStateKeyAlloc(a, "doc", "units");
+    defer a.free(key);
+    const state = try db.core.store.get(a, key);
+    defer a.free(state);
+    var saved = try RuntimeDocumentExtractionPreviousState.decode(a, state);
+    defer saved.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), saved.unit_keys.len);
+    const updated = "{\"url\":\"data:text/plain,%73ilver%20submarine\",\"version\":\"2\",\"mime\":\"text/plain\"}";
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = updated }}, .sync_level = .full_index });
+    const value = try db.core.store.get(a, saved.unit_keys[0]);
+    defer a.free(value);
+    try std.testing.expect(std.mem.indexOf(u8, value, "silver submarine") != null);
+    try std.testing.expect(std.mem.indexOf(u8, value, "data:text/plain,%73ilver%20submarine") != null);
+}
+
+test "producer readiness local receipt migration keeps chunk ordinals across producers and repair" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "pieces", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 8 });
+    try db.addEnrichment(.{ .name = "pairs", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 16 });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"pieces\"},{\"artifact\":\"pairs\"}]}" });
+    const key = try assetStateKeyAlloc(a, "doc", "units");
+    defer a.free(key);
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const body: [172 * 8]u8 = @splat('s');
+    const url = "data:text/plain," ++ body;
+    for (1..5) |version| {
+        const doc = try std.json.Stringify.valueAlloc(a, .{ .url = @as([]const u8, url), .version = @as([]const u8, &[_]u8{@intCast('0' + version)}), .mime = "text/plain" }, .{});
+        defer a.free(doc);
+        if (version == 4) {
+            try db.core.store.put(primary, doc);
+            const runtime = db.enrichment_runtime.?;
+            var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+            defer window.deinit();
+            try ExtractionReplayTest.process(&db, &window);
+            try flushGeneratedReplayWindow(runtime, &window);
+        } else {
+            try db.batch(.{ .writes = &.{.{ .key = "doc", .value = doc }}, .sync_level = .full_index });
+        }
+        const state = try db.core.store.get(a, key);
+        defer a.free(state);
+        var saved = try RuntimeDocumentExtractionPreviousState.decode(a, state);
+        defer saved.deinit(a);
+        try std.testing.expectEqual(@as(usize, 258), saved.chunk_keys.len);
+        for ([_]usize{ 0, 85, 86, 171, 172, 255, 256, 257 }) |i| {
+            const row = try db.core.store.get(a, saved.chunk_keys[i]);
+            defer a.free(row);
+            const route = if (i < 256) "range:000001" else "range:000002";
+            try std.testing.expect(std.mem.indexOf(u8, row, route) != null);
+        }
+        if (version == 2) try db.core.store.delete(saved.chunk_keys[256]);
+    }
+}
+
+test "producer readiness local receipt migration preserves binary unit and chunk key layouts" {
+    const a = std.testing.allocator;
+    const doc = "a\x00b";
+    const name = "n\x00\xff";
+    const unit = "\x00page:0";
+    for ([_]bool{ false, true }) |chunk| {
+        const kind = if (chunk) "chunk" else "asset";
+        var expected = std.ArrayListUnmanaged(u8).empty;
+        defer expected.deinit(a);
+        try internal_keys.appendDocumentPrefix(&expected, a, doc);
+        try expected.append(a, internal_keys.artifact_kind);
+        try internal_keys.appendEncodedComponent(&expected, a, kind);
+        try internal_keys.appendEncodedComponent(&expected, a, name);
+        try expected.append(a, internal_keys.document_unit_record_kind);
+        try std.testing.expectEqual(expected.items.len, internal_keys.documentUnitIdOffset(doc, kind, name));
+        try internal_keys.appendEncodedComponent(&expected, a, unit);
+        if (chunk) try expected.appendSlice(a, &.{ internal_keys.chunk_record_kind, 0x80, 0x03, 0x00, 0xfe });
+        const encoded = if (chunk)
+            try internal_keys.documentUnitChunkArtifactKeyAlloc(a, doc, name, unit, 0x800300fe)
+        else
+            try internal_keys.documentUnitArtifactKeyAlloc(a, doc, name, unit);
+        defer a.free(encoded);
+        try std.testing.expectEqualSlices(u8, expected.items, encoded);
+    }
+}
+
+test "producer readiness local receipt migration maps reordered and dense child placements" {
+    const a = std.testing.allocator;
+    const ranges = try documentArtifactChildRangesFromManifestJsonAlloc(a,
+        \\{"child_ranges":[{"range_id":"range:000001","range_kind":"chunk","artifact_name":"derived_chunks","owner_group_id":9,"route_status":"remote_committed"},
+        \\{"range_id":"range:000000","range_kind":"unit","artifact_name":"pages","owner_group_id":7,"route_status":"remote_committed"}]}
+    );
+    defer freeDocumentArtifactChildRanges(a, ranges);
+    for (0..2) |_| {
+        var chunks = child_ranges_mod.Cursor.init(ranges, "chunk", "derived_chunks");
+        var pages = child_ranges_mod.Cursor.init(ranges, "unit", "pages");
+        var other = child_ranges_mod.Cursor.init(ranges, "unit", "other");
+        try std.testing.expectEqual(@as(u64, 9), chunks.route(1).owner_group_id);
+        try std.testing.expectEqualStrings("remote_committed", chunks.route(1).route_status);
+        try std.testing.expectEqual(@as(u64, 7), pages.route(0).owner_group_id);
+        try std.testing.expectEqual(@as(u64, 0), chunks.route(0).owner_group_id);
+        try std.testing.expectEqual(@as(u64, 0), other.route(0).owner_group_id);
+        try std.testing.expectEqualStrings("range:1000000", chunks.route(1000000).range_id);
+        try std.testing.expectEqual(@as(u64, 9), chunks.route(1).owner_group_id);
+        std.mem.swap(types.DocumentArtifactChildRange, &ranges[0], &ranges[1]);
     }
 }
 

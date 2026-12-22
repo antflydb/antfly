@@ -335,8 +335,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const appendDocumentExtractionRangeDescriptors = materialization.appendDocumentExtractionRangeDescriptors;
         pub const appendDocumentExtractionRangePolicy = materialization.appendDocumentExtractionRangePolicy;
         pub const appendDocumentUnitChunkWrites = materialization.appendDocumentUnitChunkWrites;
-        pub const appendDocumentUnitStoredChunkFullTextDocuments = materialization.appendDocumentUnitStoredChunkFullTextDocuments;
-        pub const appendDocumentUnitStoredFullTextDocuments = materialization.appendDocumentUnitStoredFullTextDocuments;
         pub const appendEmbeddingArtifactWrite = materialization.appendEmbeddingArtifactWrite;
         pub const appendEnrichmentTerminalFailureMarkerDeletePageForIssue = materialization.appendEnrichmentTerminalFailureMarkerDeletePageForIssue;
         pub const appendEnrichmentTerminalFailureMarkerDeletesForIssue = materialization.appendEnrichmentTerminalFailureMarkerDeletesForIssue;
@@ -435,7 +433,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const buildDerivedBatch = materialization.buildDerivedBatch;
         pub const buildDocumentExtractionCatalogView = materialization.buildDocumentExtractionCatalogView;
         pub const buildDocumentExtractionEmbeddingViews = materialization.buildDocumentExtractionEmbeddingViews;
-        pub const buildDocumentUnitChunkPayloadAlloc = materialization.buildDocumentUnitChunkPayloadAlloc;
         pub const buildOverwrittenDocKeys = preparation.buildOverwrittenDocKeys;
         pub const bytesToHexAlloc = materialization.bytesToHexAlloc;
         pub const cachedEnvUsize = commit.cachedEnvUsize;
@@ -510,11 +507,8 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const denseIndexIsArtifactBacked = materialization.denseIndexIsArtifactBacked;
         pub const directGraphNeighborContextHintsAlloc = materialization.directGraphNeighborContextHintsAlloc;
         pub const documentExtractionFailureManifestPayloadAlloc = materialization.documentExtractionFailureManifestPayloadAlloc;
-        pub const documentExtractionKeyIndex = materialization.documentExtractionKeyIndex;
         pub const documentExtractionManifestPayloadAlloc = materialization.documentExtractionManifestPayloadAlloc;
         pub const documentExtractionRangeEnd = materialization.documentExtractionRangeEnd;
-        pub const documentExtractionRangeIdAlloc = materialization.documentExtractionRangeIdAlloc;
-        pub const documentExtractionRangeRoute = materialization.documentExtractionRangeRoute;
         pub const documentExtractionSplitBoundary = materialization.documentExtractionSplitBoundary;
         pub const documentExtractionStateByteSliceAlloc = materialization.documentExtractionStateByteSliceAlloc;
         pub const documentExtractionStateChunkKeysAlloc = materialization.documentExtractionStateChunkKeysAlloc;
@@ -531,9 +525,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const documentExtractionUnitRangeCount = materialization.documentExtractionUnitRangeCount;
         pub const documentExtractionUnitRangeIndex = materialization.documentExtractionUnitRangeIndex;
         pub const documentRangeLowerAlloc = materialization.documentRangeLowerAlloc;
-        pub const documentUnitCanSkipLocalWrites = materialization.documentUnitCanSkipLocalWrites;
         pub const documentUnitChunkEmbeddingArtifactsPresent = materialization.documentUnitChunkEmbeddingArtifactsPresent;
-        pub const documentUnitConfidence = materialization.documentUnitConfidence;
         pub const documentUnitPayloadAlloc = materialization.documentUnitPayloadAlloc;
         pub const dupeConsumerIndexNames = materialization.dupeConsumerIndexNames;
         pub const elapsedSince = commit.elapsedSince;
@@ -558,7 +550,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const filterAndRecordDenseEmbeddingArtifactRepairIssuesForReplay = materialization.filterAndRecordDenseEmbeddingArtifactRepairIssuesForReplay;
         pub const filterAndRecordSparseEmbeddingArtifactRepairIssuesForReplay = materialization.filterAndRecordSparseEmbeddingArtifactRepairIssuesForReplay;
         pub const filterChangedGraphMaterializationBatch = materialization.filterChangedGraphMaterializationBatch;
-        pub const findDocumentArtifactChildRange = materialization.findDocumentArtifactChildRange;
         pub const findOrAppendMentionEdgeAggregate = materialization.findOrAppendMentionEdgeAggregate;
         pub const finishManagedSyncTargets = materialization.finishManagedSyncTargets;
         pub const flushGeneratedDenseChunkBatch = preparation.flushGeneratedDenseChunkBatch;
