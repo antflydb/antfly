@@ -7901,6 +7901,8 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     const slots = try owner.allocator.alloc([3]usize, config.decoder_layers);
     defer owner.allocator.free(slots);
     const published = try whisper_arch.PreparedDecoderWeights.prepareModelQkvSlots(&receiver.backend, owner.allocator, config.d_model, slots);
+    if (!platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS"))
+        _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
     const requests = try owner.allocator.alloc(@import("../backends/dense_projection_pack.zig").Request, published);
     defer owner.allocator.free(requests);

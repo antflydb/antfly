@@ -1103,6 +1103,34 @@ pub const PreparedDecoderWeights = struct {
         return count;
     }
 
+    /// Publish the decode schedule's remaining projections (attention
+    /// outputs, cross Q/K/V, the FFN pair and the token head) as model slots,
+    /// so a request aliases them instead of copying the decoder's weights
+    /// into request slots for every audio window. A projection the model
+    /// cache declines stays a request slot. Returns the number published.
+    pub fn prepareModelScheduleSlots(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !usize {
+        var fetcher = WeightFetcher{ .cb = cb, .allocator = allocator };
+        defer fetcher.release(cb);
+        var name: [256]u8 = undefined;
+        const width = config.d_model;
+        var count: usize = 0;
+        for (0..config.decoder_layers) |layer| {
+            for ([_][]const u8{ "self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.out_proj", "encoder_attn.k_proj", "encoder_attn.v_proj" }) |suffix| {
+                if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, suffix, &name), width, width, .publish)) return count;
+                count += 1;
+            }
+            if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, "fc1", &name), width, config.decoder_ffn_dim, .publish)) return count;
+            if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, "fc2", &name), config.decoder_ffn_dim, width, .publish)) return count + 1;
+            count += 2;
+        }
+        const head = fetcher.fetch("proj_out.weight") catch |err| switch (err) {
+            error.MissingWeight, error.WeightNotFound => try fetcher.fetch("model.decoder.embed_tokens.weight"),
+            else => return err,
+        };
+        if (try prepareScheduleLinear(cb, .{ .w = head, .b = null }, width, config.vocab_size, .publish)) count += 1;
+        return count;
+    }
+
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, resolve_cross: bool) !PreparedDecoderWeights {
         return initWithSource(cb, allocator, config, resolve_cross, null);
     }
@@ -1171,6 +1199,13 @@ pub const PreparedDecoderWeights = struct {
         const cross = self.cross orelse return false;
         const w = self.weights;
         const width = config.d_model;
+        // A published model slot is aliased; anything else is prepared on
+        // the request. The token head goes first: it shares its matrix with
+        // the token table, and a model slot is matched on the borrowed
+        // checkpoint value before the table gains device storage.
+        const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot =
+            if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS")) .request else .reuse;
+        if (!try prepareScheduleLinear(cb, .{ .w = w.lm_head, .b = null }, width, config.vocab_size, model_slot)) return false;
         if (!try dense_backend.prepareEmbeddingF32(cb, model, w.embed) or
             !try dense_backend.prepareEmbeddingF32(cb, model, w.positions)) return false;
         for (w.layers, cross) |layer, projections| {
@@ -1179,21 +1214,20 @@ pub const PreparedDecoderWeights = struct {
                 if (!try prepareScheduleNorm(cb, norm, width)) return false;
             }
             for ([_]Linear{ layer.o, layer.cross_q, layer.cross_o, projections.k, projections.v }) |linear| {
-                if (!try prepareScheduleLinear(cb, linear, width, width)) return false;
+                if (!try prepareScheduleLinear(cb, linear, width, width, model_slot)) return false;
             }
-            if (!try prepareScheduleLinear(cb, layer.fc1, width, config.decoder_ffn_dim) or
-                !try prepareScheduleLinear(cb, layer.fc2, config.decoder_ffn_dim, width)) return false;
+            if (!try prepareScheduleLinear(cb, layer.fc1, width, config.decoder_ffn_dim, model_slot) or
+                !try prepareScheduleLinear(cb, layer.fc2, config.decoder_ffn_dim, width, model_slot)) return false;
         }
-        return try prepareScheduleNorm(cb, w.final_ln, width) and
-            try prepareScheduleLinear(cb, .{ .w = w.lm_head, .b = null }, width, config.vocab_size);
+        return try prepareScheduleNorm(cb, w.final_ln, width);
     }
 
     fn prepareScheduleNorm(cb: *const ComputeBackend, norm: Norm, width: usize) !bool {
         return (try cb.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm.w, .bias = norm.b, .hidden_size = width })) != null;
     }
 
-    fn prepareScheduleLinear(cb: *const ComputeBackend, linear: Linear, in_dim: usize, out_dim: usize) !bool {
-        return (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim })) != null;
+    fn prepareScheduleLinear(cb: *const ComputeBackend, linear: Linear, in_dim: usize, out_dim: usize, model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot) !bool {
+        return (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim, .model_slot = model_slot })) != null;
     }
 
     pub fn deinit(self: *PreparedDecoderWeights) void {

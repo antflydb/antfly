@@ -7842,7 +7842,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const key = dynamicLinearSlotKey(weight, bias, in_dim, out_dim);
         const prior = self.livePreparedSlot("dynamic_linear_slots", .linear, key);
         const reusable = parameterCacheReusable(key.weight_value) and parameterCacheReusable(key.bias_value);
-        if (prior) |entry| if (reusable or (preparation_scope != 0 and entry.preparation_scope == preparation_scope)) return entry.slot;
+        // A live alias of a model slot holds this key's value and belongs to
+        // the model cache: reuse it, never rebind or clear it from a request.
+        if (prior) |entry| if (entry.borrowed_model_slot or reusable or (preparation_scope != 0 and entry.preparation_scope == preparation_scope)) return entry.slot;
         const weight_buf = toBuf(weight);
         const bias_buf = toBuf(bias);
         const retain_dense_fallback = prefer_dense_mirror or weight_buf.quantized_storage != null or weight_buf.runtime_quantized_storage != null;
