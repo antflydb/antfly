@@ -1139,6 +1139,12 @@ fn AdapterFor(comptime Group: type) type {
             return head(session.group);
         }
 
+        fn statementPreparation(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("http_routes.zig").StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            try read(self, request);
+            return http.AdminSource.readStatementPreparation(self.store, self.peer.log.config.group, a, request, input);
+        }
+
         fn restoreStagingAuthority(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
             const self: *Group = @ptrCast(@alignCast(raw));
             var session = CatalogMutation.init(self, request);
@@ -1292,6 +1298,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .catalog_identity = Adapter.catalogIdentity,
             .system_catalog = Adapter.systemCatalog,
             .provisioning_snapshot = Adapter.provisioningSnapshot,
+            .statement_preparation = Adapter.statementPreparation,
             .restore_staging_authority = Adapter.restoreStagingAuthority,
             .admin_snapshot = Adapter.adminSnapshot,
             .control_snapshot = Adapter.adminSnapshot,

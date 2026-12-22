@@ -144,6 +144,9 @@ pub const Server = struct {
             .alloc = a,
             .host = host,
             .admin = routes.MetadataHttpServer.init(a, .{
+                // ServiceAuth.enforce verifies both the primary and any
+                // rotating verifier before routing preparation requests.
+                .internal_service_auth_capability = auth.capability(.enforce, credentials.verification_secret != null),
                 .setting_authority_secret = credentials.setting_authority_secret,
                 .setting_authority_issuer = credentials.setting_authority_issuer,
             }, catalog_http.adminSource(&host.voter.catalog)),
@@ -310,6 +313,26 @@ pub const Server = struct {
         }
     }
 
+    pub fn runStatementReconciliation(self: *Self, io: std.Io) void {
+        const Service = @import("service.zig").MetadataHttpService;
+        const group = &self.host.voter.catalog;
+        const Owner = StatementOwner(@TypeOf(group.*));
+        var cursor: Service.ActivationCursor = .{};
+        var last_error: ?anyerror = null;
+        while (true) {
+            Owner.step(group, self.service_auth.primary, &cursor) catch |err| {
+                if (err == error.Canceled or err == error.Cancelled) return;
+                if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
+                    std.log.warn("QuePaxa statement activation deferred err={s}", .{@errorName(err)});
+                last_error = err;
+                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+                continue;
+            };
+            last_error = null;
+            std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+        }
+    }
+
     pub fn runOnlineMergeReconciliation(self: *Self, io: std.Io) void {
         const catalog = &self.host.voter.catalog;
         var reconciliation: @import("quepaxa_online_merge.zig").Reconciler = .{};
@@ -389,3 +412,74 @@ pub const Server = struct {
         return ctx.text("ok");
     }
 };
+
+// A single attempt borrows one exact work token. A new owner must
+// rediscover any pending preparation from the replicated projection.
+fn StatementOwner(comptime Group: type) type {
+    return struct {
+        const Owner = @This();
+        const Service = @import("service.zig").MetadataHttpService;
+        const Catalog = @import("quepaxa_catalog.zig");
+        const Activation = @import("storage/statement_activation.zig");
+        const Request = @import("antfly_local_sources").api_operation.RequestContext;
+        const storage = @import("storage/mod.zig");
+
+        group: *Group,
+        token: @import("job_state.zig").WorkToken,
+        metadata_group_id: u64,
+        alloc: std.mem.Allocator,
+        internal_service_secret: []const u8,
+        internal_service_issuer: []const u8,
+
+        fn step(group: *Group, credentials: auth.Config, cursor: *Service.ActivationCursor) !void {
+            var owner = Owner{
+                .group = group,
+                .token = try group.acquireWork(),
+                .metadata_group_id = group.peer.log.config.group,
+                .alloc = group.peer.alloc,
+                .internal_service_secret = credentials.secret,
+                .internal_service_issuer = credentials.issuer,
+            };
+            try Service.resumeStatementFor(&owner, cursor, .{ .ptr = &owner, .deliver = deliver }, .none);
+        }
+
+        fn deliver(ptr: *anyopaque, intent: Activation.Intent, digest: [32]u8, range: Activation.Range, request: Request) anyerror!Activation.Ack {
+            const owner: *Owner = @ptrCast(@alignCast(ptr));
+            return Service.deliverStatementFor(owner, intent, digest, range, request);
+        }
+
+        pub fn projectedStore(self: *Owner) ?*storage.ApplyStore {
+            return self.group.store;
+        }
+
+        pub fn statementExecutor(self: *Owner) @import("../raft/transport/http_common.zig").RequestExecutor {
+            return self.group.peer.transport;
+        }
+
+        pub fn statementIo(self: *Owner) std.Io {
+            return self.group.peer.io;
+        }
+
+        pub fn statementLeaderTerm(self: *Owner, request: Request) !u64 {
+            try request.ensureActive();
+            if (!self.group.locallyHoldsWork(self.token.generation)) return error.NotLeader;
+            return self.token.generation;
+        }
+
+        pub fn ensureLinearizableReadWithContext(self: *Owner, request: Request) !void {
+            _ = try catalog_http.runCatalogRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, self.token });
+        }
+
+        pub fn submitStatement(self: *Owner, generation: u64, command: storage.TransitionCommand, request: Request) !void {
+            if (generation != self.token.generation) return error.NotLeader;
+            try catalog_http.runCatalogRequest(void, self.group, request, publish, .{ self, command });
+        }
+
+        fn publish(self: *Owner, command: storage.TransitionCommand) !void {
+            try self.group.ensureStatementReady(self.token);
+            const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
+            const receipt = try self.group.publishWork(self.token, entropy.interface().int(u128) | 1, command);
+            _ = try self.group.waitForApplied(receipt);
+        }
+    };
+}

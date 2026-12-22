@@ -1561,6 +1561,8 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
             if (server.host.profile.runsSuccessorWorker())
                 try workers.concurrent(io, catalog_runtime.Server.runSuccessorReconciliation, .{ server, io });
             if (server.host.profile.initial_placement_backend == .quepaxa) {
+                if (@import("api.zig").mounted_timeline_decoder_ready)
+                    try workers.concurrent(io, catalog_runtime.Server.runStatementReconciliation, .{ server, io });
                 try workers.concurrent(io, catalog_runtime.Server.runSplitReconciliation, .{ server, io, allocation });
                 try workers.concurrent(io, catalog_runtime.Server.runOnlineMergeReconciliation, .{ server, io });
             }

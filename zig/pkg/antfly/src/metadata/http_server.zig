@@ -1099,17 +1099,23 @@ pub const AdminSource = struct {
     }
 
     fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
-        const activation = @import("storage/statement_activation.zig");
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try request.ensureActive();
         const term = try svc.statementLeaderTerm(request);
         try svc.ensureLinearizableReadWithContext(request);
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const plan = try readStatementPreparation(store, svc.metadata_group_id, alloc, request, input);
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return plan;
+    }
+
+    pub fn readStatementPreparation(store: anytype, group: u64, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+        const activation = @import("storage/statement_activation.zig");
         const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{
             .deadline_ns = request.deadline_ns orelse return error.InvalidArgument,
             .cancellation = request.cancellation,
         };
-        const group = svc.metadata_group_id;
         const bytes = try store.getStatementPreparationWithBudget(alloc, group, input.table, budget) orelse return error.MissingStatementPreparation;
         const plan = try activation.decode(alloc, activation.Intent, bytes);
         if (plan.metadata_group != group or plan.table != input.table or !std.meta.eql(try plan.digest(alloc), input.digest))
@@ -1117,7 +1123,6 @@ pub const AdminSource = struct {
         const record = try store.getTable(alloc, group, input.table) orelse return error.MissingStatementPreparation;
         if (record.table_id != input.table or record.statement_timeline != null or !std.mem.eql(u8, record.name, input.name))
             return error.InvalidTableTransitionFence;
-        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
         return plan;
     }

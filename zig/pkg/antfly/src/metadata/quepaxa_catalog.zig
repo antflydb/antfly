@@ -47,6 +47,7 @@ const successor_decoder_key = "quepaxa/catalog-successor-decoder-v1";
 const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
 const online_merge_work_decoder_key = "quepaxa/catalog-online-merge-work-decoder-v1";
+const statement_decoder_key = "quepaxa/catalog-statement-decoder-v1";
 
 fn splitDecoderKey(source_epoch: ?u64) []const u8 {
     return if (source_epoch == null) split_cutover_decoder_key else split_successor_cutover_decoder_key;
@@ -57,6 +58,7 @@ fn reservedJobAuthorityKey(key: []const u8) bool {
         std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, successor_decoder_key) or
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
+        std.mem.eql(u8, key, statement_decoder_key) or
         std.mem.eql(u8, key, online_merge_work_decoder_key);
 }
 
@@ -183,6 +185,11 @@ pub fn Group(comptime Peer: type) type {
                 try self.peer.applyThrough(index, self, self.max_entries);
             }
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            // An executable with activation disabled must not reopen a
+            // timeline-bearing projection merely because it can replay rows.
+            if (self.peer.config.decoder_version < topology_protocol.quepaxa_statement_activation_version and
+                (try self.store.statementProtocol(cfg.group, .{})).requires_timeline)
+                return error.ApplicationDecoderUnavailable;
         }
 
         pub fn readBarrier(self: *Self) !u64 {
@@ -577,8 +584,13 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
-        /// Enroll the voter set before starting irreversible source finalization.
-        /// Publication can then proceed on the surviving decoder quorum.
+        // Enroll before taking the first irreversible table fence. A new
+        // work owner can recover with a quorum in the same configuration.
+        pub fn ensureStatementReady(self: *Self, token: jobs.WorkToken) !void {
+            const cut = try self.readWorkCut(token);
+            _ = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.quepaxa_statement_activation_version);
+        }
+
         pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64) !void {
             const version = if (source_epoch == null) topology_protocol.quepaxa_split_cutover_version else topology_protocol.quepaxa_split_successor_cutover_version;
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), splitDecoderKey(source_epoch), version);
@@ -642,6 +654,14 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            switch (command) {
+                .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => {
+                    const version = topology_protocol.quepaxa_statement_activation_version;
+                    if (prefix == null or !try self.decoderCapabilityReady(statement_decoder_key, version)) return error.ApplicationDecoderUnavailable;
+                    try self.peer.requireDecoderQuorum(version);
+                },
+                else => {},
+            }
             if (request_id == activation_request or command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);

@@ -428,6 +428,7 @@ pub const quepaxa_split_cutover_version: u16 = 279;
 pub const quepaxa_split_successor_cutover_version: u16 = 280;
 /// Online merge catalog mutations may carry a committed QuePaxa worker token.
 pub const quepaxa_online_merge_work_version: u16 = 281;
+pub const quepaxa_statement_activation_version: u16 = 282;
 pub const current_version: u16 = quepaxa_successor_plan_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
