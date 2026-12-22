@@ -27,7 +27,7 @@ ports to the ops path and for performance work:
 - Parakeet and NVIDIA's speaker diarization model
 - EmbeddingGemma 2
 - Perplexity's Decider series
-- Gemma 4
+- Gemma 4, including DiffusionGemma
 - Inkling 2
 
 Each must be at least as fast as `main` and, where llama.cpp or whisper.cpp
