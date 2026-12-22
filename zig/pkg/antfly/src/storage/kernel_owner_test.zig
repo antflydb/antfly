@@ -965,7 +965,7 @@ test "opaque owner runtime source authority crosses compiled boundary and surviv
                 .schema_json = .fromSlice("{}"),
             });
             defer owner.deinit();
-            var response = try ownerStatusEventually(&owner);
+            var response = try ownerStatusEventually(&owner, "docs");
             defer response.deinit();
             var parsed = try std.json.parseFromSlice(struct { metadata: struct { source_authority: ?authority.State = null } }, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
@@ -2460,7 +2460,7 @@ test "opaque storage owner preserves source-vector policy and status across reop
         }
         // Observe immediately after reopen, before a query or write could
         // initialize a missing source store or repair its cached accounting.
-        var response = try ownerStatusEventually(&owner);
+        var response = try ownerStatusEventually(&owner, "docs");
         defer response.deinit();
         const Status = struct {
             source_vectors: ?struct { retained_payloads: u64 } = null,
@@ -2565,7 +2565,7 @@ test "opaque storage owner schedules source verification after reopen without tr
     defer owner.deinit();
     const deadline = time.monotonicNs() + 15 * std.time.ns_per_s;
     while (time.monotonicNs() < deadline) {
-        var response = try ownerStatusEventually(&owner);
+        var response = try ownerStatusEventually(&owner, "docs");
         defer response.deinit();
         const Status = struct {
             source_vectors: ?struct { collections: u64, retained_payloads: u64, live_payloads_at_collection: u64 } = null,
@@ -2603,11 +2603,11 @@ fn applyRaftEntryEventually(owner: *client.Owner, table_name: []const u8, json: 
     }
 }
 
-fn ownerStatusEventually(owner: *client.Owner) !client.Response {
+pub fn ownerStatusEventually(owner: *client.Owner, table: []const u8) !client.Response {
     const time = @import("antfly_platform").time;
     const deadline = time.monotonicNs() + 5 * std.time.ns_per_s;
     while (true) {
-        return owner.runtimeStatusJson("docs") catch |err| switch (err) {
+        return owner.runtimeStatusJson(table) catch |err| switch (err) {
             error.StorageBusy => {
                 if (time.monotonicNs() >= deadline) return err;
                 try std.testing.io.sleep(.fromMilliseconds(2), .awake);

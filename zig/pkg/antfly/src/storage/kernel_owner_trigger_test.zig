@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const client = @import("kernel_owner_client.zig");
+const ownerStatusEventually = @import("kernel_owner_test.zig").ownerStatusEventually;
 const fixtures = @import("antfly_local_sources").sql_catalog.trigger_native_admission_tests;
 
 test "opaque trigger preparation binds actual owner group across live and replicated entrypoints" {
@@ -51,7 +52,7 @@ test "opaque trigger preparation binds actual owner group across live and replic
     // does not permit an unsigned foreign attachment to run on this owner.
     const matching = try fixtures.ownerGroupFixture(arena.allocator(), 72);
     try std.testing.expectError(error.CatalogGenerationChanged, owner.replicatedBatchAtRaftEntryJson("rows", matching, 1, 1));
-    var status = try owner.runtimeStatusJson("rows");
+    var status = try ownerStatusEventually(&owner, "rows");
     defer status.deinit();
     try std.testing.expect(std.mem.indexOf(u8, status.bytes(), "\"source_doc_count\":0") != null);
 }
@@ -118,7 +119,7 @@ test "opaque SQL preparation USER keys survive the actual CAPI owner boundary an
             try std.testing.expectError(error.Forbidden, owner.lookupJson("rows", "{\"key\":\"row\",\"row_policy_principal_proof\":\"not-a-policy-proof\",\"row_policy_database\":\"antfly\"}"));
         }
         try std.testing.expectError(error.NotFound, owner.lookupJson("rows", "{\"key\":\"row\"}"));
-        var status = try owner.runtimeStatusJson("rows");
+        var status = try ownerStatusEventually(&owner, "rows");
         defer status.deinit();
         try std.testing.expect(std.mem.indexOf(u8, status.bytes(), "\"source_doc_count\":0") != null);
     }
@@ -157,7 +158,7 @@ test "opaque graph decoder ABI rejects ABI115 context and batch ingress before e
     try std.testing.expect(response.ptr == null and response.len == 0);
     try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_replicated_batch_at_raft_entry_json(owner.handle, &.{ .version = 115, .table_name = .fromSlice("rows"), .request_json = .fromSlice(body), .raft_term = 1, .raft_index = 1 }, &response));
     try std.testing.expect(response.ptr == null and response.len == 0);
-    var empty = try owner.runtimeStatusJson("rows");
+    var empty = try ownerStatusEventually(&owner, "rows");
     defer empty.deinit();
     try std.testing.expect(std.mem.indexOf(u8, empty.bytes(), "\"source_doc_count\":0") != null);
     // Current requests still reach the real owner; a mismatch rejection is
