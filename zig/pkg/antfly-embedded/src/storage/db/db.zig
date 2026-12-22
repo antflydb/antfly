@@ -18628,16 +18628,23 @@ pub const DB = struct {
         }
         // The replay target can advance past this snapshot on every source
         // page. Require a real committed cut, independent of that moving tip.
-        const checkpoint = try self.core.loadProjectionCheckpoint(alloc, name);
-        if (checkpoint.status != .clean or checkpoint.config_hash != intent.config_hash or
-            checkpoint.applied_sequence == 0 or checkpoint.applied_sequence > try self.managedIndexAppliedSequence(alloc, name)) return false;
         var rebuilding = try manager.rebuildState(.full_text, text.rebuild_root_path, text.config).loadWithIo(alloc, manager.checkpointIo());
         defer rebuilding.deinit(alloc);
         if (rebuilding != .absent) return false;
-        const key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, name);
-        defer alloc.free(key);
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
+        const checkpoint = apply_state.loadProjectionCheckpointTxn(&read, name) catch |err| switch (err) {
+            error.InvalidDerivedApplyState => return false,
+            else => return err,
+        };
+        if (checkpoint.status != .clean or checkpoint.config_hash != intent.config_hash or
+            checkpoint.applied_sequence == 0) return false;
+        const key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, name);
+        defer alloc.free(key);
+        // The persisted applied sequence can come from this same checkpoint.
+        // Independently bound it by the committed journal, including after
+        // truncation, before allowing the resident generation to serve.
+        if (checkpoint.applied_sequence > try self.core.store.lastReplaySequenceFromTxn(&read, 0)) return false;
         if (try @import("artifact_publication.zig").authority(&read) != null) return false;
         _ = read.get(key) catch |err| if (err == error.NotFound) return true else return err;
         return false;
@@ -134691,6 +134698,11 @@ test "producer readiness local receipt migration serves the published text check
     dirty.status = .rebuilding;
     try db.core.saveProjectionCheckpoint(cfg.name, dirty);
     try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, entry.intent));
+    var future = checkpoint;
+    future.applied_sequence = db.core.nextDerivedSequence() + 1;
+    try db.core.saveProjectionCheckpoint(cfg.name, future);
+    try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, entry.intent));
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, search));
     try db.core.saveProjectionCheckpoint(cfg.name, checkpoint);
     // Query first. A status observation must never be required to open admission.
     var found = try db.search(alloc, search);
