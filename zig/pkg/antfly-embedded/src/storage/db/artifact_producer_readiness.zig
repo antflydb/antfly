@@ -514,35 +514,23 @@ pub fn sourcesComplete(alloc: std.mem.Allocator, txn: anytype, plan: *const Mana
 // each direct source needs its own tuple: an upstream or sibling outcome
 // cannot discharge the final consumer's work.
 pub fn localScopeAlloc(alloc: std.mem.Allocator, index: []const u8, artifact: []const u8, plan: *const Manager.WritePlanSnapshot) ![]u8 {
-    var relevant: std.StringHashMapUnmanaged(void) = .empty;
-    defer relevant.deinit(alloc);
-    try relevant.put(alloc, artifact, {});
-    const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (requirements.nodes) |node| if ((relevant.contains(node.artifact) or relevant.contains(node.embedding)) and node.upstream.len != 0 and !relevant.contains(node.upstream)) {
-            try relevant.put(alloc, node.upstream, {});
-            changed = true;
-        };
-    }
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    // Revision-fenced receipts use a new namespace so historical counter drift
-    // is repaired once by the existing bounded source recovery owner.
-    hash.update("antfly:local-source-completion:v2:");
-    for (requirements.nodes) |node| {
-        if ((node.kind == .generated or node.kind == .unit_children) and (relevant.contains(node.artifact) or relevant.contains(node.embedding))) hash.update(&node.id);
-    }
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    return std.mem.concat(alloc, u8, &.{ index, "\x00producer-source:", artifact, "\x00", &digest });
+    return localScopeAllocWithBudget(alloc, index, artifact, plan, null);
 }
 
-/// Traverse each dependency edge once. Hash selected requirement IDs in their
-/// original plan order so existing v2 coverage receipts remain valid.
+/// Live consumers already have the exact writer's scope. Status-only and
+/// standalone plans derive it from the same definitions in plan order.
 pub fn localScopeAllocWithBudget(alloc: std.mem.Allocator, index: []const u8, artifact: []const u8, plan: *const Manager.WritePlanSnapshot, budget: ?*@import("artifact_scan_budget.zig").Budget) ![]u8 {
-    if (budget) |b| try b.consume(index.len +| artifact.len);
     const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+    if (budget) |b| try b.check();
+    if (try plan.local_coverage.scopeFor(requirements, index, artifact, budget)) |scope| {
+        if (budget) |b| try b.consume(scope.len);
+        return alloc.dupe(u8, scope);
+    }
+    return localScopeForRequirements(alloc, index, artifact, requirements, &plan.local_coverage, budget);
+}
+
+fn localScopeForRequirements(alloc: std.mem.Allocator, index: []const u8, artifact: []const u8, requirements: *const @import("artifact_completion_plan.zig").Plan, coverage: *const LocalCoverage, budget: ?*@import("artifact_scan_budget.zig").Budget) ![]u8 {
+    if (budget) |b| try b.consume(index.len +| artifact.len);
     if (budget) |b| if (requirements.nodes.len > b.max_visits -| b.visits) return error.ResourceBudgetExceeded;
     var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer arena.deinit();
@@ -552,7 +540,15 @@ pub fn localScopeAllocWithBudget(alloc: std.mem.Allocator, index: []const u8, ar
     hash.update("antfly:local-source-completion:v2:");
     for (requirements.nodes) |node| {
         if (budget) |b| try b.consume(node.id.len +| node.artifact.len +| node.embedding.len);
-        if ((node.kind == .generated or node.kind == .unit_children) and (relevant.contains(node.artifact) or relevant.contains(node.embedding))) hash.update(&node.id);
+        if (node.kind != .generated and node.kind != .unit_children) continue;
+        if (!relevant.contains(node.artifact) and !relevant.contains(node.embedding)) continue;
+        hash.update(&node.id);
+        // Label inputs may be stored vectors without an executable embedding
+        // template. Even a live embedding identifies only the field on each
+        // chunk, not the document input that produced those chunks.
+        if (node.generated_kind == .asset and node.upstream.len != 0) {
+            if (coverage.label_inputs.getPtr(node.upstream)) |recipe| hash.update(recipe);
+        }
     }
     if (budget) |b| try b.check();
     var digest: [32]u8 = undefined;
@@ -564,27 +560,407 @@ pub fn localScopeIndex(scope: []const u8) []const u8 {
 }
 /// Primary replay revision for local producers. Identity creation generations
 /// fence delete/recreate, but deliberately do not advance on an overwrite.
+const primary_revision_prefix = "\x00\x00__source_primary_revision__:";
+
 pub fn localPrimaryRevisionKeyAlloc(alloc: std.mem.Allocator, document: []const u8) ![]u8 {
-    return std.mem.concat(alloc, u8, &.{ "\x00\x00__source_primary_revision__:", document });
+    return std.mem.concat(alloc, u8, &.{ primary_revision_prefix, document });
 }
 pub fn localPrimaryRevision(alloc: std.mem.Allocator, txn: anytype, document: []const u8) !?u64 {
-    const key = try localPrimaryRevisionKeyAlloc(alloc, document);
-    defer alloc.free(key);
+    var small: [256]u8 = undefined;
+    if (document.len > small.len - primary_revision_prefix.len) {
+        const key = try localPrimaryRevisionKeyAlloc(alloc, document);
+        defer alloc.free(key);
+        return optionalRevision(txn, key);
+    }
+    const key = small[0 .. primary_revision_prefix.len + document.len];
+    @memcpy(key[0..primary_revision_prefix.len], primary_revision_prefix);
+    @memcpy(key[primary_revision_prefix.len..], document);
     return optionalRevision(txn, key);
 }
 
+pub const local_receipt_revision_prefix = "\x00\x00__source_completion_revision__:";
+
 pub fn localReceiptRevisionKeyAlloc(alloc: std.mem.Allocator, marker: []const u8) ![]u8 {
-    return std.mem.concat(alloc, u8, &.{ "\x00\x00__source_completion_revision__:", marker });
+    return std.mem.concat(alloc, u8, &.{ local_receipt_revision_prefix, marker });
 }
-pub fn localSourceProduced(plan: *const Manager.WritePlanSnapshot, artifact: []const u8, source: []const u8) bool {
-    if (std.mem.eql(u8, artifact, source)) return true;
-    const requirements = if (plan.completion_plan) |*value| value else return false;
-    for (requirements.nodes) |node| {
-        if (node.kind != .unit_children or !std.mem.eql(u8, node.artifact, source)) continue;
-        const ordinal = node.parent_template orelse continue;
-        if (ordinal < plan.generated_templates.len and std.mem.eql(u8, plan.generated_templates[ordinal].artifact_name, artifact)) return true;
+
+/// One outcome tuple per scope. All normal writers take three point
+/// reads. A partial source tuple is never interpreted as zero. Recovery
+/// scans a bounded page, and a writer touching that scope also advances
+/// a small page. Changes below the next key adjust the counted prefix in
+/// the same transaction. Later keys will be read on a subsequent page.
+/// No unrelated journal traffic can restart a count.
+pub const OutcomeCounts = struct {
+    const Outcome = @import("execution_resources.zig").DerivedCoverageOutcome;
+    const outcomes = std.meta.tags(Outcome);
+    const Totals = [outcomes.len]u64;
+    const CounterKeys = [outcomes.len][]const u8;
+    const Budget = @import("artifact_scan_budget.zig").Budget;
+    const header = 32 + @sizeOf(Totals);
+
+    counters: CounterKeys,
+    before: [outcomes.len]?u64,
+    totals: Totals = @splat(0),
+    progress: []const u8 = "",
+    prior: ?[]const u8 = null,
+    next: ?[]u8 = null,
+
+    pub fn keysAlloc(a: std.mem.Allocator, scope: []const u8, generation: u64) !CounterKeys {
+        var result: CounterKeys = undefined;
+        var n: usize = 0;
+        errdefer for (result[0..n]) |key| a.free(key);
+        for (outcomes, &result) |outcome, *key| {
+            key.* = try keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, generation, @tagName(outcome));
+            n += 1;
+        }
+        return result;
     }
-    return false;
+
+    pub fn readCounters(txn: anytype, counters: CounterKeys) !@This() {
+        var result = @This(){ .counters = counters, .before = undefined };
+        for (counters, &result.before, &result.totals) |key, *previous, *total| {
+            const raw = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
+            previous.* = if (raw) |value| try keys.decodeDerivedCoverageOutcomeCount(value) else null;
+            total.* = previous.* orelse 0;
+        }
+        return result;
+    }
+
+    pub fn complete(self: *const @This()) bool {
+        return std.mem.indexOfScalar(?u64, &self.before, null) == null;
+    }
+
+    fn checksum(self: *const @This(), payload: []const u8) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        var bytes: [8]u8 = undefined;
+        for (self.before) |item| {
+            if (item) |n| {
+                hash.update(&.{1});
+                hash.update(keys.encodeDerivedCoverageOutcomeCount(&bytes, n));
+            } else hash.update(&.{0});
+        }
+        // The raw next marker includes the entire scope and generation.
+        hash.update(payload);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
+    }
+
+    fn resumeKey(self: *@This(), prefix: []const u8) []const u8 {
+        const raw = self.prior orelse return prefix;
+        if (raw.len <= header or !std.mem.startsWith(u8, raw[header..], prefix) or
+            !std.mem.eql(u8, raw[0..32], &self.checksum(raw[32..]))) return prefix;
+        for (&self.totals, 0..) |*total, i| total.* = std.mem.readInt(u64, raw[32 + i * 8 ..][0..8], .little);
+        return raw[header..];
+    }
+
+    pub fn scan(a: std.mem.Allocator, txn: anytype, scope: []const u8, generation: u64, deadline: ?u64) !?@This() {
+        var result = try readCounters(txn, try keysAlloc(a, scope, generation));
+        if (result.complete()) return null;
+        if (!try result.advanceCount(a, txn, .{ .deadline_ns = deadline })) return null;
+        return result;
+    }
+
+    /// Caller owns the local coverage guard and scratch storage. The
+    /// existing aggregate migration has no paged owner, so fill any legacy
+    /// gaps there in a single pass, preserving all maintained values.
+    pub fn fillMissing(self: *@This(), a: std.mem.Allocator, txn: anytype, source_specific: bool) !void {
+        _ = try self.advanceCount(a, txn, if (source_specific) .{ .max_visits = 8, .max_bytes = 8192 } else null);
+    }
+
+    fn advanceCount(self: *@This(), a: std.mem.Allocator, txn: anytype, limits: ?Budget) !bool {
+        const siblings = try keys.derivedCoverageRecountKeys(a, self.counters[@backingInt(Outcome.produced)]);
+        const prefix = siblings.prefix;
+        var budget = limits orelse Budget{};
+        if (limits != null) {
+            self.progress = siblings.progress;
+            const raw = txn.get(self.progress) catch |err| if (err == error.NotFound) null else return err;
+            if (raw) |value| self.prior = try a.dupe(u8, value);
+            self.totals = @splat(0);
+        }
+        var cursor = if (@hasDecl(@TypeOf(txn.*), "openPhysicalCursorAdapter"))
+            try txn.openPhysicalCursorAdapter()
+        else
+            try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(self.resumeKey(prefix));
+        while (row) |item| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, item.key, prefix)) break;
+            if (limits != null and budget.exhausted()) {
+                const raw = try a.alloc(u8, header + item.key.len);
+                @memcpy(raw[header..], item.key);
+                self.next = raw;
+                break;
+            }
+            const outcome = std.meta.stringToEnum(Outcome, item.value) orelse return error.InvalidDerivedCoverageOutcome;
+            const i = @backingInt(outcome);
+            if (limits != null or self.before[i] == null) self.totals[i] += 1;
+            budget.visit(item.key.len +| item.value.len);
+        }
+        // A brand new source has no markers and needs no setup write.
+        return budget.visits != 0 or self.prior != null;
+    }
+
+    pub fn apply(self: *@This(), marker: []const u8, previous: ?Outcome, target: ?Outcome) !void {
+        if (self.next) |raw| if (!std.mem.lessThan(u8, marker, raw[header..])) return;
+        if (previous) |old| {
+            const total = &self.totals[@backingInt(old)];
+            if (total.* == 0) return error.InvalidDerivedCoverageCounter;
+            total.* -= 1;
+        }
+        if (target) |new| self.totals[@backingInt(new)] +|= 1;
+    }
+
+    pub fn write(self: *const @This(), txn: anytype) !void {
+        if (self.next) |raw| {
+            for (self.totals, 0..) |total, i| std.mem.writeInt(u64, raw[32 + i * 8 ..][0..8], total, .little);
+            raw[0..32].* = self.checksum(raw[32..]);
+            try txn.put(self.progress, raw);
+        } else {
+            var bytes: [8]u8 = undefined;
+            for (self.counters, self.totals, self.before) |key, total, old| {
+                if (old != total) try txn.put(key, keys.encodeDerivedCoverageOutcomeCount(&bytes, total));
+            }
+            if (self.prior != null) try txn.delete(self.progress);
+        }
+    }
+
+    /// A concurrent scope mutation always advances its cursor or publishes
+    /// a complete tuple. Check both in the writer before installing a page
+    /// scanned outside the guard. No retained transaction is needed.
+    pub fn stage(self: *const @This(), txn: anytype) !bool {
+        const current = try readCounters(txn, self.counters);
+        if (!std.meta.eql(self.before, current.before)) return false;
+        const raw = txn.get(self.progress) catch |err| if (err == error.NotFound) null else return err;
+        if (self.prior) |prior| {
+            if (!std.mem.eql(u8, prior, raw orelse return false)) return false;
+        } else if (raw != null) return false;
+        try self.write(txn);
+        return true;
+    }
+};
+
+/// Source paths for the same document share one live primary revision
+/// at this read cut. Look it up lazily so missing markers cost one probe.
+pub const LocalReceiptCheck = struct {
+    document: []const u8,
+    primary: ?u64 = null,
+
+    pub fn current(self: *@This(), alloc: std.mem.Allocator, txn: anytype, revision_key: []const u8) !bool {
+        const revision = txn.get(revision_key) catch |err| if (err == error.NotFound) return false else return err;
+        if (revision.len != 8) return error.InvalidDerivedCoverageOutcome;
+        const sequence = std.mem.readInt(u64, revision[0..8], .little);
+        if (sequence == 0) return false;
+        if (self.primary == null) {
+            const identity = @import("doc_identity.zig");
+            const ordinal = try identity.lookupOrdinalTxn(alloc, txn, self.document) orelse return false;
+            const state = try identity.lookupStateTxn(txn, ordinal) orelse return false;
+            if (!state.isLive()) return false;
+            // Untouched older documents have no primary stamp.
+            self.primary = try localPrimaryRevision(alloc, txn, self.document) orelse state.created_generation;
+        }
+        return sequence >= self.primary.?;
+    }
+};
+
+/// Direct consumers of each published output, compiled with the provider
+/// definitions. A parent publishes its inline chunkers, but a downstream
+/// generator or embedding must settle its own output. All retained bytes
+/// belong to the immutable completion plan's arena.
+pub const LocalCoverage = struct {
+    const Plan = @import("artifact_completion_plan.zig").Plan;
+    pub const Target = struct {
+        index: []const u8,
+        generation: u64,
+        source: []const u8,
+        scope: ?[]const u8,
+        multiple_sources: bool,
+    };
+    pub const Projection = struct {
+        targets: []const Target = &.{},
+        text_indexes: [][]u8 = &.{},
+        feeds_graph: bool = false,
+        needs_inventory: bool = false,
+    };
+    const Route = struct {
+        ordinal: ?u32 = null,
+        vector_indexes: std.ArrayList([]const u8) = .empty,
+        feeds_graph: bool = false,
+        needs_inventory: bool = false,
+        targets: std.ArrayList(Target) = .empty,
+    };
+    by_producer: std.StringHashMapUnmanaged(Route) = .empty,
+    asset_inputs: std.StringHashMapUnmanaged(@import("catalog/enrichment_catalog.zig").EnrichmentConfig) = .empty,
+    label_inputs: std.StringHashMapUnmanaged([32]u8) = .empty,
+
+    has_inventory: bool = false,
+
+    pub fn needsInventory(self: *const @This(), name: []const u8) bool {
+        if (!self.has_inventory) return false;
+        const route = self.by_producer.getPtr(name) orelse return false;
+        return route.needs_inventory;
+    }
+
+    fn scopeFor(self: *const @This(), plan: *const Plan, index: []const u8, source: []const u8, budget: ?*@import("artifact_scan_budget.zig").Budget) !?[]const u8 {
+        const route = self.by_producer.getPtr(localSourceOwner(plan, source)) orelse return null;
+        for (route.targets.items) |target| {
+            if (budget) |b| try b.consume(target.index.len +| target.source.len);
+            if (std.mem.eql(u8, source, target.source) and std.mem.eql(u8, index, target.index)) return target.scope;
+        }
+        return null;
+    }
+
+    pub fn targetsFor(self: *const @This(), plan: *const Manager.WritePlanSnapshot, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) ![]const Target {
+        return (try self.projectionFor(plan, request)).targets;
+    }
+
+    pub fn projectionFor(self: *const @This(), plan: *const Manager.WritePlanSnapshot, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !Projection {
+        const name = @import("enrichment/enrichment_types.zig").requestArtifactName(request);
+        const route = self.by_producer.getPtr(name) orelse {
+            // A standalone asset can run without any projection. Its local
+            // writer checks the producer recipe in the storage transaction.
+            // Chunks require a live plan entry even for vector-only cleanup.
+            if (request.kind == .asset) return .{};
+            return error.EnrichmentSourceChanged;
+        };
+        // Check the actual recipe on every publication. Usually there is
+        // one candidate. If several definitions share an output, fall back
+        // to the plan's canonical lookup.
+        const ordinal = resolved: {
+            if (route.ordinal) |candidate| {
+                if (@import("artifact_producer_input.zig").sameDefinition(request, plan.generated_templates[candidate])) break :resolved candidate;
+            }
+            const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+            const node = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
+            break :resolved node.template orelse return error.ArtifactCatalogDrift;
+        };
+        return .{ .targets = route.targets.items, .text_indexes = plan.generated_templates[ordinal].consumer_indexes, .feeds_graph = route.feeds_graph, .needs_inventory = route.needs_inventory };
+    }
+
+    pub fn init(manager: *const Manager, plan: *Plan, templates: []const @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !@This() {
+        var result: @This() = .{};
+        if (plan.providers.len == 0) return result;
+        // Bind only the selected embedding and its named chunker. A sibling
+        // embedding over the same chunks cannot invalidate these labels.
+        for (templates) |template| {
+            const name = template.upstream_artifact_name;
+            if (name.len != 0 and plan.enrichment_kinds.get(name) == .asset and !result.asset_inputs.contains(name)) {
+                const cfg = manager.getEnrichment(.asset, name) orelse return error.ArtifactCatalogDrift;
+                const a = plan.arena.allocator();
+                try result.asset_inputs.putNoClobber(a, name, try @import("catalog/enrichment_catalog.zig").EnrichmentConfig.clone(a, cfg.*));
+            }
+            if (template.kind != .asset or name.len == 0 or plan.enrichment_kinds.get(name) != .embedding or result.label_inputs.contains(name)) continue;
+            var embedding = (manager.getEnrichment(.embedding, name) orelse continue).*;
+            var chunk = (manager.getEnrichment(.chunk, embedding.source_artifact_name) orelse continue).*;
+            // Operational policy is independent of producer identity.
+            embedding.execution_json = "";
+            chunk.execution_json = "";
+            const encoded = try std.json.Stringify.valueAlloc(manager.alloc, .{ embedding, chunk }, .{});
+            defer manager.alloc.free(encoded);
+            var recipe: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(encoded, &recipe, .{});
+            try result.label_inputs.putNoClobber(plan.arena.allocator(), name, recipe);
+        }
+        for (manager.text_indexes.items) |entry| {
+            if (entry.source_artifact_names.len != 0) {
+                for (entry.source_artifact_names) |source|
+                    try result.add(plan, entry.config, source, entry.source_artifact_names.len);
+            } else if (entry.chunk_name) |source| {
+                try result.add(plan, entry.config, source, 1);
+            } else {
+                // Legacy default full-text indexes have only an aggregate.
+                for (manager.enrichments.items) |producer| if (producer.full_text_index)
+                    try result.add(plan, entry.config, producer.name, 0);
+            }
+        }
+        for (manager.graph_indexes.items) |entry| {
+            for (entry.artifact_sources) |source|
+                try result.add(plan, entry.config, source.artifact_name, entry.artifact_sources.len);
+        }
+        for (plan.nodes) |node| {
+            if (node.kind != .generated or (node.generated_kind != .asset and node.generated_kind != .chunk_text)) continue;
+            const ordinal = node.template orelse return error.ArtifactCatalogDrift;
+            // A vector-only chunker can still withdraw stored rows. Keep a
+            // definition even when there is no text or graph receipt.
+            const name = @import("enrichment/enrichment_types.zig").requestArtifactName(templates[ordinal]);
+            if (result.by_producer.getPtr(name)) |route| {
+                route.ordinal = ordinal;
+            } else if (node.generated_kind == .chunk_text or templates[ordinal].consumer_indexes.len != 0) {
+                try result.by_producer.putNoClobber(plan.arena.allocator(), name, .{ .ordinal = ordinal });
+            }
+        }
+        // A transcript reads the chunk inventory directly. Vector labels
+        // reach the same inventory through their selected embedding.
+        for (templates) |template| {
+            const name = template.upstream_artifact_name;
+            if (template.kind != .asset or name.len == 0) continue;
+            const chunks = switch (plan.enrichment_kinds.get(name) orelse continue) {
+                .chunk => name,
+                .embedding => (manager.getEnrichment(.embedding, name) orelse continue).source_artifact_name,
+                .asset => continue,
+            };
+            if (result.by_producer.getPtr(chunks)) |route| {
+                route.needs_inventory = true;
+                result.has_inventory = true;
+            }
+        }
+        try result.bindVectorActivity(manager, plan.arena.allocator());
+        return result;
+    }
+
+    // Walk each consumer back to its sources once per catalog generation.
+    // The temporary links borrow the locked catalog. Only names escape.
+    fn bindVectorActivity(self: *@This(), manager: *const Manager, a: std.mem.Allocator) !void {
+        if (manager.dense_indexes.items.len == 0 and manager.sparse_indexes.items.len == 0) return;
+        var parents = std.StringHashMapUnmanaged([]const u8).empty;
+        defer parents.deinit(manager.alloc);
+        for (manager.enrichments.items) |entry| {
+            if (entry.source_artifact_name.len != 0) try parents.put(manager.alloc, entry.name, entry.source_artifact_name);
+        }
+        inline for (.{ manager.dense_indexes.items, manager.sparse_indexes.items }) |indexes| {
+            for (indexes) |entry| {
+                if (entry.chunk_name) |name| try self.addVectorActivity(a, &parents, name, entry.config.name);
+                if (entry.embedding_name) |name| try self.addVectorActivity(a, &parents, name, entry.config.name);
+                for (entry.embedding_names) |name| try self.addVectorActivity(a, &parents, name, entry.config.name);
+            }
+        }
+    }
+
+    fn addVectorActivity(self: *@This(), a: std.mem.Allocator, parents: *const std.StringHashMapUnmanaged([]const u8), start: []const u8, index: []const u8) !void {
+        var source = start;
+        for (0..parents.count() + 1) |_| {
+            if (self.by_producer.getPtr(source)) |route| {
+                // An index can refer to the same chunker through multiple
+                // embeddings. Its references are visited consecutively.
+                const names = &route.vector_indexes;
+                if (names.items.len == 0 or !std.mem.eql(u8, names.items[names.items.len - 1], index))
+                    try names.append(a, try a.dupe(u8, index));
+            }
+            source = parents.get(source) orelse break;
+        }
+    }
+
+    fn add(self: *@This(), plan: *Plan, config: @import("types.zig").IndexConfig, name: []const u8, count_sources: usize) !void {
+        const a = plan.arena.allocator();
+        const source = try a.dupe(u8, name);
+        const entry = try self.by_producer.getOrPut(a, localSourceOwner(plan, source));
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (config.kind == .graph and std.mem.eql(u8, entry.key_ptr.*, source)) entry.value_ptr.feeds_graph = true;
+        const scope = if (count_sources != 0) try localScopeForRequirements(a, config.name, source, plan, self, null) else null;
+        try entry.value_ptr.targets.append(a, .{
+            .index = if (scope) |value| value[0..config.name.len] else try a.dupe(u8, config.name),
+            .generation = keys.derivedCoverageGenerationForConfig(config.coverage_generation, config.config_json),
+            .source = source,
+            .scope = scope,
+            .multiple_sources = count_sources > 1,
+        });
+    }
+};
+
+fn localSourceOwner(plan: *const @import("artifact_completion_plan.zig").Plan, source: []const u8) []const u8 {
+    const index = plan.unit_children.get(source) orelse return source;
+    const child = plan.nodes[index];
+    return if (child.parent_template != null) child.upstream else source;
 }
 
 const TestStore = struct {
@@ -711,11 +1087,10 @@ test "privacy producer readiness local source receipts exclude upstream and sibl
     };
     var completion_plan: @import("artifact_completion_plan.zig").Plan = .{ .arena = std.heap.ArenaAllocator.init(alloc), .catalog = @splat(2), .digest = @splat(3), .nodes = &nodes, .providers = &.{}, .definitions = .empty };
     defer completion_plan.arena.deinit();
+    try completion_plan.unit_children.put(completion_plan.arena.allocator(), "chunks", 0);
     plan.completion_plan = completion_plan;
-    try std.testing.expect(localSourceProduced(&plan, "units", "chunks"));
-    try std.testing.expect(localSourceProduced(&plan, "relations", "relations"));
-    try std.testing.expect(!localSourceProduced(&plan, "units", "relations"));
-    try std.testing.expect(!localSourceProduced(&plan, "relations", "chunks"));
+    try std.testing.expectEqualStrings("units", localSourceOwner(&completion_plan, "chunks"));
+    try std.testing.expectEqualStrings("relations", localSourceOwner(&completion_plan, "relations"));
     const text = try localScopeAlloc(alloc, "search", "chunks", &plan);
     defer alloc.free(text);
     const graph = try localScopeAlloc(alloc, "search", "relations", &plan);
@@ -805,9 +1180,16 @@ test "privacy producer readiness budgeted scope is linear and preserves long cha
     var budget: @import("artifact_scan_budget.zig").Budget = .{ .max_visits = 4 * length, .max_bytes = 1024 * 1024 };
     const observed = try localScopeAllocWithBudget(a, "search", names[length - 1], &plan, &budget);
     defer a.free(observed);
-    const legacy = try localScopeAlloc(a, "search", names[length - 1], &plan);
-    defer a.free(legacy);
-    try std.testing.expectEqualSlices(u8, legacy, observed);
+    // Independently reconstruct the v2 key. Both public entry points
+    // now use the same implementation.
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly:local-source-completion:v2:");
+    for (nodes) |node| hash.update(&node.id);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    const prefix = "search\x00producer-source:source-255\x00";
+    try std.testing.expectEqualStrings(prefix, observed[0..prefix.len]);
+    try std.testing.expectEqualSlices(u8, &digest, observed[prefix.len..]);
     try std.testing.expect(budget.visits <= 3 * length + 1);
     var limited: @import("artifact_scan_budget.zig").Budget = .{ .max_visits = length + 2, .max_bytes = 1024 * 1024 };
     try std.testing.expectError(error.ResourceBudgetExceeded, localScopeAllocWithBudget(a, "search", names[length - 1], &plan, &limited));
@@ -826,12 +1208,16 @@ test "privacy producer readiness budgeted scope preserves shared producer and em
     };
     var plan: Manager.WritePlanSnapshot = .{ .alloc = a, .generation = 1, .dense_fields = &.{}, .sparse_fields = &.{}, .graph_fields = &.{}, .generated_templates = &.{}, .chunk_dependents = &.{}, .completion_plan = .{ .arena = std.heap.ArenaAllocator.init(a), .catalog = @splat(2), .digest = @splat(3), .nodes = &nodes, .providers = &.{}, .definitions = .empty } };
     defer plan.completion_plan.?.deinit();
-    for ([_][]const u8{ "leaf", "alias", "shared", "absent" }) |source| {
+    const selections = [_][]const u8{ &.{ 0, 1, 2, 3 }, &.{ 1, 3 }, &.{2}, &.{} };
+    for ([_][]const u8{ "leaf", "alias", "shared", "absent" }, selections) |source, selected| {
         var budget: @import("artifact_scan_budget.zig").Budget = .{ .max_visits = 32, .max_bytes = 16384 };
         const observed = try localScopeAllocWithBudget(a, "search", source, &plan, &budget);
         defer a.free(observed);
-        const legacy = try localScopeAlloc(a, "search", source, &plan);
-        defer a.free(legacy);
-        try std.testing.expectEqualSlices(u8, legacy, observed);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly:local-source-completion:v2:");
+        for (selected) |index| hash.update(&nodes[index].id);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        try std.testing.expectEqualSlices(u8, &digest, observed[observed.len - digest.len ..]);
     }
 }
