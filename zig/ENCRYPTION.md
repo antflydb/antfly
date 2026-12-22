@@ -11438,7 +11438,7 @@ Record data-voter histories and external backups separately.
 #### Collect stopped QuePaxa data dependencies
 
 Use [collect_quepaxa_data_inventory.py](../scripts/collect_quepaxa_data_inventory.py)
-when all supplied data disks have the same shard placements and epochs.
+for live and retained data disks from the same catalog incarnation.
 Supply each shard's group ID, application ID and epoch from trusted placement
 records. For each disk, supply the node ID, root path, local root identity
 as 32 lowercase hex characters from its apply owner, and the WAL, data apply
@@ -11458,18 +11458,50 @@ python3.12 scripts/collect_quepaxa_data_inventory.py \
   > "$data_inventory"
 ```
 
+Use `--shard` only when all disks have identical placements. For different
+rosters or historical epochs, replace every `--shard` with one
+`--disk-shard ROOT GROUP APPLICATION EPOCH` per assignment, including on
+retained disks. For example, if the three voters above serve group 12 at
+epoch two and the previous copy of voter 4 served only group 12 at epoch
+one, the assignments for that group are
+
+```sh
+--disk-shard "$node4" 12 91 2 \
+--disk-shard "$node5" 12 91 2 \
+--disk-shard "$node6" 12 91 2 \
+--disk-shard "$previous" 12 91 1
+```
+
+Include group 13 separately for each disk that hosts it. Live replicas of
+a group must agree on the application ID and epoch. List removed voters
+in `--retired-members` and include at least one `--retained` disk per
+removed voter. The collector requires a live disk for every current
+member even if a retained disk exists for the same voter.
+
+For each sealed predecessor WAL add
+`--history ROOT APPLICATION PROFILE PIN_FILE`. Supply the independently
+approved `quepaxa_history` JSON object from the retention register. The
+[history collector](../scripts/recovery/quepaxa_history.py) checks the
+node and ready cut, derives the scoped archive path and owner, and
+checks the pinned SHA-256 of `archive.v1.json`. The retained-key verifier
+must still replay the WAL and verify any required transfer snapshot.
+
 Each disk contributes two shared stores (apply and transaction sessions)
 plus four stores per shard (WAL, apply, table and change journal). The
 collector rejects missing and extra envelopes, including unlisted retained
-generations. Disks with additional histories or snapshots require a separate
-complete inventory. Authenticate the candidate inventory with
+generations. It also rejects missing or unlisted history manifests.
+Inventory standalone snapshot packages separately. Authenticate the candidate inventory with
 `verify_retained_backup_keys.py` as above, supplying all data roots and
 retiring key IDs. Recovery still needs an independent drill.
 
 The [encrypted replica test](e2e/antfly/test_backup_restore.py) compared
 18 entries per run with authenticated engine receipts across three
 stopped data voters. Both the document and relational single-shard
-fixtures passed local cold restart and key rotation. These checks use
+fixtures passed local cold restart and key rotation. The six-voter
+archive restore checked 48 dependencies across three shards with
+three replicas each. The populated and empty-middle-shard cases both
+reopened after removing the source archive and historical keys.
+These checks use
 the application ID agreed by the three fixture cursors. A fleet audit
 must supply independent placement records and account for retained
 copies outside those disks.

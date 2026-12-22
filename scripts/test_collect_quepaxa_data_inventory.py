@@ -31,7 +31,7 @@ ROOT = "01" * 16
 SHARDS = [Shard(12, 91, 2), Shard(13, 92)]
 
 
-def replica(tmp_path, node):
+def replica(tmp_path, node, root_id=ROOT):
     disk = tmp_path.resolve() / f"disk-{node}"
     paths = ["data-apply-store", "api-transaction-sessions"]
     for group, suffix in ((12, "-quepaxa-epoch-2"), (13, "")):
@@ -47,11 +47,11 @@ def replica(tmp_path, node):
         store = disk / path
         store.mkdir(parents=True)
         (store / "directory.key").write_bytes(path.encode())
-    raw = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(ROOT)
+    raw = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root_id)
     (disk / "root_identity.checkpoint").write_bytes(
         raw + zlib.crc32(raw).to_bytes(4, "little")
     )
-    return str(node), disk, ROOT, "journal", "apply", "table"
+    return str(node), disk, root_id, "journal", "apply", "table"
 
 
 def test_data_inventory_cli_retained_and_active(tmp_path, monkeypatch, capsys):
@@ -159,3 +159,159 @@ def test_reject_unverified_retained_root(tmp_path, fault):
         collector.collect(
             SCOPE, [4], SHARDS, [voter], [("4", old, root_id, *voter[3:])]
         )
+
+
+def test_old_roster_epoch_and_live_placement(tmp_path, monkeypatch, capsys):
+    live = replica(tmp_path, 4)
+    old_root = "07" * 16
+    old = replica(tmp_path, 7, old_root)
+    (old[1] / "group-12/node-7-quepaxa-epoch-2").rename(old[1] / "group-12/node-7")
+    shutil.rmtree(old[1] / "group-13")
+    shutil.rmtree(old[1] / "data-apply-groups/group-13")
+    args = [
+        "collect",
+        "--incarnation",
+        SCOPE,
+        "--members",
+        "4",
+        "--retired-members",
+        "7",
+        "--voter",
+        *map(str, live),
+        "--retained",
+        "7",
+        str(old[1]),
+        old_root,
+        "prior",
+        "apply",
+        "table",
+        "--disk-shard",
+        str(live[1]),
+        "12",
+        "91",
+        "2",
+        "--disk-shard",
+        str(live[1]),
+        "13",
+        "92",
+        "1",
+        "--disk-shard",
+        str(old[1]),
+        "12",
+        "91",
+        "1",
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    collector.main()
+    rows = json.loads(capsys.readouterr().out)["copies"]
+    assert len(rows) == 16
+    assert {
+        r["owner"].split("/", 2)[2]
+        for r in rows
+        if r["owner"].startswith("quepaxa-wal/")
+    } == {"91/12/2/4", "92/13/1/4", "91/12/1/7"}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unknown",
+        "missing",
+        "epoch",
+        "application",
+        "overlap",
+        "absent",
+        "duplicate",
+        "mixed",
+    ],
+)
+def test_require_complete_placements(tmp_path, fault):
+    live = replica(tmp_path, 4)
+    other = replica(tmp_path, 5, "05" * 16)
+    placements = [(disk, shard) for disk in (live[1], other[1]) for shard in SHARDS]
+    retired = []
+    if fault == "unknown":
+        placements.append((tmp_path / "missing", SHARDS[0]))
+    elif fault == "missing":
+        placements = placements[:2]
+    elif fault in ("epoch", "application"):
+        placements[-1] = (
+            other[1],
+            Shard(13, 92, 2) if fault == "epoch" else Shard(13, 95),
+        )
+    elif fault == "overlap":
+        retired = [4]
+    elif fault == "absent":
+        retired = [7]
+    elif fault == "duplicate":
+        placements.append(placements[0])
+    with pytest.raises(ValueError):
+        collector.collect(
+            SCOPE,
+            [4, 5],
+            SHARDS if fault == "mixed" else [],
+            [live, other],
+            disk_shards=placements,
+            retired_members=retired,
+        )
+
+
+def test_history_candidate_requires_independent_pin(tmp_path, monkeypatch, capsys):
+    live = replica(tmp_path, 4)
+    archive = live[1] / "quepaxa-history-archives" / SCOPE.encode().hex() / "12-1"
+    (archive / "wal").mkdir(parents=True)
+    (archive / "wal/directory.key").write_bytes(b"prior")
+    raw = b"independently pinned archive bytes"
+    (archive / "archive.v1.json").write_bytes(raw)
+    pin = dict(
+        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+        node=4,
+        voters=3,
+        compacted=False,
+        ready=dict(
+            group=12,
+            predecessor_epoch=1,
+            plan_digest=[1] * 32,
+            cut=dict(index=10, hash=[2] * 32),
+        ),
+    )
+    path = tmp_path / "pin.json"
+    path.write_text(json.dumps(pin))
+    args = [
+        "collect",
+        "--incarnation",
+        SCOPE,
+        "--members",
+        "4",
+        "--voter",
+        *map(str, live),
+        "--shard",
+        "12",
+        "91",
+        "2",
+        "--shard",
+        "13",
+        "92",
+        "1",
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit):
+        collector.main()
+    args.extend(["--history", str(live[1]), "91", "previous", str(path)])
+    collector.main()
+    rows = json.loads(capsys.readouterr().out)["copies"]
+    assert len(rows) == 11 and rows[-1]["quepaxa_history"] == pin
+    assert rows[-1]["recovery_profile"] == "previous"
+    assert rows[-1]["owner"] == Shard(12, 91).history_owner(4, SCOPE.encode().hex())
+    path.write_text('{"node":4,' + json.dumps(pin)[1:])
+    with pytest.raises(SystemExit):
+        collector.main()
+
+
+def test_missing_history_wal_does_not_erase_dependency(tmp_path):
+    voter = replica(tmp_path, 4)
+    archive = voter[1] / "quepaxa-history-archives" / SCOPE.encode().hex() / "12-1"
+    archive.mkdir(parents=True)
+    (archive / "archive.v1.json").write_bytes(b"retained")
+    with pytest.raises(ValueError, match="history manifest"):
+        collector.collect(SCOPE, [4], SHARDS, [voter])

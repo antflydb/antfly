@@ -1311,6 +1311,7 @@ def test_matching_primary_only_receipts_cannot_qualify_indexed_replica(suffix):
         "group-9/node-4/wal",
         "group-9/node-4-quepaxa-epoch-2/wal",
         "quepaxa-history-archives/9-2/wal",
+        "quepaxa-history-archives/" + "ab" * 32 + "/9-2/wal",
     ],
 )
 def test_standalone_replica_rejects_index_enrollment(path):

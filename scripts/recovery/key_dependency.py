@@ -411,7 +411,7 @@ class EnvelopeDependency:
             or re.search(
                 r"(?:^|/)(?:api-transaction-sessions|data-apply-store|"
                 r"data-apply-groups/group-[1-9][0-9]*|metadata/metadata-apply-store|"
-                r"replicas/wal|quepaxa-history-archives/[1-9][0-9]*-[1-9][0-9]*/wal|"
+                r"replicas/wal|quepaxa-history-archives/(?:[0-9a-f]{64}/)?[1-9][0-9]*-[1-9][0-9]*/wal|"
                 r"group-[1-9][0-9]*/node-[1-9][0-9]*(?:/raft-log/state-wal|"
                 r"(?:-quepaxa-epoch-[1-9][0-9]*)?/wal))\Z",
                 directory,

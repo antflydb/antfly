@@ -14,16 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collect candidate key dependencies from stopped fixed-roster QuePaxa data voters."""
+"""Collect candidate key dependencies from stopped QuePaxa data voters."""
 
 import argparse
 import json
+from pathlib import Path
 import sys
 import zlib
 
-from collect_quepaxa_catalog_inventory import collect_replicas
-from recovery.evidence import pin_inventory_file
+from recovery.evidence import pin_inventory_file, unique_fields
 from recovery.quepaxa import Shard, data_directories
+from recovery.quepaxa_history import history_targets
+from recovery.quepaxa_inventory import collect_replicas
 
 
 def validate_identity(root, generations, cache, root_id, *_profiles):
@@ -43,20 +45,61 @@ def validate_identity(root, generations, cache, root_id, *_profiles):
         raise ValueError("data root checkpoint disagrees with enrollment")
 
 
-def collect(incarnation, members, shards, voters, retained=()):
-    """Each supplied disk must have the same shard placements and epochs."""
+def collect(
+    incarnation,
+    members,
+    shards,
+    voters,
+    retained=(),
+    *,
+    disk_shards=(),
+    retired_members=(),
+    histories=(),
+):
+    """Use either a shared placement or an exhaustive per-disk placement list."""
     shards = tuple(shards)
+    placements = {}
+    for path, shard in disk_shards:
+        placements.setdefault(Path(path).absolute(), []).append(shard)
+    if bool(shards) == bool(placements):
+        raise ValueError("choose either shared or per-disk QuePaxa placements")
+    voters, retained = tuple(voters), tuple(retained)
+    disks = {Path(entry[1]).absolute() for entry in (*voters, *retained)}
+    if placements and placements.keys() != disks:
+        raise ValueError("expected placements for exactly the declared disks")
+    # Historical copies can precede a membership change. Live replicas of
+    # one group must agree on both the application and the active epoch.
+    live = {}
+    for _, path, *_ in voters:
+        for shard in shards or placements[Path(path).absolute()]:
+            if live.setdefault(shard.group, shard) != shard:
+                raise ValueError("inconsistent live QuePaxa placements")
+    archives = {}
+    for path, application, profile, pin in histories:
+        root = Path(path).absolute()
+        if root not in disks:
+            raise ValueError("history references an undeclared disk")
+        archives.setdefault(root, []).append((application, profile, pin))
     root_nodes = {}
 
-    def targets(node, scope, root_id, wal, data, primary):
+    def targets(node, scope, root, root_id, wal, data, primary):
         if root_nodes.setdefault(root_id, node) != node:
             raise ValueError("same data root claimed by multiple voters")
         profiles = {"wal": wal, "data": data, "primary": primary}
-        for target in data_directories(node, scope, root_id, shards):
+        for target in data_directories(
+            node, scope, root_id, shards or placements[root]
+        ):
             yield target.path, target, profiles[target.role]
+        yield from history_targets(node, scope, archives.get(root, ()))
 
     return collect_replicas(
-        incarnation, members, voters, retained, targets, validate_root=validate_identity
+        incarnation,
+        members,
+        voters,
+        retained,
+        targets,
+        validate_root=validate_identity,
+        retired_members=retired_members,
     )
 
 
@@ -64,12 +107,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--incarnation", required=True)
     parser.add_argument("--members", type=int, nargs="+", required=True)
+    parser.add_argument("--retired-members", type=int, nargs="+", default=[])
     parser.add_argument(
+        "--history",
+        nargs=4,
+        action="append",
+        default=[],
+        metavar=("ROOT", "APPLICATION", "PROFILE", "PIN_FILE"),
+    )
+    assignment = parser.add_mutually_exclusive_group(required=True)
+    assignment.add_argument(
+        "--disk-shard",
+        nargs=4,
+        action="append",
+        default=[],
+        metavar=("ROOT", "GROUP", "APPLICATION", "EPOCH"),
+    )
+    assignment.add_argument(
         "--shard",
         type=int,
         nargs=3,
         action="append",
-        required=True,
+        default=[],
         metavar=("GROUP", "APPLICATION", "EPOCH"),
     )
     for flag in ("--voter", "--retained"):
@@ -89,6 +148,19 @@ def main():
             [Shard(*fields) for fields in args.shard],
             args.voter,
             args.retained,
+            disk_shards=[
+                (path, Shard(*map(int, fields))) for path, *fields in args.disk_shard
+            ],
+            retired_members=args.retired_members,
+            histories=[
+                (
+                    root,
+                    int(app),
+                    profile,
+                    json.loads(Path(pin).read_text(), object_pairs_hook=unique_fields),
+                )
+                for root, app, profile, pin in args.history
+            ],
         )
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))

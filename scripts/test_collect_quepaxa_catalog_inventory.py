@@ -102,13 +102,15 @@ def test_refuses_incomplete_catalog_inventory(tmp_path, fault):
 
 def test_rechecks_first_voter_after_last_payload_pin(tmp_path, monkeypatch):
     first, last = [replica(tmp_path, node) for node in (1, 2)]
-    pin = collector.pin_inventory_file
+    from recovery import quepaxa_inventory
+
+    pin = quepaxa_inventory.pin_inventory_file
 
     def change(path, generation, cache):
         if last[1] in path.parents:
             (first[1] / "wal/data").write_bytes(b"changed payload")
         return pin(path, generation, cache)
 
-    monkeypatch.setattr(collector, "pin_inventory_file", change)
+    monkeypatch.setattr(quepaxa_inventory, "pin_inventory_file", change)
     with pytest.raises(ValueError, match="changed during collection"):
         collector.collect(SCOPE, [1, 2], [first, last])

@@ -9266,6 +9266,61 @@ def _check_archive_only_retirement(tmp_path, retiring, probe, issued):
     ]
 
 
+def _check_restored_data_inventory(target, rosters, markers):
+    """Match every stopped store against the placement-specific fleet inventory."""
+    receipts = []
+    _assert_quepaxa_table_protection(
+        target, rosters, markers, inventory=receipts, rosters=rosters
+    )
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/collect_quepaxa_data_inventory.py",
+        "--incarnation",
+        target.catalog_incarnation,
+        "--members",
+        *map(str, target.data_node_ids),
+    ]
+    for node in target.data_node_ids:
+        root = target.data_volumes[node - 4] / f"data-{node}-replicas"
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        command.extend(
+            [
+                "--voter",
+                str(node),
+                root,
+                identity[12:28].hex(),
+                "WAL",
+                "DATA",
+                "PRIMARY",
+            ]
+        )
+        for group, voters in rosters.items():
+            if node in voters:
+                cursor = (
+                    root / f"group-{group}/node-{node}/quepaxa-applied.v1"
+                ).read_bytes()
+                app = int.from_bytes(cursor[12:20], "little")
+                command.extend(["--disk-shard", root, str(group), str(app), "1"])
+    candidate = json.loads(subprocess.check_output(command, timeout=30))
+    expected = {
+        path / "directory.key": (owner, ring, receipt)
+        for path, owner, ring, receipt in receipts
+    }
+    assert (
+        len(candidate["copies"])
+        == len(expected)
+        == 2 * len(target.data_node_ids) + 4 * sum(map(len, rosters.values()))
+    )
+    for row in candidate["copies"]:
+        owner, ring, receipt = expected.pop(Path(row["path"]))
+        assert row["sha256"] == receipt["sha256"]
+        assert row["owner"] == owner == receipt["key_dependency"]["member"]
+        assert ring == Path(
+            target.process_env[f"ANTFLY_QUEPAXA_{row['recovery_profile']}_KEYRING"]
+        )
+
+
 def _recover_retained_native(
     binary,
     monkeypatch,
@@ -9418,6 +9473,8 @@ def _recover_retained_native(
                 for row in documents.values()
                 for marker in _retained_row_markers(row)
             ]
+            if pin_rosters is not None:
+                _check_restored_data_inventory(target, rosters, markers)
             for node in target.data_node_ids:
                 root = target.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
