@@ -18,8 +18,8 @@
 //!
 //! Three kernels: `antfly_q4_0_pack_f16_n64` unpacks a Q4_0 matrix's values
 //! (scaled by each block's F16 scale) into an N64-tiled F16 layout;
-//! `antfly_f32_pack_f16_zero_tail` casts an F32 activation row to F16,
-//! zero-filling past its element count; `antfly_f16_tiled_projection_m64_n64_k64`
+//! `antfly_f32_pack_f16_zero_tail` casts an F32 activation row to F16 four
+//! values a thread, zero-filling past its element count; `antfly_f16_tiled_projection_m64_n64_k64`
 //! runs the 64x64x64-tiled F16 matmul over Metal 4's cooperative
 //! `matmul2d` tensor op, four SIMD groups per threadgroup, accumulating in
 //! F32 and storing through threadgroup scratch.
@@ -43,10 +43,11 @@ pub const metal_source =
     \\}
     \\
     \\// native-program:entry antfly_f32_pack_f16_zero_tail
-    \\kernel void antfly_f32_pack_f16_zero_tail(device const float *x [[buffer(0)]],
-    \\    device half *packed [[buffer(1)]], constant uint &elements [[buffer(2)]],
+    \\kernel void antfly_f32_pack_f16_zero_tail(device const packed_float4 *x [[buffer(0)]],
+    \\    device packed_half4 *packed [[buffer(1)]], constant uint &elements [[buffer(2)]],
     \\    uint i [[thread_position_in_grid]]) {
-    \\    packed[i] = i < elements ? half(x[i]) : half(0);
+    \\    // Four values a thread; both lengths are multiples of four.
+    \\    packed[i] = 4u * i < elements ? half4(float4(x[i])) : half4(0.0h);
     \\}
     \\
     \\// native-program:entry antfly_f16_tiled_projection_m64_n64_k64

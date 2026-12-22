@@ -8160,10 +8160,11 @@ static NSString *antfly_metal_tiled_f16_projection_source(void) {
            "\n"
            // tile-codegen:end projection.q4_0_tiled_f16.0 family
            // tile-codegen:begin projection.q4_0_tiled_f16.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void antfly_f32_pack_f16_zero_tail(device const float *x [[buffer(0)]],\n"
-           "    device half *packed [[buffer(1)]], constant uint &elements [[buffer(2)]],\n"
+           "kernel void antfly_f32_pack_f16_zero_tail(device const packed_float4 *x [[buffer(0)]],\n"
+           "    device packed_half4 *packed [[buffer(1)]], constant uint &elements [[buffer(2)]],\n"
            "    uint i [[thread_position_in_grid]]) {\n"
-           "    packed[i] = i < elements ? half(x[i]) : half(0);\n"
+           "    // Four values a thread; both lengths are multiples of four.\n"
+           "    packed[i] = 4u * i < elements ? half4(float4(x[i])) : half4(0.0h);\n"
            "}\n"
            "\n"
            // tile-codegen:end projection.q4_0_tiled_f16.1 family
@@ -33675,7 +33676,8 @@ static bool antfly_metal_encode_tiled_q4_projection(antfly_metal_decode_runtime 
     [encoder setBuffer:p->input_buffer offset:p->input_offset atIndex:0];
     [encoder setBuffer:runtime->tiled_input offset:0 atIndex:1];
     [encoder setBytes:&elements length:sizeof(elements) atIndex:2];
-    antfly_metal_dispatch_threads(encoder, MTLSizeMake(padded * k, 1, 1), MTLSizeMake(256, 1, 1));
+    // k is a multiple of 64, so both counts divide by the kernel's four values a thread.
+    antfly_metal_dispatch_threads(encoder, MTLSizeMake(padded * k / 4, 1, 1), MTLSizeMake(256, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     const uint32_t dims[] = {(uint32_t)rows, (uint32_t)k, (uint32_t)n, 0};
