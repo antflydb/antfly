@@ -1191,14 +1191,33 @@ def _assert_retired_resolver(api, *, cluster=None, scoped=False):
     wait_for_graph("company")
 
     artifact = f"/tables/{source}/documents/note/artifacts/resolved"
-    records = api.get(artifact)["resolution"]["entities"]
+
+    def read_resolution(url):
+        def observe():
+            response = api._request("GET", url)
+            if cluster is not None and response.status_code == 503:
+                problem = response.json()
+                if (
+                    problem.get("code") == "storage_read_temporarily_unavailable"
+                    and problem.get("retryable") is True
+                ):
+                    return None
+            assert response.status_code == 200, response.text
+            return response
+
+        response = wait_until(
+            observe, timeout_s=30, ready_when=lambda result: result is not None
+        )
+        assert response is not None, f"Resolution artifact unavailable at {url}"
+        return response.json()["resolution"]["entities"]
+
+    records = read_resolution(artifact)
     assert {item["doc_ref"]["key"] for item in records} == {
         "company/juniper",
         "product/ledger",
     }
     assert all("decision" in item and "confidence" in item for item in records)
-    raw = api.get(artifact + "?detail=raw")
-    assert raw["resolution"]["entities"] == records
+    assert read_resolution(artifact + "?detail=raw") == records
     # Acceptance alone can hide a per-document failure in the range result.
     for gateway in gateways:
         single = gateway._request("POST", f"{artifact}/reprocess", {})
