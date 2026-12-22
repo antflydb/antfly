@@ -521,7 +521,8 @@ pub fn localScopeAlloc(alloc: std.mem.Allocator, index: []const u8, artifact: []
 /// standalone plans derive it from the same definitions in plan order.
 pub fn localScopeAllocWithBudget(alloc: std.mem.Allocator, index: []const u8, artifact: []const u8, plan: *const Manager.WritePlanSnapshot, budget: ?*@import("artifact_scan_budget.zig").Budget) ![]u8 {
     const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-    if (plan.local_coverage.scopeFor(requirements, index, artifact)) |scope| {
+    if (budget) |b| try b.check();
+    if (try plan.local_coverage.scopeFor(requirements, index, artifact, budget)) |scope| {
         if (budget) |b| try b.consume(scope.len);
         return alloc.dupe(u8, scope);
     }
@@ -559,12 +560,21 @@ pub fn localScopeIndex(scope: []const u8) []const u8 {
 }
 /// Primary replay revision for local producers. Identity creation generations
 /// fence delete/recreate, but deliberately do not advance on an overwrite.
+const primary_revision_prefix = "\x00\x00__source_primary_revision__:";
+
 pub fn localPrimaryRevisionKeyAlloc(alloc: std.mem.Allocator, document: []const u8) ![]u8 {
-    return std.mem.concat(alloc, u8, &.{ "\x00\x00__source_primary_revision__:", document });
+    return std.mem.concat(alloc, u8, &.{ primary_revision_prefix, document });
 }
 pub fn localPrimaryRevision(alloc: std.mem.Allocator, txn: anytype, document: []const u8) !?u64 {
-    const key = try localPrimaryRevisionKeyAlloc(alloc, document);
-    defer alloc.free(key);
+    var small: [256]u8 = undefined;
+    if (document.len > small.len - primary_revision_prefix.len) {
+        const key = try localPrimaryRevisionKeyAlloc(alloc, document);
+        defer alloc.free(key);
+        return optionalRevision(txn, key);
+    }
+    const key = small[0 .. primary_revision_prefix.len + document.len];
+    @memcpy(key[0..primary_revision_prefix.len], primary_revision_prefix);
+    @memcpy(key[primary_revision_prefix.len..], document);
     return optionalRevision(txn, key);
 }
 
@@ -573,119 +583,159 @@ pub const local_receipt_revision_prefix = "\x00\x00__source_completion_revision_
 pub fn localReceiptRevisionKeyAlloc(alloc: std.mem.Allocator, marker: []const u8) ![]u8 {
     return std.mem.concat(alloc, u8, &.{ local_receipt_revision_prefix, marker });
 }
-/// A restored local scope can have current document receipts but no
-/// maintained count. Reconstruct the tuple before discovery, in bounded
-/// pages. The caller owns the page arena and keeps the read cut alive until
-/// publication. Ordinary new sources have no markers and do no extra writes.
-pub const LocalReceiptRecount = struct {
+
+/// One outcome tuple per scope. All normal writers take three point
+/// reads. A partial source tuple is never interpreted as zero. Recovery
+/// scans a bounded page, and a writer touching that scope also advances
+/// a small page. Changes below the next key adjust the counted prefix in
+/// the same transaction. Later keys will be read on a subsequent page.
+/// No unrelated journal traffic can restart a count.
+pub const OutcomeCounts = struct {
     const Outcome = @import("execution_resources.zig").DerivedCoverageOutcome;
     const outcomes = std.meta.tags(Outcome);
     const Totals = [outcomes.len]u64;
+    const CounterKeys = [outcomes.len][]const u8;
+    const Budget = @import("artifact_scan_budget.zig").Budget;
     const header = 32 + @sizeOf(Totals);
 
-    prefix: []const u8,
-    progress: []const u8,
-    counters: [outcomes.len][]const u8,
-    before: Cut,
+    counters: CounterKeys,
+    before: [outcomes.len]?u64,
     totals: Totals = @splat(0),
-    next: ?[]const u8 = null,
+    progress: []const u8 = "",
+    prior: ?[]const u8 = null,
+    next: ?[]u8 = null,
 
-    const Cut = struct {
-        journal: u64,
-        counts: [outcomes.len]?u64,
-        prior: ?[]const u8,
-
-        fn eql(self: Cut, other: Cut) bool {
-            if (self.journal != other.journal or !std.meta.eql(self.counts, other.counts)) return false;
-            if (self.prior) |raw| return std.mem.eql(u8, raw, other.prior orelse return false);
-            return other.prior == null;
+    pub fn keysAlloc(a: std.mem.Allocator, scope: []const u8, generation: u64) !CounterKeys {
+        var result: CounterKeys = undefined;
+        var n: usize = 0;
+        errdefer for (result[0..n]) |key| a.free(key);
+        for (outcomes, &result) |outcome, *key| {
+            key.* = try keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, generation, @tagName(outcome));
+            n += 1;
         }
-
-        // Bind a binary resume key and running totals to the exact scope,
-        // generation, journal and counter tuple. A changed cut or torn
-        // checkpoint restarts only this count, never the primary cursor.
-        fn checksum(self: Cut, prefix: []const u8, payload: []const u8) [32]u8 {
-            var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update(prefix);
-            var bytes: [8]u8 = undefined;
-            hash.update(keys.encodeDerivedCoverageOutcomeCount(&bytes, self.journal));
-            for (self.counts) |item| {
-                if (item) |n| {
-                    hash.update(&.{1});
-                    hash.update(keys.encodeDerivedCoverageOutcomeCount(&bytes, n));
-                } else hash.update(&.{0});
-            }
-            hash.update(payload);
-            var digest: [32]u8 = undefined;
-            hash.final(&digest);
-            return digest;
-        }
-    };
-
-    fn capture(self: *const @This(), db_store: anytype, txn: anytype) !Cut {
-        var cut = Cut{
-            .journal = try db_store.lastReplaySequenceFromTxn(txn, 0),
-            .counts = undefined,
-            .prior = txn.get(self.progress) catch |err| if (err == error.NotFound) null else return err,
-        };
-        for (self.counters, &cut.counts) |key, *result| {
-            const raw = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
-            result.* = if (raw) |value| try keys.decodeDerivedCoverageOutcomeCount(value) else null;
-        }
-        return cut;
+        return result;
     }
 
-    fn resumeKey(self: *@This()) []const u8 {
-        const raw = self.before.prior orelse return self.prefix;
-        if (raw.len <= header or !std.mem.startsWith(u8, raw[header..], self.prefix) or
-            !std.mem.eql(u8, raw[0..32], &self.before.checksum(self.prefix, raw[32..]))) return self.prefix;
-        for (&self.totals, 0..) |*total, i| total.* = std.mem.readInt(u64, raw[32 + 8 * i ..][0..8], .little);
+    pub fn readCounters(txn: anytype, counters: CounterKeys) !@This() {
+        var result = @This(){ .counters = counters, .before = undefined };
+        for (counters, &result.before, &result.totals) |key, *previous, *total| {
+            const raw = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
+            previous.* = if (raw) |value| try keys.decodeDerivedCoverageOutcomeCount(value) else null;
+            total.* = previous.* orelse 0;
+        }
+        return result;
+    }
+
+    pub fn complete(self: *const @This()) bool {
+        return std.mem.indexOfScalar(?u64, &self.before, null) == null;
+    }
+
+    fn checksum(self: *const @This(), payload: []const u8) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        var bytes: [8]u8 = undefined;
+        for (self.before) |item| {
+            if (item) |n| {
+                hash.update(&.{1});
+                hash.update(keys.encodeDerivedCoverageOutcomeCount(&bytes, n));
+            } else hash.update(&.{0});
+        }
+        // The raw next marker includes the entire scope and generation.
+        hash.update(payload);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
+    }
+
+    fn resumeKey(self: *@This(), prefix: []const u8) []const u8 {
+        const raw = self.prior orelse return prefix;
+        if (raw.len <= header or !std.mem.startsWith(u8, raw[header..], prefix) or
+            !std.mem.eql(u8, raw[0..32], &self.checksum(raw[32..]))) return prefix;
+        for (&self.totals, 0..) |*total, i| total.* = std.mem.readInt(u64, raw[32 + i * 8 ..][0..8], .little);
         return raw[header..];
     }
 
-    pub fn scan(a: std.mem.Allocator, db_store: anytype, read: anytype, scope: []const u8, generation: u64, deadline: ?u64) !?@This() {
-        var page = @This(){
-            .prefix = try keys.derivedCoverageOutcomeMarkerPrefixAlloc(a, scope, generation),
-            .progress = try keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, generation, "receipt_recount_v1"),
-            .counters = undefined,
-            .before = undefined,
-        };
-        for (outcomes, &page.counters) |outcome, *key| key.* = try keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, generation, @tagName(outcome));
-        page.before = try page.capture(db_store, read);
-        if (page.before.prior == null and std.mem.indexOfScalar(?u64, &page.before.counts, null) == null) return null;
-        var budget = @import("artifact_scan_budget.zig").Budget{ .deadline_ns = deadline };
-        var cursor = try read.openCursor();
+    pub fn scan(a: std.mem.Allocator, txn: anytype, scope: []const u8, generation: u64, deadline: ?u64) !?@This() {
+        var result = try readCounters(txn, try keysAlloc(a, scope, generation));
+        if (result.complete()) return null;
+        if (!try result.advanceCount(a, txn, .{ .deadline_ns = deadline })) return null;
+        return result;
+    }
+
+    /// Caller owns the local coverage guard and scratch storage. The
+    /// existing aggregate migration has no paged owner, so fill any legacy
+    /// gaps there in a single pass, preserving all maintained values.
+    pub fn fillMissing(self: *@This(), a: std.mem.Allocator, txn: anytype, source_specific: bool) !void {
+        _ = try self.advanceCount(a, txn, if (source_specific) .{ .max_visits = 8, .max_bytes = 8192 } else null);
+    }
+
+    fn advanceCount(self: *@This(), a: std.mem.Allocator, txn: anytype, limits: ?Budget) !bool {
+        const siblings = try keys.derivedCoverageRecountKeys(a, self.counters[@backingInt(Outcome.produced)]);
+        const prefix = siblings.prefix;
+        var budget = limits orelse Budget{};
+        if (limits != null) {
+            self.progress = siblings.progress;
+            const raw = txn.get(self.progress) catch |err| if (err == error.NotFound) null else return err;
+            if (raw) |value| self.prior = try a.dupe(u8, value);
+            self.totals = @splat(0);
+        }
+        var cursor = if (@hasDecl(@TypeOf(txn.*), "openPhysicalCursorAdapter"))
+            try txn.openPhysicalCursorAdapter()
+        else
+            try txn.openCursor();
         defer cursor.close();
-        var row = try cursor.seekAtOrAfter(page.resumeKey());
+        var row = try cursor.seekAtOrAfter(self.resumeKey(prefix));
         while (row) |item| : (row = try cursor.next()) {
-            if (!std.mem.startsWith(u8, item.key, page.prefix)) break;
-            if (budget.exhausted()) {
+            if (!std.mem.startsWith(u8, item.key, prefix)) break;
+            if (limits != null and budget.exhausted()) {
                 const raw = try a.alloc(u8, header + item.key.len);
-                for (page.totals, 0..) |total, i| std.mem.writeInt(u64, raw[32 + 8 * i ..][0..8], total, .little);
                 @memcpy(raw[header..], item.key);
-                raw[0..32].* = page.before.checksum(page.prefix, raw[32..]);
-                page.next = raw;
+                self.next = raw;
                 break;
             }
             const outcome = std.meta.stringToEnum(Outcome, item.value) orelse return error.InvalidDerivedCoverageOutcome;
-            page.totals[@backingInt(outcome)] += 1;
+            const i = @backingInt(outcome);
+            if (limits != null or self.before[i] == null) self.totals[i] += 1;
             budget.visit(item.key.len +| item.value.len);
         }
-        if (budget.visits == 0 and page.before.prior == null) return null;
-        return page;
+        // A brand new source has no markers and needs no setup write.
+        return budget.visits != 0 or self.prior != null;
     }
 
-    /// The caller holds the local coverage guard. The only writer work is
-    /// a point comparison and either a new checkpoint or the entire tuple.
-    pub fn stage(self: *const @This(), db_store: anytype, txn: anytype) !bool {
-        if (!self.before.eql(try self.capture(db_store, txn))) return false;
+    pub fn apply(self: *@This(), marker: []const u8, previous: ?Outcome, target: ?Outcome) !void {
+        if (self.next) |raw| if (!std.mem.lessThan(u8, marker, raw[header..])) return;
+        if (previous) |old| {
+            const total = &self.totals[@backingInt(old)];
+            if (total.* == 0) return error.InvalidDerivedCoverageCounter;
+            total.* -= 1;
+        }
+        if (target) |new| self.totals[@backingInt(new)] +|= 1;
+    }
+
+    pub fn write(self: *const @This(), txn: anytype) !void {
         if (self.next) |raw| {
+            for (self.totals, 0..) |total, i| std.mem.writeInt(u64, raw[32 + i * 8 ..][0..8], total, .little);
+            raw[0..32].* = self.checksum(raw[32..]);
             try txn.put(self.progress, raw);
         } else {
             var bytes: [8]u8 = undefined;
-            for (self.counters, self.totals) |key, total| try txn.put(key, keys.encodeDerivedCoverageOutcomeCount(&bytes, total));
-            if (self.before.prior != null) try txn.delete(self.progress);
+            for (self.counters, self.totals, self.before) |key, total, old| {
+                if (old != total) try txn.put(key, keys.encodeDerivedCoverageOutcomeCount(&bytes, total));
+            }
+            if (self.prior != null) try txn.delete(self.progress);
         }
+    }
+
+    /// A concurrent scope mutation always advances its cursor or publishes
+    /// a complete tuple. Check both in the writer before installing a page
+    /// scanned outside the guard. No retained transaction is needed.
+    pub fn stage(self: *const @This(), txn: anytype) !bool {
+        const current = try readCounters(txn, self.counters);
+        if (!std.meta.eql(self.before, current.before)) return false;
+        const raw = txn.get(self.progress) catch |err| if (err == error.NotFound) null else return err;
+        if (self.prior) |prior| {
+            if (!std.mem.eql(u8, prior, raw orelse return false)) return false;
+        } else if (raw != null) return false;
+        try self.write(txn);
         return true;
     }
 };
@@ -739,9 +789,10 @@ pub const LocalCoverage = struct {
     by_producer: std.StringHashMapUnmanaged(Route) = .empty,
     label_inputs: std.StringHashMapUnmanaged([32]u8) = .empty,
 
-    pub fn scopeFor(self: *const @This(), plan: *const Plan, index: []const u8, source: []const u8) ?[]const u8 {
+    fn scopeFor(self: *const @This(), plan: *const Plan, index: []const u8, source: []const u8, budget: ?*@import("artifact_scan_budget.zig").Budget) !?[]const u8 {
         const route = self.by_producer.getPtr(localSourceOwner(plan, source)) orelse return null;
         for (route.targets.items) |target| {
+            if (budget) |b| try b.consume(target.index.len +| target.source.len);
             if (std.mem.eql(u8, source, target.source) and std.mem.eql(u8, index, target.index)) return target.scope;
         }
         return null;
@@ -1057,9 +1108,16 @@ test "privacy producer readiness budgeted scope is linear and preserves long cha
     var budget: @import("artifact_scan_budget.zig").Budget = .{ .max_visits = 4 * length, .max_bytes = 1024 * 1024 };
     const observed = try localScopeAllocWithBudget(a, "search", names[length - 1], &plan, &budget);
     defer a.free(observed);
-    const legacy = try localScopeAlloc(a, "search", names[length - 1], &plan);
-    defer a.free(legacy);
-    try std.testing.expectEqualSlices(u8, legacy, observed);
+    // Independently reconstruct the v2 key. Both public entry points
+    // now use the same implementation.
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly:local-source-completion:v2:");
+    for (nodes) |node| hash.update(&node.id);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    const prefix = "search\x00producer-source:source-255\x00";
+    try std.testing.expectEqualStrings(prefix, observed[0..prefix.len]);
+    try std.testing.expectEqualSlices(u8, &digest, observed[prefix.len..]);
     try std.testing.expect(budget.visits <= 3 * length + 1);
     var limited: @import("artifact_scan_budget.zig").Budget = .{ .max_visits = length + 2, .max_bytes = 1024 * 1024 };
     try std.testing.expectError(error.ResourceBudgetExceeded, localScopeAllocWithBudget(a, "search", names[length - 1], &plan, &limited));
@@ -1078,12 +1136,16 @@ test "privacy producer readiness budgeted scope preserves shared producer and em
     };
     var plan: Manager.WritePlanSnapshot = .{ .alloc = a, .generation = 1, .dense_fields = &.{}, .sparse_fields = &.{}, .graph_fields = &.{}, .generated_templates = &.{}, .chunk_dependents = &.{}, .completion_plan = .{ .arena = std.heap.ArenaAllocator.init(a), .catalog = @splat(2), .digest = @splat(3), .nodes = &nodes, .providers = &.{}, .definitions = .empty } };
     defer plan.completion_plan.?.deinit();
-    for ([_][]const u8{ "leaf", "alias", "shared", "absent" }) |source| {
+    const selections = [_][]const u8{ &.{ 0, 1, 2, 3 }, &.{ 1, 3 }, &.{2}, &.{} };
+    for ([_][]const u8{ "leaf", "alias", "shared", "absent" }, selections) |source, selected| {
         var budget: @import("artifact_scan_budget.zig").Budget = .{ .max_visits = 32, .max_bytes = 16384 };
         const observed = try localScopeAllocWithBudget(a, "search", source, &plan, &budget);
         defer a.free(observed);
-        const legacy = try localScopeAlloc(a, "search", source, &plan);
-        defer a.free(legacy);
-        try std.testing.expectEqualSlices(u8, legacy, observed);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly:local-source-completion:v2:");
+        for (selected) |index| hash.update(&nodes[index].id);
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        try std.testing.expectEqualSlices(u8, &digest, observed[observed.len - digest.len ..]);
     }
 }

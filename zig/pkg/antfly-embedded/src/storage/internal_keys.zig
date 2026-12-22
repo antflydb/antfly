@@ -1214,6 +1214,19 @@ pub fn derivedCoverageOutcomeCountKeyAlloc(alloc: Allocator, index_name: []const
     return coverageOutcomeKeyAlloc(alloc, index_name, generation, derived_coverage_outcome_count_kind, outcome);
 }
 
+/// Reuse the already escaped scope and generation from a counter. The
+/// runtime retains the encoded keys, without a second copy of each scope.
+pub fn derivedCoverageRecountKeys(alloc: Allocator, produced: []const u8) !struct { prefix: []u8, progress: []u8 } {
+    const suffix = "produced\x00\x00";
+    if (produced.len <= suffix.len or !std.mem.endsWith(u8, produced, suffix)) return error.InvalidDerivedCoverageOutcomeKey;
+    const stem = produced[0 .. produced.len - suffix.len];
+    if (stem[stem.len - 1] != derived_coverage_outcome_count_kind) return error.InvalidDerivedCoverageOutcomeKey;
+    const prefix = try alloc.dupe(u8, stem);
+    errdefer alloc.free(prefix);
+    prefix[prefix.len - 1] = derived_coverage_outcome_marker_kind;
+    return .{ .prefix = prefix, .progress = try std.mem.concat(alloc, u8, &.{ stem, "receipt_recount_v1\x00\x00" }) };
+}
+
 test "producer readiness local receipt migration preserves binary coverage keys" {
     const a = std.testing.allocator;
     const name = "text\x00\xff";
@@ -1232,6 +1245,13 @@ test "producer readiness local receipt migration preserves binary coverage keys"
     defer a.free(count_key);
     try std.testing.expectEqualSlices(u8, prefix, count_key[0..prefix.len]);
     try std.testing.expectEqualStrings("\xffproduced\x00\x00", count_key[prefix.len..]);
+    const siblings = try derivedCoverageRecountKeys(a, count_key);
+    defer a.free(siblings.prefix);
+    defer a.free(siblings.progress);
+    try std.testing.expectEqualStrings(lower, siblings.prefix);
+    const checkpoint = try derivedCoverageOutcomeCountKeyAlloc(a, name, generation, "receipt_recount_v1");
+    defer a.free(checkpoint);
+    try std.testing.expectEqualStrings(checkpoint, siblings.progress);
 }
 
 pub fn encodeDerivedCoverageOutcomeCount(out: *[8]u8, count: u64) []const u8 {

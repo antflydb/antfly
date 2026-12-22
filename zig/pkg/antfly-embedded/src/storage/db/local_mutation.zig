@@ -487,7 +487,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const denseCatchUpFinishOptions = materialization.denseCatchUpFinishOptions;
         pub const denseEmbeddingWriteSourceDocumentExists = materialization.denseEmbeddingWriteSourceDocumentExists;
         pub const denseIndexIsArtifactBacked = materialization.denseIndexIsArtifactBacked;
-        pub const derivedCoverageOutcomeCounterValueForStore = materialization.derivedCoverageOutcomeCounterValueForStore;
         pub const directGraphNeighborContextHintsAlloc = materialization.directGraphNeighborContextHintsAlloc;
         pub const documentExtractionFailureManifestPayloadAlloc = materialization.documentExtractionFailureManifestPayloadAlloc;
         pub const documentExtractionKeyIndex = materialization.documentExtractionKeyIndex;

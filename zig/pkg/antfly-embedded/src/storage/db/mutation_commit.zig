@@ -3196,6 +3196,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 precomputed_generated.coverage_outcomes,
                 sequence,
                 &write_buffers.store_writes,
+                &write_buffers.delete_keys,
                 &write_buffers.owned_store_keys,
                 &write_buffers.owned_store_values,
             );
