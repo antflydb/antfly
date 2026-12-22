@@ -1,0 +1,41 @@
+# Antfly Inference
+
+## Models run on the ops path
+
+- A model's forward is written once against `ComputeBackend` ops
+  (`src/ops/ops.zig`) and runs under plan execution on every backend
+  (`docs/design/inference/plan-execution.md`). New models start there.
+- Do not add a hand-built device graph, a per-model backend session or a
+  model-specific kernel for a new model. When an op is missing, add the op
+  and describe its kernel in `zig/lib/tile` (see `src/ops/AGENTS.md`).
+- An existing model that still runs on a hand-built graph or a dedicated
+  session is being moved. Port it to an ops forward
+  (`src/architectures/*_ops.zig`), qualify it against the old path, then
+  delete the old path. The old path goes only when the ops forward gives the
+  same token ids or outputs (or outputs validated against the reference
+  implementation) at equal or better speed.
+- Do not extend an old path with new features. Add them to the ops forward.
+
+## Tier 1 models
+
+These models get first-class support on Metal and CUDA and come first for
+ports to the ops path and for performance work:
+
+- GLiNER2.5
+- LightOnOCR-3 (0.8B and 4B)
+- Whisper
+- Parakeet and NVIDIA's speaker diarization model
+- EmbeddingGemma 2
+- Perplexity's Decider series
+- Gemma 4
+- Inkling 2
+
+Each must be at least as fast as `main` and, where llama.cpp or whisper.cpp
+runs the model, at least as fast as that, with matching outputs. Measure
+before other models' work is taken on, and record the figures in the design
+doc.
+
+## Kernels
+
+Kernel and backend rules are in `src/ops/AGENTS.md`; the family map and
+workflow are in `docs/design/inference/kernel-authoring.md`.

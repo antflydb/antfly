@@ -32,3 +32,6 @@ For changes under `zig/pkg/inference`, follow the shared native program rules in
 `zig/pkg/inference/src/ops/AGENTS.md` and the owner/workflow map in
 `docs/design/inference/kernel-authoring.md`. These rules also apply to numerical
 sources under `src/backends`, `src/tile` and `zig/lib/tile`.
+
+`zig/pkg/inference/AGENTS.md` lists the tier 1 models and the rule that models
+run on the `ComputeBackend` ops path.
