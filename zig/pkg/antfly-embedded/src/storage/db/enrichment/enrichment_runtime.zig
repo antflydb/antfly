@@ -4487,6 +4487,7 @@ const FailureScope = struct {
         const owner = FailureOwner{ .request = request };
         try scheduler.requireCurrentCapturedRequest(runtime, owner);
         try scheduler.park(runtime, owner, requestFailureFingerprint(request), err);
+        std.log.debug("copy graph dependency parked sequence={d} lease_epoch={d}", .{ request.sequence, scheduler.lease_epoch });
         return true;
     }
 

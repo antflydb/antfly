@@ -24076,6 +24076,9 @@ pub const DB = struct {
                 const text = self.core.textIndexEntry(cfg.name) orelse return err;
                 if (text.source_artifact_names.len != 0 or text.chunk_name != null) return err;
                 try self.discardInactiveIndexRepairCandidate(alloc, repair_id);
+                std.log.debug("initial text repair restarted reason=ReplayDocumentNotVisible repair_id={d} applied={d} target={d}", .{
+                    repair_id, entry.intent.candidate_applied_sequence, self.core.nextDerivedSequence(),
+                });
                 yield_progress.checkpoint_advanced = false;
                 yield_progress.yielded = true;
                 break :blk yield_progress;

@@ -1719,10 +1719,19 @@ Two subsequent investigations narrowed the stalled stages.
   reloads the parked ticket, checks admission of the next document and
   holds the applied cursor until the first ticket retires.
 
-The original runs lacked the repair checkpoint and per-request producer
-trace needed to prove the exact initiating interleavings. Treat the fixes
-as coverage of the reproduced mechanisms. Repetitions alone cannot
-establish historical causality.
+On December 22, two stripped Debug runs each passed 40 schema repairs
+and 20 resolver promotions, split evenly across both engines. The second
+run traced the recovery branches in the normal servers. A Raft voter
+parked copy sequence 20 and a QuePaxa voter parked sequence 17. Each
+reported the missing `kg` receipt for `doc-1` on that same voter and
+completed promotion. Four additional unscoped Raft repairs passed.
+The fourth reproduced the original voter 5 replay position of 2 of 3.
+It logged `ReplayDocumentNotVisible`, restarted the initial text build
+and completed the test body in 4.20 seconds.
+
+These observations verify recovery from both reproduced conditions.
+The original failures lacked the per-request traces needed to identify
+the exact initiating interleavings retroactively.
 
 The [merge suite](../../e2e/antfly/test_online_merge_recovery.py) at
 `aad114420c` passed 16 cases after internal graph reads began preserving
