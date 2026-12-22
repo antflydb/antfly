@@ -2217,7 +2217,7 @@ pub const TxnManager = struct {
             if (resolved.len != 0) return error.InvalidTimelineVote;
         }
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_vote) |vote|
-            .{ .entry = vote.entry, .prepare_roster = vote.roster, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment, .ordinal = vote.ordinal } } }
+            .{ .independent_worker = vote.independent_worker, .entry = vote.entry, .prepare_roster = vote.roster, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment, .ordinal = vote.ordinal } } }
         else
             null;
         const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
@@ -6330,13 +6330,17 @@ pub const TxnManager = struct {
         const independent_resolution = writer_admission == .ordered and !recording and participant == null and
             scope_cut == null and source_retirement == null and legacy_terminal == null and
             reservation != null and primaryResolution(reservation.?, writes, deletes);
+        // Only a primary-only overlay can survive contention at the late
+        // publication boundary. Its original primary writer lease remains
+        // held until commit or abort, including during a worker reservation.
+        const late_primary = independent_resolution or (reservation != null and reservation.?.primary_only);
         var raw_batch = switch (writer_admission) {
             .normal => try self.store.beginBatch(),
             .ordered, .ordered_metadata => self.store.beginBatchWithOptions(.{
                 .try_write_gate = true,
-                .write_domain = if (writer_admission == .ordered_metadata or independent_resolution or (reservation != null and reservation.?.primary_only)) .primary else .general,
+                .write_domain = if (writer_admission == .ordered_metadata or late_primary) .primary else .general,
                 .reserve_publication_at_open = writer_admission == .ordered_metadata,
-                .worker_publication = independent_resolution and reservation.?.timeline.?.independent_worker,
+                .worker_publication = late_primary and reservation.?.timeline.?.independent_worker,
             }) catch |err| switch (err) {
                 error.WriterLocked => return error.RaftApplyWriterUnavailable,
                 else => return err,
@@ -10400,6 +10404,7 @@ test "docstore statement timeline reserves and resolves with real transaction in
         try std.testing.expectError(error.StaleTimelineAssignment, mgr.writeIntentsExtraBatch(id, &writes, &.{}, prepare));
         try std.testing.expect(!try mgr.hasIntents(id));
         prepare.timeline_vote.?.assignment.proposed = T.tick(3);
+        prepare.timeline_vote.?.independent_worker = true;
         {
             // A paused projection must not prevent the transaction from
             // durably voting. A mixed operation must still conflict.

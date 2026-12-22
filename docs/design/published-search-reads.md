@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | Run 1320 at `379c719e22` returned 7,347 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1320 reported no internal waits or public failures. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| No avoidable search failures | 1320 passed. Run 1332 failed the internal apply gate. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
 | Bounded readers with writer progress | 1320 retired 1,224 decisions. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
@@ -75,6 +75,74 @@ child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
+### Main admission and retirement gate
+
+- [x] Run 1332 at `85bcfd8349` passed 206 component checks and 29
+  distributed cases before the full workload.
+- [ ] **Full workload failed.** At decision 774 a single-voter leader
+  reported a committed position of 6,195 and an applied position of
+  6,194. The participant acknowledgment timed out after proposal.
+  The same transaction then sealed and retired without resubmission.
+  The test was interrupted after batch 803. No final resource or
+  convergence result is available. Keep the failure despite recovery.
+- [ ] Of 24 deferred acknowledgments on one group, 11 reported
+  catalog routing timeouts, six read unavailability, five timeouts,
+  one leader unavailability and one unknown outcome. Of 771 recovery
+  job errors, 767 reported read unavailability. Failures clustered after
+  decision 700. The host was under concurrent build and swap pressure.
+  Neither scheduling nor storage contention is proven causal.
+  In batches 701–800 the sum of write latencies was 910 s vs 101 s
+  in 1320. Both runs logged all 100 batches in this interval. The
+  maximum was 22,263 ms vs 2,322 ms. At most eight decisions were
+  awaiting retirement at once during the interrupted run.
+- [x] Run 1334 exercised the busy-driver recovery case. Capture a
+  completed prefix before loading routing and descriptor state. A
+  contended observation reuses its selected route within the original
+  deadline. Each receiver validates the fence around the actual read.
+  Confirmation of the coordinator term and mount remains mandatory
+  before delivery. This test proves early refusal only.
+- [x] Five Python checks distinguish apply and read-index timeouts and
+  preserve a failed gate even after activation recaptures the route.
+  Count recovery deferrals separately from unknown proposal outcomes.
+- [ ] Exercise bounded writer admission on isolated workers for BEGIN,
+  PREPARE, decision, seal, retirement, conflict receipts, rows and close.
+  Consensus callbacks must return immediately on contention. Keep
+  deadlines and the ordered receipt unchanged. On timeout capture
+  remaining budget at entry to local apply, elapsed time and a
+  nonblocking queue sample. Compare on a quiet host before activation.
+
+Run 1335 at `d5335de057` passed
+`scripts/ci/zig-statement-ladder.sh isolation` with 207 component
+checks and no skips or leaks. All five recovery and contention cases
+are mandatory. The small profile returned 238 exact reads in 19.88 s
+including setup and teardown. Medium returned 189 in 45.06 s. Both
+reported zero internal waits and retired all 44 decisions combined.
+The two ten-second pauses isolated native commits and raw projections.
+Indexed restart produced 291 reads. The separate Raft and QuePaxa
+coordinator checks passed. The Sources module passed
+`GOWORK=off GOMAXPROCS=1 go test -p 1 -short -count=1 .` locally.
+No production health conclusion follows from these fixtures.
+
+Run 1336 used the same executable as 1335 with the release profile.
+Seeding failed after 100,000 rows, before concurrent search. On one
+group the commit at 184 eventually finished after an ambiguous timeout.
+PREPARE at 194 took 14,178 ms and reported success after its caller had
+exhausted 4,929 ms of local apply budget. The queue showed a running
+worker, free capacity and no pending Raft persistence. Abort delivery
+timed out. Subsequent PREPAREs reported intent conflicts and the public
+request failed with 409. Do not infer that a timeout undid the vote.
+
+Run 1337 with `ANTFLY_BENCH_WRITE_STALL_TRACE=1`,
+`ANTFLY_STATEMENT_PHASES=1`, 20 rotations and the same 120k seed passed.
+The 184 exact reads included four forced scans. All 44 decisions retired.
+Seven background recovery reads returned unavailable. The maximum
+traced native apply was 944 ms, so this did not reproduce or resolve
+the long PREPARE. Instrument vote probe, intent construction, admission,
+validation, staging and durability separately. Keep tracing disabled for
+the release measurement. A primary-only vote can use the same bounded
+worker publication admission as a primary-only decision while retaining
+the writer lease. Mixed writes still require both domains.
+
 ### Main release workload at `379c719e22`
 
 Run 1320 used the same stripped executable as run 1319 after all 27
@@ -92,9 +160,15 @@ decisions retired. The test took 1,310.63 seconds including setup and idle.
 | Materialized p99 (ms) | 1,356 | 1,410 |
 | Forced scan p99 (ms) | 4,281 | 4,803 |
 | Batch p99 (ms) | 2,050 | 2,369 |
+| Median one-minute host load (121 samples, 14 CPUs) | 10.92 | 12.55 |
 | Peak combined RSS (KiB) | 1,599,264 | 1,475,328 |
+| Combined RSS at batch 1,200 (KiB) | 601,792 | 1,453,568 |
 | Combined RSS on resume (KiB) | 353,232 | 1,188,928 |
 | Peak combined disk (KiB) | 613,404 | 605,072 |
+
+Both runs shed similar resident memory between the last batch and
+resume (248,560 and 264,640 KiB). The difference was already present
+at the last batch. The workloads ran under different host loads.
 
 - [ ] Explain higher resume RSS and slower scan and batch tails under
   controlled load. Peak RSS alone cannot establish reclamation. Compare
@@ -470,10 +544,21 @@ decisions retired. The test took 1,310.63 seconds including setup and idle.
   hour above the seed revision. Run 1327 passed both related Raft cases.
   This additional gate ran separately after 1319 and is now part of
   `topology`.
-- [ ] Exercise retention expiry on disjoint voter
-  sets. A co-located two-group test cannot establish network delivery.
-  Retain the mounted activation gate until recovery, placement changes
-  and rollback are qualified.
+- [x] Main remote prepare expiry. On disjoint voter sets the loopback
+  proxy stopped the decision before coordinator delivery. The submitter
+  lost its connection and all coordinator voters restarted from storage.
+  Run 1329 observed 59 exact reads of the seed hour while the prepare
+  expired. Run 1331 at `85bcfd8349` observed 60, with abort, seal and
+  retirement of the prepared identity and no commit. Every frontend
+  served the seed after recovery. Placement changes and rollback remain
+  independent activation gates.
+- [x] Run 1328 saw a legacy response on a second coordinator after
+  activation, before fault injection. A logical window with an eventual
+  legacy route now forces the owning statement to refresh its routing
+  session before evaluation. A confirmed pre-activation catalog may
+  still serve the installation interval. Run 1330 passed 135 targeted
+  executions and 1331 passed all three disjoint cases. Repeat cold runs
+  to distinguish this mechanism from other causes of missing diagnostics.
 
 ### December 20 independent Raft progress
 

@@ -34581,6 +34581,11 @@ pub const DB = struct {
         if (!std.meta.eql(vote.entry.owner.incarnation, self.statementBinding().domain() orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         const identity: OrderedApplyReceipt = .{ .term = vote.entry.term, .index = vote.entry.index };
+        const trace = types.write_stall_trace;
+        const previous_trace = trace.enter(if (trace.enabled()) trace.nextId() else null);
+        defer _ = trace.enter(previous_trace);
+        trace.sourcePhase("vote_probe");
+        defer trace.sourcePhase("vote_return");
         const probe = try self.probeTimeline(vote.entry.owner.lineage) orelse return error.RaftApplyWriterUnavailable;
         if (!std.meta.eql(probe.progress.owner, vote.entry.owner)) return error.InvalidTimelineOwner;
         if (try orderedApplyDisposition(probe.progress.position, identity) == .already_applied) return;
@@ -34591,6 +34596,7 @@ pub const DB = struct {
         // Only private participant entries carry the replicated roster.
         // Their PREPARE must match the ordinary producer at BEGIN.
         req.completion_ordinary_producer = vote.roster != null;
+        trace.sourcePhase("vote_prepare");
         const ticket = try self.writeTransactionInternalMode(txn_id, req, identity, null, vote);
         try ticket.wait();
     }
@@ -35005,6 +35011,7 @@ pub const DB = struct {
             // Serialize this observation with decisions and prepared writes.
             // An actual already-applied Raft entry is immutable and must stay
             // replayable even after its transaction has committed or retired.
+            if (timeline_vote != null) types.write_stall_trace.sourcePhase("vote_receipt_admission");
             if (timeline_vote) |vote| try local_mutation.lockOrderedApply(self, vote.independent_worker) else try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
             if (ordered_receipt) |identity| switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
@@ -35046,6 +35053,7 @@ pub const DB = struct {
                 }
             }
         }
+        if (timeline_vote != null) types.write_stall_trace.sourcePhase("vote_build_intents");
         const source_admission_mod = @import("../source_admission.zig");
         if (req.source_admission) |command| {
             try command.validate();
@@ -35637,8 +35645,10 @@ pub const DB = struct {
             try self.commitNativeAtomicIntents(execution, preparation_alloc, intents.items, &checked, row_policy_principal, row_policy_lease);
             return backend_erased_mod.Ticket.alreadyDurable();
         }
+        if (timeline_vote != null) types.write_stall_trace.sourcePhase("vote_apply_admission");
         if (timeline_vote) |vote| try local_mutation.lockOrderedApply(self, vote.independent_worker) else try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
+        if (timeline_vote != null) types.write_stall_trace.sourcePhase("vote_validate");
         if (packet) |value| {
             var plan = try self.core.index_manager.acquireWritePlanSnapshot();
             defer plan.release();
@@ -35737,12 +35747,14 @@ pub const DB = struct {
             const marker = orderedApplyReceiptWrite(identity, &value_buf);
             // Wait here, not in the caller: the staged commit borrows this
             // scope's index plan, schema view and preparation allocations.
+            if (timeline_vote != null) types.write_stall_trace.sourcePhase("vote_stage");
             const ticket = try self.core.writeIntentsExtraBatchStaged(
                 txn_id,
                 locked.final_intents,
                 locked.final_predicates,
                 .{ .dag_prepare = dag_prepare, .dag_source_provisional = req.dag_source_provisional, .dag_source_input_digest = dag_source_input_digest, .document_revision_scope = if (req.document_revision_handoff) |value| value.scope else null, .document_revision_references = if (req.document_revision_handoff) |value| value.references else &.{}, .replication_prepare = source_prepare, .publication_capture = capture_input, .prepared_enrichments_json = req.prepared_enrichments_json, .external_decision_owner = req.external_decision_owner, .native_pin = try self.relationPhysicalPin(), .ordinary_producer = req.completion_ordinary_producer, .legacy_producer = req.completion_legacy_producer, .completion_owner = req.completion_owner, .completion_input_digest = req.completion_input_digest, .source_purpose = source_purpose, .source_scope = req.completion_source_scope, .timeline_vote = timeline_vote, .writes = if (timeline_vote == null) &.{marker} else &.{}, .schema_binding = .{ .version = if (prepared_schema_view) |view| view.version() else null }, .preparation_allocator = preparation_alloc, .index_span_digests = index_spans, .graph_sources = graph_sources, .document_revisions = req.document_version_scheme == .revision_v1 or (req.document_version_scheme == .admit_current and ordered_receipt == null) },
             );
+            if (timeline_vote != null) types.write_stall_trace.sourcePhase("vote_durability");
             try ticket.wait();
             if (source_prepare != null) self.core.table_catalog.logical_capture_format = @max(self.core.table_catalog.logical_capture_format, table_catalog_mod.replication_source_apply_format);
             return backend_erased_mod.Ticket.alreadyDurable();
