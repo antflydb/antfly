@@ -10310,13 +10310,14 @@ pub const AntflyApiHandler = struct {
                 .transaction_status = .idle,
             });
         }
+        const placement = @import("sql/catalog/tenant_placement.zig");
         if (sql_compiler.tenantPlacement(parsed.arena.allocator(), request.statement orelse "") catch return jsonErrorResponse(ctx, 400, "invalid tenant placement statement")) |cmd| {
-            if (owner_mode or mode != .statement or identity == null or tenant_lease != null or request.connection_id != null or request.session_id != null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > 8192)
+            if (owner_mode or mode != .statement or identity == null or tenant_lease != null or request.connection_id != null or request.session_id != null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > placement.requestByteLimit(cmd))
                 return jsonErrorResponse(ctx, 403, "placement requires a standalone local operator statement");
             var admission = self.api_server.acquireSqlExecution(cmd.mode != null) catch return sqlOverloadedResponse(ctx);
             defer admission.release();
             try ctx.setHeader("cache-control", "no-store");
-            const result = @import("sql/catalog/tenant_placement.zig").execute(parsed.arena.allocator(), self.api_server, identity.?, operationContext(ctx, identity), cmd, request.parameters orelse &.{}) catch |err| switch (err) {
+            const result = placement.execute(parsed.arena.allocator(), self.api_server, identity.?, operationContext(ctx, identity), cmd, request.parameters orelse &.{}) catch |err| switch (err) {
                 error.Forbidden => return jsonErrorResponse(ctx, 403, "tenant placement is not authorized"),
                 error.VersionConflict => return jsonErrorResponse(ctx, 409, "tenant placement changed"),
                 error.InvalidSqlParameters, error.InvalidConfig, error.SqlProgramLimitExceeded => return jsonErrorResponse(ctx, 400, "unsupported tenant placement"),

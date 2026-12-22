@@ -43,9 +43,10 @@ pub const Retention = struct {
 };
 
 pub const max_legacy_key_bytes = 4096;
-// A scan cursor can contain a full legacy ID. JSON may use six bytes per
-// byte of the ID. Reserve a separate envelope for the remaining fields.
-const max_ticket_bytes = 6 * max_legacy_key_bytes + 4096;
+// A legacy ID can appear in a checkpoint cursor or a bound KEY
+// parameter. Account for a six-byte JSON escape for each input byte.
+pub const max_encoded_legacy_key_bytes = 6 * max_legacy_key_bytes;
+const max_ticket_bytes = max_encoded_legacy_key_bytes + 4096;
 
 pub const Task = struct {
     retention: ?Retention = null,

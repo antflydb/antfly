@@ -3093,7 +3093,8 @@ def test_tenant_document_rekey(tenant_cluster):
         data[taken] = {"account": "t0", "label": "already-scoped"}
         # The first scan page ends on a full-size ID which expands sixfold
         # in JSON. Both preflight and resume have to read this checkpoint.
-        data["b" + "\x1f" * 4095] = {"account": "t0", "label": "long"}
+        legacy_id = "b" + "\x1f" * 4095
+        data[legacy_id] = {"account": "t0", "label": "long"}
         _seed_cluster_docs_when_writable(c, admin, "tenant_docs", data)
         entry = _install_tenant_policy(
             c,
@@ -3114,6 +3115,11 @@ def test_tenant_document_rekey(tenant_cluster):
     )[0]
     grant, sql, _ = _tenant_worker(c, base, ["tenant_docs"], replication=True)
     grant(rekey=True)
+    lookup = "SHOW TENANT $1 MIGRATION ON tenant_docs KEY $2"
+    # The operator envelope must fit a fully escaped ID even before a
+    # mapping exists. Enforce the decoded byte limit independently.
+    assert _placement_sql(base, lookup, ("t0", legacy_id))["new_id"] is None
+    _placement_sql(base, lookup, ("t0", legacy_id + "x"), expected=400)
     start = "ALTER TENANT $1 SET MIGRATION ON tenant_docs = 'running' USING 'basic:tenant-worker' IF GENERATION "
 
     def state():
@@ -3161,7 +3167,6 @@ def test_tenant_document_rekey(tenant_cluster):
     assert [r[1] for r in rows] == ["already-scoped", "long"] + [
         f"value-{i}" for i in range(5)
     ]
-    lookup = "SHOW TENANT $1 MIGRATION ON tenant_docs KEY $2"
     sql(lookup, ["t0", "old-0"], 403)
     for new_id, label in rows:
         old_id = next(key for key, doc in data.items() if doc["label"] == label)

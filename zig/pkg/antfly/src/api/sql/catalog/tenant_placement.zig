@@ -32,6 +32,13 @@ const A = std.mem.Allocator;
 const Context = local.api_operation.RequestContext;
 const Server = http.ApiHttpServer;
 
+pub fn requestByteLimit(command: local.sql_compiler.TenantPlacement) usize {
+    // Only KEY carries an arbitrary legacy ID. mappingKey checks the
+    // decoded limit separately, before addressing the control table.
+    const envelope = 8192;
+    return if (command.lookup_key) envelope + managed.max_encoded_legacy_key_bytes else envelope;
+}
+
 const Mode = struct {
     goal: control.Goal,
     text: bool = false,
