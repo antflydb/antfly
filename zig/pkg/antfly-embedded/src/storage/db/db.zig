@@ -13953,9 +13953,8 @@ pub const DB = struct {
         if (types.indexConfigHash(cfg.*) != intent.config_hash or self.core.index_manager.loadFailure(intent.index_name) != null) return false;
         const checkpoint = try self.core.loadProjectionCheckpoint(alloc, intent.index_name);
         const applied = try self.managedIndexAppliedSequence(alloc, intent.index_name);
-        const target = @max(minimum_replay, try self.projectionStatsTargetSequence(alloc, cfg.*, applied));
         if (checkpoint.status != .clean or checkpoint.config_hash != intent.config_hash or
-            applied < target or checkpoint.applied_sequence < target) return false;
+            applied < minimum_replay or checkpoint.applied_sequence < minimum_replay) return false;
         const generation = self.core.index_manager.coverageGenerationForIndex(intent.index_name) orelse return false;
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
@@ -13968,6 +13967,11 @@ pub const DB = struct {
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         if (try @import("artifact_publication.zig").authority(&read) != null) return false;
+        // Derive the selected frontier and counts from one cut, using the
+        // same source list. Older journals may lack the per-source revision.
+        const target = try replay_source_mod.artifactTargetAtCut(alloc, &read, sources, applied, null) orelse
+            try self.probeDerivedReplayTargetSequence(alloc, self.core.replaySource(), .{ .name = intent.index_name, .kind = intent.kind }, applied);
+        if (applied < target or checkpoint.applied_sequence < target) return false;
         for (sources) |source| {
             const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, intent.index_name, source, plan.plan());
             defer alloc.free(scope);
@@ -13976,7 +13980,7 @@ pub const DB = struct {
             if (counts.produced == null or counts.skipped == null or counts.terminal_failed != 0 or
                 counts.produced.? +| counts.skipped.? != total) return false;
         }
-        return true;
+        return plan.generation() == self.core.index_manager.writePlanGeneration();
     }
 
     /// Atomic managed admission normally defers the canonical derived worker
@@ -13994,12 +13998,9 @@ pub const DB = struct {
     ) !void {
         if (!self.start_index_workers or self.executor.appliedSequence(intent.index_name) != null) return;
 
-        const configs = try self.core.listIndexes(alloc);
-        defer types.freeIndexConfigs(alloc, configs);
-        const cfg = for (configs) |candidate| {
-            if (std.mem.eql(u8, candidate.name, intent.index_name)) break candidate;
-        } else return error.IndexNotFound;
-        if (cfg.kind != intent.kind or types.indexConfigHash(cfg) != intent.config_hash) {
+        // Callers hold apply or a catalog read lease across this check.
+        const cfg = self.core.index_manager.get(intent.index_name) orelse return error.IndexNotFound;
+        if (cfg.kind != intent.kind or types.indexConfigHash(cfg.*) != intent.config_hash) {
             return error.IndexConfigMismatch;
         }
 
@@ -17105,18 +17106,24 @@ pub const DB = struct {
         );
     }
 
-    fn retireServiceableInitialBuild(self: *DB, alloc: Allocator, repair_id: u128, intent: index_repair_state.IndexRepairIntent) !bool {
-        if (!try self.managedAdmissionGenerationIsServiceable(alloc, intent)) return false;
-        try self.ensureManagedAdmissionCanonicalWorker(alloc, intent);
-        if (intent.kind == .full_text) {
-            const text = self.core.textIndexEntry(intent.index_name) orelse return error.IndexNotFound;
-            try self.core.index_manager.rebuildState(.full_text, text.rebuild_root_path, text.config).clearWithIo(self.core.index_manager.checkpointIo());
+    fn retireServiceableInitialBuild(self: *DB, alloc: Allocator, repair_id: u128, intent: index_repair_state.IndexRepairIntent) !?IndexRepairAdvanceResult {
+        {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            if (!try self.managedAdmissionGenerationIsServiceable(alloc, intent)) return null;
+            try self.ensureManagedAdmissionCanonicalWorker(alloc, intent);
+            // A receipt proof already requires absence of a rebuild cursor.
+            // Never clear one that appeared after that observation.
+            if (intent.kind == .full_text and intent.trigger != .replay_artifact_unavailable) {
+                const text = self.core.textIndexEntry(intent.index_name) orelse return error.IndexNotFound;
+                try self.core.index_manager.rebuildState(.full_text, text.rebuild_root_path, text.config).clearWithIo(self.core.index_manager.checkpointIo());
+            }
         }
         if (intent.candidate_relative_path != null) {
             try self.discardInactiveIndexRepairCandidate(alloc, repair_id);
         }
         try self.removeIndexRepairIntentAndPin(alloc, repair_id);
-        return true;
+        return .{ .repair_id = repair_id, .attempted = true, .repaired = true };
     }
 
     fn restoreMissingReceiptCounts(self: *DB, alloc: Allocator, index: []const u8, generation: u64, deadline: ?u64) !?bool {
@@ -17281,13 +17288,23 @@ pub const DB = struct {
             entry.intent.revision +|= 1;
         }
 
-        const cfg_ptr = self.core.index_manager.get(entry.intent.index_name) orelse {
-            try self.recordIndexRepairAttemptFailure(alloc, repair_id, "index_configuration_missing", true);
-            result.terminal = true;
-            return result;
+        // The repair lease serializes one name. Unrelated structural writes
+        // can move every inline entry. Copy only for phases that need the
+        // configuration after the pin is dropped, never for a source page.
+        const source_page = entry.intent.phase == .detected and entry.intent.source_replay_state == .pending;
+        var owned_config: ?types.IndexConfig = null;
+        defer if (owned_config) |*config| config.deinit(alloc);
+        const config_error: ?[]const u8 = blk: {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            const current = self.core.index_manager.get(entry.intent.index_name) orelse break :blk "index_configuration_missing";
+            if (current.kind != entry.intent.kind or types.indexConfigHash(current.*) != entry.intent.config_hash)
+                break :blk "index_configuration_changed";
+            if (!source_page and !effective_options.source_replay_only) owned_config = try types.IndexConfig.clone(alloc, current.*);
+            break :blk null;
         };
-        if (cfg_ptr.kind != entry.intent.kind or types.indexConfigHash(cfg_ptr.*) != entry.intent.config_hash) {
-            try self.recordIndexRepairAttemptFailure(alloc, repair_id, "index_configuration_changed", true);
+        if (config_error) |reason| {
+            try self.recordIndexRepairAttemptFailure(alloc, repair_id, reason, true);
             result.terminal = true;
             return result;
         }
@@ -17299,7 +17316,7 @@ pub const DB = struct {
             return result;
         }
 
-        if (entry.intent.phase == .detected and entry.intent.source_replay_state == .pending) {
+        if (source_page) {
             // Managed DDL installs the generator for future writes under the
             // synchronous structural fence, but existing-row discovery belongs
             // to this durable bounded owner. Append one primary-store page,
@@ -17434,13 +17451,12 @@ pub const DB = struct {
         }
 
         if (effective_options.source_replay_only) {
-            if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) {
-                result.attempted = true;
-                result.repaired = true;
-            } else result.deferred = true;
+            if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
+            result.deferred = true;
             return result;
         }
 
+        const repair_cfg = owned_config.?;
         // A managed admission can become queryable before its exact physical
         // cardinality is known. Publish that identity proof before either
         // queryability exit below: the snapshot is ordered with foreground
@@ -17449,7 +17465,7 @@ pub const DB = struct {
         // index forever because no subsequent path owned counter bootstrap.
         self.ensureDenseArtifactTargetCounterForRepair(
             alloc,
-            cfg_ptr.*,
+            repair_cfg,
             repair_id,
             effective_options.cancel_check,
         ) catch |err| switch (err) {
@@ -17482,11 +17498,7 @@ pub const DB = struct {
         // runtime while this managed admission is already complete. Letting
         // unrelated producer work win here keeps a healthy durable intent at
         // the head of a one-slot repair queue forever.
-        if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) {
-            result.attempted = true;
-            result.repaired = true;
-            return result;
-        }
+        if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
 
         // Progressive admission has already published a trustworthy canonical
         // generation. Keep serving and advancing that generation instead of
@@ -17494,11 +17506,16 @@ pub const DB = struct {
         // admission regress from queryable_partial back to fail-closed. The
         // durable intent remains pending and the stronger proof above retires
         // it once coverage and replay converge.
-        if (try self.managedAdmissionGenerationIsQueryable(alloc, entry.intent) or
-            (entry.intent.phase == .detected and entry.intent.source_replay_state == .complete and
-                try self.receiptReplayTextQueryable(alloc, entry.intent)))
-        {
-            const observed_sequence = try self.managedIndexAppliedSequence(alloc, entry.intent.index_name);
+        const serving_sequence: ?u64 = blk: {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            if (try self.managedAdmissionGenerationIsQueryable(alloc, entry.intent) or
+                (entry.intent.phase == .detected and entry.intent.source_replay_state == .complete and
+                    try self.receiptReplayTextQueryable(alloc, entry.intent)))
+                break :blk try self.managedIndexAppliedSequence(alloc, entry.intent.index_name);
+            break :blk null;
+        };
+        if (serving_sequence) |observed_sequence| {
             // Selection's slow-audit grant is authority for one exact durable
             // revision, not for the whole owned turn. Claim it with a durable
             // CAS immediately before using the queryable shortcut. Besides
@@ -17514,6 +17531,8 @@ pub const DB = struct {
             // evidence of damaged artifacts. A certified partial generation
             // must continue through its canonical worker even when provider
             // failures or new writes keep source coverage incomplete.
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
             try self.ensureManagedAdmissionCanonicalWorker(alloc, entry.intent);
             if (!try self.deferIndexRepairUntilTargetOrAudit(
                 alloc,
@@ -17548,6 +17567,8 @@ pub const DB = struct {
                     // not yet been reached; after that, the bounded audit owns
                     // coverage completion, including terminal/skipped output
                     // which produces no index watermark edge.
+                    var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+                    defer lease.release();
                     const observed_sequence = try self.managedIndexAppliedSequence(alloc, entry.intent.index_name);
                     if (!try self.deferIndexRepairUntilTargetOrAudit(
                         alloc,
@@ -17577,7 +17598,7 @@ pub const DB = struct {
         // but creating an apparently valid empty candidate from missing source
         // metadata is still unsafe. Full per-artifact validation remains part
         // of the shadow build.
-        self.validateIndexRepairSourcePreflight(alloc, cfg_ptr.*) catch |err| {
+        self.validateIndexRepairSourcePreflight(alloc, repair_cfg) catch |err| {
             const err_name = if (err == error.RepairSourceCoverageIncomplete)
                 "dense_artifact_coverage_missing"
             else
@@ -17588,8 +17609,14 @@ pub const DB = struct {
             return result;
         };
 
-        const active_index_bytes = self.core.index_manager.activeIndexStorageBytes(entry.intent.index_name) catch 0;
-        const source_estimate = self.artifactBackedDenseRepairEstimate(alloc, cfg_ptr.*) catch 0;
+        // A directory walk can be long. Only the inline algebraic owner
+        // needs a catalog pin. The repair lease already protects this root.
+        const active_index_bytes = if (repair_cfg.kind == .algebraic) blk: {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            break :blk self.core.index_manager.activeIndexStorageBytes(repair_cfg.name) catch 0;
+        } else self.core.index_manager.activeIndexDirectoryBytes(repair_cfg.name) catch 0;
+        const source_estimate = self.artifactBackedDenseRepairEstimate(alloc, repair_cfg) catch 0;
         var estimated_candidate_bytes = @max(
             entry.intent.estimated_candidate_bytes,
             @max(options.estimated_candidate_bytes, @max(active_index_bytes, source_estimate)),
@@ -17743,7 +17770,7 @@ pub const DB = struct {
                 // A shadow rebuild consumes stored embedding artifacts and
                 // cannot repair one missing below its snapshot floor. Re-arm
                 // the managed producer from primary documents first.
-                const artifact_names = try index_manager_mod.denseConfigArtifactNamesAlloc(alloc, cfg_ptr.*);
+                const artifact_names = try index_manager_mod.denseConfigArtifactNamesAlloc(alloc, repair_cfg);
                 defer {
                     for (artifact_names) |name| alloc.free(name);
                     alloc.free(artifact_names);
@@ -39933,8 +39960,8 @@ pub const DB = struct {
             var key = std.ArrayList(u8).empty;
             for (stored.documents, 0..) |document, i| {
                 if (recovery) |rows| if (rows[i].paths.items.len == 0) continue;
-                const row = if (!scoped) try view.storedReplayInputs(scratch, stored.extracted[i], &supplied) else null;
-                if (!scoped and row == null) continue;
+                const raw = if (scoped) null else (try stored.extracted[i].logicalJson()) orelse continue;
+                const row = if (raw) |json| try view.storedReplayInputs(scratch, json, &stored.extracted[i], null, &supplied) else null;
                 for (outputs.items) |output| {
                     if (recovery) |rows| if (!rows[i].requires(enrichment_types.generatedOutputName(output.ref))) continue;
                     const template = view.generated_templates[output.ordinal];
@@ -121929,6 +121956,15 @@ test "producer readiness local receipt migration retires only after source and c
     var entry = try db.loadIndexRepairEntryById(alloc, id);
     defer entry.deinit(alloc);
     try std.testing.expect(try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    // An unrelated structural publication may be moving the inline index
+    // array. The per-index repair lease alone cannot protect those pointers.
+    {
+        try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+        defer db.endIndexCatalogBarrier();
+        const paused = try db.advanceIndexRepairIntent(alloc, id, .{ .source_replay_only = true });
+        try std.testing.expect(paused.busy and !paused.attempted and !paused.repaired);
+        try std.testing.expectEqual(id, (try db.indexRepairIdForIndex(alloc, cfg.name)).?);
+    }
     // Synchronous publication precedes its replay invalidation turn. The
     // current revision's receipt must survive that turn after an overwrite.
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"gold submarine\"}" }}, .sync_level = .full_index });

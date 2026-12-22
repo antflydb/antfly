@@ -927,6 +927,12 @@ pub const State = struct {
     /// Called only for a currently planned primary document. Obsolete producer
     /// definitions can retire without forgiving another producer's retry clock.
     pub fn prepareDocument(self: *State, a: A, encoded: []const u8, source_digest: ?[32]u8, definitions: []const u64, now_ms: u64) !PreparedDocument {
+        return self.prepareSelection(a, encoded, source_digest, definitions, now_ms, null);
+    }
+
+    /// A producer-scoped journal record cannot retire budgets from other
+    /// records simply because it does not include their definitions.
+    pub fn prepareSelection(self: *State, a: A, encoded: []const u8, source_digest: ?[32]u8, definitions: []const u64, now_ms: u64, selected_sequence: ?u64) !PreparedDocument {
         var changed = false;
         var delayed: std.ArrayListUnmanaged(u64) = .empty;
         defer delayed.deinit(a);
@@ -941,6 +947,10 @@ pub const State = struct {
             while (j < ticket.budgets.items.len) {
                 const budget = ticket.budgets.items[j];
                 if (budget.logical_fingerprint != 0 and std.mem.indexOfScalar(u64, definitions, budget.logical_fingerprint) == null) {
+                    if (selected_sequence != null and ticket.sequence != selected_sequence.?) {
+                        j += 1;
+                        continue;
+                    }
                     self.invalidateBudgetIndex();
                     _ = ticket.budgets.swapRemove(j);
                     ticket.dirty = true;
