@@ -1078,7 +1078,9 @@ def owner_link_fault(request, monkeypatch):
     fault_type = CdcUploadFault if request.param.startswith("cdc_") else OwnerLinkFault
     fault = fault_type(request.param)
     proxy_raft = request.node.callspec.params.get("crash") == "raft_quorum"
-    upstreams = [None] * 6
+    options = request.node.callspec.params.get("three_by_three_backup_cluster")
+    owners = options.get("data_node_count", 3) if isinstance(options, dict) else 3
+    upstreams = [None] * (2 * owners)
 
     def handler(index):
         class Proxy(BaseHTTPRequestHandler):
@@ -1097,7 +1099,11 @@ def owner_link_fault(request, monkeypatch):
                 # Only inspect owner control traffic; Raft payloads pass
                 # through unchanged unless the quorum outage is active.
                 control = {}
-                if index < 3 and self.command == "POST" and "/internal/" in self.path:
+                if (
+                    index < owners
+                    and self.command == "POST"
+                    and "/internal/" in self.path
+                ):
                     # Test-only metadata: the original wire bytes below
                     # are forwarded unchanged to the actual owner.
                     control = parse_owner_control(body, self.path)
@@ -1106,18 +1112,18 @@ def owner_link_fault(request, monkeypatch):
                             index,
                             self.headers.get("X-Antfly-Catalog-Route-Fence"),
                         )
-                raft_blocked = index >= 3 and fault.raft_cut.is_set()
-                if index < 3:
+                raft_blocked = index >= owners and fault.raft_cut.is_set()
+                if index < owners:
                     fault.observe_request(control)
                 if raft_blocked:
                     fault.raft_seen.set()
-                if raft_blocked or (index < 3 and fault.block(index, control)):
+                if raft_blocked or (index < owners and fault.block(index, control)):
                     self.send_response(503)
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
                     self.end_headers()
                     return
-                if index < 3 and "status" in control.get("operation", {}):
+                if index < owners and "status" in control.get("operation", {}):
                     # Explicit slow-owner case only: each probe fits the
                     # production turn budget, but two serial probes do not.
                     time.sleep(fault.status_delay_s)
@@ -1134,10 +1140,10 @@ def owner_link_fault(request, monkeypatch):
                         },
                         timeout=10,
                     ) as response:
-                        if index < 3:
+                        if index < owners:
                             fault.observe_response(index, control, response)
                         if (
-                            index < 3
+                            index < owners
                             and 200 <= response.status_code < 300
                             and fault.drop_reply(index, control)
                         ):
@@ -1159,7 +1165,7 @@ def owner_link_fault(request, monkeypatch):
                                 if name == key and field == value:
                                     self.send_header(name, field)
                         self.send_header("Content-Length", str(len(response.content)))
-                        if index < 3:
+                        if index < owners:
                             self.send_header("Connection", "close")
                         self.end_headers()
                         self.wfile.write(response.content)
@@ -1184,7 +1190,7 @@ def owner_link_fault(request, monkeypatch):
 
     with ExitStack() as cleanup:
         urls = []
-        for index in range(6 if proxy_raft else 3):
+        for index in range(2 * owners if proxy_raft else owners):
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler(index))
             server.daemon_threads = False
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1197,7 +1203,7 @@ def owner_link_fault(request, monkeypatch):
 
         def command(cluster, index):
             upstreams[index] = cluster.data_urls[index]
-            upstreams[index + 3] = (
+            upstreams[index + owners] = (
                 f"http://{cluster.host}:{cluster.data_raft_ports[index]}"
             )
             result = [
@@ -1206,7 +1212,7 @@ def owner_link_fault(request, monkeypatch):
                 urls[index],
             ]
             if proxy_raft:
-                result.extend(["--raft-advertise-url", urls[index + 3]])
+                result.extend(["--raft-advertise-url", urls[index + owners]])
                 # Use a realistic heartbeat interval through the Python test
                 # proxy; 5ms stress ticks swamp scheduling and port budgets.
                 set_command_option(result, "--raft-tick-ms", "50")

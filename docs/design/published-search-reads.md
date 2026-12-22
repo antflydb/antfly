@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1271 at `5d331ba0e5` returned 7,123 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1271 reported no internal waits or public failures. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1271 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1320 at `379c719e22` returned 7,347 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1320 reported no internal waits or public failures. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1320 retired 1,224 decisions. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
@@ -75,14 +75,33 @@ child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
-### Abort delivery and restart qualification at `5d331ba0e5`
+### Main release workload at `379c719e22`
 
-- [x] Run 1270 covered the two leader-unavailable errors, a lost
-  response, an expired deadline, an already resolved follower and
-  persistent unavailability during topology change or row-policy denial.
-  Commit and abort use the same rediscovery eligibility rules. A durable
-  abort with unresolved follower intents blocks a topology replan.
-  No terminal policy error is replaced by a retryable routing error.
+Run 1320 used the same stripped executable as run 1319 after all 27
+distributed cases passed. Run `scripts/ci/zig-statement-ladder.sh release`
+to build and repeat the complete sequence. The final profile is
+`distributed-120000-16-20` with 1,200 replacements and resource sampling.
+All 7,347 reads returned the exact batch and hourly histogram. One
+activation route change was recaptured. No public failures or internal
+waits were observed. Eight commits overlapped one slow scan. All 1,224
+decisions retired. The test took 1,310.63 seconds including setup and idle.
+
+| Metric | Run 1271 | Run 1320 |
+|---|---:|---:|
+| Reads/s | 6.71 | 6.56 |
+| Materialized p99 (ms) | 1,356 | 1,410 |
+| Forced scan p99 (ms) | 4,281 | 4,803 |
+| Batch p99 (ms) | 2,050 | 2,369 |
+| Peak combined RSS (KiB) | 1,599,264 | 1,475,328 |
+| Combined RSS on resume (KiB) | 353,232 | 1,188,928 |
+| Peak combined disk (KiB) | 613,404 | 605,072 |
+
+- [ ] Explain higher resume RSS and slower scan and batch tails under
+  controlled load. Peak RSS alone cannot establish reclamation. Compare
+  live owner resources with allocator and resident memory after idle.
+
+### Disjoint placement and remote admission through `379c719e22`
+
 - [x] Incremental voter placement, `424e9855bb`. Run 1278 assigned both
   groups to the same voters. The new test failed in 1279 and all 18
   planner tests passed in 1280 after counting established assignments
@@ -107,9 +126,37 @@ and the actual leader path. Keep the gate open until both pass.
   committed and all 372 measured reads matched, including 12 first reads
   after restart. Each run required all observed decisions to retire.
   These are local results. They do not identify a production cause.
-- [ ] Repeat the cumulative topology gate. On `5d331ba0e5`, 11 split
+- [x] Main cold Raft admission. Run 1318 at `3a6e81434c` passed small
+  (265 reads in a 21.62 s test, 419 ms read p99, 9 decisions retired)
+  and medium (179 reads in 47.08 s, 1,346 ms read p99, 35 retired).
+  Both ten-second isolation cases, activation probes and indexed restart
+  passed. The first cold read after stopping all three Raft voters failed
+  with 503. A catalog-acknowledged NotLeader at admission became
+  RetainedReadRestartRequired. Require the same bounded leader discovery
+  as local admission. A lost response or issued cursor remains terminal.
+  At `379c719e22` only an acknowledged, exact admission rejection can
+  report remote leadership loss to the existing bounded discovery loop.
+  Run 1319 passed the cold read on both engines.
+- [x] Main cumulative topology gate. Run 1319 at `379c719e22` passed
+  206 component test executions and all 27 distributed cases using
+  `scripts/ci/zig-statement-ladder.sh topology` with `-Dstrip=true -j1`.
+  Small completed 217 reads in a 19.33 s test and medium 96 in 35.81 s.
+  The two runs retired all 9 and 35 decisions respectively. Recovery
+  at prepare, commit and seal took 329.37, 23.81 and 24.53 s without
+  resubmission. Disjoint activation, owner change, restore, catalog
+  activation, participant loss and all ten split variants passed.
+  Earlier evidence follows. On `5d331ba0e5`, 11 split
   tests passed in run 1277 and five failover and participant tests in
   1282. These precede the new placement and capture changes.
+
+### Abort delivery and restart qualification at `5d331ba0e5`
+
+- [x] Run 1270 covered the two leader-unavailable errors, a lost
+  response, an expired deadline, an already resolved follower and
+  persistent unavailability during topology change or row-policy denial.
+  Commit and abort use the same rediscovery eligibility rules. A durable
+  abort with unresolved follower intents blocks a topology replan.
+  No terminal policy error is replaced by a retryable routing error.
 - [x] Run 1271, `scripts/ci/zig-statement-ladder.sh release` with
   `-Dstrip=true -j1`. All 186 component executions and 13 distributed
   cases passed. Small took 20.70 s and medium 38.05 s. Both ten-second
@@ -414,7 +461,16 @@ and the actual leader path. Keep the gate open until both pass.
   with no leaks reported. Ordinary writes still wait for publication.
   Hidden staging pages wait for replay and the final restore seal checks
   complete vector coverage before publication. Repeat on the backport.
-- [ ] Exercise remote completion and retention expiry on disjoint voter
+- [x] Main remote completion across disjoint QuePaxa groups at
+  `379c719e22`. Runs 1321–1326 passed in 9.79–13.15 s each. A seventh
+  frontend with no local participant submitted the batch. Block follower
+  resolution after durable commit, observe 202, kill the submitter and
+  all three coordinator voters, then recover the original decision before
+  restarting the submitter. All seven data nodes returned the replacement
+  hour above the seed revision. Run 1327 passed both related Raft cases.
+  This additional gate ran separately after 1319 and is now part of
+  `topology`.
+- [ ] Exercise retention expiry on disjoint voter
   sets. A co-located two-group test cannot establish network delivery.
   Retain the mounted activation gate until recovery, placement changes
   and rollback are qualified.
@@ -1474,7 +1530,8 @@ Physical sequence numbers can differ across replicas. Require every commit
 and abort to retire. A skipped case fails qualification.
 Select `recovery` to also interrupt the coordinator at prepare, commit
 and seal in separate fixtures. Select `topology` to add two disjoint
-RF3 QuePaxa groups on six data voters, owner replacement, restore,
+RF3 QuePaxa groups on six data voters, a separate seventh-frontend
+completion fault, owner replacement, restore,
 catalog activation, lost participant replies and ten Raft split cases.
 Only `release` adds the 1,200-rotation
 120,000-row gate with a minute of idle sampling and a resumed read.
@@ -1497,7 +1554,7 @@ attempt and never resubmit an ambiguous stateless batch.
 | Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1141 and 1142 passed in 35.15 and 34.49 s with 93 and 85 reads. Each retired all 35 decisions. Both logged a topology change during activation and no internal waits. |
 | Isolation | Unrelated writes, quorum reads and histograms finish during separate ten-second commit and projection pauses. A fresh coordinator reads an unseen frontier after a single-shard update. | 1143 passed commit in 28.09 s, projection in 22.81 s and restart in 14.57 s. Materialized and exact scans agreed on the cold revision. |
 | Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1142 at `e3a26a38e8` recovered after prepare, commit and seal in 331.12, 20.95 and 23.53 s respectively. |
-| Topology | No masked activation errors, remote reads on both groups, restart, single submission, complete decision retirement and split recovery | Pending cumulative run. |
+| Topology | No masked activation errors, remote reads on both groups, restart, single submission, complete decision retirement and split recovery | Main 1319 passed all 15 additional cases after the 12 isolation and recovery workloads. |
 | Release | 120,000 rows, 16 shards, 1,200 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1142 passed in 1,175.93 s including idle and resume. All 6,644 reads matched. All 1,224 decisions retired. |
 
 Run 1155 at `da2c9217d7` repeated the 112 component tests and the

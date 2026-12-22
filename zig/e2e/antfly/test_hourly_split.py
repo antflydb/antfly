@@ -681,10 +681,11 @@ class DebtGate(FreezeGate):
     def terminals(self):
         return cluster_terminal_events(self.cluster.data_log_paths)
 
-    def hold_commit(self, name, docs):
+    def hold_commit(self, name, docs, *, base=None):
         # A data frontend can serve a local participant without an RPC.
         # Use a metadata-only frontend so even BEGIN crosses the proxy.
-        base = self.cluster.metadata_leader_public_url(timeout_s=30)
+        if base is None:
+            base = self.cluster.metadata_leader_public_url(timeout_s=30)
         response = requests.post(
             f"{base}/tables/{name}/batch",
             json={"inserts": docs, "sync_level": "write"},
