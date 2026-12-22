@@ -189,6 +189,9 @@ fn initSharedEntry(allocator: Allocator, namespace: backend_types.Namespace, key
 }
 
 pub const State = struct {
+    // Assigned under Backend.mu when publishing a read-only memtable.
+    // Meaningful only together with that backend's pinned run version.
+    snapshot_id: u64 = 0,
     retired_next: ?*State = null,
     account: ?*memory_account.Account = null,
     entries: std.ArrayListUnmanaged(OwnedEntry) = .empty,

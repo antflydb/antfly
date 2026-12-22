@@ -7015,6 +7015,11 @@ pub const DB = struct {
     pub fn nextLsmMaintenanceWakeDelayNsBestEffort(self: *DB) ?u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("nextLsmMaintenanceWakeDelayNsBestEffort", .{self}) catch @panic("incompatible storage owner");
         var delay_ns = self.core.primary_store_owner.nextLsmMaintenanceWakeDelayNsBestEffort();
+        if (self.core.index_manager.resource_manager) |manager| {
+            if (manager.nextTrimDelayNs()) |candidate| {
+                delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
+            }
+        }
         if (self.core.index_manager.nextLsmMaintenanceWakeDelayNsBestEffort()) |candidate| {
             delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
         }
@@ -7408,6 +7413,7 @@ pub const DB = struct {
         };
         const cancellation: ?types.CancellationToken = if (manager) |m| .fromAtomic(&m.physical_maintenance_stopping) else null;
         if (cancellation) |token| try token.check();
+        if (manager) |m| _ = m.trimAfterIngest();
         var replication_mutation = if (self.replicationMutationBarrier()) |barrier|
             if (cancellation) |token| try barrier.acquireSharedChecked(Stop{ .token = token }) else barrier.acquireShared()
         else
@@ -7461,6 +7467,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("runLsmMaintenanceStepBestEffort", .{self});
         if (self.core.index_manager.resource_manager) |manager| {
             if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+            _ = manager.trimAfterIngest();
         }
         // Use the same debt and due-work signals as the admitted path. Idle
         // polls must not advance the replay revision seen by hybrid readers.

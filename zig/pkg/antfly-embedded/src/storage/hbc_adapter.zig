@@ -54,6 +54,70 @@ fn atomicFetchAddU64(value: *u64, operand: u64, comptime order: std.builtin.Atom
 const backend_erased = @import("backend_erased.zig");
 const backend_types = @import("backend_types.zig");
 const hbc_backend = @import("hbc_backend.zig");
+var bench_memory_attribution_cache: std.atomic.Value(u8) = .init(0);
+pub fn memoryAttributionEnabled() bool {
+    const cached = bench_memory_attribution_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    if (comptime builtin.os.tag == .freestanding) {
+        bench_memory_attribution_cache.store(1, .monotonic);
+        return false;
+    }
+    const raw_z = platform.env.getenvZ("ANTFLY_BENCH_MEMORY_ATTRIBUTION") orelse {
+        bench_memory_attribution_cache.store(1, .monotonic);
+        return false;
+    };
+    const raw = std.mem.span(raw_z);
+    const enabled = !(std.mem.eql(u8, raw, "0") or
+        std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "no"));
+    bench_memory_attribution_cache.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+// Count actual allocations once, regardless of how many readers and overlay
+// maps share them. No lock, allocation, or generation traversal at sample time.
+// These are process counters. The manager and shared cache may span indexes.
+const PostingLifetime = struct {
+    var bytes: AtomicU64 = .init(0);
+    var roots: AtomicU64 = .init(0);
+    var overlays: AtomicU64 = .init(0);
+
+    inline fn track() bool {
+        return builtin.is_test or memoryAttributionEnabled();
+    }
+};
+
+pub fn logBenchMemory(cache: ?*Cache, manager: ?*resource_manager_mod.ResourceManager) void {
+    if (!memoryAttributionEnabled()) return;
+    std.log.info("antfly_bench_posting_memory roots={} overlays={} value_blob_bytes={} hot_leaf_bytes={}", .{
+        PostingLifetime.roots.load(.monotonic),
+        PostingLifetime.overlays.load(.monotonic),
+        PostingLifetime.bytes.load(.monotonic),
+        vectorindex_quantized_directory.hotLeafBytes(),
+    });
+    if (cache) |c| {
+        if (c.mutex.tryLockShared()) {
+            const stats = snapshotHbcCacheStats(&c.global_stats);
+            c.mutex.unlockShared();
+            std.log.info("antfly_bench_hbc_memory nodes={} quantized={} vectors={} metadata={} pinned={} accounted={}", .{
+                stats.node.used_bytes,                               stats.quantized.used_bytes,      stats.vector.used_bytes, stats.metadata.used_bytes,
+                c.physical_accounting.pinned_bytes.load(.monotonic), c.physical_accounting.current(),
+            });
+        }
+    }
+    if (manager) |m| {
+        const stats = m.snapshot();
+        std.log.info("antfly_bench_dense_memory apply={} search={} repair={} vector_build={} host={} reclaimed={}", .{
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_apply_working_set)].used_bytes,
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_search_working_set)].used_bytes,
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_repair_working_set)].used_bytes,
+            stats.slices[@backingInt(resource_manager_mod.Slice.dense_vector_block_build_working_set)].used_bytes,
+            stats.memory.used_bytes,
+            stats.reclaimed_bytes,
+        });
+    }
+}
+
 fn hotPostingLimit() usize {
     if (builtin.os.tag != .linux or !builtin.link_libc) return 0;
     const value = std.c.getenv("ANTFLY_EXPERIMENT_HOT_POSTING_MIB") orelse return 0;
@@ -71,7 +135,7 @@ const PostingReadPolicy = struct {
 
     fn current() @This() {
         const perf = @import("dense_perf_experiments.zig");
-        const refill = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS");
+        const refill = builtin.os.tag == .linux and perf.enabledDefault("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS", true);
         return .{
             .hot_limit = hotPostingLimit(),
             .refill = refill,
@@ -86,6 +150,14 @@ const PostingReadPolicy = struct {
         if (mapped) directory.enableHotLeaves(self.hot_limit);
     }
 };
+
+test "checkpoint patch window ordered posting refill defaults on for Linux and sampling stays opt-in" {
+    const perf = @import("dense_perf_experiments.zig");
+    const policy = PostingReadPolicy.current();
+    const refill = builtin.os.tag == .linux and (perf.enabledOverride("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS") orelse true);
+    try std.testing.expectEqual(refill, policy.refill);
+    try std.testing.expectEqual(refill and (perf.enabledOverride("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY") orelse false), policy.sample);
+}
 
 const posting_segment_store_mod = @import("posting_segment_store.zig");
 const resource_manager_mod = @import("resource_manager.zig");
@@ -354,19 +426,30 @@ const HbcPhysicalAccounting = struct {
 
     fn reserveWithLimit(self: *HbcPhysicalAccounting, bytes: u64, optional_limit: ?u64) bool {
         if (bytes == 0) return true;
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        const next = std.math.add(u64, self.current_bytes, bytes) catch return false;
-        if (optional_limit) |limit| if (next > limit) return false;
-        if (self.resource_manager) |manager| {
-            if (optional_limit != null) {
-                manager.adjustUsageOnce(.hbc_node_metadata_cache, &self.current_bytes, next) catch return false;
-            } else manager.adjustUsage(.hbc_node_metadata_cache, &self.current_bytes, next) catch return false;
-        } else {
-            self.current_bytes = next;
+        var can_reclaim = optional_limit == null;
+        while (true) {
+            const denied = admission: {
+                lockAtomic(&self.mutex);
+                defer self.mutex.unlock();
+                const next = std.math.add(u64, self.current_bytes, bytes) catch return false;
+                if (optional_limit) |limit| if (next > limit) return false;
+                if (self.resource_manager) |manager| {
+                    manager.adjustUsageOnce(.hbc_node_metadata_cache, &self.current_bytes, next) catch |err| {
+                        if (!can_reclaim or err != error.ResourceBudgetExceeded) return false;
+                        break :admission manager;
+                    };
+                } else {
+                    self.current_bytes = next;
+                }
+                self.published_bytes.store(self.current_bytes, .release);
+                return true;
+            };
+            // Pressure can synchronously evict a patch charged to this same
+            // ledger. Let it release the charge, then recompute the balance
+            // under the lock. A speculative fill never enters this path.
+            can_reclaim = false;
+            if (denied.reclaimForAllocation(.hbc_node_metadata_cache, bytes) == 0) return false;
         }
-        self.published_bytes.store(self.current_bytes, .release);
-        return true;
     }
 
     fn release(self: *HbcPhysicalAccounting, bytes: u64, was_pinned: bool) void {
@@ -384,6 +467,15 @@ const HbcPhysicalAccounting = struct {
         }
         self.published_bytes.store(self.current_bytes, .release);
         if (was_pinned) _ = self.pinned_bytes.fetchSub(bytes, .monotonic);
+    }
+
+    fn tryDetach(self: *HbcPhysicalAccounting, source: *u64, bytes: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        const manager = self.resource_manager orelse return false;
+        if (!manager.tryDetachUsage(.hbc_node_metadata_cache, source, &self.current_bytes, bytes)) return false;
+        self.published_bytes.store(self.current_bytes, .release);
+        return true;
     }
 
     fn observeAllocate(self: *HbcPhysicalAccounting, bytes: u64) void {
@@ -1128,6 +1220,9 @@ pub const Cache = struct {
     metadata_clock: std.ArrayListUnmanaged(HbcSharedClockEntry) = .empty,
     metadata_hand: usize = 0,
     namespace_paths: std.AutoHashMapUnmanaged(u64, HbcNamespacePathRegistration) = .empty,
+    // Count each active namespace once, regardless of its owner count.
+    // Both the map capacity and each weight fit in u32.
+    active_namespace_weight: u64 = 0,
 
     pub fn init(alloc: Allocator) Cache {
         return .{
@@ -1180,10 +1275,11 @@ pub const Cache = struct {
         self.mutex.unlockExclusive();
 
         if (old_manager) |manager| manager.unregisterReclaimer(old_reclaimer);
-        const identity = resource_manager.registerReclaimer(
+        const identity = resource_manager.registerReclaimerWithOptions(
             .hbc_node_metadata_cache,
             self,
             reclaimForResourceManager,
+            .{ .trim = trimIdleEntries },
         ) catch |err| {
             std.log.err("failed to register shared HBC cache reclaimer: {s}", .{@errorName(err)});
             return;
@@ -1380,6 +1476,54 @@ pub const Cache = struct {
         return before -| self.physical_accounting.current();
     }
 
+    const Entry = union(HbcCacheKind) {
+        node: *NodeCacheEntry,
+        quantized: *QuantizedCacheEntry,
+        vector: *VectorCacheEntry,
+        metadata: *MetadataCacheEntry,
+    };
+
+    // Idle callbacks own a fixed-size batch of unborrowed entries. Keep
+    // the physical charge until the last free, but do all allocator work
+    // and a single accounting update outside the striped reader fence.
+    const IdleBatch = struct {
+        entries: [hbc_shared_clock_max_scan_steps]Entry = undefined,
+        len: usize = 0,
+        bytes: u64 = 0,
+        // At most one namespace can retire per unlinked entry.
+        paths: [hbc_shared_clock_max_scan_steps][]u8 = undefined,
+        path_count: usize = 0,
+
+        fn release(self: *IdleBatch, alloc: Allocator, accounting: *HbcPhysicalAccounting) void {
+            for (self.paths[0..self.path_count]) |path| alloc.free(path);
+            for (self.entries[0..self.len]) |item| switch (item) {
+                .node => |entry| releaseNodeCacheEntry(alloc, entry),
+                .quantized => |entry| releaseQuantizedCacheEntry(alloc, entry),
+                .vector => |entry| releaseVectorCacheEntry(alloc, entry),
+                .metadata => |entry| releaseMetadataCacheEntry(alloc, entry),
+            };
+            accounting.release(self.bytes, false);
+        }
+    };
+
+    fn trimIdleEntries(context: *anyopaque, target: u64) u64 {
+        const self: *Cache = @ptrCast(@alignCast(context));
+        if (target == 0 or !self.mutex.tryLockExclusive()) return 0;
+        var batch: IdleBatch = .{};
+        defer batch.release(self.alloc, &self.physical_accounting);
+        defer self.mutex.unlockExclusive();
+        const policy = (self.resource_manager orelse return 0).tryHbcCachePolicy() orelse return 0;
+        // Sample the dense clocks. Repeatedly searching the namespace maps
+        // from the beginning can take quadratic time under the writer gate.
+        if (self.mostOverQuotaNamespaceLocked(policy.target_bytes, true)) |over| {
+            const freed = trimIdleHbcEntriesLocked(self, &batch, @min(target, over.excess), over.namespace, .{});
+            if (freed != 0) return freed;
+        }
+        const elastic = trimIdleHbcEntriesLocked(self, &batch, target, null, policy);
+        if (elastic != 0 or policy.target_bytes == 0) return elastic;
+        return trimIdleHbcEntriesLocked(self, &batch, target, null, .{});
+    }
+
     pub fn namespaceStats(self: *Cache, namespace: u64) HbcCacheStats {
         self.mutex.lockShared();
         defer self.mutex.unlockShared();
@@ -1484,15 +1628,17 @@ pub const Cache = struct {
         };
 
         const entry = self.namespace_paths.getOrPut(self.alloc, namespace) catch {
-            if (!stats_entry.found_existing) self.removeNamespaceStateIfUnusedLocked(namespace);
+            if (!stats_entry.found_existing) self.removeNamespaceStateIfUnusedLocked(namespace, null);
             self.alloc.free(stable_path);
             return false;
         };
         if (!entry.found_existing) {
             entry.value_ptr.* = .{ .path = stable_path, .active_owners = 1, .weight = weight };
+            self.active_namespace_weight += weight;
             return true;
         }
         if (std.mem.eql(u8, entry.value_ptr.path, stable_path) and entry.value_ptr.weight == weight) {
+            if (entry.value_ptr.active_owners == 0) self.active_namespace_weight += weight;
             entry.value_ptr.active_owners += 1;
             self.alloc.free(stable_path);
             return true;
@@ -1509,7 +1655,8 @@ pub const Cache = struct {
         const registration = self.namespace_paths.getPtr(namespace) orelse return;
         if (!std.mem.eql(u8, registration.path, stable_path) or registration.active_owners == 0) return;
         registration.active_owners -= 1;
-        self.removeNamespaceStateIfUnusedLocked(namespace);
+        if (registration.active_owners == 0) self.active_namespace_weight -= registration.weight;
+        self.removeNamespaceStateIfUnusedLocked(namespace, null);
     }
 
     pub fn invalidatePath(self: *Cache, path: []const u8) void {
@@ -1962,16 +2109,16 @@ pub const Cache = struct {
     }
 
     fn addStatsLocked(self: *Cache, kind: HbcCacheKind, namespace: u64, bytes: u64) !void {
-        const stats = try self.namespaceStatsPtrLocked(namespace);
         addHbcKindBytes(&self.global_stats, kind, bytes);
+        const stats = try self.namespaceStatsPtrLocked(namespace);
         addHbcKindBytes(stats, kind, bytes);
     }
 
-    fn removeStatsLocked(self: *Cache, kind: HbcCacheKind, namespace: u64, bytes: u64) void {
+    fn removeStatsLocked(self: *Cache, kind: HbcCacheKind, namespace: u64, bytes: u64, retired: ?*IdleBatch) void {
         removeHbcKindBytes(&self.global_stats, kind, bytes);
         if (self.namespace_stats.getPtr(namespace)) |stats| {
             removeHbcKindBytes(stats, kind, bytes);
-            if (stats.total_bytes == 0) self.removeNamespaceStateIfUnusedLocked(namespace);
+            if (stats.total_bytes == 0) self.removeNamespaceStateIfUnusedLocked(namespace, retired);
         }
     }
 
@@ -2104,8 +2251,8 @@ pub const Cache = struct {
 
     fn evictOneLocked(self: *Cache, protected: HbcSharedCacheKey) bool {
         if (self.resource_manager) |manager| {
-            if (self.mostOverQuotaNamespaceLocked(manager.hbcCachePolicy().target_bytes)) |namespace| {
-                if (self.evictOneFromNamespaceLocked(namespace, protected)) return true;
+            if (self.mostOverQuotaNamespaceLocked(manager.hbcCachePolicy().target_bytes, false)) |over| {
+                if (self.evictOneFromNamespaceLocked(over.namespace, protected)) return true;
             }
         }
         // First reclaim classes consuming borrowed capacity. Exact vectors are
@@ -2129,29 +2276,44 @@ pub const Cache = struct {
         return false;
     }
 
-    fn mostOverQuotaNamespaceLocked(self: *Cache, target_bytes: u64) ?u64 {
-        if (target_bytes == 0) return null;
-        var total_weight: u64 = 0;
-        var registrations = self.namespace_paths.iterator();
-        while (registrations.next()) |entry| {
-            if (entry.value_ptr.active_owners != 0) total_weight +|= entry.value_ptr.weight;
-        }
-        if (total_weight == 0) return null;
+    const OverQuota = struct { namespace: u64, excess: u64 };
 
-        var selected: ?u64 = null;
-        var selected_excess: u64 = 0;
-        var stats_it = self.namespace_stats.iterator();
-        while (stats_it.next()) |entry| {
-            const registration = self.namespace_paths.get(entry.key_ptr.*) orelse continue;
-            if (registration.active_owners == 0) continue;
-            const share = mulDivU64(target_bytes, registration.weight, total_weight);
-            const excess = entry.value_ptr.total_bytes -| share;
-            if (excess > selected_excess) {
-                selected = entry.key_ptr.*;
-                selected_excess = excess;
+    fn considerNamespaceLocked(self: *Cache, target: u64, namespace: u64, used: u64, best: *?OverQuota) void {
+        if (used == 0) return;
+        const registration = self.namespace_paths.get(namespace) orelse return;
+        if (registration.active_owners == 0) return;
+        const share = mulDivU64(target, registration.weight, self.active_namespace_weight);
+        const excess = used -| share;
+        if (excess != 0 and (best.* == null or excess > best.*.?.excess))
+            best.* = .{ .namespace = namespace, .excess = excess };
+    }
+
+    fn mostOverQuotaNamespaceLocked(self: *Cache, target: u64, comptime idle: bool) ?OverQuota {
+        if (target == 0 or self.active_namespace_weight == 0) return null;
+        if (self.global_stats.total_bytes <= target / self.active_namespace_weight) return null;
+        var best: ?OverQuota = null;
+        if (idle and self.namespace_stats.capacity() > hbc_shared_clock_max_scan_steps) {
+            // A large or formerly busy registry must not extend the reader
+            // fence. Only clocks in this sample can yield an idle victim.
+            var previous: ?u64 = null;
+            inline for (.{ "vector", "metadata", "quantized", "node" }) |name| {
+                const clock = @field(self, name ++ "_clock").items;
+                var slot = @field(self, name ++ "_hand");
+                for (0..@min(clock.len, hbc_shared_clock_max_scan_steps)) |_| {
+                    if (slot >= clock.len) slot = 0;
+                    const namespace = clock[slot].key.namespace;
+                    slot += 1;
+                    if (previous == namespace) continue;
+                    previous = namespace;
+                    const stats = self.namespace_stats.getPtr(namespace) orelse continue;
+                    self.considerNamespaceLocked(target, namespace, stats.total_bytes, &best);
+                }
             }
+        } else {
+            var it = self.namespace_stats.iterator();
+            while (it.next()) |entry| self.considerNamespaceLocked(target, entry.key_ptr.*, entry.value_ptr.total_bytes, &best);
         }
-        return selected;
+        return best;
     }
 
     fn evictOneFromNamespaceLocked(self: *Cache, namespace: u64, protected: HbcSharedCacheKey) bool {
@@ -2326,56 +2488,39 @@ pub const Cache = struct {
         }
     }
 
+    fn unlinkEntryLocked(self: *Cache, comptime kind: HbcCacheKind, key: HbcSharedCacheKey, evicted: bool, retired: ?*IdleBatch) ?@FieldType(Entry, @tagName(kind)) {
+        const name = @tagName(kind);
+        removeSlot(&@field(self, name ++ "_clock"), &@field(self, name ++ "_slots"), key);
+        const removed = @field(self, name ++ "_cache").fetchRemove(key) orelse return null;
+        const entry = removed.value;
+        detachCacheEntry(entry.accounting, entry.namespace_pinned_accounting, entry.namespace, entry.accounted_bytes, entry.refs.load(.acquire), &entry.detached_pinned);
+        self.removeStatsLocked(kind, key.namespace, entry.accounted_bytes, retired);
+        if (evicted) self.noteEvictionLocked(kind, key.namespace);
+        return entry;
+    }
+
     fn removeNodeLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.node_clock, &self.node_slots, key);
-        if (self.node_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateNodeCacheBytes(&removed.value.node);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseNodeCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.node, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.node, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.node, key, evicted, null) orelse return false;
+        releaseNodeCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn removeQuantizedLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.quantized_clock, &self.quantized_slots, key);
-        if (self.quantized_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateQuantizedCacheBytes(&removed.value.quantized);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseQuantizedCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.quantized, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.quantized, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.quantized, key, evicted, null) orelse return false;
+        releaseQuantizedCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn removeVectorLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.vector_clock, &self.vector_slots, key);
-        if (self.vector_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateVectorCacheBytes(removed.value.vector);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseVectorCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.vector, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.vector, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.vector, key, evicted, null) orelse return false;
+        releaseVectorCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn removeMetadataLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        removeSlot(&self.metadata_clock, &self.metadata_slots, key);
-        if (self.metadata_cache.fetchRemove(key)) |removed| {
-            const bytes = estimateMetadataCacheBytes(removed.value.metadata);
-            detachCacheEntry(removed.value.accounting, removed.value.namespace_pinned_accounting, removed.value.namespace, bytes, removed.value.refs.load(.acquire), &removed.value.detached_pinned);
-            releaseMetadataCacheEntry(self.alloc, removed.value);
-            self.removeStatsLocked(.metadata, key.namespace, bytes);
-            if (evicted) self.noteEvictionLocked(.metadata, key.namespace);
-            return true;
-        }
-        return false;
+        const entry = self.unlinkEntryLocked(.metadata, key, evicted, null) orelse return false;
+        releaseMetadataCacheEntry(self.alloc, entry);
+        return true;
     }
 
     fn clearAllLocked(self: *Cache) void {
@@ -2388,12 +2533,15 @@ pub const Cache = struct {
         return stats.total_bytes != 0;
     }
 
-    fn removeNamespaceStateIfUnusedLocked(self: *Cache, namespace: u64) void {
+    fn removeNamespaceStateIfUnusedLocked(self: *Cache, namespace: u64, retired: ?*IdleBatch) void {
         if (self.namespaceHasEntriesLocked(namespace)) return;
         if (self.namespace_paths.get(namespace)) |registration| {
             if (registration.active_owners != 0) return;
             const removed = self.namespace_paths.fetchRemove(namespace) orelse return;
-            self.alloc.free(removed.value.path);
+            if (retired) |batch| {
+                batch.paths[batch.path_count] = removed.value.path;
+                batch.path_count += 1;
+            } else self.alloc.free(removed.value.path);
         }
         for (&self.vector_lookup_stats) |*lookup_stats| _ = lookup_stats.remove(namespace);
         _ = self.namespace_stats.remove(namespace);
@@ -2410,7 +2558,7 @@ pub const Cache = struct {
                 }
             }
             const namespace = victim orelse return;
-            self.removeNamespaceStateIfUnusedLocked(namespace);
+            self.removeNamespaceStateIfUnusedLocked(namespace, null);
         }
     }
 };
@@ -2528,6 +2676,89 @@ fn estimateMetadataCacheBytes(metadata: []const u8) u64 {
 
 const LocalClockState = vectorindex_hbc_runtime.Clock.State;
 
+// Voluntary pressure relief must not unlink a borrowed entry. That would
+// recover no bytes and allow a concurrent miss to allocate a second copy.
+// Both clock layouts have one hand per class. Bound each lock hold by
+// slots examined as well as bytes, including when every entry is leased.
+fn trimIdleHbcEntriesLocked(owner: anytype, batch: *Cache.IdleBatch, target: u64, namespace: ?u64, policy: resource_manager_mod.HbcCachePolicy) u64 {
+    const shared = @TypeOf(owner) == *Cache;
+    const Key = if (shared) HbcSharedCacheKey else u64;
+    var keys: [hbc_shared_clock_max_scan_steps]Key = undefined;
+    inline for (.{ HbcCacheKind.vector, HbcCacheKind.metadata, HbcCacheKind.quantized, HbcCacheKind.node }) |kind| {
+        const name = @tagName(kind);
+        const entries = &@field(owner, name ++ "_cache");
+        const clock = if (shared) @field(owner, name ++ "_clock").items else @field(owner, name ++ "_clock_states");
+        const hand = &@field(owner, name ++ (if (shared) "_hand" else "_clock_hand"));
+        const used = if (shared) hbcKindStats(&owner.global_stats, kind).used_bytes else owner.local_cache_bytes[@backingInt(kind)];
+        const goal = @min(target, used -| policy.protectedBytes(hbcResourceCacheClass(kind)));
+        const start = hand.*;
+        var first_recent: ?struct { slot: usize, key: Key, bytes: u64 } = null;
+        var count: usize = 0;
+        var bytes: u64 = 0;
+        // Select from a stable clock before swap-removal can move other
+        // entries into the sample. A busy ledger leaves every key readable.
+        for (0..@min(keys.len, clock.len)) |_| {
+            if (bytes >= goal) break;
+            const slot = if (hand.* < clock.len) hand.* else 0;
+            hand.* = if (slot + 1 < clock.len) slot + 1 else 0;
+            if (!shared and clock[slot] == .empty) continue;
+            const key = if (shared) clock[slot].key else @field(owner, name ++ "_clock_keys")[slot];
+            if (shared and namespace != null and key.namespace != namespace.?) continue;
+            const entry = entries.get(key).?;
+            if (entry.refs.load(.acquire) != 1) continue;
+            const size = if (shared) entry.accounted_bytes else switch (kind) {
+                .vector => estimateVectorCacheBytes(entry.vector),
+                .metadata => estimateMetadataCacheBytes(entry.metadata),
+                .quantized => estimateQuantizedCacheBytes(&entry.quantized),
+                .node => estimateNodeCacheBytes(&entry.node),
+            };
+            const recent = if (shared) clock[slot].referenced.swap(false, .monotonic) else blk: {
+                const hot = clock[slot] == .referenced;
+                clock[slot] = .cold;
+                break :blk hot;
+            };
+            if (recent) {
+                if (first_recent == null) first_recent = .{ .slot = slot, .key = key, .bytes = size };
+                continue;
+            }
+            keys[count] = key;
+            count += 1;
+            bytes += size;
+        }
+        if (first_recent) |first| {
+            // If every candidate was hot, take one and revisit the cooled
+            // sample next time, even on a sparse local clock.
+            if (bytes < goal) hand.* = first.slot;
+            if (count == 0) {
+                keys[0] = first.key;
+                count = 1;
+                bytes = first.bytes;
+            }
+        }
+        if (count != 0) {
+            if (!shared) {
+                if (!owner.detached_hbc_accounting.tryDetach(&owner.hbc_cache_bytes_accounted, bytes)) {
+                    hand.* = start;
+                    return 0;
+                }
+                owner.local_cache_bytes[@backingInt(kind)] -= bytes;
+                _ = owner.refreshHbcCacheKindBytes();
+            }
+            for (keys[0..count], 0..) |key, i| {
+                const entry = if (shared) owner.unlinkEntryLocked(kind, key, true, batch).? else owner.unlinkLocalEntryLocked(kind, key).?;
+                std.debug.assert(entry.refs.load(.acquire) == 1);
+                std.debug.assert(entry.accounting == if (shared) &owner.physical_accounting else null);
+                entry.accounting = null;
+                batch.entries[i] = @unionInit(Cache.Entry, name, entry);
+            }
+            batch.len = count;
+            batch.bytes = bytes;
+            return bytes;
+        }
+    }
+    return 0;
+}
+
 fn nextHbcClockVictim(keys: []u64, states: []LocalClockState, hand: *usize, protection: HbcCacheProtection, kind: HbcCacheKind) ?u64 {
     const Filter = struct {
         protection: HbcCacheProtection,
@@ -2567,7 +2798,13 @@ const PostingPatchEntry = struct {
     }
     fn release(self: *@This()) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-        self.accounting.release(self.size(), false);
+        const accounting = self.accounting;
+        const bytes = self.size();
+        self.destroy();
+        accounting.release(bytes, false);
+    }
+
+    fn destroy(self: *@This()) void {
         self.alloc.free(self.bytes);
         self.alloc.destroy(self);
     }
@@ -2682,6 +2919,7 @@ const PostingValueReadLease = struct {
 
 const ExperimentalPostingPatchCacheShard = struct {
     mutex: std.atomic.Mutex = .unlocked,
+    idle_hand: u32 = 0,
     values: std.AutoHashMapUnmanaged(u128, *PostingPatchEntry) = .empty,
 
     pub fn deinit(self: *ExperimentalPostingPatchCacheShard, alloc: Allocator) void {
@@ -3111,7 +3349,7 @@ const ExperimentalPostingReadState = struct {
 
     fn attachPatchCacheManager(self: *ExperimentalPostingReadState, manager: *resource_manager_mod.ResourceManager) !void {
         if (self.patch_cache_manager == manager) return;
-        const reclaimer = try manager.registerReclaimer(.hbc_node_metadata_cache, self, reclaimPatchCacheOpaque);
+        const reclaimer = try manager.registerReclaimerWithOptions(.hbc_node_metadata_cache, self, reclaimPatchCacheOpaque, .{ .trim = trimIdlePatches });
         if (self.patch_cache_manager) |old| old.unregisterReclaimer(self.patch_cache_reclaimer);
         self.patch_cache_reclaimer = reclaimer;
         self.patch_cache_accounting.attach(manager);
@@ -3139,6 +3377,57 @@ const ExperimentalPostingReadState = struct {
     fn reclaimPatchCacheOpaque(ptr: *anyopaque, bytes: u64) u64 {
         const self: *ExperimentalPostingReadState = @ptrCast(@alignCast(ptr));
         return self.reclaimPatchCache(bytes);
+    }
+
+    const patch_sample = 64;
+
+    fn trimIdlePatches(ptr: *anyopaque, target: u64) u64 {
+        const self: *ExperimentalPostingReadState = @ptrCast(@alignCast(ptr));
+        if (target == 0 or self.patch_cache_bytes.load(.acquire) == 0) return 0;
+        var retired: [patch_sample]*PostingPatchEntry = undefined;
+        var keys: [patch_sample]u128 = undefined;
+        var count: usize = 0;
+        var bytes: usize = 0;
+        for (&self.patch_cache) |*shard| {
+            if (!shard.mutex.tryLock()) continue;
+            defer shard.mutex.unlock();
+            // Limit inspected entries too. A stripe full of generation pins
+            // should not hold off readers for a full map scan. Only the
+            // numeric hint survives a rehash, never an iterator or pointer.
+            var it = shard.values.iterator();
+            if (shard.idle_hand < shard.values.capacity()) it.index = shard.idle_hand;
+            const start = count;
+            for (0..@min(patch_sample, shard.values.count())) |_| {
+                const item = it.next() orelse wrap: {
+                    it.index = 0;
+                    break :wrap it.next().?;
+                };
+                const entry = item.value_ptr.*;
+                if (entry.generation_pinned or entry.refs.load(.acquire) != 1) continue;
+                keys[count] = item.key_ptr.*;
+                retired[count] = entry;
+                count += 1;
+                bytes += entry.size();
+                if (bytes >= target or count == retired.len) break;
+            }
+            shard.idle_hand = it.index;
+            for (keys[start..count]) |key| {
+                const removed = shard.values.remove(key);
+                std.debug.assert(removed);
+            }
+            if (bytes >= target or count == retired.len) break;
+        }
+        // The registry pins this root until we return. These entries have
+        // no borrowers, so release the whole charge once, after the frees.
+        if (bytes != 0) {
+            _ = self.patch_cache_bytes.fetchSub(bytes, .acq_rel);
+            for (retired[0..count]) |entry| {
+                std.debug.assert(entry.accounting == &self.patch_cache_accounting);
+                entry.destroy();
+            }
+            self.patch_cache_accounting.release(bytes, false);
+        }
+        return bytes;
     }
 
     /// Returns a borrowed base-directory view only when no immutable delta or
@@ -4522,6 +4811,7 @@ const ExperimentalPostingValueBlob = struct {
         const blob: *@This() = @ptrCast(allocation.ptr);
         blob.* = .{ .alloc = alloc, .payload_len = source.len };
         @memcpy(blob.mutableBytes(), source);
+        if (PostingLifetime.track()) _ = PostingLifetime.bytes.fetchAdd(total_len, .monotonic);
         return blob;
     }
 
@@ -4545,6 +4835,7 @@ const ExperimentalPostingValueBlob = struct {
         if (previous != 1) return;
         const alloc = self.alloc;
         const total_len = @sizeOf(@This()) + self.payload_len;
+        if (PostingLifetime.track()) _ = PostingLifetime.bytes.fetchSub(total_len, .monotonic);
         const allocation: []align(@alignOf(@This())) u8 = @alignCast(@as([*]u8, @ptrCast(self))[0..total_len]);
         alloc.free(allocation);
     }
@@ -5335,6 +5626,7 @@ const ExperimentalPostingReadGeneration = struct {
         };
         if (state.patch_cache_manager) |manager|
             generation.row_budget = resource_manager_mod.BudgetedAllocator.init(manager, .hbc_node_metadata_cache, alloc, 1);
+        if (PostingLifetime.track()) _ = PostingLifetime.roots.fetchAdd(1, .monotonic);
         return generation;
     }
 
@@ -5367,6 +5659,7 @@ const ExperimentalPostingReadGeneration = struct {
             }
         }
         parent.retain();
+        if (PostingLifetime.track()) _ = PostingLifetime.overlays.fetchAdd(1, .monotonic);
         return generation;
     }
 
@@ -5548,6 +5841,10 @@ const ExperimentalPostingReadGeneration = struct {
             if (generation.root) |state| {
                 state.deinit();
                 generation.alloc.destroy(state);
+            }
+            if (PostingLifetime.track()) {
+                const live = if (parent == null) &PostingLifetime.roots else &PostingLifetime.overlays;
+                _ = live.fetchSub(1, .monotonic);
             }
             const alloc = generation.alloc;
             alloc.destroy(generation);
@@ -9311,7 +9608,10 @@ pub const HBCIndex = struct {
     write_session_kind: ?WriteSessionKind = null,
     bulk_publication_may_have_mutated: bool = false,
     hilbert: ?vec.Hilbert,
+    // Warm requests take only scratch_mu. Growth, deallocation and manager
+    // accounting must not serialize borrowing and returning other slots.
     scratch_mu: std.atomic.Mutex,
+    scratch_accounting_mu: std.atomic.Mutex = .unlocked,
     cached_scratch: ?SearchScratch,
     /// The first slot remains separate for the serial fast path and test
     /// visibility. Additional entries absorb normal concurrent-query fanout
@@ -11312,27 +11612,12 @@ pub const HBCIndex = struct {
                 if (bind_shared_cache_resource_manager) cache.attachResourceManager(resource_manager);
                 return;
             }
-            if (self.local_reclaimer_identity == 0) {
-                self.local_reclaimer_identity = resource_manager.registerReclaimer(
-                    .hbc_node_metadata_cache,
-                    self,
-                    reclaimLocalForResourceManager,
-                ) catch |err| blk: {
-                    std.log.err("failed to register local HBC cache reclaimer: {s}", .{@errorName(err)});
-                    break :blk 0;
-                };
-            }
-            self.refreshAndEnforceHbcCacheUsage(.none());
+            self.attachLocalCacheManager(resource_manager);
             return;
         }
 
-        const current_search_bytes = self.search_workspace_bytes_accounted;
-        const current_flat_directory_bytes = self.flat_centroid_directory_bytes_accounted;
-        const current_flat_build_bytes = self.flat_centroid_build_bytes_accounted;
-        const current_flat_retained_reservation_bytes = self.flat_centroid_retained_reservation_bytes_accounted;
-        const current_routing_bytes = self.routing_scratch_bytes_accounted;
-        const current_apply_bytes = self.currentApplyWorkspaceBytes();
-        const current_hbc_bytes = if (self.shared_cache == null) self.hbcCacheBytes() else 0;
+        // Quiesce callbacks before sampling the balances to transfer. They
+        // may run outside DB admission and release bytes during detach.
         if (self.resource_manager) |old_manager| {
             old_manager.unregisterReclaimer(self.local_reclaimer_identity);
             self.local_reclaimer_identity = 0;
@@ -11340,6 +11625,14 @@ pub const HBCIndex = struct {
             self.search_workspace_reclaimer_identity = 0;
             old_manager.unregisterReclaimer(self.flat_centroid_reclaimer_identity);
             self.flat_centroid_reclaimer_identity = 0;
+        }
+        const current_search_bytes = self.search_workspace_bytes_accounted;
+        const current_flat_directory_bytes = self.flat_centroid_directory_bytes_accounted;
+        const current_flat_build_bytes = self.flat_centroid_build_bytes_accounted;
+        const current_flat_retained_reservation_bytes = self.flat_centroid_retained_reservation_bytes_accounted;
+        const current_routing_bytes = self.routing_scratch_bytes_accounted;
+        const current_apply_bytes = self.currentApplyWorkspaceBytes();
+        if (self.resource_manager) |old_manager| {
             old_manager.observeUsage(.dense_search_working_set, &self.search_workspace_bytes_accounted, 0);
             old_manager.observeUsage(.dense_search_working_set, &self.flat_centroid_build_bytes_accounted, 0);
             old_manager.observeUsage(.hbc_node_metadata_cache, &self.flat_centroid_directory_bytes_accounted, 0);
@@ -11371,16 +11664,26 @@ pub const HBCIndex = struct {
             if (bind_shared_cache_resource_manager) cache.attachResourceManager(resource_manager);
             return;
         }
-        resource_manager.observeUsage(.hbc_node_metadata_cache, &self.hbc_cache_bytes_accounted, current_hbc_bytes);
-        self.local_reclaimer_identity = resource_manager.registerReclaimer(
+        self.attachLocalCacheManager(resource_manager);
+    }
+
+    fn attachLocalCacheManager(self: *HBCIndex, resource_manager: *resource_manager_mod.ResourceManager) void {
+        // A callback can run as soon as it is registered, independently
+        // of DB admission. Finish initial eviction first and serialize a
+        // same-manager refresh with any callback already in flight.
+        self.cache_mu.lockExclusive();
+        self.refreshAndEnforceHbcCacheUsage(.none());
+        self.cache_mu.unlockExclusive();
+        if (self.local_reclaimer_identity != 0) return;
+        self.local_reclaimer_identity = resource_manager.registerReclaimerWithOptions(
             .hbc_node_metadata_cache,
             self,
             reclaimLocalForResourceManager,
+            .{ .trim = trimIdleLocalEntries },
         ) catch |err| blk: {
             std.log.err("failed to register local HBC cache reclaimer: {s}", .{@errorName(err)});
             break :blk 0;
         };
-        self.enforceHbcCacheBudget(.none());
     }
 
     fn reclaimLocalForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
@@ -11395,15 +11698,25 @@ pub const HBCIndex = struct {
         return before -| (self.hbcCacheBytes() +| self.detached_hbc_accounting.current());
     }
 
+    fn trimIdleLocalEntries(context: *anyopaque, target: u64) u64 {
+        const self: *HBCIndex = @ptrCast(@alignCast(context));
+        if (target == 0 or self.shared_cache != null or !self.cache_mu.tryLockExclusive()) return 0;
+        var batch: Cache.IdleBatch = .{};
+        defer batch.release(self.alloc, &self.detached_hbc_accounting);
+        defer self.cache_mu.unlockExclusive();
+        return trimIdleHbcEntriesLocked(self, &batch, target, null, .{});
+    }
+
     fn ensureSearchWorkspaceReclaimer(
         self: *HBCIndex,
         manager: *resource_manager_mod.ResourceManager,
     ) void {
         if (self.search_workspace_reclaimer_identity != 0) return;
-        self.search_workspace_reclaimer_identity = manager.registerReclaimer(
+        self.search_workspace_reclaimer_identity = manager.registerReclaimerWithOptions(
             .dense_search_working_set,
             self,
             reclaimSearchWorkspaceForResourceManager,
+            .{ .trim = trimIdleSearchWorkspace },
         ) catch |err| {
             std.log.err("failed to register HBC search workspace reclaimer: {s}", .{@errorName(err)});
             return;
@@ -11431,63 +11744,106 @@ pub const HBCIndex = struct {
         return self.flat_centroid_directory_bytes_accounted;
     }
 
+    // Only detach the cache's last reference. Evicting a borrowed directory
+    // would save no memory and force another query to rebuild it. The owner
+    // lock protects acquisition, and teardown runs outside the lock.
+    fn detachIdleRoutingDirectory(slot: *?*vectorindex_spfresh_index.FlatCentroidDirectory) ?*vectorindex_spfresh_index.FlatCentroidDirectory {
+        const directory = slot.* orelse return null;
+        if (directory.ref_count.load(.acquire) != 1) return null;
+        slot.* = null;
+        return directory;
+    }
+
     fn reclaimFlatCentroidDirectoryForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
         const self: *HBCIndex = @ptrCast(@alignCast(context));
         if (target_bytes == 0) return 0;
-        const before = self.flatCentroidDirectoryAccountedBytes();
-        var stale_global: ?*vectorindex_spfresh_index.FlatCentroidDirectory = null;
+        var released: u64 = 0;
         if (self.flat_centroid_mu.tryLock()) {
-            stale_global = self.flat_centroid_directory;
-            self.flat_centroid_directory = null;
+            const stale = detachIdleRoutingDirectory(&self.flat_centroid_directory);
             self.flat_centroid_mu.unlock();
-        }
-        if (stale_global) |directory| directory.release(self.alloc);
-
-        // Native SearchViews own their routing cache. Reclaim the current
-        // generation's owner reference as well; an active query's retained
-        // reference remains valid and releases naturally after the scan.
-        if (self.retainCurrentExperimentalPostingReadGeneration()) |generation| {
-            if (generation.routing_mu.tryLock()) {
-                const stale_generation = generation.routing_directory;
-                generation.routing_directory = null;
-                generation.routing_mu.unlock();
-                if (stale_generation) |directory| directory.release(self.alloc);
+            if (stale) |directory| {
+                released = directory.accounted_bytes;
+                directory.release(self.alloc);
+                if (released >= target_bytes) return released;
             }
-            generation.release();
         }
-        return before -| self.flatCentroidDirectoryAccountedBytes();
+
+        // Keep the generation pinned through teardown without queuing
+        // behind publication or holding the publication lock during free.
+        if (!self.experimental_posting_read_generation_mu.tryLock()) return released;
+        const current = self.experimental_posting_read_generation;
+        if (current) |generation| generation.retain();
+        self.experimental_posting_read_generation_mu.unlock();
+        const generation = current orelse return released;
+        defer generation.release();
+        if (!generation.routing_mu.tryLock()) return released;
+        const stale = detachIdleRoutingDirectory(&generation.routing_directory);
+        generation.routing_mu.unlock();
+        if (stale) |directory| {
+            released +|= directory.accounted_bytes;
+            directory.release(self.alloc);
+        }
+        return released;
     }
 
     fn reclaimSearchWorkspaceForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
         const self: *HBCIndex = @ptrCast(@alignCast(context));
-        if (target_bytes == 0 or !self.scratch_mu.tryLock()) return 0;
-        defer self.scratch_mu.unlock();
-        const max_candidates = @max(
-            @as(usize, @intCast(self.metadata.branching_factor)),
-            @as(usize, @intCast(self.metadata.leaf_size)),
-        );
-        var reclaimed: u64 = 0;
-        if (self.cached_scratch) |*scratch| {
-            reclaimed +|= scratch.reclaimRetainedWorkspace(self.alloc, target_bytes, max_candidates);
-        }
-        for (self.cached_search_scratches.items) |*scratch| {
-            if (reclaimed >= target_bytes) break;
-            reclaimed +|= scratch.reclaimRetainedWorkspace(self.alloc, target_bytes - reclaimed, max_candidates);
-        }
-        // If trimming oversized buffers was insufficient, discard secondary
-        // baseline entries. Keep one serial slot hot unless the index has no
-        // such slot, balancing prompt pressure relief with steady-state UX.
-        while (reclaimed < target_bytes) {
-            const scratch_value = self.cached_search_scratches.pop() orelse break;
-            var scratch = scratch_value;
-            const bytes = scratch.bytes();
-            scratch.deinit(self.alloc);
-            reclaimed +|= bytes;
-        }
-        if (reclaimed != 0) {
+        // Admission may already own this or another accounting lock.
+        // A synchronous reclaim must never wait to reacquire it.
+        if (target_bytes == 0 or !self.scratch_accounting_mu.tryLock()) return 0;
+        defer self.scratch_accounting_mu.unlock();
+        const reclaimed = self.freeSearchWorkspace(target_bytes);
+        if (reclaimed != 0)
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| reclaimed);
+        return reclaimed;
+    }
+
+    fn trimIdleSearchWorkspace(context: *anyopaque, target_bytes: u64) u64 {
+        const self: *HBCIndex = @ptrCast(@alignCast(context));
+        // Yield to a growth already in progress. Idle work runs outside
+        // admission and can debit the latest balance after freeing, just
+        // like an overflow handle. No owner lock spans the allocator work.
+        if (target_bytes == 0 or !self.scratch_accounting_mu.tryLock()) return 0;
+        self.scratch_accounting_mu.unlock();
+        const reclaimed = self.freeSearchWorkspace(target_bytes);
+        if (reclaimed != 0) self.releaseSearchScratchBytes(reclaimed);
+        return reclaimed;
+    }
+
+    fn freeSearchWorkspace(self: *HBCIndex, target_bytes: u64) u64 {
+        // Effective geometry is fixed at open. Publication replaces metadata
+        // under a separate lock, which idle maintenance must never require.
+        const max_candidates: usize = @max(self.config.branching_factor, self.config.leaf_size);
+        var reclaimed: u64 = 0;
+        var slot: usize = 0;
+        // At most one trim and one eviction per slot, even if foreground
+        // requests return additional entries while we are releasing memory.
+        for (0..2 * max_cached_search_scratches) |_| {
+            if (reclaimed >= target_bytes or !self.scratch_mu.tryLock()) break;
+            var retired: SearchScratch = undefined;
+            const bytes = self.detachSearchWorkspaceLocked(&slot, &retired, target_bytes - reclaimed, max_candidates);
+            self.scratch_mu.unlock();
+            if (bytes == 0) break;
+            retired.deinit(self.alloc);
+            reclaimed += bytes;
         }
         return reclaimed;
+    }
+
+    fn detachSearchWorkspaceLocked(self: *HBCIndex, slot: *usize, retired: *SearchScratch, target_bytes: u64, max_candidates: usize) u64 {
+        while (slot.* <= self.cached_search_scratches.items.len) {
+            const index = slot.*;
+            slot.* += 1;
+            const scratch = if (index == 0)
+                if (self.cached_scratch) |*value| value else continue
+            else
+                &self.cached_search_scratches.items[index - 1];
+            const bytes = scratch.detachRetainedWorkspace(retired, target_bytes, max_candidates);
+            if (bytes != 0) return bytes;
+        }
+        // Preserve one serial slot after trimming all oversized buffers.
+        retired.* = self.cached_search_scratches.pop() orelse return 0;
+        return retired.bytes();
     }
 
     pub fn searchScratchCacheLimit(self: *const HBCIndex) usize {
@@ -11496,8 +11852,8 @@ pub const HBCIndex = struct {
     }
 
     pub fn admitNewSearchScratchBytes(self: *HBCIndex, bytes: u64) !void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
         const next = std.math.add(u64, self.search_workspace_bytes_accounted, bytes) catch
             return error.ResourceBudgetExceeded;
         if (self.resource_manager) |manager| {
@@ -11508,8 +11864,8 @@ pub const HBCIndex = struct {
     }
 
     pub fn releaseSearchScratchBytes(self: *HBCIndex, bytes: u64) void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
         self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| bytes);
     }
 
@@ -11621,8 +11977,8 @@ pub const HBCIndex = struct {
     /// telemetry-only path.
     pub fn reserveSearchScratchBytes(self: *HBCIndex, handle: *ScratchHandle, target_bytes: u64) !void {
         if (target_bytes <= handle.accounted_bytes) return;
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
 
         const delta = target_bytes - handle.accounted_bytes;
         const next_total = std.math.add(u64, self.search_workspace_bytes_accounted, delta) catch {
@@ -11654,8 +12010,8 @@ pub const HBCIndex = struct {
     /// succeeded partially before the failure, so rolling all the way back to
     /// the old value would temporarily make live memory invisible.
     pub fn rollbackSearchScratchBytes(self: *HBCIndex, handle: *ScratchHandle, previous_bytes: u64) void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
 
         const live_bytes = handle.scratch.bytes();
         const reconciled_bytes = @max(previous_bytes, live_bytes);
@@ -11675,8 +12031,8 @@ pub const HBCIndex = struct {
     /// pre-admission. Growth here remains telemetry-only because all
     /// index-sized growth is admitted before allocation.
     pub fn reconcileSearchScratchBytes(self: *HBCIndex, handle: *ScratchHandle, next_bytes: u64) void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
         if (next_bytes > handle.accounted_bytes) {
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted +| (next_bytes - handle.accounted_bytes));
         } else if (next_bytes < handle.accounted_bytes) {
@@ -12040,6 +12396,8 @@ pub const HBCIndex = struct {
         return revision(self.external_vector_ctx orelse return 0);
     }
 
+    /// Requires exclusive cache_mu. An in-flight admission or idle detach
+    /// can temporarily separate the ledger balance from the clock totals.
     pub fn refreshHbcCacheUsage(self: *HBCIndex) void {
         if (self.shared_cache != null) return;
         const manager = self.resource_manager orelse return;
@@ -12258,60 +12616,46 @@ pub const HBCIndex = struct {
         releaseMetadataCacheEntry(self.alloc, entry);
     }
 
+    fn unlinkLocalEntryLocked(self: *HBCIndex, comptime kind: HbcCacheKind, victim: u64) ?@FieldType(Cache.Entry, @tagName(kind)) {
+        const prefix = @tagName(kind);
+        if (@field(self, prefix ++ "_cache_slots").fetchRemove(victim)) |removed_slot| {
+            @field(self, prefix ++ "_clock_keys")[removed_slot.value] = 0;
+            @field(self, prefix ++ "_clock_states")[removed_slot.value] = .empty;
+        }
+        const removed = @field(self, prefix ++ "_cache").fetchRemove(victim) orelse return null;
+        self.noteHbcCacheEviction(kind);
+        return removed.value;
+    }
+
+    fn removeLocalEntryLocked(self: *HBCIndex, comptime kind: HbcCacheKind, victim: u64) bool {
+        const entry = self.unlinkLocalEntryLocked(kind, victim) orelse return false;
+        switch (kind) {
+            .vector => self.releaseLocalVectorEntry(entry),
+            .metadata => self.releaseLocalMetadataEntry(entry),
+            .quantized => self.releaseLocalQuantizedEntry(entry),
+            .node => self.releaseLocalNodeEntry(entry),
+        }
+        return true;
+    }
+
     fn evictOneVectorCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.vector_clock_keys, self.vector_clock_states, &self.vector_clock_hand, protection, .vector) orelse return false;
-        if (self.vector_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.vector_clock_keys[removed_slot.value] = 0;
-            self.vector_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.vector_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalVectorEntry(removed.value);
-            self.noteHbcCacheEviction(.vector);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.vector, victim);
     }
 
     fn evictOneMetadataCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.metadata_clock_keys, self.metadata_clock_states, &self.metadata_clock_hand, protection, .metadata) orelse return false;
-        if (self.metadata_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.metadata_clock_keys[removed_slot.value] = 0;
-            self.metadata_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.metadata_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalMetadataEntry(removed.value);
-            self.noteHbcCacheEviction(.metadata);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.metadata, victim);
     }
 
     fn evictOneQuantizedCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.quantized_clock_keys, self.quantized_clock_states, &self.quantized_clock_hand, protection, .quantized) orelse return false;
-        if (self.quantized_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.quantized_clock_keys[removed_slot.value] = 0;
-            self.quantized_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.quantized_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalQuantizedEntry(removed.value);
-            self.noteHbcCacheEviction(.quantized);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.quantized, victim);
     }
 
     fn evictOneNodeCacheEntry(self: *HBCIndex, protection: HbcCacheProtection) bool {
         const victim = nextHbcClockVictim(self.node_clock_keys, self.node_clock_states, &self.node_clock_hand, protection, .node) orelse return false;
-        if (self.node_cache_slots.fetchRemove(victim)) |removed_slot| {
-            self.node_clock_keys[removed_slot.value] = 0;
-            self.node_clock_states[removed_slot.value] = .empty;
-        }
-        if (self.node_cache.fetchRemove(victim)) |removed| {
-            self.releaseLocalNodeEntry(removed.value);
-            self.noteHbcCacheEviction(.node);
-            return true;
-        }
-        return false;
+        return self.removeLocalEntryLocked(.node, victim);
     }
 
     pub fn close(self: *HBCIndex) void {
@@ -20266,10 +20610,10 @@ pub const HBCIndex = struct {
         return null;
     }
 
-    pub fn noteMutatedCachedQuantized(self: *HBCIndex, node_id: u64) void {
-        if (!self.cache_enabled) return;
-        self.refreshAndEnforceHbcCacheUsage(.one(.quantized, node_id));
-    }
+    /// The vectorindex mutation hook operates on an owned clone. Only
+    /// publishing or invalidating it changes residency. Both paths already
+    /// update accounting under the cache lock.
+    pub fn noteMutatedCachedQuantized(_: *HBCIndex, _: u64) void {}
 
     pub fn borrowCachedVector(self: *HBCIndex, vector_id: u64) ?BorrowedVector {
         if (!self.cache_enabled) return null;
@@ -20349,7 +20693,7 @@ pub const HBCIndex = struct {
     }
 
     pub fn acquireSearchScratch(self: *HBCIndex) !ScratchHandle {
-        return try vectorindex_hbc_runtime.acquireSearchScratch(self);
+        return vectorindex_hbc_runtime.acquireSearchScratchForConfig(self, &self.config);
     }
 
     pub fn releaseSearchScratch(self: *HBCIndex, handle: *ScratchHandle) void {
@@ -23530,8 +23874,7 @@ pub const HBCIndex = struct {
         return hint;
     }
 
-    // mincore per leaf costs two syscalls per posting on a warm flat
-    // search. Check the first four verified leaves and every sixteenth
+    // With sampling enabled, check the first four verified leaves and every sixteenth
     // thereafter. A miss restores full probing for this pass. No sample
     // can suppress a first verification, alter selection or grant access.
     const RefillProbe = struct {
@@ -23561,6 +23904,10 @@ pub const HBCIndex = struct {
     };
 
     pub fn loadNativeLeafScanViewFromHandle(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle) !?vectorindex_hbc_runtime.NativeLeafScanView {
+        return self.loadPlannedLeafScanView(txn, node_id, handle, false);
+    }
+
+    pub fn loadPlannedLeafScanView(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle, refill_checked: bool) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
@@ -23572,7 +23919,7 @@ pub const HBCIndex = struct {
             var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
             defer permit.release();
             const probe = RefillProbe.init(txn, directory.sample_refill, false);
-            var hint = if (probe.sample()) directory.adviseEvicted(handle.entry_index) else @as(vectorindex_quantized_directory.ReadHint, .{});
+            var hint = if (!refill_checked and probe.sample()) directory.adviseEvicted(handle.entry_index) else @as(vectorindex_quantized_directory.ReadHint, .{});
             if (hint.bytes != 0) probe.miss();
             errdefer hint.release();
             const view = try directory.getSearchAt(handle.entry_index, node_id, &lease);
@@ -24841,6 +25188,7 @@ pub const HBCIndex = struct {
     ) !u64 {
         if (builtin.is_test) probe.shared_hint = false;
         probe.adjacent_span = .{};
+        probe.refill_checked = false;
         const selection = try generation.selectLeafScan(probe.posting_id);
         probe.native_scan_handle = if (selection) |scan| scan.handle else null;
         probe.native_scan_resolved = true;
@@ -25087,25 +25435,49 @@ pub const HBCIndex = struct {
 
     /// Called only after exact selected-byte admission, while the transaction
     /// pins both the selected handles and their immutable backing mapping.
-    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *SearchAdmissionLease, txn: anytype, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+    /// Read-only frontiers keep the original advice path. Mutable search
+    /// scratch can carry a successful residency check through to scoring.
+    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *SearchAdmissionLease, txn: anytype, frontier: anytype, req: SearchRequest) !void {
+        const Probe = vectorindex_search_types.FlatCentroidProbe;
+        const writable = !@typeInfo(@TypeOf(frontier)).pointer.attrs.@"const";
+        const probes: if (writable) []Probe else []const Probe = frontier;
         if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
         if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
         const root = experimentalPostingRootState(generation) orelse return;
         const dir = if (root.quantized_directory) |*q| q else return;
         const count = dir.pending.len;
-        if (count == 0 or probes.len < 2 or count > probes.len *| 8 or root.retained_segments.len == 0) return;
+        if (root.retained_segments.len == 0 or
+            !vectorindex_quantized_directory.VerifiedReader.acceptsFlatPlan(count, probes.len, dir.refill_evicted)) return;
+        // A single miss uses ordinary per-leaf advice. Avoid allocating
+        // and clearing a directory-sized bitmap until a distinct second miss.
+        var first_selected: ?usize = null;
         var selected: ?std.DynamicBitSetUnmanaged = null;
         defer if (selected) |*bits| bits.deinit(self.alloc);
-        for (probes) |probe| {
+        const cadence = RefillProbe.init(txn, dir.sample_refill, true);
+        for (probes, 0..) |*probe, i| {
+            if (i % 64 == 0) try vectorindex_search_types.checkCancelled(req);
             const handle = probe.native_scan_handle orelse continue;
             if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or dir.hotSearchReady(handle.entry_index)) continue;
-            const cadence = RefillProbe.init(txn, dir.sample_refill, true);
             if (!dir.canGroupColdEntry(handle.entry_index)) {
-                if (!dir.refill_evicted or !cadence.sample() or !dir.wantsOrderedRead(handle.entry_index)) continue;
+                if (!dir.refill_evicted or !cadence.sample()) continue;
+                if (!dir.wantsOrderedRead(handle.entry_index)) {
+                    // Avoid a second mincore syscall on a warm posting.
+                    // Misses retain per-leaf advice if the plan falls back.
+                    if (writable) probe.refill_checked = true;
+                    continue;
+                }
                 cadence.miss();
             }
-            if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+            if (selected == null) {
+                const first = first_selected orelse {
+                    first_selected = handle.entry_index;
+                    continue;
+                };
+                if (first == handle.entry_index) continue;
+                selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
+                selected.?.set(first);
+            }
             selected.?.set(handle.entry_index);
         }
         if (selected == null) return;
@@ -27873,7 +28245,7 @@ test "hbc duplicate child links are dropped by unlink and repair" {
     }
 }
 
-test "default random ortho transform matches go hbc" {
+test "default random ortho transform follows the HBC codec width" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -27884,7 +28256,7 @@ test "default random ortho transform matches go hbc" {
         const path = tp.init();
         defer tp.cleanup();
 
-        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4 });
+        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4, .quantization_bits = 1 });
         defer idx.close();
 
         var transformed: [4]f32 = undefined;
@@ -27898,7 +28270,7 @@ test "default random ortho transform matches go hbc" {
         const path = tp.init();
         defer tp.cleanup();
 
-        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4, .use_random_ortho_trans = true });
+        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4 });
         defer idx.close();
 
         var transformed: [4]f32 = undefined;
@@ -28401,6 +28773,148 @@ test "hbc standalone cache yields to foreground aggregate admission" {
     try std.testing.expectEqual(@as(u64, 2), resource_manager.snapshot().memory.used_bytes);
 }
 
+test "hbc shared cache idle trim honors weighted owners across namespace churn" {
+    const alloc = std.testing.allocator;
+    const vector = [_]f32{ 1, 2, 3, 4 };
+    const bytes = estimateVectorCacheBytes(&vector);
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.hbc_node_metadata_cache)] = .{ .soft_limit_bytes = 4 * bytes };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(alloc);
+    var cache = Cache.init(alloc);
+    defer cache.deinit();
+    cache.attachResourceManager(&manager);
+    const path = "/weighted-cache";
+    const weight = hbc_shared_clock_max_scan_steps;
+    try std.testing.expect(cache.registerNamespacePathWithWeight(1, path, weight));
+    try std.testing.expect(cache.registerNamespacePathWithWeight(1, path, weight));
+    try std.testing.expect(!cache.registerNamespacePathWithWeight(1, path, weight + 1));
+    for (2..weight + 2) |namespace| try std.testing.expect(cache.registerNamespacePath(namespace, path));
+    try std.testing.expectEqual(2 * weight, cache.active_namespace_weight);
+    _ = try cache.cacheVector(1, 1, &vector);
+    _ = try cache.cacheVector(2, 2, &vector);
+    cache.unregisterNamespacePath(1, path);
+    try std.testing.expectEqual(2 * weight, cache.active_namespace_weight);
+    cache.unregisterNamespacePath(1, path);
+    try std.testing.expectEqual(weight, cache.active_namespace_weight);
+    try std.testing.expect(cache.registerNamespacePathWithWeight(1, path, weight));
+    try std.testing.expectEqual(2 * weight, cache.active_namespace_weight);
+
+    // The clock starts on the high-weight owner. Only its neighbor is
+    // over quota, even with more registrations than the sample size.
+    try std.testing.expectEqual(bytes, Cache.trimIdleEntries(&cache, bytes));
+    try expectSharedVectorCached(&cache, 1, 1, &vector);
+    try expectSharedVectorNotCached(&cache, 2, 2);
+    for (1..weight + 2) |namespace| cache.unregisterNamespacePath(namespace, path);
+    try std.testing.expectEqual(0, cache.active_namespace_weight);
+}
+
+test "hbc idle trim skips borrowed entries while releasing cold neighbors" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = alloc };
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    const vector = [_]f32{ 1, 2, 3, 4 };
+    const bytes = estimateVectorCacheBytes(&vector);
+    var manager = resource_manager_mod.ResourceManager.init(.{
+        .memory_budget = .{ .soft_limit_bytes = 1, .hard_limit_bytes = 8 * bytes },
+    });
+    manager.post_ingest_reclaim = true;
+    defer manager.deinit(alloc);
+    var cache = Cache.init(probe.allocator());
+    defer cache.deinit();
+    cache.attachResourceManager(&manager);
+    const ns = hbcCacheNamespace(std.mem.span(path));
+    try std.testing.expect(cache.registerNamespacePath(ns, std.mem.span(path)));
+    defer cache.unregisterNamespacePath(ns, std.mem.span(path));
+    var local_probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = alloc };
+    var idx = try HBCIndex.open(local_probe.allocator(), path, .{ .dims = 4, .max_cached_vectors = 4 * hbc_shared_clock_max_scan_steps });
+    defer idx.close();
+    idx.attachResourceManager(&manager);
+    for (1..5) |id| {
+        _ = try cache.cacheVector(ns, id, &vector);
+        _ = try idx.cacheVector(id, &vector);
+    }
+    var shared = cache.borrowVector(ns, 1).?;
+    defer shared.deinit();
+    var local = idx.borrowCachedVector(1).?;
+    defer local.deinit();
+    try std.testing.expectEqual(8 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    // Between unlink and free readers can use the other entries, but the
+    // full physical charge must remain on the admission ledger.
+    {
+        var batch: Cache.IdleBatch = .{};
+        defer batch.release(cache.alloc, &cache.physical_accounting);
+        cache.mutex.lockExclusive();
+        const picked = trimIdleHbcEntriesLocked(&cache, &batch, bytes, ns, .{});
+        cache.mutex.unlockExclusive();
+        try std.testing.expectEqual(bytes, picked);
+        try std.testing.expectEqual(3 * bytes, cache.namespaceStats(ns).vector.used_bytes);
+        try std.testing.expectEqual(8 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    }
+    try std.testing.expectEqual(7 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    {
+        try std.testing.expect(manager.mutex.tryLock());
+        defer manager.mutex.unlock();
+        try std.testing.expectEqual(0, HBCIndex.trimIdleLocalEntries(&idx, bytes));
+    }
+    try std.testing.expectEqual(4 * bytes, idx.hbcCacheStats().vector.used_bytes);
+    {
+        idx.cache_mu.lockExclusive();
+        defer idx.cache_mu.unlockExclusive();
+        // Pause an idle detach between the ledger handoff and the local
+        // clock update. A writer changes a private copy at this point.
+        // It must not publish the old clock total over the new balance.
+        try std.testing.expect(idx.detached_hbc_accounting.tryDetach(&idx.hbc_cache_bytes_accounted, bytes));
+        defer {
+            idx.detached_hbc_accounting.release(bytes, false);
+            idx.refreshHbcCacheUsage();
+        }
+        vectorindex_hbc_index.noteMutatedCachedQuantized(&idx, 1);
+        try std.testing.expectEqual(3 * bytes, idx.hbc_cache_bytes_accounted);
+        try std.testing.expectEqual(7 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    }
+    {
+        var batch: Cache.IdleBatch = .{};
+        defer batch.release(idx.alloc, &idx.detached_hbc_accounting);
+        idx.cache_mu.lockExclusive();
+        const picked = trimIdleHbcEntriesLocked(&idx, &batch, bytes, null, .{});
+        idx.cache_mu.unlockExclusive();
+        try std.testing.expectEqual(bytes, picked);
+        try std.testing.expectEqual(3 * bytes, idx.hbcCacheStats().vector.used_bytes);
+        try std.testing.expectEqual(4 * bytes, idx.hbcCacheStats().accounted_bytes);
+        try std.testing.expectEqual(7 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    }
+    try std.testing.expectEqual(6 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    probe.mutex = &cache.mutex.writer_gate;
+    local_probe.mutex = &idx.cache_mu.writer_gate;
+    try std.testing.expectEqual(4 * bytes, manager.trimAfterIngest());
+    try probe.expectUnlocked();
+    try local_probe.expectUnlocked();
+    try std.testing.expectEqual(bytes, cache.namespaceStats(ns).vector.used_bytes);
+    try std.testing.expectEqual(bytes, idx.hbcCacheStats().vector.used_bytes);
+    try std.testing.expectEqual(0, cache.namespaceStats(ns).pinned_bytes);
+    try std.testing.expectEqual(0, idx.hbcCacheStats().pinned_bytes);
+    try std.testing.expectEqual(2 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+
+    // An inactive namespace keeps its path until its last cache entry
+    // disappears. Its allocator must not stall unrelated vector hits.
+    const retired = ns +% 1;
+    try std.testing.expect(cache.registerNamespacePath(retired, "/retired-hbc-index"));
+    _ = try cache.cacheVector(retired, 2, &vector);
+    cache.unregisterNamespacePath(retired, cache.namespace_paths.get(retired).?.path);
+    try std.testing.expect(cache.namespace_paths.contains(retired));
+    probe.mutex = &cache.mutex.writer_gate;
+    try std.testing.expectEqual(bytes, Cache.trimIdleEntries(&cache, bytes));
+    try probe.expectUnlocked();
+    try std.testing.expect(!cache.namespace_paths.contains(retired));
+    try std.testing.expectEqual(2 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+}
+
 test "hbc resource reclaimer never waits for an active cache owner" {
     const vector = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
     const bytes = estimateVectorCacheBytes(&vector);
@@ -28418,6 +28932,14 @@ test "hbc resource reclaimer never waits for an active cache owner" {
     {
         defer cache.mutex.unlockExclusive();
         try std.testing.expectEqual(@as(u64, 0), Cache.reclaimForResourceManager(&cache, bytes));
+        try std.testing.expectEqual(0, Cache.trimIdleEntries(&cache, bytes));
+    }
+    {
+        try std.testing.expect(resource_manager.mutex.tryLock());
+        defer resource_manager.mutex.unlock();
+        try std.testing.expectEqual(0, Cache.trimIdleEntries(&cache, bytes));
+        try std.testing.expect(cache.mutex.tryLockExclusive());
+        cache.mutex.unlockExclusive();
     }
 
     try std.testing.expectEqual(bytes, Cache.reclaimForResourceManager(&cache, bytes));
@@ -30184,7 +30706,8 @@ test "hbc cache reports byte usage to resource manager" {
 test "hbc retains a bounded pool of concurrent search scratch" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
-    const alloc = allocator_state.allocator();
+    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = allocator_state.allocator() };
+    const alloc = probe.allocator();
     var tp: TestPath = .{};
     const path = tp.init();
     defer tp.cleanup();
@@ -30199,7 +30722,7 @@ test "hbc retains a bounded pool of concurrent search scratch" {
     defer idx.close();
     idx.attachResourceManager(&resource_manager);
 
-    var handles: [4]ScratchHandle = undefined;
+    var handles: [max_cached_search_scratches]ScratchHandle = undefined;
     for (&handles) |*handle| handle.* = try idx.acquireSearchScratch();
     const allocated = idx.search_workspace_bytes_accounted;
     try std.testing.expect(allocated > 0);
@@ -30220,9 +30743,51 @@ test "hbc retains a bounded pool of concurrent search scratch" {
         try std.testing.expect(handle.from_cache);
     }
     try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
+    var spill = try idx.acquireSearchScratch();
     for (&handles) |*handle| idx.releaseSearchScratch(handle);
 
+    // With a full pool, the excess handle is freed instead of retained.
+    // Another search must not reuse its budget while the payload is live.
+    const peak = idx.search_workspace_bytes_accounted;
+    try std.testing.expect(peak > allocated);
+    probe.mutex = &idx.scratch_mu;
+    probe.charge = &idx.search_workspace_bytes_accounted;
+    idx.releaseSearchScratch(&spill);
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(peak, probe.charge_at_free);
+    try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
+
     const primary_bytes = idx.cached_scratch.?.bytes();
+    // A foreground search may have to reserve new probe capacity as
+    // soon as it checks out a trimmed slot. Idle frees must not make it
+    // wait for the allocator while holding the accounting lock.
+    resource_manager.post_ingest_reclaim = true;
+    resource_manager.memory.budget.soft_limit_bytes = resource_manager.snapshot().memory.used_bytes - 1;
+    resource_manager.foreground_write_quiet_until_ns.store(1, .release);
+    probe.mutex = &idx.scratch_accounting_mu;
+    const idle_released = resource_manager.trimAfterIngest();
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(primary_bytes, idle_released);
+    try std.testing.expectEqual(allocated, probe.charge_at_free);
+    try std.testing.expectEqual(allocated - idle_released, idx.search_workspace_bytes_accounted);
+    try std.testing.expectEqual(idx.search_workspace_bytes_accounted, resource_manager.sliceStats(.dense_search_working_set).used_bytes);
+    {
+        try std.testing.expect(idx.scratch_mu.tryLock());
+        defer idx.scratch_mu.unlock();
+        try std.testing.expectEqual(0, HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated));
+        try std.testing.expectEqual(0, HBCIndex.trimIdleSearchWorkspace(&idx, allocated));
+    }
+    {
+        // A release in progress can hold accounting across allocator work.
+        // A warm checkout and return still make progress.
+        try std.testing.expect(idx.scratch_accounting_mu.tryLock());
+        defer idx.scratch_accounting_mu.unlock();
+        try std.testing.expectEqual(0, HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated));
+        try std.testing.expectEqual(0, HBCIndex.trimIdleSearchWorkspace(&idx, allocated));
+        var warm = try idx.acquireSearchScratch();
+        defer idx.releaseSearchScratch(&warm);
+        try std.testing.expect(warm.from_cache);
+    }
     const reclaimed = HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated);
     try std.testing.expect(reclaimed > 0);
     try std.testing.expectEqual(@as(usize, 0), idx.cached_search_scratches.items.len);
@@ -30432,6 +30997,24 @@ test "native flat admission sums authenticated selected leaf costs" {
     const generation = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
     idx.installExperimentalPostingReadGeneration(generation);
 
+    {
+        const routing = try alloc.create(vectorindex_spfresh_index.FlatCentroidDirectory);
+        routing.* = .{};
+        generation.routing_directory = routing;
+        {
+            try std.testing.expect(idx.experimental_posting_read_generation_mu.tryLock());
+            defer idx.experimental_posting_read_generation_mu.unlock();
+            try std.testing.expectEqual(0, HBCIndex.reclaimFlatCentroidDirectoryForResourceManager(&idx, 1));
+            try std.testing.expectEqual(routing, generation.routing_directory.?);
+        }
+        routing.retain();
+        try std.testing.expectEqual(0, HBCIndex.reclaimFlatCentroidDirectoryForResourceManager(&idx, 1));
+        try std.testing.expectEqual(routing, generation.routing_directory.?);
+        routing.release(alloc);
+        _ = HBCIndex.reclaimFlatCentroidDirectoryForResourceManager(&idx, 1);
+        try std.testing.expect(generation.routing_directory == null);
+    }
+
     var probes = [_]vectorindex_search_types.FlatCentroidProbe{
         .{ .posting_id = 11, .distance = 0, .error_bound = 0 },
         .{ .posting_id = 22, .distance = 1, .error_bound = 0 },
@@ -30461,6 +31044,21 @@ test "native flat admission sums authenticated selected leaf costs" {
         try std.testing.expectEqual(@as(u64, 72), stats.peak_active_bytes);
         try std.testing.expectEqual(@as(u64, 1), stats.admissions);
         try std.testing.expect(probes[0].native_scan_resolved);
+        const read_only: []const vectorindex_search_types.FlatCentroidProbe = &probes;
+        if (builtin.os.tag == .linux) {
+            const dir = &state.quantized_directory.?;
+            try dir.enableOrderedReads();
+            dir.refill_evicted = true;
+            admission.ordered_flat_reads = true;
+            _ = try dir.getAt(1, 22);
+        }
+        try idx.readAdmittedFlatPostings(&admission, &txn, read_only, .{ .query = &.{ 0, 0 }, .k = 1 });
+        try std.testing.expect(!probes[1].refill_checked);
+        if (builtin.os.tag == .linux) {
+            try idx.readAdmittedFlatPostings(&admission, &txn, &probes, .{ .query = &.{ 0, 0 }, .k = 1 });
+            try std.testing.expect(!probes[0].refill_checked);
+            try std.testing.expect(probes[1].refill_checked);
+        }
         const handle = probes[0].native_scan_handle.?;
         const scan = (try idx.loadNativeLeafScanViewFromHandle(&txn, 11, handle)).?;
         defer scan.lease.release();
@@ -30552,11 +31150,13 @@ test "native flat admission sums authenticated selected leaf costs" {
         defer resource_manager.dense_scan_windows = false;
         const request = SearchRequest{ .query = &.{ 0, 0 }, .k = 1 };
         var broad: [64]vectorindex_search_types.FlatCentroidProbe = @splat(probes[0]);
+        broad[0].refill_checked = true;
         var flat = try idx.acquireSearchAdmission(9, 3, request);
         defer idx.releaseSearchAdmission(&flat);
         var flat_txn = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&flat, false);
         defer flat_txn.abort();
         try idx.finalizeFlatSearchAdmission(&flat, &flat_txn, &broad, request);
+        try std.testing.expect(!broad[0].refill_checked);
         try std.testing.expectEqual(1024, flat.selected_scan_bytes);
         try std.testing.expectEqual(256, flat.bandwidth.bytes);
         flat.bandwidth.release();
@@ -31284,8 +31884,11 @@ test "hbc resource manager reattachment is idempotent and transfers local cache 
     idx.attachResourceManager(&first_manager);
     const bytes = first_manager.sliceStats(.hbc_node_metadata_cache).used_bytes;
     try std.testing.expect(bytes > 0);
+    const identity = idx.local_reclaimer_identity;
+    try std.testing.expect(identity != 0);
 
     idx.attachResourceManager(&first_manager);
+    try std.testing.expectEqual(identity, idx.local_reclaimer_identity);
     try std.testing.expectEqual(bytes, first_manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
     try std.testing.expectEqual(@as(u64, 0), first_manager.snapshot().memory.accounting_errors);
 
@@ -32528,6 +33131,32 @@ test "checkpoint patch window admission plans node chains up to the newest repla
     try std.testing.expectEqual(0, plan.ranges.items.len);
 }
 
+test "checkpoint patch window posting memory tracks final ownership across readers" {
+    const alloc = std.testing.allocator;
+    const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
+    defer alloc.free(base);
+    const bytes = PostingLifetime.bytes.load(.monotonic);
+    const roots = PostingLifetime.roots.load(.monotonic);
+    const overlays = PostingLifetime.overlays.load(.monotonic);
+    {
+        const state = try createTestExperimentalPostingReadState(alloc, &.{base});
+        const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+        defer root.release();
+        const overlay = try ExperimentalPostingReadGeneration.createOverlay(alloc, root, state.covered_source_sequence, 1, 0);
+        defer overlay.release();
+        const blob = try ExperimentalPostingValueBlob.createCopy(alloc, &.{ 1, 2, 3 });
+        try overlay.values.put(alloc, experimentalPostingValueKey(1, .base), blob);
+        blob.retain();
+        defer blob.release();
+        try std.testing.expectEqual(bytes + @sizeOf(ExperimentalPostingValueBlob) + 3, PostingLifetime.bytes.load(.monotonic));
+        try std.testing.expectEqual(roots + 1, PostingLifetime.roots.load(.monotonic));
+        try std.testing.expectEqual(overlays + 1, PostingLifetime.overlays.load(.monotonic));
+    }
+    try std.testing.expectEqual(bytes, PostingLifetime.bytes.load(.monotonic));
+    try std.testing.expectEqual(roots, PostingLifetime.roots.load(.monotonic));
+    try std.testing.expectEqual(overlays, PostingLifetime.overlays.load(.monotonic));
+}
+
 test "checkpoint patch window capture only hints unshadowed immutable values" {
     const alloc = std.testing.allocator;
     const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
@@ -33131,13 +33760,67 @@ test "checkpoint patch base pins only immutable values and bypasses newer deltas
     }
 }
 
+test "posting patch cache idle scan advances past a bounded sample of pinned entries" {
+    const alloc = std.testing.allocator;
+    var root: ExperimentalPostingReadState = .{ .alloc = alloc, .covered_source_sequence = 5, .wal_generation = 1, .wal_committed_bytes = 0, .retained_segments = &.{}, .segments = &.{} };
+    defer root.deinit();
+    const shard = &root.patch_cache[0];
+    const sample = ExperimentalPostingReadState.patch_sample;
+    const bytes = 1 + @sizeOf(PostingPatchEntry);
+    var key: u128 = 0;
+    for (0..sample + 1) |_| {
+        while (ExperimentalPostingReadState.patchCacheShard(key) != 0) key += 1;
+        var base: ExperimentalPostingReadState.CheckpointPatchBase = .{ .value = .{ .bytes = "x" } };
+        root.rememberWalNode(alloc, key, &base);
+        key += 1;
+    }
+    try std.testing.expectEqual(sample + 1, shard.values.count());
+    var it = shard.values.valueIterator();
+    for (0..sample) |_| it.next().?.*.generation_pinned = true;
+    try std.testing.expectEqual(0, ExperimentalPostingReadState.trimIdlePatches(&root, bytes));
+    try std.testing.expectEqual(bytes, ExperimentalPostingReadState.trimIdlePatches(&root, bytes));
+    try std.testing.expectEqual(sample, shard.values.count());
+    try std.testing.expectEqual(sample * bytes, root.patch_cache_accounting.current());
+}
+
+test "posting patch cache admission releases accounting before pressure callbacks" {
+    const Owner = struct {
+        fn reclaim(raw: *anyopaque, _: u64) u64 {
+            const ledger: *HbcPhysicalAccounting = @ptrCast(@alignCast(raw));
+            // A real patch release would deadlock here if admission still
+            // held our lock. Fail the reservation instead of hanging the test.
+            if (!ledger.mutex.tryLock()) return 0;
+            ledger.mutex.unlock();
+            const bytes = ledger.current();
+            ledger.release(bytes, false);
+            return bytes;
+        }
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .hard_limit_bytes = 64 } });
+    defer manager.deinit(std.testing.allocator);
+    var ledger: HbcPhysicalAccounting = .{};
+    ledger.attach(&manager);
+    defer ledger.release(ledger.current(), false);
+    const handle = try manager.registerReclaimer(.hbc_node_metadata_cache, &ledger, Owner.reclaim);
+    defer manager.unregisterReclaimer(handle);
+    try std.testing.expect(ledger.reserve(64));
+    // Optional cache fills cannot evict other entries to make room.
+    try std.testing.expect(!ledger.reserveWithLimit(16, 128));
+    try std.testing.expectEqual(64, ledger.current());
+    try std.testing.expect(ledger.reserve(16));
+    try std.testing.expectEqual(16, ledger.current());
+    try std.testing.expectEqual(16, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+}
+
 test "posting patch cache eviction retains request values and physical accounting" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
-    const alloc = allocator_state.allocator();
-    var manager = resource_manager_mod.ResourceManager.init(.{});
-    defer manager.deinit(alloc);
+    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = allocator_state.allocator() };
+    const alloc = probe.allocator();
     const original = @as([4096]u8, @splat(7));
+    const bytes = original.len + @sizeOf(PostingPatchEntry);
+    var manager = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .hard_limit_bytes = 2 * bytes } });
+    defer manager.deinit(alloc);
     var replacement = original;
     replacement[2048] = 9;
     const base = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, &original);
@@ -33161,8 +33844,9 @@ test "posting patch cache eviction retains request values and physical accountin
     const value = (try state.valueWithLease(41, .base, &first)).?;
     const duplicate = (try state.valueWithLease(41, .base, &second)).?;
     try std.testing.expectEqual(value.ptr, duplicate.ptr);
-    const bytes = replacement.len + @sizeOf(PostingPatchEntry);
     try std.testing.expectEqual(bytes, state.patch_cache_accounting.current());
+    try std.testing.expectEqual(0, ExperimentalPostingReadState.trimIdlePatches(state, bytes));
+    try std.testing.expectEqual(bytes, state.patch_cache_bytes.load(.acquire));
     // Removing the cache ownership cannot free either request's value or
     // claim it as reclaimed memory. The physical ledger follows the last pin.
     try std.testing.expectEqual(@as(u64, 0), state.reclaimPatchCache(std.math.maxInt(u64)));
@@ -33175,6 +33859,24 @@ test "posting patch cache eviction retains request values and physical accountin
     second.value_lease = null;
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
     try std.testing.expectEqual(@as(u64, 0), manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    _ = try state.valueWithLease(41, .base, &first);
+    first.value_lease.?.release(first.value_lease.?.ptr);
+    first.value_lease = null;
+    probe.mutex = &state.patch_cache[ExperimentalPostingReadState.patchCacheShard(experimentalPostingValueKey(41, .base))].mutex;
+    try std.testing.expectEqual(bytes, ExperimentalPostingReadState.trimIdlePatches(state, 1));
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(0, state.patch_cache_bytes.load(.acquire));
+    try std.testing.expectEqual(0, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    // A required decode may reclaim the previous decode on this very root.
+    _ = try state.valueWithLease(41, .base, &first);
+    first.value_lease.?.release(first.value_lease.?.ptr);
+    first.value_lease = null;
+    {
+        try std.testing.expect(state.patch_cache_accounting.reserve(2 * bytes));
+        defer state.patch_cache_accounting.release(2 * bytes, false);
+        try std.testing.expectEqual(0, state.patch_cache_bytes.load(.acquire));
+        try std.testing.expectEqual(2 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+    }
     // Legacy internal borrowed-value APIs explicitly pin their decoded value
     // until root retirement; the reclaimer must honor that stronger lifetime.
     const pinned = (try state.value(41, .base)).?;
@@ -37098,6 +37800,8 @@ test "native delayed admission retains its original cache epoch" {
     defer admission.release();
     try std.testing.expect(admission.generation != null);
     const root = idx.metadata.root_node;
+    var admitted: [4]f32 = undefined;
+    for (&source.vectors, 0..) |*v, i| _ = idx.transformVector(v, admitted[i * 2 ..][0..2]);
     source.vectors[0][0] = 10;
     try idx.beginExperimentalPostingMutationCapture();
     try idx.batchInsertWithMetadataOptions(&.{.{ .vector_id = 1, .vector = &source.vectors[0], .metadata = "one" }}, .{ .skip_vector_store = true });
@@ -37106,12 +37810,13 @@ test "native delayed admission retains its original cache epoch" {
     defer current.abort();
     var latest = try idx.loadQuantized(&current, root, true, 2);
     defer latest.deinit(alloc);
+    try std.testing.expect(!std.mem.eql(f32, &admitted, latest.nonquant.vectors.data));
     try idx.cacheQuantized(root, &latest);
     var old = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&admission, false);
     defer old.abort();
     var quantized = (try idx.getQuantized(&old, root, true, 2)).?;
     defer quantized.deinit(alloc);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 0, 2, 0 }, quantized.ptr().nonquant.vectors.data);
+    try std.testing.expectEqualSlices(f32, &admitted, quantized.ptr().nonquant.vectors.data);
 }
 
 test "native external update query results survive reopening unchanged" {
@@ -39020,7 +39725,9 @@ test "deferred quantized relocation publishes payloads only at batch finish" {
     defer path.cleanup();
     var idx = try HBCIndex.open(alloc, tmp_path, .{
         .dims = 2,
-        .leaf_size = 8,
+        // Keep both leaves in range (4 to 3 and 5 to 6 members).
+        // A merge followed by a split publishes its own payloads.
+        .leaf_size = 7,
         .branching_factor = 4,
         .search_width = 8,
         .use_quantization = true,
@@ -39051,6 +39758,7 @@ test "deferred quantized relocation publishes payloads only at batch finish" {
     try std.testing.expectEqual(target, try idx.getVecLeaf(&txn, 1));
     // Both the removed-from and inserted-into leaves must honor the batch's
     // publication boundary, rather than rebuilding per relocated vector.
+    try std.testing.expectEqual(0, idx.getWriteProfile().split_leaf_calls);
     try std.testing.expectEqual(@as(u64, 0), idx.getWriteProfile().ns_quant_put_calls);
     try std.testing.expect(idx.deferred_quantized_nodes.contains(source));
     try std.testing.expect(idx.deferred_quantized_nodes.contains(target));
@@ -40454,7 +41162,8 @@ test "hbc stable origin churn bounds debt and disabling experiment repairs stati
             try std.testing.expect(leaf.posting_state.mutation_version -| leaf.posting_state.centroid_version <= 4);
             for (leaf.members) |id| {
                 const v = if (id == 1) replacement else [_]f32{ @floatFromInt(id), 0 };
-                const distance = @sqrt(vec.distance(leaf.centroid, &v, .l2_squared));
+                var transformed: [2]f32 = undefined;
+                const distance = @sqrt(vec.distance(leaf.centroid, idx.transformVector(&v, &transformed), .l2_squared));
                 try std.testing.expect(distance <= leaf.covering_radius + 0.0001);
             }
         }
@@ -40472,8 +41181,9 @@ test "hbc stable origin churn bounds debt and disabling experiment repairs stati
     defer leaf.deinit(alloc);
     try std.testing.expect(!leaf.posting_state.centroid_dirty);
     // Final members: replacement (21,1), originals 3..8, and new (9,0).
-    try std.testing.expectApproxEqAbs(@as(f32, 63.0 / 8.0), leaf.centroid[0], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 8.0), leaf.centroid[1], 0.0001);
+    var expected: [2]f32 = undefined;
+    _ = idx.transformVector(&.{ 63.0 / 8.0, 1.0 / 8.0 }, &expected);
+    for (expected, leaf.centroid) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0001);
 }
 
 test "hbc stable origins replace changed external vector revisions across reopen" {
@@ -41150,6 +41860,26 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 defer diagnostic.results.deinit();
                 try std.testing.expect(diagnostic.profile.native_row_resident_hits > 0);
                 try std.testing.expectEqual(diagnostic.profile.native_row_scans, diagnostic.profile.native_row_resident_hits);
+
+                // A filtered row scan borrows the source IDs. Rebuild the
+                // selection arrays from empty after an oversized request.
+                {
+                    var handle = try idx.acquireSearchScratch();
+                    defer idx.releaseSearchScratch(&handle);
+                    defer idx.refreshSearchScratchAccounting(&handle);
+                    try handle.scratch.ensureMemberIdCapacity(alloc, 128);
+                    try handle.scratch.ensureRerankCapacity(alloc, 128);
+                }
+                const before = idx.search_workspace_bytes_accounted;
+                const reclaimed = HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, std.math.maxInt(u64));
+                try std.testing.expectEqual(before - reclaimed, idx.cached_scratch.?.bytes());
+                try std.testing.expectEqual(0, idx.cached_scratch.?.member_ids.len);
+                var filtered = try idx.searchProfiledRequest(.{ .query = &Fixture.vector(20), .k = 8, .filter_prefix = "member" });
+                defer filtered.results.deinit();
+                try std.testing.expect(filtered.profile.native_row_scans > 0);
+                try std.testing.expect(filtered.profile.filter_candidates > 0);
+                try std.testing.expectEqualDeep(diagnostic.results.getHits(), filtered.results.getHits());
+                try std.testing.expectEqual(idx.cached_scratch.?.bytes(), idx.search_workspace_bytes_accounted);
             }
             // Compare the same captured prefix before publication. A no-op
             // implementation must fail even if the resulting rankings agree.
@@ -43607,14 +44337,18 @@ test "deferred quantized rebuild uses current batch vectors before external load
     });
 
     try std.testing.expectEqual(@as(usize, 0), loader_ctx.load_calls);
-    const profile = idx.getWriteProfile();
-    try std.testing.expect(profile.refresh_quantized_ns > 0);
-    try std.testing.expect(profile.quantized_vector_load_ns > 0);
+    // A batch can finish within one clock tick. Check publication
+    // and the actual rows read back from the root.
+    try std.testing.expectEqual(1, idx.getWriteProfile().ns_quant_put_calls);
+    try std.testing.expectEqual(0, idx.deferred_quantized_nodes.count());
 
     var txn = try idx.beginReadTxn();
     defer txn.abort();
     var quantized = (try idx.getQuantized(&txn, idx.metadata.root_node, true, items.len)) orelse return error.TestUnexpectedResult;
-    quantized.deinit(alloc);
+    defer quantized.deinit(alloc);
+    var expected: [items.len * 2]f32 = undefined;
+    for (items, 0..) |item, i| _ = idx.transformVector(item.vector, expected[i * 2 ..][0..2]);
+    try std.testing.expectEqualSlices(f32, &expected, quantized.ptr().nonquant.vectors.data);
 }
 
 test "vector storage roundtrip" {
@@ -43915,7 +44649,8 @@ test "quantized rebuild preserves failure outcomes instead of certifying missing
             defer read.abort();
             var previous = try idx.loadQuantized(&read, node.id, true, 1);
             defer previous.deinit(alloc);
-            try std.testing.expectEqualSlices(f32, &.{ 1, 0 }, previous.nonquant.vectors.data);
+            var expected: [2]f32 = undefined;
+            try std.testing.expectEqualSlices(f32, idx.transformVector(&.{ 1, 0 }, &expected), previous.nonquant.vectors.data);
         } else {
             try vectorindex_hbc_index.rebuildQuantizedNodeWithOptions(&idx, &txn, &node, .{}, nowNs, elapsedSince);
             try std.testing.expect(node.posting_state.payload_dirty);
@@ -44333,7 +45068,8 @@ test "bulk ingest existing vector update can stay on existing leaf without rerou
     });
 
     const profile = idx.getWriteProfile();
-    try std.testing.expectEqual(@as(u64, 0), profile.insert_find_leaf_ns);
+    // One routing decision is sufficient even when the vector changes.
+    try std.testing.expectEqual(1, profile.insert_find_leaf_calls);
     try std.testing.expectEqual(@as(u64, 1), idx.stats().active_count);
 
     var txn = try idx.beginReadTxn();
@@ -45233,6 +45969,12 @@ test "recursive topology rebuild atomically replaces a live external-vector tree
     const LoaderCtx = struct {
         vectors: *const [18][2]f32,
 
+        fn loadVector(ctx_ptr: *anyopaque, allocator: Allocator, id: u64, _: []const u8) ![]f32 {
+            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (id == 0 or id > ctx.vectors.len) return error.NotFound;
+            return allocator.dupe(f32, &ctx.vectors[id - 1]);
+        }
+
         fn load(
             ctx_ptr: *anyopaque,
             vector_ids: []const u64,
@@ -45280,6 +46022,9 @@ test "recursive topology rebuild atomically replaces a live external-vector tree
     try idx.batchInsertWithMetadata(&items);
 
     var loader_ctx = LoaderCtx{ .vectors = &vectors };
+    // Rebuilding consumes transformed matrices. Exact query reranking reads
+    // individual source vectors, as it does for a published external index.
+    idx.setExternalVectorLoader(&loader_ctx, LoaderCtx.loadVector);
     idx.setExternalVectorBatchTransformedMatrixLoader(&loader_ctx, LoaderCtx.load);
     const required = idx.topologyRebuildWorkspaceBytes(.recursive) orelse return error.TestUnexpectedResult;
     const old_root = idx.stats().root_node;
