@@ -7134,6 +7134,19 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_regex():
+            # The pattern and replacement require independent decrypt grants.
+            return reads.execute(
+                "SELECT regexp_replace('abc', '^' || "
+                "CASE WHEN r.notes = %s THEN 'a' ELSE 'ab' END, "
+                "CASE WHEN l.notes = %s THEN 'X' ELSE 'Y' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_numeric_label():
             # Only the separator and the divisor depend on private inputs.
             return reads.execute(
@@ -7590,6 +7603,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             ]
             assert protected_padding() == [("--Row",), ("/Row",), ("/Row",)]
             assert protected_overlay() == [("aXX",), ("aXc",), ("aXc",)]
+            assert protected_regex() == [("Xbc",), ("Yc",), ("Yc",)]
             assert protected_numeric_label() == [("rows-3",), ("rows/1",), ("rows/1",)]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
@@ -7806,6 +7820,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text_slice,
             protected_padding,
             protected_overlay,
+            protected_regex,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,
@@ -7926,6 +7941,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text_slice,
             protected_padding,
             protected_overlay,
+            protected_regex,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,
@@ -8657,6 +8673,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_text_slice,
             protected_padding,
             protected_overlay,
+            protected_regex,
             protected_numeric_label,
             conditional_values,
             conditional_fallback,

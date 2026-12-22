@@ -57,11 +57,15 @@ pub const Algorithm = enum {
         .{ "2.16.840.1.101.3.4.2.10", .@"sha3-512" },
     });
 
-    // PostgreSQL's OpenSSL digest lookup recognizes these signature names
+    // PostgreSQL's OpenSSL digest lookup recognizes protocol and signature names
     // as aliases for the underlying hash. They never request an RSA operation.
     // Match exact spellings apart from case, including the asymmetric slash
     // and hyphen conventions for truncated SHA-512. Signature OIDs stay out.
-    const signature_aliases = std.StaticStringMapWithEql(Algorithm, std.ascii.eqlIgnoreCase).initComptime(.{
+    const openssl_aliases = std.StaticStringMapWithEql(Algorithm, std.ascii.eqlIgnoreCase).initComptime(.{
+        // These names select ordinary digest and HMAC operations, with
+        // no SSL protocol negotiation or SSL-specific MAC construction.
+        .{ "SSL3-MD5", .md5 },
+        .{ "SSL3-SHA1", .sha1 },
         .{ "RSA-MD5", .md5 },
         .{ "md5WithRSAEncryption", .md5 },
         .{ "RSA-SM3", .sm3 },
@@ -117,7 +121,7 @@ pub const Algorithm = enum {
                 }
             }
         }
-        return signature_aliases.get(name) orelse error.InvalidPgcryptoHash;
+        return openssl_aliases.get(name) orelse error.InvalidPgcryptoHash;
     }
 
     fn hashType(comptime algorithm: Algorithm) type {
@@ -227,6 +231,8 @@ test "pgcrypto SHA3, SHA512/t and BLAKE2 HMAC match PostgreSQL 18.7" {
     var result: [64]u8 = undefined;
     var expected: [64]u8 = undefined;
     for ([_]struct { []const u8, []const u8 }{
+        .{ "ssl3-MD5", "d2fe98063f876b03193afb49b4979591" },
+        .{ "SSL3-sha1", "4fd0b215276ef12f2b3e4c8ecac2811498b656fc" },
         .{ "RIPEMD-160", "67fdce738ebfc7372bcd38f03c023b5746724d18" },
         .{ "SHA3-256", "09b6dbab8d11795ca7c8d82f1cf91682013c7cb980abbb25473be4ae7f7b5683" },
         .{ "SHA-512/224", "28bc0433ef684ea9877c2f2437aa0ccfc2e8eb3a9b4c731606877b4f" },
@@ -239,6 +245,7 @@ test "pgcrypto SHA3, SHA512/t and BLAKE2 HMAC match PostgreSQL 18.7" {
         try std.testing.expectEqualSlices(u8, try std.fmt.hexToBytes(&expected, case[1]), result[0..algo.outputSize()]);
     }
     try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("sha512/256"));
+    try std.testing.expectError(error.InvalidPgcryptoHash, Algorithm.parse("SSL3-SHA-1"));
 }
 
 test "pgcrypto SM3 handles PostgreSQL 18.7 padding boundaries, long keys and split writes" {

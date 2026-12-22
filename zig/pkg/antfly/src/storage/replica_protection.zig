@@ -43,6 +43,21 @@ pub const Backend = enum {
         return std.fmt.bufPrint(buffer, "antfly/{s}/table-root/v1/{s}", .{ @tagName(self), &std.fmt.bytesToHex(bytes, .lower) });
     }
 
+    /// Sessions and table primaries must agree on the active backend. A
+    /// keyring for an inactive backend must never silently leave tables bare.
+    pub fn primaryKeyring(self: Backend, comptime lookup: anytype) !?[]const u8 {
+        return self.selectPrimary(
+            try lookup("ANTFLY_RAFT_PRIMARY_KEYRING"),
+            try lookup("ANTFLY_QUEPAXA_PRIMARY_KEYRING"),
+        );
+    }
+
+    fn selectPrimary(self: Backend, raft_ring: ?[]const u8, quepaxa_ring: ?[]const u8) !?[]const u8 {
+        if (self == .raft and quepaxa_ring != null) return error.InvalidConfiguration;
+        if (self == .quepaxa and raft_ring != null) return error.InvalidConfiguration;
+        return if (self == .raft) raft_ring else quepaxa_ring;
+    }
+
     pub fn transfer(self: Backend, comptime lookup: anytype) !?Transfer {
         return Transfer.init(
             try lookup(if (self == .raft) "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"),
@@ -451,5 +466,23 @@ test "replica protection uses one canonical group for discovery and table enroll
     inline for (.{ "group-", "group-0", "group-07", "group-+7", "group-7_0", "group-18446744073709551616", "other-7" }) |name| {
         try std.testing.expect(TablePath.groupId(name) == null);
         try std.testing.expectError(error.InvalidManagedApplyIdentity, TablePath.resolve("root", "root/" ++ name ++ "/table-db", null, null));
+    }
+}
+
+test "replica protection binds sessions and tables only to the active primary keyring" {
+    const Env = struct {
+        fn lookup(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_QUEPAXA_PRIMARY_KEYRING")) return "quepaxa";
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_PRIMARY_KEYRING")) return null;
+            return error.UnexpectedSetting;
+        }
+    };
+    try std.testing.expectEqualStrings("quepaxa", (try Backend.quepaxa.primaryKeyring(Env.lookup)).?);
+    try std.testing.expectError(error.InvalidConfiguration, Backend.raft.primaryKeyring(Env.lookup));
+    try std.testing.expectEqualStrings("raft", (try Backend.raft.selectPrimary("raft", null)).?);
+    try std.testing.expectError(error.InvalidConfiguration, Backend.quepaxa.selectPrimary("raft", null));
+    inline for (.{ Backend.raft, Backend.quepaxa }) |backend| {
+        try std.testing.expect(try backend.selectPrimary(null, null) == null);
+        try std.testing.expectError(error.InvalidConfiguration, backend.selectPrimary("raft", "quepaxa"));
     }
 }

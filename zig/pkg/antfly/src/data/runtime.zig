@@ -10502,13 +10502,6 @@ pub const DataServer = struct {
         if (comptime linked_storage) {
             if (self.storageKernelContextHandle()) |handle|
                 _ = owner_source.withStorageContextHandle(handle);
-            if (self.quepaxa_shards != null) {
-                const settings = @import("../storage/wal_runtime.zig");
-                if (try settings.keyringPath("ANTFLY_QUEPAXA_PRIMARY_KEYRING")) |keyring| {
-                    const handle = try owner_source.storageContextHandle() orelse return error.StorageKernelOwnerUnavailable;
-                    try kernel_owner_client.Context.configureTableDirectoryKeys(handle, self.write_source.replica_root_dir, keyring);
-                }
-            }
             if (self.data_raft != null) {
                 var control_lease = try (try self.ensureBackendRuntime()).acquireWorkers(.{ .capacity = 1 });
                 errdefer control_lease.release();
@@ -42962,16 +42955,22 @@ pub const DataServer = struct {
             break :blk host;
         } else null;
         errdefer if (quepaxa_shards) |host| host.deinit();
-        // Bind before starting the Raft host. Recovery can open a table
-        // before the first API request constructs the kernel owner source.
-        const raft_keyring = try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_RAFT_PRIMARY_KEYRING");
+        // Both backends can open tables during recovery, before the first
+        // API request constructs the kernel owner source.
         const protection_backend: @import("../storage/replica_protection.zig").Backend = if (quepaxa_shards == null) .raft else .quepaxa;
-        const data_plan = try protection_backend.dataPlan(raft_keyring, @import("../storage/wal_runtime.zig").keyringPath);
-        if (raft_keyring) |keyring| {
+        const settings = @import("../storage/wal_runtime.zig");
+        const primary_keyring = try protection_backend.primaryKeyring(settings.keyringPath);
+        const raft_keyring = if (protection_backend == .raft) primary_keyring else null;
+        const data_plan = try protection_backend.dataPlan(raft_keyring, settings.keyringPath);
+        if (primary_keyring) |keyring| {
             if (!linked_storage or !cfg.enable_data_raft or cfg.store_registration == null)
                 return error.InvalidConfiguration;
             const handle = cfg.storage_kernel_context_handle orelse if (storage_kernel_context) |context| context.handle else null;
-            try kernel_owner_client.Context.configureRaftTableDirectoryKeys(handle orelse return error.StorageKernelOwnerUnavailable, cfg.replica_root_dir, keyring);
+            const owner = handle orelse return error.StorageKernelOwnerUnavailable;
+            switch (protection_backend) {
+                .raft => try kernel_owner_client.Context.configureRaftTableDirectoryKeys(owner, cfg.replica_root_dir, keyring),
+                .quepaxa => try kernel_owner_client.Context.configureTableDirectoryKeys(owner, cfg.replica_root_dir, keyring),
+            }
         }
         const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = if (data_plan) |plan| .{
             .node_wal = if (plan.raft_wal) |path| blk_wal: {
@@ -51517,10 +51516,8 @@ pub fn runFromIterator(
     const SessionMount = @import("antfly_local_sources").common_directory_key_mount.Mount;
     const session_mount: ?*SessionMount = mount: {
         const settings = @import("../storage/wal_runtime.zig");
-        const raft_ring = try settings.keyringPath("ANTFLY_RAFT_PRIMARY_KEYRING");
-        const quepaxa_ring = try settings.keyringPath("ANTFLY_QUEPAXA_PRIMARY_KEYRING");
-        if (raft_ring != null and quepaxa_ring != null) return error.InvalidConfiguration;
-        const ring = raft_ring orelse quepaxa_ring orelse break :mount null;
+        const backend: @import("../storage/replica_protection.zig").Backend = if (cli.quepaxa_data) .quepaxa else .raft;
+        const ring = try backend.primaryKeyring(settings.keyringPath) orelse break :mount null;
         const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, setup_io.io(), resolved.replica_root_dir);
         const binding = session_directory.owner(root.incarnation);
         break :mount try SessionMount.init(alloc, .{

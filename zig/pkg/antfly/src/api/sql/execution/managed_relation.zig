@@ -74,15 +74,16 @@ const ScalarInputs = struct {
         if (std.mem.eql(u8, name, "btrim")) return .trim;
         if (std.mem.eql(u8, name, "char_length") or std.mem.eql(u8, name, "character_length")) return .length;
         for ([_]local.sql_scalar.Function{
-            .length,    .octet_length, .bit_length,   .lower,      .upper,
-            .nullif,    .digest,       .convert_from, .convert_to, .starts_with,
-            .strpos,    .hmac,         .replace,      .split_part, .coalesce,
-            .greatest,  .least,        .substring,    .left,       .right,
-            .trim,      .ltrim,        .rtrim,        .reverse,    .translate,
-            .abs,       .ceil,         .floor,        .round,      .trunc,
-            .sign,      .sqrt,         .power,        .mod,        .concat,
-            .concat_ws, .lpad,         .rpad,         .initcap,    .ascii,
-            .overlay,   .repeat,       .chr,
+            .length,       .octet_length,  .bit_length,     .lower,       .upper,
+            .nullif,       .digest,        .convert_from,   .convert_to,  .starts_with,
+            .strpos,       .hmac,          .replace,        .split_part,  .coalesce,
+            .greatest,     .least,         .substring,      .left,        .right,
+            .trim,         .ltrim,         .rtrim,          .reverse,     .translate,
+            .abs,          .ceil,          .floor,          .round,       .trunc,
+            .sign,         .sqrt,          .power,          .mod,         .concat,
+            .concat_ws,    .lpad,          .rpad,           .initcap,     .ascii,
+            .overlay,      .repeat,        .chr,            .regexp_like, .regexp_count,
+            .regexp_instr, .regexp_substr, .regexp_replace,
         }) |builtin| {
             if (std.mem.eql(u8, name, @tagName(builtin))) return builtin;
         }
@@ -138,6 +139,7 @@ const ScalarInputs = struct {
                 .multiply,
                 .divide,
                 .modulo,
+                .concat,
                 .eq,
                 .neq,
                 .lt,
@@ -423,6 +425,9 @@ fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []c
 // aliases. A public projection alias must never mask a protected input.
 fn selectInputKey(join: ?*const local.sql_ast.Relation, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) void {
     const ordinal = columnOrdinal(names, unqualified(field)) orelse return;
+    // The mask grows monotonically for one target. Repeated references
+    // in projections and order keys need no further join-tree search.
+    if (selected.isSet(ordinal)) return;
     if (join) |source| {
         // Include every in-scope candidate for a bare name. Omitting a
         // private candidate could silently bind the name to a public peer.
@@ -1677,5 +1682,36 @@ test "managed overlay binds private repetition and optional removal count" {
     try ScalarInputs.visitProjection(inputs, &explicit);
     try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
     const malformed: Scalar = .{ .call = .{ .name = "overlay", .args = args[0..2] } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+}
+
+test "managed regex plans bind concatenation, replacement and optional flags" {
+    const Scalar = local.sql_ast.Scalar;
+    const text: Scalar = .{ .column = "source" };
+    const prefix: Scalar = .{ .literal = .{ .string = "^" } };
+    const suffix: Scalar = .{ .column = "pattern" };
+    const pattern: Scalar = .{ .binary = .{ .op = .concat, .left = &prefix, .right = &suffix } };
+    const replacement: Scalar = .{ .column = "replacement" };
+    const flags: Scalar = .{ .column = "flags" };
+    const args = [_]*const Scalar{ &text, &pattern, &replacement, &flags };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "source", "pattern", "replacement", "flags", "unused" },
+        .selected = &selected,
+    };
+    for ([_][]const u8{ "regexp_like", "regexp_count", "regexp_instr", "regexp_substr" }) |name| {
+        selected = .empty;
+        const expr: Scalar = .{ .call = .{ .name = name, .args = args[0..2] } };
+        try ScalarInputs.visitProjection(inputs, &expr);
+        try std.testing.expect(selected.count() == 2 and selected.isSet(0) and selected.isSet(1));
+        try std.testing.expect(!directAggregate(&expr));
+    }
+    selected = .empty;
+    const replace: Scalar = .{ .call = .{ .name = "regexp_replace", .args = &args } };
+    try ScalarInputs.visitProjection(inputs, &replace);
+    try std.testing.expect(selected.count() == 4 and !selected.isSet(4));
+    const malformed: Scalar = .{ .call = .{ .name = "regexp_replace", .args = args[0..2] } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }

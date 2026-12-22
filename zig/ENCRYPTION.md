@@ -8206,13 +8206,20 @@ Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
 `starts_with`, `strpos`, `replace`, `split_part`, `LIKE`, `ILIKE`,
 `substring` / `substr`, `left`, `right`, `trim` / `btrim`, `ltrim`, `rtrim`,
 `reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`,
-`character_length`, `overlay`, `repeat` and `chr`. All operands require
-the corresponding grants, including a protected pattern, encoding,
+`character_length`, `overlay`, `repeat`, `chr`, `||`, `regexp_like`,
+`regexp_count`, `regexp_instr`, `regexp_substr` and `regexp_replace`.
+All operands require the corresponding grants, including a protected
+pattern, replacement expression, flags, encoding,
 delimiter, padding width, fill string, repetition count, removal length
 or slice bound inside a conditional.
 The same checks cover `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`,
 `sqrt`, `power`, `mod`, `concat` and `concat_ws`, including the separator
 and each variadic input.
+
+Stripped Debug CLI `8f887636ac6a` passed the six-process managed range
+test on encrypted APFS. A prepared left join concatenated a prefix with a
+pattern chosen from one protected column and selected the replacement
+from another. Revoking either grant blocked the query.
 
 Stripped Debug CLI `3c456403f58b` passed the six-process managed range
 test across a shard split with prepared key slices and first-component
@@ -10187,6 +10194,10 @@ SHA-256, SHA-384, SHA-512,
 SHA-512/224, SHA-512/256, SHA3-224/256/384/512, BLAKE2b512 and BLAKE2s256.
 Except for MD5-SHA1, these algorithms also accept canonical numeric
 ASN.1 object identifiers such as `2.16.840.1.101.3.4.2.1` for SHA-256.
+For SQL compatibility, `SSL3-MD5` and `SSL3-SHA1` select ordinary MD5
+and SHA-1 in both functions. These aliases have no effect on TLS.
+Stripped Debug CLI `8f887636ac6a` matched PostgreSQL 18.7 over Pgwire
+for both aliases and the rejection of `SSL3-SHA-1`.
 The SQL lookup accepts 29 OpenSSL signature names as digest aliases,
 including `RSA-SHA256` and `sha256WithRSAEncryption`. Both select
 SHA-256. Numeric signature OIDs are rejected. These aliases perform
@@ -10452,6 +10463,11 @@ Enrollment is recorded beside `table-db` so a missing primary is treated
 as missing state after enrollment. Keep the enrollment marker, root
 identity, key envelopes, and retained wrapping keys together with the
 ciphertext. Existing plaintext stores require migration before enrollment.
+
+Configure only the active backend's primary keyring on each data node.
+Startup rejects a keyring for the inactive backend, even when both
+keyrings point to the same file. Both engines bind table protection
+before replay can open a table.
 
 On distributed data nodes the Raft or QuePaxa primary keyring also
 protects the local `api-transaction-sessions` directory. Both the ordinary

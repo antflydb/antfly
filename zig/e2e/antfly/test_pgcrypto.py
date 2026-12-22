@@ -541,6 +541,8 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
             "SHA3-256",
             "sha3-384",
             "sha3-512",
+            "ssl3-MD5",
+            "SSL3-sha1",
             "blake2s256",
             "BLAKE2b-512",
             # PostgreSQL also resolves OpenSSL signature names as digest
@@ -602,6 +604,7 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
         assert first != second
         for query, state in (
             ("SELECT digest('value', 'unsupported')", "22023"),
+            ("SELECT digest('abc', 'SSL3-SHA-1')", "22023"),
             ("SELECT digest('abc', 'RSA-SHA512-224')", "22023"),
             ("SELECT hmac('abc', 'key', '1.2.840.113549.1.1.11')", "22023"),
             ("SELECT digest('abc', '2.16.840.1.101.3.4.2.01')", "22023"),
