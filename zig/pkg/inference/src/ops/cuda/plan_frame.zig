@@ -441,7 +441,11 @@ fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod
     const exec = if (state.trust_first_recording) try self.ctx.instantiateGraph(graph) else null;
     errdefer if (exec != null) self.ctx.destroyGraphExec(exec);
     try state.relaunchable.put(self.allocator, owned.key, .{ .log = owned, .used = state.clock, .exec = exec });
-    if (exec != null) state.stats.verified += 1;
+    // A graph executable handle is itself nullable, so returning it as is
+    // would wrap "no executable yet" as a present, null handle and the
+    // caller would launch it.
+    if (exec == null) return null;
+    state.stats.verified += 1;
     return exec;
 }
 
