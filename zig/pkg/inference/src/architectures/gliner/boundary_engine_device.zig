@@ -38,6 +38,9 @@ pub const Options = struct {
     max_device_bytes: usize = 2 * 1024 * 1024 * 1024,
     max_result_download_bytes: usize = 128 * 1024 * 1024,
     control: ?Control = null,
+    /// The caller's head adopts the open streamed segment (see
+    /// `math_mod.Context.adoptSegment`) instead of waiting for the encoder.
+    hand_off_segment: bool = false,
 };
 
 pub const Plan = struct {
@@ -377,7 +380,7 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
         const output = try encoderLayer(math, hidden, relative, relative_ids, mask, config, batch, sequence, relative_rows, layer);
         math.drop(hidden);
         hidden = output;
-        if ((layer + 1) % 2 == 0) try math.finishSegment();
+        if ((layer + 1) % 2 == 0) try math.segmentBoundary();
     }
     math.traceStage(.encoder_layers, encoder_started_ns);
     const routing_started_ns = math.traceNow();
@@ -430,7 +433,7 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
         if (!config.head.directional_relation_states) return error.UnsupportedGlinerBoundaryConfiguration;
         break :blk try math.kernel(.concat, &.{ batch * relation_width, h, h }, &.{ heads, tails }, 0);
     } else null;
-    try math.finishSegment();
+    if (options.hand_off_segment) try math.segmentBoundary() else try math.finishSegment();
     math.traceStage(.routing, routing_started_ns);
     return .{ .math = math, .prepared = prepared, .hidden_states = hidden, .text_states = text, .query_states = queries, .classification_states = classification, .parent_states = parents, .relation_query_states = relation_states, .text_lengths = lengths, .relation_routes = relation_routes, .relation_width = relation_width, .relation_query_dim = resource_plan.native.relation_query_dim };
 }

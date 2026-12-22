@@ -160,7 +160,7 @@ const ContextScopeFixture = struct {
 
     allocator: std.mem.Allocator,
     accounting: device.ScopeAccounting = .{},
-    retained: [64]*Handle = undefined,
+    retained: [128]*Handle = undefined,
     retained_count: usize = 0,
     retirements: [4]Retirement = undefined,
     retirement_count: usize = 0,
@@ -317,6 +317,10 @@ const ContextScopeFixture = struct {
         var context_live = true;
         defer if (context_live) context.destroy();
         context.configure(.optimized_v2);
+        // This fixture exercises the fenced schedule, which a Metal context
+        // keeps behind ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STREAMED_SEGMENTS.
+        context.segment_dispatches = 64;
+        context.stream_period = 0;
 
         for (0..64) |i| {
             var name: [32]u8 = undefined;
@@ -408,4 +412,43 @@ test "gliner boundary context scope counts strict dispatches across immutable ac
 
 test "gliner boundary context scope cancellation after 64 drains physical owners" {
     try ContextScopeFixture.exercise(true);
+}
+
+test "gliner boundary streamed scope keeps one generation past the fenced dispatch limit" {
+    const a = std.testing.allocator;
+    var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer store.deinitOwned();
+    var backend = native.NativeCompute.init(a, &store, null);
+    defer backend.deinit();
+    var vtable = backend.computeBackend().vtable.*;
+    vtable.backendKind = ContextScopeFixture.kind;
+    vtable.freeTensor = ContextScopeFixture.free;
+    vtable.regions.relative_boundary.device = ContextScopeFixture.execute;
+    vtable.regions.relative_boundary.scope = ContextScopeFixture.scopeOperation;
+    vtable.regions.commands.hasActiveFrame = ContextScopeFixture.active;
+    var fixture = ContextScopeFixture{ .allocator = a };
+    const cb = ops.ComputeBackend{
+        .ptr = &fixture,
+        .vtable = &vtable,
+        .execution_control = .{ .ptr = &fixture, .check_fn = ContextScopeFixture.check },
+    };
+    const context = try math.Context.create(a, &cb, .{ .max_device_bytes = 1024 }, null);
+    defer context.destroy();
+    context.configure(.optimized_v2);
+    try std.testing.expect(context.stream_period != 0);
+    for (0..100) |_| {
+        const output = try context.kernel(.fill_zero, &.{1}, &.{}, 0);
+        context.drop(output);
+    }
+    // Streaming hands over command buffers; it neither retires the scope nor
+    // releases what the scope holds.
+    try std.testing.expectEqual(@as(u64, 1), fixture.accounting.stats.begins);
+    try std.testing.expectEqual(@as(usize, 0), fixture.retirement_count);
+    try std.testing.expectEqual(@as(usize, 400), fixture.accounting.stats.pending_device_bytes);
+    try context.segmentBoundary();
+    try std.testing.expectEqual(@as(usize, 0), fixture.retirement_count);
+    try context.finishSegment();
+    try std.testing.expectEqual(@as(usize, 1), fixture.retirement_count);
+    try std.testing.expectEqual(@as(usize, 100), fixture.retirements[0].dispatches);
+    try std.testing.expectEqual(@as(usize, 0), fixture.live_handles);
 }
