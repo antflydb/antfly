@@ -15860,6 +15860,39 @@ pub const DataServer = struct {
         const range = for (intent.ranges) |r| {
             if (r.group == group) break r;
         } else return error.InvalidTimelineOwner;
+        // Route by the current storage owner as well as the replicated
+        // intent. A protocol change must never fall through to Raft.
+        if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+            .mounted => |mounted| {
+                if (range.quepaxa == null) return error.InvalidTimelineOwner;
+                phase = .route;
+                const prepared = try self.projectStatementGroupFence(alloc, table, group, deadline, try intent.timeline());
+                const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                const expires = source.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+                phase = .descriptor;
+                var descriptor = try source.loadDescriptorWithDeadline(alloc, group, table, expires);
+                defer descriptor.deinit(alloc);
+                const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+                const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, runtime_io, self.write_source.replica_root_dir);
+                phase = .apply;
+                const receipt = try mounted.deliverBaseline(.{
+                    .owner = source,
+                    .table = table,
+                    .descriptor = descriptor,
+                    .fence = prepared,
+                    .participant = null,
+                    .deadline_ns = deadline,
+                }, intent, digest, identity);
+                switch (shards.route(group)) {
+                    .mounted => |current| if (current != mounted) return error.ReadUnavailable,
+                    else => return error.ReadUnavailable,
+                }
+                if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+                return receipt;
+            },
+        };
         if (range.quepaxa != null) return error.InvalidTimelineOwner;
         phase = .route;
         const fence = try self.projectStatementGroupFence(alloc, table, group, deadline, try intent.timeline());
@@ -61454,6 +61487,18 @@ fn consumerTests() type {
                     .primary_root = 3,
                     .placement = .{ .store = 9, .node = 7, .replica = 2, .version = 1, .root = 42 },
                 };
+                // A valid metadata preparation cannot turn a missing
+                // mounted voter into a Raft installation.
+                var ordered = route;
+                ordered.quepaxa = try DataServer.ActivationControl.QuePaxaConfig.init(1, 42, &.{ 1, 7, 9 });
+                const prepared_reader: DataServer.PreparationReader = .{ .ptr = &ordered, .load = struct {
+                    fn load(ptr: *anyopaque, _: std.mem.Allocator, id: u64, _: u64) anyerror!DataServer.ActivationControl.Intent {
+                        const item: *const DataServer.ActivationControl.Range = @ptrCast(@alignCast(ptr));
+                        return .{ .metadata_group = 1, .incarnation = @splat('1'), .table = id, .generation = 1, .definition = @splat(4), .baseline = 1, .ranges = @as(*const [1]DataServer.ActivationControl.Range, @ptrCast(item)) };
+                    }
+                }.load };
+                server.quepaxa_shards = null;
+                try std.testing.expectError(error.InvalidTimelineOwner, server.installPreparedStatement(prepared_reader, "docs", 1, 21, deadline));
                 const Store = @import("../metadata/table_manager.zig").StoreRecord;
                 var stores = [_]Store{
                     .{ .node_id = 7, .store_id = 8, .replica_root_incarnation = 41, .replica_root_public_key = @splat(3) },

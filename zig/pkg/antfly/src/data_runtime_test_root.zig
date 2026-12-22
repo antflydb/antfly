@@ -3645,7 +3645,11 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(17, request.fence.catalog_revision);
             const verifier = request.owner.statementVerifier(group, binding.table, request.descriptor, request.deadline_ns);
             try std.testing.expectError(error.InvalidTimelineOwner, verifier.verifyUninstalledRange((try rebound.timeline()).lineage, @splat(8), recovered.primary_root));
-            const installed = try successor.installBaseline(request, recovered, rebound, accepted);
+            try std.testing.expectError(error.InvalidTableTransitionFence, successor.deliverBaseline(request, rebound, digest, signer));
+            try std.testing.expectError(error.InvalidTimelineOwner, successor.deliverBaseline(request, plan, digest, signer));
+            try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
+            const delivered = try successor.deliverBaseline(request, rebound, accepted, signer);
+            const installed = try successor.observeStatement(request);
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
             try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);
             try std.testing.expectEqual(recovered.primary_root, installed.observed.progress.binding.root);
@@ -3662,6 +3666,8 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqualDeep(accepted, try after_install.digest(a));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
             const ack = try successor.recoverBaseline(request, rebound, accepted, signer);
+            try std.testing.expectEqualDeep(delivered, ack);
+            try std.testing.expectEqualDeep(delivered, try successor.deliverBaseline(request, rebound, accepted, signer));
             try ack.verifyPrefix(accepted, replacement_route, signer.public_key, .{
                 .config = recovered.config,
                 .index = installed.proof.applied_index,
