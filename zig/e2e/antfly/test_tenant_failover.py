@@ -40,7 +40,7 @@ from conftest import (
     setting_authority_header,
 )
 from e2e_scheduler import e2e_resource
-from helpers import wait_until
+from helpers import retry_index_creation, wait_until
 from process_lifecycle import stop_processes
 from tenant_capacity import (
     correlate_host_events,
@@ -587,16 +587,17 @@ def _install_document_cluster(
                     },
                 }
                 for name, spec in indexes.items():
-                    response = admin.post(
-                        c.data_api_urls[0] + "/tables/tenant_copy/indexes/" + name,
-                        json={"name": name, **spec},
-                        timeout=30,
-                    )
-                    assert response.ok, (
-                        name,
-                        response.status_code,
-                        response.text[:240],
-                    )
+
+                    def submit(remaining, name=name, spec=spec):
+                        c.assert_processes_alive()
+                        response = admin.post(
+                            c.data_api_urls[0] + "/tables/tenant_copy/indexes/" + name,
+                            json={"name": name, **spec},
+                            timeout=remaining,
+                        )
+                        response.raise_for_status()
+
+                    retry_index_creation(submit, timeout_s=30)
         page = 250 // rows_per_tenant
         for offset in range(0, n, page):
             grants = {}
