@@ -55163,7 +55163,8 @@ test "native projection build scratch reuses bounded memory and releases on fail
 
 test "native read scratch pool reuses pages and reclaims only idle leases" {
     const alloc = std.testing.allocator;
-    var resources = resource_manager_mod.ResourceManager.init(.{});
+    var resources = resource_manager_mod.ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    resources.post_ingest_reclaim = true;
     defer resources.deinit(alloc);
     const pool = try native_read_scratch_pool.Pool.create(alloc, &resources);
     defer pool.destroy();
@@ -55172,6 +55173,13 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     @memset(bytes, 73);
     pool.release(first);
     try std.testing.expect(resources.sliceStats(.dense_search_working_set).used_bytes > 0);
+    {
+        try std.testing.expect(pool.mutex.tryLock());
+        defer pool.mutex.unlock();
+        resources.foreground_write_quiet_until_ns.store(1, .release);
+        try std.testing.expectEqual(0, resources.trimAfterIngest());
+        try std.testing.expectEqual(1, pool.idle_count);
+    }
     const second = try pool.acquire();
     try std.testing.expectEqual(first, second);
     const reused = try second.allocator().alloc(u8, 1024);
@@ -55180,7 +55188,9 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     try std.testing.expectEqual(@as(u64, 0), pool.reclaim(std.math.maxInt(u64)));
     for (reused) |byte| try std.testing.expectEqual(@as(u8, 41), byte);
     pool.release(second);
-    try std.testing.expect(pool.reclaim(1) > 0);
+    resources.foreground_write_quiet_until_ns.store(2, .release);
+    resources.trim_resume_ns.store(0, .release);
+    try std.testing.expect(resources.trimAfterIngest() > 0);
     try std.testing.expectEqual(@as(u64, 0), resources.sliceStats(.dense_search_working_set).used_bytes);
 }
 
