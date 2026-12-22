@@ -8222,14 +8222,18 @@ before collecting any restart measurements.
   these caches, so adding the columns double-counts memory. Compare with
   process anonymous RSS and cgroup file residency separately. A gap can
   include other allocations or allocator retention.
-* `ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=1` lets maintenance request up to
+* By default, maintenance may request up to
   16 MiB of idle scratch or cache relief per turn after two seconds without
   writes. Only configured soft-limit excess is targeted. A single object
   may exceed the request. Callbacks may decline, and releasing a charge
-  does not guarantee an immediate RSS drop.
+  does not guarantee an immediate RSS drop. Set
+  `ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=0` to disable idle trimming.
 * On Linux, compare `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS` and
   `ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY` with both values set
-  independently to 0 and 1. Sampling only acts when refill is on.
+  independently to 0 and 1. Mapped Linux postings default to refill
+  enabled and sampling disabled. Set
+  `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=0` for the previous behavior.
+  Sampling only acts when refill is on.
   The larger directory case requires at least 16 probes and caps the
   additional bitmap at 64 KiB. Only selected entries can be combined.
   Verified and resident data remains eligible for mapped access.
@@ -8256,12 +8260,14 @@ are separate measurements.
 The detached query obtains vector IDs from the primary transaction it
 captured with its search generation. It cannot substitute an ordinal
 mapping published after capture. Each storage permit covers up to 256
-ordinals. `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=1` allows a cursor
+ordinals. By default, resource-managed snapshots use a cursor
 on a full, strictly increasing batch spanning at most 512 ordinal
 positions. The lookup copies only requested values before moving the
 cursor. Missing mappings still trigger the ordinary primary lookup.
 Invalid selected values still fail validation. Partial, duplicate and
-more scattered batches keep the existing point lookups.
+more scattered batches keep the existing point lookups. Set
+`ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` to use point lookups
+for all batches. Restart the process after changing these settings.
 
 Run the focused comparison from `zig/`.
 

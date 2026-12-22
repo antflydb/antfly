@@ -4549,7 +4549,7 @@ This isolates a cold serving set without replay or competing scan traffic.
 #### Refill verified leaves after eviction
 
 Repeat the eviction fixture with 17,408 rows and a 16,384-row prefix.
-Compare the control with `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1`.
+Compare `ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=0` with the default of 1.
 Repeat the pair with `ANTFLY_BENCH_EVICT_FLAT=1` on both arms. Compare
 order within each pair. Changing traversal can change neighbors.
 
@@ -4720,9 +4720,11 @@ requests or bytes. Physical reads must be compared separately using the
 guest device counters. Neither a cache hit nor an avoided mapping establishes
 a saved disk read. These three short waves cannot qualify sustained ingestion.
 
-For a separate Linux refill diagnostic, compare `shipping refill` or
-`timed_rotation timed_refill` in that order. Only the second arm enables
-`ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=1`. Neither enables hot copies.
+For a separate Linux refill diagnostic, compare `shipping no_refill` or
+`timed_rotation timed_no_refill` in that order. Only the second arm sets
+`ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS=0`. Neither enables hot copies.
+Use the original `refill` and `timed_refill` arms only with older binaries
+that default to refill disabled.
 Compare physical reads and bytes at the same scheduled slots, including
 requests that finish after the competing probe.
 

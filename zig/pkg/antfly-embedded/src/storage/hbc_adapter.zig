@@ -135,7 +135,7 @@ const PostingReadPolicy = struct {
 
     fn current() @This() {
         const perf = @import("dense_perf_experiments.zig");
-        const refill = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS");
+        const refill = builtin.os.tag == .linux and perf.enabledDefault("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS", true);
         return .{
             .hot_limit = hotPostingLimit(),
             .refill = refill,
@@ -150,6 +150,14 @@ const PostingReadPolicy = struct {
         if (mapped) directory.enableHotLeaves(self.hot_limit);
     }
 };
+
+test "ordered posting refill defaults on for Linux and sampling stays opt-in" {
+    const perf = @import("dense_perf_experiments.zig");
+    const policy = PostingReadPolicy.current();
+    const refill = builtin.os.tag == .linux and (perf.enabledOverride("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS") orelse true);
+    try std.testing.expectEqual(refill, policy.refill);
+    try std.testing.expectEqual(refill and (perf.enabledOverride("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY") orelse false), policy.sample);
+}
 
 const posting_segment_store_mod = @import("posting_segment_store.zig");
 const resource_manager_mod = @import("resource_manager.zig");
