@@ -466,6 +466,15 @@ fn writePublicationAttempts(backend: anytype) u64 {
     return if (@hasField(@TypeOf(backend.*), "write_publication_attempts")) backend.write_publication_attempts else 0;
 }
 
+fn tryAppendDirectBulkWal(backend: anytype, state: anytype) !bool {
+    const BackendType = @TypeOf(backend.*);
+    if (@hasDecl(BackendType, "tryAppendDirectBulkWal")) return backend.tryAppendDirectBulkWal(state);
+    if (comptime @TypeOf(state.*) == State) {
+        if (@hasDecl(BackendType, "appendWalForState")) try backend.appendWalForState(state);
+    } else if (@hasDecl(BackendType, "appendWalForMutable")) try backend.appendWalForMutable(state);
+    return true;
+}
+
 pub fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable) !void {
     if (incoming.entryCount() == 0) return;
     if (comptime @TypeOf(backend.mutable) == ActiveMemTable) {
@@ -4994,7 +5003,11 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             }
 
             try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
-            if (@hasDecl(BackendType, "appendWalForState")) try self.backend.appendWalForState(&self.bulk_appends);
+            if (!try tryAppendDirectBulkWal(self.backend, &self.bulk_appends)) {
+                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
+                try self.drainBulkAppendsToMutable();
+                return false;
+            }
             errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
             const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
                 try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
@@ -5055,7 +5068,10 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                     return false;
                 }
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
+                if (!try tryAppendDirectBulkWal(self.backend, &self.mutable)) {
+                    if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
+                    return false;
+                }
                 errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
                 const sort_start_ns = platform_time.monotonicNs();
                 var sorted = try self.mutable.toStateMove(self.allocator);
@@ -9568,7 +9584,11 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             }
 
             try enforceSortedWriteAdmission(self.backend, &self.bulk_appends);
-            if (@hasDecl(BackendType, "appendWalForState")) try self.backend.appendWalForState(&self.bulk_appends);
+            if (!try tryAppendDirectBulkWal(self.backend, &self.bulk_appends)) {
+                if (@hasDecl(BackendType, "recordBulkAppendFallbackBackendPending")) self.backend.recordBulkAppendFallbackBackendPending(entries);
+                try self.drainBulkAppendsToMutable();
+                return false;
+            }
             errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
             const queued = if (@hasDecl(BackendType, "enqueueOwnedSortedStateForFlush"))
                 try self.backend.enqueueOwnedSortedStateForFlush(&self.bulk_appends)
@@ -9629,7 +9649,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                     return false;
                 }
                 try enforceMutableWriteAdmission(self.backend, &self.mutable);
-                if (@hasDecl(BackendType, "appendWalForMutable")) try self.backend.appendWalForMutable(&self.mutable);
+                if (!try tryAppendDirectBulkWal(self.backend, &self.mutable)) {
+                    if (@hasDecl(BackendType, "recordDirectBulkIngestFallbackBackendMutable")) self.backend.recordDirectBulkIngestFallbackBackendMutable();
+                    return false;
+                }
                 errdefer if (@hasDecl(BackendType, "fenceFailedBulkWal")) self.backend.fenceFailedBulkWal();
                 const sort_start_ns = platform_time.monotonicNs();
                 var sorted = try self.mutable.toStateMove(self.allocator);

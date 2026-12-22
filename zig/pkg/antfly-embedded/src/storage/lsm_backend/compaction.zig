@@ -7893,7 +7893,6 @@ fn makeRunsFromStateAtLevel(comptime BackendType: type, backend: *BackendType, s
         const runs = try makePersistedRunsFromStateBorrowedAtLevel(BackendType, backend, state, level);
         state.deinit(backend.allocator);
         state.* = .{};
-        normalizeL0Publication(runs.items);
         return runs;
     }
 

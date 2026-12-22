@@ -709,6 +709,11 @@ pub const ActiveMemTable = struct {
         return self.index.estimatedMemoryBytes() +| self.ordered.memoryBytes();
     }
 
+    /// Total namespace, key and value bytes, maintained on each upsert.
+    pub fn entryDataBytes(self: *const ActiveMemTable) usize {
+        return @intCast(self.logical_bytes - self.entryCount() * @sizeOf(OwnedEntry));
+    }
+
     pub fn estimatedLogicalBytes(self: *const ActiveMemTable) u64 {
         return self.logical_bytes;
     }
