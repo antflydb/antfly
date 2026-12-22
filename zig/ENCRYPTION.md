@@ -10738,6 +10738,22 @@ and redirects the edge on a recovered majority. Stripped Debug CLI
 this nonempty table. Earlier runs with an empty table passed with
 `051c8cdcb2ed` and `1e49aad19346`.
 
+The expanded drain and outage drill redirects a backfilled field edge
+and an explicit edge on the recovered majority. Only the seed and
+destination are primary rows. The explicit source contributes a third
+graph node. Earlier planned drains intermittently stalled in replay.
+With stripped Debug CLI `b04761fb4e05`, all four stores had applied
+Raft index 5, but serving voters reported three documents and the
+learner reported two. The relocation watermark prevented promotion.
+
+Placement now uses the nonzero primary count even when derived counts
+are larger. A report with no primary count retains its visible count
+as conservative evidence of data. The drill checks that all three
+original voters report two rows before replacement. The existing replay
+and safe-termination requirements still apply. Stripped Debug CLI
+`cd841afaa4e9` passed three planned drains on fresh encrypted APFS
+clusters and one outage recovery.
+
 Stripped ReleaseFast CLI `825e11933b23` passed the expanded one-shard
 outage drill on encrypted APFS. Serving placement intents can appear
 while Raft still requires four voters. The drill now waits for every
@@ -12488,6 +12504,34 @@ from the existing overwrite probe and journals their keys alongside the
 new ones. Replay checks the committed state for each distinct key so a
 removed destination loses its reverse edge and a surviving contributor
 keeps its edge.
+
+The portable restore and split scan also handles rows that predate
+ordinary graph indexes. It materializes each row once for the eligible
+indexes and checks for the exact edge key before projecting a missing
+field edge. Authored artifacts continue through the artifact decoder.
+Both paths share one mutation batch limit. The range regression replays
+twice with a one-edge limit, checks a duplicate target and an excluded
+upper boundary, and confirms that repair leaves the primary unchanged.
+TTL, producer and constrained indexes retain their own recovery rules.
+
+The [encrypted replica handoff](e2e/antfly/test_backup_restore.py)
+passed on encrypted APFS with stripped Debug CLI `b04761fb4e05` in
+both directions between QuePaxa and Raft. Before this change, restoring
+to Raft returned empty forward and reverse results for a field indexed
+after the document was written. Each run now checks a backfilled field,
+an explicit edge, and an unchanged edge across three shards. The drill
+authenticates forward and reverse graph WAL segments and immutable runs
+on nine source and nine recipient replicas. It checks both directions
+through every data API before export, on restore, after redirecting two
+edges, and after removing the backup and cold restarting the recipient.
+The former destination remains readable and loses both reverse edges.
+Stripped Debug CLI `cd841afaa4e9` repeated both handoff directions
+and the two-shard field removal checks after the placement correction.
+
+Stripped Debug CLI `045978866242` passed the two-shard field removal
+case on both backends. A backfilled array named the same destination
+twice. Replacing the row without the field removed both directions of
+the edge while the former destination remained readable on another shard.
 
 Stripped Debug CLI `045978866242` passed all four encrypted APFS graph
 restart cases across Raft and QuePaxa. In the nonempty cases, a seed row
