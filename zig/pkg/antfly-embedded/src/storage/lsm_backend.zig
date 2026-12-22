@@ -5060,18 +5060,40 @@ pub const Backend = struct {
         }
     }
 
-    fn directIngestMutableAtBulkFinishIfPossible(self: *Backend) !bool {
+    fn directIngestMutableIfPossible(self: *Backend) !bool {
         if (!self.options.direct_bulk_ingest) return false;
-        if (self.mutable.entryCount() == 0) return false;
-        if (self.activeImmutableMemtableCount() != 0) return false;
+        if (self.mutable.entryCount() == 0 or self.activeImmutableMemtableCount() != 0) return false;
+        if (self.options.backend.read_only) return error.ReadOnly;
+        self.write_publication_attempts +%= 1;
+
+        // These keys may already be acknowledged, even without a WAL. Retain
+        // the ordered root in O(1) while building the SST and both run indexes.
+        // Commit the handoff before pressure handling or persistence can yield.
+        const input_bytes = self.mutable.logical_bytes;
+        const start_ns = self.writeStatsNowNs();
+        var sorted = try self.mutable.snapshot(self.allocator);
+        defer sorted.deinit(self.allocator);
+        var new_runs = try compaction_mod.makeRuns(Backend, self, &sorted);
+        try self.installSortedRuns(&new_runs, start_ns);
         self.invalidateMutableReadSnapshot();
-        var sorted = try self.mutable.toStateMove(self.allocator);
-        errdefer sorted.deinit(self.allocator);
+        self.mutable.clearPublished(self.allocator);
         self.mutable_wal_range = .{};
-        try self.ingestOwnedSortedState(&sorted);
-        sorted.deinit(self.allocator);
+        self.mutable_idle_flush_deadline_ns = 0;
+        self.mutable_idle_flush_max_deadline_ns = 0;
         self.syncTrackedInMemoryStateUsageCurrentLocked();
+        if (self.root_dir != null) {
+            try self.finishSortedIngest(input_bytes);
+        } else if (self.bulkIngestActive() and self.writePressureDuringBulkIngestEnabled()) {
+            try self.enforceWritePressure();
+        }
         return true;
+    }
+
+    fn drainImmutableForDirectIngest(self: *Backend) !bool {
+        // The disk builder can release the lock. Leave the shared maintenance
+        // budget untouched, including when another builder owns the FIFO head.
+        while (try self.flushImmutableMemtableWindowWithAdmission(true, false)) {}
+        return self.activeImmutableMemtableCount() == 0;
     }
 
     pub fn drainMutableBeforeBulkAppendDirectIngest(self: *Backend) !bool {
@@ -5089,72 +5111,59 @@ pub const Backend = struct {
         // an older value shadow the new direct run. This is foreground work
         // replacing an even more expensive mutable fallback, so it is not
         // charged to the background maintenance-step budget.
-        const saved_budget = self.maintenance_io_budget_remaining;
-        self.maintenance_io_budget_remaining = null;
-        defer self.maintenance_io_budget_remaining = saved_budget;
-        try self.flushAllImmutableMemtables();
-        if (self.mutable.entryCount() == 0) return true;
-        if (self.activeImmutableMemtableCount() != 0) return false;
-        if (self.mutable.entryCount() == 0) return true;
-        self.invalidateMutableReadSnapshot();
-        var sorted = try self.mutable.toStateMove(self.allocator);
-        errdefer sorted.deinit(self.allocator);
-        self.mutable_wal_range = .{};
-        try self.ingestSortedState(&sorted);
-        sorted.deinit(self.allocator);
-        self.syncTrackedInMemoryStateUsageCurrentLocked();
+        if (!try self.drainImmutableForDirectIngest()) return false;
+        return self.mutable.entryCount() == 0 or try self.directIngestMutableIfPossible();
+    }
+
+    /// Decide whether to fall back before appending anything. A pending
+    /// builder can own the FIFO head, and draining it can release the lock.
+    pub fn tryCommitCombinedBulkIngest(self: *Backend, incoming: *ActiveMemTable) !bool {
+        if (!self.options.direct_bulk_ingest) return false;
+        const queue = self.canQueueDirectBulkStateWithPendingImmutable();
+        if (!queue and !try self.drainImmutableForDirectIngest()) return false;
+
+        // Prepare against the latest root after WAL pressure relief. Once
+        // appended, the combined batch must become visible before any unlock.
+        const entries = incoming.entryCount();
+        try runtime_mod.publishMutableWithWal(self, self.allocator, incoming);
+        self.write_publication_attempts +%= 1;
+        const start_ns = self.writeStatsNowNs();
+        if (queue or !try self.directIngestMutableIfPossible()) {
+            // Pressure relief can leave older immutable epochs even when
+            // batching is disabled. Preserve FIFO order in that case too.
+            try self.rotateMutableToImmutable();
+            try self.scheduleQueuedBulkFlush();
+        }
+        self.recordDirectBulkIngestSuccess(entries, self.writeStatsElapsedNs(start_ns));
         return true;
     }
 
-    /// Publish every older immutable epoch, then fold the current transaction
-    /// into the older mutable epoch and publish the combined state as one run.
-    /// Commit serialization supplies the epoch order; merging before sorting
-    /// preserves last-write-wins without manufacturing a small run for the old
-    /// mutable state followed immediately by another run for the new batch.
-    pub fn directIngestCombinedMutable(self: *Backend, incoming: *ActiveMemTable) !bool {
-        if (!self.options.direct_bulk_ingest) return false;
-        self.write_publication_attempts +%= 1;
+    fn reserveImmutableState(self: *Backend) !*State {
+        try self.immutable_memtables.ensureUnusedCapacity(self.allocator, 1);
+        try self.immutable_wal_ranges.ensureUnusedCapacity(self.allocator, 1);
+        return self.allocator.create(State);
+    }
 
-        if (self.canQueueDirectBulkStateWithPendingImmutable()) {
-            // Commit serialization orders the old mutable entries before the
-            // incoming transaction. Fold them once, sort by moving to State,
-            // then append that complete epoch after every existing immutable.
-            self.invalidateMutableReadSnapshot();
-            try state_mod.applyMutableMoveToMutable(&self.mutable, self.allocator, incoming);
-            var sorted = try self.mutable.toStateMove(self.allocator);
-            defer sorted.deinit(self.allocator);
-            return try self.enqueueOwnedSortedStateForFlush(&sorted);
-        }
-
-        const saved_budget = self.maintenance_io_budget_remaining;
-        self.maintenance_io_budget_remaining = null;
-        defer self.maintenance_io_budget_remaining = saved_budget;
-        try self.flushAllImmutableMemtables();
-        if (self.activeImmutableMemtableCount() != 0) return false;
-
-        self.invalidateMutableReadSnapshot();
-        try state_mod.applyMutableMoveToMutable(&self.mutable, self.allocator, incoming);
-        return try self.directIngestMutableAtBulkFinishIfPossible();
+    fn appendImmutableAssumeCapacity(self: *Backend, queued: *State, logical_bytes: u64) void {
+        self.immutable_memtables.appendAssumeCapacity(queued);
+        self.immutable_wal_ranges.appendAssumeCapacity(self.mutable_wal_range);
+        self.mutable_wal_range = .{};
+        self.active_immutable_logical_bytes +|= logical_bytes;
+        self.noteImmutableWriteMutationLocked();
+        self.syncTrackedInMemoryStateUsageCurrentLocked();
     }
 
     fn rotateMutableToImmutable(self: *Backend) !void {
         if (self.mutable.entryCount() == 0) return;
         self.invalidateMutableReadSnapshot();
         const rotated_logical_bytes = self.mutable.logical_bytes;
-        const rotated = try self.allocator.create(State);
+        const rotated = try self.reserveImmutableState();
         errdefer self.allocator.destroy(rotated);
-        try self.immutable_memtables.ensureUnusedCapacity(self.allocator, 1);
-        try self.immutable_wal_ranges.ensureUnusedCapacity(self.allocator, 1);
         rotated.* = try self.mutable.toStateMove(self.allocator);
-        self.immutable_memtables.appendAssumeCapacity(rotated);
-        self.active_immutable_logical_bytes +|= rotated_logical_bytes;
-        self.immutable_wal_ranges.appendAssumeCapacity(self.mutable_wal_range);
-        self.mutable_wal_range = .{};
         self.mutable_idle_flush_deadline_ns = 0;
         self.mutable_idle_flush_max_deadline_ns = 0;
         self.write_stats.immutable_rotations += 1;
-        self.noteImmutableWriteMutationLocked();
-        self.syncTrackedInMemoryStateUsageCurrentLocked();
+        self.appendImmutableAssumeCapacity(rotated, rotated_logical_bytes);
     }
 
     fn flushAllImmutableMemtables(self: *Backend) !void {
@@ -5668,6 +5677,23 @@ pub const Backend = struct {
         return try compaction_mod.makeRun(Backend, self, state);
     }
 
+    /// Consumes the run list on success and failure. Nothing after the
+    /// writer-tree swap can fail before the matching directory is live.
+    fn installSortedRuns(self: *Backend, new_runs: *std.ArrayListUnmanaged(Run), start_ns: u64) !void {
+        errdefer {
+            for (new_runs.items) |*run| run.deinit(self.allocator);
+            new_runs.deinit(self.allocator);
+            new_runs.* = .empty;
+        }
+
+        self.recordSortedIngestWriteStats(new_runs.items, self.writeStatsElapsedNs(start_ns));
+        const directory = try self.prepareRunDirectoryChange(null, new_runs.items);
+        errdefer if (directory) |owned| owned.destroy(self.allocator);
+        self.invalidateReadVersion();
+        try compaction_mod.appendBackendRuns(self, new_runs);
+        self.publishRunDirectory(directory);
+    }
+
     pub fn ingestSortedTableEntries(self: *Backend, entries: []const TableEntry) !void {
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
@@ -5680,18 +5706,7 @@ pub const Backend = struct {
 
         const start_ns = self.writeStatsNowNs();
         var new_runs = try compaction_mod.makeRunsFromSortedTableEntries(Backend, self, entries);
-        errdefer {
-            for (new_runs.items) |*run| run.deinit(self.allocator);
-            new_runs.deinit(self.allocator);
-        }
-
-        self.recordSortedIngestWriteStats(new_runs.items, self.writeStatsElapsedNs(start_ns));
-        var directory = try self.prepareRunDirectoryChange(null, new_runs.items);
-        errdefer if (directory) |owned| owned.destroy(self.allocator);
-        self.invalidateReadVersion();
-        try compaction_mod.appendBackendRuns(self, &new_runs);
-        self.publishRunDirectory(directory);
-        directory = null;
+        try self.installSortedRuns(&new_runs, start_ns);
 
         if (self.root_dir != null) {
             if (self.bulkIngestActive()) {
@@ -5717,18 +5732,11 @@ pub const Backend = struct {
         const input_logical_bytes = estimateStateLogicalBytes(state);
         const start_ns = self.writeStatsNowNs();
         var new_runs = try compaction_mod.makeRunsFromStateBorrowed(Backend, self, state);
-        errdefer {
-            for (new_runs.items) |*run| run.deinit(self.allocator);
-            new_runs.deinit(self.allocator);
-        }
+        try self.installSortedRuns(&new_runs, start_ns);
+        try self.finishSortedIngest(input_logical_bytes);
+    }
 
-        self.recordSortedIngestWriteStats(new_runs.items, self.writeStatsElapsedNs(start_ns));
-        var directory = try self.prepareRunDirectoryChange(null, new_runs.items);
-        errdefer if (directory) |owned| owned.destroy(self.allocator);
-        self.invalidateReadVersion();
-        try compaction_mod.appendBackendRuns(self, &new_runs);
-        self.publishRunDirectory(directory);
-        directory = null;
+    fn finishSortedIngest(self: *Backend, input_logical_bytes: u64) !void {
         self.unpublished_wal_logical_bytes +|= input_logical_bytes;
         self.unpublished_wal_max_batch_logical_bytes = @max(
             self.unpublished_wal_max_batch_logical_bytes,
@@ -5776,18 +5784,7 @@ pub const Backend = struct {
         } else {
             new_runs = try compaction_mod.makeRuns(Backend, self, state);
         }
-        errdefer {
-            for (new_runs.items) |*run| run.deinit(self.allocator);
-            new_runs.deinit(self.allocator);
-        }
-
-        self.recordSortedIngestWriteStats(new_runs.items, self.writeStatsElapsedNs(start_ns));
-        var directory = try self.prepareRunDirectoryChange(null, new_runs.items);
-        errdefer if (directory) |owned| owned.destroy(self.allocator);
-        self.invalidateReadVersion();
-        try compaction_mod.appendBackendRuns(self, &new_runs);
-        self.publishRunDirectory(directory);
-        directory = null;
+        try self.installSortedRuns(&new_runs, start_ns);
 
         if (self.bulkIngestActive() and self.writePressureDuringBulkIngestEnabled()) {
             try self.enforceWritePressure();
@@ -5813,19 +5810,17 @@ pub const Backend = struct {
         std.debug.assert(self.mutable.entryCount() == 0);
 
         const logical_bytes = estimateStateLogicalBytes(state);
-        const queued = try self.allocator.create(State);
-        errdefer self.allocator.destroy(queued);
-        try self.immutable_memtables.ensureUnusedCapacity(self.allocator, 1);
-        try self.immutable_wal_ranges.ensureUnusedCapacity(self.allocator, 1);
-
+        const queued = try self.reserveImmutableState();
         queued.* = state.*;
         state.* = .{};
-        self.immutable_memtables.appendAssumeCapacity(queued);
-        self.immutable_wal_ranges.appendAssumeCapacity(self.mutable_wal_range);
-        self.mutable_wal_range = .{};
-        self.active_immutable_logical_bytes +|= logical_bytes;
-        self.noteImmutableWriteMutationLocked();
-        self.syncTrackedInMemoryStateUsageCurrentLocked();
+        // From here only the queue owns the epoch. Backpressure may fail
+        // before publication or after the builder has already retired it.
+        self.appendImmutableAssumeCapacity(queued, logical_bytes);
+        try self.scheduleQueuedBulkFlush();
+        return true;
+    }
+
+    fn scheduleQueuedBulkFlush(self: *Backend) !void {
         self.scheduleImmutableFlushJob();
         self.notePotentialMaintenanceDebtLocked();
         // This transaction passed aggregate admission before its WAL append.
@@ -5836,7 +5831,6 @@ pub const Backend = struct {
         // worker still react to aggregate pressure without a false-negative
         // post-commit failure.
         try self.enforceDeferredImmutableBackpressure(false);
-        return true;
     }
 
     pub fn canQueueDirectBulkStateWithPendingImmutable(self: *const Backend) bool {
@@ -8711,7 +8705,7 @@ pub const Backend = struct {
                 // Replay can advance its applied watermark as soon as this
                 // returns. Join any outstanding build and drain the full cut
                 // even when a maintenance worker has spent its I/O budget.
-                if (!try self.directIngestMutableAtBulkFinishIfPossible()) try self.flushBufferedCutLocked();
+                if (!try self.directIngestMutableIfPossible()) try self.flushBufferedCutLocked();
             }
             _ = try self.mergeBulkIngestWindowLocked();
             try self.runForegroundCompactionBudget(options);
@@ -8733,7 +8727,7 @@ pub const Backend = struct {
         errdefer self.active_bulk_ingest_batches += 1;
         if (self.active_bulk_ingest_batches == 0) {
             if (self.mutable.entryCount() > 0 or self.activeImmutableMemtableCount() > 0) {
-                if (!try self.directIngestMutableAtBulkFinishIfPossible()) try self.flushBufferedCutLocked();
+                if (!try self.directIngestMutableIfPossible()) try self.flushBufferedCutLocked();
             }
             _ = try self.mergeBulkIngestWindowLocked();
             try self.finalizeDeferredRunWork(.{ .force_soft_compaction = options.compact });
@@ -15934,6 +15928,124 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u64, 0), backend.compaction_stats.compactions);
             try std.testing.expectEqualStrings("A", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings("B", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:b"));
+        }
+
+        test "lsm backend bulk fallback behind an active builder appends the WAL once" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+            var backend = try Backend.open(alloc, "/bulk-fallback-once", .{
+                .storage = storage.storage(),
+                .flush_threshold = 2,
+                .immutable_flush_window_bytes = 0,
+            });
+            defer backend.close();
+            try backend.beginBulkIngestSession();
+            errdefer if (backend.bulkIngestActive()) backend.abortBulkIngestSession();
+            {
+                var initial = try backend.beginWrite();
+                try initial.put(.{}, "key", "old");
+                try initial.commit();
+            }
+            try backend.rotateMutableToImmutable();
+            const before = backend.write_stats.wal_append_records;
+            {
+                backend.immutable_flush_build_in_flight = true;
+                defer backend.finishImmutableFlushBuildLocked();
+                var txn = try backend.beginBatchWithOptions(.{ .mode = .bulk_ingest, .defer_commit_flush = true });
+                try txn.put(.{}, "key", "new");
+                try txn.put(.{}, "other", "value");
+                try txn.commit();
+            }
+            try std.testing.expectEqual(@as(u64, 1), backend.write_stats.direct_bulk_ingest_fallback_backend_mutable);
+            try std.testing.expectEqual(before + 1, backend.write_stats.wal_append_records);
+            try backend.finishBulkIngestSessionWithOptions(.{ .compact = false, .flush = true });
+            try std.testing.expectEqualStrings("new", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+        }
+
+        test "lsm backend queued bulk epoch survives a failed backpressure flush" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+            var failing = std.testing.FailingAllocator.init(alloc, .{});
+            const allocator = failing.allocator();
+            var backend = try Backend.open(allocator, "/queued-bulk-retry", .{
+                .storage = storage.storage(),
+                .immutable_flush_window_bytes = 1024 * 1024,
+                .max_deferred_immutable_bytes = 1,
+            });
+            defer backend.close();
+            var incoming: ActiveMemTable = .{};
+            defer incoming.deinit(allocator);
+            try incoming.upsert(allocator, .{}, "queued", "value", false);
+            var sorted = try incoming.toStateMove(allocator);
+            defer sorted.deinit(allocator);
+            {
+                const locked = runtime_mod.lockBackend(Backend, &backend);
+                defer runtime_mod.unlockBackend(Backend, &backend, locked);
+                try backend.immutable_memtables.ensureUnusedCapacity(allocator, 1);
+                try backend.immutable_wal_ranges.ensureUnusedCapacity(allocator, 1);
+                // Allow the State allocation and fail the forced builder's
+                // window allocation after the queue has taken ownership.
+                failing.fail_index = failing.alloc_index + 1;
+                const result = backend.enqueueOwnedSortedStateForFlush(&sorted);
+                failing.fail_index = std.math.maxInt(usize);
+                try std.testing.expectError(error.OutOfMemory, result);
+                try std.testing.expectEqual(@as(usize, 0), sorted.entryCount());
+                try std.testing.expectEqual(@as(usize, 1), backend.activeImmutableMemtableCount());
+            }
+            var reader = try backend.beginRead();
+            defer reader.abort();
+            try std.testing.expectEqualStrings("value", try reader.get(.{}, "queued"));
+            try backend.flushBufferedWritesWithOptions(.{ .compact = false });
+            try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
+            try std.testing.expectEqualStrings("value", try reader.get(.{}, "queued"));
+            try std.testing.expectEqualStrings("value", try backend.getMergedWithMutable(&backend.mutable, .{}, "queued"));
+        }
+
+        test "lsm backend failed direct bulk finish keeps committed keys visible and retryable" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+            for ([_]bool{ false, true }) |persisted| {
+                var failing = std.testing.FailingAllocator.init(alloc, .{});
+                const options: Options = .{
+                    .storage = if (persisted) storage.storage() else null,
+                    .wal_enabled = false,
+                    .direct_bulk_ingest = true,
+                    .flush_threshold = 1000,
+                    .compact_threshold_runs = 100,
+                };
+                const path = "/bulk-finish-retry";
+                var backend = if (persisted) try Backend.open(failing.allocator(), path, options) else Backend.init(failing.allocator(), options);
+                defer backend.close();
+                try backend.beginBulkIngestSession();
+                errdefer if (backend.bulkIngestActive()) backend.abortBulkIngestSession();
+                {
+                    var txn = try backend.beginWrite();
+                    try txn.put(.{}, "committed", "value");
+                    try txn.commit();
+                }
+                try std.testing.expectEqual(@as(usize, 1), backend.mutable.entryCount());
+                failing.fail_index = failing.alloc_index;
+                const result = backend.finishBulkIngestSessionWithOptions(.{ .compact = false, .flush = true });
+                failing.fail_index = std.math.maxInt(usize);
+                try std.testing.expectError(error.OutOfMemory, result);
+                try std.testing.expect(backend.bulkIngestActive());
+                {
+                    var read = try backend.beginRead();
+                    defer read.abort();
+                    try std.testing.expectEqualStrings("value", try read.get(.{}, "committed"));
+                }
+                try backend.finishBulkIngestSessionWithOptions(.{ .compact = false, .flush = true });
+                try std.testing.expectEqual(@as(usize, 1), backend.runs.count());
+                try std.testing.expectEqualStrings("value", try backend.getMergedWithMutable(&backend.mutable, .{}, "committed"));
+                if (persisted) {
+                    var reopened = try Backend.open(alloc, path, .{ .storage = storage.storage(), .wal_enabled = false, .backend = .{ .read_only = true } });
+                    defer reopened.close();
+                    try std.testing.expectEqualStrings("value", try reopened.getMergedWithMutable(&reopened.mutable, .{}, "committed"));
+                }
+            }
         }
 
         test "lsm backend flushes buffered writes outside bulk ingest" {

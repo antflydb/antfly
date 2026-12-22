@@ -8226,8 +8226,7 @@ pub fn appendOwnedRuns(dst: anytype, allocator: std.mem.Allocator, src: *std.Arr
         errdefer candidate.deinit(allocator);
         for (src.items) |run| try candidate.stage(allocator, run);
         for (src.items) |*run| {
-            candidate.adopt(run);
-            candidate.find(run).?.commitOutput();
+            candidate.adoptStaged(run).commitOutput();
             if (run.owner) |owner| owner.release(allocator);
             disarmRun(run);
         }
