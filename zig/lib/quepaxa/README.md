@@ -136,6 +136,13 @@ The corresponding WAL test reopens the recorder before retrying, including
 on the deciding quorum, and checks that a delayed duplicate has no effect.
 Run `make tla-check-quepaxa-retry-all-phases` from `zig/`.
 
+The [step 22 configuration](../../specs/tla/QuePaxaRetryAllPhasesLater.cfg)
+extends the same all-phase search. TLC generated 440,359,779 states,
+visited 38,096,892 distinct states and exhausted its queue at depth 61
+without finding a disagreement. With carry disabled the same bound yielded
+conflicting decisions at depth 14. This checks bounded agreement only.
+Run `make tla-check-quepaxa-retry-all-phases-later` from `zig/`.
+
 A separate [WAL regression](src/contracts.zig) repeats one schedule for
 64 consecutive rounds with lost replies, cold recorder reopens and late
 duplicates. Both backups retry their exact requests. When contention ends,

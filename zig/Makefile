@@ -81,7 +81,7 @@ inference-e2e-models: ## Prefetch the curated inference E2E model set with `antf
 # TLA+ Verification Commands
 # ====================================================================================
 
-.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-slow-recovery-paired tla-check-quepaxa-slow-recovery-draws tla-check-quepaxa-retry-draw tla-check-quepaxa-retry-draw-concurrent tla-check-quepaxa-retry-draw-later tla-check-quepaxa-retry-draw-extended tla-check-quepaxa-retry-all-phases tla-check-quepaxa-read tla-check-quepaxa-read-batch tla-check-quepaxa-maintenance tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-receipt-window tla-check-quepaxa-membership tla-check-quepaxa-membership-five tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-trace-raft tla-trace-txn
+.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-slow-recovery-paired tla-check-quepaxa-slow-recovery-draws tla-check-quepaxa-retry-draw tla-check-quepaxa-retry-draw-concurrent tla-check-quepaxa-retry-draw-later tla-check-quepaxa-retry-draw-extended tla-check-quepaxa-retry-all-phases tla-check-quepaxa-retry-all-phases-later tla-check-quepaxa-read tla-check-quepaxa-read-batch tla-check-quepaxa-maintenance tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-receipt-window tla-check-quepaxa-membership tla-check-quepaxa-membership-five tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-trace-raft tla-trace-txn
 
 generate: engine-errors-generate openapi-generate snowball-generate sql-grammar-generate cabi-header-generate source-catalog-generate ## Regenerate checked-in generated sources.
 
@@ -242,6 +242,13 @@ tla-check-quepaxa-retry-all-phases: tla-tools
 	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/QuePaxaRetryAllPhases.cfg specs/tla/QuePaxaRetryDraw.tla \
 	  -metadir .zig-cache/tlc/quepaxa-retry-all-phases -workers 2 -deadlock
+
+tla-check-quepaxa-retry-all-phases-later: tla-tools
+	@mkdir -p specs/tla/states
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryAllPhasesLater.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir specs/tla/states/quepaxa-retry-all-phases-later -workers 2 -deadlock
 
 tla-check-quepaxa-read: tla-tools
 	@mkdir -p .zig-cache/tlc
