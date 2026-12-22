@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"sort"
 	"time"
@@ -140,17 +141,39 @@ func (c *AntflyClient) pageReader(tenant string, pub TenantPublication) tenantPa
 	}
 }
 
+const maxTenantPageBytes = 512 << 10
+
+// Limit the outer document before decoding it. Each stored byte can
+// occupy up to six bytes in a JSON escape. Allow room for row metadata.
+func (c *AntflyClient) storedTenantPage(ctx context.Context, key string) (string, error) {
+	resp, err := c.client.LookupKey(ctx, "tenant_grants", key, nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", readErrorResponse(resp)
+	}
+	body, overflow, err := readLimitedBody(resp.Body, 6*maxTenantPageBytes+4096)
+	if err != nil {
+		return "", err
+	}
+	var doc struct {
+		Page string `json:"index_page"`
+	}
+	if overflow || jsonv2.Unmarshal(body, &doc) != nil || len(doc.Page) == 0 || len(doc.Page) > maxTenantPageBytes {
+		return "", errors.New("invalid tenant page")
+	}
+	return doc.Page, nil
+}
+
 func (c *AntflyClient) verifiedIndexPage(ctx context.Context, prefix, digest string) (string, error) {
 	if !validPublicationDigest(digest) {
 		return "", errors.New("invalid tenant page digest")
 	}
-	doc, err := c.LookupKey(ctx, "tenant_grants", prefix+digest)
+	raw, err := c.storedTenantPage(ctx, prefix+digest)
 	if err != nil {
 		return "", err
-	}
-	raw, ok := doc["index_page"].(string)
-	if !ok || len(raw) > 512<<10 {
-		return "", errors.New("invalid tenant page")
 	}
 	hash := sha256.Sum256([]byte(raw))
 	if hex.EncodeToString(hash[:]) != digest {

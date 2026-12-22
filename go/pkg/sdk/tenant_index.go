@@ -321,7 +321,7 @@ func (page *tenantIndexPage) splitVectors(scope TenantIndexScope, base int) ([][
 		var raw []string
 		for end < len(page.Rows) && end-start < 128 {
 			row := &page.Rows[end]
-			if size+len(row[3])+3 > 512<<10 {
+			if size+len(row[3])+3 > maxTenantPageBytes {
 				break
 			}
 			code, err := tenantDirection(row[3])
@@ -394,6 +394,9 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		if len(b) > maxTenantPageBytes {
+			return "", errors.New("oversized tenant index page")
+		}
 		total += len(b)
 		if total > 24<<20 {
 			return "", errors.New("index exceeds publication budget")
@@ -435,7 +438,7 @@ func (job *TenantIndexJob) stageWithOrdinals(ctx context.Context, write tenantPa
 			if err != nil {
 				return nil, err
 			}
-			if len(page) > 512<<10 {
+			if len(page) > maxTenantPageBytes {
 				if n == 1 {
 					return nil, errors.New("oversized evidence")
 				}
@@ -547,11 +550,11 @@ func (c *AntflyClient) writeTenantPages(ctx context.Context, pages map[string]st
 	// Batch permits empty success bodies. Verify exact stored bytes before
 	// the worker acknowledges even an idempotent replay.
 	for key, payload := range pages {
-		doc, err := c.LookupKey(ctx, "tenant_grants", key)
+		stored, err := c.storedTenantPage(ctx, key)
 		if err != nil {
 			return err
 		}
-		if doc["index_page"] != payload {
+		if stored != payload {
 			return errors.New("index write verification failed")
 		}
 	}

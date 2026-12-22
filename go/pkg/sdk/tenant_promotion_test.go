@@ -17,9 +17,11 @@ package sdk
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -27,6 +29,30 @@ import (
 	"testing"
 	"time"
 )
+
+func TestTenantPageEnvelope(t *testing.T) {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("{}")))
+	for name, body := range map[string]string{
+		"duplicate": `{"index_page":"other","index_page":"{}"}`,
+		"trailing":  `{"index_page":"{}"}{}`,
+		"oversized": `{"index_page":"{}","padding":"` + strings.Repeat("x", 4<<20) + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer s.Close()
+			c, err := NewAntflyClient(s.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err = c.verifiedIndexPage(t.Context(), "t/YQ/p1/", digest); err == nil {
+				t.Fatal("accepted ambiguous or oversized stored page")
+			}
+		})
+	}
+}
 
 const liveTable = "knowledge_src_11111111111111111111111111111111"
 const liveCatalog = "tenant_source_catalog"
