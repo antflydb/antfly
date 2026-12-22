@@ -13,8 +13,8 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Runs 1066–1067 at `a77949f701` returned 5,376 exact reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | Runs 1066–1067 passed both internal and public deadline gates. Both ten-second isolation checks passed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| No mixed revisions | Runs 1126–1127 at `5c32784971` returned 299 correct reads over 40 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1126–1127 passed internal and public deadline gates. Run 1111 still has one unattributed 503. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
 | Bounded readers with writer progress | All 1,248 decisions retired across 1066–1067. Up to nine commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
@@ -1038,7 +1038,8 @@ Implementation and qualification are tracked separately.
 
 From the repository root run `scripts/ci/zig-statement-ladder.sh` to
 build the migration candidate and run through medium. Pass `component`
-or `small` to stop earlier. Only `release` adds the 600-rotation
+or `small` to stop earlier. Select `recovery` to also interrupt the
+coordinator at prepare, commit and seal in separate fixtures. Only `release` adds the 600-rotation
 120,000-row gate. The runner builds serially with `-Dstrip=true -j1`,
 uses fresh local Raft processes, clears external URLs and stress
 overrides, and checks one executed JUnit case per profile under
@@ -1054,8 +1055,9 @@ attempt and never resubmit an ambiguous stateless batch.
 | Gate | Acceptance | Evidence |
 |---|---|---|
 | Component | Seconds after compilation. Driver mutex held during proof capture, completed position sampled independently, installed cursor advances without callback, overlapping readers drain, late publication preserves staged writes before WAL, lost replies recover one decision | 1107 passed all five cases, including both deterministic wake and timeout schedules |
-| Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1108 passed in 18.05 s, 207 reads and 9 retired decisions |
-| Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1109 passed in 34.39 s, 102 reads and 35 retired decisions |
+| Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1126 passed in 21.20 s, 205 reads and 9 retired decisions |
+| Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1127 passed in 35.57 s, 94 reads and 35 retired decisions |
+| Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1127 recovery passed prepare, commit and seal in 329.56, 25.70 and 26.47 seconds. |
 | Release | 120,000 rows, 16 shards, 600 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | Open. Run 1103 with only 20 rotations had 326 correct reads and retired all 44 decisions but logged 13 read-index timeouts and 5 uncertain applies |
 
 **Release blocked on 4cb6480c45.** The untraced run 1111 finished
@@ -1115,6 +1117,29 @@ apply failures across the whole process. Run the activation probe with
 `test_hourly_statement_versions[activation-0-16-0]` under the same local
 migrate settings as the ladder. This result explains a possible source of
 recovered errors only. The mid-rotation 503 in 1111 remains unassigned.
+
+Runs 1122 and 1123 reproduced two distinct admission failures. A busy
+leader could mask a terminal sibling error. A missing applied descriptor
+could escape pre-lease acquisition as a terminal failure. At `dda1c1f7ea`
+cancellation and terminal errors take precedence after draining siblings.
+A temporarily unavailable owner yields to the existing capture budget.
+Ordinary lookups still reject absence and a changed epoch requires fresh
+routing. Neither case has been correlated with the 503 in run 1111.
+
+After merging `aa4810bd65` into `5c32784971`, build 1124 passed 143 steps
+and 117 tests including admission, pre-WAL rotation, bulk fallback with
+one WAL append and shutdown with an active flush. The isolated descriptor
+regression passed in 1125 (71 steps). Runs 1126–1127 retired all 44
+decisions. The medium run recorded a topology change during activation
+only. Three commits completed during a single forced scan.
+
+The recovery extension used the same 1124 server. The three disposable
+clusters returned 756 correct tagged reads before interruption. During
+the unresolved prepare, 61 further reads retained the prior batch until
+expiry, abort and retirement. After commit and seal the recovered version
+matched both histogram paths and all 12 decisions retired. No ambiguous
+write was resubmitted. The component target now includes the native
+docstore timeline suite and omits the server executable when run alone.
 
 Worker build 1107 passed 143 steps and 79 tests. A first attempt
 (1106) exposed a simulated clock race. Exercise the wake and expiry

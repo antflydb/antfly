@@ -17,12 +17,16 @@
 # Exercise one disposable local build through progressively more expensive gates.
 set -euo pipefail
 stage=${1:-medium}
-if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|release)$ ]]; then
-    echo "usage: $0 [component|small|medium|release]" >&2
+if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|recovery|release)$ ]]; then
+    echo "usage: $0 [component|small|medium|recovery|release]" >&2
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-zig build antfly-data-runtime-test antfly-api-ranked-cohort-test antfly \
+targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-statement-apply-test)
+if [[ "$stage" != component ]]; then
+    targets+=(antfly)
+fi
+zig build "${targets[@]}" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
     -Dtest-filter="apply rw lock VOPR ordered worker" \
@@ -46,7 +50,7 @@ if [[ -n "${ANTFLY_TEST_PYTHON:-}" ]]; then
     runner=("$ANTFLY_TEST_PYTHON")
 fi
 run_profile() {
-    local report="$reports/$1.xml"
+    local report="$reports/${2:-$1}.xml"
     "${runner[@]}" -m pytest -qs --junitxml="$report" \
         "e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[$1]"
     "${runner[@]}" - "$report" <<'PY'
@@ -61,6 +65,15 @@ PY
 run_profile stress-small
 [[ "$stage" != small ]] || exit 0
 run_profile stress-medium
+[[ "$stage" != medium ]] || exit 0
+# Constrain crash injection to a disposable tagged fixture. Require proof
+# of the exact cut and recovery even if pytest selects a passing control.
+for cut in prepare commit seal; do
+    export ANTFLY_HOURLY_CRASH_DECISION="$cut"
+    run_profile tagged-960-4-10 "recovery-$cut" | tee "$reports/recovery-$cut.log"
+    grep -Fq "hourly crash after $cut recovered without resubmission" "$reports/recovery-$cut.log"
+done
+unset ANTFLY_HOURLY_CRASH_DECISION
 [[ "$stage" == release ]] || exit 0
 export ANTFLY_HOURLY_BATCHES=600 ANTFLY_HOURLY_RESOURCES=1
 run_profile distributed-120000-16-20
