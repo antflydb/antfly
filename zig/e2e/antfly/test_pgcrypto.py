@@ -203,6 +203,40 @@ def assert_envelope_interoperability(antfly, reference, psycopg, text, password)
                 prepare=True,
             ).fetchone() == (b"test message",)
 
+    # Multiple literal packets in one authenticated body. The first pair
+    # spans a ZLIB boundary. The next keeps CR and LF in separate packets.
+    for fixture, expected in (
+        (
+            "c30d04090308616263646566676800d24d0141592232cbb14998b4a64f540e22b69b69e0431d3916aa0724e1c9962bf486dab99db5d6d23bac830f3cc69c8dbde9d360e3dc1ddb47e27b1b2fd297d8f74681bcb0ad3370086d1db49a17e1",
+            "test message",
+        ),
+        (
+            "c30d04090308616263646566676800d23d0141592232cbb14998b4a64f540e22b69b69e040064f6e363ce9bc739be2d95b1faacf272bf541a8362c6c7034e90342ab8051132436f3d9b55897978a",
+            "x\r\ny",
+        ),
+        (
+            "c30d04090308616263646566676800d24a0141592232cbb14998b4a64f540e22b69b69e040054f6e363ce9bc7ff35aa50fd421506f42c8b3f61798eda2da44667637856121ad9ff7fb7b7a563650e82f89a849a3b793abb40066c3",
+            b"test test message",
+        ),
+    ):
+        for db in (reference, antfly):
+            params = (bytes.fromhex(fixture), "fixture", "convert-crlf=1")
+            binary = db.execute(
+                "SELECT pgp_sym_decrypt_bytea(%s, %s, %s)", params, prepare=True
+            ).fetchone()
+            if isinstance(expected, bytes):
+                assert binary == (expected,)
+                with pytest.raises(psycopg.Error) as failure:
+                    db.execute(
+                        "SELECT pgp_sym_decrypt(%s, %s, %s)", params, prepare=True
+                    )
+                assert failure.value.sqlstate == "39000"
+            else:
+                assert binary == (expected.encode(),)
+                assert db.execute(
+                    "SELECT pgp_sym_decrypt(%s, %s, %s)", params, prepare=True
+                ).fetchone() == (expected,)
+
     # PostgreSQL also accepts short partial lengths in session and
     # protected-data packets. Keep the packet contents and MDC intact.
     for suffix, value in (("", text), ("_bytea", bytes(range(64)))):

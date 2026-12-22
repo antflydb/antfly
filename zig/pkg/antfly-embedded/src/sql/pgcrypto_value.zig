@@ -1129,9 +1129,11 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     // including when partial lengths required an owned assembly buffer.
     var container: Packet = .{ .bytes = &.{} };
     defer container.deinit(alloc);
+    var trailing: []const u8 = &.{};
     if (input.len != 0 and packetTag(input[0]) == 8) {
         container = try Packet.read(alloc, &input, 8, max_bytes, work);
-        if (input.len != 0 or container.bytes.len < 2) return error.InvalidPgpMessage;
+        if (container.bytes.len < 2) return error.InvalidPgpMessage;
+        trailing = input;
         if (container.bytes[0] == @backingInt(Compression.none)) {
             input = container.bytes[1..];
         } else {
@@ -1139,24 +1141,68 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
             input = inflated.writer.buffered();
         }
     }
-    const literal = try Packet.read(alloc, &input, 11, literal_body_limit, work);
-    defer literal.deinit(alloc);
-    if (input.len != 0 or literal.bytes.len < 6) return error.InvalidPgpMessage;
-    const literal_kind = literal.bytes[0];
-    if (literal_kind != 'b' and literal_kind != 't' and literal_kind != 'u') return error.UnsupportedPgpProfile;
-    if (requested == .text and literal_kind == 'b') return error.PgpBinaryData;
-    const data_start = 6 + @as(usize, literal.bytes[1]);
-    if (data_start > literal.bytes.len) return error.InvalidPgpMessage;
-    const data = literal.bytes[data_start..];
-    if (data.len > max_bytes) return error.PgpValueTooLarge;
+    return readLiterals(alloc, input, trailing, requested, decode_options.convert_crlf, max_bytes, work);
+}
+
+// PostgreSQL concatenates consecutive literal packets, including literals
+// following a compressed packet. Only enter this routine after MDC validation.
+// Accept one compression layer and apply CRLF conversion within each packet.
+fn readLiterals(alloc: Allocator, stream: []const u8, trailing: []const u8, requested: Kind, convert_crlf: bool, max_bytes: usize, work: *Context) ![]u8 {
+    var joined: SecretWriter = .{ .alloc = alloc, .limit = max_bytes };
+    defer joined.deinit();
+    var input = stream;
+    var tail = trailing;
+    var remaining = max_bytes;
+    while (true) {
+        const literal = try Packet.read(alloc, &input, 11, remaining +| (6 + 255), work);
+        defer literal.deinit(alloc);
+        if (literal.bytes.len < 6) return error.InvalidPgpMessage;
+        const literal_kind = literal.bytes[0];
+        if (literal_kind != 'b' and literal_kind != 't' and literal_kind != 'u') return error.UnsupportedPgpProfile;
+        if (requested == .text and literal_kind == 'b') return error.PgpBinaryData;
+        const data_start = 6 + @as(usize, literal.bytes[1]);
+        if (data_start > literal.bytes.len) return error.InvalidPgpMessage;
+        const data = literal.bytes[data_start..];
+        if (data.len > remaining) return error.PgpValueTooLarge;
+        remaining -= data.len;
+        if (input.len == 0) {
+            input = tail;
+            tail = &.{};
+        }
+        const pairs = if (requested == .text and convert_crlf) try lineEndingCount(false, data, work) else 0;
+        // Keep the single-literal path at one exact output allocation.
+        const last = input.len == 0;
+        if (last and joined.writer.end == 0) {
+            try validateLiteralText(requested, data);
+            const result = try alloc.alloc(u8, data.len - pairs);
+            errdefer {
+                std.crypto.secureZero(u8, result);
+                alloc.free(result);
+            }
+            try copyLiteral(result, data, work);
+            return result;
+        }
+        try work.charge(1 + data.len / 64);
+        const size = data.len - pairs;
+        try joined.reserve(size);
+        try copyLiteral(joined.writer.buffer[joined.writer.end..][0..size], data, work);
+        joined.writer.end += size;
+        if (last) {
+            const result = joined.writer.buffered();
+            try validateLiteralText(requested, result);
+            return alloc.dupe(u8, result);
+        }
+    }
+}
+
+fn validateLiteralText(requested: Kind, data: []const u8) !void {
     if (requested == .text and (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null)) return error.InvalidPgpText;
-    if (requested != .text or !decode_options.convert_crlf) return alloc.dupe(u8, data);
-    const pairs = try lineEndingCount(false, data, work);
-    if (pairs == 0) return alloc.dupe(u8, data);
-    const result = try alloc.alloc(u8, data.len - pairs);
-    errdefer {
-        std.crypto.secureZero(u8, result);
-        alloc.free(result);
+}
+
+fn copyLiteral(result: []u8, data: []const u8, work: *Context) !void {
+    if (result.len == data.len) {
+        @memcpy(result, data);
+        return;
     }
     var written: usize = 0;
     for (data, 0..) |byte, offset| {
@@ -1165,7 +1211,39 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
         result[written] = byte;
         written += 1;
     }
-    return result;
+}
+
+test "pgcrypto reads consecutive literals within one authenticated stream" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    // PostgreSQL 18.7 decodes each pair of text and Unicode literals in
+    // order, plain, inside ZLIB, and straddling the end of ZLIB.
+    for ([_][]const u8{
+        "c30d04090308616263646566676800d2450141592232cbb14998b4a64f540e22b69b69e040054f6e363ce9bc7ff35aa50fd43e476f42c8b3f60e98eda59b4e66d650622d9a14e6dbb539354091b7dedceb0a1965e847",
+        "c30d04090308616263646566676800d24a0141592232cbb14998b4a64f540e22b69b69e043113916aa0724e1c9962bf486da388c9825d9f56279ededf00e6d8a4060e9bb44340654b951f3444d63d46e033c7998f05b4415df551b",
+        "c30d04090308616263646566676800d24d0141592232cbb14998b4a64f540e22b69b69e0431d3916aa0724e1c9962bf486dab99db5d6d23bac830f3cc69c8dbde9d360e3dc1ddb47e27b1b2fd297d8f74681bcb0ad3370086d1db49a17e1",
+    }) |hex| {
+        var buf: [128]u8 = undefined;
+        const message = try std.fmt.hexToBytes(&buf, hex);
+        const recovered = try decrypt(a, .text, message, "fixture", 1024, &work);
+        defer a.free(recovered);
+        try std.testing.expectEqualStrings("test message", recovered);
+        message[message.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, message, "fixture", 1024, &work));
+    }
+
+    const first = "\xcb\x08t\x00\x00\x00\x00\x00x\r";
+    const second = "\xcb\x08u\x00\x00\x00\x00\x00\ny";
+    const binary = "\xcb\x07b\x00\x00\x00\x00\x00z";
+    const result = try readLiterals(a, first ++ second, "", .text, true, 4, &work);
+    defer a.free(result);
+    try std.testing.expectEqualStrings("x\r\ny", result);
+    try std.testing.expectError(error.PgpValueTooLarge, readLiterals(a, first, second, .text, true, 3, &work));
+    try std.testing.expectError(error.PgpBinaryData, readLiterals(a, first ++ binary, "", .text, false, 4, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, readLiterals(a, first, "\xcb\x08u", .binary, false, 4, &work));
+    try std.testing.expectError(error.InvalidPgpMessage, readLiterals(a, first, "\xc8\x01\x00", .binary, false, 4, &work));
+    work.remaining = 1;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, readLiterals(a, first ++ second ++ first, "", .binary, false, 6, &work));
 }
 
 test "pgcrypto compression options follow PostgreSQL 18.7 decimal prefixes" {
