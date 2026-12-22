@@ -20081,14 +20081,19 @@ pub const IndexManager = struct {
             const txn = try self.documentReadTxn();
             const manager = self.source.context.manager;
             const allow_ranges = if (manager.resource_manager) |rm| rm.dense_snapshot_ordinal_ranges else false;
+            var reader = SnapshotOrdinalReader{ .alloc = alloc, .txn = txn, .index_name = self.entry.config.name };
+            defer reader.close();
             var start: usize = 0;
             while (start < ids.len) {
                 const end = start + @min(snapshot_ordinal_batch, ids.len - start);
                 var permit = try resource_manager_mod.StorageIo.acquireFor(manager.resource_manager, resource_manager_mod.StorageIo.current, manager.io);
                 defer permit.release();
+                // An admitted batch must drop block pins before handing
+                // the slot to another reader or queuing for the next one.
+                defer if (permit.owner != null) reader.close();
                 const batch = ordinals[start..end];
                 const stream = allow_ranges and snapshotOrdinalRun(batch);
-                try readSnapshotOrdinalBatch(alloc, txn, self.entry.config.name, batch, ids[start..end], stream);
+                try reader.read(batch, ids[start..end], stream);
                 start = end;
             }
             return ids;
@@ -36325,39 +36330,70 @@ pub const IndexManager = struct {
         return true;
     }
 
-    // Both paths resolve the pinned primary transaction. Never consult a
-    // newer cache generation, and never skip a missing or malformed mapping.
-    fn readSnapshotOrdinalBatch(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, ids: []u64, use_range: bool) !void {
-        std.debug.assert(ids.len == ordinals.len and ids.len <= snapshot_ordinal_batch);
-        if (use_range) {
-            return scanDenseOrdinalRange(alloc, txn, index_name, ordinals, ids);
+    // Keep the merge cursor and its table leases across consecutive dense
+    // batches on the same pinned transaction. Seek each batch independently
+    // so a gap never adds unrequested work to either batch.
+    const SnapshotOrdinalReader = struct {
+        alloc: Allocator,
+        txn: *docstore_mod.DocStore.Txn,
+        index_name: []const u8,
+        stream: ?struct { first: []u8, cursor: docstore_mod.DocStore.Txn.CursorAdapter } = null,
+
+        fn close(self: *@This()) void {
+            if (self.stream) |*s| {
+                s.cursor.close();
+                self.alloc.free(s.first);
+                self.stream = null;
+            }
         }
-        var scratch: [snapshot_ordinal_batch]?[]const u8 = undefined;
-        const values = scratch[0..ids.len];
-        try readDenseOrdinalMappings(alloc, txn, index_name, ordinals, values);
-        for (ids, values) |*id, raw| {
-            const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
-            if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
-            id.* = std.mem.readInt(u64, bytes[0..8], .little);
+
+        fn read(self: *@This(), ordinals: []const doc_identity.DocOrdinal, ids: []u64, use_range: bool) !void {
+            std.debug.assert(ids.len == ordinals.len and ids.len <= snapshot_ordinal_batch);
+            if (use_range) {
+                const width = @sizeOf(doc_identity.DocOrdinal);
+                if (self.stream) |*s| {
+                    // The cursor borrows only the immutable prefix.
+                    std.mem.writeInt(doc_identity.DocOrdinal, s.first[s.first.len - width ..][0..width], ordinals[0], .big);
+                } else {
+                    const first = try denseOrdinalMappingKey(self.alloc, self.index_name, ordinals[0]);
+                    errdefer self.alloc.free(first);
+                    self.stream = .{
+                        .first = first,
+                        .cursor = try self.txn.openForwardPrefixCursor(first[0 .. first.len - width]),
+                    };
+                }
+                const s = &self.stream.?;
+                return scanDenseOrdinalRange(&s.cursor, s.first, ordinals, ids);
+            }
+
+            self.close();
+            var scratch: [snapshot_ordinal_batch]?[]const u8 = undefined;
+            const values = scratch[0..ids.len];
+            try readDenseOrdinalMappings(self.alloc, self.txn, self.index_name, ordinals, values);
+            for (ids, values) |*id, raw| {
+                const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
+                if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
+                id.* = std.mem.readInt(u64, bytes[0..8], .little);
+            }
         }
-    }
+    };
 
     fn readDenseOrdinalRange(alloc: Allocator, txn: anytype, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8, storage: [][8]u8) !void {
         std.debug.assert(values.len == ordinals.len and storage.len == ordinals.len);
         @memset(values, null);
-        try scanDenseOrdinalRange(alloc, txn, index_name, ordinals, .{ .values = values, .storage = storage });
+        const first = try denseOrdinalMappingKey(alloc, index_name, ordinals[0]);
+        defer alloc.free(first);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        try scanDenseOrdinalRange(&cursor, first, ordinals, .{ .values = values, .storage = storage });
     }
 
     // A detached snapshot requires every mapping in order. Decode directly
     // into its output before advancing the cursor. The general lookup keeps
     // gaps for legacy fallback and owns copies of the values it found.
-    fn scanDenseOrdinalRange(alloc: Allocator, txn: anytype, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, out: anytype) !void {
+    fn scanDenseOrdinalRange(cursor: anytype, first: []const u8, ordinals: []const doc_identity.DocOrdinal, out: anytype) !void {
         const snapshot = @TypeOf(out) == []u64;
-        const first = try denseOrdinalMappingKey(alloc, index_name, ordinals[0]);
-        defer alloc.free(first);
         const prefix = first[0 .. first.len - @sizeOf(doc_identity.DocOrdinal)];
-        var cursor = if (snapshot) try txn.openForwardPrefixCursor(prefix) else try txn.openCursor();
-        defer cursor.close();
         var row = try cursor.seekAtOrAfter(first);
         var pos: usize = 0;
         while (row) |kv| : (row = try cursor.next()) {
@@ -47035,22 +47071,36 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
     {
         var txn = try store.beginReadTxn();
         defer txn.abort();
-        try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &points, false);
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        var reader = IndexManager.SnapshotOrdinalReader{ .alloc = failing.allocator(), .txn = &txn, .index_name = "snapshot" };
+        defer reader.close();
+        try reader.read(&ordinals, &points, false);
         // Opening the cursor after publication must still read the same
         // transaction as the earlier point lookups.
         try store.delete(writes[55].key);
         try store.put(writes[57].key, "x");
-        try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &ranges, true);
+        try reader.read(&ordinals, &ranges, true);
         try std.testing.expectEqualSlices(u64, &points, &ranges);
+        // A second full batch may repeat the last ordinal of the first.
+        // Reuse the seek key and the original snapshot across publication.
+        var following: [n]u32 = undefined;
+        for (&following, 0..) |*ordinal, i| ordinal.* = @intCast(n + i);
+        try store.delete(writes[n + 20].key);
+        failing.fail_index = failing.alloc_index;
+        try reader.read(&following, &ranges, true);
+        failing.fail_index = std.math.maxInt(usize);
+        for (ranges, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast(3 * (n + i - 1) + 7)), id);
+        try store.put(writes[n + 20].key, writes[n + 20].value);
         var repeated = ordinals;
         repeated[21] = repeated[20];
         try std.testing.expect(!IndexManager.snapshotOrdinalRun(&repeated));
-        try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated));
+        try reader.read(&repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated));
+        try std.testing.expect(reader.stream == null);
         try std.testing.expectEqual(points[20], ranges[21]);
         var sparse = ordinals;
         sparse[n - 1] = sparse[0] + 2 * n - 1;
         try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse));
-        try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &sparse, &ranges, true);
+        try reader.read(&sparse, &ranges, true);
         try std.testing.expectEqual(3 * (2 * n - 1) + 7, ranges[n - 1]);
         sparse[n - 1] = sparse[0] + 2 * n;
         try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse));
@@ -47060,19 +47110,23 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
     {
         var txn = try store.beginReadTxn();
         defer txn.abort();
-        for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.DenseSnapshotNeedsPrimary, IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &ranges, enabled));
+        var reader = IndexManager.SnapshotOrdinalReader{ .alloc = alloc, .txn = &txn, .index_name = "snapshot" };
+        defer reader.close();
+        for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.read(&ordinals, &ranges, enabled));
     }
     try store.put(writes[55].key, "x");
     var txn = try store.beginReadTxn();
     defer txn.abort();
-    for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.InvalidDenseVectorMetadata, IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &ranges, enabled));
+    var reader = IndexManager.SnapshotOrdinalReader{ .alloc = alloc, .txn = &txn, .index_name = "snapshot" };
+    defer reader.close();
+    for ([_]bool{ false, true }) |enabled| try std.testing.expectError(error.InvalidDenseVectorMetadata, reader.read(&ordinals, &ranges, enabled));
 
     // Even ordinals are outside this predicate. The malformed value at
     // ordinal 56 must neither be decoded nor occupy a result position.
     for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(2 * i + 1);
     try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals));
-    try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &points, false);
-    try IndexManager.readSnapshotOrdinalBatch(alloc, &txn, "snapshot", &ordinals, &ranges, true);
+    try reader.read(&ordinals, &points, false);
+    try reader.read(&ordinals, &ranges, true);
     try std.testing.expectEqualSlices(u64, &points, &ranges);
     for (ranges, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast(6 * i + 7)), id);
 }
@@ -47207,10 +47261,12 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
                 defer txn.abort();
                 const start = platform_time.monotonicNs();
                 for (0..stride) |offset| {
+                    var reader = IndexManager.SnapshotOrdinalReader{ .alloc = a, .txn = &txn, .index_name = "bench" };
+                    defer reader.close();
                     var pos = offset;
                     while (pos < rows) : (pos += batch_size * stride) {
                         for (&batch, 0..) |*v, i| v.* = ordinals[pos + i * stride];
-                        try IndexManager.readSnapshotOrdinalBatch(a, &txn, "bench", &batch, &mapped, stream);
+                        try reader.read(&batch, &mapped, stream);
                         for (mapped, 0..) |id, i| try std.testing.expectEqual(@as(u64, @intCast((pos + i * stride) * 7 + 1)), id);
                     }
                 }

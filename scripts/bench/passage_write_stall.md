@@ -8264,8 +8264,11 @@ captured with its search generation. It cannot substitute an ordinal
 mapping published after capture. Each storage permit covers up to 256
 ordinals. By default, resource-managed snapshots use a cursor
 on a full, strictly increasing batch spanning at most 512 ordinal
-positions. The lookup copies only requested values before moving the
-cursor. Missing mappings still trigger the ordinary primary lookup.
+positions. Consecutive dense batches reuse the same cursor and seek
+directly to the next requested key. With storage admission enabled, each
+batch closes its cursor before handing back its permit. The lookup copies
+only requested values before advancing. Missing mappings still trigger
+the ordinary primary lookup.
 Invalid selected values still fail validation. Partial, duplicate and
 more scattered batches keep the existing point lookups. Set
 `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` to use point lookups
