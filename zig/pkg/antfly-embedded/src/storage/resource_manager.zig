@@ -2068,9 +2068,9 @@ pub const ResourceManager = struct {
 
     fn trimBusy(self: *const ResourceManager, epoch: u64) bool {
         return self.physical_maintenance_stopping.load(.acquire) or
-            self.foreground_write_quiet_until_ns.load(.acquire) != epoch or
             self.maintenancePressure() != .idle or
-            self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0;
+            self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0 or
+            self.foreground_write_quiet_until_ns.load(.acquire) != epoch;
     }
 
     const Trim = struct { epoch: u64, limit: u64 };
@@ -2273,15 +2273,26 @@ pub const ResourceManager = struct {
         _ = self.foreground_query_sessions.fetchAdd(1, .release);
     }
 
-    pub fn finishForegroundQuery(self: *ResourceManager) void {
-        const previous = self.foreground_query_sessions.fetchSub(1, .acq_rel);
-        std.debug.assert(previous > 0);
-        if (previous == 1) {
-            self.foreground_query_quiet_until_ns.store(
-                platform_time.monotonicNs() +| foreground_query_maintenance_quiet_ns,
-                .release,
-            );
+    // Keep the last session visible while sampling and publishing its
+    // deadline. Otherwise an idle poll can see zero active callers and
+    // complete the previous write epoch in the middle of this release.
+    fn finishForegroundSession(self: *ResourceManager, comptime kind: enum { query, write }) void {
+        const sessions = if (kind == .write) &self.foreground_write_sessions else &self.foreground_query_sessions;
+        var active = sessions.load(.monotonic);
+        // Overlapping callers need no clock read. Only subtract early if
+        // another caller will still own the final deadline publication.
+        while (active > 1) {
+            active = sessions.cmpxchgWeak(active, active - 1, .acq_rel, .monotonic) orelse return;
         }
+        std.debug.assert(active == 1);
+        const deadline = if (kind == .write) &self.foreground_write_quiet_until_ns else &self.foreground_query_quiet_until_ns;
+        const delay = if (kind == .write) foreground_write_maintenance_quiet_ns else foreground_query_maintenance_quiet_ns;
+        deadline.store(platform_time.monotonicNs() +| delay, .release);
+        _ = sessions.fetchSub(1, .acq_rel);
+    }
+
+    pub fn finishForegroundQuery(self: *ResourceManager) void {
+        self.finishForegroundSession(.query);
     }
 
     pub const ForegroundWriteLease = struct {
@@ -2289,14 +2300,7 @@ pub const ResourceManager = struct {
 
         pub fn release(self: *ForegroundWriteLease) void {
             const manager = self.manager orelse return;
-            const previous = manager.foreground_write_sessions.fetchSub(1, .acq_rel);
-            std.debug.assert(previous > 0);
-            if (previous == 1) {
-                manager.foreground_write_quiet_until_ns.store(
-                    platform_time.monotonicNs() +| foreground_write_maintenance_quiet_ns,
-                    .release,
-                );
-            }
+            manager.finishForegroundSession(.write);
             self.manager = null;
         }
     };
@@ -6488,6 +6492,10 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     manager.observeUsage(.hbc_node_metadata_cache, &b.bytes, step + 11);
     try std.testing.expectEqual(0, manager.trimAfterIngestAt(std.math.maxInt(u64)));
     var writer = manager.beginForegroundWrite();
+    var overlapping = manager.beginForegroundWrite();
+    overlapping.release();
+    try std.testing.expectEqual(1, manager.foreground_write_sessions.load(.acquire));
+    try std.testing.expectEqual(0, manager.foreground_write_quiet_until_ns.load(.acquire));
     writer.release();
     const epoch = manager.foreground_write_quiet_until_ns.load(.acquire);
     var later = epoch + 3 * std.time.ns_per_s;
