@@ -144,9 +144,16 @@ def verified_segments(db, rows):
 
 def verify_secondary(db, rows, dimensions):
     verify_vectors(db, rows, dimensions)
+    verify_replay(db, rows, ("profiles", "terms", "links"))
+
+
+def verify_replay(db, rows, names):
     indexes = db.status()["stats"]["indexes"]
-    for name in ("profiles", "terms", "links"):
-        (index,) = (item for item in indexes if item["name"] == name)
+    for name in names:
+        matches = [item for item in indexes if item["name"] == name]
+        if len(matches) != 1:
+            raise ValueError(f"incomplete or duplicate secondary index: {name}")
+        index = matches[0]
         if (
             index["replay_catch_up_required"]
             or index["catch_up_active"]
@@ -175,11 +182,30 @@ def latency_metrics(prefix, samples):
     return result
 
 
+def directory_key(index):
+    return f"key-{index:05}"
+
+
+def verify_ring_edge(edges, key, i, rows, name, row_key):
+    origin = i if name == "outgoing" else (i - 1) % rows
+    pair = (row_key(origin).encode(), row_key((origin + 1) % rows).encode())
+    if (
+        len(edges) != 1
+        or edges[0].get("edge_type") != "next"
+        or tuple(
+            base64.b64decode(edges[0][field], validate=True)
+            for field in ("source_b64", "target_b64")
+        )
+        != pair
+    ):
+        raise ValueError(f"{name} edge failed for {key}")
+
+
 def secondary_pass(db, ids, rows, dimensions, name, direction=None):
     samples = []
     request = vector_request(name, dimensions) if direction is None else None
     for i in ids:
-        key = f"key-{i:05}"
+        key = directory_key(i)
         if request:
             query = request(i)
             start = time.monotonic_ns()
@@ -192,20 +218,7 @@ def secondary_pass(db, ids, rows, dimensions, name, direction=None):
             start = time.monotonic_ns()
             edges = db.edges("links", key, "next", direction)
             samples.append(time.monotonic_ns() - start)
-            origin = i if name == "outgoing" else (i - 1) % rows
-            pair = (
-                f"key-{origin:05}".encode(),
-                f"key-{(origin + 1) % rows:05}".encode(),
-            )
-            if (
-                len(edges) != 1
-                or tuple(
-                    base64.b64decode(edges[0][field], validate=True)
-                    for field in ("source_b64", "target_b64")
-                )
-                != pair
-            ):
-                raise ValueError(f"{name} edge failed for {key}")
+            verify_ring_edge(edges, key, i, rows, name, directory_key)
     return samples
 
 

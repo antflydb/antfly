@@ -238,6 +238,7 @@ def test_secondary_requires_correct_hits_and_both_edge_endpoints():
 
     hit = {"_id": "key-00000"}
     edge = {
+        "edge_type": "next",
         "source_b64": base64.b64encode(b"key-00002"),
         "target_b64": base64.b64encode(b"key-00000"),
     }

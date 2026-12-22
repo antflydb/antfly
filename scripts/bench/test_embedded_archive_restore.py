@@ -851,3 +851,57 @@ def test_restore_rejects_inconsistent_pin_evidence(
     monkeypatch.setattr(subprocess, "run", worker)
     with pytest.raises(ValueError, match="restore source digest missing or unexpected"):
         bench.profiled_restore(tmp_path, source_sha256=requested)
+
+
+def test_graph_restore_checks_each_cross_batch_and_wraparound_edge(monkeypatch):
+    import base64
+    import sys
+    from types import SimpleNamespace
+    from embedded_archive_restore import indexed_rows, verify_graph
+
+    directions = SimpleNamespace(OUT="out", IN="in")
+    monkeypatch.setitem(
+        sys.modules, "antfly_embedded", SimpleNamespace(GraphDirection=directions)
+    )
+    rows = 513
+    docs = dict(indexed_rows(rows, 32, 8, graph=True))
+    index = dict(
+        name="links",
+        kind="graph",
+        doc_count=rows,
+        edge_count=rows,
+        replay_applied_sequence=4,
+        replay_target_sequence=4,
+        replay_catch_up_required=False,
+        catch_up_active=False,
+        repair_degraded=False,
+    )
+    seen = []
+
+    def edges(name, key, kind, direction):
+        assert (name, kind) == ("links", "next")
+        seen.append((key, direction))
+        source = key if direction == "out" else str((int(key) - 1) % rows)
+        edge = docs[source]["_edges"][name][kind][0]
+        return [
+            dict(
+                source_b64=base64.b64encode(source.encode()),
+                target_b64=base64.b64encode(edge["target"].encode()),
+                edge_type=edge.get("kind", kind),
+            )
+        ]
+
+    table = SimpleNamespace(status=lambda: {"stats": {"indexes": [index]}}, edges=edges)
+    assert verify_graph(table, rows) == {"outgoing": rows, "incoming": rows}
+    assert seen == [(str(i), d) for d in ("out", "in") for i in range(rows)]
+    index["edge_count"] -= 1
+    with pytest.raises(ValueError, match="incomplete"):
+        verify_graph(table, rows)
+    index["edge_count"] += 1
+    docs["512"]["_edges"]["links"]["next"][0]["target"] = "1"
+    with pytest.raises(ValueError, match="outgoing edge failed for 512"):
+        verify_graph(table, rows)
+    docs["512"]["_edges"]["links"]["next"][0]["target"] = "0"
+    docs["63"]["_edges"]["links"]["next"][0]["kind"] = "unrelated"
+    with pytest.raises(ValueError, match="outgoing edge failed for 63"):
+        verify_graph(table, rows)

@@ -17,6 +17,7 @@
 
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ import pytest
 from directory_primary_encryption import write_keyring
 from embedded_archive_restore import restore_directory
 from lite_backup_encryption import archive_sha256, index_term
+from vector_fixture import vector_value
 
 HERE = Path(__file__).resolve().parent
 
@@ -43,14 +45,15 @@ def test_restore_directory_is_exclusive_and_private(tmp_path):
     assert not ephemeral.exists()
 
 
-def check_encrypted_bytes(path):
-    marker = index_term(0).encode()
+def check_encrypted_bytes(path, *markers):
+    markers = markers or (index_term(0).encode(),)
+    overlap = max(map(len, markers)) - 1
     with path.open("rb") as stream:
         tail = b""
         while chunk := stream.read(1024 * 1024):
             window = tail + chunk
-            assert marker not in window
-            tail = window[1 - len(marker) :]
+            assert all(marker not in window for marker in markers), path
+            tail = window[-overlap:]
 
 
 def recovery_peak(restore, remounted):
@@ -122,7 +125,8 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
     library = Path(os.environ["ANTFLY_LIBRARY"]).resolve(strict=True)
     library_digest = archive_sha256(library)
     rows = int(os.environ.get("ANTFLY_RESTORE_ROWS", "4096"))
-    searches = min(rows, 512)
+    mixed = os.environ.get("ANTFLY_RESTORE_MIXED_INDEXES") == "1"
+    searches = min(rows, 128 if mixed else 512)
     trials = int(os.environ.get("ANTFLY_RESTORE_TRIALS", "1"))
     limit = os.environ.get("ANTFLY_RECOVERY_MAX_PEAK_RSS_BYTES")
     limit = int(limit) if limit is not None else None
@@ -156,6 +160,7 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
             "2048",
             "--index-searches",
             str(searches),
+            *(("--vector-dimensions", "128", "--graph") if mixed else ()),
         )
         info = json.loads((fixture / "fixture.json").read_text())
         assert info["rows"] == rows and info["index_searches"] == searches
@@ -167,7 +172,11 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
         with backup_offline():
             assert not archive.exists()
         assert archive_sha256(archive) == digest
-        check_encrypted_bytes(archive)
+        markers = [index_term(0).encode()]
+        if mixed:
+            assert info["graph"] and info["vector_dimensions"] == 128
+            markers.append(struct.pack("<128f", *vector_value("profiles", 0, 128)))
+        check_encrypted_bytes(archive, *markers)
         for trial in range(trials):
             with tempfile.TemporaryDirectory(dir=data) as tmp:
                 root = Path(tmp)
@@ -181,11 +190,14 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                     "restore",
                     fixture,
                     "--profile",
+                    "--source-sha256",
+                    digest,
                     "--file-keyring",
                     recovery,
                     "--destination-dir",
                     destination,
                 )
+                assert report["verified_source_sha256"] == digest
                 target = destination / "target.aflite"
                 assert target.stat().st_dev == data.stat().st_dev
                 assert archive_sha256(archive) == digest
@@ -215,9 +227,39 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                     )
                     assert reopened["segments"] == report["segments"]
                     assert reopened["search"]["queries_per_batch"] == searches
+                    if mixed:
+                        for result in (report, reopened):
+                            assert result["graph_verified"] == {
+                                "incoming": rows,
+                                "outgoing": rows,
+                            }
+                            for name in ("profiles", "terms"):
+                                assert (
+                                    result[name + "_search"]["queries_per_batch"]
+                                    == searches
+                                )
                     peak = recovery_peak(report, reopened)
-                    check_encrypted_bytes(target)
+                    check_encrypted_bytes(target, *markers)
                 assert archive_sha256(archive) == digest
+                if trial == 0:
+                    # Run separately from the measured restore. A well-formed
+                    # but incorrect pin must leave the destination untouched.
+                    rejected = root / "rejected.aflite"
+                    bad_pin = f"{int(digest, 16) ^ 1:064x}"
+                    with af.create(rejected, file_keyring=wrong) as db:
+                        initial = archive_sha256(rejected)
+                        with pytest.raises(
+                            af.InvalidArgumentError, match="expected SHA-256"
+                        ):
+                            db.import_encrypted_file(
+                                archive,
+                                keyring=fixture / "archive-key.json",
+                                staging_dir=root,
+                                source_sha256=bad_pin,
+                            )
+                        assert archive_sha256(rejected) == initial
+                        assert db.list_tables() == ["default"]
+                    assert archive_sha256(archive) == digest
                 assert archive_sha256(library) == library_digest
                 print(
                     json.dumps(
@@ -237,9 +279,30 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                     assert peak <= limit, f"trial {trial} exceeded recovery RSS limit"
 
 
+def reject_directory_open(root, keyring, owner):
+    """Open with exactly one unavailable or mismatched recovery credential."""
+    import antfly_embedded as af
+
+    options = {"mode": af.OpenMode.READONLY, "storage": af.Storage.DIRECTORY}
+    if keyring is not None:
+        options.update(directory_keyring=keyring, directory_owner=owner)
+    try:
+        db = af.open(root / "db", **options)
+    except af.errors.InvalidArgumentError as exc:
+        expected = (
+            "LsmDirectoryKeyRequired"
+            if keyring is None
+            else "InvalidDirectoryCredentials"
+        )
+        if expected not in exc.message:
+            raise
+        return
+    db.close()
+    raise AssertionError("read-only open accepted an unauthorized directory credential")
+
+
 def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypatch):
     import multiprocessing
-    import struct
     from concurrent.futures import ProcessPoolExecutor
     from types import SimpleNamespace
 
@@ -249,8 +312,8 @@ def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypat
         isolated_worker,
         recovery_metrics,
         rewrap,
+        storage_options,
     )
-    from vector_fixture import vector_value
 
     monkeypatch.syspath_prepend(str(HERE.parents[1] / "zig/e2e/antfly"))
     from encrypted_volumes import encrypted_disk, volume_skip_reason
@@ -270,43 +333,54 @@ def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypat
         vector_dimensions=128,
     )
 
-    def phase(root, name):
+    def fresh_process(operation, *params):
         with ProcessPoolExecutor(
             max_workers=1, mp_context=multiprocessing.get_context("spawn")
         ) as pool:
-            return pool.submit(isolated_worker, root, True, args, name).result()
+            return pool.submit(operation, *params).result()
 
     with encrypted_disk("directory-secondary") as (volume, offline):
         root = volume / "trial"
         root.mkdir(mode=0o700)
         monkeypatch.setenv("TMPDIR", str(root))
-        phase(root, "build")
+        fresh_process(isolated_worker, root, True, args, "build")
         db = root / "db"
         assert db.stat().st_dev == volume.stat().st_dev
-        before = phase(root, "read")
+        before = fresh_process(isolated_worker, root, True, args, "read")
         markers = (
             fixture_value(0, args.value_bytes).encode(),
             b"uniquesearchterm000000",
             b"key-00000",
             struct.pack("<128f", *vector_value("profiles", 0, args.vector_dimensions)),
         )
-        overlap = max(map(len, markers)) - 1
         for path in db.rglob("*"):
-            if not path.is_file():
-                continue
-            with path.open("rb") as stream:
-                tail = b""
-                while chunk := stream.read(1024 * 1024):
-                    window = tail + chunk
-                    assert all(marker not in window for marker in markers), path
-                    tail = window[-overlap:]
-        rewrap(root, binary)
-        assert not (root / "writer.json").exists()
-        sealed = inventory(db)
+            if path.is_file():
+                check_encrypted_bytes(path, *markers)
+        owner = storage_options(root, True, create=False)["directory_owner"]
+        # Keep a link to the actual writer key only for the negative check.
+        stale = root / "retired.json"
+        os.link(root / "writer.json", stale)
+        try:
+            rewrap(root, binary)
+            assert not (root / "writer.json").exists()
+            sealed = inventory(db)
+            fresh_process(reject_directory_open, root, stale, owner)
+            assert inventory(db) == sealed
+        finally:
+            stale.unlink()
         with offline():
             assert not db.exists()
+        fresh_process(reject_directory_open, root, None, None)
+        fresh_process(
+            reject_directory_open, root, root / "recovery.json", owner + "-other"
+        )
+        wrong = write_keyring(root / "wrong.json", "recovery")
+        try:
+            fresh_process(reject_directory_open, root, wrong, owner)
+        finally:
+            wrong.unlink()
         assert inventory(db) == sealed
-        after = phase(root, "recovery")
+        after = fresh_process(isolated_worker, root, True, args, "recovery")
         recovery_metrics(before, after)
         for name in ("profiles", "terms", "incoming", "outgoing"):
             for stage in ("first", "repeat"):

@@ -35,7 +35,7 @@ from contextlib import ExitStack, contextmanager
 from itertools import islice
 from pathlib import Path
 
-from directory_primary_encryption import write_keyring
+from directory_primary_encryption import verify_ring_edge, verify_replay, write_keyring
 from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
 from lite_backup_encryption import DEFAULT_TEXT_INDEX, index_term, measure_index_reads
 
@@ -65,7 +65,7 @@ def measure_export(source, source_key, archive, archive_key):
     }
 
 
-def indexed_rows(rows, size, dimensions=0, *, primary_dense=False):
+def indexed_rows(rows, size, dimensions=0, *, primary_dense=False, graph=False):
     rng = random.Random(1977)
     for i in range(rows):
         doc = {
@@ -79,6 +79,8 @@ def indexed_rows(rows, size, dimensions=0, *, primary_dense=False):
             }
             if primary_dense:
                 doc["embedding"] = doc["_embeddings"].pop("profiles")
+        if graph:
+            doc["_edges"] = {"links": {"next": [{"target": str((i + 1) % rows)}]}}
         yield str(i), doc
 
 
@@ -118,15 +120,20 @@ def prepare(
     index_searches=0,
     vector_dimensions=0,
     primary_dense=False,
+    graph=False,
 ):
     import antfly_embedded as af
 
+    if graph and not index_searches:
+        raise ValueError("graph verification requires index searches")
     if term_only and (without_text or not index_searches):
         raise ValueError("term-only text requires index searches and text indexing")
     root.mkdir(mode=0o700, parents=True)
     info = {"rows": rows, "value_bytes": size, "without_text": without_text}
     if term_only:
         info["term_only"] = True
+    if graph:
+        info["graph"] = True
     if primary_dense:
         info["primary_dense"] = True
     if vector_dimensions:
@@ -168,17 +175,28 @@ def prepare(
                                 "config_json": json.dumps(config),
                             }
                         )
+                if graph:
+                    db.add_index(
+                        {"name": "links", "kind": "graph", "config_json": "{}"}
+                    )
                 seed_table(
                     db,
                     indexed_rows(
-                        rows, size, vector_dimensions, primary_dense=primary_dense
+                        rows,
+                        size,
+                        vector_dimensions,
+                        primary_dense=primary_dense,
+                        graph=graph,
                     ),
                     size,
                     indexed=True,
                     dimensions=vector_dimensions,
                 )
-                if vector_dimensions:
+                if vector_dimensions or graph:
                     db.run_until_idle()
+                if graph:
+                    verify_graph(db, rows)
+                if vector_dimensions:
                     verify_vectors(
                         db, rows, vector_dimensions, primary_dense=primary_dense
                     )
@@ -236,6 +254,22 @@ def verify_index(table, expected):
     return text[0]["text_active_segments"]
 
 
+def verify_graph(table, rows):
+    import antfly_embedded as af
+
+    verify_replay(table, rows, ("links",))
+    # Cover every cross-batch edge, including the wraparound, without
+    # retaining a per-row result or latency array for the entire graph.
+    for name, direction in (
+        ("outgoing", af.GraphDirection.OUT),
+        ("incoming", af.GraphDirection.IN),
+    ):
+        for i in range(rows):
+            edges = table.edges("links", str(i), "next", direction)
+            verify_ring_edge(edges, str(i), i, rows, name, str)
+    return {"outgoing": rows, "incoming": rows}
+
+
 def verify_restored(path, recovery, info):
     import antfly_embedded as af
 
@@ -266,6 +300,8 @@ def verify_restored(path, recovery, info):
                     dimensions,
                     primary_dense=info.get("primary_dense", False),
                 )
+            if info.get("graph"):
+                verification["graph_verified"] = verify_graph(db, info["rows"])
             verification["segments"] = [
                 verify_index(db, None if info.get("without_text") else info["rows"])
             ]
@@ -851,6 +887,11 @@ def main():
         action="store_true",
         help="supply dense vectors through the indexed document field and sparse vectors via _embeddings",
     )
+    create.add_argument(
+        "--graph",
+        action="store_true",
+        help="add a graph ring and verify every edge in both directions after restore",
+    )
     create.add_argument("--rows", type=int, default=512)
     create.add_argument("--value-bytes", type=int, default=32768)
     paired = commands.add_parser(
@@ -951,6 +992,8 @@ def main():
             )
         if args.term_only and (args.without_text or not args.index_searches):
             parser.error("--term-only requires --index-searches and text indexing")
+        if args.graph and not args.index_searches:
+            parser.error("--graph requires --index-searches")
         if args.primary_dense and not args.vector_dimensions:
             parser.error("--primary-dense requires --vector-dimensions")
         if args.vector_dimensions and (
@@ -971,6 +1014,7 @@ def main():
             index_searches=args.index_searches,
             vector_dimensions=args.vector_dimensions,
             primary_dense=args.primary_dense,
+            graph=args.graph,
         )
     elif args.command == "reopen":
         info = json.loads(args.fixture.read_text())
