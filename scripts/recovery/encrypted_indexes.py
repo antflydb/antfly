@@ -117,7 +117,6 @@ def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
         assert (store / "wal.protection").is_file(), store
         segments = sorted((store / "wal").glob("*.log"))
         runs = sorted((store / "runs").glob("*.tbl"))
-        verified += len(runs)
         for path in segments:
             report = verify(
                 "wal-segment",
@@ -129,7 +128,10 @@ def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
                 "--index-name",
                 name,
             )
-            assert report["lsm_scope"] == scope
+            assert report["format"] == "directory_wal_segment", path
+            assert report["lsm_scope"] == scope, path
+            assert report["lane"] == "main", path
+            assert report["segment"] == int(path.stem), path
             verified += report["aes256_gcm_records"]
         for path in runs:
             report = verify(
@@ -141,8 +143,12 @@ def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
                 "--lsm-scope",
                 scope,
             )
-            assert report["lsm_scope"] == scope
-            assert report["index_cipher"] == "aes256-gcm"
+            assert report["format"] == "directory_index_artifact", path
+            assert report["kind"] == "lsm_run", path
+            assert report["artifact_id"] == int(path.stem), path
+            assert report["lsm_scope"] == scope, path
+            assert report["index_cipher"] == "aes256-gcm", path
+            verified += 1
     assert verified, stores
 
 

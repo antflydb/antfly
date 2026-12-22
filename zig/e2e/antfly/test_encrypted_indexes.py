@@ -174,3 +174,53 @@ def test_cleared_field_requires_empty_forward_and_reverse_probes():
         results[name]["nodes"].clear()
     with pytest.raises(ValueError):
         edge.documents()
+
+
+@pytest.mark.parametrize(
+    "field,other",
+    [
+        ("lane", "change_journal"),
+        ("segment", 3),
+        ("kind", "text_segment"),
+        ("artifact_id", 5),
+        ("lsm_scope", "graph_reverse"),
+        ("format", "directory_index_control"),
+    ],
+)
+def test_index_lsm_matches_receipt_to_physical_file(
+    tmp_path, monkeypatch, field, other
+):
+    store = tmp_path / "retained/indexes/terms"
+    (store / "wal").mkdir(parents=True)
+    (store / "runs").mkdir()
+    (store / "wal.protection").touch()
+    (store / "wal/0002.log").touch()
+    (store / "runs/0004.tbl").touch()
+    reports = {
+        "wal-segment": {
+            "format": "directory_wal_segment",
+            "lsm_scope": "sparse",
+            "lane": "main",
+            "segment": 2,
+            "aes256_gcm_records": 0,
+        },
+        "index-artifact": {
+            "format": "directory_index_artifact",
+            "lsm_scope": "sparse",
+            "kind": "lsm_run",
+            "artifact_id": 4,
+            "index_cipher": "aes256-gcm",
+        },
+    }
+
+    def verify(binary, primary, owner, ring, name, command, path, *args):
+        return reports[command]
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    args = (None, tmp_path, None, None, "terms", "sparse")
+    encrypted_indexes.verify_index_lsm(*args)
+    for receipt in reports.values():
+        if field in receipt:
+            receipt[field] = other
+    with pytest.raises(AssertionError):
+        encrypted_indexes.verify_index_lsm(*args)
