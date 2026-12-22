@@ -41194,15 +41194,8 @@ fn processChunkText(
     else
         null;
     defer if (prepared_chunks) |*prepared| prepared.deinit();
-    // Stored chunk rows and derived embeddings have independent lifecycles.
-    // An ephemeral chunker intentionally wants no chunk records, but its
-    // deterministic virtual chunk identities still own the embedding
-    // artifacts published for those chunks. Conflating the two desired sets
-    // makes every idempotent replay delete the serving vectors before adding
-    // them back.
-    const desired_chunk_keys = try chunkKeysForChunks(runtime.alloc, request.doc_key, artifact_name, chunks);
-    defer freeKeyList(runtime.alloc, desired_chunk_keys);
-    const desired_stored_chunk_keys: []const []const u8 = if (persist_chunks) desired_chunk_keys else &.{};
+    var stale = try StaleChunkRows.scan(runtime.alloc, &runtime.store, request.doc_key, artifact_name, chunks, persist_chunks);
+    defer stale.deinit(runtime.alloc);
     const seed_key = try @import("../artifact_seed_chunks.zig").keyAlloc(runtime.alloc, request.doc_key, artifact_name);
     defer runtime.alloc.free(seed_key);
     const guard = LocalSourceFence{
@@ -41214,71 +41207,33 @@ fn processChunkText(
         .upstream_name = request.upstream_artifact_name,
         .upstream_digest = chunk_source.upstream_digest,
     };
-    const stale_chunk_keys = try deleteStaleChunkArtifacts(
-        runtime,
-        request.doc_key,
-        artifact_name,
-        desired_stored_chunk_keys,
-        desired_chunk_keys,
-        guard,
-    );
-    defer freeKeyList(runtime.alloc, stale_chunk_keys);
-    // Graph reconciliation consumes the artifact journal, not the vector/text
-    // deletion stream. Publish stale chunk identities there as well so graph
-    // edges disappear when a source document shrinks or is rechunked.
-    for (stale_chunk_keys) |key| {
-        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
-        // The chunk producer owns text and graph cleanup. Embedding consumers
-        // retire their own stale artifacts only after replacements succeed.
-        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
-    }
     const seed_records = @import("../artifact_seed_chunks.zig");
     const render_key = if (chunk_source.seed_record_digest != null and seed_records.needsRenderReceipt(request))
         try seed_records.renderReceiptKey(runtime.alloc, request.doc_key, artifact_name)
     else
         null;
     defer if (render_key) |key| runtime.alloc.free(key);
-    const receipt_write: []const KVPair = if (render_key != null and chunk_source.render_receipt != null) &.{.{ .key = render_key.?, .value = &chunk_source.render_receipt.? }} else &.{};
-    const receipt_delete: []const []const u8 = if (render_key != null and chunk_source.render_receipt == null) &.{render_key.?} else &.{};
-    if (render_key != null and (chunks.len == 0 or !persist_chunks))
-        try storePutBatchGuardedWithRetry(runtime, receipt_write, receipt_delete, guard);
-    if (chunks.len == 0) {
-        // A source that chunks to nothing is intentional no-output for the
-        // artifact's consumers.
-        try publication.queue(runtime, window, request, .skipped);
-        return;
+    if (render_key != null and chunk_source.render_receipt == null)
+        try @import("../owned_keys.zig").appendOwnedKey(runtime.alloc, &stale.deletes, render_key.?);
+    const receipt: ?KVPair = if (render_key != null and chunk_source.render_receipt != null)
+        .{ .key = render_key.?, .value = &chunk_source.render_receipt.? }
+    else
+        null;
+    const stored = if (persist_chunks and chunks.len != 0) prepared_chunks.?.mutations else &.{};
+    try persistChunkRows(runtime, guard, artifact_name, stored, stale.deletes.items, receipt);
+
+    // The graph journal needs the same logical retirements as full text.
+    // Embedding publishers handle their own replacements and withdrawals.
+    for (stale.retired.items) |key| {
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
+    }
+    for (stored) |write| {
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, write.key);
     }
 
-    if (persist_chunks) {
-        var writes: std.ArrayListUnmanaged(KVPair) = .empty;
-        defer writes.deinit(runtime.alloc);
-        var witness_keys: std.ArrayListUnmanaged([]u8) = .empty;
-        defer {
-            for (witness_keys.items) |key| runtime.alloc.free(key);
-            witness_keys.deinit(runtime.alloc);
-        }
-        const witnesses = try runtime.alloc.alloc([192]u8, chunks.len);
-        defer runtime.alloc.free(witnesses);
-        const version = @import("../../../privacy/document.zig").consumerPolicyVersion(artifact_name);
-        for (prepared_chunks.?.mutations, 0..) |row, i| {
-            try writes.append(runtime.alloc, .{ .key = row.key, .value = row.value.? });
-            if (version) |policy_version| {
-                const local = @import("../../../privacy/local_publication.zig");
-                const key = try local.key(runtime.alloc, row.key);
-                try witness_keys.append(runtime.alloc, key);
-                witnesses[i] = local.encodeDigest(policy_version, chunk_source.source_record_digest orelse return error.EnrichmentSourceChanged, row.value.?);
-                try writes.append(runtime.alloc, .{ .key = key, .value = &witnesses[i] });
-            }
-        }
-        try writes.appendSlice(runtime.alloc, receipt_write);
-        try storePutBatchGuardedWithRetry(runtime, writes.items, receipt_delete, guard);
-        for (prepared_chunks.?.mutations) |write| {
-            try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, write.key);
-        }
-    }
-
-    if (text_indexes.len == 0) {
-        try publication.queue(runtime, window, request, .produced);
+    if (chunks.len == 0 or text_indexes.len == 0) {
+        try publication.queue(runtime, window, request, if (chunks.len == 0) .skipped else .produced);
         return;
     }
 
@@ -44791,47 +44746,94 @@ fn deleteStalePageEmbeddingArtifactsWithLimit(
     };
 }
 
-fn deleteStaleChunkArtifacts(
+/// Replace stored members and retire the old tail under one source check.
+/// Allocate witness payloads only for privacy consumers.
+fn persistChunkRows(
     runtime: *EnrichmentRuntime,
-    doc_key: []const u8,
-    artifact_name: []const u8,
-    desired_stored_chunk_keys: []const []const u8,
-    desired_logical_chunk_keys: []const []const u8,
-    source: LocalSourceFence,
-) ![][]u8 {
-    const prefix = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, doc_key, "chunk", artifact_name);
-    defer runtime.alloc.free(prefix);
-    const existing = try backend_scan.scanPrefix(runtime.alloc, &runtime.store, prefix);
-    defer backend_scan.freeResults(runtime.alloc, existing);
-    if (existing.len == 0) return try runtime.alloc.alloc([]u8, 0);
-
-    var deletes = std.ArrayListUnmanaged([]const u8).empty;
-    defer {
-        for (deletes.items) |key| runtime.alloc.free(@constCast(key));
-        deletes.deinit(runtime.alloc);
-    }
-    var stale_chunk_keys = std.ArrayListUnmanaged([]u8).empty;
-    errdefer deinitOwnedKeyList(runtime.alloc, &stale_chunk_keys);
-
-    for (existing) |entry| {
-        if (internal_keys.isChunkArtifactRecordKey(entry.key)) {
-            if (keyInList(entry.key, desired_stored_chunk_keys)) continue;
-            // Dropping an optional stored chunk row does not retire its
-            // logical identity. Only a chunk absent from the current chunking
-            // result should be withdrawn from downstream indexes.
-            if (!keyInList(entry.key, desired_logical_chunk_keys)) {
-                try appendUniqueDupeKey(runtime.alloc, &stale_chunk_keys, entry.key);
-            }
-            try deletes.append(runtime.alloc, try runtime.alloc.dupe(u8, entry.key));
-            continue;
+    guard: LocalSourceFence,
+    name: []const u8,
+    rows: []const @import("../artifact_publication.zig").Mutation,
+    deletes: []const []const u8,
+    receipt: ?KVPair,
+) !void {
+    if (rows.len == 0 and deletes.len == 0 and receipt == null) return;
+    const a = runtime.alloc;
+    const version = @import("../../../privacy/document.zig").consumerPolicyVersion(name);
+    const witness_count = if (version != null) rows.len else 0;
+    const writes = try a.alloc(KVPair, rows.len + witness_count + @as(usize, @intFromBool(receipt != null)));
+    defer a.free(writes);
+    const witnesses = try a.alloc([192]u8, witness_count);
+    defer a.free(witnesses);
+    var used: usize = 0;
+    defer if (version != null) {
+        for (0..used / 2) |i| a.free(writes[2 * i + 1].key);
+    };
+    for (rows, 0..) |row, i| {
+        writes[used] = .{ .key = row.key, .value = row.value.? };
+        used += 1;
+        if (version) |policy| {
+            const local = @import("../../../privacy/local_publication.zig");
+            witnesses[i] = local.encodeDigest(policy, guard.digest orelse return error.EnrichmentSourceChanged, row.value.?);
+            writes[used] = .{ .key = try local.key(a, row.key), .value = &witnesses[i] };
+            used += 1;
         }
-        // Derived embedding artifacts are owned by their embedding request.
-        // Deleting them here withdraws serving vectors before a retryable
-        // provider can produce replacements, including across process reopen.
     }
-    if (deletes.items.len > 0) try storePutBatchGuardedWithRetry(runtime, &.{}, deletes.items, source);
-    return try stale_chunk_keys.toOwnedSlice(runtime.alloc);
+    if (receipt) |kv| writes[used] = kv;
+    try storePutBatchGuardedWithRetry(runtime, writes, deletes, guard);
 }
+
+/// The store cursor yields each member once. Only retired keys outlive
+/// the scan. A virtual chunk keeps its embedding identity even when the
+/// optional stored row goes away.
+const StaleChunkRows = struct {
+    deletes: std.ArrayListUnmanaged([]const u8) = .empty,
+    retired: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    fn deinit(self: *@This(), a: Allocator) void {
+        self.retired.deinit(a);
+        for (self.deletes.items) |key| a.free(key);
+        self.deletes.deinit(a);
+    }
+
+    fn scan(a: Allocator, store: *backend_erased.Store, doc: []const u8, name: []const u8, chunks: []const chunker_mod.Chunk, persist: bool) !@This() {
+        const prefix = try internal_keys.artifactNamedPrefixAlloc(a, doc, "chunk", name);
+        defer a.free(prefix);
+        // Prepared rows use dense ordinals. An ephemeral provider may
+        // supply sparse IDs, so index only its out-of-position members.
+        var extra: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer extra.deinit(a);
+        if (!persist) for (chunks, 0..) |chunk, i| {
+            if (chunk.chunk_id != i) try extra.put(a, chunk.chunk_id, {});
+        };
+
+        var result = StaleChunkRows{};
+        errdefer result.deinit(a);
+        var read = try store.beginReadWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        var cursor = try read.openCursor();
+        defer cursor.close();
+        cursor.setKeysOnly();
+        cursor.boundPersistedRunBlockResidency();
+        var row = try cursor.seekAtOrAfter(prefix);
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            const suffix = entry.key[prefix.len..];
+            const desired = if (suffix.len == 5 and suffix[0] == internal_keys.chunk_record_kind) blk: {
+                const id = std.mem.readInt(u32, suffix[1..5], .big);
+                break :blk (id < chunks.len and chunks[id].chunk_id == id) or extra.contains(id);
+            } else blk: {
+                // Unit and media members can predate a recipe change.
+                // Embedding records belong to their separate publisher.
+                if (!internal_keys.isChunkArtifactRecordKey(entry.key)) continue;
+                break :blk false;
+            };
+            if (persist and desired) continue;
+            try @import("../owned_keys.zig").appendOwnedKey(a, &result.deletes, entry.key);
+            if (!desired) try result.retired.append(a, result.deletes.items[result.deletes.items.len - 1]);
+        }
+        return result;
+    }
+};
 
 fn chunkArtifactSourceHash(runtime: *EnrichmentRuntime, chunk_key: []const u8, source_field: []const u8, producer_json: []const u8) !?u64 {
     var read = try runtime.store.beginRead();
@@ -45066,20 +45068,6 @@ fn chunkEmbeddingSourceSetForRequestWithProvider(runtime: *EnrichmentRuntime, al
     };
 }
 
-fn chunkKeysForChunks(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, chunks: []const chunker_mod.Chunk) ![][]u8 {
-    const keys = try alloc.alloc([]u8, chunks.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (keys[0..initialized]) |key| alloc.free(key);
-        alloc.free(keys);
-    }
-    for (chunks, 0..) |chunk, i| {
-        keys[i] = try internal_keys.chunkArtifactKeyAlloc(alloc, doc_key, artifact_name, @intCast(chunk.chunk_id));
-        initialized += 1;
-    }
-    return keys;
-}
-
 fn freeKeyList(alloc: Allocator, keys: []const []u8) void {
     for (keys) |key| alloc.free(key);
     alloc.free(keys);
@@ -45138,13 +45126,6 @@ fn keyAfterAlloc(alloc: Allocator, key: []const u8) ![]u8 {
     @memcpy(out[0..key.len], key);
     out[key.len] = 0;
     return out;
-}
-
-fn keyInList(key: []const u8, keys: []const []const u8) bool {
-    for (keys) |candidate| {
-        if (std.mem.eql(u8, key, candidate)) return true;
-    }
-    return false;
 }
 
 fn enrichmentConfigLessThan(_: void, lhs: types.EnrichmentConfig, rhs: types.EnrichmentConfig) bool {
@@ -45304,10 +45285,14 @@ fn updateDenseArtifactTargetCountersTxn(
     var counts = std.AutoHashMapUnmanaged(usize, u64){};
     defer counts.deinit(runtime.alloc);
 
+    // A chunk record can never contribute to the dense artifact
+    // count. Avoid fetching a previous payload on every chunk rewrite.
     for (deletes) |key| {
+        if (internal_keys.isChunkArtifactRecordKey(key)) continue;
         try subtractOldDenseArtifactCounter(runtime, mutable_txn, &counts, key);
     }
     for (writes) |write| {
+        if (internal_keys.isChunkArtifactRecordKey(write.key)) continue;
         try subtractOldDenseArtifactCounter(runtime, mutable_txn, &counts, write.key);
         try applyDenseArtifactCounterDeltaRuntime(runtime, mutable_txn, &counts, write.key, write.value, 1);
     }
@@ -45323,7 +45308,7 @@ fn appendUniqueDupeKey(alloc: Allocator, keys: *std.ArrayListUnmanaged([]u8), ke
     for (keys.items) |candidate| {
         if (std.mem.eql(u8, candidate, key)) return;
     }
-    try keys.append(alloc, try alloc.dupe(u8, key));
+    try @import("../owned_keys.zig").appendOwnedKey(alloc, keys, key);
 }
 
 fn appendUniqueDupeConstKey(alloc: Allocator, keys: *std.ArrayListUnmanaged([]const u8), key: []const u8) !void {
@@ -46874,6 +46859,15 @@ test "producer readiness local receipt migration preserves binary unit and chunk
         try expected.append(a, internal_keys.artifact_kind);
         try internal_keys.appendEncodedComponent(&expected, a, kind);
         try internal_keys.appendEncodedComponent(&expected, a, name);
+        const prefix = try internal_keys.artifactNamedPrefixAlloc(a, doc, kind, name);
+        defer a.free(prefix);
+        try std.testing.expectEqualSlices(u8, expected.items, prefix);
+        if (chunk) {
+            const member = try internal_keys.chunkArtifactKeyAlloc(a, doc, name, 0x800300fe);
+            defer a.free(member);
+            try std.testing.expectEqualSlices(u8, expected.items, member[0..prefix.len]);
+            try std.testing.expectEqualSlices(u8, &.{ internal_keys.chunk_record_kind, 0x80, 0x03, 0x00, 0xfe }, member[prefix.len..]);
+        }
         try expected.append(a, internal_keys.document_unit_record_kind);
         try std.testing.expectEqual(expected.items.len, internal_keys.documentUnitIdOffset(doc, kind, name));
         try internal_keys.appendEncodedComponent(&expected, a, unit);
@@ -46907,6 +46901,103 @@ test "producer readiness local receipt migration maps reordered and dense child 
         try std.testing.expectEqual(@as(u64, 9), chunks.route(1).owner_group_id);
         std.mem.swap(types.DocumentArtifactChildRange, &ranges[0], &ranges[1]);
     }
+}
+
+test "producer readiness local receipt migration scans only retired chunk keys and preserves virtual identities" {
+    const Case = struct {
+        const doc = "doc\x00\xff";
+        const parts = "parts\x00test";
+
+        fn run(a: Allocator, store: *backend_erased.Store) !void {
+            const dense = [_]chunker_mod.Chunk{ .{ .chunk_id = 0 }, .{ .chunk_id = 1 } };
+            var tail = try StaleChunkRows.scan(a, store, doc, parts, &dense, true);
+            defer tail.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), tail.deletes.items.len);
+            try std.testing.expectEqualDeep(tail.deletes.items, tail.retired.items);
+
+            const virtual = [_]chunker_mod.Chunk{ .{ .chunk_id = 3 }, .{ .chunk_id = 0 } };
+            var rows = try StaleChunkRows.scan(a, store, doc, parts, &virtual, false);
+            defer rows.deinit(a);
+            try std.testing.expectEqual(@as(usize, 4), rows.deletes.items.len);
+            try std.testing.expectEqualDeep(rows.deletes.items[1..3], rows.retired.items);
+            try std.testing.expectEqualDeep(rows.deletes.items[2..], tail.retired.items);
+            for (rows.deletes.items, 0..) |key, i| {
+                try std.testing.expect(internal_keys.isChunkArtifactRecordKey(key));
+                try std.testing.expectEqual(i, std.mem.readInt(u32, key[key.len - 4 ..][0..4], .big));
+            }
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    const large: [8192]u8 = @splat('v');
+    for (0..4) |i| {
+        const key = try internal_keys.chunkArtifactKeyAlloc(a, Case.doc, Case.parts, @intCast(i));
+        defer a.free(key);
+        const vector = try internal_keys.derivedEmbeddingArtifactKeyAlloc(a, key, "other");
+        defer a.free(vector);
+        try db.core.store.put(key, "chunk");
+        try db.core.store.put(vector, &large);
+    }
+    const sibling = try internal_keys.chunkArtifactKeyAlloc(a, Case.doc, Case.parts ++ "2", 9);
+    defer a.free(sibling);
+    try db.core.store.put(sibling, "sibling");
+    const store = &db.enrichment_runtime.?.store;
+    var small: [4096]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&small);
+    try Case.run(bounded.allocator(), store);
+    try std.testing.checkAllAllocationFailures(a, Case.run, .{store});
+}
+
+test "producer readiness local receipt migration fences standalone chunks before cleanup" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "old", .chunk_size = 4 });
+    try db.addEnrichment(.{ .name = "model", .kind = .embedding, .field = "text", .source_artifact_name = "parts", .expected_dims = 2 });
+    try db.addIndex(.{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"vector\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"model\"}]}" });
+    var pinned = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer pinned.release();
+    var stale = for (pinned.plan().generated_templates) |candidate| {
+        if (candidate.kind == .chunk_text and std.mem.eql(u8, requestArtifactName(candidate), "parts")) break candidate;
+    } else return error.MissingChunkTemplate;
+    stale.doc_key = "doc";
+    stale.sequence = db.core.nextDerivedSequence();
+    const runtime = db.enrichment_runtime.?;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    var publication = try LocalPublication.capture(runtime, stale);
+    defer publication.deinit();
+    try std.testing.expectEqual(@as(usize, 0), publication.projection.targets.len);
+
+    // The old field is absent. A delayed cleanup must never withdraw the
+    // replacement's rows even when neither producer feeds a text index.
+    _ = try db.upsertEnrichment(.{ .name = "parts", .kind = .chunk, .field = "new", .chunk_size = 4 });
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    try db.core.store.put(primary, "{\"new\":\"ship\"}");
+    const key = try internal_keys.chunkArtifactKeyAlloc(a, "doc", "parts", 0);
+    defer a.free(key);
+    const current = "{\"new\":\"ship\",\"_chunk_id\":0}";
+    try db.core.store.put(key, current);
+    var cache = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(runtime.alloc, &cache);
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    const result = processChunkText(runtime, stale, &cache, &window, null);
+    const stored = db.core.store.get(a, key) catch |err| return if (err == error.NotFound) error.RemovedReplacementChunk else err;
+    defer a.free(stored);
+    try std.testing.expectEqualStrings(current, stored);
+    try std.testing.expectError(error.EnrichmentSourceChanged, result);
+    try std.testing.expect(window.isEmpty());
+    try std.testing.expectEqual(@as(usize, 0), cache.items.len);
+
+    try std.testing.expect(try db.deleteIndex("semantic"));
+    try std.testing.expectError(error.EnrichmentSourceChanged, LocalPublication.capture(runtime, stale));
 }
 
 test "producer readiness local receipt migration fences obsolete extraction failures" {

@@ -2586,13 +2586,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer pinned.release();
             const plan = pinned.plan();
             const targets = try plan.local_coverage.targetsFor(plan, request);
-            if (targets.len == 0) {
-                // Standalone producers still need a current definition for
-                // the foreground commit even when they have no receipts.
-                const requirements = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-                _ = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
-                return;
-            }
             const artifact = requestArtifactName(request);
             var aggregate: ?[]const u8 = null;
             for (targets) |target| {
