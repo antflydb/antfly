@@ -38170,14 +38170,12 @@ pub const IndexManager = struct {
     // newer cache generation, and never skip a missing or malformed mapping.
     fn readSnapshotOrdinalBatch(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, ids: []u64, use_range: bool) !void {
         std.debug.assert(ids.len == ordinals.len and ids.len <= snapshot_ordinal_batch);
+        if (use_range) {
+            return scanDenseOrdinalRange(alloc, txn, index_name, ordinals, ids);
+        }
         var scratch: [snapshot_ordinal_batch]?[]const u8 = undefined;
         const values = scratch[0..ids.len];
-        var copies: [snapshot_ordinal_batch][8]u8 = undefined;
-        if (use_range) {
-            try readDenseOrdinalRange(alloc, txn, index_name, ordinals, values, copies[0..ids.len]);
-        } else {
-            try readDenseOrdinalMappings(alloc, txn, index_name, ordinals, values);
-        }
+        try readDenseOrdinalMappings(alloc, txn, index_name, ordinals, values);
         for (ids, values) |*id, raw| {
             const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
             if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
@@ -38188,10 +38186,18 @@ pub const IndexManager = struct {
     fn readDenseOrdinalRange(alloc: Allocator, txn: anytype, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8, storage: [][8]u8) !void {
         std.debug.assert(values.len == ordinals.len and storage.len == ordinals.len);
         @memset(values, null);
+        try scanDenseOrdinalRange(alloc, txn, index_name, ordinals, .{ .values = values, .storage = storage });
+    }
+
+    // A detached snapshot requires every mapping in order. Decode directly
+    // into its output before advancing the cursor. The general lookup keeps
+    // gaps for legacy fallback and owns copies of the values it found.
+    fn scanDenseOrdinalRange(alloc: Allocator, txn: anytype, index_name: []const u8, ordinals: []const doc_identity.DocOrdinal, out: anytype) !void {
+        const snapshot = @TypeOf(out) == []u64;
         const first = try denseOrdinalMappingKey(alloc, index_name, ordinals[0]);
         defer alloc.free(first);
         const prefix = first[0 .. first.len - @sizeOf(doc_identity.DocOrdinal)];
-        var cursor = try txn.openCursor();
+        var cursor = if (snapshot) try txn.openForwardPrefixCursor(prefix) else try txn.openCursor();
         defer cursor.close();
         var row = try cursor.seekAtOrAfter(first);
         var pos: usize = 0;
@@ -38199,16 +38205,21 @@ pub const IndexManager = struct {
             if (!std.mem.startsWith(u8, kv.key, prefix)) break;
             if (kv.key.len != first.len) continue;
             const ordinal = std.mem.readInt(doc_identity.DocOrdinal, kv.key[prefix.len..][0..@sizeOf(doc_identity.DocOrdinal)], .big);
+            if (snapshot and ordinals[pos] < ordinal) return error.DenseSnapshotNeedsPrimary;
             while (pos < ordinals.len and ordinals[pos] < ordinal) pos += 1;
             if (pos == ordinals.len) break;
             if (ordinals[pos] != ordinal) continue;
             if (kv.value.len != 8) return error.InvalidDenseVectorMetadata;
-            // Cursor storage can be invalidated by next() or close().
-            @memcpy(&storage[pos], kv.value);
-            values[pos] = &storage[pos];
+            if (snapshot) {
+                out[pos] = std.mem.readInt(u64, kv.value[0..8], .little);
+            } else {
+                @memcpy(&out.storage[pos], kv.value);
+                out.values[pos] = &out.storage[pos];
+            }
             pos += 1;
             if (pos == ordinals.len) break;
         }
+        if (snapshot and pos != ordinals.len) return error.DenseSnapshotNeedsPrimary;
     }
 
     fn readDenseOrdinalMappings(alloc: Allocator, txn: anytype, index_name: []const u8, lookup_ordinals: []const doc_identity.DocOrdinal, values: []?[]const u8) !void {
@@ -49203,6 +49214,9 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
         try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse));
     }
     try store.delete(writes[55].key);
+    // An earlier missing mapping takes precedence over a later malformed
+    // value, just as it does in the positional point-read decoder.
+    try store.put(writes[57].key, "x");
     {
         var txn = try store.beginReadTxn();
         defer txn.abort();

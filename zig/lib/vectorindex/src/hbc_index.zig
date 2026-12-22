@@ -617,7 +617,11 @@ fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.F
                 profile.native_adjacent_leaf_hints += 1;
                 profile.native_adjacent_leaf_hint_bytes +|= hint.bytes;
             }
-            return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
+            const loaded = if (comptime @hasDecl(childType(@TypeOf(self)), "loadPlannedLeafScanView"))
+                self.loadPlannedLeafScanView(txn, probe.posting_id, handle, probe.refill_checked)
+            else
+                self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle);
+            return loaded catch |err| {
                 if (err == error.Corrupted) {
                     profile.native_leaf_misses.getPtr(.invalid).* += 1;
                     return null;
