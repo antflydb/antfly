@@ -1502,8 +1502,12 @@ pub const Cache = struct {
         entries: [hbc_shared_clock_max_scan_steps]Entry = undefined,
         len: usize = 0,
         bytes: u64 = 0,
+        // At most one namespace can retire per unlinked entry.
+        paths: [hbc_shared_clock_max_scan_steps][]u8 = undefined,
+        path_count: usize = 0,
 
         fn release(self: *IdleBatch, alloc: Allocator, accounting: *HbcPhysicalAccounting) void {
+            for (self.paths[0..self.path_count]) |path| alloc.free(path);
             for (self.entries[0..self.len]) |item| switch (item) {
                 .node => |entry| releaseNodeCacheEntry(alloc, entry),
                 .quantized => |entry| releaseQuantizedCacheEntry(alloc, entry),
@@ -1637,7 +1641,7 @@ pub const Cache = struct {
         };
 
         const entry = self.namespace_paths.getOrPut(self.alloc, namespace) catch {
-            if (!stats_entry.found_existing) self.removeNamespaceStateIfUnusedLocked(namespace);
+            if (!stats_entry.found_existing) self.removeNamespaceStateIfUnusedLocked(namespace, null);
             self.alloc.free(stable_path);
             return false;
         };
@@ -1662,7 +1666,7 @@ pub const Cache = struct {
         const registration = self.namespace_paths.getPtr(namespace) orelse return;
         if (!std.mem.eql(u8, registration.path, stable_path) or registration.active_owners == 0) return;
         registration.active_owners -= 1;
-        self.removeNamespaceStateIfUnusedLocked(namespace);
+        self.removeNamespaceStateIfUnusedLocked(namespace, null);
     }
 
     pub fn invalidatePath(self: *Cache, path: []const u8) void {
@@ -2120,11 +2124,11 @@ pub const Cache = struct {
         addHbcKindBytes(stats, kind, bytes);
     }
 
-    fn removeStatsLocked(self: *Cache, kind: HbcCacheKind, namespace: u64, bytes: u64) void {
+    fn removeStatsLocked(self: *Cache, kind: HbcCacheKind, namespace: u64, bytes: u64, retired: ?*IdleBatch) void {
         removeHbcKindBytes(&self.global_stats, kind, bytes);
         if (self.namespace_stats.getPtr(namespace)) |stats| {
             removeHbcKindBytes(stats, kind, bytes);
-            if (stats.total_bytes == 0) self.removeNamespaceStateIfUnusedLocked(namespace);
+            if (stats.total_bytes == 0) self.removeNamespaceStateIfUnusedLocked(namespace, retired);
         }
     }
 
@@ -2479,37 +2483,37 @@ pub const Cache = struct {
         }
     }
 
-    fn unlinkEntryLocked(self: *Cache, comptime kind: HbcCacheKind, key: HbcSharedCacheKey, evicted: bool) ?@FieldType(Entry, @tagName(kind)) {
+    fn unlinkEntryLocked(self: *Cache, comptime kind: HbcCacheKind, key: HbcSharedCacheKey, evicted: bool, retired: ?*IdleBatch) ?@FieldType(Entry, @tagName(kind)) {
         const name = @tagName(kind);
         removeSlot(&@field(self, name ++ "_clock"), &@field(self, name ++ "_slots"), key);
         const removed = @field(self, name ++ "_cache").fetchRemove(key) orelse return null;
         const entry = removed.value;
         detachCacheEntry(entry.accounting, entry.namespace_pinned_accounting, entry.namespace, entry.accounted_bytes, entry.refs.load(.acquire), &entry.detached_pinned);
-        self.removeStatsLocked(kind, key.namespace, entry.accounted_bytes);
+        self.removeStatsLocked(kind, key.namespace, entry.accounted_bytes, retired);
         if (evicted) self.noteEvictionLocked(kind, key.namespace);
         return entry;
     }
 
     fn removeNodeLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        const entry = self.unlinkEntryLocked(.node, key, evicted) orelse return false;
+        const entry = self.unlinkEntryLocked(.node, key, evicted, null) orelse return false;
         releaseNodeCacheEntry(self.alloc, entry);
         return true;
     }
 
     fn removeQuantizedLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        const entry = self.unlinkEntryLocked(.quantized, key, evicted) orelse return false;
+        const entry = self.unlinkEntryLocked(.quantized, key, evicted, null) orelse return false;
         releaseQuantizedCacheEntry(self.alloc, entry);
         return true;
     }
 
     fn removeVectorLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        const entry = self.unlinkEntryLocked(.vector, key, evicted) orelse return false;
+        const entry = self.unlinkEntryLocked(.vector, key, evicted, null) orelse return false;
         releaseVectorCacheEntry(self.alloc, entry);
         return true;
     }
 
     fn removeMetadataLocked(self: *Cache, key: HbcSharedCacheKey, evicted: bool) bool {
-        const entry = self.unlinkEntryLocked(.metadata, key, evicted) orelse return false;
+        const entry = self.unlinkEntryLocked(.metadata, key, evicted, null) orelse return false;
         releaseMetadataCacheEntry(self.alloc, entry);
         return true;
     }
@@ -2524,12 +2528,15 @@ pub const Cache = struct {
         return stats.total_bytes != 0;
     }
 
-    fn removeNamespaceStateIfUnusedLocked(self: *Cache, namespace: u64) void {
+    fn removeNamespaceStateIfUnusedLocked(self: *Cache, namespace: u64, retired: ?*IdleBatch) void {
         if (self.namespaceHasEntriesLocked(namespace)) return;
         if (self.namespace_paths.get(namespace)) |registration| {
             if (registration.active_owners != 0) return;
             const removed = self.namespace_paths.fetchRemove(namespace) orelse return;
-            self.alloc.free(removed.value.path);
+            if (retired) |batch| {
+                batch.paths[batch.path_count] = removed.value.path;
+                batch.path_count += 1;
+            } else self.alloc.free(removed.value.path);
         }
         for (&self.vector_lookup_stats) |*lookup_stats| _ = lookup_stats.remove(namespace);
         _ = self.namespace_stats.remove(namespace);
@@ -2546,7 +2553,7 @@ pub const Cache = struct {
                 }
             }
             const namespace = victim orelse return;
-            self.removeNamespaceStateIfUnusedLocked(namespace);
+            self.removeNamespaceStateIfUnusedLocked(namespace, null);
         }
     }
 };
@@ -2733,7 +2740,7 @@ fn trimIdleHbcEntriesLocked(owner: anytype, batch: *Cache.IdleBatch, target: u64
                 _ = owner.refreshHbcCacheKindBytes();
             }
             for (keys[0..count], 0..) |key, i| {
-                const entry = if (shared) owner.unlinkEntryLocked(kind, key, true).? else owner.unlinkLocalEntryLocked(kind, key).?;
+                const entry = if (shared) owner.unlinkEntryLocked(kind, key, true, batch).? else owner.unlinkLocalEntryLocked(kind, key).?;
                 std.debug.assert(entry.refs.load(.acquire) == 1);
                 std.debug.assert(entry.accounting == if (shared) &owner.physical_accounting else null);
                 entry.accounting = null;
@@ -29802,6 +29809,19 @@ test "hbc idle trim skips borrowed entries while releasing cold neighbors" {
     try std.testing.expectEqual(0, cache.namespaceStats(ns).pinned_bytes);
     try std.testing.expectEqual(0, idx.hbcCacheStats().pinned_bytes);
     try std.testing.expectEqual(2 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+
+    // An inactive namespace keeps its path until its last cache entry
+    // disappears. Its allocator must not stall unrelated vector hits.
+    const retired = ns +% 1;
+    try std.testing.expect(cache.registerNamespacePath(retired, "/retired-hbc-index"));
+    _ = try cache.cacheVector(retired, 2, &vector);
+    cache.unregisterNamespacePath(retired, cache.namespace_paths.get(retired).?.path);
+    try std.testing.expect(cache.namespace_paths.contains(retired));
+    probe.mutex = &cache.mutex.writer_gate;
+    try std.testing.expectEqual(bytes, Cache.trimIdleEntries(&cache, bytes));
+    try probe.expectUnlocked();
+    try std.testing.expect(!cache.namespace_paths.contains(retired));
+    try std.testing.expectEqual(2 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
 }
 
 test "hbc resource reclaimer never waits for an active cache owner" {
@@ -31595,7 +31615,8 @@ test "hbc cache reports byte usage to resource manager" {
 test "hbc retains a bounded pool of concurrent search scratch" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
-    const alloc = allocator_state.allocator();
+    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = allocator_state.allocator() };
+    const alloc = probe.allocator();
     var tp: TestPath = .{};
     const path = tp.init();
     defer tp.cleanup();
@@ -31610,7 +31631,7 @@ test "hbc retains a bounded pool of concurrent search scratch" {
     defer idx.close();
     idx.attachResourceManager(&resource_manager);
 
-    var handles: [4]ScratchHandle = undefined;
+    var handles: [max_cached_search_scratches]ScratchHandle = undefined;
     for (&handles) |*handle| handle.* = try idx.acquireSearchScratch();
     const allocated = idx.search_workspace_bytes_accounted;
     try std.testing.expect(allocated > 0);
@@ -31631,7 +31652,19 @@ test "hbc retains a bounded pool of concurrent search scratch" {
         try std.testing.expect(handle.from_cache);
     }
     try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
+    var spill = try idx.acquireSearchScratch();
     for (&handles) |*handle| idx.releaseSearchScratch(handle);
+
+    // With a full pool, the excess handle is freed instead of retained.
+    // Another search must not reuse its budget while the payload is live.
+    const peak = idx.search_workspace_bytes_accounted;
+    try std.testing.expect(peak > allocated);
+    probe.mutex = &idx.scratch_mu;
+    probe.charge = &idx.search_workspace_bytes_accounted;
+    idx.releaseSearchScratch(&spill);
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(peak, probe.charge_at_free);
+    try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
 
     const primary_bytes = idx.cached_scratch.?.bytes();
     {

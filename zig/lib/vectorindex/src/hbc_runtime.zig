@@ -976,14 +976,15 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
 }
 
 fn deinitReleasedSearchScratch(self: anytype, handle: *ScratchHandle) void {
-    var scratch = handle.scratch;
+    // An overflow handle can own a full query's worth of storage. Keep
+    // the charge until all its allocations have actually been freed.
+    handle.scratch.deinit(self.alloc);
     const Index = @TypeOf(self.*);
     if (comptime @hasDecl(Index, "releaseSearchScratchBytes")) {
         self.releaseSearchScratchBytes(handle.accounted_bytes);
     } else if (comptime @hasDecl(Index, "observeSearchWorkspaceBytes")) {
         self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| handle.accounted_bytes);
     }
-    scratch.deinit(self.alloc);
 }
 
 pub fn transformVector(self: anytype, original: []const f32, transformed: []f32) []const f32 {
