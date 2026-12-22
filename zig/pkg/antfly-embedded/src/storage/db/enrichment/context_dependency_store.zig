@@ -570,7 +570,7 @@ const Cursor = struct {
     pos: usize = 0,
 
     fn take(self: *Cursor, n: usize) Error![]const u8 {
-        if (self.pos + n > self.raw.len) return error.InvalidDependencyState;
+        if (n > self.raw.len - self.pos) return error.InvalidDependencyState;
         defer self.pos += n;
         return self.raw[self.pos..][0..n];
     }
@@ -588,7 +588,37 @@ const Cursor = struct {
     }
 };
 
+/// A local consumer only needs the published input. Validate the entire
+/// state without allocating or copying subscription tuples into its writer.
+pub const PublishedInput = struct {
+    config_digest: Digest,
+    fingerprint: Digest,
+};
+
+pub fn publishedInput(raw: []const u8) Error!?PublishedInput {
+    var reasons: [max_reasons]Reason = undefined;
+    const state = (try decodeStateView(raw, &reasons)).fields;
+    if (state.generation == 0 or state.published_generation != state.generation or
+        state.published_version == 0 or state.rebuild_queued or
+        (state.freshness != .current and state.freshness != .unverified)) return null;
+    return .{ .config_digest = state.config_digest, .fingerprint = state.input_fingerprint };
+}
+
 pub fn decodeStateAlloc(alloc: Allocator, raw: []const u8) Error!State {
+    var reasons: [max_reasons]Reason = undefined;
+    const view = try decodeStateView(raw, &reasons);
+    var result = try view.fields.clone(alloc);
+    errdefer result.deinit(alloc);
+    const tuples = try alloc.alloc(ctx.SubscriptionTuple, view.tuples.len / 64);
+    for (tuples, 0..) |*t, i| {
+        const bytes = view.tuples[i * 64 ..][0..64];
+        t.* = .{ .spec = bytes[0..32].*, .tuple = bytes[32..64].* };
+    }
+    result.tuples = tuples;
+    return result;
+}
+
+fn decodeStateView(raw: []const u8, reasons: *[max_reasons]Reason) Error!struct { fields: State, tuples: []const u8 } {
     var c = Cursor{ .raw = raw };
     if (try c.u8_() != state_format) return error.InvalidDependencyState;
     var view = State{};
@@ -602,14 +632,10 @@ pub fn decodeStateAlloc(alloc: Allocator, raw: []const u8) Error!State {
     view.frontier = try c.bytes();
     view.failure = try c.bytes();
     const tuple_count = try c.u32_();
-    if (tuple_count > (raw.len / 64) + 1) return error.InvalidDependencyState;
-    const tuples = try alloc.alloc(ctx.SubscriptionTuple, tuple_count);
-    defer alloc.free(tuples);
-    for (tuples) |*t| t.* = .{ .spec = (try c.take(32))[0..32].*, .tuple = (try c.take(32))[0..32].* };
-    view.tuples = tuples;
+    if (tuple_count > (raw.len - c.pos) / 64) return error.InvalidDependencyState;
+    const tuples = try c.take(@as(usize, tuple_count) * 64);
     const reason_count = try c.u32_();
     if (reason_count > max_reasons) return error.InvalidDependencyState;
-    var reasons: [max_reasons]Reason = undefined;
     for (reasons[0..reason_count]) |*r| {
         const source = try c.bytes();
         const change = std.enums.fromInt(ctx.ChangeKind, try c.u8_()) orelse return error.InvalidDependencyState;
@@ -619,7 +645,7 @@ pub fn decodeStateAlloc(alloc: Allocator, raw: []const u8) Error!State {
     view.dropped_reasons = try c.u32_();
     view.validated_at_ms = try c.u64_();
     if (c.pos != raw.len) return error.InvalidDependencyState;
-    return view.clone(alloc);
+    return .{ .fields = view, .tuples = tuples };
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,6 +2055,18 @@ test "state record round trips" {
     try testing.expect(state.hasTuple(testTuple(2)));
     try testing.expect(!state.hasTuple(testTuple(3)));
     try testing.expectError(error.InvalidDependencyState, decodeStateAlloc(alloc, raw[0 .. raw.len - 1]));
+    try testing.expect(try publishedInput(raw) == null);
+    for (0..raw.len) |n| try testing.expectError(error.InvalidDependencyState, publishedInput(raw[0..n]));
+    const Decode = struct {
+        fn run(a: Allocator, bytes: []const u8) !void {
+            var decoded = try decodeStateAlloc(a, bytes);
+            defer decoded.deinit(a);
+            const encoded = try encodeStateAlloc(a, decoded);
+            defer a.free(encoded);
+            try testing.expectEqualSlices(u8, bytes, encoded);
+        }
+    };
+    try testing.checkAllAllocationFailures(alloc, Decode.run, .{raw});
 }
 
 test "register, invalidate, and fence publication on dependency generation" {

@@ -788,13 +788,16 @@ pub const LocalCoverage = struct {
         scope: ?[]const u8,
         multiple_sources: bool,
     };
+    const BindingPlan = @import("enrichment/context_sources.zig").BindingPlan;
     pub const Projection = struct {
+        context_plan: ?*const BindingPlan = null,
         targets: []const Target = &.{},
         text_indexes: [][]u8 = &.{},
         feeds_graph: bool = false,
         needs_inventory: bool = false,
     };
     const Route = struct {
+        context_plan: ?*const BindingPlan = null,
         ordinal: ?u32 = null,
         vector_indexes: std.ArrayList([]const u8) = .empty,
         feeds_graph: bool = false,
@@ -831,7 +834,7 @@ pub const LocalCoverage = struct {
             // A standalone asset can run without any projection. Its local
             // writer checks the producer recipe in the storage transaction.
             // Chunks require a live plan entry even for vector-only cleanup.
-            if (request.kind == .asset) return .{};
+            if (request.kind == .asset and request.context_sources_json.len == 0) return .{};
             return error.EnrichmentSourceChanged;
         };
         // Check the actual recipe on every publication. Usually there is
@@ -845,7 +848,13 @@ pub const LocalCoverage = struct {
             const node = requirements.providerFor(request) catch return error.EnrichmentSourceChanged;
             break :resolved node.template orelse return error.ArtifactCatalogDrift;
         };
-        return .{ .targets = route.targets.items, .text_indexes = plan.generated_templates[ordinal].consumer_indexes, .feeds_graph = route.feeds_graph, .needs_inventory = route.needs_inventory };
+        return .{
+            .targets = route.targets.items,
+            .text_indexes = plan.generated_templates[ordinal].consumer_indexes,
+            .feeds_graph = route.feeds_graph,
+            .needs_inventory = route.needs_inventory,
+            .context_plan = if (route.ordinal == ordinal) route.context_plan else null,
+        };
     }
 
     pub fn init(manager: *const Manager, plan: *Plan, templates: []const @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !@This() {
@@ -889,11 +898,21 @@ pub const LocalCoverage = struct {
             // A vector-only chunker can still withdraw stored rows. Keep a
             // definition even when there is no text or graph receipt.
             const name = @import("enrichment/enrichment_types.zig").requestArtifactName(templates[ordinal]);
-            if (result.by_producer.getPtr(name)) |route| {
-                route.ordinal = ordinal;
-            } else if (node.generated_kind == .chunk_text or templates[ordinal].consumer_indexes.len != 0) {
-                try result.by_producer.putNoClobber(plan.arena.allocator(), name, .{ .ordinal = ordinal });
-            }
+            const declaration = templates[ordinal].context_sources_json;
+            // An unindexed contextual asset still publishes dependency
+            // state and must match its full pinned declaration.
+            const route = result.by_producer.getPtr(name) orelse blk: {
+                if (node.generated_kind != .chunk_text and templates[ordinal].consumer_indexes.len == 0 and declaration.len == 0) continue;
+                const added = try result.by_producer.getOrPut(plan.arena.allocator(), name);
+                added.value_ptr.* = .{};
+                break :blk added.value_ptr;
+            };
+            route.ordinal = ordinal;
+            route.context_plan = if (declaration.len == 0) null else BindingPlan.compile(&plan.arena, manager.alloc, declaration) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // Malformed legacy declarations must fail only their own requests.
+                else => null,
+            };
         }
         // A transcript reads the chunk inventory directly. Vector labels
         // reach the same inventory through their selected embedding.

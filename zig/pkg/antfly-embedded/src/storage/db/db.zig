@@ -183686,6 +183686,9 @@ test "db context sources consume generated artifacts downstream and reject artif
     );
     defer alloc.free(declaration);
     try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = generator, .context_sources_json = declaration });
+    // A scoped replay may start with an already published contextual
+    // artifact. Its consumer must be able to verify the same local receipt.
+    try db.addEnrichment(.{ .name = "mirrored", .kind = .asset, .source_artifact_name = "summary", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
     var config: enrichment_runtime_mod.Config = .{ .asset_producer = producer.interface() };
     try db.initOptionalEnrichmentRuntime(&config);
     _ = try db.advanceContextShadowBackfill(64);
@@ -183701,7 +183704,30 @@ test "db context sources consume generated artifacts downstream and reject artif
         const out = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "summary")).?;
         defer alloc.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, "asset:alpha") != null);
+        const mirrored = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "mirrored")) orelse return error.MissingDependent;
+        defer alloc.free(mirrored);
+        try std.testing.expectEqualStrings(out, mirrored);
         try std.testing.expectEqual(context_dependency_store.Freshness.current, try contextSourcesTestFreshness(&db, alloc, "doc:a"));
+
+        // Older writers hashed the full rendered prompt. Replay the
+        // producer with the same inputs and verify a provider-free upgrade.
+        const local = @import("artifact_local_publication.zig");
+        const asset = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
+        defer alloc.free(asset);
+        const receipt_key = try local.key(alloc, asset);
+        defer alloc.free(receipt_key);
+        const bound = try db.core.store.get(alloc, receipt_key);
+        defer alloc.free(bound);
+        const legacy = local.encode(bound[0..32].*, out["asset:".len..], out);
+        try std.testing.expect(!std.mem.eql(u8, &legacy, bound));
+        try db.core.store.put(receipt_key, &legacy);
+        const before = producer.successful_requests.load(.acquire);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"org\":\"o1\",\"body\":\"hello\",\"note\":1}" }}, .sync_level = .write });
+        try contextSourcesTestCatchUp(&db);
+        const migrated = try db.core.store.get(alloc, receipt_key);
+        defer alloc.free(migrated);
+        try std.testing.expectEqualSlices(u8, bound, migrated);
+        try std.testing.expectEqual(before, producer.successful_requests.load(.acquire));
     }
     // Regenerating the upstream artifact invalidates and rebuilds downstream.
     try db.batch(.{ .writes = &.{.{ .key = "p:1", .value = "{\"org\":\"o1\",\"title\":\"t1\",\"label_source\":\"beta\"}" }}, .sync_level = .write });
@@ -183710,6 +183736,9 @@ test "db context sources consume generated artifacts downstream and reject artif
         const out = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "summary")).?;
         defer alloc.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, "asset:beta") != null);
+        const mirrored = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "mirrored")) orelse return error.MissingDependent;
+        defer alloc.free(mirrored);
+        try std.testing.expectEqualStrings(out, mirrored);
         try std.testing.expectEqual(context_dependency_store.Freshness.current, try contextSourcesTestFreshness(&db, alloc, "doc:a"));
     }
     // Lineage records the consumed artifact revision.

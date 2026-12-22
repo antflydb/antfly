@@ -7295,6 +7295,7 @@ const AssetProducerBatchItem = struct {
     producer_context: ?@import("../artifact_producer_context.zig").Token = null,
     /// Captured context dependencies published atomically with the output.
     context_publish: ?*ContextPublish = null,
+    prior_receipt: ?*const PriorReceipt = null,
     /// Late-result fence: this producer's output row as observed when the
     /// item was planned. A concurrent writer of that output (an accepted
     /// artifact seed) makes the produced result stale.
@@ -7396,6 +7397,7 @@ fn freeAssetProducerBatchItem(alloc: Allocator, item: AssetProducerBatchItem) vo
     var context = item.producer_context;
     if (context) |*value| value.deinit();
     if (item.context_publish) |publish| publish.destroy(alloc);
+    if (item.prior_receipt) |receipt| alloc.destroy(receipt);
     if (item.config_json.len > 0) alloc.free(item.config_json);
     alloc.free(item.raw_doc);
     alloc.free(@constCast(item.source_text));
@@ -8269,7 +8271,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
                 try requirePrivateUpstream(alloc, &read, upstream_key.?, version, parent_digest, output_digest);
             } else if (!asset_input.?.external()) {
                 const proof = try declaredSourceProof(runtime, &read, request.doc_key, raw.?, parent_digest, &asset_input.?);
-                try asset_input.?.require(alloc, &read, upstream_key.?, proof.digest, output_digest);
+                try asset_input.?.requireUpstream(alloc, &read, request.doc_key, upstream_key.?, proof, output_digest);
                 upstream_proof = proof;
             }
         }
@@ -20090,6 +20092,27 @@ fn extractLocalReceiptTemplate(alloc: Allocator, config: Config, raw: []const u8
     return try alloc.dupe(u8, rendered);
 }
 
+const GroupedAssetText = struct {
+    text: struct {
+        bytes: []const u8,
+
+        pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+            // A plain []const u8 also accepts an array of integers.
+            if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+            return .{ .bytes = try std.json.innerParse([]const u8, a, source, options) };
+        }
+    },
+};
+
+// The first consumer of a group root receives just the decoded text. Its
+// own consumer must reconstruct the same input when checking its receipt.
+fn groupedAssetText(a: Allocator, raw: []const u8) !std.json.Parsed(GroupedAssetText) {
+    return std.json.parseFromSlice(GroupedAssetText, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.GroupedSourceCorrupt,
+    };
+}
+
 fn processAsset(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -20273,7 +20296,7 @@ fn processAsset(
                 try requirePrivateUpstream(runtime.alloc, &read, upstream_key, version, sourceRecordDigest(raw), digest);
             } else if (!external_upstream) {
                 const proof = try declaredSourceProof(runtime, &read, request.doc_key, raw, sourceRecordDigest(raw), &upstream);
-                try upstream.require(runtime.alloc, &read, upstream_key, proof.digest, digest);
+                try upstream.requireUpstream(runtime.alloc, &read, request.doc_key, upstream_key, proof, digest);
                 upstream_proof = proof;
             }
         }
@@ -20319,12 +20342,9 @@ fn processAsset(
     }
 
     if (consumes_upstream and request.group_artifact_name.len > 0 and std.mem.eql(u8, request.upstream_artifact_name, request.group_artifact_name)) {
-        const wrapper = try std.json.parseFromSlice(std.json.Value, runtime.alloc, source_text, .{});
+        const wrapper = try groupedAssetText(runtime.alloc, source_text);
         defer wrapper.deinit();
-        if (wrapper.value != .object) return error.GroupedSourceCorrupt;
-        const text = wrapper.value.object.get("text") orelse return error.GroupedSourceCorrupt;
-        if (text != .string) return error.GroupedSourceCorrupt;
-        const selected = try runtime.alloc.dupe(u8, text.string);
+        const selected = try runtime.alloc.dupe(u8, wrapper.value.text.bytes);
         runtime.alloc.free(@constCast(source_text));
         source_text = selected;
     }
@@ -20421,10 +20441,18 @@ fn processAsset(
         // intents, which need the host's context replication; without it,
         // refuse explicitly rather than publish unfenced output.
         if (context != null and runtime.index_manager.context_committer == null) return error.ContextSourcesUnsupportedInOrderedPublication;
-        context_publish = (captureContextSources(runtime, request, artifact_name, raw, window, scope) catch |err| {
+        context_publish = (captureContextSources(runtime, request, artifact_name, raw, publication.projection.context_plan, window, scope) catch |err| {
             std.log.warn("context source capture deferred artifact={s} doc_key_bytes={d}: {s}", .{ artifact_name, request.doc_key.len, @errorName(err) });
             return err;
         }) orelse return;
+        if (context == null) {
+            const publish = context_publish.?;
+            const base = if (publication.projection.feeds_graph) raw else source_text;
+            publish.local_parent = contextReceiptParent(contextSourceDigest(sourceRecordDigest(base), request.context_sources_json, publish.binding_digest), .{
+                .config_digest = publish.capture.config_digest,
+                .fingerprint = publish.resolution.rendered.fingerprint,
+            });
+        }
         const block = try enrichment_context_sources.producerBlockAlloc(runtime.alloc, &context_publish.?.resolution.rendered);
         defer runtime.alloc.free(block);
         const combined = try std.mem.join(runtime.alloc, "\n", &.{ source_text, block });
@@ -20464,7 +20492,16 @@ fn processAsset(
         }
     };
 
+    var prior_receipt: ?*PriorReceipt = null;
+    defer if (prior_receipt) |receipt| runtime.alloc.destroy(receipt);
     if (prior_input) |value| {
+        if (context == null) {
+            const base = if (publication.projection.feeds_graph) raw else source_text;
+            const parent: []const u8 = if (context_publish) |publish| &publish.local_parent else base;
+            const receipt = try runtime.alloc.create(PriorReceipt);
+            receipt.* = .{ .epoch = value.epoch, .parent = value.epoch.bind(sourceRecordDigest(parent)) };
+            prior_receipt = receipt;
+        }
         const marker = try std.fmt.allocPrint(runtime.alloc, "[prior_context {x}]\n{s}", .{ &value.fingerprint, value.text });
         defer runtime.alloc.free(marker);
         const combined = try std.mem.join(runtime.alloc, "\n", &.{ source_text, marker });
@@ -20498,24 +20535,36 @@ fn processAsset(
         const existing = try storeGetOptionalAllocWithRetry(runtime, key);
         if (existing) |value| {
             defer runtime.alloc.free(value);
-            // Same reasoning as the `.copy` branch above: key the reuse
-            // receipt on the declared source (`source_text`), which
-            // `shouldSkipAssetProducer` just proved unchanged, not the
-            // whole primary document (`raw`) -- otherwise an edit to an
-            // unrelated field silently defeats the skip this check exists
-            // to provide (`storePutBatchGuarded`'s separate fencing digest,
-            // a few lines below in the write path, still keys on `raw` to
-            // guard against a genuinely concurrent primary change) --
-            // unless a graph index extracts relations from this artifact,
-            // in which case the receipt must track the exact primary
-            // revision (see `artifactFeedsGraph`'s doc comment).
-            const reuse_parent = if (publication.projection.feeds_graph) raw else source_text;
-            if (try reusableLocalAsset(runtime, request.doc_key, artifact_name, reuse_parent, value) and try reusablePrivateAsset(runtime, artifact_name, key, source_text, raw, producer_cfg.config_json, value)) {
-                if (context_publish) |publish| {
-                    // Equivalent inputs: the retained output becomes current
-                    // through the captured frontier without a producer call or
-                    // a new lineage version.
-                    storePutBatchGuardedWithRetry(runtime, &.{}, &.{}, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .dependency = .{ .artifact = artifact_name, .publish = publish, .new_version = false } }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+            const base = if (publication.projection.feeds_graph) raw else source_text;
+            const reuse_parent = localPromptParent(base, context_publish, prior_receipt);
+            const current = try reusableLocalAsset(runtime, request.doc_key, artifact_name, reuse_parent, value);
+            // Older contextual receipts hashed the complete prompt. Only
+            // the producer can verify it, after resolving the same context
+            // and checking its skip state. Rebind without a provider call.
+            const upgrade = !current and (context_publish != null or prior_receipt != null) and try reusableLocalAsset(runtime, request.doc_key, artifact_name, base, value);
+            if ((current or upgrade) and try reusablePrivateAsset(runtime, artifact_name, key, source_text, raw, producer_cfg.config_json, value)) {
+                if (context_publish != null or upgrade) {
+                    const local = @import("../artifact_local_publication.zig");
+                    const receipt_key = if (upgrade) try local.key(runtime.alloc, key) else null;
+                    defer if (receipt_key) |k| runtime.alloc.free(k);
+                    const recipe = local.requestRecipe(request);
+                    const receipt = if (upgrade) local.encode(recipe, reuse_parent, value) else undefined;
+                    const writes: []const KVPair = if (receipt_key) |k| &.{.{ .key = k, .value = &receipt }} else &.{};
+                    storePutBatchGuardedWithRetry(runtime, writes, &.{}, .{
+                        .catalog_generation = publication.generation(),
+                        .doc_key = request.doc_key,
+                        .digest = sourceRecordDigest(raw),
+                        .artifact_key = key,
+                        .artifact_fence = .{ .digest = sourceRecordDigest(value) },
+                        .upstream_name = request.upstream_artifact_name,
+                        .upstream_digest = upstream_digest,
+                        .upstream_proof = upstream_proof,
+                        .producer_name = artifact_name,
+                        .producer_recipe = recipe,
+                        .retained = &.{ .state = .{ .key = state_key, .value = state_value }, .parent = sourceRecordDigest(if (upgrade) base else reuse_parent) },
+                        .prior_receipt = prior_receipt,
+                        .dependency = if (context_publish) |publish| .{ .artifact = artifact_name, .publish = publish, .new_version = false } else null,
+                    }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
                 }
                 try appendInlineFullTextDocumentToWindow(runtime, window, key, value, text_indexes);
                 try materializeGraphAssetForRuntime(runtime, request, value, raw, window, scope);
@@ -20557,7 +20606,7 @@ fn processAsset(
         .raw_doc = if (context == null) raw else @constCast(""),
         .source_text = source_text,
         .source_parts_json = source_parts_json,
-        .catalog_generation = if (context == null and consumes_upstream) publication.generation() else null,
+        .catalog_generation = if (context == null and (consumes_upstream or context_publish != null)) publication.generation() else null,
         .upstream_digest = upstream_digest,
         .upstream_proof = upstream_proof,
         .artifact_key = key,
@@ -20565,12 +20614,14 @@ fn processAsset(
         .state_value = state_value,
         .producer_context = context,
         .context_publish = context_publish,
+        .prior_receipt = prior_receipt,
         .retained_output = retained_output,
         // The local path publishes directly; ordered publication fences itself.
         .artifact_fence = if (context == null) try artifactOutputFence(runtime, key) else null,
     }, scope);
     retained_output = null;
     context_publish = null;
+    prior_receipt = null;
     context_owned = false;
     config_json_owned = false;
     raw_owned = context != null;
@@ -20581,9 +20632,37 @@ fn processAsset(
     state_value_owned = false;
 }
 
+const PriorEpoch = @import("group_prior_input.zig").Epoch;
+const PriorReceipt = struct { epoch: PriorEpoch, parent: [32]u8 };
+
+fn localPromptParent(base: []const u8, context: ?*const ContextPublish, prior: ?*const PriorReceipt) []const u8 {
+    if (prior) |receipt| return &receipt.parent;
+    if (context) |publish| return &publish.local_parent;
+    return base;
+}
+
+// A context block includes the complete rendered JSON. Downstream readers
+// only need the declared source and the fingerprint already committed with
+// the output. A new dependent can point at different context even when
+// the selected prompt field is unchanged. Bind its inputs before apply.
+fn contextSourceDigest(source: [32]u8, declaration: []const u8, bindings: [32]u8) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly:local-context-source:v1:\x00");
+    hash.update(&source);
+    hash.update(&bindings);
+    hash.update(declaration);
+    return hash.finalResult();
+}
+
+fn contextReceiptParent(source: [32]u8, input: context_dependency_store.PublishedInput) [96]u8 {
+    return source ++ input.config_digest ++ input.fingerprint;
+}
+
 /// Captured, resolved context for one asset request. Owned by the deferred
 /// batch item until its output publishes (or the item is dropped).
 const ContextPublish = struct {
+    binding_digest: [32]u8,
+    local_parent: [96]u8 = undefined,
     resolution: context_resolution.Resolution,
     capture: context_dependency_store.Capture,
     tuples: []enrichment_context_sources.SubscriptionTuple,
@@ -20615,24 +20694,35 @@ fn contextExecutionIdentity(fingerprint: *const enrichment_context_sources.Diges
     return out;
 }
 
+// A pinned route owns the parsed declaration on the normal path. An
+// ordered, legacy or ad hoc request can supply its own declaration.
+fn contextPlan(arena: *std.heap.ArenaAllocator, scratch: Allocator, pinned: ?*const enrichment_context_sources.BindingPlan, declaration: []const u8) !*const enrichment_context_sources.BindingPlan {
+    if (pinned) |plan| {
+        if (std.mem.eql(u8, plan.declaration, declaration)) return plan;
+    }
+    return enrichment_context_sources.BindingPlan.compile(arena, scratch, declaration) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidEnrichmentConfig,
+    };
+}
+
 fn captureContextSources(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
     artifact_name: []const u8,
     raw: []const u8,
+    pinned: ?*const enrichment_context_sources.BindingPlan,
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
 ) !?*ContextPublish {
     const alloc = runtime.alloc;
-    var config = enrichment_context_sources.parseStoredJson(alloc, request.context_sources_json) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.InvalidEnrichmentConfig,
-    };
-    defer config.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const plan = try contextPlan(&arena, alloc, pinned, request.context_sources_json);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    const config_digest = config.digest();
-    var bindings = enrichment_context_sources.bindForKeyAlloc(alloc, &config, request.doc_key, parsed.value) catch |err| switch (err) {
+    const config_digest = plan.config_digest;
+    var bindings = plan.bind(alloc, request.doc_key, parsed.value) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.ContextBudgetExceeded, error.InvalidContextBinding => {
             recordContextFailure(runtime, request, artifact_name, null, &.{}, config_digest, @errorName(err)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
@@ -20679,7 +20769,7 @@ fn captureContextSources(
         const publish = try alloc.create(ContextPublish);
         errdefer alloc.destroy(publish);
         const final_tuples = try alloc.dupe(enrichment_context_sources.SubscriptionTuple, resolution.tuples);
-        publish.* = .{ .resolution = resolution, .capture = capture, .tuples = final_tuples };
+        publish.* = .{ .resolution = resolution, .capture = capture, .tuples = final_tuples, .binding_digest = bindings.digest() };
         resolution_owned = false;
         return publish;
     }
@@ -21094,6 +21184,7 @@ const PreparedAssetBatch = struct {
 fn assetProducerRetainedBytes(item: AssetProducerBatchItem) usize {
     var bytes = assetProducerBatchItemBytes(item);
     if (item.producer_context) |value| bytes = addUsizeSaturating(bytes, value.arena.queryCapacity());
+    if (item.prior_receipt != null) bytes = addUsizeSaturating(bytes, @sizeOf(PriorReceipt));
     for ([_][]const u8{ item.raw_doc, item.artifact_key, item.state_key, item.state_value }) |part|
         bytes = addUsizeSaturating(bytes, part.len);
     return bytes;
@@ -22881,25 +22972,11 @@ fn applyAssetProducerBatchOutput(
     const receipt_key = try local.key(runtime.alloc, item.artifact_key);
     defer runtime.alloc.free(receipt_key);
     const producer_recipe = local.requestRecipe(item.request);
-    // This receipt's "parent" proves the output was produced from exactly
-    // this input, for `reusableLocalAsset`'s skip-the-provider check
-    // (`requireLocalAssetSource` reads it back). That input is the
-    // producer's own declared source (`item.source_text`, already what
-    // `shouldSkipAssetProducer`'s state-value check keys its skip decision
-    // on), not the whole primary document (`item.raw_doc`, which also
-    // carries fields the producer never saw, e.g. doc_key's own metadata
-    // consumed by nothing it depends on) -- the matching privacy witness a
-    // few lines above already makes exactly this choice for its own
-    // non-private-consumer case. Keying this receipt on `item.raw_doc`
-    // instead invalidated it on every unrelated field edit, silently
-    // defeating the skip (the duplicate work `shouldSkipAssetProducer`
-    // already proved is unnecessary) on every such edit -- unless a graph
-    // index extracts relations from this artifact, in which case the
-    // receipt must track the exact primary revision instead (see
-    // `IndexManager.artifactFeedsGraph`'s doc comment).
-    // Media output's private state hashes chunk receipts. Downstream
-    // text and asset readers can verify the primary, not the private pass.
-    const receipt_parent = if (publication.projection.feeds_graph or item.producer_type == .media_output) item.raw_doc else item.source_text;
+    // Graph outputs bind the primary revision. A media consumer can
+    // also verify the primary, while the producer owns its chunk pass.
+    // Contextual outputs additionally bind the committed dependencies.
+    const base = if (publication.projection.feeds_graph or item.producer_type == .media_output) item.raw_doc else item.source_text;
+    const receipt_parent = localPromptParent(base, item.context_publish, item.prior_receipt);
     const receipt = local.encode(producer_recipe, receipt_parent, validated);
     try writes.append(runtime.alloc, .{ .key = receipt_key, .value = &receipt });
     // If this local write is refused (e.g. ordered authority arrived while
@@ -22907,7 +22984,7 @@ fn applyAssetProducerBatchOutput(
     // producing them again.
     const recorded = try submittedOutputKey(item);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .catalog_generation = publication.generation(), .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .upstream_proof = item.upstream_proof, .inventory = item.inventory, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .catalog_generation = publication.generation(), .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .upstream_proof = item.upstream_proof, .prior_receipt = item.prior_receipt, .inventory = item.inventory, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
 
     try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
@@ -49209,7 +49286,10 @@ fn artifactOutputFence(runtime: *EnrichmentRuntime, key: []const u8) !ArtifactOu
     return .{ .digest = if (current) |bytes| sourceRecordDigest(bytes) else null };
 }
 
+const RetainedAsset = struct { state: KVPair, parent: [32]u8 };
 const LocalSourceFence = struct {
+    retained: ?*const RetainedAsset = null,
+    prior_receipt: ?*const PriorReceipt = null,
     catalog_generation: ?u64 = null,
     inventory: ?*const ChunkInventoryFence = null,
     doc_key: []const u8,
@@ -49237,19 +49317,34 @@ const LocalAssetInput = struct {
     const View = index_manager_mod.IndexManager.WritePlanSnapshotView;
     pin: ?View = null,
     entry: ConfigType,
+    context_plan: ?*const enrichment_context_sources.BindingPlan = null,
     generation: u64,
     feeds_graph: bool,
+    parent: Parent,
+
+    const Parent = enum { primary, asset, group, other };
+
+    fn parentKind(catalog: anytype, entry: *const ConfigType) Parent {
+        if (entry.source_artifact_name.len == 0) return .primary;
+        const parent = catalog.getEnrichment(.asset, entry.source_artifact_name) orelse return .other;
+        return if (parent.group_source_json.len != 0) .group else .asset;
+    }
 
     fn capture(runtime: *EnrichmentRuntime, a: Allocator, name: []const u8) !@This() {
         const manager = runtime.index_manager;
         if (manager.cachedWritePlanSnapshot()) |view| {
             const plan = view.plan();
-            if (plan.seed_catalog.getEnrichment(.asset, name)) |entry| return .{
-                .pin = view,
-                .entry = entry.*,
-                .generation = view.generation(),
-                .feeds_graph = if (plan.local_coverage.by_producer.getPtr(name)) |route| route.feeds_graph else false,
-            };
+            if (plan.seed_catalog.getEnrichment(.asset, name)) |entry| {
+                const route = plan.local_coverage.by_producer.getPtr(name);
+                return .{
+                    .pin = view,
+                    .entry = entry.*,
+                    .generation = view.generation(),
+                    .parent = parentKind(&plan.seed_catalog, entry),
+                    .feeds_graph = if (route) |r| r.feeds_graph else false,
+                    .context_plan = if (route) |r| r.context_plan else null,
+                };
+            }
             var unused = view;
             unused.release();
         }
@@ -49259,6 +49354,7 @@ const LocalAssetInput = struct {
         return .{
             .entry = try ConfigType.clone(a, entry.*),
             .generation = manager.writePlanGeneration(),
+            .parent = parentKind(manager, entry),
             .feeds_graph = manager.artifactFeedsGraph(name),
         };
     }
@@ -49269,6 +49365,21 @@ const LocalAssetInput = struct {
 
     fn external(self: *const @This()) bool {
         return @import("../catalog/enrichment_catalog.zig").externallyMaintained(self.entry);
+    }
+
+    fn requireUpstream(self: *const @This(), a: Allocator, txn: anytype, doc: []const u8, key: []const u8, proof: DeclaredSource, output_digest: [32]u8) !void {
+        var parent = if (self.entry.context_sources_json.len == 0) proof.digest else blk: {
+            const state_key = try context_dependency_store.stateKeyAlloc(a, doc, self.entry.name);
+            defer a.free(state_key);
+            const state = txn.get(state_key) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+            const input = try context_dependency_store.publishedInput(state) orelse return error.EnrichmentSourceChanged;
+            break :blk sourceRecordDigest(&contextReceiptParent(proof.digest, input));
+        };
+        if (proof.prior_horizon != 0) {
+            const epoch = try PriorEpoch.read(a, txn, doc, proof.prior_horizon);
+            parent = sourceRecordDigest(&epoch.bind(parent));
+        }
+        try self.require(a, txn, key, parent, output_digest);
     }
 
     fn require(self: *const @This(), a: Allocator, txn: anytype, key: []const u8, parent_digest: [32]u8, output_digest: [32]u8) !void {
@@ -49306,17 +49417,41 @@ fn requireLocalAssetSource(runtime: *EnrichmentRuntime, txn: anytype, doc_key: [
 const DeclaredSource = struct {
     digest: [32]u8,
     parent_asset_digest: ?[32]u8 = null,
+    prior_horizon: u16 = 0,
 };
 
 fn declaredSourceProof(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []const u8, raw: []const u8, primary_digest: [32]u8, input: *const LocalAssetInput) !DeclaredSource {
+    var proof = try declaredSourceBase(runtime, txn, doc_key, raw, primary_digest, input);
+    if (input.entry.context_sources_json.len != 0) {
+        var arena = std.heap.ArenaAllocator.init(runtime.alloc);
+        defer arena.deinit();
+        const plan = try contextPlan(&arena, runtime.alloc, input.context_plan, input.entry.context_sources_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, runtime.alloc, raw, .{});
+        defer parsed.deinit();
+        const bindings = plan.bindingDigestAlloc(runtime.alloc, doc_key, parsed.value) catch |err| switch (err) {
+            error.ContextBudgetExceeded, error.InvalidContextBinding => return error.EnrichmentSourceChanged,
+            else => return err,
+        };
+        proof.digest = contextSourceDigest(proof.digest, input.entry.context_sources_json, bindings);
+    }
+    if (input.entry.prior_context_json.len != 0) {
+        const config = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, runtime.alloc, input.entry.prior_context_json, .{});
+        defer config.deinit();
+        try config.value.validate();
+        proof.prior_horizon = config.value.horizon_segments;
+    }
+    return proof;
+}
+
+fn declaredSourceBase(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []const u8, raw: []const u8, primary_digest: [32]u8, input: *const LocalAssetInput) !DeclaredSource {
     if (input.feeds_graph) return .{ .digest = primary_digest };
     const entry = &input.entry;
-    if (entry.source_artifact_name.len != 0 and try enrichment_config_validation.assetSourceChainEndsHere(runtime.alloc, entry.producer_json))
+    if (input.parent == .other and try enrichment_config_validation.assetSourceChainEndsHere(runtime.alloc, entry.producer_json))
         return .{ .digest = primary_digest };
     var proof = DeclaredSource{ .digest = primary_digest };
     // Group roots narrow the primary to "_group_unit". A chained asset
     // narrows the stored output of its immediate upstream instead.
-    const source_input = if (entry.source_artifact_name.len == 0) raw else blk: {
+    const source_input = if (input.parent == .primary) raw else blk: {
         const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, doc_key, "asset", entry.source_artifact_name);
         defer runtime.alloc.free(upstream_key);
         const bytes = txn.get(upstream_key) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
@@ -49331,12 +49466,15 @@ fn declaredSourceProof(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []con
         .source_template = entry.source_template,
     };
     const narrow = entry.source_field.len != 0 or entry.source_template.len != 0;
-    const base = if (narrow)
+    const selected = if (narrow)
         (try extractEnrichmentSource(runtime, extractAssetSourceValue, runtime.alloc, source_input, synthetic)) orelse return error.EnrichmentSourceChanged
     else
         source_input;
-    defer if (narrow) runtime.alloc.free(base);
-    proof.digest = if (narrow) sourceRecordDigest(base) else proof.parent_asset_digest orelse primary_digest;
+    defer if (narrow) runtime.alloc.free(selected);
+    const wrapper = if (input.parent == .group) try groupedAssetText(runtime.alloc, selected) else null;
+    defer if (wrapper) |parsed| parsed.deinit();
+    const base = if (wrapper) |parsed| parsed.value.text.bytes else selected;
+    proof.digest = if (narrow or wrapper != null) sourceRecordDigest(base) else proof.parent_asset_digest orelse primary_digest;
     if (entry.neighbor_context_json.len == 0) return proof;
     var producer = try asset_producer_mod.parseProducerConfig(runtime.alloc, entry.producer_json);
     defer producer.deinit(runtime.alloc);
@@ -49363,6 +49501,19 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
         const current = txn.get(guard.artifact_key) catch |err| if (err == error.NotFound) null else return err;
         const digest: ?[32]u8 = if (current) |bytes| sourceRecordDigest(bytes) else null;
         if (!std.meta.eql(digest, fence.digest)) return error.EnrichmentSourceChanged;
+        if (guard.retained) |retained| {
+            // A legacy graph receipt alone binds just the primary. Its
+            // skip state must still match the exact resolved prompt.
+            const state = txn.get(retained.state.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+            if (!std.mem.eql(u8, state, retained.state.value)) return error.EnrichmentSourceChanged;
+            var input = try LocalAssetInput.capture(runtime, runtime.alloc, guard.producer_name);
+            defer input.deinit(runtime.alloc);
+            try input.require(runtime.alloc, txn, guard.artifact_key, retained.parent, digest orelse return error.EnrichmentSourceChanged);
+        }
+    }
+    if (guard.prior_receipt) |receipt| {
+        const current = try PriorEpoch.read(runtime.alloc, txn, guard.doc_key, receipt.epoch.horizon);
+        if (!std.mem.eql(u8, &receipt.epoch.digest, &current.digest)) return error.EnrichmentSourceChanged;
     }
     if (guard.catalog_generation != null or guard.producer_recipe != null) {
         // Catalog replacement holds this lock across its durable commit
@@ -49410,7 +49561,7 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
             const parent = txn.get(parent_key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
             if (!std.mem.eql(u8, &parent_digest, &sourceRecordDigest(parent))) return error.EnrichmentSourceChanged;
         }
-        try input.require(runtime.alloc, txn, upstream_key, proof.digest, expected);
+        try input.requireUpstream(runtime.alloc, txn, guard.doc_key, upstream_key, proof, expected);
     }
 }
 
@@ -62591,6 +62742,157 @@ test "generic scalar chunks reject stale upstream and fence seed replacements" {
     try std.testing.expectError(error.EnrichmentSourceChanged, storePutBatchGuarded(&runtime, &.{}, &.{}, .{ .doc_key = "doc", .digest = accepted.source_record_digest, .upstream_name = "units", .upstream_digest = accepted.upstream_digest }));
     // Cache reuse must validate the receipt again, not reuse the old proof.
     try std.testing.expectError(error.EnrichmentSourceChanged, getOrCreateRequestChunksWithProbe(&runtime, request, &cache, null, null));
+}
+
+test "generic scalar chunks reject stale upstream context at cache lookup and commit" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    var config = try enrichment_context_sources.parsePublicJson(a,
+        \\{"organization":{"document":{"key_from":"/org"},"fields":["voice"]}}
+    , "");
+    defer config.deinit();
+    const declaration = try config.canonicalJsonAlloc(a);
+    defer a.free(declaration);
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    const runtime = db.enrichment_runtime.?;
+    const local = @import("../artifact_local_publication.zig");
+    const entry = runtime.index_manager.getEnrichment(.asset, "summary").?;
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const asset = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "summary");
+    defer a.free(asset);
+    const receipt_key = try local.key(a, asset);
+    defer a.free(receipt_key);
+    const state_key = try context_dependency_store.stateKeyAlloc(a, "doc", "summary");
+    defer a.free(state_key);
+    const state = context_dependency_store.State{ .published_generation = 1, .published_version = 1, .freshness = .current, .input_fingerprint = @splat(17), .config_digest = config.digest() };
+    const raw = "{\"body\":\"hello\",\"org\":\"org:1\"}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    var producer = try enrichment_context_sources.bindForKeyAlloc(a, &config, "doc", parsed.value);
+    defer producer.deinit();
+    const bindings = producer.digest();
+    const parent = contextReceiptParent(contextSourceDigest(sourceRecordDigest("hello"), entry.context_sources_json, bindings), .{ .config_digest = state.config_digest, .fingerprint = state.input_fingerprint });
+    const receipt = local.encode(local.recipe(entry), &parent, "summary text");
+    try db.core.store.put(primary, raw);
+    try db.core.store.put(asset, "summary text");
+    try db.core.store.put(receipt_key, &receipt);
+    const request: enrichment_types.GeneratedEnrichmentRequest = .{ .kind = .chunk_text, .index_name = "chunks", .artifact_name = "chunks", .doc_key = "doc", .upstream_artifact_name = "summary", .source_field = "text", .chunk_size = 512 };
+    var cache = std.ArrayListUnmanaged(WorkerChunkCacheEntry).empty;
+    defer freeWorkerChunkCache(runtime.alloc, &cache);
+    try std.testing.expectError(error.ArtifactPublicationPending, getOrCreateRequestChunksWithProbe(runtime, request, &cache, null, null));
+    const encoded = try context_dependency_store.encodeStateAlloc(a, state);
+    defer a.free(encoded);
+    try db.core.store.put(state_key, encoded);
+    const prepared = try getOrCreateRequestChunksWithProbe(runtime, request, &cache, null, null);
+    try std.testing.expectEqual(@as(usize, 1), prepared.chunks.len);
+    const guard = LocalSourceFence{ .doc_key = "doc", .digest = prepared.source_record_digest, .upstream_name = "summary", .upstream_digest = prepared.upstream_digest, .upstream_proof = prepared.upstream_proof };
+    // The row itself can rebind context while the prompt field and the
+    // last published dependency state are unchanged.
+    try db.core.store.put(primary, "{\"body\":\"hello\",\"org\":\"org:2\"}");
+    try std.testing.expectError(error.EnrichmentSourceChanged, getOrCreateRequestChunksWithProbe(runtime, request, &cache, null, null));
+    try db.core.store.put(primary, raw);
+    for (0..6) |i| {
+        var changed = state;
+        switch (i) {
+            0 => changed.generation += 1,
+            1 => changed.input_fingerprint[0] ^= 1,
+            2 => changed.config_digest[0] ^= 1,
+            3 => changed.freshness = .failed,
+            4 => changed.rebuild_queued = true,
+            else => changed.freshness = .unverified,
+        }
+        const bytes = try context_dependency_store.encodeStateAlloc(a, changed);
+        defer a.free(bytes);
+        try db.core.store.put(state_key, bytes);
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        if (changed.freshness == .unverified) {
+            // Snapshot context is a published, usable result.
+            try validateLocalSourceFence(runtime, &read, guard);
+            _ = try getOrCreateRequestChunksWithProbe(runtime, request, &cache, null, null);
+        } else {
+            try std.testing.expectError(error.EnrichmentSourceChanged, validateLocalSourceFence(runtime, &read, guard));
+            try std.testing.expectError(error.EnrichmentSourceChanged, getOrCreateRequestChunksWithProbe(runtime, request, &cache, null, null));
+        }
+    }
+}
+
+test "grouped source upstream receipt narrows to text through a chain of assets" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.GroupedSourceCorrupt, groupedAssetText(a, "{\"text\":[65]}"));
+    const groups = @import("../group_sources.zig");
+    const identity = @import("../group_source_identity.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    const config = groups.Config{ .group_by = "thread", .order_by = "ordinal", .segment_by = "turn", .field = "text" };
+    try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = config });
+    try db.addEnrichment(.{ .name = "message", .kind = .asset, .source_artifact_name = "turns", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addEnrichment(.{ .name = "mirror", .kind = .asset, .source_artifact_name = "message", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .source_artifact_name = "message", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"mock\"}}", .prior_context = .{ .artifact = "turns", .render = "{{text}}" } });
+    try db.addEnrichment(.{ .name = "summary_mirror", .kind = .asset, .source_artifact_name = "summary", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    const runtime = db.enrichment_runtime.?;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    const anchor = try identity.anchor(a, 1, groups.definitionDigest("turns", config), @splat(2));
+    defer a.free(anchor);
+    const unit = try std.fmt.allocPrint(a, "{s}/p/segment/0/u/unit", .{anchor});
+    defer a.free(unit);
+    const primary = try internal_keys.documentKeyAlloc(a, unit);
+    defer a.free(primary);
+    try db.core.store.put(primary, "{\"_group_identity\":\"thread\",\"_segment_identity\":\"turn\",\"_ordinal_start\":7,\"_group_unit\":{\"text\":\"one\\ntwo\",\"ordinal\":7}}");
+    var pin = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    var batch = PreparedAssetBatch{};
+    defer batch.deinit(runtime.alloc);
+    var prepared = PreparedDocumentSourceCache.init(runtime);
+    defer prepared.deinit();
+    var window = GeneratedReplayWindow{ .alloc = runtime.alloc };
+    defer window.deinit();
+    var scope = FailureScope{};
+    for ([_][]const u8{ "turns", "message", "mirror", "summary", "summary_mirror" }) |name| {
+        var request = for (pin.plan().generated_templates) |candidate| {
+            if (std.mem.eql(u8, requestArtifactName(candidate), name)) break candidate;
+        } else return error.MissingAssetTemplate;
+        request.doc_key = unit;
+        request.sequence = db.core.nextDerivedSequence();
+        scope.enterRequest(request);
+        try processAsset(runtime, request, &batch, &prepared, &window, &scope);
+        if (std.mem.eql(u8, name, "summary")) {
+            try std.testing.expectEqual(@as(usize, 1), batch.items.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, batch.items.items[0].source_text, "[prior_context ") != null);
+            try applyAssetProducerBatchOutput(runtime, &batch.items.items[0], "summary text", &window, &scope);
+        }
+    }
+    const key = try internal_keys.artifactNamedPrefixAlloc(a, unit, "asset", "mirror");
+    defer a.free(key);
+    const output = try db.core.store.get(a, key);
+    defer a.free(output);
+    try std.testing.expectEqualStrings("one\ntwo", output);
+    const mirrored = try internal_keys.artifactNamedPrefixAlloc(a, unit, "asset", "summary_mirror");
+    defer a.free(mirrored);
+    const text = try db.core.store.get(a, mirrored);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("summary text", text);
+
+    // Correcting an earlier turn leaves this unit's row and published
+    // bytes unchanged. Neither a late provider nor its reader may advance.
+    const epoch = try identity.unitHorizonEpochKey(a, unit, 8);
+    defer a.free(epoch);
+    try db.core.store.put(epoch, "{\"revision\":2}");
+    batch.items.items[0].artifact_fence = try artifactOutputFence(runtime, batch.items.items[0].artifact_key);
+    try std.testing.expectError(error.EnrichmentSourceChanged, applyAssetProducerBatchOutput(runtime, &batch.items.items[0], "late", &window, null));
+    var reader = for (pin.plan().generated_templates) |candidate| {
+        if (std.mem.eql(u8, requestArtifactName(candidate), "summary_mirror")) break candidate;
+    } else return error.MissingAssetTemplate;
+    reader.doc_key = unit;
+    reader.sequence = db.core.nextDerivedSequence();
+    scope.enterRequest(reader);
+    try std.testing.expectError(error.EnrichmentSourceChanged, processAsset(runtime, reader, &batch, &prepared, &window, &scope));
 }
 
 // Regression for the grouped-source enrichment-catch-up stall: a group
