@@ -33,6 +33,9 @@ pub const ChunkReceipt = struct {
         children_pending: bool = false,
         chunk_unit_fingerprint_version: std.json.Value = .null,
         chunk_producers: []const ChunkReceipt = &.{},
+        navigation_digest: std.json.Value = .null,
+        navigation_block_count: std.json.Value = .null,
+        navigation_block_size: std.json.Value = .null,
 
         pub fn current(self: @This(), fingerprint: ?[]const u8) bool {
             if (fingerprint) |expected| if (!std.mem.eql(u8, self.fingerprint orelse return false, expected)) return false;

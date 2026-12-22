@@ -93,7 +93,43 @@ pub const PendingDocumentGroup = struct {
 
     // Null means at least one ordinary source mutation needs the full plan.
     // Scoped wakes union producer paths when multiple consumers share a row.
-    producers: ?std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = null,
+    producers: ?std.StringHashMapUnmanaged(Consumers) = null,
+
+    // A journal record belongs to one admission or one receipt owner.
+    // Only an unbounded reader merging records needs a separate list.
+    const Consumers = union(enum) {
+        empty,
+        one: []const u8,
+        many: std.ArrayListUnmanaged([]const u8),
+
+        fn slice(self: *const @This()) []const []const u8 {
+            return switch (self.*) {
+                .empty => &.{},
+                .one => |*index| index[0..1],
+                .many => |list| list.items,
+            };
+        }
+
+        fn add(self: *@This(), alloc: Allocator, owner: []const u8) !void {
+            for (self.slice()) |index| if (std.mem.eql(u8, index, owner)) return;
+            const owned = try alloc.dupe(u8, owner);
+            errdefer alloc.free(owned);
+            switch (self.*) {
+                .empty => self.* = .{ .one = owned },
+                .one => |previous| {
+                    var list = std.ArrayListUnmanaged([]const u8).empty;
+                    try list.appendSlice(alloc, &.{ previous, owned });
+                    self.* = .{ .many = list };
+                },
+                .many => |*list| try list.append(alloc, owned),
+            }
+        }
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            for (self.slice()) |index| alloc.free(index);
+            if (self.* == .many) self.many.deinit(alloc);
+        }
+    };
 
     pub fn includesProducer(self: *const PendingDocumentGroup, name: []const u8) bool {
         const names = self.producers orelse return true;
@@ -102,32 +138,26 @@ pub const PendingDocumentGroup = struct {
 
     pub fn receiptConsumers(self: *const PendingDocumentGroup, name: []const u8) ?[]const []const u8 {
         const producers = self.producers orelse return null;
-        const consumers = producers.get(name) orelse return null;
-        return if (consumers.items.len == 0) null else consumers.items;
+        const consumers = producers.getPtr(name) orelse return null;
+        const values = consumers.slice();
+        return if (values.len == 0) null else values;
     }
 
     fn addProducer(self: *@This(), alloc: Allocator, producer: change_journal_mod.ReplayProducer) !void {
         const names = if (self.producers) |*owned| owned else return;
-        const consumers = names.getPtr(producer.name) orelse blk: {
-            const owned = try alloc.dupe(u8, producer.name);
-            errdefer alloc.free(owned);
-            try names.put(alloc, owned, .empty);
-            break :blk names.getPtr(owned).?;
-        };
-        // An admission-only entry needs no consumer allocation. Coalescing
-        // with a receipt for this output must retain its publication guard.
-        const owner = producer.index orelse return;
-        for (consumers.items) |index| if (std.mem.eql(u8, index, owner)) return;
-        const index = try alloc.dupe(u8, owner);
-        errdefer alloc.free(index);
-        try consumers.append(alloc, index);
+        const entry = try names.getOrPut(alloc, producer.name);
+        if (!entry.found_existing) {
+            errdefer _ = names.remove(producer.name);
+            entry.key_ptr.* = try alloc.dupe(u8, producer.name);
+            entry.value_ptr.* = .empty;
+        }
+        if (producer.index) |owner| try entry.value_ptr.add(alloc, owner);
     }
 
     fn clearProducers(self: *PendingDocumentGroup, alloc: Allocator) void {
         if (self.producers) |*names| {
             var it = names.iterator();
             while (it.next()) |entry| {
-                for (entry.value_ptr.items) |index| alloc.free(index);
                 entry.value_ptr.deinit(alloc);
                 alloc.free(entry.key_ptr.*);
             }

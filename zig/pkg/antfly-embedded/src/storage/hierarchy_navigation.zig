@@ -90,16 +90,27 @@ pub fn indexMetadataMatches(
     summary_raw: []const u8,
     expected_generation: u64,
 ) !bool {
-    if (expected_generation == 0) return false;
-    var state = std.json.parseFromSlice(std.json.Value, alloc, state_raw, .{}) catch return false;
+    const Header = struct {
+        navigation_digest: std.json.Value = .null,
+        navigation_block_count: std.json.Value = .null,
+        navigation_block_size: std.json.Value = .null,
+    };
+    const state = std.json.parseFromSlice(Header, alloc, state_raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
     defer state.deinit();
-    if (state.value != .object) return false;
-    const state_digest = state.value.object.get("navigation_digest") orelse return false;
-    const state_blocks = state.value.object.get("navigation_block_count") orelse return false;
-    const state_block_size = state.value.object.get("navigation_block_size") orelse return false;
-    if (state_digest != .string or state_blocks != .integer or state_block_size != .integer or state_block_size.integer != block_size) return false;
-    const blocks = std.math.cast(u32, state_blocks.integer) orelse return false;
-    return summaryMatches(alloc, summary_raw, expected_generation, state_digest.string, blocks, null);
+    return try matchingBlockCount(alloc, state.value, summary_raw, expected_generation) != null;
+}
+
+/// A caller that already decoded the header can check the summary and
+/// locate the first obsolete block without parsing the child inventory.
+pub fn matchingBlockCount(alloc: std.mem.Allocator, header: anytype, summary: []const u8, generation: u64) !?u32 {
+    if (generation == 0 or header.navigation_digest != .string or header.navigation_block_count != .integer or
+        header.navigation_block_size != .integer or header.navigation_block_size.integer != block_size) return null;
+    const blocks = std.math.cast(u32, header.navigation_block_count.integer) orelse return null;
+    if (!try summaryMatches(alloc, summary, generation, header.navigation_digest.string, blocks, null)) return null;
+    return blocks;
 }
 
 /// Receipt recovery can also check the exact unit count from the manifest.

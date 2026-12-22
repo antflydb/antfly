@@ -1601,6 +1601,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             artifact_name: []const u8,
             source_fingerprint: []const u8,
             state: []const u8,
+            header: ChunkReceipt.Header,
             generation: u64,
             artifact_writes: anytype,
             artifact_delete_keys: anytype,
@@ -1610,7 +1611,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const existing_summary = try S.ownerField(db, "core").*.getStoreValue(alloc, summary_key);
             defer if (existing_summary) |value| alloc.free(value);
             if (existing_summary) |summary| {
-                if (try hierarchy_navigation.indexMetadataMatches(alloc, state, summary, generation)) return;
+                if (try hierarchy_navigation.matchingBlockCount(alloc, header, summary, generation) != null) return;
             }
 
             const unit_keys = try documentExtractionStateUnitKeysAlloc(alloc, state);
@@ -1644,8 +1645,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(digest);
             const unit_count = std.math.cast(u32, descriptors.len) orelse return error.InvalidDocumentExtractionState;
             const block_count = hierarchy_navigation.blockCount(unit_count);
-            const receipts = try ChunkReceipt.read(alloc, state);
-            defer receipts.deinit();
             const indexed_state = try documentExtractionStateValueForStagesAlloc(
                 alloc,
                 false,
@@ -1653,10 +1652,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 unit_keys,
                 descriptors,
                 chunk_keys,
-                receipts.value.chunk_producers,
+                header.chunk_producers,
                 digest,
                 block_count,
-                receipts.value.current(null),
+                header.current(null),
             );
             defer alloc.free(indexed_state);
             const summary = try hierarchy_navigation.summaryValueAlloc(alloc, generation, digest, unit_count, block_count);
@@ -6510,7 +6509,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     break;
                 }
             }
-            try appendDocumentExtractionNavigationBackfill(alloc, db, doc_key, artifact_name, fingerprint, state, generation, artifact_writes, artifact_delete_keys);
+            try appendDocumentExtractionNavigationBackfill(alloc, db, doc_key, artifact_name, fingerprint, state, saved.value, generation, artifact_writes, artifact_delete_keys);
             try appendPreparedArtifactCopy(alloc, artifact_writes, manifest_key, manifest);
             return true;
         }
@@ -7524,8 +7523,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const value = existing orelse continue;
                 const outcome = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
                 if (source_specific) {
-                    if (try readiness.localReceiptCurrent(scratch, &txn, marker_key, doc_key)) continue;
                     const revision_key = try readiness.localReceiptRevisionKeyAlloc(scratch, marker_key);
+                    var proof = readiness.LocalReceiptCheck{ .document = doc_key };
+                    if (try proof.current(scratch, &txn, revision_key)) continue;
                     txn.delete(revision_key) catch |err| if (err != error.NotFound) return err;
                 }
                 try txn.delete(marker_key);

@@ -15246,10 +15246,7 @@ test "shared PDF enrollment skips completed metadata and byte fingerprints befor
         };
         var group = enrichment_worker.PendingDocumentGroup{ .doc_key = "source", .sequence = 7, .producers = .empty };
         defer group.producers.?.deinit(alloc);
-        var owners: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer owners.deinit(alloc);
-        try owners.append(alloc, "text");
-        try group.producers.?.put(alloc, "reader", owners);
+        try group.producers.?.put(alloc, "reader", .{ .one = "text" });
         var scheduler = SharedPdfWindowScheduler.init(&runtime, &.{ request, request }, 7);
         defer scheduler.deinit();
         scheduler.receipt_group = &group;
@@ -22461,6 +22458,7 @@ fn skipRuntimeDocumentExtractionByFingerprint(
         artifact_name,
         fingerprint,
         state,
+        saved.value,
         generation,
     ) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -23047,12 +23045,15 @@ fn processDocumentExtractionAsset(
                 if (!(try documentExtractionManifestHasLastError(runtime.alloc, value)) and
                     !(try @import("document_extraction_completion.zig").inspect(runtime.alloc, value)).failed)
                 {
+                    const header = try ChunkReceipt.read(runtime.alloc, state);
+                    defer header.deinit();
                     const navigation = try ensureRuntimeDocumentExtractionNavigationIndex(
                         runtime,
                         request.doc_key,
                         artifact_name,
                         source_fingerprint,
                         state,
+                        header.value,
                         from_generation,
                     );
                     navigation.deinit(runtime.alloc);
@@ -42124,12 +42125,15 @@ fn scanRuntimeDocumentExtractionNavigationBlockKeysFromRead(
     doc_key: []const u8,
     artifact_name: []const u8,
 ) ![]const []const u8 {
-    const prefix = try internal_keys.documentUnitNavigationBlockPrefixAlloc(
-        alloc,
-        doc_key,
-        artifact_name,
-    );
-    defer alloc.free(prefix);
+    return scanNavigationBlockKeysFrom(alloc, txn, doc_key, artifact_name, 0);
+}
+
+fn scanNavigationBlockKeysFrom(alloc: Allocator, txn: anytype, doc_key: []const u8, artifact_name: []const u8, first: u32) ![]const []const u8 {
+    // Block numbers sort in big-endian order. A healthy reuse needs
+    // only one seek, regardless of the number of retained pages.
+    const lower = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, doc_key, artifact_name, first);
+    defer alloc.free(lower);
+    const prefix = lower[0 .. lower.len - @sizeOf(u32)];
     var cursor = try txn.openPhysicalCursorAdapter();
     defer cursor.close();
     var keys = std.ArrayListUnmanaged([]const u8).empty;
@@ -42137,7 +42141,8 @@ fn scanRuntimeDocumentExtractionNavigationBlockKeysFromRead(
         for (keys.items) |key| alloc.free(@constCast(key));
         keys.deinit(alloc);
     }
-    var row = try cursor.seekAtOrAfter(prefix);
+    cursor.setKeysOnly();
+    var row = try cursor.seekAtOrAfter(lower);
     while (row) |entry| : (row = try cursor.next()) {
         if (!std.mem.startsWith(u8, entry.key, prefix)) break;
         // The prefix ends immediately before the fixed-width block number.
@@ -42158,24 +42163,14 @@ fn cleanupRuntimeObsoleteNavigationBlocks(
     artifact_name: []const u8,
     keep_block_count: u32,
 ) !void {
-    const existing_keys = try scanRuntimeDocumentExtractionNavigationBlockKeys(
-        runtime,
-        doc_key,
-        artifact_name,
-    );
-    defer freeOwnedConstKeySlice(runtime.alloc, existing_keys);
-    var deletes = std.ArrayListUnmanaged([]const u8).empty;
-    defer {
-        for (deletes.items) |key| runtime.alloc.free(@constCast(key));
-        deletes.deinit(runtime.alloc);
-    }
-    for (existing_keys) |key| {
-        const block_index = try runtimeNavigationBlockIndex(key);
-        if (block_index >= keep_block_count) {
-            try appendUniqueDupeConstKey(runtime.alloc, &deletes, key);
-        }
-    }
-    if (deletes.items.len > 0) try storePutBatchWithRetry(runtime, &.{}, deletes.items);
+    var read = try runtime.store.beginRead();
+    var borrowed: @import("../artifact_chunk_cursor.zig").BorrowedRead = .{ .read = &read };
+    const deletes = blk: {
+        defer read.abort();
+        break :blk try scanNavigationBlockKeysFrom(runtime.alloc, &borrowed, doc_key, artifact_name, keep_block_count);
+    };
+    defer freeOwnedConstKeySlice(runtime.alloc, deletes);
+    if (deletes.len > 0) try storePutBatchWithRetry(runtime, &.{}, deletes);
 }
 
 fn runtimeNavigationBlockIndex(key: []const u8) !u32 {
@@ -42344,6 +42339,7 @@ fn ensureRuntimeDocumentExtractionNavigationIndex(
     artifact_name: []const u8,
     source_fingerprint: []const u8,
     state: []const u8,
+    header: ChunkReceipt.Header,
     generation: u64,
 ) !ExtractionNavigation {
     const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(runtime.alloc, doc_key, artifact_name);
@@ -42351,13 +42347,8 @@ fn ensureRuntimeDocumentExtractionNavigationIndex(
     const existing_summary = try storeGetOptionalAllocWithRetry(runtime, summary_key);
     defer if (existing_summary) |summary| runtime.alloc.free(summary);
     if (existing_summary) |summary| {
-        if (try hierarchy_navigation.indexMetadataMatches(runtime.alloc, state, summary, generation)) {
-            try cleanupRuntimeObsoleteNavigationBlocks(
-                runtime,
-                doc_key,
-                artifact_name,
-                try documentExtractionStateNavigationBlockCount(runtime.alloc, state),
-            );
+        if (try hierarchy_navigation.matchingBlockCount(runtime.alloc, header, summary, generation)) |blocks| {
+            try cleanupRuntimeObsoleteNavigationBlocks(runtime, doc_key, artifact_name, blocks);
             return .current;
         }
     }
@@ -42383,18 +42374,16 @@ fn ensureRuntimeDocumentExtractionNavigationIndex(
     defer runtime.alloc.free(digest);
     const unit_count = std.math.cast(u32, descriptors.len) orelse return error.InvalidDocumentExtractionState;
     const block_count = hierarchy_navigation.blockCount(unit_count);
-    const receipts = try ChunkReceipt.read(runtime.alloc, state);
-    defer receipts.deinit();
     const indexed_state = try documentExtractionStateValueAlloc(
         runtime.alloc,
         source_fingerprint,
         unit_keys,
         descriptors,
         chunk_keys,
-        receipts.value.chunk_producers,
+        header.chunk_producers,
         digest,
         block_count,
-        receipts.value.current(null),
+        header.current(null),
     );
     errdefer runtime.alloc.free(indexed_state);
 
