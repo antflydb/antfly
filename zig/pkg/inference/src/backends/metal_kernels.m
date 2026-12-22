@@ -30098,6 +30098,28 @@ void *antfly_metal_video_preparation_device(void) {
     }
 }
 
+// ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1 prints one line per completed command
+// buffer: when the host created it, when the kernel scheduled it, and the
+// device's start and end, in milliseconds on one clock. The gaps between one
+// buffer's end and the next one's start are the device's idle time; the label
+// and the created/scheduled times say what the host was doing meanwhile.
+static bool antfly_metal_trace_command_buffers(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_COMMAND_BUFFERS")) ? 1 : 0;
+    return enabled == 1;
+}
+
+static void antfly_metal_trace_command_buffer_timeline(id<MTLCommandBuffer> cb, const char *label, CFTimeInterval created) {
+    fprintf(stderr,
+        "metal_command_buffer: label=%s created_ms=%.3f scheduled_ms=%.3f gpu_start_ms=%.3f gpu_end_ms=%.3f done_ms=%.3f\n",
+        label != NULL ? label : "(unlabeled)",
+        created * 1e3,
+        cb.kernelStartTime * 1e3,
+        cb.GPUStartTime * 1e3,
+        cb.GPUEndTime * 1e3,
+        NSProcessInfo.processInfo.systemUptime * 1e3);
+}
+
 static id<MTLCommandBuffer> antfly_metal_new_command_buffer(id<MTLCommandQueue> queue, const char *label_cstr) {
     if (queue == nil) return nil;
     @autoreleasepool {
@@ -30120,7 +30142,10 @@ static id<MTLCommandBuffer> antfly_metal_new_command_buffer(id<MTLCommandQueue> 
         }
         if (command_buffer != nil) {
             const char *context = label_cstr;
+            const bool trace_timeline = antfly_metal_trace_command_buffers();
+            const CFTimeInterval created = trace_timeline ? NSProcessInfo.processInfo.systemUptime : 0;
             [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                if (trace_timeline) antfly_metal_trace_command_buffer_timeline(cb, context, created);
                 if (cb.status == MTLCommandBufferStatusCompleted) {
                     const uint64_t nanos = antfly_metal_command_buffer_gpu_elapsed_nanos(cb);
                     antfly_metal_telemetry_add(ANTFLY_METAL_COMMAND_COMPLETED, 1);
@@ -30156,7 +30181,10 @@ static id<MTLCommandBuffer> antfly_metal_new_fast_prepared_command_buffer(
         }
         if (command_buffer != nil) {
             const char *context = label_cstr;
+            const bool trace_timeline = antfly_metal_trace_command_buffers();
+            const CFTimeInterval created = trace_timeline ? NSProcessInfo.processInfo.systemUptime : 0;
             [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                if (trace_timeline) antfly_metal_trace_command_buffer_timeline(cb, context, created);
                 if (cb.status == MTLCommandBufferStatusCompleted) {
                     const uint64_t nanos = antfly_metal_command_buffer_gpu_elapsed_nanos(cb);
                     antfly_metal_telemetry_add(ANTFLY_METAL_COMMAND_COMPLETED, 1);
