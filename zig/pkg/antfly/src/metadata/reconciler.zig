@@ -1084,22 +1084,25 @@ pub const Reconciler = struct {
             var guard = current.topology_guard;
 
             var table_budget = per_table_limit;
-            const active_table = planning_index.activeTransitionCount(table.table_id);
-            if (active_table >= table_budget) continue;
-            table_budget -= active_table;
+            const active = planning_index.active_transitions_by_table.get(table.table_id) orelse AutomaticPlanningIndex.Active{};
+            if (active.total >= table_budget) continue;
+            table_budget -= active.total;
 
             const partitioned = placement.usesTenantSpans(table.table_id);
             const table_ranges = planning_index.rangesForTable(table.table_id);
-            var planned_shards = std.math.cast(u32, table_ranges.len) orelse {
+            const visible = std.math.cast(u32, table_ranges.len) orelse {
                 if (require_conclusive_scan) planning_conclusive = false;
                 continue;
             };
 
-            if ((self.config.automatic_split_backend == .raft or partitioned) and
-                planned_shards > min_shards_per_table and table_budget > 0 and remaining_cluster_budget > 0)
-            {
+            // Count each direction independently. A merge may roll back or
+            // commit after a split, so only published changes can create
+            // headroom for the opposite direction.
+            var merge_slots = visible -| min_shards_per_table -| active.pending_merges;
+            var split_slots = max_shards_per_table -| visible -| active.pending_splits;
+            if ((self.config.automatic_split_backend == .raft or partitioned) and merge_slots != 0) {
                 var i: usize = 0;
-                while (i + 1 < table_ranges.len and table_budget > 0 and remaining_cluster_budget > 0) : (i += 1) {
+                while (i + 1 < table_ranges.len and merge_slots != 0 and table_budget > 0 and remaining_cluster_budget > 0) : (i += 1) {
                     const left = table_ranges[i];
                     const right = table_ranges[i + 1];
                     if (!rangesAdjacent(left, right)) continue;
@@ -1190,16 +1193,16 @@ pub const Reconciler = struct {
                     };
                     try merge_intents.append(self.alloc, intent);
                     try planning_index.markBusy(left.group_id, right.group_id);
-                    planned_shards -= 1;
+                    merge_slots -= 1;
                     table_budget -= 1;
                     remaining_cluster_budget -= 1;
                 }
             }
 
-            if (planned_shards >= max_shards_per_table or table_budget == 0 or remaining_cluster_budget == 0) continue;
+            if (split_slots == 0 or table_budget == 0 or remaining_cluster_budget == 0) continue;
 
             for (table_ranges) |range| {
-                if (planned_shards >= max_shards_per_table or table_budget == 0 or remaining_cluster_budget == 0) break;
+                if (split_slots == 0 or table_budget == 0 or remaining_cluster_budget == 0) break;
                 if (planning_index.groupBusy(range.group_id)) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
@@ -1317,7 +1320,7 @@ pub const Reconciler = struct {
                 try planning_index.markBusy(range.group_id, destination_group_id);
                 try split_intents.append(self.alloc, intent);
                 split_key_consumed = true;
-                planned_shards += 1;
+                split_slots -= 1;
                 table_budget -= 1;
                 remaining_cluster_budget -= 1;
             }
@@ -2804,7 +2807,7 @@ const AutomaticPlanningIndex = struct {
     sorted_ranges: []const table_manager.RangeRecord,
     range_spans_by_table: std.AutoHashMapUnmanaged(u64, RangeSpan) = .empty,
     table_by_group: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-    active_transitions_by_table: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    active_transitions_by_table: std.AutoHashMapUnmanaged(u64, Active) = .empty,
     busy_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
     occupied_group_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
@@ -2852,16 +2855,10 @@ const AutomaticPlanningIndex = struct {
                 try self.occupied_group_ids.put(alloc, record.destination_group_id, {});
                 continue;
             }
-            try self.markExistingTransition(
-                record.source_group_id,
-                record.destination_group_id,
-            );
+            try self.markExistingTransition(record.source_group_id, record.destination_group_id, .split, record.phase);
         }
         for (current.merge_transitions) |record| {
-            try self.markExistingTransition(
-                record.donor_group_id,
-                record.receiver_group_id,
-            );
+            try self.markExistingTransition(record.donor_group_id, record.receiver_group_id, .merge, record.phase);
         }
         return self;
     }
@@ -2883,9 +2880,11 @@ const AutomaticPlanningIndex = struct {
         return self.sorted_ranges[span.start..][0..span.len];
     }
 
-    fn activeTransitionCount(self: *const AutomaticPlanningIndex, table_id: u64) u32 {
-        return self.active_transitions_by_table.get(table_id) orelse 0;
-    }
+    const Active = struct {
+        total: u32 = 0,
+        pending_splits: u32 = 0,
+        pending_merges: u32 = 0,
+    };
 
     fn groupBusy(self: *const AutomaticPlanningIndex, group_id: u64) bool {
         return self.busy_groups.contains(group_id);
@@ -2914,6 +2913,8 @@ const AutomaticPlanningIndex = struct {
         self: *AutomaticPlanningIndex,
         first_group_id: u64,
         second_group_id: u64,
+        kind: enum { split, merge },
+        phase: transition_state.TransitionPhase,
     ) !void {
         try self.markBusy(first_group_id, second_group_id);
         try self.occupied_group_ids.put(self.alloc, first_group_id, {});
@@ -2922,9 +2923,19 @@ const AutomaticPlanningIndex = struct {
             self.table_by_group.get(second_group_id) orelse
             return;
         const entry = try self.active_transitions_by_table.getOrPut(self.alloc, table_id);
-        if (!entry.found_existing) entry.value_ptr.* = 0;
-        entry.value_ptr.* = std.math.add(u32, entry.value_ptr.*, 1) catch
-            return error.TooManyActiveRangeTransitions;
+        const active = entry.value_ptr;
+        if (!entry.found_existing) active.* = .{};
+        active.total = std.math.add(u32, active.total, 1) catch return error.TooManyActiveRangeTransitions;
+        // Reserve only work not yet reflected in the visible range set.
+        if (phase == .finalized or phase == .rolled_back) return;
+        switch (kind) {
+            .split => if (!self.table_by_group.contains(second_group_id)) {
+                active.pending_splits += 1;
+            },
+            .merge => if (self.table_by_group.contains(first_group_id)) {
+                active.pending_merges += 1;
+            },
+        }
     }
 };
 
@@ -7242,6 +7253,99 @@ test "metadata reconciler requires fresh matching QuePaxa voters and explicit te
         defer plan.deinit(a);
         try std.testing.expectEqual(@as(usize, @intFromBool(case == .coalesce)), plan.merge_upserts.len);
     }
+}
+
+test "metadata reconciler reserves shard limits across concurrent tenant splits and demotions" {
+    const a = std.testing.allocator;
+    const now = platform_clock.Clock.real().nowRealtimeMs();
+    const starts = [_][]const u8{ "", "t/YQ/", "t/YQ0", "t/Yg/", "t/Yg0" };
+    var ranges: [starts.len]table_manager.RangeRecord = undefined;
+    var placements: [starts.len]raft_reconciler.PlacementIntent = undefined;
+    var reports: [starts.len]table_manager.GroupStatusReport = undefined;
+    for (starts, 0..) |key, i| {
+        const group = 401 + i;
+        ranges[i] = .{
+            .group_id = group,
+            .table_id = 40,
+            .start_key = key,
+            .end_key = if (i + 1 < starts.len) starts[i + 1] else null,
+            .doc_identity_shard_id = 401,
+            .doc_identity_range_id = 401,
+        };
+        placements[i] = .{
+            .record = .{ .group_id = group, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .persisted },
+            .store_id = 1,
+            .peer_node_ids = &.{1},
+        };
+        reports[i] = .{
+            .group_id = group,
+            .doc_count = 2,
+            .disk_bytes = 30,
+            .disk_bytes_known = true,
+            .updated_at_millis = now,
+            .local_leader = true,
+            .local_voter = true,
+            .voter_count = 1,
+            .voter_set_known = true,
+            .voter_set_fingerprint = table_manager.voterSetFingerprint(&.{1}, null),
+        };
+    }
+    var state = CurrentMetadataState{
+        .tables = &.{.{ .table_id = 40, .name = "docs" }},
+        .ranges = &ranges,
+        .placement_intents = &placements,
+        .stores = &.{.{ .store_id = 1, .node_id = 1, .role = "data", .health_class = "healthy", .live = true, .group_statuses = &reports }},
+    };
+    var planner = Reconciler.initWithConfig(a, .{
+        .max_shard_size_bytes = 100,
+        .min_shard_size_bytes = 10,
+        .min_shards_per_table = 4,
+        .max_shards_per_table = 5,
+        .auto_range_transition_per_table_limit = 4,
+        .auto_range_transition_cluster_limit = 4,
+        .tenant_isolation = .{
+            .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 1, .catalog_epoch = 1 }},
+            .placement = .{ .overrides = &.{
+                .{ .tenant_id = "a", .consensus_groups = .coalesce },
+                .{ .tenant_id = "b", .consensus_groups = .coalesce },
+                .{ .tenant_id = "c", .consensus_groups = .dedicated },
+            } },
+        },
+    });
+    defer planner.deinit();
+    var evidence = try StoreEvidenceIndex.init(a, state);
+    defer evidence.deinit();
+
+    // Both edges qualify for a merge. A merge can still roll back, so
+    // no split can use its capacity before the topology changes.
+    var first = try planner.computeAutomaticShardTransitions(state, &evidence, now, now);
+    defer first.deinit(a);
+    try std.testing.expectEqual(1, first.merges.len);
+    try std.testing.expectEqual(0, first.splits.len);
+
+    planner.config.max_shards_per_table = 6;
+    state.merge_transitions = &.{.{ .transition_id = 90, .donor_group_id = 402, .receiver_group_id = 401 }};
+    var moving = try planner.computeAutomaticShardTransitions(state, &evidence, now, now);
+    defer moving.deinit(a);
+    try std.testing.expectEqual(0, moving.merges.len);
+    try std.testing.expectEqual(1, moving.splits.len);
+
+    state.split_transitions = &.{.{ .transition_id = 91, .attempt_epoch = 1, .source_group_id = 403, .destination_group_id = 406 }};
+    var full = try planner.computeAutomaticShardTransitions(state, &evidence, now, now);
+    defer full.deinit(a);
+    try std.testing.expectEqual(0, full.splits.len);
+
+    // Finalizing work still holds the groups. Avoid counting a
+    // published range addition or removal twice.
+    state.merge_transitions = &.{.{ .transition_id = 90, .donor_group_id = 406, .receiver_group_id = 401, .phase = .finalizing }};
+    state.split_transitions = &.{};
+    var published = try planner.computeAutomaticShardTransitions(state, &evidence, now, now);
+    defer published.deinit(a);
+    try std.testing.expectEqual(1, published.merges.len);
+    state.split_transitions = &.{.{ .transition_id = 91, .attempt_epoch = 1, .source_group_id = 402, .destination_group_id = 403, .phase = .finalizing }};
+    var cleanup = try planner.computeAutomaticShardTransitions(state, &evidence, now, now);
+    defer cleanup.deinit(a);
+    try std.testing.expectEqual(1, cleanup.splits.len);
 }
 
 test "metadata reconciler automatic split planning cleans up every allocation failure" {
