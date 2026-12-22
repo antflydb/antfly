@@ -63,7 +63,6 @@ const Reader = struct {
     offset: u64 = 0,
     buffer: []u8,
     diagnostic: *set.Diagnostic,
-    recheck_tail: bool = false,
     used: usize = 0,
     filled: usize = 0,
     remaining: ?u64 = null,
@@ -156,40 +155,6 @@ const Reader = struct {
         return out;
     }
 
-    fn seek(self: *Reader, offset: u64) void {
-        self.offset = offset;
-        self.used = 0;
-        self.filled = 0;
-    }
-
-    /// The header was all zeros. Check that the rest is unwritten too.
-    fn unwrittenRemainder(self: *Reader) !bool {
-        var chunk: [512]u8 = undefined;
-        while (self.offset < self.size) {
-            const len: usize = @intCast(@min(chunk.len, self.size - self.offset));
-            try self.read(chunk[0..len]);
-            if (!std.mem.allEqual(u8, chunk[0..len], 0)) return false;
-        }
-        return true;
-    }
-
-    /// Checks the `len` payload bytes at the position against their trailing
-    /// checksum, then returns to the start of the payload.
-    fn payloadIntact(self: *Reader, len: u64) !bool {
-        const start = self.offset;
-        defer self.seek(start);
-        var crc = Crc32.init();
-        var chunk: [4096]u8 = undefined;
-        var left = len;
-        while (left != 0) {
-            const part: usize = @intCast(@min(chunk.len, left));
-            try self.read(chunk[0..part]);
-            crc.update(chunk[0..part]);
-            left -= part;
-        }
-        return try self.int(u32) == crc.final();
-    }
-
     // A record can be rejected before replay reaches the checksum. Finish
     // the outer CRC only on that error path to distinguish damaged bytes
     // from a well-formed edit that disagrees with its predecessor.
@@ -205,12 +170,9 @@ const Reader = struct {
         if (checksum != self.outer.final()) self.diagnostic.check = "frame_payload_checksum";
     }
 
-    /// Returns false only for an incomplete final frame of the active segment:
-    /// one cut short, one whose bytes were never written (the file grew but
-    /// the blocks did not land), or one of complete length whose payload fails
-    /// its checksum with nothing after it. Any other damage is corruption.
-    /// Healthy frames stream once. Only a rejected final payload can request
-    /// another pass with checksum verification before any catalog mutation.
+    /// Only a short append to an active segment is recoverable. A complete
+    /// final edit may have been synced and its WAL retired. Reject corruption
+    /// even at EOF and discard the private replay catalog on any error.
     fn frame(self: *Reader, catalog: *Catalog, checkpoint: bool, sealed: bool) !bool {
         self.diagnostic.offset = self.offset;
         self.diagnostic.check = "frame_length";
@@ -221,10 +183,7 @@ const Reader = struct {
         var header: [24]u8 = undefined;
         try self.read(&header);
         self.diagnostic.check = "frame_header_checksum";
-        if (Crc32.hash(header[0..20]) != std.mem.readInt(u32, header[20..24], .little)) {
-            if (!sealed and std.mem.allEqual(u8, &header, 0) and try self.unwrittenRemainder()) return false;
-            return error.InvalidManifest;
-        }
+        if (Crc32.hash(header[0..20]) != std.mem.readInt(u32, header[20..24], .little)) return error.InvalidManifest;
         self.diagnostic.check = "frame_sequence_or_kind";
         if (std.mem.readInt(u64, header[8..16], .little) != catalog.next_sequence or
             std.mem.readInt(u32, header[16..20], .little) != @intFromBool(checkpoint)) return error.InvalidManifest;
@@ -235,17 +194,11 @@ const Reader = struct {
             if (sealed) return error.InvalidManifest;
             return false;
         }
-        const final_append = !sealed and len + 4 == self.size - self.offset;
-        if (self.recheck_tail and final_append) {
-            self.diagnostic.check = "frame_payload_checksum";
-            if (!try self.payloadIntact(len)) return false;
-        }
         self.diagnostic.check = "frame_removed_runs";
         self.remaining = len;
         self.outer = Crc32.init();
         self.readFramePayload(catalog, checkpoint) catch |err| {
             if (err == error.InvalidManifest or err == error.UnsupportedVersion) {
-                if (final_append and !self.recheck_tail) return error.RecheckManifestTail;
                 if (self.remaining != null) self.diagnoseRejectedFrame();
             }
             return err;
@@ -323,16 +276,6 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
 }
 
 pub fn loadWithDiagnostic(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize, diagnostic: *set.Diagnostic) !Catalog {
-    return loadAttempt(allocator, storage, root, descriptor, limit, diagnostic, false) catch |err| {
-        if (err != error.RecheckManifestTail) return err;
-        // The failed attempt already released its private catalog and buffer.
-        // Rebuild the valid prefix once, checking the final append before it
-        // can remove any records. A valid CRC still requires a valid edit.
-        return loadAttempt(allocator, storage, root, descriptor, limit, diagnostic, true);
-    };
-}
-
-fn loadAttempt(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize, diagnostic: *set.Diagnostic, recheck_tail: bool) !Catalog {
     diagnostic.* = .{ .checkpoint = descriptor.checkpoint, .file = .checkpoint, .id = descriptor.checkpoint, .check = "read_checkpoint" };
     var catalog: Catalog = .{ .next_sequence = descriptor.sequence, .recovery = .{ .descriptor = descriptor } };
     errdefer catalog.deinit(allocator);
@@ -365,7 +308,7 @@ fn loadAttempt(allocator: Allocator, storage: storage_io.Storage, root: []const 
         defer allocator.free(path);
         const segment_size = try storage.fileSize(path);
         if (segment_size > limit -| catalog.bytes_read) return error.FileTooBig;
-        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer, .diagnostic = diagnostic, .recheck_tail = recheck_tail };
+        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer, .diagnostic = diagnostic };
         diagnostic.check = "journal_header";
         var header: [set.header_len]u8 = undefined;
         try reader.read(&header);
@@ -499,9 +442,6 @@ test "lsm publication snapshot distinguishes missing inputs from damaged complet
     for ([_][]const u8{ "frame_removed_runs", "frame_payload_checksum" }) |expected| {
         try set.createSegment(allocator, storage, root, 1, 1);
         try storage.appendFileAbsolute(allocator, segment, edit, true);
-        // A damaged frame with nothing after it is a torn final append.
-        // Bytes after it prove the frame was once complete.
-        if (std.mem.eql(u8, expected, "frame_payload_checksum")) try storage.appendFileAbsolute(allocator, segment, "x", true);
         var diagnostic: set.Diagnostic = .{};
         try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 4096, &diagnostic));
         try std.testing.expectEqualStrings(expected, diagnostic.check);
@@ -622,20 +562,29 @@ test "streaming replay ignores only a torn final frame and never applies part of
     checked_vtable.read_file_range_into = Tail.range;
     const checked: storage_io.Storage = .{ .ptr = storage.ptr, .vtable = &checked_vtable };
 
-    // A complete-length final frame whose payload did not land intact.
+    // Short header, partial payload and partial checksum all stop before
+    // the edit, including when the full removal list is already on disk.
+    for ([_]usize{ 1, 23, 24, second.len / 2, second.len - 1 }) |len| {
+        try Tail.write(allocator, storage, segment, committed, &.{second[0..len]});
+        try Tail.expectCommitted(allocator, storage, descriptor, committed.len, len);
+    }
+    try std.testing.checkAllAllocationFailures(allocator, Tail.expectCommitted, .{ checked, descriptor, committed.len, second.len - 1 });
+
+    // A complete frame is authoritative even when it ends at EOF.
     const damaged = try allocator.dupe(u8, second);
     defer allocator.free(damaged);
     for ([_]usize{ 24, damaged.len / 2, damaged.len - 1 }) |offset| {
         damaged[offset] ^= 0x40;
         try Tail.write(allocator, storage, segment, committed, &.{damaged});
-        try Tail.expectCommitted(allocator, storage, descriptor, committed.len, damaged.len);
-        try std.testing.checkAllAllocationFailures(allocator, Tail.expectCommitted, .{ checked, descriptor, committed.len, damaged.len });
+        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+        try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
+        try std.testing.expectEqual(@as(u64, committed.len), diagnostic.offset);
         damaged[offset] ^= 0x40;
     }
-    // The file grew, but no data blocks were written.
     const zeros: [96]u8 = @splat(0);
     try Tail.write(allocator, storage, segment, committed, &.{&zeros});
-    try Tail.expectCommitted(allocator, storage, descriptor, committed.len, zeros.len);
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_header_checksum", diagnostic.check);
 
     // Committed bytes after a damaged frame make it corruption, not a tail.
     damaged[damaged.len / 2] ^= 0x40;
@@ -645,7 +594,7 @@ test "streaming replay ignores only a torn final frame and never applies part of
     try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
     try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
     try std.testing.expectEqual(@as(u64, committed.len), diagnostic.offset);
-    // A header that is neither valid nor unwritten is never skipped.
+    // Invalid headers cannot establish the size of an incomplete append.
     var garbage = zeros;
     garbage[3] = 1;
     try Tail.write(allocator, storage, segment, committed, &.{&garbage});
