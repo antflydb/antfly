@@ -62931,6 +62931,49 @@ test "Qwen3-VL Metal projector linear slots survive request teardown" {
     }
 }
 
+test "Metal source-bound BF16 matrices keep one provider linear slot across requests" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const factory = @import("../backends/compute_factory.zig");
+    var store = testMetalWeightStoreInit(a);
+    defer factory.closeMetalWeights(a, &store);
+    const width = 32;
+    const rows = 2;
+    // BF16 0.25 in every element: each output is 32 * 0.25 * 0.25.
+    // One element past the allocation's start: a mapped tensor is only
+    // guaranteed the alignment of its element.
+    const backing = try a.alloc(u16, width * width + 1);
+    defer a.free(backing);
+    const payload = backing[1..];
+    @memset(payload, 0x3E80);
+    const identity = source_identity.next();
+    for (0..2) |_| {
+        var cb = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+        defer cb.deinitWithCleanup(.{ .outside_execution = true });
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const weight = try MetalCompute.bindSourceBf16Matrix(&cb, std.mem.sliceAsBytes(payload), width, width, identity);
+        defer cb.free(weight);
+        const input_data: [rows * width]f32 = @splat(0.25);
+        const input = try auditDeviceTensor(compute, &cb, &input_data, &.{ rows, width });
+        defer cb.free(input);
+        const projected = try cb.linearNoBias(input, weight, rows, width, width);
+        defer cb.free(projected);
+        const values = try cb.toFloat32(projected, a);
+        defer a.free(values);
+        try std.testing.expectEqual(@as(usize, rows * width), values.len);
+        for (values) |value| try std.testing.expectApproxEqAbs(@as(f32, 2.0), value, 0.001);
+        try std.testing.expectEqual(@as(usize, 1), compute.provider_impl.projector_linear_slots.count());
+        try std.testing.expectEqual(@as(usize, 0), compute.dynamic_linear_slots.count());
+        for (payload) |bits| try std.testing.expectEqual(@as(u16, 0x3E80), bits);
+    }
+    try std.testing.expectError(error.InvalidTensorShape, blk: {
+        var cb = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+        defer cb.deinitWithCleanup(.{ .outside_execution = true });
+        break :blk MetalCompute.bindSourceBf16Matrix(&cb, std.mem.sliceAsBytes(payload[0 .. width * width - 1]), width, width, identity);
+    });
+}
+
 test "Metal model weight linear slots survive request teardown on the shared provider" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;

@@ -1561,7 +1561,26 @@ the pipeline lane uses) and debug timing remain.
   separate head transforms, which match llama.cpp, and it measured no
   faster. The cause is not found.
   Image TTFT fell from 1.92 s to 1.52 s (llama.cpp 0.76 s). Of that, the
-  27-layer vision tower takes about 1.0 s warm.
+  27-layer vision tower took about 1.0 s warm. It now takes 0.43 s and a
+  270-token image prompt reaches its first token in 682 ms against 777 for
+  `llama-server` (291 prompt tokens on both, warm servers, M4 Max, the same
+  ids as before on E2B and A4B image, audio and text prompts). Four changes,
+  each with its switch and its measured cost when turned off alone:
+  the model-owned GGUF projector binds the tower's BF16 matrices in place
+  under one source identity each, so the provider keeps their prepared
+  linear slots between requests instead of copying 1.2 GB and preparing 190
+  slots per image (`ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS=0`,
+  841 ms); the 1152- and 4304-wide projections take the 32x64 tensor-op
+  tile (`ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES=1`, 929 ms); the
+  head-dimension-72 attention runs as `attention.sdpa_f32_tensor`, 16 query
+  rows by 96 keys on three SIMD groups with `matmul2d` products over rows
+  read in place, 3.7 ms a layer against 7.6
+  (`ANTFLY_METAL_DISABLE_SDPA_TENSOR=1`, 789 ms); and the patch embedding,
+  a convolution whose stride is its kernel, is one dense product over patch
+  rows (`ANTFLY_GEMMA4_PATCH_EMBED_CONV=1`, 694 ms, and 231 against 227 ms
+  on E2B). With all four off the prompt takes 1,188 ms. The request is now
+  GPU-bound: 679 ms busy and 27 ms idle of a 707 ms span, of which prefill
+  is 300 ms.
 - E2B requests with media take the prepared whole-model runtime, as E4B's
   and A4B's do. Decode after an image or audio clip is 138 tok/s against
   140 for text (it had been 111 to 128), with the same ids. E2B audio
@@ -1576,7 +1595,6 @@ Measured gaps that remain (M4 Max and GB10, warm):
 | Qwen3 0.6B Q4_K_M, CUDA decode | 205 tok/s | 350 tok/s |
 | Qwen3 0.6B Q4_K_M, CUDA prefill 3.6k | 0.62 s | 0.2 s |
 | A4B, Metal prefill 3k | 4.3 s | 2.3 s |
-| A4B, Metal image TTFT | 1.52 s | 0.76 s |
 | Qwen4, Metal decode | 46 tok/s | 68 tok/s |
 
 On Metal, the Qwen3 prefill gap is the flash attention kernel. Stage
