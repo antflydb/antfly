@@ -322,7 +322,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             identity_visibility_deletes: std.ArrayListUnmanaged([]u8) = .empty,
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
-            vector_store_field_names: [][]u8 = &.{},
 
             noinline fn deinit(buffers: *@This()) void {
                 for (buffers.identity_visibility_deletes.items) |key| buffers.alloc.free(key);
@@ -369,9 +368,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
                 buffers.timestamp_writes.deinit(buffers.alloc);
-
-                for (buffers.vector_store_field_names) |field| buffers.alloc.free(field);
-                if (buffers.vector_store_field_names.len > 0) buffers.alloc.free(buffers.vector_store_field_names);
 
                 for (buffers.owned_store_values.items) |value| buffers.alloc.free(value);
                 buffers.owned_store_values.deinit(buffers.alloc);
@@ -1907,10 +1903,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = copied_key, .value = existing });
             };
             const vector_field_names_start_ns = monotonicTimeNs();
-            write_buffers.vector_store_field_names = if (relationalColumns(self) == null)
-                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldNamesAlloc(S.ownerField(self, "alloc").*)
+            const vector_fields: *const mapper.TopLevelFieldSet = if (effective_req.writes.len != 0 and relationalColumns(self) == null)
+                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldsForApply()
             else
-                &.{};
+                &.empty;
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_vector_field_names_ns, vector_field_names_start_ns);
 
             if (req.graph_endpoint_cleanup and !req.graph_endpoint_cleanup_planned) {
@@ -2248,7 +2244,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     } else try strippedStoredDocumentValueAlloc(
                         S.ownerField(self, "alloc").*,
                         cleaned,
-                        write_buffers.vector_store_field_names,
+                        vector_fields,
                         &write_buffers.owned_store_values,
                     );
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_strip_store_value_ns, strip_store_value_start_ns);

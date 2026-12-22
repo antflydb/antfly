@@ -1674,6 +1674,8 @@ pub const IndexManager = struct {
     /// catalog clone under a thundering herd.
     write_plan_build_generation: @import("antfly_platform").atomic.Value(u64) = .init(0),
     write_plan_cache: ?*WritePlanSnapshotEpoch = null,
+    // One owned projection per live catalog, serialized by DB apply.
+    vector_store_projection: VectorStoreProjection = .{},
     next_dense_capture_incarnation: @import("antfly_platform").atomic.Value(u64) = .init(1),
     load_parallelism: ?usize = null,
     // Set only during the synchronous writer open. No other catalog mutations
@@ -8135,6 +8137,7 @@ pub const IndexManager = struct {
             self.context_host_arena = null;
         }
         self.leann_reembed_cache.deinit(self.alloc);
+        self.vector_store_projection.deinit(self.alloc);
         if (self.write_plan_cache) |cached| {
             self.write_plan_cache = null;
             cached.release();
@@ -9577,6 +9580,9 @@ pub const IndexManager = struct {
                 // Log before dropFailedIndexLoad frees the `name` key buffer.
                 std.log.info("quarantined index recovered name={s} kind={s}", .{ task.name, @tagName(task.cfg.kind) });
                 self.dropFailedIndexLoad(task.name);
+                // Recovery changes the live extraction plan without a
+                // durable catalog rewrite. Publish both under the fence.
+                self.invalidateWritePlanSnapshot();
                 self.catalog_mutex.unlockExclusive();
                 recovered += 1;
                 if (target != null) target_outcome = .recovered;
@@ -14211,6 +14217,7 @@ pub const IndexManager = struct {
             self.removeInMemory(stored_cfg.name);
         }
         try self.refreshGeneratedEnrichmentTargetCache();
+        self.invalidateWritePlanSnapshot();
     }
 
     pub fn registerReplacementIndex(self: *IndexManager, store: anytype, cfg: types.IndexConfig) !void {
@@ -14242,6 +14249,7 @@ pub const IndexManager = struct {
         try self.openConfiguredIndexWithOptions(store, cfg, false, false, false, ordered_generation);
         errdefer self.removeInMemory(cfg.name);
         try self.refreshGeneratedEnrichmentTargetCache();
+        self.invalidateWritePlanSnapshot();
     }
 
     pub fn addEnrichment(self: *IndexManager, store: anytype, cfg: types.EnrichmentConfig) !void {
@@ -16242,6 +16250,7 @@ pub const IndexManager = struct {
             self.dropIndexLoadStateNoLock(name);
             try self.refreshGeneratedEnrichmentTargetCache();
 
+            self.invalidateWritePlanSnapshot();
             const kind = rebuild_cfg.kind;
             removed.deinit(self.alloc);
             rebuild_cfg.deinit(self.alloc);
@@ -16254,7 +16263,9 @@ pub const IndexManager = struct {
     pub fn detachReplacementIndex(self: *IndexManager, name: []const u8) !DetachedIndex {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
-        return self.detachInMemoryNoLock(name) orelse error.IndexNotFound;
+        const detached = self.detachInMemoryNoLock(name) orelse return error.IndexNotFound;
+        self.invalidateWritePlanSnapshot();
+        return detached;
     }
 
     pub fn destroyDetachedReplacementIndex(self: *IndexManager, entry: *DetachedIndex) void {
@@ -16354,6 +16365,7 @@ pub const IndexManager = struct {
         }
         self.dropFailedIndexLoad(cfg.name);
         self.storeGeneratedEnrichmentTargetCache(generated_targets);
+        self.invalidateWritePlanSnapshot();
         return retired;
     }
 
@@ -16494,6 +16506,7 @@ pub const IndexManager = struct {
             return error.IndexRootPointerChanged;
         }
         self.removeInMemory(name);
+        self.invalidateWritePlanSnapshot();
         if (previous_pointer) |value| {
             try self.writeActiveIndexRootPointer(target_path, value);
         } else {
@@ -16541,6 +16554,7 @@ pub const IndexManager = struct {
             try self.clearActiveIndexRootPointer(target_path);
         }
         self.removeInMemory(name);
+        self.invalidateWritePlanSnapshot();
         const snapshot = self.commitPreparedFailedIndexLoad(&prepared);
         return .{
             .token = snapshot.token,
@@ -18039,37 +18053,69 @@ pub const IndexManager = struct {
         }
     }
 
-    fn retainsPrimaryField(self: *const IndexManager, field: []const u8) bool {
-        for (self.dense_indexes.items) |entry| {
-            if (entry.retain_primary_field and std.mem.eql(u8, entry.field_name, field)) return true;
-        }
-        return false;
-    }
+    const VectorStoreProjection = struct {
+        generation: u64 = 0,
+        fields: mapper.TopLevelFieldSet = .empty,
 
-    pub fn vectorStoreFieldNamesAlloc(self: *const IndexManager, alloc: Allocator) ![][]u8 {
-        var fields = std.ArrayListUnmanaged([]u8).empty;
-        errdefer {
-            for (fields.items) |field| alloc.free(field);
-            fields.deinit(alloc);
+        fn include(self: *@This(), a: Allocator, field: []const u8) !void {
+            if (self.fields.contains(field)) return;
+            const owned = try a.dupe(u8, field);
+            errdefer a.free(owned);
+            try self.fields.putNoClobber(a, owned, {});
         }
 
-        for (self.dense_indexes.items) |entry| {
+        fn deinit(self: *@This(), a: Allocator) void {
+            for (self.fields.keys()) |key| a.free(key);
+            self.fields.deinit(a);
+        }
+    };
+
+    fn compileVectorStoreProjection(self: *const IndexManager, a: Allocator) !VectorStoreProjection {
+        // Retention wins over every direct consumer of the same field,
+        // including sparse indexes, regardless of catalog order.
+        var retained: std.StringHashMapUnmanaged(void) = .empty;
+        defer retained.deinit(a);
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.retain_primary_field) try retained.put(a, entry.field_name, {});
+        }
+        var next: VectorStoreProjection = .{};
+        errdefer next.deinit(a);
+        for (self.dense_indexes.items) |*entry| {
             if (entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0) continue;
-            if (self.retainsPrimaryField(entry.field_name)) continue;
-            if (containsOwnedString(fields.items, entry.field_name)) continue;
-            try appendOwnedString(alloc, &fields, entry.field_name);
+            if (!retained.contains(entry.field_name)) try next.include(a, entry.field_name);
         }
-        for (self.sparse_indexes.items) |entry| {
+        for (self.sparse_indexes.items) |*entry| {
             if (entry.external) continue;
-            if (try parseSparseGeneratorConfig(alloc, entry.config.config_json)) |generator| {
-                generator.deinit(alloc);
+            if (try parseSparseGeneratorConfig(a, entry.config.config_json)) |generator| {
+                generator.deinit(a);
                 continue;
             }
-            if (self.retainsPrimaryField(entry.field_name)) continue;
-            if (containsOwnedString(fields.items, entry.field_name)) continue;
-            try appendOwnedString(alloc, &fields, entry.field_name);
+            if (!retained.contains(entry.field_name)) try next.include(a, entry.field_name);
         }
-        return try fields.toOwnedSlice(alloc);
+        return next;
+    }
+
+    /// Caller owns the list and its strings, independent of the catalog.
+    pub fn vectorStoreFieldNamesAlloc(self: *const IndexManager, alloc: Allocator) ![][]u8 {
+        var projection = try self.compileVectorStoreProjection(alloc);
+        errdefer projection.deinit(alloc);
+        const names = try alloc.alloc([]u8, projection.fields.count());
+        for (names, projection.fields.keys()) |*name, key| name.* = @constCast(key);
+        projection.fields.deinit(alloc);
+        return names;
+    }
+
+    /// Borrow only under the exclusive DB apply lock. Unprepared document
+    /// writes also use this path, without acquiring a full extraction plan.
+    pub fn vectorStoreFieldsForApply(self: *IndexManager) !*const mapper.TopLevelFieldSet {
+        const generation = self.writePlanGeneration();
+        if (self.vector_store_projection.generation != generation) {
+            var next = try self.compileVectorStoreProjection(self.alloc);
+            next.generation = generation;
+            self.vector_store_projection.deinit(self.alloc);
+            self.vector_store_projection = next;
+        }
+        return &self.vector_store_projection.fields;
     }
 
     pub fn textIndex(self: *IndexManager, name: ?[]const u8) ?*persistent_mod.PersistentIndex {
@@ -38582,6 +38628,110 @@ fn buildSplitSegment(
     };
 }
 
+test "vector primary projection follows live index recovery and detach" {
+    const alloc = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&buf, "projection-recovery");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+    const cfg: types.IndexConfig = .{ .name = "term", .kind = .sparse_vector, .config_json = "{\"field\":\"vector\"}" };
+    try manager.recordFailedIndexLoad(cfg, error.OutOfMemory);
+    try std.testing.expectEqual(0, (try manager.vectorStoreFieldsForApply()).count());
+    const initial = manager.writePlanGeneration();
+    const Fence = struct {
+        fn lock(_: *anyopaque) void {}
+        fn unlock(_: *anyopaque) void {}
+    };
+    var context: u8 = 0;
+    const result = try manager.retryFailedIndexLoads(&store, 1, true, null, 1, .{
+        .ptr = &context,
+        .lock_fn = Fence.lock,
+        .unlock_fn = Fence.unlock,
+    });
+    try std.testing.expectEqual(1, result.recovered);
+    try std.testing.expect(manager.writePlanGeneration() != initial);
+    try std.testing.expect((try manager.vectorStoreFieldsForApply()).contains("vector"));
+    var retired = try manager.detachReplacementIndex(cfg.name);
+    defer manager.destroyDetachedReplacementIndex(&retired);
+    try std.testing.expectEqual(0, (try manager.vectorStoreFieldsForApply()).count());
+}
+
+test "vector primary projection retains shared fields and replaces generations atomically" {
+    const a = std.testing.allocator;
+    const names = [_][]const u8{ "held", "first", "first", "held", "second", "external", "derived", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10" };
+    const dense = try a.alloc(IndexManager.DenseIndex, names.len);
+    defer a.free(dense);
+    for (dense, names, 0..) |*entry, name, index| {
+        entry.field_name = @constCast(name);
+        entry.external = index == 5;
+        entry.chunk_name = if (index == 6) @constCast("source") else null;
+        entry.embedding_name = null;
+        entry.embedding_names = &.{};
+        entry.retain_primary_field = index == 3;
+    }
+    var sparse: [2]IndexManager.SparseIndex = undefined;
+    for (&sparse, [_][]const u8{ "held", "other" }) |*entry, name| {
+        entry.field_name = @constCast(name);
+        entry.external = false;
+        entry.config = .{ .name = name, .kind = .sparse_vector, .config_json = "{}" };
+    }
+
+    var manager: IndexManager = undefined;
+    manager.alloc = a;
+    manager.dense_indexes = .fromOwnedSlice(dense);
+    manager.sparse_indexes = .fromOwnedSlice(&sparse);
+    manager.vector_store_projection = .{};
+    manager.write_plan_generation = .init(1);
+    defer manager.vector_store_projection.deinit(a);
+    const initial = try manager.vectorStoreFieldsForApply();
+    try std.testing.expectEqual(11, initial.count());
+    try std.testing.expect(!initial.contains("held") and !initial.contains("external") and !initial.contains("derived"));
+    try std.testing.expect(initial.contains("other") and initial.contains("v10"));
+
+    // A second batch in the same generation must not even allocate.
+    manager.alloc = std.testing.failing_allocator;
+    try std.testing.expectEqual(initial, try manager.vectorStoreFieldsForApply());
+    dense[3].retain_primary_field = false;
+    manager.invalidateWritePlanSnapshot();
+    try std.testing.expectError(error.OutOfMemory, manager.vectorStoreFieldsForApply());
+    try std.testing.expect(!initial.contains("held"));
+    manager.alloc = a;
+    try std.testing.expect((try manager.vectorStoreFieldsForApply()).contains("held"));
+
+    const Check = struct {
+        fn owned(alloc: Allocator, source: *const IndexManager) !void {
+            const result = try source.vectorStoreFieldNamesAlloc(alloc);
+            defer {
+                for (result) |field| alloc.free(field);
+                alloc.free(result);
+            }
+            try std.testing.expectEqual(12, result.len);
+            try std.testing.expectEqualStrings("held", result[0]);
+            try std.testing.expectEqualStrings("first", result[1]);
+            try std.testing.expectEqualStrings("other", result[result.len - 1]);
+        }
+
+        fn strip(alloc: Allocator, fields: *const mapper.TopLevelFieldSet) !void {
+            for ([_][]const u8{
+                \\{"held":[],"other":[],"keep":{"n":7}}
+                ,
+                \\{"h\u0065ld":[],"other":[],"keep":{"n":7}}
+                ,
+            }) |input| {
+                const result = (try mapper.stripIndexedTopLevelFieldsAlloc(alloc, input, fields)).?;
+                defer alloc.free(result);
+                try std.testing.expectEqualStrings("{\"keep\":{\"n\":7}}", result);
+            }
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.owned, .{&manager});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.strip, .{try manager.vectorStoreFieldsForApply()});
+}
+
 test "dense rebuild state uses configured durable storage" {
     const alloc = std.testing.allocator;
     var memory = lsm_backend_mod.MemoryStorage.init(alloc);
@@ -48377,7 +48527,7 @@ test "named text generation retains validation epochs and rebuilds only from pro
                 try std.testing.expectEqual(@as(u32, 1), loaded.version);
             }
         };
-        try std.testing.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
     }
     // Provenance alone cannot stand in for a missing immutable layout.
     try store.delete(history_key);

@@ -2778,11 +2778,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         pub fn strippedStoredDocumentValueAlloc(
             alloc: Allocator,
             cleaned: []const u8,
-            vector_store_field_names: []const []const u8,
+            vector_fields: *const mapper.TopLevelFieldSet,
             owned_values: *std.ArrayListUnmanaged([]u8),
         ) ![]const u8 {
-            if (vector_store_field_names.len == 0) return cleaned;
-            const stripped = (try mapper.stripTopLevelFieldsAlloc(alloc, cleaned, vector_store_field_names)) orelse try alloc.dupe(u8, "{}");
+            if (vector_fields.count() == 0) return cleaned;
+            const stripped = (try mapper.stripIndexedTopLevelFieldsAlloc(alloc, cleaned, vector_fields)) orelse try alloc.dupe(u8, "{}");
             errdefer alloc.free(stripped);
             try owned_values.append(alloc, stripped);
             return stripped;
