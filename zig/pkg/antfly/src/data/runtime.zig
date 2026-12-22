@@ -6537,7 +6537,7 @@ const ReplicatedTransitionLease = struct {
 
     fn reconcile(self: *ReplicatedTransitionLease, alloc: std.mem.Allocator, store: *DataRaftApplyStore, group_id: u64, expected: ?DataRaftAppliedBatch) !DataServer.SplitProjectionReconcileResult {
         if (comptime linked_storage) {
-            return switch (try self.owner.reconcile(store, alloc, expected)) {
+            return switch (try self.owner.reconcile(store, alloc, expected, false)) {
                 .advanced => .advanced,
                 .reconciled => .reconciled,
                 .handoff => unreachable,
@@ -27448,6 +27448,7 @@ pub const DataServer = struct {
             4,
         );
         defer budgeted_alloc.deinit();
+        var phase: []const u8 = "source_seed";
         return self.replicateSplitBootstrapBudgeted(
             budgeted_alloc.allocator(),
             transition_id,
@@ -27455,7 +27456,9 @@ pub const DataServer = struct {
             source_group_id,
             destination_group_id,
             table_contract,
+            &phase,
         ) catch |err| {
+            std.log.warn("split bootstrap failed transition_id={} phase={s} err={s}", .{ transition_id, phase, @errorName(err) });
             if (err == error.OutOfMemory and budgeted_alloc.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -27589,9 +27592,8 @@ pub const DataServer = struct {
         source_group_id: u64,
         destination_group_id: u64,
         table_contract: antfly.metadata.TransitionTableContract,
+        phase: *[]const u8,
     ) !void {
-        var phase: []const u8 = "source handoff";
-        errdefer std.log.debug("split bootstrap failed transition_id={} phase={s}", .{ transition_id, phase });
         try self.requireReplicatedTransitionActionActive(source_group_id);
         const source_root_dir = try antfly.metadata.groupDbPathFromReplicaRoot(self.alloc, self.write_source.replica_root_dir, source_group_id);
         defer self.alloc.free(source_root_dir);
@@ -27604,6 +27606,7 @@ pub const DataServer = struct {
         // A relocated leader may inherit the authoritative DB after its Raft
         // projection already received split control entries. Repair document
         // projection and derive the handoff under one exact watermark.
+        phase.* = "source_handoff";
         const handoff = try self.captureReconciledSplitSourceHandoff(
             work_alloc,
             source_store,
@@ -27641,17 +27644,17 @@ pub const DataServer = struct {
         var integrity_manifest: ?IntegrityHandoff.Manifest = null;
         if (try transitionHasCoordinatedConstraints(work_alloc, table_contract)) {
             if (ordered_copy) return error.InvalidTableTransitionFence;
-            phase = "source integrity fence";
+            phase.* = "source_integrity_fence";
             const source_fence = try self.ensureRelationalSplitFence(source_group_id, destination_group_id, transition_id, attempt_epoch, .split_source, table_contract);
-            phase = "destination integrity fence";
+            phase.* = "destination_integrity_fence";
             const destination_fence = try self.ensureRelationalSplitFence(destination_group_id, source_group_id, transition_id, attempt_epoch, .split_destination, table_contract);
-            phase = "integrity manifest read";
+            phase.* = "integrity_manifest_read";
             {
                 var source_db = try self.leaseReplicatedTransitionOwner(source_group_id, table_contract, .source, .exact);
                 defer source_db.release();
                 integrity_manifest = try source_db.relationalHandoffManifest(integrity_arena.allocator(), source_fence, destination_fence, handoff.byte_range.start, handoff.byte_range.end, baseline);
             }
-            phase = "destination integrity transfer begin";
+            phase.* = "destination_integrity_transfer_begin";
             try self.proposeRaftBatchGroup(work_alloc, destination_group_id, table_contract.table_name, .{ .relational_topology = .{ .action = .transfer, .fence = destination_fence, .transfer = .{ .begin = integrity_manifest.? } } }, .{ .discovery = .cached });
         }
 
@@ -27663,29 +27666,29 @@ pub const DataServer = struct {
             for (0..32) |slice| {
                 if (slice != 0 and self.dataRaftMonotonicNs() >= deadline) return error.TransitionOperationBusy;
                 try self.requireReplicatedTransitionActionActive(source_group_id);
-                phase = "destination integrity transfer progress";
+                phase.* = "destination_integrity_transfer_progress";
                 var progress = try self.readRelationalTopologyValue(IntegrityHandoff.Progress, work_alloc, destination_group_id, table_contract.table_name, transition_id, attempt_epoch, "handoff_progress");
                 defer progress.deinit();
                 if (progress.value.ready) break;
                 if (progress.value.exhausted) {
-                    phase = "destination integrity transfer finish";
+                    phase.* = "destination_integrity_transfer_finish";
                     try self.proposeRaftBatchGroup(work_alloc, destination_group_id, table_contract.table_name, .{ .relational_topology = .{ .action = .transfer, .fence = manifest.destination, .transfer = .{ .finish = .{ .sequence = progress.value.sequence, .digest = progress.value.digest } } } }, .{ .discovery = .cached });
                     continue;
                 }
                 var page_arena = std.heap.ArenaAllocator.init(work_alloc);
                 defer page_arena.deinit();
-                phase = "source integrity page read";
+                phase.* = "source_integrity_page_read";
                 const page = blk: {
                     var source_db = try self.leaseReplicatedTransitionOwner(source_group_id, table_contract, .source, .exact);
                     defer source_db.release();
                     break :blk try source_db.relationalHandoffPage(page_arena.allocator(), manifest, progress.value);
                 };
-                phase = "destination integrity page apply";
+                phase.* = "destination_integrity_page_apply";
                 try self.proposeRaftBatchGroup(work_alloc, destination_group_id, table_contract.table_name, .{ .relational_topology = .{ .action = .transfer, .fence = manifest.destination, .transfer = .{ .page = page } } }, .{ .discovery = .cached });
             } else return error.TransitionOperationBusy;
         }
         try self.requireReplicatedTransitionActionActive(source_group_id);
-        phase = "destination begin checkpoint";
+        phase.* = "destination_begin_checkpoint";
         try self.replicateSplitDestinationCheckpoint(
             destination_group_id,
             table_contract.table_name,
@@ -27697,7 +27700,7 @@ pub const DataServer = struct {
             null,
         );
 
-        phase = "destination document copy";
+        phase.* = "destination_document_copy";
         const max_writes_per_batch: usize = 128;
         const max_batch_bytes: usize = 2 * 1024 * 1024;
         var after_key: ?[]u8 = null;
@@ -27731,13 +27734,13 @@ pub const DataServer = struct {
             after_key = next_after;
             if (page.exhausted) break;
         }
-        phase = "source history policy";
+        phase.* = "source_history_policy";
         const history_policy = self.splitSourceHistoryPolicy(source_group_id, table_contract) catch |err| {
             std.log.debug("split history policy read failed group_id={} err={s}", .{ source_group_id, @errorName(err) });
             return err;
         };
         try self.requireReplicatedTransitionActionActive(source_group_id);
-        phase = "destination completion checkpoint";
+        phase.* = "destination_completion_checkpoint";
         std.log.debug("split completion history policy transition_id={} destination_group_id={} inherited={}", .{
             transition_id, destination_group_id, history_policy != null,
         });
@@ -27752,7 +27755,7 @@ pub const DataServer = struct {
             history_policy,
         );
         try self.requireReplicatedTransitionActionActive(source_group_id);
-        phase = "source acknowledgement";
+        phase.* = "source_acknowledgement";
         try self.replicateSplitSourceAcknowledgement(
             source_group_id,
             destination_group_id,
@@ -28535,14 +28538,26 @@ pub const DataServer = struct {
         var activity = live_source.beginGroupTransitionActivity(table_contract.table_name, group_id);
         errdefer activity.deinit();
         try live_source.finishManagedWriterAutoBulkForTransition(group_id, table_contract.table_name);
+        return .{ .activity = activity, .owner = try self.leaseKernelTransitionOwner(group_id, table_contract, identity_role, .guarded) };
+    }
+
+    // Both callers validate the transition contract and hold group activity.
+    // Reconciliation and copying must address the same physical namespace.
+    fn leaseKernelTransitionOwner(
+        self: *DataServer,
+        group_id: u64,
+        table_contract: antfly.metadata.TransitionTableContract,
+        identity_role: TransitionIdentityRole,
+        mode: antfly.public_api.ProvisionedKernelOwnerSource.TransitionMode,
+    ) !antfly.public_api.ProvisionedKernelOwnerSource.TransitionLease {
         const source = try self.ensureKernelOwnerSource();
         const identity = identityNamespaceFromTransitionContract(table_contract, identity_role);
-        return .{ .activity = activity, .owner = try source.leaseTransitionOwner(group_id, table_contract.table_name, .{
+        return try source.leaseTransition(group_id, table_contract.table_name, .{
             .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(group_id),
             .identity = .{ .table_id = identity.table_id, .shard_id = identity.shard_id, .range_id = identity.range_id },
             .schema_json = table_contract.schema_json,
             .indexes_json = table_contract.indexes_json,
-        }) };
+        }, mode);
     }
 
     fn leaseTransitionDbForTableGroup(
@@ -28808,17 +28823,11 @@ pub const DataServer = struct {
         transition_activity.allowReads();
         if (fallback_transition_activity) |*activity| activity.allowReads();
         if (comptime linked_storage) {
-            const owner_source = try self.ensureKernelOwnerSource();
-            const reconciled = try owner_source.reconcileDataRaftProjection(
-                source_store,
-                work_alloc,
-                source_group_id,
-                table_name,
-                watermark,
-                capture_handoff,
-                256,
-                2 * 1024 * 1024,
-            );
+            // An applied catalog snapshot can lag the transition indefinitely.
+            // Use the fenced source descriptor without changing catalog bindings.
+            var owner = try self.leaseKernelTransitionOwner(source_group_id, table_contract, .source, .read);
+            defer owner.deinit();
+            const reconciled = try owner.reconcile(source_store, work_alloc, watermark, capture_handoff);
             return switch (reconciled) {
                 .advanced => .advanced,
                 .reconciled => .reconciled,

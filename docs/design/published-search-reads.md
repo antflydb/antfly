@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Run 1320 at `379c719e22` returned 7,347 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1320 passed. Run 1332 failed the internal apply gate. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | 1320 retired 1,224 decisions. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1349 at `f4e8b21299` returned 14,391 correct reads over 1,200 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1349 passed. Run 1332 failed the internal apply gate. The 1111 search 503 and 1162 activation 504 remain unattributed. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1349 retired 1,224 decisions. Up to seven commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
@@ -132,8 +132,25 @@ and the actual leader path. Keep the gate open until both pass.
   state. Neither proof mismatch nor an ambiguous append is retryable
   through this mechanism. Exercise missing groups, epoch changes, failed
   reads and snapshot release.
-- [ ] Repeat the entire workload. Routing and quorum amplification
-  are plausible contributors. The source of the slowdown is unproven.
+- [ ] Main run 1348 at `f4e8b21299` passed 318 components and 25
+  integration cases through participant loss. The 960-row and 12k-row
+  workloads took 9.41 and 49 seconds in the test body. Medium read/write
+  p99 was 2,088/2,403 ms. The same-leader split timed out before the
+  rollback injection. Bootstrap reported 232 stale descriptors without
+  a phase. Require both split variants and a full clean pass. Verify
+  reconciliation borrows the exact transition namespace even with a
+  stale catalog projection, preserving ordinary descriptor rejection.
+- [x] Run 1349 on the same `f4e8b21299` binary independently passed
+  `distributed-120000-16-20` with 1,200 replacements and resource checks.
+  13,832 materialized reads and 559 forced scans passed. Zero failures,
+  no internal apply or read-index timeout, 1,224 retired, zero pending.
+  Peak combined RSS 1,773,408 KiB and disk 616,052 KiB. The idle and
+  resumed checks passed. This run excludes the pending split changes.
+- [ ] Investigate the 163 unavailable background recovery reads and late
+  write variance. Run 1349 achieved 7.16 reads/s, p99 1,416 ms materialized,
+  6,353 ms scan and 6,930 ms write. Five of batches 901–961 took at least
+  five seconds versus 46 in 1345. Host load varied, so causation remains
+  open. Require a clean cumulative release run on the integrated revision.
 
 ### Managed isolation and testing ladder
 

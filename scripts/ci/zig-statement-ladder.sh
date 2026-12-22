@@ -27,10 +27,13 @@ if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
 # Keep the broad storage suite out of the short feedback stages.
-dense_checks=()
+release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(antfly-cold-split-test)
-    dense_checks+=(
+    targets+=(antfly-cold-split-test history-resolution-routed-test
+        "-Dstorage-owner-source-test-filter=owner descriptor admission")
+    release_checks+=(
+        "owner descriptor admission reuses a split source and reopens its persisted namespace"
+        "owner descriptor admission refreshes stale point captures once before execution"
         "dense replacement publishes a vector acknowledged after its build snapshot"
         "DB query snapshot activates for public single-dense request envelopes"
         "dense bulk-ingest populates primary ordinal pages for identical pinned sources only"
@@ -50,7 +53,7 @@ zig build "${targets[@]}" \
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
-    ${dense_checks[@]+"${dense_checks[@]}"} \
+    ${release_checks[@]+"${release_checks[@]}"} \
     "placement planner counts established voters outside an incremental planning pass" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "rejects an advanced physical interval before apply" \

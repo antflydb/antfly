@@ -3300,8 +3300,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             self.lease.deinit();
         }
 
-        pub fn reconcile(self: *TransitionLease, apply_store: *data_apply_client.RaftApplyStore, alloc: std.mem.Allocator, expected: ?data_apply_client.AppliedDataBatch) !data_apply_client.RaftApplyStore.ReconcileResult {
-            return try apply_store.reconcileAuthoritativeOwner(alloc, self.lease.owner().handle, self.lease.entry.group_id, expected, false, 256, 2 * 1024 * 1024);
+        pub fn reconcile(self: *TransitionLease, apply_store: *data_apply_client.RaftApplyStore, alloc: std.mem.Allocator, expected: ?data_apply_client.AppliedDataBatch, capture_handoff: bool) !data_apply_client.RaftApplyStore.ReconcileResult {
+            return try apply_store.reconcileAuthoritativeOwner(alloc, self.lease.owner().handle, self.lease.entry.group_id, expected, capture_handoff, 256, 2 * 1024 * 1024);
         }
 
         pub fn splitImportProgress(self: *TransitionLease, range: db_types.ByteRange) !abi.SplitImportProgress {
@@ -3397,12 +3397,20 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     pub fn leaseTransitionOwner(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor) !TransitionLease {
+        return self.leaseTransition(group_id, table_name, descriptor, .guarded);
+    }
+
+    // A projection read can share the resident physical settings. A guarded
+    // copy must continue to exclude ordinary admission until its pin drops.
+    pub const TransitionMode = enum { guarded, read };
+
+    pub fn leaseTransition(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, mode: TransitionMode) !TransitionLease {
         const path = try std.fmt.allocPrint(self.alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         defer self.alloc.free(path);
         // Use the exact transition descriptor and the applied schema on
         // cold reopen. A fenced transition cannot publish a schema or amend
         // ordinary catalog bindings to serve a lifecycle read.
-        return .{ .lease = try self.acquireDescriptorWithMode(group_id, table_name, path, descriptor, false, .resident, .{ .historical_raft_apply = true }) };
+        return .{ .lease = try self.acquireDescriptorWithMode(group_id, table_name, path, descriptor, false, .resident, .{ .historical_raft_apply = true, .transition_read = mode == .read }) };
     }
 
     pub fn reconcileDataRaftProjection(
@@ -6929,6 +6937,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         execution_io: ?@import("antfly_runtime_abi").io_abi.Borrow = null,
         cancellation: ?db_types.CancellationToken = null,
         historical_raft_apply: bool = false,
+        transition_read: bool = false,
         durable_catalog: bool = false,
         /// Schema installation retains its deferred serving fence. Reads and
         /// progress-only controls may borrow a configured current owner.
@@ -11438,6 +11447,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             // binding. Historical committed apply must open the exact binding
             // or apply-only retry can never borrow what the worker marked ready.
             const restore_matches = restoreBindingMatches(entry.restore, descriptor.restore, !controls.historical_raft_apply);
+            // The replicated transition describes the namespace and schema.
+            // Omitted physical settings mean reopen using persisted settings.
+            // On a warm owner, compare only explicit settings, without copying
+            // pointers from the owner across a possible registry unlock.
+            const transition = controls.transition_read and !entry.retired and entry.generation == descriptor.lsm_root_generation;
+            if (transition and !entry.identity.eql(descriptor.identity)) return error.TopologyChanged;
             // Ordinary callers must refresh an older descriptor before they
             // can disturb the current owner, even when that owner is idle.
             // Committed Raft entries are different: historical apply opens
@@ -11472,8 +11487,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                 (controls.require_historical_owner and !entry.opened_for_historical_apply) or
                 (!controls.durable_catalog and (!std.mem.eql(u8, entry.schema_json, descriptor.schema_json) or
                     !std.mem.eql(u8, entry.indexes_json, descriptor.indexes_json) or
-                    !std.meta.eql(entry.table_storage, descriptor.table_storage) or
-                    !descriptor_contract.initialRangesEqual(entry.initial_range, descriptor.initial_range))) or control_binding_changed)
+                    ((!transition or descriptor.table_storage != null) and !std.meta.eql(entry.table_storage, descriptor.table_storage)) or
+                    ((!transition or descriptor.initial_range != null) and !descriptor_contract.initialRangesEqual(entry.initial_range, descriptor.initial_range)))) or control_binding_changed)
             {
                 // Compatible acquisitions take the shared path below.
                 // Protect only the replacement of the prepared owner.
@@ -17274,6 +17289,44 @@ test "owner descriptor alias swaps retain a warm leased physical owner across ca
     try std.testing.expectEqual(@as(u64, 0), source.owner_cache_misses.load(.monotonic));
 }
 
+test "owner descriptor admission reuses a split source and reopens its persisted namespace" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const contract: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 71, .shard_id = 7199, .range_id = 7199 },
+        .indexes_json = "{}",
+    };
+    for (0..2) |pass| {
+        var source = ProvisionedKernelOwnerSource.init(alloc, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+        defer source.deinit();
+        var resident: ?ProvisionedKernelOwnerSource.TransitionLease = null;
+        defer if (resident) |*lease| lease.deinit();
+        if (pass == 0) {
+            var bound = contract;
+            bound.initial_range = .{ .start = "", .end = "" };
+            bound.table_storage = .{};
+            resident = try source.leaseTransitionOwner(7199, "unpublished", bound);
+        }
+        try source.catalog_observations.put(alloc, 7199, .{ .metadata_group_id = 11, .revision = 42 });
+        var read = try source.leaseTransition(7199, "unpublished", contract, .read);
+        defer read.deinit();
+        if (resident) |*lease| try std.testing.expect(lease.lease.entry == read.lease.entry);
+        const identity_json = try read.readRelationalTopologyJson(alloc, "identity");
+        defer alloc.free(identity_json);
+        const topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
+        var identity = try std.json.parseFromSlice(topology.Identity, alloc, identity_json, .{});
+        defer identity.deinit();
+        try std.testing.expectEqual(@as(u64, 71), identity.value.namespace.table_id);
+        try std.testing.expectEqual(@as(u64, 7199), identity.value.namespace.shard_id);
+        try std.testing.expectEqual(@as(u64, 7199), identity.value.namespace.range_id);
+        try std.testing.expectError(error.TableNotFound, source.readSource().lookupGroupLocal(alloc, 7199, "unpublished", "private-row", .{}, .read_index));
+    }
+}
+
 test "owner descriptor admission refreshes stale point captures once before execution" {
     const Source = ProvisionedKernelOwnerSource;
     const Fixture = struct {
@@ -17330,6 +17383,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
             .active_users = 1,
             .resident = true,
         };
+        defer if (entry.apply_projection) |*pin| pin.deinit();
         try source.entries.append(std.testing.allocator, &entry);
         try source.catalog_observations.put(std.testing.allocator, 2, .{ .metadata_group_id = 11, .revision = 42 });
         const controls: Source.ReadControls = .{ .cancellation = .fromAtomic(&fixture.canceled) };
@@ -17339,6 +17393,25 @@ test "owner descriptor admission refreshes stale point captures once before exec
             try std.testing.expect(lease.entry == &entry);
         } else {
             try std.testing.expectError(if (mode == 1) error.StorageKernelOwnerStaleDescriptor else if (mode == 2) error.Canceled else error.StorageReadTemporarilyUnavailable, source.acquireWithControls(2, "docs", controls));
+        }
+        if (mode == 1) {
+            // Repeated stale point reads must still fail ordinary admission.
+            // Split reconciliation can borrow the exact fenced owner without
+            // another point lookup or moving the catalog watermark backwards.
+            var contract: descriptor_contract.Descriptor = .{
+                .lsm_root_generation = entry.generation,
+                .identity = entry.identity,
+                .schema_json = entry.schema_json,
+                .indexes_json = entry.indexes_json,
+            };
+            contract.identity.range_id += 1;
+            try std.testing.expectError(error.TopologyChanged, source.leaseTransition(2, "docs", contract, .read));
+            contract.identity = entry.identity;
+            var transition = try source.leaseTransition(2, "docs", contract, .read);
+            defer transition.deinit();
+            try std.testing.expect(transition.lease.entry == &entry);
+            try std.testing.expect(!entry.catalog_drain_pending);
+            try std.testing.expectEqual(@as(u64, 42), source.catalog_observations.get(2).?.revision);
         }
         try std.testing.expectEqual(@as(usize, 2), fixture.captures);
         try std.testing.expectEqual(@as(usize, 0), fixture.confirmations);
