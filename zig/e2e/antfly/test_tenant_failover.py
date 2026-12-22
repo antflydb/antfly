@@ -1398,7 +1398,9 @@ def test_tenant_group_cutover(tenant_cluster):
     last_docs = drive_until("tenant_docs", promoting)
     assert wait_until(lambda: owners(3, "dedicated"), timeout_s=90)
     for _, _, _, replica in pairs:
-        command("CANCEL TENANT JOB", {"id": "balance"}, table=replica)
+        result = command("CANCEL TENANT JOB", {"id": "balance"}, table=replica)
+        assert result["status"] == "canceled"
+        assert command("CANCEL TENANT JOB", {"id": "balance"}, table=replica) == result
     assert sql("SELECT label FROM tenant_more")["rows"] == [[last_more]]
     assert sql("SELECT label FROM tenant_docs")["rows"] == [[last_docs]]
 

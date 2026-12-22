@@ -136,9 +136,69 @@ pub const Attempt = struct {
         }
         record.affected = std.math.add(usize, record.affected, n) catch return error.SqlProgramLimitExceeded;
         try tx.observe(x.a, self.id, self.row);
+        // A checkpoint still loses to cancellation. It must not change
+        // the job version when only the replica state changed.
+        if (!finish and n == 0) return;
         try tx.put(x.a, self.id, record);
     }
 };
+
+test "mounted SQL original joins tenant job progress preserves cancellation predicates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user = http.AuthenticatedIdentity{ .username = @constCast("worker"), .user_instance_id = @splat(7) };
+    const x = docs.Access{
+        .a = a,
+        .server = undefined,
+        .caller = &user,
+        .context = .{},
+        .tenant = "a",
+        .bounds = .{ .from = "t/YQ/", .to = "t/YQ0", .inclusive = true },
+        .table = .{ .id = 45, .physical_name = "replica", .schema_version = 1, .columns = &.{}, .storage_mode = .document },
+        .entry = .{ .table_id = 45, .server_jobs = true },
+        .proof = "",
+        .grant = .{ .grant_key = "v1/YQ/dw", .grant_digest = @splat(3), .version = 1, .revision = 1, .audience_id = "" },
+        .filter = null,
+    };
+    const id = try key(x, "balance");
+    const attempt = Attempt{
+        .id = id,
+        .row = .{ .json = &.{}, .version = 78, .expected_content_digest = @splat(5) },
+        .record = .{
+            .input = .{ .id = "balance", .task = .replicate },
+            .status = .pending,
+            .table = "replica",
+            .username = "worker",
+            .principal = "w",
+            .instance = "",
+            .queued = true,
+            .affected = 9,
+        },
+    };
+    for ([_]usize{ 0, 2, 0 }, [_]bool{ false, false, true }) |n, finish| {
+        var tx = try docs.Control.init(x);
+        try attempt.advance(x, &tx, n, finish);
+        try std.testing.expectEqual(2, tx.guards.items.len);
+        const guard = tx.guards.items[1];
+        try std.testing.expectEqualStrings(id, guard.key);
+        try std.testing.expectEqual(attempt.row.version, guard.expected_version);
+        try std.testing.expectEqual(attempt.row.expected_content_digest, guard.expected_content_digest);
+        try std.testing.expectEqual(@intFromBool(finish), tx.deletes.len);
+        if (n == 0 and !finish) {
+            try std.testing.expectEqual(0, tx.writes.items.len);
+        } else {
+            try std.testing.expectEqual(1, tx.writes.items.len);
+            const record = try std.json.parseFromSliceLeaky(Record, a, tx.writes.items[0].value, job_json);
+            try std.testing.expectEqual(9 + n, record.affected);
+            try std.testing.expectEqual(if (finish) Status.completed else Status.pending, record.status);
+        }
+    }
+    var revoked = x;
+    revoked.grant.version += 1;
+    var stale = try docs.Control.init(revoked);
+    try std.testing.expectError(error.Forbidden, attempt.advance(revoked, &stale, 0, false));
+}
 
 fn authorize(x: *const docs.Access, adapter: *Adapter, record: *Record) !void {
     const input = record.input;
@@ -238,33 +298,51 @@ pub fn command(x: docs.Access, adapter: *Adapter, req: docs.Route, body: S) !doc
     const input = std.json.parseFromSliceLeaky(Input, x.a, body, job_json) catch return error.InvalidQueryRequest;
     const id = try key(x, input.id);
     const stream = try docs.Stream.open(x);
+    if (req.op != .submit_job) {
+        if (input.task != .sql or input.module.len != 0 or input.read_tables.len != 0 or input.keys.len != 0 or input.source.len != 0 or input.statement.len != 0 or input.parameters.len != 0) return error.InvalidQueryRequest;
+        return existing(x, stream, id, req.op == .cancel_job);
+    }
     const prior = try docs.Stream.read(x, stream.name, id);
     var tx = try docs.Control.init(x);
     try tx.observe(x.a, id, prior);
-    var record: Record = undefined;
-    if (req.op == .submit_job) {
-        if (prior != null) return error.VersionConflict;
-        if (id.len > 4000) return error.SqlProgramLimitExceeded;
-        record = .{ .input = input, .table = req.table, .username = x.caller.username, .principal = x.caller.credential_principal, .instance = try std.fmt.allocPrint(x.a, "{x}", .{&x.caller.user_instance_id.?}), .status = .pending };
-        try authorize(&x, adapter, &record);
-        try adapter.tenant_policies.?.validate(adapter);
-        record.queued = true;
-        try tx.put(x.a, try marker(x.a, id), .{ .pending = true });
-        try tx.put(x.a, id, record);
-        try tx.commit(x, stream);
-    } else {
-        if (input.task != .sql or input.module.len != 0 or input.read_tables.len != 0 or input.keys.len != 0 or input.source.len != 0 or input.statement.len != 0 or input.parameters.len != 0) return error.InvalidQueryRequest;
-        record = try std.json.parseFromSliceLeaky(Record, x.a, (prior orelse return error.Forbidden).json, job_json);
-        if (req.op == .cancel_job and record.status == .pending) {
-            record.status = .canceled;
-            if (record.queued) tx.deletes = try clearMarker(x.a, id);
-            try tx.put(x.a, id, record);
-            try tx.commit(x, stream);
-        }
-    }
+    if (prior != null) return error.VersionConflict;
+    if (id.len > 4000) return error.SqlProgramLimitExceeded;
+    var record: Record = .{ .input = input, .table = req.table, .username = x.caller.username, .principal = x.caller.credential_principal, .instance = try std.fmt.allocPrint(x.a, "{x}", .{&x.caller.user_instance_id.?}), .status = .pending };
+    try authorize(&x, adapter, &record);
+    try adapter.tenant_policies.?.validate(adapter);
+    record.queued = true;
+    try tx.put(x.a, try marker(x.a, id), .{ .pending = true });
+    try tx.put(x.a, id, record);
+    try tx.commit(x, stream);
     var result = try record.response(x.a);
-    if (record.status == .pending) result.pending_job = id;
+    result.pending_job = id;
     return result;
+}
+
+fn existing(x: docs.Access, stream: docs.Stream, id: S, cancel: bool) !docs.Response {
+    // A worker may commit a page between read and cancel. Retry only a
+    // definite predicate conflict, under the original grant, deadline and
+    // memory budget. A completed job wins and keeps its affected row count.
+    for (0..4) |_| {
+        var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
+        defer scratch.deinit();
+        var page = x;
+        if (cancel) page.a = scratch.allocator();
+        const prior = (try docs.Stream.read(page, stream.name, id)) orelse return error.Forbidden;
+        var tx = try docs.Control.init(page);
+        try tx.observe(page.a, id, prior);
+        var record = try std.json.parseFromSliceLeaky(Record, page.a, prior.json, job_json);
+        if (cancel and record.status == .pending) {
+            record.status = .canceled;
+            if (record.queued) tx.deletes = try clearMarker(page.a, id);
+            try tx.put(page.a, id, record);
+            if (!try tx.commitIfCurrent(page, stream)) continue;
+        }
+        var result = try record.response(x.a);
+        if (record.status == .pending) result.pending_job = id;
+        return result;
+    }
+    return error.VersionConflict;
 }
 
 pub fn schedule(x: docs.Access, id: S) !void {

@@ -500,17 +500,25 @@ pub const Control = struct {
         try self.writes.append(a, .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, value, .{}) });
     }
     pub fn commit(self: Control, x: Access, stream: Stream) !void {
+        if (!try self.commitIfCurrent(x, stream)) return error.VersionConflict;
+    }
+    /// Only an explicit conflict is safe to retry. Preserve ambiguous
+    /// transport and publication failures for the caller.
+    pub fn commitIfCurrent(self: Control, x: Access, stream: Stream) !bool {
         try x.grant.recheck(try grants.capture(x.a, x.server, x.caller.*, x.context));
-        return self.commitControl(x.a, x.server, x.context, stream.name);
+        return self.compareAndCommit(x.a, x.server, x.context, stream.name);
     }
     pub fn commitControl(self: Control, a: A, server: *Server, context: Context, name: S) !void {
+        if (!try self.compareAndCommit(a, server, context, name)) return error.VersionConflict;
+    }
+    fn compareAndCommit(self: Control, a: A, server: *Server, context: Context, name: S) !bool {
         try context.ensureActive();
         const writer = server.table_writes orelse return error.ReadUnavailable;
         const result = try writer.commitTransactionWithCancellation(a, &.{.{ .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, context.cancellation) orelse return error.ReadUnavailable;
-        switch (result) {
-            .conflict => return error.VersionConflict,
-            .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) return error.ReadUnavailable,
-        }
+        return switch (result) {
+            .conflict => false,
+            .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) error.ReadUnavailable else true,
+        };
     }
 };
 
