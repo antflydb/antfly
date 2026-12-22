@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Runs 1126–1127 at `5c32784971` returned 299 correct reads over 40 replacements. | Repeat under replacement and verify provider revocation. |
-| No avoidable search failures | 1126–1127 passed internal and public deadline gates. Run 1111 still has one unattributed 503. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
-| Bounded readers with writer progress | All 1,248 decisions retired across 1066–1067. Up to nine commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
+| No mixed revisions | Run 1128 at `5c32784971` returned 2,310 correct reads over 600 replacements. | Repeat under replacement and verify provider revocation. |
+| No avoidable search failures | 1126–1128 passed internal and public deadline gates. Run 1111 still has one unattributed 503. | Qualify simultaneous owner pressure and reduce exact scan tail latency. |
+| Bounded readers with writer progress | 1128 retired 624 decisions. Up to eight commits overlapped a scan. Run 1023 verified pre-WAL backpressure over 32 budget withdrawals. | Qualify long-term retention and QuePaxa activation. |
 
 - [ ] **Bounded foreground work, both consensus engines.** Reserve WAL,
   mutable and rotation capacity before admission. On hard pressure signal
@@ -1063,11 +1063,26 @@ attempt and never resubmit an ambiguous stateless batch.
 
 | Gate | Acceptance | Evidence |
 |---|---|---|
-| Component | Seconds after compilation. Driver mutex held during proof capture, completed position sampled independently, installed cursor advances without callback, overlapping readers drain, late publication preserves staged writes before WAL, lost replies recover one decision | 1107 passed all five cases, including both deterministic wake and timeout schedules |
+| Component | Seconds after compilation. Driver mutex held during proof capture, completed position sampled independently, installed cursor advances without callback, overlapping readers drain, late publication preserves staged writes before WAL, lost replies recover one decision | 1131 and 1132 passed all five cases in 87 tests with zero skips or leaks. Warm component command took 23.76 s. |
 | Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1126 passed in 21.20 s, 205 reads and 9 retired decisions |
 | Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1127 passed in 35.57 s, 94 reads and 35 retired decisions |
 | Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1127 recovery passed prepare, commit and seal in 329.56, 25.70 and 26.47 seconds. |
-| Release | 120,000 rows, 16 shards, 600 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | Open. Run 1103 with only 20 rotations had 326 correct reads and retired all 44 decisions but logged 13 read-index timeouts and 5 uncertain applies |
+| Release | 120,000 rows, 16 shards, 600 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1128 passed the workload in 528.85 s. Attribution of 1111 and long-term retention remain open. |
+
+Run 1128 used the same 1124 server at `5c32784971` as the small, medium
+and recovery fixtures. Phase and write-stall tracing were off. All 2,187
+materialized and 123 forced histogram reads matched. No internal deadline
+or public failure occurred. One topology change was observed during
+activation only. The four readers completed 5.66 reads/s during rotation.
+Materialized, forced and batch p99 were 1,352, 4,762 and 1,247 ms.
+At most eight commits overlapped a forced scan. All 624 decisions retired.
+Combined RSS peaked at 2,810,816 KiB, below the 3 GiB ceiling. Allocated
+disk peaked at 463,072 KiB with four metadata WAL drops. Data RSS was
+1,621 MiB after seed, peaked at 2,185 MiB near batch 360 and reached
+1,858 MiB at retirement. RSS includes mapped pages. This sample cannot
+establish idle reclamation. The later diagnostic change at `eedbea9f92`
+reports overlapping log events even for subsecond failures and passed
+19 Python checks. It was absent from 1128.
 
 **Release blocked on 4cb6480c45.** The untraced run 1111 finished
 600 rotations. Of 4,042 concurrent requests, 3,876 materialized and
