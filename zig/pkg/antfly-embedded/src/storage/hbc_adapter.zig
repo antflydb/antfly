@@ -125,7 +125,22 @@ fn hotPostingLimit() usize {
     // Extra headroom is available only when the LSM experiment returns
     // at least that much memory. Posting admission still charges the manager.
     const released = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_LSM_RELEASE_MIB") orelse 0;
-    return if (mib <= 256 + @min(released, 128)) mib * 1024 * 1024 else 0;
+    return postingLimitBytes(mib, released);
+}
+
+fn postingLimitBytes(mib: usize, released: u64) usize {
+    const extra: usize = @min(released, 128);
+    return if (mib <= 256 + extra) mib * 1024 * 1024 else 0;
+}
+
+test "HBC posting headroom is bounded by the experimental cache offset" {
+    const mib = 1024 * 1024;
+    try std.testing.expectEqual(256 * mib, postingLimitBytes(256, 0));
+    try std.testing.expectEqual(0, postingLimitBytes(320, 63));
+    try std.testing.expectEqual(320 * mib, postingLimitBytes(320, 64));
+    try std.testing.expectEqual(384 * mib, postingLimitBytes(384, std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, postingLimitBytes(385, std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, postingLimitBytes(std.math.maxInt(usize), 128));
 }
 
 // Resolve the policy once per activation. Delta directories use the same
