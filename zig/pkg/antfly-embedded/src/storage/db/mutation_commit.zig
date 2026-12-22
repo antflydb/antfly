@@ -3398,6 +3398,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 break :blk payload;
             };
             defer S.ownerField(self, "alloc").*.free(replay_payload);
+            sync_targets.restore_staging = opts.restore_staging != null;
             if (transferred_group_changed.items.len != 0 or transferred_group_deleted.items.len != 0) {
                 var decoded = try change_journal_mod.decodeRecord(group_alloc, replay_payload);
                 defer decoded.deinit();

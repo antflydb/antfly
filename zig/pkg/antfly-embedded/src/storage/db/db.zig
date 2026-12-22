@@ -49975,7 +49975,7 @@ pub const DB = struct {
                     try self.drainScheduledTextMergesWithin(wait);
                     try wait.check();
                 }
-                if (!served_inline) try self.waitForVectorPublication(sequence, sync_targets, wait);
+                if (!served_inline and !sync_targets.restore_staging) try self.waitForVectorPublication(sequence, sync_targets, wait);
                 try self.waitForLeannGraphCoverage(wait);
             },
         }

@@ -736,6 +736,9 @@ pub const TtlCleanupContext = struct {
 };
 
 pub const ManagedSyncTargets = struct {
+    /// Hidden pages can install primary artifacts before projection rows.
+    /// The restore seal certifies all ANN indexes after the last page.
+    restore_staging: bool = false,
     full_text_indexes: []const []const u8 = &.{},
     all_indexes: []const []const u8 = &.{},
     // Visibility targets are broader than synchronous wait targets: a record
