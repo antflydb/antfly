@@ -8525,7 +8525,7 @@ pub const DataServer = struct {
     fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !?StatementWrite {
         const transaction_id = try @import("statement_entry.zig").transactionId(req);
         const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
-        var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline);
+        var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation);
         if (req.transaction) |txn| {
             const id = transaction_id.?;
             const held = sample.participant orelse return error.ReadUnavailable;
@@ -8590,7 +8590,7 @@ pub const DataServer = struct {
             // durable participant, owner and leadership. The final append
             // still requires this exact new prefix under the Raft mutex.
             if (sample.decision != null) {
-                const refreshed = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline);
+                const refreshed = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation);
                 const barrier: ?antfly.raft.ReadSafetyBarrier = if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
                     .unavailable => return error.ReadUnavailable,
                     .mounted => |mounted| mounted.readSafetyBarrier(),
@@ -8602,7 +8602,8 @@ pub const DataServer = struct {
         return sample;
     }
 
-    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64) !StatementWrite {
+    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64, cancellation: antfly.db.types.CancellationToken) !StatementWrite {
+        try cancellation.check();
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -8618,6 +8619,7 @@ pub const DataServer = struct {
                     .fence = fence.*,
                     .participant = id,
                     .deadline_ns = deadline,
+                    .cancellation = cancellation,
                 });
                 switch (shards.route(group)) {
                     .mounted => |current| if (current != mounted) return error.ReadUnavailable,

@@ -62,14 +62,15 @@ pub fn beforeMountedProposal(err: anyerror) anyerror {
 pub const ObservationBudget = struct {
     deadline: u64,
     pause: u64 = std.time.ns_per_ms,
+    owner_pause: u64 = std.time.ns_per_ms,
 
     pub fn delay(self: *@This(), err: anyerror, now: u64) !u64 {
         if (err == error.MountedOwnerPending) {
             // Reacquiring a cold owner may outlast a single latch conflict.
             // No lease or prepared proposal is held between observations.
-            const wait = self.pause;
+            const wait = self.owner_pause;
             if (self.deadline -| now <= wait) return error.StorageReadTemporarilyUnavailable;
-            self.pause = @min(25 * std.time.ns_per_ms, wait * 2);
+            self.owner_pause = @min(25 * std.time.ns_per_ms, wait * 2);
             return wait;
         }
         const wait = self.pause;
@@ -105,6 +106,10 @@ test "retained read client search cohort bounds cold admission without retrying 
         try std.testing.expectEqual(pause * ms, try budget.delay(beforeMountedProposal(error.StorageReadTemporarilyUnavailable), now));
         now += pause * ms;
     }
+    // Owner recovery cannot consume the independent prefix-conflict
+    // allowance. Both attempts still spend the same absolute deadline.
+    try std.testing.expectEqual(ms, try budget.delay(error.ReadUnavailable, now));
+    now += ms;
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(beforeMountedProposal(error.UnknownGroup), now));
 }
 
