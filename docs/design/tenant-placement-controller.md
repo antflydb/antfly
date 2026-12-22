@@ -385,6 +385,89 @@ backend-specific convergence and the absence of unrelated replicas on
 reserved nodes. A transition can finish at different times for different
 ranges. The check is a readiness condition, never an authorization proof.
 
+## Rolling upgrades and voter replacement
+
+Use an immutable build. Run `antfly metadata --check-tenant-upgrade tenant-v1`
+in an isolated process before changing a serving image. The command exits
+before configuration, credentials, listeners or storage are opened. Require
+`quepaxa-recovery-v1` before a disk replacement or upgrade of an already
+recovered group. Treat an unknown name, a failed process or an older build
+without the probe as unqualified. A successful exit establishes only
+binary support. Keep checking live catalog decoders, table writer pins,
+gateway capabilities and v12 completion receipts on the serving revision.
+Keep admission closed during the transition. A rollback must preserve the
+active policy and every durable format already in use.
+
+Set `ANTFLY_BIN` and `ANTFLY_TENANT_PREVIOUS_BIN` to different compatible
+executables and `ANTFLY_E2E_QUEPAXA=1` to run `test_tenant_rolling_upgrade`
+and the rolling cases of `test_tenant_managed_completion`. Exercise positive
+and negative grants after each restart. The Raft checks include a ranked
+vector read. QuePaxa uses document SQL on data ingresses. Preserve the
+log cursor, prepare a managed reference on the previous build, require a
+mixed quorum to pin and complete it, then read it after rolling back a
+witness. Repeated acknowledgement and settlement must be idempotent.
+Compatibility between two development builds does not qualify a release
+that lacks the original migration or completion contract.
+
+### Loss of one QuePaxa voter
+
+An unavailable voter can recover in place on its original root. Permanent
+loss requires explicit authorization, a fenced old process and volume,
+a blank destination, and both other enrolled voters. Stop if another
+identity, service address or authority changed. Never make an empty root
+a voting member by starting a fresh cluster. The protocols differ by role.
+
+* For data, allocate a fresh node and store ID and wait for the new physical
+  root and live status generation to register. With `repair_placements`
+  enabled, submit the authenticated removal intent for the lost node.
+  The catalog worker seals the predecessor, stages the successor, checks
+  transfer receipts and activates its roster. Verify the exact peer IDs
+  and a live local voter report from the new root for every affected
+  group. Never reuse the old store ID or transplant a recorder's WAL.
+* For the fixed three-voter catalog, drain the formation and mount the
+  two survivors read-write on a single offline recovery host. Fence
+  attachment and network access to the old voter externally. Use the
+  original group, incarnation, key and addresses. Set `mode` to `recover`
+  and `voter_generation` to a fresh nonzero 16-byte value in lowercase
+  hex in all three profiles. On the **new** volume run the normal metadata
+  command with the lost ID and `--quepaxa-rebuild /cfg/plan.json`.
+  The following plan replaces catalog voter 3 for the first time.
+
+```json
+{
+  "prior": null,
+  "sources": [
+    {"node": 1, "root": "/donor-1/replicas"},
+    {"node": 2, "root": "/donor-2/replicas"}
+  ]
+}
+```
+
+For a subsequent rebuild supply the previous generation in `prior`.
+The recovery process locks both survivors, verifies ordered membership
+and the common learned prefix, and aligns their suffixes. It uses the two
+durable recorders to settle an outstanding last slot through QuePaxa.
+The replacement contributes no vote. A disagreement, missing payload,
+sealed configuration or unsupported epoch stops recovery.
+
+Only learned decisions enter the staged log. Import a length- and
+digest-checked application checkpoint, verify its applied cursor against
+the log, reopen the staged replica cold, apply the suffix and check the
+incarnation and final prefix. Publish the directory atomically and sync
+each generation marker. Restart a failed attempt with the identical plan,
+generation and claims while all listeners remain down. The new transport
+key is derived from the cluster key, incarnation and generation. Old
+markers and old peer traffic cannot join the new formation. Preserve the
+original disk fencing even after recovery. A party with the cluster key
+is trusted. This procedure needs exclusive access to both surviving
+disks and enough space for staging. It cannot recover loss of a majority.
+
+Run `test_tenant_catalog_replacement` and `test_tenant_data_replacement`
+with the QuePaxa fixture enabled. The catalog case retries interrupted
+publication, rejects the retired root and commits a new table with one
+donor offline. The data case reuses the service address, changes the
+physical owner and checks both grant decisions on the successor.
+
 ## Scope and validation
 
 For stronger resource isolation, collect per-tenant queue, CPU, cache,
@@ -490,6 +573,36 @@ until the migration itself spans the desired measurement interval.
 `min_moves_per_second` and `max_` followed by any counter name apply to
 the whole operation. Set application thresholds using repeated runs on
 the intended hardware.
+
+### Raft persistence and recovery limits
+
+The WAL replica uses its existing Ready deltas between full checkpoints.
+This applies to the general replica store, including migrations. A small
+insert need only persist its delta and the required consensus state.
+The default fold triggers at 2,048 records or the previous image size
+clamped to 256 KiB through 8 MiB. A record may cross the byte threshold.
+After replaying at least 16 deltas the measured decode rate can lower
+the next record limit toward a 25 ms target with a floor of 64. This is a
+local estimate of decode cost. It excludes storage latency and image load.
+Snapshot publication and clean shutdown retain explicit durability barriers.
+
+On reopen, first locate the newest checkpoint and check transfer fences.
+Then decode that image and its contiguous tail using borrowed WAL entries.
+A gap in the suffix fails recovery. Async publication makes the checkpoint
+durable before scheduling prefix truncation as independent maintenance.
+A restart between those steps rediscovers the reclaimable prefix. A later
+append cannot expand the old truncation bound. The synchronous path still
+reclaims inline. The file-image backend keeps its existing format.
+
+The suffixes of `raft_checkpoint_records`, `raft_checkpoint_size`,
+`raft_checkpoint_time`, `raft_checkpoint_snapshot` and
+`raft_checkpoint_flush` identify triggers. Each counts folds.
+`raft_folded_records` counts incorporated deltas, independently of
+physical reclamation. `raft_retained_entries` and `raft_retained_bytes`
+sum retained entries and payload bytes across images. Compare
+`raft_incremental_syncs` with `raft_replay_bytes` and `raft_replay_ns`
+when tuning the tradeoff between steady writes and restart time. Sample
+counters on the same process. A mixed set of binaries may omit new fields.
 
 ### Matched migration controls
 

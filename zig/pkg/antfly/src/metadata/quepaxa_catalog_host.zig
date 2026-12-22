@@ -23,6 +23,9 @@ pub const Profile = struct {
     group: u64,
     incarnation: incarnation.MetadataClusterIncarnation,
     mode: enum { provision, recover } = .recover,
+    // A cold replacement changes the peer transport generation on all
+    // three disks. Older binaries must reject this configuration.
+    voter_generation: ?[32]u8 = null,
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,

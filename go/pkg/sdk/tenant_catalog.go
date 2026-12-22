@@ -317,22 +317,33 @@ func (c *AntflyClient) ShowTenantWriter(ctx context.Context, table string) (Tena
 // TenantMaintenanceCounters are cumulative on one process. Storage layers
 // overlap. Sample each process separately and discard intervals with resets.
 type TenantMaintenanceCounters struct {
-	RaftBytes           uint64 `json:"raft_bytes"`
-	RaftCheckpointBytes uint64 `json:"raft_checkpoint_bytes"`
-	QuePaxaBytes        uint64 `json:"quepaxa_bytes"`
-	WALPayloadBytes     uint64 `json:"wal_payload_bytes"`
-	LSMWALBytes         uint64 `json:"lsm_wal_bytes"`
-	FlushBytes          uint64 `json:"flush_bytes"`
-	CompactionBytes     uint64 `json:"compaction_bytes"`
-	ManifestBytes       uint64 `json:"manifest_bytes"`
-	PostingBytes        uint64 `json:"posting_bytes"`
-	TicketBytes         uint64 `json:"ticket_bytes"`
-	MappedBytes         uint64 `json:"mapped_bytes"`
-	Pages               uint64 `json:"pages"`
-	ReducedPages        uint64 `json:"reduced_pages"`
-	Throttled           uint64 `json:"throttled"`
-	Retries             uint64 `json:"retries"`
-	Rows                uint64 `json:"rows"`
+	RaftCheckpointRecords  uint64 `json:"raft_checkpoint_records"`
+	RaftCheckpointSize     uint64 `json:"raft_checkpoint_size"`
+	RaftCheckpointTime     uint64 `json:"raft_checkpoint_time"`
+	RaftCheckpointSnapshot uint64 `json:"raft_checkpoint_snapshot"`
+	RaftCheckpointFlush    uint64 `json:"raft_checkpoint_flush"`
+	RaftRetainedBytes      uint64 `json:"raft_retained_bytes"`
+	RaftRetainedEntries    uint64 `json:"raft_retained_entries"`
+	RaftReplayNS           uint64 `json:"raft_replay_ns"`
+	RaftReplayBytes        uint64 `json:"raft_replay_bytes"`
+	RaftFoldedRecords      uint64 `json:"raft_folded_records"`
+	RaftIncrementalSyncs   uint64 `json:"raft_incremental_syncs"`
+	RaftBytes              uint64 `json:"raft_bytes"`
+	RaftCheckpointBytes    uint64 `json:"raft_checkpoint_bytes"`
+	QuePaxaBytes           uint64 `json:"quepaxa_bytes"`
+	WALPayloadBytes        uint64 `json:"wal_payload_bytes"`
+	LSMWALBytes            uint64 `json:"lsm_wal_bytes"`
+	FlushBytes             uint64 `json:"flush_bytes"`
+	CompactionBytes        uint64 `json:"compaction_bytes"`
+	ManifestBytes          uint64 `json:"manifest_bytes"`
+	PostingBytes           uint64 `json:"posting_bytes"`
+	TicketBytes            uint64 `json:"ticket_bytes"`
+	MappedBytes            uint64 `json:"mapped_bytes"`
+	Pages                  uint64 `json:"pages"`
+	ReducedPages           uint64 `json:"reduced_pages"`
+	Throttled              uint64 `json:"throttled"`
+	Retries                uint64 `json:"retries"`
+	Rows                   uint64 `json:"rows"`
 }
 
 func (c *AntflyClient) ShowTenantMaintenance(ctx context.Context) (TenantMaintenanceCounters, error) {

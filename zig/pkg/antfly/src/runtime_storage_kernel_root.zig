@@ -306,7 +306,8 @@ comptime {
     exportInternal(&storage_kernel_exports.storageWalIterate, "antfly_storage_wal_iterate");
     exportInternal(&storage_kernel_exports.storageWalRead, "antfly_storage_wal_read");
     exportInternal(&recordReplication, "antfly_replication_bytes_v1");
-    exportInternal(&processWriteTotals, "antfly_process_write_totals_v1");
+    exportInternal(&@import("storage/wal_runtime.zig").recordRaftEvent, "antfly_raft_event_v1");
+    exportInternal(&processWriteTotals, "antfly_process_write_totals_v2");
     exportInternal(&storage_kernel_exports.storageWalStatsSnapshot, "antfly_storage_wal_stats_snapshot");
     exportInternal(&storage_kernel_exports.storageWalLastLsn, "antfly_storage_wal_last_lsn");
     exportInternal(&storage_kernel_exports.storageOwnerBufferDestroy, "antfly_storage_owner_buffer_destroy");

@@ -22,7 +22,7 @@ const native = @import("antfly_local_sources").storage_wal;
 const client = @import("kernel_wal_client.zig");
 
 const Process = @import("antfly_local_sources").storage_write_amplification_trace.Process;
-extern fn antfly_process_write_totals_v1(out: *Process.Totals) callconv(.c) void;
+extern fn antfly_process_write_totals_v2(out: *Process.Totals) callconv(.c) void;
 
 extern fn antfly_replication_bytes_v1(raft: u64, checkpoint: u64, quepaxa: u64) callconv(.c) void;
 pub fn recordReplication(raft: u64, checkpoint: u64, quepaxa: u64) void {
@@ -32,6 +32,31 @@ pub fn recordReplication(raft: u64, checkpoint: u64, quepaxa: u64) void {
         Process.record(.raft_bytes, raft);
         Process.record(.raft_checkpoint_bytes, checkpoint);
         Process.record(.quepaxa_bytes, quepaxa);
+    }
+}
+
+// Metadata, data, and SQL can each be linked as separate archives. Keep
+// all replication events in the same storage owner as the byte counters.
+pub const RaftEvent = enum(u8) {
+    raft_checkpoint_records,
+    raft_checkpoint_size,
+    raft_checkpoint_time,
+    raft_checkpoint_snapshot,
+    raft_checkpoint_flush,
+    raft_retained_entries,
+    raft_retained_bytes,
+    raft_folded_records,
+    raft_incremental_syncs,
+    raft_replay_ns,
+    raft_replay_bytes,
+};
+extern fn antfly_raft_event_v1(event: RaftEvent, value: u64) callconv(.c) void;
+pub fn recordRaftEvent(event: RaftEvent, value: u64) callconv(.c) void {
+    if (value == 0) return;
+    if (storage_source_options.control_only) {
+        antfly_raft_event_v1(event, value);
+    } else switch (event) {
+        inline else => |tag| Process.record(@field(@import("std").meta.FieldEnum(Process.Totals), @tagName(tag)), value),
     }
 }
 
@@ -45,7 +70,7 @@ pub fn processWriteTotals() Process.Totals {
     // already sees both control and storage through a single module.
     if (storage_source_options.control_only) {
         var storage: Process.Totals = undefined;
-        antfly_process_write_totals_v1(&storage);
+        antfly_process_write_totals_v2(&storage);
         totals.add(storage);
     }
     return totals;

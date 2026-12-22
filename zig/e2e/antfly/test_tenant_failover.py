@@ -67,6 +67,16 @@ from test_backup_restore import (
 
 class TenantCluster(ThreeByThreeBackupCluster):
     auth_enabled = True
+    voter_generation = None
+
+    def _metadata_command(self, node_id, *, recover=False):
+        cmd = super()._metadata_command(node_id, recover=recover)
+        if self.voter_generation is not None:
+            path = Path(cmd[cmd.index("--quepaxa-catalog") + 1])
+            spec = json.loads(path.read_text())
+            spec["voter_generation"] = self.voter_generation
+            path.write_text(json.dumps(spec))
+        return cmd
 
     def _data_command(self, index):
         return [*super()._data_command(index), "--auth", "true"]
@@ -127,7 +137,7 @@ def recovery_cluster(request, monkeypatch):
 @contextmanager
 def _tenant_cluster(request, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if getattr(request, "param", None) == "rolling":
+    if getattr(request, "param", None) in ("rolling", "rolling-quepaxa"):
         previous = os.getenv("ANTFLY_TENANT_PREVIOUS_BIN")
         if not previous:
             pytest.skip(
@@ -145,7 +155,7 @@ def _tenant_cluster(request, monkeypatch):
     if mode in ("pgwire", "pgwire-rw"):
         cluster = PgwireBackupCluster(binary, {})
         cluster.writable = mode == "pgwire-rw"
-    elif mode == "quepaxa":
+    elif mode in ("quepaxa", "rolling-quepaxa"):
         cluster = TenantCluster(binary, backend="quepaxa")
     elif mode in ("pool", "quepaxa-pool"):
         cluster = PoolCluster(
@@ -3320,7 +3330,9 @@ def test_tenant_native_sql_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["rolling"], indirect=True)
+@pytest.mark.parametrize(
+    "tenant_cluster", ["rolling", _quepaxa_case("rolling-quepaxa")], indirect=True
+)
 def test_tenant_rolling_upgrade(tenant_cluster):
     """Keep both generations on the shared profile until all peers upgrade."""
     c = tenant_cluster
@@ -3348,11 +3360,39 @@ def test_tenant_rolling_upgrade(tenant_cluster):
         for i in range(3):
             _stop(c, metadata, i)
             c.restart_crashed_node(metadata=metadata, index=i)
-            assert c.metadata_stable_leader_id(timeout_s=45)
+            if c.backend == "raft":
+                assert c.metadata_stable_leader_id(timeout_s=45)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
             for j, endpoint in enumerate(endpoints):
 
                 def serving(url=endpoint, slot=j):
+                    if c.backend == "quepaxa":
+                        # Use the common document SQL contract here. The
+                        # Raft benchmark also exercises ranked vector reads.
+                        for tenant in ("t1", "ungranted"):
+                            response = requests.post(
+                                url + "/sql",
+                                headers=_headers(tenant, "tenant_docs"),
+                                json={
+                                    "statement": "SELECT account, label FROM tenant_docs"
+                                },
+                                timeout=10,
+                            )
+                            if response.status_code in (
+                                429,
+                                503,
+                            ) or retryable_snapshot_conflict(response):
+                                assert b'"rows"' not in response.content
+                                return False
+                            if tenant == "ungranted":
+                                assert (
+                                    response.status_code == 403
+                                    and "rows" not in response.json()
+                                )
+                            else:
+                                assert response.status_code == 200, response.text[:250]
+                                assert response.json()["rows"] == [["t1", "t1"]]
+                        return True
                     return (
                         probe_outage_endpoint(
                             url,
@@ -5051,6 +5091,20 @@ def test_capacity_objectives_check_each_endpoint_and_pass():
         qualify([sample, hot], max_retries=0)
 
 
+def test_tenant_preflight():
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file():
+        pytest.skip("build the Antfly CLI for tenant preflight")
+    for name in ("tenant-v1", "quepaxa-recovery-v1", "unknown-v99"):
+        result = subprocess.run(
+            [binary, "metadata", "--check-tenant-upgrade", name],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert (result.returncode == 0) == (name != "unknown-v99"), result.stderr[-300:]
+
+
 def test_tenant_migration_capacity(tenant_cluster):
     """Small live regression by default. Increase the registry and move set independently."""
     from concurrent.futures import ThreadPoolExecutor
@@ -5346,7 +5400,9 @@ def test_tenant_cluster_capacity(tenant_cluster):
 
 
 @pytest.mark.parametrize(
-    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
+    "tenant_cluster",
+    ["raft", _quepaxa_case("quepaxa"), "rolling", _quepaxa_case("rolling-quepaxa")],
+    indirect=True,
 )
 def test_tenant_managed_completion(tenant_cluster):
     c = tenant_cluster
@@ -5399,6 +5455,10 @@ def test_tenant_managed_completion(tenant_cluster):
         ]
         counter = "quepaxa_bytes" if c.backend == "quepaxa" else "raft_bytes"
         assert sum(int(s[counter]) for s in stages) > 0, stages
+        if c.backend == "raft" and not os.environ.get("ANTFLY_TENANT_PREVIOUS_BIN"):
+            # A split CLI has several control archives. Maintenance reads
+            # must reach the same accounting owner as Raft persistence.
+            assert sum(int(s["raft_incremental_syncs"]) for s in stages) > 0, stages
         assert sum(int(s["wal_payload_bytes"]) for s in stages) > 0, stages
         _placement_sql(bases[0], "SHOW TENANT MAINTENANCE", ("t0",), expected=400)
         # A synchronous write may be terminal already. Exercise a real,
@@ -5449,11 +5509,26 @@ def test_tenant_managed_completion(tenant_cluster):
 
         assert catalog("prepare")
         assert not catalog(None, 1)["record"]["complete"]
+        candidate = resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN))
+        )
+        previous = c.metadata_command_prefix
+        mixed = not Path(candidate).samefile(previous[0])
+        if mixed:
+            # Upgrade a witness with the reference still outstanding. Make
+            # both generations necessary for the next successful quorum.
+            c.metadata_command_prefix = (candidate, "metadata")
+            _stop(c, True, 2)
+            c.restart_crashed_node(metadata=True, index=2)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+            assert not catalog(None, 2)["record"]["complete"]
         victim = (
             0
             if c.backend == "quepaxa"
             else c.metadata_stable_leader_id(timeout_s=30) - 1
         )
+        if mixed and victim == 2:
+            victim = 0
         _stop(c, True, victim)
         try:
             assert catalog("pin", 1)
@@ -5463,6 +5538,13 @@ def test_tenant_managed_completion(tenant_cluster):
             c.restart_crashed_node(metadata=True, index=victim)
         assert wait_until(c.all_data_nodes_registered, timeout_s=45)
         assert catalog(None)["record"]["complete"]
+        if mixed:
+            c.metadata_command_prefix = previous
+            _stop(c, True, 2)
+            c.restart_crashed_node(metadata=True, index=2)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+            assert catalog(None, 2)["record"]["complete"]
+            c.data_command_prefix = (candidate, "data")
         assert catalog("acknowledge")
         assert catalog("acknowledge", 1)
         assert catalog(None, 2)["record"] is None
@@ -5480,6 +5562,10 @@ def test_tenant_managed_completion(tenant_cluster):
             assert result.status_code == 200, result.text[:200]
             return result.json()["complete"]
 
+        if mixed:
+            _stop(c, False, 1)
+            c.restart_crashed_node(metadata=False, index=1)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
         assert settle("12")
         assert settle("ack-v12")
         assert settle("ack-v12")
@@ -5530,3 +5616,173 @@ def test_tenant_gateway_sdk(tenant_cluster):
         check=True,
         timeout=180,
     )
+
+
+@pytest.mark.parametrize("tenant_cluster", [_quepaxa_case("quepaxa")], indirect=True)
+def test_tenant_data_replacement(tenant_cluster, monkeypatch):
+    """A fresh root at a reused address needs its own node and store ID."""
+    c = tenant_cluster
+    c.repair_placements = True
+    endpoints = _install_document_cluster(c, 2, documents=True)
+    old = c._data_node_command
+
+    def successor(node, api, peer):
+        assert node == 6
+        return old(7, api, peer)
+
+    _stop(c, False, 2)
+    monkeypatch.setattr(c, "_data_node_command", successor)
+    c.restart_crashed_node(metadata=False, index=2)
+
+    def registered():
+        return any(
+            store["node_id"] == 7
+            and store["store_id"] == 7
+            and store["live"]
+            and store["replica_root_incarnation"]
+            and store["status_generation"]
+            for store in c.metadata_snapshot(0)["stores"]
+        )
+
+    assert wait_until(registered, timeout_s=45)
+    response = requests.put(
+        c.metadata_admin_urls[0] + "/internal/v1/nodes/6/shutdown",
+        headers=internal_service_headers(),
+        json={"type": "remove"},
+        timeout=15,
+    )
+    assert response.status_code == 202, response.text[:250]
+    latest = {}
+
+    def active():
+        snapshot = c.metadata_snapshot(0, request_timeout_s=5)
+        reports = next(s for s in snapshot["stores"] if s["node_id"] == 7).get(
+            "group_statuses", []
+        )
+        groups = {
+            item["group_id"]
+            for item in reports
+            if item["local_voter"] and item["voter_count"] == 3
+        }
+        placed = snapshot["placement_intents"]
+        latest["groups"] = groups
+        latest["placements"] = [
+            (p["record"]["group_id"], p["peer_node_ids"]) for p in placed
+        ]
+        return bool(placed) and all(
+            set(intent["peer_node_ids"]) == {4, 5, 7}
+            and intent["record"]["group_id"] in groups
+            for intent in placed
+        )
+
+    assert wait_until(active, timeout_s=150, interval_s=0.5), latest
+    for tenant, status in (("t1", 200), ("ungranted", 403)):
+        response = requests.post(
+            endpoints[2] + "/sql",
+            headers=_headers(tenant, "tenant_docs"),
+            json={"statement": "SELECT account, label FROM tenant_docs"},
+            timeout=15,
+        )
+        assert response.status_code == status, response.text[:200]
+        if status == 200:
+            assert response.json()["rows"] == [["t1", "t1"]]
+        else:
+            assert "rows" not in response.json()
+
+
+@pytest.mark.parametrize("tenant_cluster", [_quepaxa_case("quepaxa")], indirect=True)
+def test_tenant_catalog_replacement(tenant_cluster):
+    """The old disk cannot rejoin and a stale catalog cannot be re-enrolled."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    c = tenant_cluster
+    _install_document_cluster(c, 2, documents=True)
+    for i in range(3):
+        _stop(c, False, i)
+    for i in (2, 0, 1):
+        _stop(c, True, i)
+    dst = c.root / "metadata-3-replicas"
+    parked = c.root / "retired"
+    dst.rename(parked)
+    c.voter_generation = secrets.token_hex(16)
+    plan = c.root / "replacement.json"
+    donors = [
+        {"node": i, "root": str(c.root / f"metadata-{i}-replicas")} for i in (1, 2)
+    ]
+    cmd = c._metadata_command(3, recover=True)
+
+    def repair(sources):
+        plan.write_text(json.dumps({"sources": sources}))
+        return subprocess.run(
+            [*cmd, "--quepaxa-rebuild", str(plan)],
+            check=False,
+            timeout=90,
+            env=c.process_env,
+            capture_output=True,
+            text=True,
+        )
+
+    assert repair([donors[0], donors[0]]).returncode != 0
+    assert not dst.exists()
+    # Model a crash after staging and another between generation
+    # publications. Both retries must converge to the original cut.
+    for attempt in range(4):
+        result = repair(donors)
+        assert result.returncode == 0, result.stderr[-900:]
+        marker = "quepaxa-generation.v1"
+        assert (dst / marker).read_text() == c.voter_generation
+        for donor in donors:
+            assert (Path(donor["root"]) / marker).read_text() == c.voter_generation
+        if attempt == 0:
+            for donor in donors:
+                (Path(donor["root"]) / marker).unlink()
+            dst.rename(dst.with_name(dst.name + ".staging-" + c.voter_generation))
+        if attempt == 1:
+            (Path(donors[1]["root"]) / marker).unlink()
+    stale = cmd.copy()
+    stale[stale.index("--replica-root-dir") + 1] = str(parked)
+    rejected = subprocess.run(
+        stale,
+        env=c.process_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert rejected.returncode != 0 and "WrongVoterGeneration" in rejected.stderr, (
+        rejected.stderr[-600:]
+    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(
+            pool.map(lambda i: c.restart_crashed_node(metadata=True, index=i), range(3))
+        )
+    for i in range(3):
+        c.restart_crashed_node(metadata=False, index=i)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=50)
+    _stop(c, True, 0)
+    try:
+        with requests.Session() as admin:
+            admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            # The normal creation helper requires every process alive.
+            # Observe a fresh committed mutation on the replacement itself
+            # while the other donor is deliberately down.
+            url = c.data_api_urls[1] + "/tables/after_rebuild"
+            deadline = time.monotonic() + 30
+            while True:
+                created = admin.post(url, json={"num_shards": 1}, timeout=30)
+                if (
+                    created.status_code == 503
+                    and created.headers.get("X-Antfly-Raft-Mutation-Outcome")
+                    == "not-applied-v1"
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.1)
+                    continue
+                created.raise_for_status()
+                break
+            assert any(
+                int(table["table_id"]) == int(created.json()["table_id"])
+                for table in c.metadata_snapshot(2, request_timeout_s=10)["tables"]
+            )
+    finally:
+        c.restart_crashed_node(metadata=True, index=0)
