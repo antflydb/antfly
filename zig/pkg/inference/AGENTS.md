@@ -35,6 +35,11 @@ runs the model, at least as fast as that, with matching outputs. Measure
 before other models' work is taken on, and record the figures in the design
 doc.
 
+## Tier 2 models
+
+Qwen3 and Qwen4 are tier 2. They follow the same ops path rule and the same
+speed bar, after the tier 1 models meet theirs.
+
 ## Kernels
 
 Kernel and backend rules are in `src/ops/AGENTS.md`; the family map and
