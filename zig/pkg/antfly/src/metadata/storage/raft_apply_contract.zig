@@ -747,6 +747,12 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_split_matches: StatementSplitStepCheck,
     statement_split_published: struct { table: u64, decision: [32]u8 },
     statement_activation_matches: struct { table: u64, receipt: [124]u8 },
+    statement_mounted_owner: struct {
+        table: u64,
+        shard: u64,
+        challenge: [32]u8,
+        proof: @import("statement_activation.zig").OwnerProof,
+    },
     statement_preparation: u64,
     policy_create_has_capacity: void,
 

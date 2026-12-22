@@ -679,6 +679,18 @@ pub fn Peer(comptime Log: type) type {
         /// A replacement voter must readSnapshot before replay. Local lag
         /// alone says nothing about whether the admitted history changed.
         pub fn submitAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !AppliedPrefix {
+            const index = try self.chooseAtPrefix(admission, request_id, bytes, random, max_rounds);
+            try self.applyThrough(index, sink, max_entries);
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const applied = try self.appliedPrefixLocked(index);
+            try sink.checkResult(self.log.config.group, index, Log.digest(request_id, bytes), applied.cut.hash);
+            return applied;
+        }
+
+        /// Bind the chosen slot under structural admission. Callers must
+        /// release that admission before applying and checking the result.
+        pub fn chooseAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
             try self.validateProposalSize(bytes.len);
             const value = Log.digest(request_id, bytes);
             const started = blk: {
@@ -695,13 +707,7 @@ pub fn Peer(comptime Log: type) type {
                 if (!std.mem.eql(u8, &hash, &admission.cut.hash)) return error.PrefixChanged;
                 break :blk try self.startLocked(admission.cut.index, request_id, bytes, false, value);
             };
-            const index = try self.finishAfter(started, value, random, max_rounds);
-            try self.applyThrough(index, sink, max_entries);
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
-            const applied = try self.appliedPrefixLocked(index);
-            try sink.checkResult(self.log.config.group, index, value, applied.cut.hash);
-            return applied;
+            return self.finishAfter(started, value, random, max_rounds);
         }
 
         /// Read the journal for an exact, locally completed command under the

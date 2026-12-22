@@ -626,6 +626,40 @@ Implementation and qualification are tracked separately.
   before the first drain without consuming a slot. Require a new selection
   and a fresh drain. Preserve Raft-only split and rollback eligibility.
   Both proposal and apply still gate mounted timeline activation.
+- [x] Build 1147 passed all 87 mounted, cohort and API tests. On three
+  voters the successor rejected mutation before publication, refused a
+  stale mount and prefix, then applied one identified row and one idle
+  close. A retry with a later clock returned the original slot. Different
+  rows with the same identity failed without appending. This covers the
+  direct mounted entry point at `1de1152a6f`.
+- [x] Build 1152 passed all 16 mounted tests with no skips or leaks.
+  The three-voter runtime fixture checks cancellation before dispatch,
+  one slot per distinct write, and no duplicate slot for an identified
+  retry. Only a rejected prefix permits reproposal. Release structural
+  admission after selection, before applying the chosen slot. Retry
+  local writer contention at that slot. Report an unknown outcome when
+  dispatch might have succeeded.
+- [x] Run idle maintenance against the mounted quorum without a Raft
+  leader. Sample a fixed clock at the previous write, then twice at the
+  next second. Only the first sweep at the new boundary advances the log.
+  Build 1149 initially assumed a fresh write always needed an immediate
+  heartbeat. The write itself closes through its assigned time.
+- [x] On the same three voters, reject an unlabelled BEGIN without
+  appending. Prepare an ordinary mutation and check the old row remains
+  visible. Commit and stop before completion. A fresh dispatcher reads
+  the durable decision, validates its original prefix with a new quorum,
+  seals and retires in exactly two slots, then reads the new row.
+  The test replaces the coordinator in process on the same storage mount.
+- [x] Build 1154 passed the full component ladder (112 tests, zero
+  skipped, failed or leaked) after adding the missing metadata projection
+  to the separate storage client. Round-trip the signed proof through the
+  projection request and verify it again. Storage checks enrollment and
+  signer together. This does not exercise remote activation or supersede
+  the earlier Raft workload results.
+- [ ] Qualify multi-group recovery on mounted voters with a remote
+  participant, remount or compaction during delivery, pending expiry,
+  and terminal purge. Require stale jobs to stop and the next scan to
+  recover from storage. Exercise the background scheduler separately.
 - [ ] Connect discovery and the replicated preparation CAS end to end.
   Preserve the Raft-only split and rollback guards. Qualify pre-drain
   owner loss, partial installation and coordinator loss through activation

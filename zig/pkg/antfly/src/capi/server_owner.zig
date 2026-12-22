@@ -2876,7 +2876,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_split_basis, .statement_split_base, .statement_activation_page, .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
+                .statement_split_basis, .statement_split_base, .statement_activation_page, .statement_pending_page, .statement_activation_matches, .statement_mounted_owner, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -2929,6 +2929,15 @@ pub fn metadataApplyStoreProjection(
                         .statement_split_published => |input| {
                             const published = handle.store.statementSplitPublished(group_id, input.table, input.decision, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                             break :blk metadataProjectionJson(alloc, out_json, published);
+                        },
+                        .statement_mounted_owner => |input| {
+                            // Resolve enrollment, current placement and the signer together
+                            // in the storage owner's metadata read transaction.
+                            handle.store.verifyMountedStatementOwner(group_id, input.table, input.shard, input.challenge, input.proof, budget) catch |err| switch (err) {
+                                error.InvalidTimelineOwner => break :blk metadataProjectionJson(alloc, out_json, false),
+                                else => break :blk storageOwnerStatusFromError(err),
+                            };
+                            break :blk metadataProjectionJson(alloc, out_json, true);
                         },
                         .statement_activation_matches => |input| {
                             const matches = handle.store.statementActivationMatches(group_id, input.table, input.receipt, budget) catch |err| break :blk storageOwnerStatusFromError(err);

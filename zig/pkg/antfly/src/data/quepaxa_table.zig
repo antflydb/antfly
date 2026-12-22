@@ -298,6 +298,7 @@ pub const TableHost = struct {
         fence: metadata.CatalogRouteFence,
         participant: ?[16]u8,
         deadline_ns: u64,
+        cancellation: types.CancellationToken = .none,
     };
 
     /// Read-only evidence, never a Raft term or install acknowledgement.
@@ -1193,6 +1194,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         /// one applied state. The configuration is a replay identity only.
         fn statementWait(self: *Self, read: *const TableHost.StatementRead) !ConsensusWait {
             const fence = read.fence;
+            try read.cancellation.check();
+            try fence.admission_cancellation.check();
             if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null or
                 self.binding.fk_reservation != null or self.apply.kernel_owner_source != read.owner or
                 fence.route.execution != .raft or fence.route.group_id != self.peer.log.config.group or
@@ -1203,7 +1206,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try target.validate();
             const remaining = read.deadline_ns -| @import("antfly_platform").time.monotonicNs();
             if (remaining == 0) return error.DeadlineExceeded;
-            var quorum = self.workWait(.none);
+            var quorum = self.workWait(read.cancellation);
+            quorum.clock.cancellation = fence.admission_cancellation;
             quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.nowNs() +| remaining);
             return quorum;
         }
@@ -1440,12 +1444,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const timeline = installed.value.fence.statement_timeline orelse return error.MissingTimelineBaseline;
             const now = try admission.Admission.atPrefix(group, timeline, current.proof);
             const probe = current.observed.progress;
+            if (action == .mutation) {
+                const rows = action.mutation.rows;
+                if (rows.transaction != null) try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.purge != null else false) else try requireRows(rows);
+                if (try runtime.DataServer.requiredRaftBatchProtocolVersion(alloc, rows) > active) return error.UnsupportedRaftBatchProtocolVersion;
+            }
             const identity: ?RequestIdentity = if (action == .mutation and action.mutation.request_id != null) blk: {
                 const id = action.mutation.request_id.?;
                 if (id == 0) return error.InvalidRequestIdentity;
-                var rows = action.mutation.rows;
-                rows.seed_report = null;
-                try requireRows(rows);
+                const rows = action.mutation.rows;
                 if (rows.sync_level != .write or read.participant != null or action.mutation.decision != null) return error.IdentifiedBatchUnsupported;
                 const canonical = try @import("raft_batch.zig").encodeIdentifiedRows(alloc, read.table, rows);
                 defer alloc.free(canonical);
@@ -1455,7 +1462,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (try self.peer.committedRequest(alloc, request.id)) |original| {
                     defer original.content.deinit(alloc);
                     if (original.index > prefix.cut.index) return error.PrefixChanged;
-                    try validateStatementRoute(alloc, read);
+                    var replay_admission = try self.admitStatement(alloc, read, action, target);
+                    defer replay_admission.deinit();
                     if (!std.meta.eql(try request_identity.fromAdmitted(original.content.bytes()), @as(?request_identity.Digest, request.digest)))
                         return error.RequestConflict;
                     const outcome = self.peer.commandResult(original.index, request.id, original.content.bytes(), self.sink) catch
@@ -1481,22 +1489,65 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const bytes = if (identity) |request| try request_identity.addToBatch(alloc, request.digest, plain) else plain;
             defer if (identity != null) alloc.free(bytes);
             if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
-            try validateStatementRoute(alloc, read);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const id = if (identity) |request| request.id else random.int(u128) | 1;
-            const applied = try quorum.run(.admission, Peer.submitAtPrefix, .{
-                self.peer, prefix, id, bytes, random, self.max_rounds, self.sink, self.max_entries,
-            });
-            return applied.cut.index;
+            const index = chosen: {
+                var gate = try self.admitStatement(alloc, read, action, target);
+                defer gate.deinit();
+                _ = try quorum.nextWait();
+                var dispatched = false;
+                break :chosen quorum.runTracked(.row, Peer.chooseAtPrefix, .{
+                    self.peer, prefix, id, bytes, random, self.max_rounds,
+                }, &dispatched) catch |err| switch (err) {
+                    error.PrefixChanged => return err,
+                    else => return if (dispatched) error.RaftBatchWriteOutcomeUnknown else err,
+                };
+            };
+            // Apply may re-enter the write source. A chosen slot is never
+            // reproposed to resolve local writer contention.
+            while (true) {
+                quorum.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
+                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                        _ = quorum.nextWait() catch return error.RaftBatchWriteOutcomeUnknown;
+                        self.peer.io.sleep(.fromMilliseconds(1), .awake) catch return error.RaftBatchWriteOutcomeUnknown;
+                        continue;
+                    },
+                    else => return error.RaftBatchWriteOutcomeUnknown,
+                };
+                break;
+            }
+            const outcome = self.peer.commandResult(index, id, bytes, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
+            _ = try outcome.requireSuccess();
+            return index;
         }
 
-        fn validateStatementRoute(alloc: std.mem.Allocator, read: *const TableHost.StatementRead) !void {
+        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, action: TableHost.StatementAction, target: @import("statement_entry.zig").Target) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
             // The local baseline can precede metadata publication. Require
             // the currently published route even on the first mutation.
+            const source = &self.apply.write_source;
             const remaining = read.deadline_ns -| @import("antfly_platform").time.monotonicNs();
             if (remaining == 0) return error.DeadlineExceeded;
-            try catalog.validateCatalogRouteFenceUntil(alloc, read.owner.catalog, read.table, read.fence, read.owner.catalog.budget(null).nowNs() +| remaining);
+            const deadline = source.catalog.budget(null).nowNs() +| remaining;
+            const rows = if (action == .mutation) action.mutation.rows else types.BatchRequest{};
+            var gate = try source.acquireProposalAdmission(alloc, read.table, read.fence, deadline, read.cancellation, if (rows.transaction) |txn| switch (txn) {
+                .begin => .begin,
+                .resolve => .decision,
+                else => .ordinary,
+            } else .ordinary);
+            errdefer gate.deinit();
+            if (action == .mutation) {
+                var routing = try catalog.authoritativeTableRoutingSnapshot(alloc, source.catalog, read.table, deadline) orelse return error.TopologyChanged;
+                defer routing.deinit(alloc);
+                try self.checkRouting(alloc, read.table, read.fence, &routing, rows, false, false);
+                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation) orelse return error.InvalidTimelineOwner;
+                defer verified.deinit(alloc);
+                var checked = target;
+                checked.descriptor = verified.view();
+                if (!std.meta.eql(try checked.admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
+            }
+            try checkActive(source, read.fence, read.cancellation, deadline);
+            return gate;
         }
 
         fn captureMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix) !TableHost.StatementCut {
@@ -2285,6 +2336,23 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true, null, null);
         }
 
+        fn validateTransaction(self: *Self, req: types.BatchRequest, fence: metadata.CatalogRouteFence, allow_cleanup: bool) !void {
+            const txn = req.transaction orelse return error.UnsupportedTableCommand;
+            if (self.binding.native_first or req.restore_staging_scope != null or req.commit_requires == .direct_enrichments)
+                return error.UnsupportedTableCommand;
+            // Phase-two delivery can acknowledge consensus before local
+            // application. The coordinator keeps the participant enlisted
+            // until recovery confirms application at write level.
+            if (req.sync_level == .propose and txn != .resolve) return error.UnsupportedTableCommand;
+            switch (txn) {
+                .begin => |begin| if (begin.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
+                .prepare => |prepare| if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
+                .resolve, .acknowledge, .acknowledge_many => {},
+                .cleanup => if (!allow_cleanup or req.sync_level != .write) return error.ShardWorkChanged,
+                else => return error.UnsupportedTableCommand,
+            }
+        }
+
         fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, parent_generation: bool, identity: ?RequestIdentity, merge: ?*const merge_write.Admission) !void {
             if (!self.publicServing()) return error.UnsupportedTableCommand;
             // Public ingress attaches this local callback even to an ordinary
@@ -2346,20 +2414,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .shard_id = fence.route.identity_namespace.shard_id,
                     .range_id = fence.route.identity_namespace.range_id,
                 })) return error.IdentityNamespaceMismatch;
-            } else if (req.transaction) |txn| {
-                if (self.binding.native_first or req.restore_staging_scope != null or req.commit_requires == .direct_enrichments)
-                    return error.UnsupportedTableCommand;
-                // Phase-two delivery can acknowledge consensus before local
-                // application. The coordinator keeps the participant enlisted
-                // until recovery confirms application at write level.
-                if (req.sync_level == .propose and txn != .resolve) return error.UnsupportedTableCommand;
-                switch (txn) {
-                    .begin => |begin| if (begin.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
-                    .prepare => |prepare| if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
-                    .resolve, .acknowledge, .acknowledge_many => {},
-                    .cleanup => if (work_token == null or req.sync_level != .write) return error.ShardWorkChanged,
-                    else => return error.UnsupportedTableCommand,
-                }
+            } else if (req.transaction != null) {
+                try self.validateTransaction(req, fence, work_token != null);
             } else try requireRows(req);
             const minimum = try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req);
             const required_protocol = if (merge != null) @max(row_protocol, minimum) else writeProtocol(req);
@@ -3108,7 +3164,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The queue owner already fetched this catalog cut while
                 // admitting the write. Reuse it to skip futile grouping at
                 // the same revision, and check the profile on the next cut.
-                self.write_queue.incompatible_revision = routing.snapshot.value.catalog_revision;
+                // Mounted timeline writes bypass the queue owner.
+                if (fence.statement_timeline == null) self.write_queue.incompatible_revision = routing.snapshot.value.catalog_revision;
                 if (grouped) return error.IncompatibleQueuedRows;
                 if (self.binding.native_first) return error.UnsupportedTableCommand;
             }

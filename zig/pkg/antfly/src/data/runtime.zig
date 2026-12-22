@@ -8067,7 +8067,7 @@ pub const DataServer = struct {
     fn scheduleStatementClose(self: *DataServer) !void {
         if (!statementProtocolReady()) return;
         const runtime = self.backend_runtime orelse return;
-        if (self.data_raft == null or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
+        if ((self.data_raft == null and self.quepaxa_shards == null) or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.dataRaftMonotonicNs() < self.statement_retry_ns.load(.acquire) or self.statement_sweeping.swap(true, .acq_rel)) return;
         errdefer self.statement_sweeping.store(false, .release);
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .operation = "runStatementClose", .run = runStatementClose, .deinit = finishStatementClose });
@@ -8094,7 +8094,7 @@ pub const DataServer = struct {
         // One authoritative table projection per contiguous batch. This
         // only supplies candidate routes. Each proposal still takes its own
         // write admission, validates current placement and checks its exact
-        // completed Raft prefix under the append mutex.
+        // completed prefix under the corresponding consensus admission.
         var batch: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
         defer if (batch) |*snapshot| snapshot.deinit(self.alloc);
         // Budget actual close attempts separately from the in-memory scan.
@@ -8125,8 +8125,14 @@ pub const DataServer = struct {
             const close_deadline = self.dataRaftMonotonicNs() +| operation_ns;
             for (0..3) |attempt| {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
-                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline) catch |err| switch (err) {
+                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, self.dataRaftRealtimeNs()) catch |err| switch (err) {
                     error.NotLeader, error.TopologyChanged => break,
+                    // A different prefix won or we lost a quorum reply.
+                    // Resample on a later sweep and never resend this close.
+                    error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown => {
+                        self.statement_close_deferred = true;
+                        break;
+                    },
                     error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
                         self.statement_close_deferred = true;
                         break;
@@ -8220,6 +8226,13 @@ pub const DataServer = struct {
                 const now = limits.clock.nowRealtimeNs();
                 try recovery.requireExpired(job.decision, try driver.coordinator(), now, limits.cutoff_ns);
                 try driver.check();
+                if (proof.quepaxa != null) {
+                    const mounted = try driver.coordinatorMount();
+                    return server.submitMountedStatementBatch(mounted, server.alloc, fence, job.table, .{
+                        .sync_level = .write,
+                        .transaction = .{ .resolve = .{ .txn_id = job.id, .status = .aborted, .commit_version = now } },
+                    }, .fromAtomic(&server.background_jobs_shutdown), null, .{ .deadline = driver.peers.deadline, .expired = &job.decision });
+                }
                 // Only Raft apply makes this a decision. A later scan reads
                 // the outcome and resumes delivery, including lost replies.
                 try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, group, job.table, .{
@@ -8241,6 +8254,11 @@ pub const DataServer = struct {
 
     // The callback can run while native maintenance holds a lease. Copy a
     // bounded hint only. Concurrent scans retry collisions on their next pass.
+    pub fn enqueueTimelineRecoveryForTest(self: *DataServer, table: []const u8, id: [16]u8, lineage: [16]u8, incarnation: [16]u8, decision: @import("kernel_owner_abi").StatementParticipantResult) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        try enqueueTimelineRecovery(self, table, id, lineage, incarnation, decision, 0);
+    }
+
     fn enqueueTimelineRecovery(ptr: *anyopaque, table: []const u8, id: [16]u8, lineage: [16]u8, incarnation: [16]u8, decision: @import("kernel_owner_abi").StatementParticipantResult, retry_cut: u64) anyerror!void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
@@ -8283,10 +8301,28 @@ pub const DataServer = struct {
             }
         }
 
+        fn coordinatorMount(self: *@This()) !*@import("quepaxa_table.zig").TableHost {
+            const shards = self.job.server.quepaxa_shards orelse return error.SqlRelationOwnerChanged;
+            return switch (shards.route(self.job.decision.groups[0])) {
+                .mounted => |host| host,
+                else => error.SqlRelationOwnerChanged,
+            };
+        }
+
         fn checkOnce(self: *@This()) !void {
             const server = self.job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             if (platform_time.monotonicNs() >= self.peers.deadline) return error.Timeout;
+            if (self.proof.quepaxa != null) {
+                // The cursor can advance past its own seal and retire entries.
+                // Require a fresh quorum to attest the original mounted prefix.
+                // A compacted proof or remount ends this job. A later scan
+                // reconstructs it from the durable coordinator record.
+                const mounted = try self.coordinatorMount();
+                try mounted.readSafetyBarrier().validateRetainedProof(self.job.decision.groups[0], self.proof, self.peers.deadline, .fromAtomic(&server.background_jobs_shutdown));
+                if (mounted != try self.coordinatorMount()) return error.SqlRelationOwnerChanged;
+                return;
+            }
             if (!server.data_raft_mutex.tryLock()) return error.ReadUnavailable;
             defer server.data_raft_mutex.unlock();
             // A prior send can itself have advanced the coordinator log.
@@ -8342,6 +8378,11 @@ pub const DataServer = struct {
                 .purge => .{ .cleanup = .{ .txn_id = job.id, .cutoff_timestamp = job.retry_cut, .retained_cutoff_timestamp = job.retry_cut } },
             };
             try self.check();
+            if (job.server.quepaxa_shards) |shards| switch (shards.route(group)) {
+                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, job.table, request, .fromAtomic(&job.server.background_jobs_shutdown), null, .{ .deadline = self.peers.deadline }),
+                .unavailable => return error.ReadUnavailable,
+                .raft => {},
+            };
             try job.server.proposeRaftBatchGroupWithLeaderWait(alloc, group, job.table, request, .{ .discovery = .catalog, .write_route_fence = dest }, self.peers.deadline -| platform_time.monotonicNs());
         }
     };
@@ -8372,6 +8413,11 @@ pub const DataServer = struct {
             if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
                 peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
                 !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline)) return error.TopologyChanged;
+            if (server.quepaxa_shards) |shards| switch (shards.route(group)) {
+                .mounted => return readStatementParticipant(server, self.alloc, group, self.table, id, peer, self.deadline),
+                .unavailable => return error.ReadUnavailable,
+                .raft => {},
+            };
             const raft = server.data_raft orelse return error.UnsupportedOperation;
             const host = raft.host.http_host.host;
             const observation = blk: {
@@ -8474,7 +8520,11 @@ pub const DataServer = struct {
                 try antfly.public_api.table_catalog.validateRaftBegin(source.catalog, table_name, fence, txn.begin.topology_epoch, budget);
             }
             if (route.expired_coordinator) |expected| {
-                if (route.allow_remote_forward or route.required_local_term != sample.before.term or
+                const local_authority = if (sample.before.quepaxa != null)
+                    route.required_local_term == null and sample.before.term == 0
+                else
+                    route.required_local_term != null and route.required_local_term == sample.before.term;
+                if (route.allow_remote_forward or !local_authority or
                     txn != .resolve or txn.resolve.status != .aborted or txn.resolve.statement_abort_group != 0)
                     return error.InvalidTimelineDecision;
                 const policy = @import("../storage/server_transaction_recovery_contract.zig").Config{};
@@ -8558,7 +8608,15 @@ pub const DataServer = struct {
         return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .digest = digest };
     }
 
-    fn tryCloseStatementRange(self: *DataServer, batch: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64) !void {
+    pub fn closeStatementRangeForTest(self: *DataServer, table_id: u64, table: []const u8, group: u64, physical_ns: u64) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        var snapshot: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
+        defer if (snapshot) |*value| value.deinit(self.alloc);
+        const duration = 5 * std.time.ns_per_s;
+        try self.tryCloseStatementRange(&snapshot, table_id, table, group, self.write_source.catalog.budget(null).nowNs() +| duration, self.dataRaftMonotonicNs() +| duration, physical_ns);
+    }
+
+    fn tryCloseStatementRange(self: *DataServer, batch: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, physical_ns: u64) !void {
         const owner = self.kernel_owner_source orelse return;
         // No apply fence, write admission or owner lease is held yet. Join
         // a nearby Raft turn rather than repeatedly losing the same try-lock.
@@ -8571,10 +8629,15 @@ pub const DataServer = struct {
             const elapsed = (self.dataRaftMonotonicNs() -| close_start) / std.time.ns_per_ms;
             if (elapsed >= 100) std.log.warn("slow statement close group={d} phase={s} elapsed_ms={d}", .{ group, @tagName(phase), elapsed });
         };
-        const before = self.captureStatementProof(group, platform_time.monotonicNs() +| slice) catch |err| switch (err) {
+        const mounted: ?*@import("quepaxa_table.zig").TableHost = if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
+            .mounted => |host| host,
+            .unavailable => return error.ReadUnavailable,
+            .raft => null,
+        } else null;
+        const raft_proof = if (mounted == null) self.captureStatementProof(group, platform_time.monotonicNs() +| slice) catch |err| switch (err) {
             error.Timeout => return error.ReadUnavailable,
             else => return err,
-        };
+        } else null;
         phase = .catalog;
         const catalog = self.write_source.catalog;
         const routes = antfly.public_api.table_catalog;
@@ -8606,6 +8669,30 @@ pub const DataServer = struct {
         const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
         var desc = try owner.loadDescriptorWithDeadline(self.alloc, group, table, owner_deadline);
         defer desc.deinit(self.alloc);
+        if (mounted) |host| {
+            phase = .observe;
+            const read = @import("quepaxa_table.zig").TableHost.StatementRead{
+                .owner = owner,
+                .table = table,
+                .descriptor = desc,
+                .fence = fence,
+                .participant = null,
+                .deadline_ns = platform_time.monotonicNs() +| (deadline -| self.dataRaftMonotonicNs()),
+                .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            };
+            const cut = try host.observeStatement(read);
+            // All voters propose the same physical boundary per sweep.
+            // Exact-prefix admission serializes competing closes without
+            // inventing a Raft leader for a mounted group.
+            const second = std.time.ns_per_s;
+            const physical = physical_ns / second * second;
+            if (cut.observed.progress.progress.idleClose(physical) == null) return;
+            phase = .append;
+            _ = try host.submitStatement(read, cut, .{ .close = physical });
+            phase = .accepted;
+            return;
+        }
+        const before = raft_proof orelse return error.ReadUnavailable;
         const commands = @import("statement_entry.zig");
         const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
         const digest = try target.admissionDigest(self.alloc);
@@ -8613,7 +8700,7 @@ pub const DataServer = struct {
         phase = .observe;
         const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
-        const through = probe.progress.idleClose(self.dataRaftRealtimeNs()) orelse return;
+        const through = probe.progress.idleClose(physical_ns) orelse return;
         const encoded = try commands.encode(self.alloc, target, .{ .close = through }, null);
         defer self.alloc.free(encoded);
         phase = .admission;
@@ -21009,6 +21096,90 @@ pub const DataServer = struct {
         return next;
     }
 
+    fn submitMountedStatementBatch(
+        self: *DataServer,
+        mounted: *@import("quepaxa_table.zig").TableHost,
+        alloc: std.mem.Allocator,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table: []const u8,
+        incoming: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        id: ?u128,
+        recovery: ?struct {
+            deadline: u64,
+            expired: ?*const @import("kernel_owner_abi").StatementParticipantResult = null,
+        },
+    ) !void {
+        var req = incoming;
+        req.seed_report = null;
+        if (req.transaction) |txn| {
+            if (txn == .cleanup and recovery == null) return error.ShardWorkChanged;
+        }
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        try fence.validate();
+        try cancellation.check();
+        try fence.admission_cancellation.check();
+        const timeline = fence.statement_timeline orelse return error.InvalidTimelineOwner;
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const group = fence.route.group_id;
+        const now = owner.catalog.budget(null).nowNs();
+        const allowance = if (recovery) |operation| operation.deadline -| platform_time.monotonicNs() else 5 * std.time.ns_per_s;
+        const until = @min(owner.catalog.routeFenceDeadline(fence) orelse std.math.maxInt(u64), now +| allowance);
+        const remaining = until -| now;
+        if (remaining == 0) return error.DeadlineExceeded;
+        const deadline = self.dataRaftMonotonicNs() +| remaining;
+        var budget = ObservationBudget{ .deadline = platform_time.monotonicNs() +| remaining };
+        var desc = try owner.loadDescriptorWithDeadline(alloc, group, table, until);
+        defer desc.deinit(alloc);
+        const participant = try @import("statement_entry.zig").transactionId(req);
+        while (true) {
+            try cancellation.check();
+            try fence.admission_cancellation.check();
+            if (platform_time.monotonicNs() >= budget.deadline) return error.DeadlineExceeded;
+            const input = (try self.sampleStatementAdmission(alloc, group, table, fence, desc, req, .{
+                .discovery = .catalog,
+                .visibility_cancellation = cancellation,
+                .write_route_fence = fence,
+                .allow_remote_forward = false,
+                .expired_coordinator = if (recovery) |operation| operation.expired else null,
+            }, deadline)) orelse return;
+            if (input.before.quepaxa == null) return error.ReadUnavailable;
+            const shards = self.quepaxa_shards orelse return error.ReadUnavailable;
+            switch (shards.route(group)) {
+                .mounted => |current| if (current != mounted) return error.ReadUnavailable,
+                else => return error.ReadUnavailable,
+            }
+            const proposal_time = self.dataRaftRealtimeNs();
+            _ = mounted.submitStatement(.{
+                .owner = owner,
+                .table = table,
+                .descriptor = desc,
+                .fence = fence,
+                .participant = participant,
+                .deadline_ns = budget.deadline,
+                .cancellation = cancellation,
+            }, .{ .proof = input.before, .observed = .{ .progress = input.probe, .participant = input.participant } }, .{ .mutation = .{
+                .rows = req,
+                .request_id = id,
+                .decision = if (input.decision) |*plan| plan else null,
+                .clock = .{
+                    .physical = proposal_time,
+                    .lineage = timeline.lineage,
+                    .history_commit_ns = if (@import("history_clock_entry.zig").eligible(req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
+                },
+            } }) catch |err| switch (err) {
+                // Only a rejected prefix is safe to resample. Never repeat
+                // a dispatched mutation after an ambiguous quorum result.
+                error.PrefixChanged => {
+                    try self.waitForStatementObservation(&budget, error.ReadUnavailable);
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+    }
+
     fn localRaftBatchGroupRoutedWithCancellation(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -21026,7 +21197,10 @@ pub const DataServer = struct {
             return;
         }
         if (self.quepaxa_shards) |host| switch (host.route(fence.route.group_id)) {
-            .mounted => |table_host| return table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation),
+            .mounted => |table_host| return if (fence.statement_timeline != null)
+                self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, null, null)
+            else
+                table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation),
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
             .raft => {},
         };
@@ -21053,7 +21227,10 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (fence.route.execution != .raft) return error.IdentifiedBatchUnsupported;
         if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
-            .mounted => |table_host| return table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
+            .mounted => |table_host| return if (fence.statement_timeline != null)
+                self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, id, null)
+            else
+                table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
             .raft => {},
         };
@@ -61644,7 +61821,7 @@ fn consumerTests() type {
             // The probe must never open a cold owner to advance idle time.
             server.kernel_owner_source = null;
             var close_batch: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
-            try server.tryCloseStatementRange(&close_batch, 1, "docs", 21, deadline, deadline);
+            try server.tryCloseStatementRange(&close_batch, 1, "docs", 21, deadline, deadline, server.dataRaftRealtimeNs());
             try std.testing.expect(close_batch == null);
             try std.testing.expectError(error.NotLeader, server.appendStatementInstallLocked(21, .{
                 .incarnation = 7,
