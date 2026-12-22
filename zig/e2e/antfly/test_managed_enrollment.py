@@ -7082,6 +7082,20 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def protected_text_part():
+            # Public source text still needs both grants when the private
+            # values control only the separator and the field number.
+            return reads.execute(
+                "SELECT split_part(replace('first/second', '/', '-'), "
+                "CASE WHEN l.notes = %s THEN '-' ELSE '/' END, "
+                "strpos('ab', CASE WHEN r.notes = %s THEN 'b' ELSE 'a' END)) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (label_marker, rows[0][2]),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def conditional_values():
             return reads.execute(
                 "SELECT r._id, coalesce(nullif(l.notes, %s), r.notes), "
@@ -7513,6 +7527,11 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (None, None),
                 (None, None),
             ]
+            assert protected_text_part() == [
+                ("second",),
+                ("first-second",),
+                ("first-second",),
+            ]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
                 (split_key, rows[1][2], rows[1][2], rows[1][2]),
@@ -7724,6 +7743,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             conditional_projection,
             derived_bytes,
             protected_text,
+            protected_text_part,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -7839,6 +7859,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             conditional_projection,
             derived_bytes,
             protected_text,
+            protected_text_part,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -7942,6 +7963,15 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 reads.execute(reversed_bounds, (lower, upper), prepare=True).fetchall()
                 == expected
             )
+
+        prefix_query = (
+            "SELECT _id, visits, notes FROM range_records "
+            "WHERE starts_with(_id, %s) ORDER BY _id"
+        )
+        for prefix in ("0-", split_key, "z-", "missing", ""):
+            assert reads.execute(prefix_query, (prefix,), prepare=True).fetchall() == [
+                row for row in rows if row[0].startswith(prefix)
+            ]
 
         # Pull one row per request from the upper shard's retained snapshot.
         # An in-place update between pages must be visible only to a new read.
@@ -8515,6 +8545,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             conditional_projection,
             derived_bytes,
             protected_text,
+            protected_text_part,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,

@@ -75,10 +75,12 @@ const ScalarInputs = struct {
         }
         // Text conversions can disclose protected bytes through either
         // argument, including a row-dependent choice of encoding.
-        for ([_][]const u8{ "nullif", "digest", "convert_from", "convert_to", "starts_with" }) |builtin| {
+        for ([_][]const u8{ "nullif", "digest", "convert_from", "convert_to", "starts_with", "strpos" }) |builtin| {
             if (std.mem.eql(u8, name, builtin)) return 2;
         }
-        if (std.mem.eql(u8, name, "hmac")) return 3;
+        for ([_][]const u8{ "hmac", "replace", "split_part" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return 3;
+        }
         for ([_][]const u8{ "coalesce", "greatest", "least" }) |builtin| {
             if (std.mem.eql(u8, name, builtin)) return 0;
         }
@@ -1533,5 +1535,25 @@ test "managed text conversions bind nested input and encoding dependencies" {
     try ScalarInputs.visitProjection(inputs, &folded);
     try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
     const malformed: Scalar = .{ .call = .{ .name = "convert_to", .args = &.{&folded} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+}
+
+test "managed text extraction binds protected delimiters and positions" {
+    const Scalar = local.sql_ast.Scalar;
+    const text: Scalar = .{ .literal = .{ .string = "one-two" } };
+    const delimiter: Scalar = .{ .column = "delimiter" };
+    const position: Scalar = .{ .column = "position" };
+    const part: Scalar = .{ .call = .{ .name = "split_part", .args = &.{ &text, &delimiter, &position } } };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "position", "unrelated", "delimiter" },
+        .selected = &selected,
+    };
+    try ScalarInputs.visitProjection(inputs, &part);
+    try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2));
+    try std.testing.expect(!directAggregate(&part));
+    const malformed: Scalar = .{ .call = .{ .name = "split_part", .args = &.{ &text, &delimiter } } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }

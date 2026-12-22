@@ -482,6 +482,10 @@ pub const WalReplicaState = struct {
     }
 
     fn openOwner(alloc: std.mem.Allocator, layout: storage_mod.ReplicaPathLayout, cfg: WalReplicaStateConfig) !WalReplicaState {
+        const managed_wal = cfg.wal.directory_keyring != null;
+        if (cfg.managed_row_log and !managed_wal) return error.InvalidReplicaState;
+        if (managed_wal) try @import("../../storage/replica_protection.zig").Journal.validateBoundWriter(&cfg.wal);
+
         var io_impl = threaded_io_limits.initService(alloc);
         errdefer io_impl.deinit();
 
@@ -508,8 +512,6 @@ pub const WalReplicaState = struct {
         errdefer alloc.free(log_dir);
         const snapshot_dir = try alloc.dupe(u8, layout.snapshot_dir);
         errdefer alloc.free(snapshot_dir);
-        const managed_wal = cfg.wal.directory_keyring != null;
-        if (cfg.managed_row_log and !managed_wal) return error.InvalidReplicaState;
         var enrolled = false;
         if (managed_wal) {
             const key_path = try std.fs.path.join(alloc, &.{ wal_dir, "directory.key" });
@@ -2312,6 +2314,18 @@ test "managed replica WAL authenticates consensus entries and applied progress a
         .checkpoint_replay_bytes_threshold = 0,
         .applied_watermark_persist_interval = 1,
     };
+    {
+        var invalid = options;
+        invalid.wal.read_only = true;
+        try std.testing.expectError(error.InvalidConfiguration, WalReplicaState.init(a, layout, invalid));
+        invalid.wal.read_only = false;
+        invalid.wal.no_sync = true;
+        try std.testing.expectError(error.InvalidConfiguration, WalReplicaState.init(a, layout, invalid));
+        invalid.wal.no_sync = false;
+        invalid.wal.directory_keyring.?.owner = "";
+        try std.testing.expectError(error.InvalidReplicaEnrollment, WalReplicaState.init(a, layout, invalid));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));
+    }
     const marker = "patient-record-39447-with-private-lab-results";
     {
         var state = try WalReplicaState.init(a, layout, options);

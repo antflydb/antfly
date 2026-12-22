@@ -112,8 +112,9 @@ fn parseS2kCount(value: []const u8) !u8 {
 
 // PostgreSQL consumes a signed decimal prefix, taking a missing prefix
 // as zero. Never wrap an excessive count into an accepted work factor.
-fn boundedDecimal(value: []const u8, maximum: u32) !u32 {
-    if (value.len == 0) return error.PgpInvalidOption;
+fn boundedDecimal(token: []const u8, maximum: u32) !u32 {
+    const value = numericPrefix(token);
+    if (value.len == 0) return 0;
     const negative = value[0] == '-';
     const digits = if (negative or value[0] == '+') value[1..] else value;
     var result: u32 = 0;
@@ -126,7 +127,16 @@ fn boundedDecimal(value: []const u8, maximum: u32) !u32 {
     return result;
 }
 
-fn parseBoolOption(value: []const u8) bool {
+// The pgcrypto option lexer separates tokens on space, tab and LF.
+// atoi additionally skips CR, vertical tab and form feed inside a token.
+// Apply this only to numeric options, including the integrity checks.
+fn numericPrefix(token: []const u8) []const u8 {
+    return std.mem.trimStart(u8, token, "\r\x0b\x0c");
+}
+
+fn parseBoolOption(token: []const u8) bool {
+    const value = numericPrefix(token);
+    if (value.len == 0) return false;
     // PostgreSQL uses atoi and tests whether the result is nonzero.
     const digits = if (value[0] == '+' or value[0] == '-') value[1..] else value;
     var count: u32 = 0;
@@ -144,7 +154,7 @@ pub fn parseOptions(options: []const u8) !Options {
 pub fn parseOptionsFor(options: []const u8, operation: enum { encrypt, decrypt }) !Options {
     var result: Options = .{};
     var remaining = options;
-    const spaces = " \t\r\n";
+    const spaces = " \t\n";
     while (remaining.len != 0) {
         const comma = std.mem.indexOfScalar(u8, remaining, ',') orelse remaining.len;
         const pair = remaining[0..comma];
@@ -1606,6 +1616,17 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     for ([_][]const u8{ "", "unicode-mode=0", "unicode-mode=garbage", "unicode-mode=1,unicode-mode=0" }) |option|
         try std.testing.expect(!(try parseOptions(option)).unicode_mode);
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("unicode-mode="));
+}
+
+test "pgcrypto numeric options apply atoi whitespace only inside numeric tokens" {
+    const opts = try parseOptions("s2k-mode=\r3,s2k-count=\x0c1025\rmore,sess-key=\x0b1,unicode-mode=\r");
+    try std.testing.expectEqual(@as(?u8, 1), opts.s2k_count_code);
+    try std.testing.expect(opts.separate_session_key);
+    try std.testing.expect(!opts.unicode_mode);
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo\r=aes256"));
+    try std.testing.expectError(error.PgpUnsupportedCipher, parseOptions("cipher-algo=aes256\r"));
+    for ([_][]const u8{ "disable-mdc=\x0c1", "disable-mdc=\x0b-1", "debug=\r+1", "s2k-mode=\r1" }) |option|
+        try std.testing.expectError(error.PgpInvalidOption, parseOptions(option));
 }
 
 test "pgcrypto Unicode mode sets the literal type only for text" {

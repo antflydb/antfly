@@ -1188,6 +1188,25 @@ pub const Context = struct {
 
         fn collectScalar(ctx: Context, expr: *const ast.Scalar, negative: bool) anyerror!KeyInterval {
             switch (expr.*) {
+                .call => |call| {
+                    if (negative or call.operator or call.aggregate != null or call.window != null or call.star or
+                        call.distinct or call.filter != null or call.subquery != null or call.within_group != null or
+                        !std.mem.eql(u8, call.name, "starts_with") or call.args.len != 2 or
+                        call.args[0].* != .column or !std.mem.eql(u8, call.args[0].column, "_id") or call.args[1].* != .literal) return .{};
+                    var interval = try comparison(ctx, .gte, call.args[1].literal);
+                    const prefix = (interval.bounds.lower orelse return interval).key;
+                    // Routing compares raw key bytes. Increment the last
+                    // non-FF byte, dropping the suffix. Limit scratch even
+                    // for oversized parameters. The residual checks all bytes.
+                    var end = @min(prefix.len, 1024);
+                    while (end > 0 and prefix[end - 1] == 0xff) end -= 1;
+                    if (end > 0) {
+                        const successor = try ctx.arena.dupe(u8, prefix[0..end]);
+                        successor[end - 1] += 1;
+                        interval.bounds.upper = .{ .key = successor, .inclusive = false };
+                    }
+                    return interval;
+                },
                 .unary => |unary| return if (unary.op == .not) collectScalar(ctx, unary.operand, !negative) else .{},
                 .in_list => |list| {
                     if (list.negated != negative or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return .{};
@@ -7558,6 +7577,14 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
             return table;
         }
 
+        fn prefixScan(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const bounds = request.managed_primary_bounds;
+            try std.testing.expect(request.row_goal == null);
+            try std.testing.expectEqualStrings("2", (bounds.lower orelse return error.TestExpectedEqual).key);
+            try std.testing.expectEqualStrings("3", (bounds.upper orelse return error.TestExpectedEqual).key);
+            try std.testing.expect(bounds.lower.?.inclusive and !bounds.upper.?.inclusive);
+            return TestBackend.scan(ptr, a, table, request);
+        }
         fn alternatives(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
             const bounds = request.managed_primary_bounds;
             try std.testing.expect(request.row_goal == null);
@@ -7605,6 +7632,15 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         try std.testing.expectEqualStrings("3", matching.output.rows[0][0].string);
         try std.testing.expectEqualStrings("4", matching.output.rows[1][0].string);
     }
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+    {
+        var prepared = try compiler.compile(a, "SELECT _id FROM things WHERE starts_with(_id, $1) LIMIT 1", .{});
+        defer prepared.deinit();
+        var matching = try execute(a, backend, &prepared, &.{.{ .string = "2" }}, .{});
+        defer matching.deinit();
+        try std.testing.expectEqual(@as(usize, 1), matching.output.rows.len);
+        try std.testing.expectEqualStrings("2", matching.output.rows[0][0].string);
+    }
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
         "SELECT _id FROM things WHERE _id IN ('5', '2', NULL, '5') LIMIT 2",
@@ -7641,6 +7677,8 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     for ([_][]const u8{
         "SELECT _id FROM things WHERE _id = '2' OR id IS NOT NULL",
         "SELECT _id FROM things WHERE NOT (_id > '2' AND id IS NULL)",
+        "SELECT _id FROM things WHERE NOT starts_with(_id, '2')",
+        "SELECT _id FROM things WHERE starts_with(_id, '')",
         "SELECT _id FROM things WHERE _id NOT IN ('2', '5')",
     }) |sql| {
         var prepared = try compiler.compile(a, sql, .{});

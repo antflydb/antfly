@@ -105,16 +105,28 @@ pub const Journal = union(enum) {
     quepaxa: QuePaxa,
     history: QuePaxa,
 
-    /// The caller retains the owner buffer until open returns. Both the
-    /// native and opaque WAL implementations copy key options at open.
-    pub fn bind(self: Journal, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, access: Access) !void {
-        if (keyring.len == 0 or options.directory_keyring != null or options.no_sync or options.resolvedBackend() != .lsm or
+    fn validateOptions(options: anytype, keyring: []const u8, access: Access) !void {
+        if (keyring.len == 0 or options.no_sync or options.resolvedBackend() != .lsm or
             (options.read_only and access != .retained)) return error.InvalidConfiguration;
-        // The native owner also accepts direct physical protection. Reject
-        // conflicting sources before writing the caller's buffer or options.
         if (@hasField(@TypeOf(options.*), "lsm_options") and
             (options.lsm_options.directory_key != null or options.lsm_options.wal_protection != null))
             return error.InvalidConfiguration;
+    }
+
+    /// Policy-bound replicas may enter with an opaque owner and an existing
+    /// binding. Require the same durability and key-source rules as bind()
+    /// before creating a writer lease or any snapshot directories.
+    pub fn validateBoundWriter(options: anytype) !void {
+        const keys = options.directory_keyring orelse return error.InvalidConfiguration;
+        if (keys.owner.len == 0) return error.InvalidReplicaEnrollment;
+        try validateOptions(options, keys.keyring_path, if (keys.create_if_missing) .provision else .recover);
+    }
+
+    /// The caller retains the owner buffer until open returns. Both the
+    /// native and opaque WAL implementations copy key options at open.
+    pub fn bind(self: Journal, options: anytype, buffer: *OwnerBuffer, keyring: []const u8, access: Access) !void {
+        if (options.directory_keyring != null) return error.InvalidConfiguration;
+        try validateOptions(options, keyring, access);
         const owner = switch (self) {
             .raft => |identity| try identity.encode(buffer),
             .quepaxa => |identity| try identity.encode(buffer, .wal),
@@ -155,6 +167,11 @@ test "replica protection shared WAL admission distinguishes recovery and retaine
             try std.testing.expectEqualStrings(expected, options.directory_keyring.?.owner);
             try std.testing.expectEqual(mode == .provision, options.directory_keyring.?.create_if_missing);
             try std.testing.expectEqual(mode == .retained, options.read_only);
+            if (mode == .retained) {
+                try std.testing.expectError(error.InvalidConfiguration, Journal.validateBoundWriter(&options));
+            } else {
+                try Journal.validateBoundWriter(&options);
+            }
             try std.testing.expectError(error.InvalidConfiguration, journal.bind(&options, &buffer, "other", mode));
         }
         const NativeOptions = struct {

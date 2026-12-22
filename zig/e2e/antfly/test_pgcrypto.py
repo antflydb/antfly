@@ -664,6 +664,8 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 "convert-crlf=ok text",
                 "s2k-mode=3=2",
                 "s2k-count=1024 rest",
+                "cipher-algo\r=aes256",
+                "cipher-algo=aes256\r",
             ):
                 for db in (reference, antfly):
                     with pytest.raises(psycopg.Error) as invalid:
@@ -679,6 +681,8 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 "disable-mdc=1",
                 "disable-mdc=1x",
                 "disable-mdc=-1",
+                "disable-mdc=\f1",
+                "disable-mdc=\v-1",
                 "debug=1",
                 "s2k-digest-algo=md5",
                 "s2k-digest-algo=ripemd160",
@@ -718,6 +722,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     )
                     for option, cipher_id, hash_id in (
                         ("s2k-mode=3,disable-mdc=0", 7, 2),
+                        ("s2k-mode=\r3,s2k-count=\f1024,sess-key=\v0", 7, 2),
                         ("s2k-mode=+03_0,disable-mdc=off,debug=0", 7, 2),
                         ("s2k-mode=3x,s2k-count=1025extra,disable-mdc=0junk", 7, 2),
                         ("cipher-algo=aes", 7, 2),

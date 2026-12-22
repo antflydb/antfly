@@ -2293,7 +2293,10 @@ The [two-volume trial](../scripts/bench/test_embedded_volume_recovery.py)
 uses disposable encrypted APFS or LUKS2 storage. It writes a synthetic
 encrypted Lite source and exports an authenticated archive. After closing
 the source and removing its key, the test remounts the backup volume and
-checks the archive digest. Each restore uses a fresh destination key on
+checks the archive digest. The importer also verifies the pre-remount
+SHA-256 during the restore. A separate import with a one-bit change to
+the expected digest must leave the target file unchanged.
+Each restore uses a fresh destination key on
 the separate data volume. With backup storage offline, the test remounts
 the data volume, rejects missing and incorrect keys and starts a new
 process to verify every row, the text index and two passes of the same
@@ -2307,8 +2310,15 @@ first. Set `ANTFLY_LIBRARY` to its absolute path.
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
   ANTFLY_RESTORE_ROWS=32768 ANTFLY_RESTORE_TRIALS=3 \
-  python3 -m pytest -s -q scripts/bench/test_embedded_volume_recovery.py
+  python3 -m pytest -s -q scripts/bench/test_embedded_volume_recovery.py -k indexed_archive
 ```
+
+Set `ANTFLY_RESTORE_MIXED_INDEXES=1` to add 128-dimensional dense and
+sparse vectors and a graph ring spanning write batches. Verification
+walks every edge in both directions at creation, after import and after
+remount. Each reader runs two passes of up to 128 queries per search
+index. The graph walk retains only one adjacency result at a time.
+The file checks include a known dense vector and search term.
 
 Set `ANTFLY_RECOVERY_MAX_PEAK_RSS_BYTES` to a positive integer to
 enforce a per-trial peak across recovery and cold verification. The
@@ -2316,6 +2326,14 @@ reported `recovery_peak_rss_bytes` is the larger of two independent
 process peaks, including every row and search check. It excludes export,
 the test harness and the operating system's filesystem cache. A failed
 limit check reports the trial measurements before failing the test.
+
+With `ANTFLY_RESTORE_MIXED_INDEXES=1` and 8,193 rows, stripped
+ReleaseFast SDK `7ee83da2e3ae` restored the 31,872,539-byte archive
+`1455eb5a6321` across two encrypted APFS volumes. Peak recovery RSS
+was 436 MiB against a 1 GiB limit. The separate reader peaked at
+224 MiB with the backup offline. It verified 8,193 incoming and
+8,193 outgoing edges, every row and both passes of text, dense and
+sparse search. A separate wrong-digest import preserved the target hash.
 
 Two encrypted APFS trials of library `dce67635359d` used the same
 51,165,660-byte archive (`d12dca8769a8`) and independent destination
@@ -8085,17 +8103,23 @@ branches under `OR`. This keeps the key restrictions in expressions like
 with no usable key restriction spans the entire keyspace. Contradictory
 branches contribute no keys. Sparse lists can still scan intervening rows.
 SQL evaluates the full predicate before applying the result limit.
+A positive `starts_with(_id, prefix)` with a literal or bound parameter
+also narrows the scan. The upper bound uses the byte successor of at
+most 1,024 prefix bytes. Empty or negated prefixes impose no bounds.
 
-Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`
-and `starts_with`. A conversion requires grants for any protected inputs
-to both the value and the encoding expression, even inside a conditional.
+Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
+`starts_with`, `strpos`, `replace` and `split_part`. All operands require
+the corresponding grants, including a protected encoding, delimiter
+or field position inside a conditional.
 
 The local six-process [managed range test](e2e/antfly/test_managed_enrollment.py)
-passed with stripped Debug CLI `14cfa5f4d43c`. It exercised prepared
-negated bounds across a shard split and checked a nested conversion
-over two protected join inputs before and after grant changes.
+passed with stripped Debug CLI `b78491442db3`. It exercised prepared
+prefix and negated bounds across a shard split. It checked nested
+conversions and text extraction controlled by two protected join inputs
+before and after grant changes.
 The [pgwire interoperability test](e2e/antfly/test_pgcrypto.py) also
-passed with that binary, including signed SHA-crypt round counts.
+passed with that binary, including signed SHA-crypt round counts,
+numeric option whitespace and rejection of integrity downgrades.
 
 Managed expressions also support `length`, `octet_length` and `bit_length`.
 For text, `length` counts characters. For `bytea` it counts raw bytes,
@@ -9916,6 +9940,10 @@ means zero. For example, `s2k-mode=3x,disable-mdc=off` retains iterated
 S2K and integrity protection. A second equals sign or a second token
 in one value is invalid. A count cannot overflow into a lower work
 factor. Explicit `debug=0` is accepted and diagnostics remain disabled.
+Space, tab and LF separate tokens. Numeric parsing also skips leading
+carriage returns, vertical tabs and form feeds inside a token. This
+applies to the integrity setting as well. A nonzero `disable-mdc`
+remains invalid with any of these prefixes.
 
 Symmetric decryption accepts legacy OpenPGP session headers with one,
 two or four length bytes and skips optional outer marker packets under
@@ -10224,6 +10252,11 @@ its projection. The drills rejected a wrong projection key, authenticated
 each voter's independent envelopes, and preserved catalog table IDs or job
 receipts across cold quorum recovery. The cold quorums also accepted new
 writes. [Metadata migration drill](bench/consensus/hosted_metadata_encryption_migration.py)
+
+Raft validates preconfigured encrypted WAL writers before creating
+replica directories. The shared Raft and QuePaxa admission check rejects
+read-only handles, disabled sync, empty keyring paths and conflicting
+protection options. An empty bound owner also fails admission.
 
 The migration command binds the retained WAL through the same journal
 policy as live Raft and QuePaxa replicas. Verification opens the existing
@@ -13028,6 +13061,46 @@ ANTFLY_BENCH_PROTECTED_POSTING_PAGES=1 zig build lsm-backend-test \
   -Dtest-filter='enrolled HBC posting metadata reuses'
 ```
 
+#### Paired SDK search after page reuse
+
+The [paired reader](../scripts/bench/directory_search_encryption.py)
+alternates two stripped ReleaseFast SDK builds in fresh processes on
+the same encrypted APFS directory. It discards one warmup per reader,
+checks expected IDs on both passes and hashes the database files around
+each series. File hashing warms the filesystem cache. The CLI changes
+only `directory.key` and the runner removes the writer keyring before
+repeating with the successor. These medians exclude database open.
+
+| Workload and credentials | Baseline first / repeat (ms) | Candidate first / repeat (ms) |
+|---|---:|---:|
+| Dense, writer | 536.63 / 527.29 | 527.47 / 528.38 |
+| Dense, successor | 540.50 / 536.15 | 533.51 / 530.53 |
+| Full text, writer | 16.17 / 14.71 | 16.50 / 14.75 |
+| Full text, successor | 16.49 / 15.19 | 16.42 / 14.45 |
+
+On macOS arm64, libraries `ca60734ee436` and `7ee83da2e3ae` used CLI
+`825e11933b23`. The dense case used eight pairs of 512 self searches
+over 16,384 rows. Readers reported no dense sidecar count and recovered
+16,384 vectors from the native WAL. The first-pass median p95 with
+the writer key was 1.166 ms and 1.142 ms respectively. The full-text
+case used four pairs of 256 searches over 4,096 rows. These builds
+include other changes. The small differences across passes do not
+establish a consistent end-to-end speedup.
+
+From the repository root, point `BASELINE` and `ANTFLY_LIBRARY` at
+distinct builds and `ANTFLY_BIN` at the rewrap CLI. For the text case,
+omit `--dense-dimensions` and use the smaller counts above.
+
+```sh
+PYTHONPATH=py/packages/embedded/src TMPDIR="$ENCRYPTED_VOLUME" \
+  python3 scripts/bench/directory_search_encryption.py \
+  --work-dir "$ENCRYPTED_VOLUME" --binary "$ANTFLY_BIN" \
+  --baseline "$BASELINE" --library "$ANTFLY_LIBRARY" \
+  --rows 16384 --searches 512 --dense-dimensions 128 --trials 8
+```
+
+#### Mixed directory recovery
+
 Set `ANTFLY_LIBRARY` and `ANTFLY_BIN` to the stripped library and CLI.
 From the repository root, use a disposable encrypted volume for both
 `TMPDIR` and `--work-dir`.
@@ -13044,7 +13117,10 @@ The separate [remount test](../scripts/bench/test_embedded_volume_recovery.py)
 passed on encrypted APFS with 1,025 rows. It scanned files for selected
 plaintext markers, removed the writer keyring after rewrap, detached and
 reattached the volume, and repeated the probes in a new process. It checked
-that remount and read-only recovery preserved every file hash. Run it with
+that remount and read-only recovery preserved every file hash. Before
+detaching the volume, the test rejects the retired key and deletes its
+last link. After remount it rejects missing credentials, a mismatched
+owner and incorrect key bytes with the successor's key ID. Run it with
 `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` and the same SDK and CLI settings.
 
 ### Directory key providers and recovery
