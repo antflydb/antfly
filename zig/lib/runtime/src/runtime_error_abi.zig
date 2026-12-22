@@ -4217,12 +4217,12 @@ test "signed native restore admission refusal retains its exact callback identit
     const rejected = error.NativeRestoreManifestRequired;
     const wire = statusFromErrorWithFallback(rejected, error.RestoreJobPersistenceUnavailable);
     try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
-    try std.testing.expectEqual(@as(c_int, 1258), wire.detail);
+    try std.testing.expectEqual(@as(c_int, 1261), wire.detail);
     try std.testing.expectEqual(rejected, errorFromStatus(wire));
 }
 
 test "native archive streaming preserves retryable callback identities" {
-    for ([_]anyerror{ error.BackupWriteCipherPolicyMismatch, error.RemoteUnavailable }, 1261..) |failure, detail| {
+    for ([_]anyerror{ error.BackupWriteCipherPolicyMismatch, error.RemoteUnavailable }, 1264..) |failure, detail| {
         const wire = statusFromError(failure);
         try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
         try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
@@ -5111,7 +5111,7 @@ test "native lock recovery receives the external decision conflict across archiv
 test "checkpoint rollout errors retain their behavior and identity across runtime callbacks" {
     const errors = [_]anyerror{ error.CheckpointLeaderUnavailable, error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation, error.InvalidCheckpointProofPolicy, error.CheckpointProofDowngrade };
     const codes = [_]Code{ .unavailable, .invalid_argument, .invalid_argument, .conflict, .conflict, .conflict, .conflict, .forbidden };
-    for (errors, codes, 1245..) |err, code, detail| {
+    for (errors, codes, 1248..) |err, code, detail| {
         const wire = statusFromError(err);
         try std.testing.expectEqual(@backingInt(code), wire.code);
         try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
@@ -5122,7 +5122,7 @@ test "checkpoint rollout errors retain their behavior and identity across runtim
 test "native backup recovery key waits retain their runtime boundary identity" {
     const wire = statusFromError(error.NativeBackupRestoreKeyringUnavailable);
     try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
-    try std.testing.expectEqual(@as(c_int, 1265), wire.detail);
+    try std.testing.expectEqual(@as(c_int, 1268), wire.detail);
     try std.testing.expectEqual(error.NativeBackupRestoreKeyringUnavailable, errorFromStatus(wire));
 }
 

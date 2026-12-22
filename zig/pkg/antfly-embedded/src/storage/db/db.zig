@@ -22559,11 +22559,16 @@ pub const DB = struct {
             return result;
         }
 
+        var verify_only = false;
         if (effective_options.replica_local_only) {
             // Followers can retire an initial-build marker once ordered
             // publications have populated the canonical index. They cannot
             // replay sources or build a shadow through this path.
-            const retire_only = entry.intent.work_class == .initial_build and
+            verify_only = entry.intent.work_class == .initial_build and
+                (entry.intent.trigger == .catalog_admission or entry.intent.trigger == .replay_artifact_unavailable) and
+                entry.intent.automation != .paused and
+                entry.intent.root_generation == self.core.root_generation and
+                entry.intent.group_id == self.localRepairGroupId() and
                 (entry.intent.kind == .dense_vector or entry.intent.kind == .sparse_vector) and
                 entry.intent.source_replay_state == .complete and
                 entry.intent.candidate_relative_path == null and
@@ -22575,7 +22580,7 @@ pub const DB = struct {
                 const config = self.core.index_manager.get(entry.intent.index_name) orelse break :blk false;
                 break :blk try self.isReplicaLocalIndexRepair(alloc, config.*);
             };
-            if ((!local and !retire_only) or effective_options.activation_check == null) {
+            if ((!local and !verify_only) or effective_options.activation_check == null) {
                 result.deferred = true;
                 return result;
             }
@@ -22586,17 +22591,13 @@ pub const DB = struct {
                 },
                 else => return err,
             };
-            if (retire_only) {
+            if (verify_only) {
                 const ordered = blk: {
                     var read = try self.core.store.beginReadTxn();
                     defer read.abort();
                     break :blk try @import("artifact_publication.zig").authority(&read) != null;
                 };
-                if (ordered) {
-                    if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
-                }
-                result.deferred = true;
-                return result;
+                if (!ordered) return .{ .repair_id = repair_id, .deferred = true };
             }
         }
 
@@ -22909,12 +22910,22 @@ pub const DB = struct {
             else => return err,
         };
 
+        // The follower shares the reserved counter bootstrap above, including
+        // its snapshot delta, cancellation and retry controls. Its authority
+        // ends at verification of this existing generation.
+        if (verify_only) checkArtifactRepairActivationOwner(effective_options) catch |err| switch (err) {
+            error.RepairOwnershipLost => return .{ .repair_id = repair_id, .deferred = true },
+            else => return err,
+        };
+
         // Check the exact index generation before the shared enrichment
         // producer fence. Other indexes can legitimately advance that global
         // runtime while this managed admission is already complete. Letting
         // unrelated producer work win here keeps a healthy durable intent at
         // the head of a one-slot repair queue forever.
         if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
+
+        if (verify_only) return .{ .repair_id = repair_id, .deferred = true };
 
         // Progressive admission has already published a trustworthy canonical
         // generation. Keep serving and advancing that generation instead of
@@ -39843,6 +39854,7 @@ pub const DB = struct {
         else
             null;
         defer if (census_budget) |*budget| budget.deinit();
+        var local_plan_pending = false;
         var prepared_census: ?@import("artifact_stream_progress.zig").Prepared = null;
         defer if (prepared_census) |*value| value.deinit();
         var prepared_inventory: ?@import("artifact_chunk_inventory_progress.zig").Prepared = null;
@@ -39890,6 +39902,14 @@ pub const DB = struct {
                 preparation_error = err;
                 break :blk null;
             };
+            // A committed census may reach a follower before the local
+            // materializer installs its catalog. Capture the same read view
+            // and plan that failed preparation, only on the drift path.
+            if (preparation_error != null and preparation_error.? == error.ArtifactCatalogDrift and opts.replication_applied_lsn_marker == null) {
+                const local = try inventory.catalogs(&read);
+                local_plan_pending = !std.mem.eql(u8, &local.digest(), &command.catalog_digest) or
+                    !plan.plan().matchesArtifactInventory(local);
+            }
         }
         if (command.mode == .append_chunks or command.mode == .prune_chunks) {
             if (self.core.index_manager.resource_manager) |manager| {
@@ -40066,6 +40086,10 @@ pub const DB = struct {
         if (ordered_value.value.command.binding.epoch != command.authority_epoch or
             !std.mem.eql(u8, &ordered_value.value.command.binding.digest, &command.catalog_digest) or
             !std.mem.eql(u8, &ordered_value.value.command.namespace, &namespace)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation);
+        // Only the exact current Raft command can wait for local admission.
+        // An obsolete epoch or digest still receives its durable rejection
+        // above. Leave the apply receipt untouched for the progress driver.
+        if (local_plan_pending) return error.StorageOwnerAdmissionPending;
         if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < publication.executionIdentityEffectProtocol(command.producer_scope_key, command.mutations.len)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held, &replication_mutation);
         if (command.mode != .publish) {
             var txn = try self.core.store.beginWriteTxn();
@@ -40247,6 +40271,12 @@ pub const DB = struct {
             };
         }
         const prepared_value = if (prepared) |*value| value else return error.ArtifactCatalogCorrupt;
+        // Preparation authenticates the vector against the ordered catalog.
+        // The local counter and replay target also require the matching
+        // consumer. Never advance the receipt past an uninstalled generation.
+        if (command.producer_kind == .index and opts.replication_applied_lsn_marker == null and
+            self.core.index_manager.coverageGenerationForIndex(command.producer_name) != command.producer_generation)
+            return error.StorageOwnerAdmissionPending;
         var batch_ctx = self.batchContext();
         const replay = prepared_replay orelse return error.ArtifactCatalogCorrupt;
         const sequence = self.core.store.reserveNextReplaySequence(1);

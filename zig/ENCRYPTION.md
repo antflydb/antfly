@@ -12503,8 +12503,17 @@ the parent document key.
 Stripped macOS Debug CLI `4e108a7850c4` passed generated and chunked
 QuePaxa recovery and the standalone native and portable chunked restore
 cases on encrypted APFS. Raft did not consistently reach complete
-publication on all voters in that build. These runs do not cover
-generated vectors across membership changes.
+publication on all voters in that build.
+
+Stripped macOS Debug CLI `187904823c08` passed three consecutive
+encrypted Raft runs for each of the two generated vector cases. Each
+run uses a write acknowledgment on insert and full index visibility
+on overwrite. Raft waits for the matching local consumer generation
+before acknowledging vector apply. Followers can initialize a missing
+physical counter from committed artifacts under the repair ownership
+fence. They cannot replay the provider or create a replacement through
+that verification path. These runs do not cover generated vectors
+across membership changes.
 
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
