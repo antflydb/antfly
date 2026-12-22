@@ -99,8 +99,8 @@ fn migrateVoter(comptime voters: usize, a: std.mem.Allocator, io: std.Io, reques
 
     var wal_owner: [192]u8 = undefined;
     var projection_owner: [192]u8 = undefined;
-    const journal_owner = try replica_wal.directoryOwner(&wal_owner, "quepaxa-wal", config);
-    const metadata_owner = try replica_wal.directoryOwner(&projection_owner, "quepaxa-metadata", config);
+    const journal_owner = try replica_wal.directoryOwner(&wal_owner, .wal, config);
+    const metadata_owner = try replica_wal.directoryOwner(&projection_owner, .metadata, config);
     var wal_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = request.wal_keyring };
     var metadata_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = request.metadata_keyring };
     const wal_key: lsm.DirectoryKey = .{ .io = io, .provider = wal_ring.provider(), .owner = journal_owner };

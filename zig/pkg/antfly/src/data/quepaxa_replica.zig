@@ -294,7 +294,7 @@ pub fn Replica(comptime voters: usize) type {
                 try journal.sync(true);
             }
             {
-                var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, "quepaxa-wal");
+                var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, .wal);
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
@@ -487,7 +487,7 @@ pub fn Replica(comptime voters: usize) type {
                 try journal.sync(true);
             }
             {
-                var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, "quepaxa-wal");
+                var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, .wal);
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, donor.snapshot, compaction);
                 defer log.deinit();

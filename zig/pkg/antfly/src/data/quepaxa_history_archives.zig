@@ -39,11 +39,9 @@ const TransferAudit = struct {
 
     fn verify(self: *TransferAudit, io: std.Io, file: std.Io.File, image: Snapshot.NativeFile, epoch: u64) !void {
         if (!image.protected_native) return error.InvalidApplicationSnapshot;
-        const ring_path = try replica_wal.keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING") orelse return error.InvalidConfiguration;
-        const encoded = try replica_wal.keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE") orelse return error.InvalidConfiguration;
-        if (encoded.len != self.scope.len * 2) return error.InvalidConfiguration;
-        _ = try std.fmt.hexToBytes(&self.scope, encoded);
-        if (std.mem.allEqual(u8, &self.scope, 0)) return error.InvalidConfiguration;
+        const ring_path = try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING") orelse return error.InvalidConfiguration;
+        const encoded = try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE") orelse return error.InvalidConfiguration;
+        self.scope = try @import("../storage/replica_protection.zig").transferScope(encoded);
         const before = try std.Io.Dir.cwd().statFile(io, ring_path, .{});
         var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = ring_path };
         const authority: managed.Authority = .{ .scope = self.scope, .provider = ring.provider() };
@@ -231,7 +229,7 @@ pub fn Archive(comptime Replica: type) type {
                 const journal_path = try source.path(a, path);
                 defer a.free(journal_path);
                 {
-                    var original = try replica_wal.readRetained(io, journal_path.ptr, config, "quepaxa-wal");
+                    var original = try replica_wal.readRetained(io, journal_path.ptr, config, .wal);
                     defer original.close();
                     var log = try recoverSource(a, &original, config, cut, self.peer.config.key, source.generation);
                     defer log.deinit();
@@ -282,7 +280,7 @@ pub fn Archive(comptime Replica: type) type {
             defer a.free(journal_path);
             const archive = try a.create(Self);
             errdefer a.destroy(archive);
-            archive.journal = try replica_wal.readRetained(io, journal_path.ptr, manifest.config, "quepaxa-history-archive");
+            archive.journal = try replica_wal.readRetained(io, journal_path.ptr, manifest.config, .history);
             errdefer archive.journal.close();
             archive.log = try recoverHistory(a, io, dir, &archive.journal, manifest, peer.key, null, null);
             errdefer archive.log.deinit();
@@ -334,14 +332,12 @@ pub fn Archive(comptime Replica: type) type {
             if (initial.kind != .file or protection.kind != .file) return error.InvalidHistoryArchiveManifest;
             const ring_stat = try std.Io.Dir.cwd().statFile(io, ring, .{});
             var owner_buf: [192]u8 = undefined;
-            const owner = try replica_wal.directoryOwner(&owner_buf, "quepaxa-history-archive", config);
+            var options: @import("../storage/wal_runtime.zig").WalOptions = .{ .backend = .lsm };
+            try replica_wal.bindJournal(&options, &owner_buf, config, .history, ring, .retained);
+            const owner = options.directory_keyring.?.owner;
             const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ path, wal_name }, 0);
             defer a.free(journal_path);
-            var journal = try Wal.open(journal_path.ptr, @import("../storage/wal_runtime.zig").WalOptions{
-                .backend = .lsm,
-                .read_only = true,
-                .directory_keyring = .{ .owner = owner, .keyring_path = ring, .create_if_missing = false },
-            });
+            var journal = try Wal.open(journal_path.ptr, options);
             defer journal.close();
             var transfer = TransferAudit{ .alloc = a };
             defer if (transfer.keys) |keys| keys.deinit(a);
@@ -401,7 +397,7 @@ pub fn Archive(comptime Replica: type) type {
             if (!try directoryExists(io, journal_source.dir, wal_name)) return null;
             const path = try journal_source.path(a, source);
             defer a.free(path);
-            var journal = try replica_wal.readRetained(io, path.ptr, config, "quepaxa-wal");
+            var journal = try replica_wal.readRetained(io, path.ptr, config, .wal);
             defer journal.close();
             var original = recoverSource(a, &journal, config, cut, peer_config.key, journal_source.generation) catch |err| switch (err) {
                 error.ParentNotSealed => return null,

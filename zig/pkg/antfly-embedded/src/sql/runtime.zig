@@ -1094,9 +1094,90 @@ pub const Context = struct {
         }
     };
 
+    // Keep only the public key interval. A non-key branch invalidates the
+    // whole disjunction. Gaps and NULL semantics stay in the SQL residual.
+    const KeyAlternatives = struct {
+        first: ?[]const u8 = null,
+        last: ?[]const u8 = null,
+
+        fn add(self: *@This(), ctx: Context, input: ast.Value) !bool {
+            const key = switch (input) {
+                .null => return true,
+                .string => |text| text,
+                .parameter => |position| blk: {
+                    if (position == 0) return false;
+                    const datum = try ctx.parameterDatum(position - 1);
+                    if (datum.sql_null) return true;
+                    if (datum.value != .string) return false;
+                    break :blk datum.value.string;
+                },
+                else => return false,
+            };
+            if (key.len == 0) return true;
+            if (self.first == null or std.mem.lessThan(u8, key, self.first.?)) self.first = key;
+            if (self.last == null or std.mem.lessThan(u8, self.last.?, key)) self.last = key;
+            return true;
+        }
+
+        fn collect(self: *@This(), ctx: Context, node: *const ast.Predicate) anyerror!bool {
+            return switch (node.*) {
+                .comparison => |term| term.op == .eq and std.mem.eql(u8, term.field, "_id") and try self.add(ctx, term.value),
+                .disjunction => |pair| try self.collect(ctx, pair.left) and try self.collect(ctx, pair.right),
+                .scalar => |expr| self.collectScalar(ctx, expr),
+                else => false,
+            };
+        }
+
+        fn collectScalar(self: *@This(), ctx: Context, expr: *const ast.Scalar) anyerror!bool {
+            switch (expr.*) {
+                .in_list => |list| {
+                    if (list.negated or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return false;
+                    for (list.values) |item| if (item.* != .literal or !try self.add(ctx, item.literal)) return false;
+                    return true;
+                },
+                .binary => |pair| {
+                    if (pair.op == .@"or") return try self.collectScalar(ctx, pair.left) and try self.collectScalar(ctx, pair.right);
+                    return pair.op == .eq and pair.left.* == .column and std.mem.eql(u8, pair.left.column, "_id") and
+                        pair.right.* == .literal and try self.add(ctx, pair.right.literal);
+                },
+                else => return false,
+            }
+        }
+
+        fn apply(self: @This(), output: *BoundPredicates) void {
+            if (self.first) |first| {
+                output.narrowPrimaryInterval(.gte, first);
+                output.narrowPrimaryInterval(.lte, self.last.?);
+            } else output.empty = true;
+        }
+    };
+
+    fn boundScalarKeys(self: Context, expr: *const ast.Scalar, output: *BoundPredicates) anyerror!void {
+        if (expr.* == .binary and expr.binary.op == .@"and") {
+            try self.boundScalarKeys(expr.binary.left, output);
+            return self.boundScalarKeys(expr.binary.right, output);
+        }
+        var keys: KeyAlternatives = .{};
+        if (try keys.collectScalar(self, expr)) keys.apply(output);
+    }
+
     pub fn conditions(self: Context, table_def: catalog.Table, predicate: ?*const ast.Predicate) !BoundPredicates {
         var conditions_out: BoundPredicates = .{};
         try self.bindConditions(table_def, predicate, &conditions_out);
+        if (table_def.managed_relational != null) {
+            // Intersect point and range restrictions before requesting a
+            // shard grant. Binding and column authorization already ran.
+            var check = conditions_out;
+            if (check.primary_key) |point| {
+                check.narrowPrimaryInterval(.gte, point);
+                check.narrowPrimaryInterval(.lte, point);
+            }
+            const bounds = check.managed_primary_bounds;
+            if (bounds.lower) |lo| if (bounds.upper) |hi| {
+                const order = std.mem.order(u8, lo.key, hi.key);
+                if (order == .gt or (order == .eq and (!lo.inclusive or !hi.inclusive))) conditions_out.empty = true;
+            };
+        }
         // The bound program, including casts and parameter identities, is the
         // authority for exact operands. JSON-only AST lowering cannot prove
         // the comparison domain of NUMERIC versus floating-point values.
@@ -1287,7 +1368,17 @@ pub const Context = struct {
             },
             // Push down only safe conjuncts. The complete bound residual is
             // evaluated before OFFSET/LIMIT/counting or mutation staging.
-            .disjunction, .negation, .scalar => output.complete = false,
+            .disjunction, .negation, .scalar => {
+                output.complete = false;
+                if (table_def.managed_relational != null) {
+                    if (node.* == .scalar) {
+                        try self.boundScalarKeys(node.scalar, output);
+                    } else if (node.* == .disjunction) {
+                        var keys: KeyAlternatives = .{};
+                        if (try keys.collect(self, node)) keys.apply(output);
+                    }
+                }
+            },
         }
         if (output.terms.items.len > 256) return error.SqlProgramLimitExceeded;
     }
@@ -7416,6 +7507,19 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
             return table;
         }
 
+        fn alternatives(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const bounds = request.managed_primary_bounds;
+            try std.testing.expect(request.row_goal == null);
+            try std.testing.expectEqualStrings("2", (bounds.lower orelse return error.TestExpectedEqual).key);
+            try std.testing.expectEqualStrings("5", (bounds.upper orelse return error.TestExpectedEqual).key);
+            try std.testing.expect(bounds.lower.?.inclusive and bounds.upper.?.inclusive);
+            return TestBackend.scan(ptr, a, table, request);
+        }
+        fn unbounded(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const bounds = request.managed_primary_bounds;
+            try std.testing.expect(bounds.lower == null and bounds.upper == null);
+            return TestBackend.scan(ptr, a, table, request);
+        }
         fn scan(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
             const lower = request.managed_primary_bounds.lower orelse return error.TestExpectedEqual;
             const upper = request.managed_primary_bounds.upper orelse return error.TestExpectedEqual;
@@ -7436,6 +7540,45 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     try std.testing.expectEqual(@as(usize, 2), result.output.rows.len);
     try std.testing.expectEqualStrings("3", result.output.rows[0][0].string);
     try std.testing.expectEqualStrings("4", result.output.rows[1][0].string);
+
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+    for ([_][]const u8{
+        "SELECT _id FROM things WHERE _id IN ('5', '2', NULL, '5') LIMIT 2",
+        "SELECT _id FROM things WHERE _id = '2' OR _id = '5' LIMIT 2",
+        "SELECT _id FROM things WHERE _id IN ($1, $2) AND id IS NOT NULL LIMIT 2",
+    }, 0..) |sql, index| {
+        var prepared = try compiler.compile(a, sql, .{});
+        defer prepared.deinit();
+        const args: []const Json = if (index == 2) &.{ .{ .string = "5" }, .{ .string = "2" } } else &.{};
+        var matching = try execute(a, backend, &prepared, args, .{});
+        defer matching.deinit();
+        try std.testing.expectEqual(@as(usize, 2), matching.output.rows.len);
+        try std.testing.expectEqualStrings("2", matching.output.rows[0][0].string);
+        try std.testing.expectEqualStrings("5", matching.output.rows[1][0].string);
+    }
+    for ([_][]const u8{
+        "SELECT _id FROM things WHERE _id > '5' AND _id <= '5'",
+        "SELECT _id FROM things WHERE _id = '2' AND _id < '2'",
+    }) |sql| {
+        var prepared = try compiler.compile(a, sql, .{});
+        defer prepared.deinit();
+        const pages = fixture.pages;
+        var empty = try execute(a, backend, &prepared, &.{}, .{});
+        defer empty.deinit();
+        try std.testing.expectEqual(pages, fixture.pages);
+        try std.testing.expectEqual(@as(usize, 0), empty.output.rows.len);
+    }
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+    for ([_][]const u8{
+        "SELECT _id FROM things WHERE _id = '2' OR id IS NOT NULL",
+        "SELECT _id FROM things WHERE _id NOT IN ('2', '5')",
+    }) |sql| {
+        var prepared = try compiler.compile(a, sql, .{});
+        defer prepared.deinit();
+        var unbounded = try execute(a, backend, &prepared, &.{}, .{});
+        defer unbounded.deinit();
+        try std.testing.expect(unbounded.output.rows.len > 2);
+    }
 }
 
 test "SQL filtered LIMIT hints require a complete bound predicate and remain advisory" {

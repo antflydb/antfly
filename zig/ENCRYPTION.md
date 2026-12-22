@@ -8074,7 +8074,19 @@ Public predicates and ordering use the SQL read path, and direct protected
 projections require the corresponding decrypt roles. The coordinator intersects conjunctive
 `_id` inequalities and sends the interval to metadata and storage.
 Metadata omits shards outside that interval, and the primary cursors seek
-within it. SQL still evaluates the full predicate. A changed receipt
+within it. For a positive `_id IN (...)` or a disjunction of `_id`
+equalities, the planner keeps the smallest and largest candidate keys
+and intersects that interval with other bounds. It can skip a contradictory
+interval. Sparse lists can still scan intervening rows. A negated list or
+a disjunction containing a non-key branch supplies no such bound.
+SQL evaluates the full predicate before applying the result limit.
+
+Managed expressions support `length`, `octet_length` and `bit_length`.
+For text, `length` counts characters. For `bytea` it counts raw bytes,
+including zero bytes. The other two functions measure bytes and bits
+respectively. SQL NULL stays NULL. Each protected operand requires its
+decrypt grant, including operands in a conditional branch that the executor
+might skip. A changed receipt
 aborts the read before row delivery. The stripped pgwire fixture on encrypted APFS verified
 a public filtered and ordered query, a binary private projection, and
 rejection before the first result page when a shard's receipt changes.
@@ -10059,8 +10071,14 @@ uses Zig's SHA-2 routines and fixed-size scratch space. Antfly caps
 SHA-crypt input at 4,096 password bytes and 1,000,000 rounds per call.
 The SQL work budget also covers the quadratic preparation step and all
 rounds. Hitting any of these limits returns SQLSTATE `54000`. Invalid
-generation counts outside PostgreSQL's range return `22023`. Other
-salt algorithms remain unsupported. These compatibility functions
+generation counts outside PostgreSQL's range return `22023`.
+
+For migration, `crypt` can recompute a complete PostgreSQL MD5-crypt
+value beginning with `$1$`. Compare the result to the stored value.
+Antfly rejects raw MD5 settings, malformed values and `gen_salt('md5')`
+with `22023`. The input cap is 4,096 bytes. The statement work budget can
+reject shorter inputs and returns `54000` when exhausted.
+These compatibility functions
 are independent of Antfly account authentication and database keys.
 
 Stripped Debug CLI `341c4bc308bb` passed 14 PostgreSQL 18.7 interoperability
@@ -10552,6 +10570,17 @@ and authenticated WAL directory keys. Reopening served the rows without
 another checkpoint install. Document split and merge on five voters
 and indexed relational split and merge on three and five voters also
 passed with replica-wide plaintext marker scans.
+
+#### Shared replica protection
+
+Raft and QuePaxa use the same [journal binding](pkg/antfly/src/storage/replica_protection.zig)
+for encrypted LSM logs. Binding requires synchronous writes and a single
+keyring. Only provisioning can create a missing enrollment. Recovery
+requires an existing enrollment and retained copies open read-only.
+Raft snapshot rotation parses the canonical WAL owner. QuePaxa binds
+the incarnation, application, group, epoch and node under separate WAL,
+history and metadata prefixes. Checkpoint transfer requires a nonzero
+16-byte deployment scope. Each protocol still controls replay and voting.
 
 #### Rotating ordinary Raft snapshot wrapping keys
 

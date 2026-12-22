@@ -6793,6 +6793,37 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def private_in(first, second):
+            # Repeated keys must not duplicate rows. The same prepared plan
+            # alternates between a two-shard read and an absent endpoint.
+            return sorted(
+                reads.execute(
+                    "SELECT _id, notes FROM range_records WHERE _id IN (%s, %s, %s)",
+                    (second, first, second),
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def private_or(first, second):
+            return sorted(
+                reads.execute(
+                    "SELECT _id, notes FROM range_records WHERE _id = %s OR _id = %s",
+                    (first, second),
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            )
+
+        def check_private_keys():
+            for query in (private_in, private_or):
+                assert query(rows[0][0], rows[-1][0]) == [
+                    (rows[0][0], rows[0][2]),
+                    (rows[-1][0], rows[-1][2]),
+                ]
+                assert query("0-absent", split_key) == [(split_key, rows[1][2])]
+                assert query(split_key, split_key) == [(split_key, rows[1][2])]
+
         # Only the managed input has notes. A bare reference must resolve
         # identically in projections, join residuals and hidden filters.
         def bare_projection():
@@ -6823,6 +6854,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 private_point(split_key, 6)
             for query in (
+                lambda: private_in(rows[0][0], rows[-1][0]),
+                lambda: private_or("0-absent", "z-absent"),
                 bare_projection,
                 lambda: bare_residual(rows[0][2]),
                 bare_filter,
@@ -6854,6 +6887,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert private_point(key, visits) == [(notes,)]
             assert private_point(key, visits + 1) == []
         assert private_rows() == rows
+        check_private_keys()
 
         assert bare_projection() == [("three", rows[0][2])]
         assert bare_residual(rows[0][2]) == [("three", "0-lower")]
@@ -6999,7 +7033,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             return reads.execute(
                 "SELECT r._id, CASE WHEN l.notes IS NULL THEN r.notes "
                 "WHEN l.visits = 13 THEN l.notes ELSE r.notes END, "
-                "l.notes IN (%s, r.notes), l.notes NOT IN (%s, NULL) "
+                "l.notes IN (%s, r.notes), l.notes NOT IN (%s, NULL), "
+                "octet_length(r.notes), bit_length(l.notes), "
+                "length(coalesce(l.notes, r.notes)) "
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
                 (label_marker, label_marker),
@@ -7394,9 +7430,33 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ("z-upper", False, False),
             ]
             assert conditional_projection() == [
-                ("0-lower", label_marker, True, False),
-                (split_key, rows[1][2], None, None),
-                ("z-upper", rows[-1][2], False, None),
+                (
+                    "0-lower",
+                    label_marker,
+                    True,
+                    False,
+                    len(rows[0][2]),
+                    8 * len(label_marker),
+                    len(label_marker),
+                ),
+                (
+                    split_key,
+                    rows[1][2],
+                    None,
+                    None,
+                    len(rows[1][2]),
+                    None,
+                    len(rows[1][2]),
+                ),
+                (
+                    "z-upper",
+                    rows[-1][2],
+                    False,
+                    None,
+                    len(rows[-1][2]),
+                    8 * len(rows[0][2]),
+                    len(rows[0][2]),
+                ),
             ]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
@@ -8352,6 +8412,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert read_after_election(mixed_rows) == expected_mixed
         assert read_after_election(joined_private) == expected_private
         assert read_after_election(joined_rows) == expected_join
+        check_private_keys()
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert matched_ids() == expected_matches
         assert label_pairs() == expected_pairs

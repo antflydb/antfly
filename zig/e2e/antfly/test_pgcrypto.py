@@ -366,6 +366,33 @@ def assert_bcrypt_interoperability(antfly, reference, psycopg):
         assert failure.value.sqlstate == "54000"
 
 
+def assert_legacy_md5_crypt_interoperability(antfly, reference, psycopg):
+    # Only PostgreSQL generates the legacy setting. Antfly can recompute
+    # existing SQL values during migration without issuing new MD5 salts.
+    statement = "SELECT crypt(%s::text, %s::text)"
+    for value in ("", "雪-plain", "p" * 16, "p" * 17, "x" * 73, "y" * 1024):
+        stored = reference.execute(
+            "SELECT crypt(%s::text, gen_salt('md5'))", (value,), prepare=True
+        ).fetchone()[0]
+        assert stored.startswith("$1$")
+        for sample in (value, "different input"):
+            args = (sample, stored)
+            expected = reference.execute(statement, args, prepare=True).fetchone()
+            assert antfly.execute(statement, args, prepare=True).fetchone() == expected
+            assert (expected[0] == stored) == (sample == value)
+    for sql, args, code in (
+        ("SELECT gen_salt('md5')", (), "22023"),
+        (statement, ("sample", "$1$setting"), "22023"),
+        (statement, ("sample", stored[:-1]), "22023"),
+        # The default scalar work budget binds before the absolute byte cap.
+        (statement, ("y" * 4096, stored), "54000"),
+        (statement, ("y" * 4097, stored), "54000"),
+    ):
+        with pytest.raises(psycopg.Error) as failure:
+            antfly.execute(sql, args, prepare=True)
+        assert failure.value.sqlstate == code
+
+
 def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
     sql = "SELECT crypt(%s::text, %s::text)"
     for name, prefix, width in (("sha256crypt", "$5$", 43), ("SHA512CRYPT", "$6$", 86)):
@@ -589,6 +616,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             assert_envelope_interoperability(antfly, reference, psycopg, text, password)
             assert_raw_aes_interoperability(antfly, reference, psycopg)
             assert_bcrypt_interoperability(antfly, reference, psycopg)
+            assert_legacy_md5_crypt_interoperability(antfly, reference, psycopg)
             assert_sha_crypt_interoperability(antfly, reference, psycopg, password)
             assert_hash_and_random_interoperability(
                 antfly, reference, psycopg, text, password

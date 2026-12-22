@@ -308,16 +308,15 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
         defer genesis.deinit();
         var wal_owner: [192]u8 = undefined;
         var projection_owner: [192]u8 = undefined;
-        var wal = try storage.WAL.open(wal_path.ptr, storage.WalOptions{ .backend = .lsm, .directory_keyring = .{
-            .owner = try keys.directoryOwner(&wal_owner, "quepaxa-wal", cfg),
-            .keyring_path = ring,
-            .create_if_missing = genesis.pending,
-        } });
+        var wal_options: storage.WalOptions = .{ .backend = .lsm };
+        try keys.bindJournal(&wal_options, &wal_owner, cfg, .wal, ring, if (genesis.pending) .provision else .recover);
+        try std.testing.expectEqual(pass == 0, wal_options.directory_keyring.?.create_if_missing);
+        var wal = try storage.WAL.open(wal_path.ptr, wal_options);
         defer wal.close();
         var log = try genesis.openLog(a, &wal);
         defer log.deinit();
         var store = try metadata.ApplyStore.init(a, .{ .root_dir = projection, .directory_keyring = .{
-            .owner = try keys.directoryOwner(&projection_owner, "quepaxa-metadata", cfg),
+            .owner = try keys.directoryOwner(&projection_owner, .metadata, cfg),
             .keyring_path = ring,
             .create_if_missing = genesis.pending,
         } });

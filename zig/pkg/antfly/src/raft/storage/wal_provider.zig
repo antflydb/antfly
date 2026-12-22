@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const raft_engine = @import("raft_engine");
+const protection = @import("../../storage/replica_protection.zig");
 const catalog = @import("catalog.zig");
 const host = @import("../host.zig");
 const state_machine = @import("../state_machine/mod.zig");
@@ -448,19 +449,15 @@ pub const WalReplicaProvider = struct {
             else
                 null;
             var config = self.cfg.state;
-            var owner: [128]u8 = undefined;
+            var owner: protection.OwnerBuffer = undefined;
             if (self.cfg.node_wal) |keys| {
-                // Bind the local log and external snapshot payloads to the
-                // physical root and group. Membership changes retain this ID.
-                var root: [16]u8 = undefined;
-                std.mem.writeInt(u128, &root, keys.root_incarnation, .little);
-                config.wal.directory_keyring = .{
-                    .owner = try std.fmt.bufPrint(&owner, "antfly/data-raft/wal/v1/{s}/{d}/{d}", .{
-                        &std.fmt.bytesToHex(root, .lower), record.group_id, record.local_node_id,
-                    }),
-                    .keyring_path = keys.keyring_path,
-                    .create_if_missing = true,
-                };
+                // The snapshot inherits the same stable node identity at open.
+                const journal: protection.Journal = .{ .raft = .{
+                    .root_incarnation = keys.root_incarnation,
+                    .group = record.group_id,
+                    .node = record.local_node_id,
+                } };
+                try journal.bind(&config.wal, &owner, keys.keyring_path, .provision);
             }
             break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, config, bootstrap);
         };

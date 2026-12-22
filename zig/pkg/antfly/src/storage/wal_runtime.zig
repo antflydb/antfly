@@ -32,3 +32,9 @@ pub const StorageBackend = if (storage_source_options.control_only) client.Stora
 pub fn appendAt(wal: *WAL, expected_lsn: u64, data: []const u8) !u64 {
     return wal.appendAt(expected_lsn, data);
 }
+
+pub fn keyringPath(variable: [:0]const u8) !?[]const u8 {
+    const path = @import("antfly_platform").env.getenvSlice(variable) orelse return null;
+    if (path.len == 0) return error.InvalidConfiguration;
+    return path;
+}

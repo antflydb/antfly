@@ -5600,7 +5600,10 @@ const Binder = struct {
                     .@"$single" => if (i == 0) kind.kind else .integer,
                     .@"$pattern_quantified" => if (i == 0) .string else if (i == 1) .json else .boolean,
                     .@"$array_pattern_quantified" => if (i == 0) .string else if (i == 1) .array else .boolean,
-                    .lower, .upper, .length, .octet_length, .trim, .ltrim, .rtrim, .replace, .starts_with, .strpos, .bit_length, .reverse, .translate, .ascii => .string,
+                    // An untyped argument defaults to text. Preserve a resolved
+                    // bytea input so length never measures its display encoding.
+                    .length, .octet_length, .bit_length => if ((try self.infer(arg, depth + 1)).kind == .bytea) .bytea else .string,
+                    .lower, .upper, .trim, .ltrim, .rtrim, .replace, .starts_with, .strpos, .reverse, .translate, .ascii => .string,
                     .concat_ws => if (i == 0) .string else null,
                     .jsonb_typeof, .jsonb_array_length, .cosine_similarity => .json,
                     .term_coverage => .string,
@@ -6866,6 +6869,16 @@ const Evaluator = struct {
                     const owned = try self.alloc.create(exact.Value);
                     owned.* = value.value;
                     break :blk Datum.typedNumeric(owned);
+                }
+                if ((call.function == .length or call.function == .octet_length or call.function == .bit_length) and
+                    self.program.instructions[call.args[0]].type.kind == .bytea)
+                {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    if (input.sql_null) break :blk .{};
+                    const bytes = input.bytes() orelse return error.SqlTypeMismatch;
+                    const scale: usize = if (call.function == .bit_length) 8 else 1;
+                    if (bytes.len > @as(usize, std.math.maxInt(i32)) / scale) return error.SqlNumericOutOfRange;
+                    break :blk Datum.json(.{ .integer = @intCast(bytes.len * scale) });
                 }
                 if (call.function == .uuid_extract_version or call.function == .uuid_extract_timestamp) {
                     const input = try self.runDatum(call.args[0], depth + 1);
@@ -11817,6 +11830,31 @@ test "SQL database cast assignment carries numeric typmods through inference and
     defer constrained.deinit();
     const rounded = try constrained.evaluate(arena.allocator(), &.{Datum{}}, &.{}, .{});
     try std.testing.expectEqualStrings("123.46", try @import("numeric/value.zig").format(&context, rounded.numeric.?.*));
+}
+
+test "SQL bytea length overloads preserve binary, null and text semantics" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]struct { sql: []const u8, expected: ?i64 }{
+        .{ .sql = "length('\\x00ff'::bytea)", .expected = 2 },
+        .{ .sql = "octet_length('\\x'::bytea)", .expected = 0 },
+        .{ .sql = "bit_length('\\x00ff'::bytea)", .expected = 16 },
+        .{ .sql = "octet_length(NULL::bytea)", .expected = null },
+        .{ .sql = "length('é')", .expected = 1 },
+        .{ .sql = "octet_length('é')", .expected = 2 },
+    }) |case| {
+        var parsed = try @import("compiler.zig").compileScalar(a, case.sql, .{});
+        defer parsed.deinit();
+        var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+        defer bound.deinit();
+        try std.testing.expect(bound.output_type.element_type == .int32);
+        const result = try bound.evaluate(arena.allocator(), &.{}, &.{}, .{});
+        if (case.expected) |expected|
+            try std.testing.expectEqual(expected, result.value.integer)
+        else
+            try std.testing.expect(result.sql_null);
+    }
 }
 
 test "SQL bytea conversions own typed parameters and compose with JSON predicates" {

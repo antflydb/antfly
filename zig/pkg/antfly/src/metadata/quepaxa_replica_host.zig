@@ -90,9 +90,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
             if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
             var projection_owner: [192]u8 = undefined;
-            if (try replica_wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
+            if (try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
                 store_cfg.directory_keyring = .{
-                    .owner = try replica_wal.directoryOwner(&projection_owner, "quepaxa-metadata", cfg),
+                    .owner = try replica_wal.directoryOwner(&projection_owner, .metadata, cfg),
                     .keyring_path = keyring_path,
                     .create_if_missing = self.genesis.pending,
                 };

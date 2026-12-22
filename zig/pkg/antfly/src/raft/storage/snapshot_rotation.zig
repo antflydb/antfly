@@ -17,6 +17,7 @@
 //! its own lifetime, so replacing one name must never mutate another inode.
 const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
+const RaftOwner = @import("../../storage/replica_protection.zig").Raft;
 const replica = @import("../../replication/replica_root.zig");
 const encrypted = @import("snapshot_payload_encryption.zig");
 const Dir = std.Io.Dir;
@@ -83,22 +84,8 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
     return dep.reportJson(a, .raft_snapshot, fields, .{ .emit_null_optional_fields = false });
 }
 
-fn groupFromOwner(owner: []const u8) !u64 {
-    const prefix = "antfly/data-raft/wal/v1/";
-    if (!std.mem.startsWith(u8, owner, prefix)) return error.InvalidSnapshot;
-    var parts = std.mem.splitScalar(u8, owner[prefix.len..], '/');
-    const root = parts.first();
-    if (root.len != 32 or std.mem.allEqual(u8, root, '0')) return error.InvalidSnapshot;
-    for (root) |ch| if (!std.ascii.isHex(ch) or std.ascii.isUpper(ch)) return error.InvalidSnapshot;
-    const group = try std.fmt.parseUnsigned(u64, parts.next() orelse return error.InvalidSnapshot, 10);
-    const node = try std.fmt.parseUnsigned(u64, parts.next() orelse return error.InvalidSnapshot, 10);
-    var canonical: [128]u8 = undefined;
-    if (group == 0 or node == 0 or !std.mem.eql(u8, owner, try std.fmt.bufPrint(&canonical, prefix ++ "{s}/{d}/{d}", .{ root, group, node }))) return error.InvalidSnapshot;
-    return group;
-}
-
 fn verifyTransfer(a: A, io: std.Io, file: File, input: Input, current: encrypted.Config, transfer: Transfer, before: File.Stat) ![]u8 {
-    const group = try groupFromOwner(input.owner);
+    const group = (try RaftOwner.parse(input.owner)).group;
     var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring };
     const authority: apply_snapshot.Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
     var audit: encrypted.CiphertextAudit = .{};
@@ -137,7 +124,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
     // Their wrappers must not be changed by an ordinary voter operation.
-    if (!std.mem.startsWith(u8, input.owner, "antfly/data-raft/wal/v1/")) return error.InvalidSnapshot;
+    _ = try RaftOwner.parse(input.owner);
     const name = std.fs.path.basename(input.path);
     const parent = std.fs.path.dirname(input.path) orelse return error.InvalidSnapshot;
     const retained = std.mem.eql(u8, std.fs.path.basename(parent), "retained");

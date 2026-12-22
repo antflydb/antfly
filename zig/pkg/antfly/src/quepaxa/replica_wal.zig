@@ -15,17 +15,18 @@
 
 //! Open the persistent QuePaxa consensus journal through the storage owner.
 const std = @import("std");
+const protection = @import("../storage/replica_protection.zig");
 const wal = @import("../storage/wal_runtime.zig");
 
 pub fn open(path: [*:0]const u8, config: anytype, pending: bool) !wal.WAL {
-    return openWithPolicy(path, config, "quepaxa-wal", pending, false);
+    return openWithPolicy(path, config, .wal, if (pending) .provision else .recover);
 }
 
 pub fn createArchive(path: [*:0]const u8, config: anytype) !wal.WAL {
-    return openWithPolicy(path, config, "quepaxa-history-archive", true, false);
+    return openWithPolicy(path, config, .history, .provision);
 }
 
-pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: []const u8) !wal.WAL {
+pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role) !wal.WAL {
     const dir = try std.Io.Dir.cwd().openDir(io, std.mem.span(path), .{ .follow_symlinks = false });
     defer dir.close(io);
     // Archives and retired predecessors created before enrollment are
@@ -34,34 +35,27 @@ pub fn readRetained(io: std.Io, path: [*:0]const u8, config: anytype, comptime p
         error.FileNotFound => return wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true }),
         else => return err,
     };
-    return openWithPolicy(path, config, purpose, false, true);
+    return openWithPolicy(path, config, purpose, .retained);
 }
 
-fn openWithPolicy(path: [*:0]const u8, config: anytype, comptime purpose: []const u8, pending: bool, read_only: bool) !wal.WAL {
-    const keyring_path = (try keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) orelse
-        return wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = read_only });
-    var buffer: [192]u8 = undefined;
-    return wal.WAL.open(path, wal.WalOptions{
-        .backend = .lsm,
-        .read_only = read_only,
-        .directory_keyring = .{
-            .owner = try directoryOwner(&buffer, purpose, config),
-            .keyring_path = keyring_path,
-            .create_if_missing = pending,
-        },
-    });
+pub fn bindJournal(options: *wal.WalOptions, buffer: *protection.OwnerBuffer, config: anytype, comptime purpose: protection.QuePaxa.Role, keyring: []const u8, access: protection.Access) !void {
+    const identity = try protection.QuePaxa.fromConfig(config);
+    const journal: protection.Journal = switch (purpose) {
+        .wal => .{ .quepaxa = identity },
+        .history => .{ .history = identity },
+        .metadata => @compileError("a projection cannot own a journal"),
+    };
+    try journal.bind(options, buffer, keyring, access);
 }
 
-pub fn keyringPath(variable: [:0]const u8) !?[]const u8 {
-    const path = @import("antfly_platform").env.getenvSlice(variable) orelse return null;
-    if (path.len == 0) return error.InvalidConfiguration;
-    return path;
+fn openWithPolicy(path: [*:0]const u8, config: anytype, comptime purpose: protection.QuePaxa.Role, access: protection.Access) !wal.WAL {
+    var buffer: protection.OwnerBuffer = undefined;
+    var options: wal.WalOptions = .{ .backend = .lsm, .read_only = access == .retained };
+    if (try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) |keyring_path|
+        try bindJournal(&options, &buffer, config, purpose, keyring_path, access);
+    return wal.WAL.open(path, options);
 }
 
-pub fn directoryOwner(buffer: []u8, comptime purpose: []const u8, config: anytype) ![]const u8 {
-    const incarnation = config.incarnation orelse return error.InvalidReplicaEnrollment;
-    const scope = std.fmt.bytesToHex(incarnation, .lower);
-    return std.fmt.bufPrint(buffer, purpose ++ "/{s}/{d}/{d}/{d}/{d}", .{
-        &scope, config.application, config.group, config.epoch, config.node,
-    });
+pub fn directoryOwner(buffer: []u8, comptime purpose: protection.QuePaxa.Role, config: anytype) ![]const u8 {
+    return (try protection.QuePaxa.fromConfig(config)).encode(buffer, purpose);
 }

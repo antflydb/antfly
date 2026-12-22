@@ -46466,6 +46466,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY (CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END + 6) % 3",
                 "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id AND l.notes IN (l.notes, r.notes)",
                 "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY CASE WHEN l.notes = r.notes THEN l.visits ELSE 0 END",
+                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits > 0 OR octet_length(r.notes) = 0",
             }, 0..) |statement, index| {
                 request.statement = statement;
                 self.route.sql_authority.?.roles = initial_roles;
@@ -46498,7 +46499,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
 
             // Only one right row qualifies. COUNT includes the false
             // comparison and skips the unmatched row's NULL comparison.
-            request.statement = "SELECT count(l.notes <> r.notes), count(DISTINCT l.notes = r.notes), sum((CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END * 4 - 2) / 2) FROM research.records l LEFT JOIN research.records r ON l._id = r._id AND r.visits = 5";
+            request.statement = "SELECT count(l.notes <> r.notes), count(DISTINCT l.notes = r.notes), sum((CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END * 4 - 2) / 2), count(bit_length(r.notes)) FROM research.records l LEFT JOIN research.records r ON l._id = r._id AND r.visits = 5";
             self.route.sql_authority.?.roles = initial_roles;
             self.beginRangeStatement(.protected_join, false);
             try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
@@ -46512,6 +46513,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try std.testing.expectEqual(@as(usize, 1), result.rowCount());
                 try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 0)).value.integer);
                 try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 1)).value.integer);
+                try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 3)).value.integer);
                 // SUM(bigint) returns numeric. The matched row contributes
                 // 9 and the unmatched row contributes -1.
                 const numeric = @import("antfly_local_sources").sql_numeric_value;
@@ -46576,6 +46578,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             // buffered result must recheck the omitted partition key at
             // delivery even when the only output is a public integer.
             for ([_][]const u8{
+                "SELECT visits FROM research.records ORDER BY octet_length(notes), visits",
                 "SELECT visits AS notes FROM research.records WHERE visits > 0 ORDER BY notes IS NULL, visits",
                 "SELECT visits FROM research.records ORDER BY CASE WHEN notes IS NULL THEN 1 ELSE 2 END, visits",
                 "SELECT count(*) FROM research.records GROUP BY CASE WHEN notes IS NOT NULL THEN visits ELSE 0 END",
@@ -47183,7 +47186,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqual(before, fixture.decrypted);
     }
     for ([_]struct { sql: []const u8, predicate: bool = false }{
-        .{ .sql = "SELECT length(notes) FROM research.records WHERE _id = 'row'" },
+        .{ .sql = "SELECT reverse(notes) FROM research.records WHERE _id = 'row'" },
+        .{ .sql = "SELECT length(notes) FROM research.records WHERE _id = 'row'", .predicate = true },
         .{ .sql = "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL", .predicate = true },
     }) |statement| {
         const calls_before = fixture.delivered;
@@ -47202,7 +47206,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqual(calls_before, fixture.delivered);
     }
     fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
-    req.statement = "SELECT notes AS payload, visits FROM research.records WHERE _id = 'row' ORDER BY notes";
+    req.statement = "SELECT notes AS payload, visits, length(notes), octet_length(notes), bit_length(notes) FROM research.records WHERE _id = 'row' ORDER BY notes";
     {
         var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
         defer result.deinit();
@@ -47211,6 +47215,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqualStrings("payload", result.columns[0].name);
         try std.testing.expectEqualStrings("notes\x00\xff", (try result.cell(ra, 0, 0)).bytea.?);
         try std.testing.expectEqual(@as(i64, 3), (try result.cell(ra, 0, 1)).value.integer);
+        try std.testing.expectEqual(@as(i64, 7), (try result.cell(ra, 0, 2)).value.integer);
+        try std.testing.expectEqual(@as(i64, 7), (try result.cell(ra, 0, 3)).value.integer);
+        try std.testing.expectEqual(@as(i64, 56), (try result.cell(ra, 0, 4)).value.integer);
         try std.testing.expectEqual(before + 1, fixture.decrypted);
     }
     for ([_][]const u8{ "notes\x00\xff", "notes\x00\xfe" }, 0..) |input, index| {

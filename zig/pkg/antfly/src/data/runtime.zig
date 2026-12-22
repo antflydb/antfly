@@ -10503,7 +10503,7 @@ pub const DataServer = struct {
             if (self.storageKernelContextHandle()) |handle|
                 _ = owner_source.withStorageContextHandle(handle);
             if (self.quepaxa_shards != null) {
-                const settings = @import("../quepaxa/replica_wal.zig");
+                const settings = @import("../storage/wal_runtime.zig");
                 if (try settings.keyringPath("ANTFLY_QUEPAXA_PRIMARY_KEYRING")) |keyring| {
                     const handle = try owner_source.storageContextHandle() orelse return error.StorageKernelOwnerUnavailable;
                     try kernel_owner_client.Context.configureTableDirectoryKeys(handle, self.write_source.replica_root_dir, keyring);
@@ -42965,7 +42965,7 @@ pub const DataServer = struct {
         errdefer if (quepaxa_shards) |host| host.deinit();
         // Bind before starting the Raft host. Recovery can open a table
         // before the first API request constructs the kernel owner source.
-        const raft_keyring = try @import("../quepaxa/replica_wal.zig").keyringPath("ANTFLY_RAFT_PRIMARY_KEYRING");
+        const raft_keyring = try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_RAFT_PRIMARY_KEYRING");
         if (raft_keyring) |keyring| {
             if (!linked_storage or quepaxa_shards != null or !cfg.enable_data_raft or cfg.store_registration == null)
                 return error.InvalidConfiguration;
@@ -42973,7 +42973,7 @@ pub const DataServer = struct {
             try kernel_owner_client.Context.configureRaftTableDirectoryKeys(handle orelse return error.StorageKernelOwnerUnavailable, cfg.replica_root_dir, keyring);
         }
         const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = blk: {
-            const keys = @import("../quepaxa/replica_wal.zig");
+            const keys = @import("../storage/wal_runtime.zig");
             const raft = quepaxa_shards == null;
             const keyring = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_KEYRING" else "ANTFLY_QUEPAXA_DATA_KEYRING");
             const transfer_keyring = try keys.keyringPath(if (raft) "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING" else "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING");
@@ -42982,10 +42982,7 @@ pub const DataServer = struct {
             if (wal != null and !raft) return error.InvalidConfiguration;
             if (keyring == null and transfer_keyring == null and transfer_scope == null and wal == null) break :blk null;
             if (raft and (raft_keyring == null or keyring == null)) return error.InvalidConfiguration;
-            var scope: [16]u8 = undefined;
-            const encoded = transfer_scope orelse return error.InvalidConfiguration;
-            if (encoded.len != scope.len * 2) return error.InvalidConfiguration;
-            _ = std.fmt.hexToBytes(&scope, encoded) catch return error.InvalidConfiguration;
+            const scope = try @import("../storage/replica_protection.zig").transferScope(transfer_scope orelse return error.InvalidConfiguration);
             break :blk .{
                 .node_wal = if (wal) |path| blk_wal: {
                     const io = backend_runtime.?.apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -51530,7 +51527,7 @@ pub fn runFromIterator(
     try session_guard.reconcilePublished();
     const SessionMount = @import("antfly_local_sources").common_directory_key_mount.Mount;
     const session_mount: ?*SessionMount = mount: {
-        const settings = @import("../quepaxa/replica_wal.zig");
+        const settings = @import("../storage/wal_runtime.zig");
         const raft_ring = try settings.keyringPath("ANTFLY_RAFT_PRIMARY_KEYRING");
         const quepaxa_ring = try settings.keyringPath("ANTFLY_QUEPAXA_PRIMARY_KEYRING");
         if (raft_ring != null and quepaxa_ring != null) return error.InvalidConfiguration;
