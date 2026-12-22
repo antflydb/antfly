@@ -42,7 +42,7 @@ class GraphEdge:
         for i, old in enumerate(self.previous):
             yield f"previous{i}", "in", old, []
 
-    def query(self):
+    def query(self, *, edge_type="cites"):
         return {
             "graph_queries": {
                 name: {
@@ -50,7 +50,7 @@ class GraphEdge:
                     "traverse": {
                         "start": {"keys": [key]},
                         "direction": direction,
-                        "edge_types": ["cites"],
+                        "edge_types": [edge_type],
                         "max_depth": 1,
                     },
                 }

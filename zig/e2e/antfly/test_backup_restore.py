@@ -4374,8 +4374,10 @@ def _restart_index_voters(cluster, group, markers, verify, *, rotate, previous):
     return observed, key_ids
 
 
-def _create_graph_index(session, api_url, table):
+def _create_graph_index(session, api_url, table, *, with_field=False):
     index = {"type": "graph", "name": "links", "edge_types": [{"name": "cites"}]}
+    if with_field:
+        index["edge_types"].append({"name": "parent", "field": "parent_id"})
     assert_created_index(
         _check_response(
             session.post(
@@ -4389,9 +4391,9 @@ def _create_graph_index(session, api_url, table):
     )
 
 
-def _check_graph_edge(session, cluster, apis, table, edge):
+def _check_graph_edge(session, cluster, apis, table, edge, *, edge_type="cites"):
     assert apis
-    query = edge.query()
+    query = edge.query(edge_type=edge_type)
     last = {}
 
     def visible(api_url):
@@ -4482,7 +4484,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
         (group,) = topology[1]
         seed_docs = {}
         if backfill:
-            row = {"body": secrets.token_hex(32)}
+            row = {"body": secrets.token_hex(32), "parent_id": end}
             markers.extend(_retained_row_markers(row))
             seed_docs["0:seed"] = row
             seed = _batch_cluster_docs_when_writable(
@@ -4493,19 +4495,40 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
                 sync_level="full_index",
             )
             assert seed is not None and seed["inserted"] == 1
-        _create_graph_index(session, cluster.data_api_urls[0], table)
+        _create_graph_index(
+            session, cluster.data_api_urls[0], table, with_field=backfill
+        )
+
+        def check_edges(edge):
+            _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
+            if backfill:
+                _check_graph_edge(
+                    session,
+                    cluster,
+                    cluster.data_api_urls,
+                    table,
+                    GraphEdge("0:seed", edge.target, edge.previous),
+                    edge_type="parent",
+                )
+
         previous = None
         for edge in (GraphEdge(start, end), GraphEdge(start, replacement, (end,))):
+            docs = edge.documents()
+            if backfill and edge.previous:
+                seed_docs["0:seed"]["parent_id"] = edge.target
+                docs.update(seed_docs)
             batch = _batch_cluster_docs_when_writable(
                 cluster,
                 session,
                 table,
-                inserts=edge.documents(),
+                inserts=docs,
                 sync_level="full_index",
             )
             # Document reads cannot establish an acknowledged index barrier.
-            assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
-            _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
+            assert batch is not None and batch["inserted"] == len(docs), (
+                cluster.debug_logs()
+            )
+            check_edges(edge)
             previous = _restart_index_voters(
                 cluster,
                 group,
@@ -4514,7 +4537,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
                 rotate=True,
                 previous=previous,
             )
-            _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
+            check_edges(edge)
             _assert_group_local_rows(
                 cluster,
                 topology,

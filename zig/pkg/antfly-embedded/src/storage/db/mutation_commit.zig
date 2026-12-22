@@ -2333,6 +2333,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (!assume_all_new_identity_upserts) self.clearBulkIngestIdentityAllNewLocked();
             }
 
+            var changed_graph_artifact_keys = std.ArrayListUnmanaged([]u8).empty;
+            defer {
+                for (changed_graph_artifact_keys.items) |key| S.ownerField(self, "alloc").*.free(key);
+                changed_graph_artifact_keys.deinit(S.ownerField(self, "alloc").*);
+            }
+            var changed_graph_artifact_key_set = std.StringHashMapUnmanaged(void).empty;
+            defer changed_graph_artifact_key_set.deinit(S.ownerField(self, "alloc").*);
+
             if (!assume_all_new_identity_upserts and write_buffers.overwrite_probe_entries.items.len > 0) {
                 const overwrite_probe_start_ns = monotonicTimeNs();
                 const unchanged_derived_targets_serviceable = try self.unchangedDerivedReplayTargetsServiceable(S.ownerField(self, "alloc").*);
@@ -2354,6 +2362,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         const stored_hash = try relational_store.rowSemanticHash(existing);
                         break :blk std.mem.eql(u8, &expected_hash, &stored_hash);
                     } else storedDocumentValuesEqual(S.ownerField(self, "alloc").*, existing, entry.value);
+                    if (!values_equal and extracted_write.mentioned_graph_indexes.len != 0) {
+                        try appendPreviousGraphFieldKeys(
+                            S.ownerField(self, "alloc").*,
+                            S.ownerField(self, "core").*.index_manager,
+                            effective_req.writes[entry.write_index].key,
+                            entry.key,
+                            existing,
+                            extracted_write.mentioned_graph_indexes,
+                            &changed_graph_artifact_keys,
+                            &changed_graph_artifact_key_set,
+                        );
+                    }
                     if (unchanged_derived_targets_serviceable and
                         values_equal and
                         extracted_write.dense_embeddings.len == 0 and
@@ -2419,13 +2439,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 0;
 
-            var changed_graph_artifact_keys = std.ArrayListUnmanaged([]u8).empty;
-            defer {
-                for (changed_graph_artifact_keys.items) |key| S.ownerField(self, "alloc").*.free(key);
-                changed_graph_artifact_keys.deinit(S.ownerField(self, "alloc").*);
-            }
-            var changed_graph_artifact_key_set = std.StringHashMapUnmanaged(void).empty;
-            defer changed_graph_artifact_key_set.deinit(S.ownerField(self, "alloc").*);
             if (opts.restore_staging) |admission| if (admission.projection_page) {
                 for (opts.restore_artifacts) |write| if (isMergeArtifactKey(write.key)) {
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, write.key);
@@ -7267,6 +7280,43 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         pub const elapsedSince = execution_resources.elapsedSince;
+
+        // A backfilled field can have serving adjacency before its first
+        // ordered write creates a graph artifact. Journal its previous keys
+        // too so thin replay resolves each against the committed postimage.
+        // A surviving contributor still supplies a write, not a deletion.
+        fn appendPreviousGraphFieldKeys(
+            alloc: Allocator,
+            manager: anytype,
+            document: []const u8,
+            stored_key: []const u8,
+            before: []const u8,
+            indexes: []const []const u8,
+            changed: *std.ArrayListUnmanaged([]u8),
+            seen: *std.StringHashMapUnmanaged(void),
+        ) !void {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            var root: ?std.json.Value = null;
+            for (indexes) |name| {
+                const graph = manager.graphIndex(name) orelse return error.IndexNotFound;
+                for (graph.edge_type_configs) |edge| {
+                    const field = edge.field_name orelse continue;
+                    if (root == null) {
+                        const json = try manager.materializeStoredValueAlloc(scratch, stored_key, before);
+                        root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{});
+                        if (root.? != .object) return;
+                    }
+                    var targets: std.ArrayListUnmanaged([]u8) = .empty;
+                    try @import("graph_field_plan.zig").appendGraphFieldTargets(scratch, &targets, root.?.object, field);
+                    for (targets.items) |target| {
+                        const key = try internal_keys.graphEdgeArtifactKeyAlloc(scratch, document, name, edge.name, target);
+                        try appendUniqueOwnedKeyIndexed(alloc, changed, seen, key);
+                    }
+                }
+            }
+        }
 
         pub fn encodeStoreLookupKeyAlloc(self: anytype, alloc: Allocator, key: []const u8) ![]u8 {
             // Point reads deliberately avoid the global apply lock. Fence before

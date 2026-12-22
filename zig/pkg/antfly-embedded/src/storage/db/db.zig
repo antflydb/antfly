@@ -22413,13 +22413,13 @@ pub const DB = struct {
         defer graph.deinit(alloc);
         if (graph.artifact_sources.len != 0 or graph.shorthand_asset != null or
             graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
-        // Explicit edges are already committed, generation-bound artifacts.
-        // A local shadow can project them without authoring source state.
-        // Keep mixed configurations and DAG activation on their own path.
-        const explicit = for (graph.edge_type_configs) |edge| {
-            if (edge.field_name != null or edge.topology != .graph) break false;
+        // Ordinary adjacency projects committed rows and generation-bound
+        // artifacts. Constrained topologies require separate activation.
+        const ordinary = for (graph.edge_type_configs) |edge| {
+            if (edge.topology != .graph) break false;
+            if (edge.field_name) |field| if (field.len == 0) return false;
         } else true;
-        if (explicit) return true;
+        if (ordinary) return true;
         for (graph.edge_type_configs) |edge| {
             if (edge.field_name == null or edge.topology != .dag) return false;
         }
@@ -79006,6 +79006,7 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
         batch_size: usize,
         expected_generation: u64,
         replica_local_only: bool,
+        has_fields: bool,
         writes: std.ArrayListUnmanaged(types.GraphEdgeWrite) = .empty,
         generation_bindings: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty,
         mutation_count: usize = 0,
@@ -79057,7 +79058,7 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
 
         fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
             const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
-            if (internal_keys.isStoredDocumentRowKey(key)) {
+            if (state.has_fields and internal_keys.isStoredDocumentRowKey(key)) {
                 const doc_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.ctx.alloc, key)) orelse return .@"continue";
                 defer state.ctx.alloc.free(doc_key);
                 try checkAsyncRepairCancelled(state.ctx);
@@ -79155,6 +79156,9 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
         .batch_size = effective_batch_size,
         .expected_generation = graph_entry.config.coverage_generation,
         .replica_local_only = replica_local_only,
+        .has_fields = for (graph_entry.index.edge_type_configs) |edge| {
+            if (edge.field_name != null) break true;
+        } else false,
     };
     defer state.deinit();
 
@@ -191851,37 +191855,69 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
 
 test "replica local graph repair projects committed explicit edges only under ownership" {
     const a = std.testing.allocator;
-    var dir = try TestDirectory.init("replica-local-graph");
-    defer dir.cleanup();
-    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
-    defer db.close();
-    const cfg = types.IndexConfig{ .name = "links", .kind = .graph, .config_json = "{\"edge_types\":[{\"name\":\"cites\"}]}" };
-    try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{}" }} });
-    const id = (try db.admitManagedIndex(cfg)) orelse return error.ExpectedBackfill;
-    try db.batch(.{ .writes = &.{.{ .key = "from", .value = "{\"_edges\":{\"links\":{\"cites\":[{\"target\":\"to\"}]}}}" }} });
-    var options = repair_completion_test_options;
-    options.replica_local_only = true;
-    options.owner_epoch = 17;
-    try std.testing.expect((try db.advanceIndexRepairIntent(a, id, options)).deferred);
-    const Fence = struct {
-        fn current(ptr: *anyopaque) anyerror!bool {
-            const owns: *bool = @ptrCast(ptr);
-            return owns.*;
+    for ([_]bool{ false, true }) |with_field| {
+        var dir = try TestDirectory.init("replica-local-graph");
+        defer dir.cleanup();
+        var db = try DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+        defer db.close();
+        const cfg = types.IndexConfig{ .name = "links", .kind = .graph, .config_json = if (with_field) "{\"edge_types\":[{\"name\":\"cites\"},{\"name\":\"parent\",\"field\":\"ref\"}]}" else "{\"edge_types\":[{\"name\":\"cites\"}]}" };
+        try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"ref\":\"old\"}" }} });
+        const id = (try db.admitManagedIndex(cfg)) orelse return error.ExpectedBackfill;
+        try db.batch(.{ .writes = &.{.{ .key = "from", .value = "{\"_edges\":{\"links\":{\"cites\":[{\"target\":\"to\"}]}}}" }} });
+        var options = repair_completion_test_options;
+        options.replica_local_only = true;
+        options.owner_epoch = 17;
+        try std.testing.expect((try db.advanceIndexRepairIntent(a, id, options)).deferred);
+        const Fence = struct {
+            fn current(ptr: *anyopaque) anyerror!bool {
+                const owns: *bool = @ptrCast(ptr);
+                return owns.*;
+            }
+        };
+        var owns = false;
+        options.activation_check = .{ .ptr = &owns, .is_current_owner = Fence.current };
+        try std.testing.expect((try db.advanceIndexRepairIntent(a, id, options)).deferred);
+        owns = true;
+        const step = try db.advanceIndexRepairIntent(a, id, options);
+        try std.testing.expect(step.repaired);
+        const identity = db.core.index_manager.coverageIdentityForIndex("links").?;
+        const incoming = try db.graphHasIncomingEdgesForInternalRead(a, "links", &.{ "to", "seed" }, identity, null);
+        defer a.free(incoming);
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, incoming);
+        if (with_field) {
+            const targets = &[_][]const u8{ "old", "new", "to" };
+            const before = try db.graphHasIncomingEdgesForInternalRead(a, "links", targets, identity, null);
+            defer a.free(before);
+            try std.testing.expectEqualSlices(bool, &.{ true, false, true }, before);
+            try graphTestApplyOrdered(&db, .{ .writes = &.{.{ .key = "seed", .value = "{\"ref\":\"new\"}" }} }, .{ .term = 1, .index = 1 });
+            const records = try replay_stream_mod.iterateFrom(a, db.core.store, 1);
+            defer {
+                for (records) |*record| record.deinit(a);
+                a.free(records);
+            }
+            try std.testing.expect(records.len != 0);
+            var journal = try change_journal_mod.decodeRecord(a, records[records.len - 1].payload);
+            defer journal.deinit();
+            for (targets[0..2]) |target| {
+                const key = try internal_keys.graphEdgeArtifactKeyAlloc(a, "seed", "links", "parent", target);
+                defer a.free(key);
+                try std.testing.expect(containsDeleteKey(journal.record.changed_artifact_keys, key));
+            }
+            try db.catchUpPendingDerivedReplay();
+            const direct = try db.getEdges(a, "links", "from", "cites", .out);
+            defer graph_mod.GraphIndex.freeEdges(a, direct);
+            try std.testing.expectEqual(@as(usize, 1), direct.len);
+            const single = try db.graphHasIncomingEdgesForInternalRead(a, "links", &.{"to"}, identity, null);
+            defer a.free(single);
+            try std.testing.expectEqualSlices(bool, &.{true}, single);
+            const after = try db.graphHasIncomingEdgesForInternalRead(a, "links", targets, identity, null);
+            defer a.free(after);
+            try std.testing.expectEqualSlices(bool, &.{ false, true, true }, after);
         }
-    };
-    var owns = false;
-    options.activation_check = .{ .ptr = &owns, .is_current_owner = Fence.current };
-    try std.testing.expect((try db.advanceIndexRepairIntent(a, id, options)).deferred);
-    owns = true;
-    const step = try db.advanceIndexRepairIntent(a, id, options);
-    try std.testing.expect(step.repaired);
-    const identity = db.core.index_manager.coverageIdentityForIndex("links").?;
-    const incoming = try db.graphHasIncomingEdgesForInternalRead(a, "links", &.{ "to", "seed" }, identity, null);
-    defer a.free(incoming);
-    try std.testing.expectEqualSlices(bool, &.{ true, false }, incoming);
-    var mixed = cfg;
-    mixed.config_json = "{\"edge_types\":[{\"name\":\"cites\"},{\"name\":\"from_field\",\"field\":\"refs\"}]}";
-    try std.testing.expect(!try db.isReplicaLocalIndexRepair(a, mixed));
+        var mixed = cfg;
+        mixed.config_json = "{\"edge_types\":[{\"name\":\"cites\"},{\"name\":\"from_field\",\"field\":\"refs\",\"topology\":\"dag\"}]}";
+        try std.testing.expect(!try db.isReplicaLocalIndexRepair(a, mixed));
+    }
 }
 
 test "replica local authored vector repair on an encrypted follower requires ownership and excludes providers" {
