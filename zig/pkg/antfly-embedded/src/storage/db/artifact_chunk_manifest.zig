@@ -143,6 +143,109 @@ pub const Builder = struct {
     }
 };
 
+const RowChunk = @import("../../chunking/chunk.zig").Chunk;
+
+/// The stored byte order also defines the inventory digest. For plain text,
+/// write the same fields directly from the chunk without building two maps,
+/// duplicating the text and then walking the maps to serialize it.
+const TextRow = struct {
+    document: []const u8,
+    producer: []const u8,
+    field: []const u8,
+    chunk: RowChunk,
+
+    fn supported(chunk: RowChunk, field: []const u8) bool {
+        // A legacy field can replace an existing property in the map.
+        if (std.mem.startsWith(u8, field, "_") or std.mem.eql(u8, field, "provenance")) return false;
+        return chunk.metadata == null and chunk.data == null and chunk.isText() and
+            chunk.start_time_ms == null and chunk.end_time_ms == null and chunk.speaker_index == null and
+            chunk.speakers == 0 and chunk.speaker_order.len == 0 and
+            chunk.media_spans_json == null and chunk.frame_index == null and chunk.frame_delay_ms == null;
+    }
+
+    pub fn jsonStringify(self: @This(), json: *std.json.Stringify) !void {
+        const c = self.chunk;
+        try json.beginObject();
+        try json.objectField("_parent_doc_key");
+        try json.write(self.document);
+        try json.objectField("_artifact_name");
+        try json.write(self.producer);
+        try json.objectField("_source_field");
+        try json.write(self.field);
+        try json.objectField("_chunk_id");
+        try json.write(c.chunk_id);
+        try json.objectField("_mime_type");
+        try json.write(c.mime_type);
+        if (c.start_offset) |start| {
+            try json.objectField("_start_offset");
+            try json.write(start);
+        }
+        if (c.end_offset) |end| {
+            try json.objectField("_end_offset");
+            try json.write(end);
+        }
+        try json.objectField("provenance");
+        try json.write(.{
+            .source_field = self.field,
+            .offset_basis = "document",
+            .ocr_used = false,
+            .ocr_attempted = false,
+            .transcript_used = false,
+            .char_start = c.start_offset,
+            .document_char_start = c.start_offset,
+            .char_end = c.end_offset,
+            .document_char_end = c.end_offset,
+        });
+        try json.objectField(self.field);
+        try json.write(c.text.?);
+        try json.endObject();
+    }
+};
+
+/// Callers reset scratch after each row. Only the encoded bytes escape.
+pub fn encodeRowAlloc(out: std.mem.Allocator, scratch: std.mem.Allocator, document: []const u8, producer: []const u8, field: []const u8, chunk: RowChunk, include_payload: bool) ![]u8 {
+    if (include_payload and TextRow.supported(chunk, field)) {
+        const row = TextRow{ .document = document, .producer = producer, .field = field, .chunk = chunk };
+        return std.json.Stringify.valueAlloc(out, row, .{ .emit_null_optional_fields = false });
+    }
+    return encodeObjectAlloc(out, scratch, document, producer, field, chunk, include_payload);
+}
+
+fn encodeObjectAlloc(out: std.mem.Allocator, scratch: std.mem.Allocator, document: []const u8, producer: []const u8, field: []const u8, chunk: RowChunk, include_payload: bool) ![]u8 {
+    var obj = std.json.ObjectMap.empty;
+    try obj.ensureTotalCapacity(scratch, 10);
+    obj.putAssumeCapacityNoClobber("_parent_doc_key", .{ .string = document });
+    obj.putAssumeCapacityNoClobber("_artifact_name", .{ .string = producer });
+    obj.putAssumeCapacityNoClobber("_source_field", .{ .string = field });
+    try @import("../../chunking/chunk.zig").appendArtifactFields(scratch, &obj, field, chunk, include_payload);
+    return std.json.Stringify.valueAlloc(out, std.json.Value{ .object = obj }, .{});
+}
+
+test "producer readiness local receipt migration encodes identical chunk bytes for text and media" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const text = @constCast("one\n\"two\"\x00世界");
+    const doc = "a\x00b";
+    const producer = "clip\"one";
+    for ([_]RowChunk{
+        .{ .chunk_id = 0, .text = text },
+        .{ .chunk_id = 1, .text = text, .start_offset = 0 },
+        .{ .chunk_id = 2, .text = text, .end_offset = std.math.maxInt(u32) },
+        .{ .chunk_id = 3, .text = text, .start_offset = 9, .end_offset = 11 },
+        .{ .chunk_id = 4, .text = text, .start_time_ms = 5, .speaker_index = 0 },
+    }) |chunk| {
+        for ([_][]const u8{ "text", "body\"\x00", "_chunk_id", "provenance", "" }) |field| {
+            const scratch = arena.allocator();
+            const expected = try encodeObjectAlloc(scratch, scratch, doc, producer, field, chunk, true);
+            const encoded = try encodeRowAlloc(a, scratch, doc, producer, field, chunk, true);
+            defer a.free(encoded);
+            try std.testing.expectEqualStrings(expected, encoded);
+            _ = arena.reset(.retain_capacity);
+        }
+    }
+}
+
 /// One owned encoding shared by persistence, projection, and publication. JSON
 /// construction uses a reusable per-row scratch arena; only keys and encoded
 /// payloads survive preparation. Failed preparation publishes nothing.
@@ -198,13 +301,7 @@ pub const PreparedRows = struct {
             // failed consolidation instead of hiding admission exhaustion;
             // reset before the next row, never after the final useful row.
             if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
-            const temporary = scratch.allocator();
-            var obj = std.json.ObjectMap.empty;
-            try obj.put(temporary, "_parent_doc_key", .{ .string = document });
-            try obj.put(temporary, "_artifact_name", .{ .string = producer });
-            try obj.put(temporary, "_source_field", .{ .string = source_field });
-            try @import("../../chunking/chunk.zig").appendArtifactFields(temporary, &obj, source_field, chunk, include_payload);
-            const payload = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
+            const payload = try encodeRowAlloc(alloc, scratch.allocator(), document, producer, source_field, chunk, include_payload);
             errdefer alloc.free(payload);
             if (!text_only and complete) try builder.append(chunk.chunk_id, payload);
             row.* = .{ .family = .document_artifact, .key = try keys.chunkArtifactKeyAlloc(alloc, document, producer, chunk.chunk_id), .value = payload, .source_index = 0 };

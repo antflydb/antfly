@@ -375,10 +375,25 @@ pub const PreparedPublication = struct {
         // Namespace and catalog are stable under the owner fence. The native
         // writer validates the captured source digests/incarnations and lease
         // inside its live transaction, preserving unrelated primary commits.
+        if (batch.local_chunks != null) {
+            if (guards.len != 1 or guards[0].local_chunks == null) return error.InvalidGeneratedSourceGuard;
+            try self.guardDocument(database, guards[0].local_chunks.?.source.doc_key);
+        }
         const result = database.publishPreparedGeneratedBatch(batch, promotions, deletes, guards, fence) catch |err| switch (err) {
             error.EnrichmentSourceChanged, error.EnrichmentLeaseFenceLost => return error.EnrichmentWaitCanceled,
             else => return err,
         };
+        if (batch.local_chunks != null and database != self.snapshot_database) {
+            // This commit also replaced primary rows. Rebind the detached
+            // reader before a dependent producer runs, even on a turn with
+            // no separate coverage write.
+            const snapshot = self.snapshot_root.owned_lite_backend.?.native_docstore.?;
+            const writer = self.owner.current.?.owned_lite_backend.?.native_docstore.?;
+            if (snapshot.tryAdoptPublication(writer))
+                self.snapshot_database.core.store.observeExternalReplayCommit(result.sequence)
+            else
+                self.refreshSnapshotCheckpoint(result.sequence);
+        }
         self.owner.notifyMutation();
         return result;
     }
@@ -396,7 +411,7 @@ pub const PreparedPublication = struct {
         // abandon an in-flight preparation while this fence is held.
         _ = try self.current();
         try @import("entity_sink.zig").upsertBatch(self.owner.current.?, allocator, entries);
-        self.refreshSnapshotCheckpoint();
+        self.refreshSnapshotCheckpoint(null);
         self.owner.notifyMutation();
     }
 
@@ -409,7 +424,7 @@ pub const PreparedPublication = struct {
         fn release(ptr: *anyopaque) void {
             const held: *@This() = @ptrCast(@alignCast(ptr));
             const p = held.publication;
-            p.refreshSnapshotCheckpoint();
+            p.refreshSnapshotCheckpoint(null);
             MaintenanceHoldSites.record(&p.owner.publication_stats.maintenance_hold_sites.generated_store, held.held_from);
             // Matches the `Owner.enterMaintenanceWriter` admission `acquireStore`
             // took below -- see that call site's own doc comment.
@@ -439,7 +454,7 @@ pub const PreparedPublication = struct {
         return true;
     }
 
-    fn refreshSnapshotCheckpoint(self: *@This()) void {
+    fn refreshSnapshotCheckpoint(self: *@This(), replay_sequence: ?u64) void {
         const snapshot = self.snapshot_root.owned_lite_backend.?.native_docstore.?;
         // Opening the live coordinator can add immutable-reader leases.
         // Rebind primary reads after publication, but remember any changed
@@ -454,7 +469,10 @@ pub const PreparedPublication = struct {
                 }
                 snapshot.refreshIndexPublicationCheckpoint(file.header) catch {
                     self.index_inputs_changed.store(true, .release);
+                    return;
                 };
+                // Never expose a replay watermark beyond the adopted root.
+                if (replay_sequence) |sequence| self.snapshot_database.core.store.observeExternalReplayCommit(sequence);
                 if (self.owner.current) |live_root| snapshot.file.inheritAllocatorVerification(&live_root.owned_lite_backend.?.native_docstore.?.file) catch {};
             } else self.index_inputs_changed.store(true, .release);
         } else self.index_inputs_changed.store(true, .release);
@@ -588,8 +606,7 @@ pub const PreparedPublication = struct {
         const sequence = try apply(request, database);
         // The physical header alone does not update the detached DocStore's
         // committed/reserved sequence caches. Only mirror successful commits.
-        self.refreshSnapshotCheckpoint();
-        self.snapshot_database.core.store.observeExternalReplayCommit(sequence);
+        self.refreshSnapshotCheckpoint(sequence);
         self.owner.notifyMutation();
         // A changed index input cancels subsequent detached index work, not
         // this already committed primary record. Report its durable success.
@@ -8353,6 +8370,83 @@ test "issue1015 issue1431 warm SQL retains the incremental allocator digest" {
         try std.testing.expect(root.owned_lite_backend.?.native_docstore.?.file.ledger == ledger);
         try std.testing.expect(ledger.digestWork() - before < 1000);
     }
+}
+
+test "capi native allocator proof chunk publication makes members visible within the detached turn" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    var fixture = try AdmissionFollowupFixture.init("chunk-publication", 1000, .batch);
+    defer fixture.deinit();
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, fixture.call(.batch));
+    const owner = fixture.connection.owner;
+    const root = capture: {
+        var lease = try fixture.connection.acquire();
+        defer {
+            lease.close();
+            fixture.connection.gate.mutex.unlock(h.handleLockIo());
+        }
+        break :capture try owner.refreshMaintenanceSnapshot(owner.current.?, true);
+    };
+    try std.testing.expect(root != owner.current.?);
+    const db = &root.db;
+    if (db.enrichment_runtime == null) try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
+    const runtime = db.enrichment_runtime.?;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var catalog = try PublicationCatalog.capture(a, root, db);
+    defer catalog.deinit();
+    var source_read = try db.core.store.runtime_store.beginRead();
+    defer source_read.abort();
+    var publication: PreparedPublication = .{
+        .owner = owner,
+        .name = "default",
+        .identity = db.core.identity_namespace,
+        .incarnation = db.root_incarnation,
+        .catalog = &catalog,
+        .index_prefix = "unused/",
+        .snapshot_root = root,
+        .snapshot_database = db,
+        .source_read = &source_read,
+        .root_catalog_read = &source_read,
+        .relational_rows = false,
+    };
+    root.maintenance_owner = owner;
+    root.maintenance_publication = &publication;
+    defer {
+        root.maintenance_publication = null;
+        root.maintenance_owner = null;
+    }
+    const doc = "accepted";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try source_read.get(try keys.documentKeyAlloc(a, doc)), &digest, .{});
+    const key = try keys.chunkArtifactKeyAlloc(a, doc, "chunks", 0);
+    const payload = "{\"text\":\"word\"}";
+    const before = db.core.store.lastReplaySequence(0);
+    const result = try PreparedPublication.commit(&publication, .{
+        .changed_artifact_keys = &.{key},
+        .local_chunks = &.{ .writes = &.{.{ .key = key, .value = payload }}, .deletes = &.{}, .text_keys = &.{} },
+    }, &.{}, &.{}, &.{.{
+        .key = doc,
+        .expected_digest = digest,
+        .local_chunks = &.{ .runtime = runtime, .source = .{ .doc_key = doc, .digest = digest, .catalog_generation = runtime.index_manager.writePlanGeneration() } },
+    }}, null);
+    try std.testing.expect(result.sequence > before);
+    // No coverage or heartbeat write intervenes before the next consumer.
+    try std.testing.expectEqualStrings(payload, try owner.current.?.db.core.store.get(a, key));
+    try std.testing.expectEqualStrings(payload, try db.core.store.get(a, key));
+    try std.testing.expectEqual(result.sequence, db.core.store.lastReplaySequence(0));
+    try std.testing.expectError(error.NotFound, source_read.get(key));
+
+    // A refused rebind leaves the watermark on the last readable root.
+    const snapshot = root.owned_lite_backend.?.native_docstore.?;
+    const writer = owner.current.?.owned_lite_backend.?.native_docstore.?;
+    try std.testing.expect(snapshot.tryAdoptPublication(writer));
+    snapshot.secret_store_uncertain = true;
+    defer snapshot.secret_store_uncertain = false;
+    try std.testing.expect(!snapshot.tryAdoptPublication(writer));
+    publication.refreshSnapshotCheckpoint(result.sequence + 1);
+    try std.testing.expect(publication.index_inputs_changed.load(.acquire));
+    try std.testing.expectEqual(result.sequence, db.core.store.lastReplaySequence(0));
 }
 
 test "capi native allocator proof issue1362 storage publication fences a named table without opening its indexes" {

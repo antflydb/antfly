@@ -106,7 +106,19 @@ pub const DerivedSparseEmbeddingWrite = struct {
     values: []const f32,
 };
 
+/// Borrowed only for the local writer call. Logical retirements are in
+/// DerivedBatch.deleted_keys. Physical deletes can additionally include
+/// optional receipts or rows whose virtual chunk identity survives.
+pub const LocalChunkReplacement = struct {
+    writes: []const @import("../../docstore.zig").KVPair,
+    deletes: []const []const u8,
+    text_keys: []const []const u8,
+};
+
 pub const DerivedBatch = struct {
+    /// Request-local. Neither the durable codec nor batch clones carry
+    /// pending primary mutations into projection replay.
+    local_chunks: ?*const LocalChunkReplacement = null,
     sequence: u64 = 0,
     documents: []const DerivedDocument = &.{},
     deleted_keys: []const []const u8 = &.{},
@@ -129,6 +141,59 @@ pub const DerivedBatch = struct {
     /// without their own entry (0: `sequence`).
     key_sequence: u64 = 0,
 };
+
+/// Own all text targets and payloads before exposing a document to
+/// replay. A failed clone must leave the caller's list unchanged.
+pub fn appendFullTextDocument(
+    alloc: Allocator,
+    documents: *std.ArrayListUnmanaged(DerivedDocument),
+    action: DerivedAction,
+    key: []const u8,
+    value: ?[]const u8,
+    text_indexes: []const []const u8,
+) !void {
+    if (text_indexes.len == 0) return;
+    try documents.ensureUnusedCapacity(alloc, 1);
+    const targets = try alloc.alloc(DerivedTargetRef, text_indexes.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (targets[0..initialized]) |target| alloc.free(target.index_name);
+        alloc.free(targets);
+    }
+    for (targets, text_indexes) |*target, name| {
+        target.* = .{ .kind = .full_text, .index_name = try alloc.dupe(u8, name) };
+        initialized += 1;
+    }
+    const owned_key = try alloc.dupe(u8, key);
+    errdefer alloc.free(owned_key);
+    documents.appendAssumeCapacity(.{
+        .key = owned_key,
+        .action = action,
+        .cleaned_value = if (value) |bytes| try alloc.dupe(u8, bytes) else null,
+        .targets = targets,
+    });
+}
+
+test "producer readiness local receipt migration releases partially copied text documents" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            var docs: std.ArrayList(DerivedDocument) = .empty;
+            defer {
+                for (docs.items) |doc| deinitDerivedDocument(a, doc);
+                docs.deinit(a);
+            }
+            const targets: []const []const u8 = &.{ "body", "title" };
+            try appendFullTextDocument(a, &docs, .upsert, "first", null, targets);
+            appendFullTextDocument(a, &docs, .upsert, "second", "payload", targets) catch |err| {
+                try std.testing.expectEqual(@as(usize, 1), docs.items.len);
+                return err;
+            };
+            try std.testing.expectEqualStrings("payload", docs.items[1].cleaned_value.?);
+            try std.testing.expectEqualStrings("title", docs.items[1].targets[1].index_name);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
 
 pub fn deinitDerivedDocument(alloc: Allocator, doc: DerivedDocument) void {
     alloc.free(doc.key);

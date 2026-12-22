@@ -1156,14 +1156,9 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
         );
     }
 
-    // Metadata-driven index reconciliation happens during open/reopen rather
-    // than through DB.addIndex(), so managed enrichment replay must be re-armed
-    // here for pre-existing documents after an index is added.
-    if ((mode == .default or mode == .default_async) and summary.indexes_added > 0) {
-        if (db.enrichment_runtime != null) {
-            _ = try db.replayGeneratedEnrichmentsFromStoredDocs(alloc);
-        }
-    }
+    // Reconciliation uses admitManagedIndex. On populated tables its durable
+    // intent owns source discovery across reopen. A second table-wide replay
+    // here would bypass the producer selection, cursor and admission budget.
     return db;
 }
 

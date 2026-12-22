@@ -130,7 +130,11 @@ pub const Host = struct {
         const list = try alloc.alloc(resolution.Edge, parsed.value.len);
         var filled: usize = 0;
         errdefer {
-            resolution.freeEdges(alloc, list[0..filled]);
+            for (list[0..filled]) |edge| {
+                alloc.free(edge.edge_type);
+                alloc.free(edge.neighbor);
+            }
+            alloc.free(list);
         }
         for (parsed.value, list) |src, *dst| {
             const t = try alloc.dupe(u8, src.edge_type);
@@ -202,7 +206,7 @@ test "json host adapter round trips pages and lookups" {
                 .is_leader => a.dupe(u8, "1"),
                 .lookup => if (std.mem.indexOf(u8, req, "\"k1\"") != null) a.dupe(u8, "{\"value\":\"{\\\"x\\\":1}\"}") else a.dupe(u8, "{\"value\":null}"),
                 .query, .request, .scan => encodePageAlloc(a, &.{.{ .key = @constCast("r1"), .value = @constCast("{\"t\":\"a\"}") }}, true),
-                .edges => a.dupe(u8, "[{\"edge_type\":\"cites\",\"neighbor\":\"n2\",\"outgoing\":true}]"),
+                .edges => a.dupe(u8, "[{\"edge_type\":\"cites\",\"neighbor\":\"n2\",\"outgoing\":true},{\"edge_type\":\"refs\",\"neighbor\":\"n3\",\"outgoing\":false}]"),
                 .artifacts => a.dupe(u8, "{\"tag\":\"x\"}"),
                 .topology => a.dupe(u8, "{\"table_id\":\"srv:1\",\"inbound\":[]}"),
                 .deliver => a.dupe(u8, ""),
@@ -225,9 +229,15 @@ test "json host adapter round trips pages and lookups" {
     var scanned = try source.scan_fn(source.ptr, alloc, "srv:2", "{}", "r0", 10);
     defer scanned.deinit(alloc);
     try std.testing.expectEqualStrings("r1", scanned.rows[0].key);
-    const edges = try source.edges_fn(source.ptr, alloc, "srv:2", "refs", "n1", &.{}, .out, .{ .limit = 10 });
-    defer resolution.freeEdges(alloc, edges);
-    try std.testing.expectEqualStrings("n2", edges[0].neighbor);
+    const EdgeCase = struct {
+        fn run(a: Allocator, reader: reader_mod.ReadSource) !void {
+            const edges = try reader.edges_fn(reader.ptr, a, "srv:2", "refs", "n1", &.{}, .both, .{ .limit = 10 });
+            defer resolution.freeEdges(a, edges);
+            try std.testing.expectEqualStrings("n2", edges[0].neighbor);
+            try std.testing.expectEqualStrings("n3", edges[1].neighbor);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, EdgeCase.run, .{source});
     const values = try source.artifacts_fn(source.ptr, alloc, "srv:2", "n1", &.{"tag"});
     defer alloc.free(values);
     try std.testing.expectEqualStrings("{\"tag\":\"x\"}", values);
