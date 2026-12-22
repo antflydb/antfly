@@ -36084,6 +36084,14 @@ pub const RaftApplyStore = struct {
     }
 
     fn applyStatementTimelineTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, comptime activate: bool) !void {
+        // Existing log entries must keep their original interpretation on replay.
+        return self.applyStatementTimelineProtocolTxn(txn, group, bytes, activate, .raft);
+    }
+
+    fn applyStatementTimelineProtocolTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, comptime activate: bool, comptime protocol: enum { raft, mounted }) !void {
+        // Mounted preparations need a distinct replicated command and a
+        // durable decoder requirement before a production caller is allowed.
+        if (protocol == .mounted and !@import("builtin").is_test) @compileError("mounted timeline command is not admitted");
         // Even a stale command raises the durable decoder requirement.
         var identity_buf: [160]u8 = undefined;
         const identity_key = try metadataIncarnationKeyForGroup(&identity_buf, group);
@@ -36120,9 +36128,7 @@ pub const RaftApplyStore = struct {
                 intent.placement_epoch != prior.placement_epoch + 1 or
                 !std.meta.eql(intent.previous orelse return, try prior.digest(a))) return;
         } else if (intent.placement_epoch != 0) return;
-        // Signer validation alone does not qualify automatic activation.
-        // Require the full transaction and recovery path before rollout.
-        if (intent.usesQuePaxa()) return;
+        if (intent.usesQuePaxa() != (protocol == .mounted)) return;
         const base = try self.statementRouteAtFenceTxn(txn, group, intent.incarnation, intent.table, intent.ranges, &.{}, .{}, pending != null) orelse return;
         if (base.generation != intent.generation + @as(u64, @intFromBool(pending != null)) or !std.meta.eql(base.definition, intent.definition)) return;
         for (intent.ranges, 0..) |route, i| {
@@ -62741,6 +62747,61 @@ test "native Raft return cutover atomically replaces placement and survives a sn
             }
             try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, wrong) == null);
         }
+    }
+
+    // Exercise the actual metadata CAS against the mounted placement.
+    // Abort the fixture transaction so the subsequent handoff is independent.
+    {
+        var cover: [1]statement_frontier.Base.Range = undefined;
+        const base = (try store.statementBase(metadata_group, incarnation, table_id, &.{group}, &cover, .{})).?;
+        var route = candidate;
+        route.shard = cover[0].shard;
+        route.range = cover[0].range;
+        route.bounds = cover[0].bounds;
+        const intent = statement_activation.Intent{
+            .metadata_group = metadata_group,
+            .incarnation = incarnation,
+            .table = table_id,
+            .generation = base.generation,
+            .definition = base.definition,
+            .baseline = 1,
+            .ranges = &.{route},
+        };
+        const bytes = try std.json.Stringify.valueAlloc(a, intent, .{});
+        defer a.free(bytes);
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        const key = try statementActivationKey(&buf, metadata_group, table_id);
+        try store.applyStatementTimelineTxn(&txn, metadata_group, bytes, false);
+        try std.testing.expect(try RaftApplyStore.stagingGet(&txn, key) == null);
+        var wrong_route = route;
+        wrong_route.quepaxa.?.roster[0] ^= 1;
+        var wrong_intent = intent;
+        wrong_intent.ranges = &.{wrong_route};
+        _ = try wrong_intent.digest(a);
+        const wrong_bytes = try std.json.Stringify.valueAlloc(a, wrong_intent, .{});
+        defer a.free(wrong_bytes);
+        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, wrong_bytes, false, .mounted);
+        try std.testing.expect(try RaftApplyStore.stagingGet(&txn, key) == null);
+        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, bytes, false, .mounted);
+        try std.testing.expectEqualStrings(bytes, (try RaftApplyStore.stagingGet(&txn, key)).?);
+        var next = intent;
+        next.placement_epoch = 1;
+        next.previous = @splat(99);
+        const stale = try std.json.Stringify.valueAlloc(a, next, .{});
+        defer a.free(stale);
+        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, stale, false, .mounted);
+        try std.testing.expectEqualStrings(bytes, (try RaftApplyStore.stagingGet(&txn, key)).?);
+        next.previous = try intent.digest(a);
+        const successor = try std.json.Stringify.valueAlloc(a, next, .{});
+        defer a.free(successor);
+        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, successor, false, .mounted);
+        try store.applyStatementTimelineProtocolTxn(&txn, metadata_group, bytes, false, .mounted);
+        try std.testing.expectEqualStrings(successor, (try RaftApplyStore.stagingGet(&txn, key)).?);
+        const fence = try store.loadTableTransitionFenceTxn(&txn, metadata_group, table_id);
+        try std.testing.expectEqual(base.generation + 1, fence.generation);
+        try std.testing.expectEqual(1, fence.active_count);
     }
 
     const plan: handoff.ReturnPlan = .{
