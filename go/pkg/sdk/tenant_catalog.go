@@ -314,17 +314,48 @@ func (c *AntflyClient) ShowTenantWriter(ctx context.Context, table string) (Tena
 	return status, nil
 }
 
+// TenantMaintenanceCounters are cumulative on one process. Storage layers
+// overlap. Sample each process separately and discard intervals with resets.
+type TenantMaintenanceCounters struct {
+	RaftBytes           uint64 `json:"raft_bytes"`
+	RaftCheckpointBytes uint64 `json:"raft_checkpoint_bytes"`
+	QuePaxaBytes        uint64 `json:"quepaxa_bytes"`
+	WALPayloadBytes     uint64 `json:"wal_payload_bytes"`
+	LSMWALBytes         uint64 `json:"lsm_wal_bytes"`
+	FlushBytes          uint64 `json:"flush_bytes"`
+	CompactionBytes     uint64 `json:"compaction_bytes"`
+	ManifestBytes       uint64 `json:"manifest_bytes"`
+	PostingBytes        uint64 `json:"posting_bytes"`
+	TicketBytes         uint64 `json:"ticket_bytes"`
+	MappedBytes         uint64 `json:"mapped_bytes"`
+	Pages               uint64 `json:"pages"`
+	ReducedPages        uint64 `json:"reduced_pages"`
+	Throttled           uint64 `json:"throttled"`
+	Retries             uint64 `json:"retries"`
+	Rows                uint64 `json:"rows"`
+}
+
+func (c *AntflyClient) ShowTenantMaintenance(ctx context.Context) (TenantMaintenanceCounters, error) {
+	var counters TenantMaintenanceCounters
+	err := c.readControl(ctx, SQLRequest{Statement: "SHOW TENANT MAINTENANCE"}, "maintenance", &counters, 2048)
+	return counters, err
+}
+
 func (c *AntflyClient) migrationResult(ctx context.Context, req SQLRequest, dest any) error {
 	return c.readMigration(ctx, req, dest, 2048)
 }
 
 func (c *AntflyClient) readMigration(ctx context.Context, req SQLRequest, dest any, maxBytes int) error {
+	return c.readControl(ctx, req, "migration", dest, maxBytes)
+}
+
+func (c *AntflyClient) readControl(ctx context.Context, req SQLRequest, column string, dest any, maxBytes int) error {
 	result, err := c.ExecuteSQL(ctx, req)
 	if err != nil {
 		return err
 	}
 	var raw string
-	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != "migration" || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > maxBytes || jsonv2.Unmarshal([]byte(raw), dest) != nil {
+	if result == nil || result.CommandTag != "SHOW" || len(result.Columns) != 1 || result.Columns[0].Name != column || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || json.Unmarshal(result.Rows[0][0], &raw) != nil || len(raw) > maxBytes || jsonv2.Unmarshal([]byte(raw), dest) != nil {
 		return errors.New("invalid tenant migration result")
 	}
 	return nil

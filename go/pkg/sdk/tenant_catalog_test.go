@@ -123,6 +123,28 @@ func TestTenantPlacementStatements(t *testing.T) {
 	}
 }
 
+func TestTenantMaintenanceSQL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call SQLRequest
+		if json.NewDecoder(r.Body).Decode(&call) != nil || call.Statement != "SHOW TENANT MAINTENANCE" || len(call.Parameters) != 0 {
+			t.Error("unexpected maintenance statement")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		data, _ := json.Marshal(`{"raft_bytes":18446744073709551615,"lsm_wal_bytes":23,"throttled":4}`)
+		fmt.Fprintf(w, `{"command_tag":"SHOW","columns":[{"name":"maintenance","type":"string"}],"rows":[[%s]],"rows_affected":0}`, data)
+	}))
+	defer server.Close()
+	c, err := NewAntflyClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	v, err := c.ShowTenantMaintenance(t.Context())
+	if err != nil || v.RaftBytes != ^uint64(0) || v.LSMWALBytes != 23 || v.Throttled != 4 {
+		t.Fatal(v, err)
+	}
+}
+
 func TestTenantPlacementSQL(t *testing.T) {
 	const tenant = "O'Neill / east"
 	const rows = `[{"root":"1","target":"18446744073709551615","generation":"8","mode":"automatic","owner":"shared","epoch":"0"}]`
