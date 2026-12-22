@@ -620,6 +620,12 @@ Implementation and qualification are tracked separately.
   A newer slot requires validation of the retained prefix before reusing
   votes. A failed validation leaves the prior sample intact. The unit test
   injects the history response. End-to-end mounted recovery remains open.
+- [x] Build 1145 passed 47 mounted, enrollment, metadata and worker
+  cases. Discovery checks the responding replica against one enrollment
+  and placement transaction. A different work owner can sign a replacement
+  before the first drain without consuming a slot. Require a new selection
+  and a fresh drain. Preserve Raft-only split and rollback eligibility.
+  Both proposal and apply still gate mounted timeline activation.
 - [ ] Connect discovery and the replicated preparation CAS end to end.
   Preserve the Raft-only split and rollback guards. Qualify pre-drain
   owner loss, partial installation and coordinator loss through activation

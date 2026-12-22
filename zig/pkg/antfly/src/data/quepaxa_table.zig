@@ -342,8 +342,24 @@ pub const TableHost = struct {
     // proposal must use the returned cut and the original preparation.
     pub fn prepareDrain(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
         const route = try self.preparedBaselineRange(read, plan, accepted);
-        if (signer.root_incarnation != route.placement.root) return error.InvalidTimelineOwner;
         const initial = try self.observeBaseline(read);
+        if (initial.authority != .work or signer.root_incarnation != initial.placement.root or
+            !std.meta.eql(route.quepaxa.?, initial.config)) return error.InvalidTimelineOwner;
+        if (initial.placement.node != route.placement.node) {
+            // A non-selected voter cannot raise the floor or drain. Allow
+            // metadata to reselect it, then require a new drain request.
+            var candidate = route;
+            candidate.placement = initial.placement;
+            candidate.primary_root = initial.primary_root;
+            _ = try plan.validateMountedRange(candidate);
+            const candidate_verifier = read.owner.statementVerifier(route.group, read.table, read.descriptor, read.deadline_ns);
+            try candidate_verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);
+            return Activation.OwnerProof.signReplacement(accepted, plan.table, route.group, initial.placement, initial.primary_root, .{
+                .config = initial.config,
+                .index = initial.index,
+                .hash = initial.hash,
+            }, signer);
+        }
         try self.requireBaselinePlan(read, initial, plan, accepted);
         const verifier = read.owner.statementVerifier(route.group, read.table, read.descriptor, read.deadline_ns);
         try verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);

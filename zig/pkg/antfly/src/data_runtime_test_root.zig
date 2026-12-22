@@ -3608,6 +3608,23 @@ const QuePaxaWorkHandoff = struct {
             try probe.verifyPrefix(plan.logicalDigest(), plan.table, group, initial_signer.public_key, cut.config);
             try std.testing.expect(!probe.drained);
             try std.testing.expectError(error.InvalidTableTransitionFence, original.prepareDrain(request, plan, @splat(42), initial_signer));
+            // Simulate an accepted preparation whose selected voter lost
+            // work ownership before drain. No slot may be consumed until
+            // metadata accepts a replacement and sends a fresh request.
+            var prior = route;
+            prior.placement = .{ .node = members[1].node_id, .store = members[1].store_id, .root = members[1].root_incarnation, .replica = 2, .version = 1 };
+            prior.primary_root +%= 1;
+            var abandoned = plan;
+            abandoned.ranges = &.{prior};
+            const abandoned_digest = try abandoned.digest(a);
+            const alternate = try original.prepareDrain(request, abandoned, abandoned_digest, initial_signer);
+            try std.testing.expect(alternate.replacement and !alternate.drained);
+            try std.testing.expectEqual(.legacy, try original.baselinePhase(group));
+            try std.testing.expectEqual(cut.index, try voters[0].replica.appliedIndex());
+            const rebound_plan = try alternate.successor(a, abandoned, group, initial_signer.public_key);
+            defer a.free(rebound_plan.ranges);
+            try std.testing.expectEqualDeep(route, rebound_plan.ranges[0]);
+            try std.testing.expectError(error.InvalidTimelineOwner, alternate.successor(a, plan, group, initial_signer.public_key));
             const drained = try original.prepareDrain(request, plan, digest, initial_signer);
             try drained.verifyPrefix(digest, plan.table, group, initial_signer.public_key, cut.config);
             try std.testing.expect(drained.drained);

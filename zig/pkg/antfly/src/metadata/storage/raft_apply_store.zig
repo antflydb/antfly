@@ -35648,6 +35648,21 @@ pub const RaftApplyStore = struct {
 
     const StatementBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
+    /// Authenticate the responder and voter configuration in one catalog
+    /// read. The serving list used to contact a node can already be stale.
+    pub fn verifyMountedStatementOwner(self: *RaftApplyStore, group: u64, table: u64, shard: u64, challenge: [32]u8, proof: statement_activation.OwnerProof, budget: StatementBudget) !void {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [160]u8 = undefined;
+        const raw = try stagingGet(&txn, try metadataIncarnationKeyForGroup(&buf, group)) orelse return error.InvalidTimelineOwner;
+        const identity = try decodeMetadataIncarnationRecord(raw);
+        const config = proof.config() orelse return error.InvalidTimelineOwner;
+        const key = try self.statementSignerTxn(&txn, group, identity.incarnation, .{ .group = shard, .placement = proof.placement }, .{ .table = table, .config = config }) orelse return error.InvalidTimelineOwner;
+        try proof.verifyPrefix(challenge, table, shard, key, config);
+        try budget.checkpoint();
+    }
+
     /// Both the pre-fence read and the final CAS use exactly the same
     /// membership and gap checks. Only apply requires owner attestations.
     fn statementRouteTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, table_id: u64, items: anytype, ranges: []statement_frontier.Base.Range, budget: StatementBudget) !?statement_frontier.Base {
@@ -62694,7 +62709,20 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         defer txn.abort();
         try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate) == null);
     }
+    const challenge: [32]u8 = @splat(47);
+    const observation = try statement_activation.OwnerProof.signPrefix(challenge, table_id, group, candidate.placement, candidate.primary_root, .{
+        .index = 8,
+        .hash = @splat(42),
+        .config = candidate.quepaxa.?,
+    }, roots[0], false);
+    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
     try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = enrollment });
+    try store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{});
+    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, @splat(48), observation, .{}));
+    var stale_prefix = observation.quepaxa.?;
+    stale_prefix.config.roster[0] ^= 1;
+    const stale_observation = try statement_activation.OwnerProof.signPrefix(challenge, table_id, group, candidate.placement, candidate.primary_root, stale_prefix, roots[0], false);
+    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, stale_observation, .{}));
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
@@ -62794,6 +62822,7 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         defer txn.abort();
         try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate) == null);
     }
+    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
     const previous_source = try store.quepaxaReplicaAdmissionJson(a, metadata_group, .{ .group_id = group, .node_id = 1, .store_id = 101 });
     defer a.free(previous_source);
     try std.testing.expectEqualStrings("null", previous_source);

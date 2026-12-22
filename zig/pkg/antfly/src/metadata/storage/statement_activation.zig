@@ -1133,6 +1133,9 @@ pub fn splitBarrierChallenge(nonce: [32]u8, activation: [32]u8) [32]u8 {
 
 pub const OwnerProof = struct {
     drained: bool = false,
+    // An alternate signer observed a still-writable range under a
+    // specific pending preparation. This never acknowledges a drain.
+    replacement: bool = false,
     placement: Placement,
     primary_root: u128,
     term: u64,
@@ -1141,7 +1144,7 @@ pub const OwnerProof = struct {
     quepaxa: ?QuePaxaPrefix = null,
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
-        try writePlacementJson(self, writer, &.{"quepaxa"});
+        try writePlacementJson(self, writer, &.{ "quepaxa", "replacement" });
     }
 
     pub fn config(self: @This()) ?QuePaxaConfig {
@@ -1152,7 +1155,8 @@ pub const OwnerProof = struct {
         const prefix = self.quepaxa orelse return error.InvalidTimelineOwner;
         if (self.term != 0 or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update(if (self.drained) "antfly/statement-quepaxa-drained/v1" else "antfly/statement-quepaxa-owner/v1");
+        if (self.replacement and self.drained) return error.InvalidTimelineOwner;
+        hash.update(if (self.replacement) "antfly/statement-quepaxa-replacement/v1" else if (self.drained) "antfly/statement-quepaxa-drained/v1" else "antfly/statement-quepaxa-owner/v1");
         hash.update(&challenge);
         try prefix.bind(&hash);
         try self.bindOwner(&hash, table, group);
@@ -1162,8 +1166,16 @@ pub const OwnerProof = struct {
     }
 
     pub fn signPrefix(challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, prefix: QuePaxaPrefix, signer: root_signing.State, drained: bool) !@This() {
+        return signMounted(challenge, table, group, placement, primary_root, prefix, signer, drained, false);
+    }
+
+    pub fn signReplacement(accepted: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, prefix: QuePaxaPrefix, signer: root_signing.State) !@This() {
+        return signMounted(accepted, table, group, placement, primary_root, prefix, signer, false, true);
+    }
+
+    fn signMounted(challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, prefix: QuePaxaPrefix, signer: root_signing.State, drained: bool, replacement: bool) !@This() {
         if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
-        var proof = @This(){ .drained = drained, .placement = placement, .primary_root = primary_root, .term = 0, .signature = @splat(0), .quepaxa = prefix };
+        var proof = @This(){ .drained = drained, .replacement = replacement, .placement = placement, .primary_root = primary_root, .term = 0, .signature = @splat(0), .quepaxa = prefix };
         const payload = try proof.prefixMessage(challenge, table, group);
         proof.signature = try signer.sign(&payload);
         return proof;
@@ -1180,7 +1192,7 @@ pub const OwnerProof = struct {
     }
 
     fn domainMessage(self: @This(), challenge: [32]u8, table: u64, group: u64, domain: []const u8) ![32]u8 {
-        if (self.quepaxa != null or self.term == 0) return error.InvalidTimelineOwner;
+        if (self.replacement or self.quepaxa != null or self.term == 0) return error.InvalidTimelineOwner;
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update(domain);
         hash.update(&challenge);
@@ -1233,7 +1245,7 @@ pub const OwnerProof = struct {
 
     fn applyOwner(self: @This(), prior: Intent, challenge: [32]u8, route: *Range, key: [32]u8) !void {
         if (route.quepaxa) |voter_config| {
-            if (!self.drained) return error.InvalidTimelineOwner;
+            if (!self.drained and (!self.replacement or self.placement.node == route.placement.node)) return error.InvalidTimelineOwner;
             try self.verifyPrefix(challenge, prior.table, route.group, key, voter_config);
         } else try self.verify(challenge, prior.table, route.group, key);
         if (std.meta.eql(self.placement, route.placement)) {
@@ -1567,6 +1579,19 @@ test "metadata raft apply store statement frontier rebinds every owner against o
         .{ .proof = try OwnerProof.sign(challenge, 9, 9, moved, 22, 5, signer), .key = signer.public_key },
         .{ .proof = try OwnerProof.sign(challenge, 9, 10, moved, 13, 8, signer), .key = signer.public_key },
     };
+    const drained = votes[0];
+    votes[0].proof = try OwnerProof.signPrefix(challenge, 9, 8, moved, 21, prefix, signer, false);
+    try std.testing.expectError(error.InvalidTimelineOwner, intent.rebind(a, &votes));
+    votes[0].proof = try OwnerProof.signReplacement(challenge, 9, 8, moved, 21, prefix, signer);
+    const replacement = (try intent.rebind(a, &votes)).?;
+    defer a.free(replacement.ranges);
+    try std.testing.expectEqualDeep(intent.logicalDigest(), replacement.logicalDigest());
+    try std.testing.expectError(error.InvalidTimelineOwner, replacement.rebind(a, &votes));
+    votes[0].proof.drained = true;
+    try std.testing.expectError(error.InvalidTimelineOwner, intent.rebind(a, &votes));
+    votes[0].proof.replacement = false;
+    try std.testing.expectError(error.InvalidTimelineOwner, intent.rebind(a, &votes));
+    votes[0] = drained;
     try std.testing.expectError(error.InvalidTimelineOwner, intent.rebind(a, votes[0..2]));
     const rebound = (try intent.rebind(a, &votes)).?;
     defer a.free(rebound.ranges);

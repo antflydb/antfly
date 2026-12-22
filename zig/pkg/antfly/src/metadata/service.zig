@@ -11444,11 +11444,12 @@ pub const MetadataHttpService = struct {
     // publication. A departing replica may still be marked serving after
     // it has left the voter set. Its receipt cannot complete recovery.
     fn statementVoter(member: raft_reconciler.PlacementIntent, group: u64) bool {
+        return member.record.bootstrap_mode != .quepaxa_genesis and servingStatementMember(member, group);
+    }
+
+    fn servingStatementMember(member: raft_reconciler.PlacementIntent, group: u64) bool {
         const node = member.record.local_node_id;
-        // A replicated route may use a QuePaxa checkpoint. Its prefix
-        // cannot authenticate a Raft owner term for timeline activation.
-        return member.record.bootstrap_mode != .quepaxa_genesis and
-            member.record.group_id == group and member.serving_state == .serving and
+        return member.record.group_id == group and member.serving_state == .serving and
             std.mem.indexOfScalar(u64, member.peer_node_ids, node) != null and
             std.mem.indexOfScalar(u64, member.learner_node_ids, node) == null;
     }
@@ -11937,7 +11938,7 @@ pub const MetadataHttpService = struct {
             // single range cannot converge after a multi-owner election.
             const observations = try a.alloc(TimelineActivation.OwnerProof.Observation, plan.ranges.len);
             for (plan.ranges, observations) |route, *observation| {
-                const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, false) orelse return false;
+                const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, route.quepaxa != null, .{ .selected = route }) orelse return false;
                 var candidate = route;
                 candidate.placement = found.placement;
                 const selected = try MetadataHttpService.installationStore(stores, candidate);
@@ -11953,59 +11954,91 @@ pub const MetadataHttpService = struct {
             return true;
         }
 
-        fn discoverOwner(self: *const @This(), name: []const u8, table_id: u64, group_id: u64, challenge: [32]u8, placements: anytype, stores: anytype, drain: bool) !?TimelineActivation.OwnerProof {
-            return self.discoverProof(false, name, table_id, group_id, challenge, placements, stores, drain, null);
+        const Selection = union(enum) {
+            raft_only,
+            initial,
+            selected: TimelineActivation.Range,
+
+            fn accepts(self: Selection, member: raft_reconciler.PlacementIntent, group: u64) bool {
+                if (!servingStatementMember(member, group)) return false;
+                const mounted = member.record.bootstrap_mode == .quepaxa_genesis;
+                return switch (self) {
+                    .raft_only => !mounted,
+                    .initial => true,
+                    .selected => |route| route.group == group and (route.quepaxa != null) == mounted,
+                };
+            }
+        };
+
+        fn discoverOwner(self: *const @This(), name: []const u8, table_id: u64, group_id: u64, challenge: [32]u8, placements: anytype, stores: anytype, drain: bool, selection: Selection) !?TimelineActivation.OwnerProof {
+            return self.discoverProof(false, name, table_id, group_id, challenge, placements, stores, drain, null, selection);
         }
 
         const CopyProbe = struct { role: TimelineActivation.Split.CopyProof.Role, signed: [32]u8 };
 
-        fn discoverProof(self: *const @This(), comptime copying: bool, name: []const u8, table_id: u64, group_id: u64, challenge: [32]u8, placements: anytype, stores: anytype, drain: bool, probe: if (copying) CopyProbe else ?[32]u8) !?(if (copying) TimelineActivation.Split.CopyProof else TimelineActivation.OwnerProof) {
+        fn discoverProof(self: *const @This(), comptime copying: bool, name: []const u8, table_id: u64, group_id: u64, challenge: [32]u8, placements: anytype, stores: anytype, drain: bool, probe: if (copying) CopyProbe else ?[32]u8, selection: Selection) !?(if (copying) TimelineActivation.Split.CopyProof else TimelineActivation.OwnerProof) {
             const svc = self.service;
             const deadline = self.request.deadline_ns orelse return error.InvalidTableTransitionFence;
             var scratch = std.heap.ArenaAllocator.init(svc.alloc);
             defer scratch.deinit();
             var client = @import("../api/http_client.zig").ApiHttpClient.init(scratch.allocator(), svc.raft.host.http_host.request_executor);
             _ = client.withInternalServiceAuth(svc.internal_service_secret, svc.internal_service_issuer);
-            for (placements) |member| {
-                if (!statementVoter(member, group_id)) continue;
-                const candidate = for (stores) |item| {
-                    if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live) break item;
-                } else continue;
-                try self.checkpoint();
-                const until = @min(deadline, platform_time.monotonicNs() +| (if (copying) 2 else 1) * std.time.ns_per_s);
-                const rpc = @import("../api/distributed_txn.zig");
-                const local_proof = if (copying) blk: {
-                    const inspect = self.installer.copy_local orelse break :blk null;
-                    break :blk try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until);
-                } else if (probe != null) blk: {
-                    const barrier = self.installer.barrier_local orelse break :blk null;
-                    break :blk try barrier(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until);
-                } else if (self.installer.inspect_local) |inspect| try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until, drain) else null;
-                if (local_proof == null and (candidate.api_url.len == 0 or platform_time.monotonicNs() >= until)) continue;
-                const result = local_proof orelse (if (copying)
-                    rpc.fetchStatementCopy(&client, candidate.api_url, group_id, name, table_id, challenge, until)
-                else if (probe != null)
-                    rpc.fetchStatementBarrier(&client, candidate.api_url, group_id, name, table_id, challenge, until)
-                else
-                    rpc.fetchStatementOwner(&client, candidate.api_url, group_id, name, table_id, challenge, until, drain)) catch |err| {
-                    if (err == error.OutOfMemory) return err;
-                    continue;
-                };
-                const proof = if (copying) result.owner else result;
-                const position = proof.placement;
-                if (position.node != candidate.node_id or position.store != candidate.store_id or position.root != candidate.replica_root_incarnation or
-                    position.replica != member.record.replica_id or position.version != member.record.metadata_version)
-                    return error.InvalidTimelineOwner;
-                if (copying) {
-                    try result.verify(probe.role, probe.signed, table_id, group_id, candidate.replica_root_public_key);
-                } else if (probe) |signed| {
-                    try proof.verify(signed, table_id, group_id, candidate.replica_root_public_key);
-                } else {
-                    if (proof.drained != drain) return error.InvalidTimelineOwner;
-                    try proof.verify(challenge, table_id, group_id, candidate.replica_root_public_key);
+            // Keep the selected voter when available. A different serving
+            // replica may also attest an installed or drained range.
+            const preferred = if (selection == .selected and selection.selected.quepaxa != null) selection.selected.placement.node else 0;
+            const passes: usize = if (preferred == 0) 1 else 2;
+            for (0..passes) |pass| {
+                for (placements) |member| {
+                    if (!selection.accepts(member, group_id)) continue;
+                    if (preferred != 0 and (member.record.local_node_id == preferred) != (pass == 0)) continue;
+                    const candidate = for (stores) |item| {
+                        if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live) break item;
+                    } else continue;
+                    try self.checkpoint();
+                    const until = @min(deadline, platform_time.monotonicNs() +| (if (copying) 2 else 1) * std.time.ns_per_s);
+                    const rpc = @import("../api/distributed_txn.zig");
+                    const local_proof = if (copying) blk: {
+                        const inspect = self.installer.copy_local orelse break :blk null;
+                        break :blk try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until);
+                    } else if (probe != null) blk: {
+                        const barrier = self.installer.barrier_local orelse break :blk null;
+                        break :blk try barrier(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until);
+                    } else if (self.installer.inspect_local) |inspect| try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until, drain) else null;
+                    if (local_proof == null and (candidate.api_url.len == 0 or platform_time.monotonicNs() >= until)) continue;
+                    const result = local_proof orelse (if (copying)
+                        rpc.fetchStatementCopy(&client, candidate.api_url, group_id, name, table_id, challenge, until)
+                    else if (probe != null)
+                        rpc.fetchStatementBarrier(&client, candidate.api_url, group_id, name, table_id, challenge, until)
+                    else
+                        rpc.fetchStatementOwner(&client, candidate.api_url, group_id, name, table_id, challenge, until, drain)) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        continue;
+                    };
+                    const proof = if (copying) result.owner else result;
+                    const position = proof.placement;
+                    if (position.node != candidate.node_id or position.store != candidate.store_id or position.root != candidate.replica_root_incarnation or
+                        position.replica != member.record.replica_id or position.version != member.record.metadata_version)
+                        return error.InvalidTimelineOwner;
+                    if (copying) {
+                        try result.verify(probe.role, probe.signed, table_id, group_id, candidate.replica_root_public_key);
+                    } else if (probe) |signed| {
+                        try proof.verify(signed, table_id, group_id, candidate.replica_root_public_key);
+                    } else {
+                        if (member.record.bootstrap_mode == .quepaxa_genesis) {
+                            if (proof.replacement) {
+                                if (!drain or proof.drained or preferred == 0 or position.node == preferred) return error.InvalidTimelineOwner;
+                            } else if (proof.drained != drain) return error.InvalidTimelineOwner;
+                            if (selection == .selected and !std.meta.eql(selection.selected.quepaxa, proof.config())) return error.InvalidTimelineOwner;
+                            const catalog = svc.projectedStore() orelse return error.MissingMetadataStore;
+                            try catalog.verifyMountedStatementOwner(svc.metadata_group_id, table_id, group_id, challenge, proof, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation });
+                        } else {
+                            if (proof.drained != drain) return error.InvalidTimelineOwner;
+                            try proof.verify(challenge, table_id, group_id, candidate.replica_root_public_key);
+                        }
+                    }
+                    try self.checkpoint();
+                    return result;
                 }
-                try self.checkpoint();
-                return result;
             }
             return null;
         }
@@ -12023,9 +12056,9 @@ pub const MetadataHttpService = struct {
             const stores = try store.listStores(a, group);
             defer store.freeStores(a, stores);
             for (plan.ranges) |route| {
-                const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, true);
+                const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, true, .{ .selected = route });
                 if (found) |proof| {
-                    if (std.meta.eql(proof.placement, route.placement) and proof.primary_root == route.primary_root) continue;
+                    if (proof.drained and !proof.replacement and std.meta.eql(proof.placement, route.placement) and proof.primary_root == route.primary_root) continue;
                 }
                 try self.checkpoint();
                 if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
@@ -12080,9 +12113,10 @@ pub const MetadataHttpService = struct {
             if (base.digest) |logical| if (!std.meta.eql(logical, intent.logicalDigest())) return error.InvalidTableTransitionFence;
             const challenge = intent.logicalDigest();
             for (ranges) |*dest| {
-                const found = try self.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false) orelse return error.InvalidTimelineOwner;
+                const found = try self.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false, if (pending == null) .initial else .raft_only) orelse return error.InvalidTimelineOwner;
                 dest.primary_root = found.primary_root;
                 dest.placement = found.placement;
+                dest.quepaxa = found.config();
             }
             _ = try intent.digest(a);
             return intent;
@@ -12144,7 +12178,7 @@ pub const MetadataHttpService = struct {
         const signed = TimelineActivation.splitBarrierChallenge(nonce, activation);
         var debt = false;
         for (prior.ranges) |route| {
-            const proof = try driver.discoverProof(false, row.table_contract.table_name, prior.table, route.group, nonce, placements, stores, false, signed) orelse return error.ReadUnavailable;
+            const proof = try driver.discoverProof(false, row.table_contract.table_name, prior.table, route.group, nonce, placements, stores, false, signed, .raft_only) orelse return error.ReadUnavailable;
             if (!std.meta.eql(proof.placement, route.placement) or proof.primary_root != route.primary_root) return error.StatementPlacementChanged;
             debt = debt or !proof.drained;
         }
@@ -12185,8 +12219,8 @@ pub const MetadataHttpService = struct {
         var nonce: [32]u8 = undefined;
         hasher.final(&nonce);
         const signed = try Split.CopyProof.challengeFor(nonce, row);
-        const child = try driver.discoverProof(true, name, prior.table, row.destination_group_id, nonce, placements, stores, false, .{ .role = .destination, .signed = signed }) orelse return error.SplitBootstrapIncomplete;
-        const parent = try driver.discoverProof(true, name, prior.table, row.source_group_id, nonce, placements, stores, false, .{ .role = .source, .signed = signed }) orelse return error.SplitBootstrapIncomplete;
+        const child = try driver.discoverProof(true, name, prior.table, row.destination_group_id, nonce, placements, stores, false, .{ .role = .destination, .signed = signed }, .raft_only) orelse return error.SplitBootstrapIncomplete;
+        const parent = try driver.discoverProof(true, name, prior.table, row.source_group_id, nonce, placements, stores, false, .{ .role = .source, .signed = signed }, .raft_only) orelse return error.SplitBootstrapIncomplete;
         if (parent.sequence != child.sequence) return error.SplitBootstrapIncomplete;
         const table = try store.getTable(a, group, prior.table) orelse return error.InvalidTableTransitionFence;
         const records = try store.listRanges(a, group);
@@ -12552,6 +12586,9 @@ pub const MetadataHttpService = struct {
             const expected = initial orelse return error.MissingStatementPreparation;
             const intent = try driver.captureOwners(a, table_id, current.name, expected.incarnation, budget, null);
             try expected.check(intent);
+            // Match the replicated gate. Discovery is read-only until all
+            // voters support mounted mutations, closes and recovery.
+            if (intent.usesQuePaxa()) return error.UnsupportedRaftBatchProtocolVersion;
             const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
             try driver.submit(.{ .prepare_statement_timeline = encoded });
             pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
@@ -23881,6 +23918,10 @@ test "statement recovery skips a departing serving replica before successor deli
     const raft_mode = member.record.bootstrap_mode;
     member.record.bootstrap_mode = .quepaxa_genesis;
     try std.testing.expect(!MetadataHttpService.statementVoter(member, 100));
+    const Selection = MetadataHttpService.StatementActivationDriver.Selection;
+    try std.testing.expect(Selection.accepts(.initial, member, 100));
+    try std.testing.expect(!Selection.accepts(.raft_only, member, 100));
+    try std.testing.expect(!Selection.accepts(.initial, member, 101));
     member.record.bootstrap_mode = raft_mode;
     member.learner_node_ids = &.{1};
     try std.testing.expect(!MetadataHttpService.statementVoter(member, 100));
