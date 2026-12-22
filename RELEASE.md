@@ -133,6 +133,14 @@ servers, model weights, or the repository-wide Latest release. See
 
 ## Release Artifacts
 
+The archive workflow retains a separate `release-symbols-<platform artifact name>`
+Actions artifact for each server build. It contains the unstripped executable
+from the same link as the distributed server. Match `antfly.sha256` to the
+executable extracted from the release archive. On macOS, match `uuid.txt` to
+the crash report before looking up addresses in the retained executable.
+The retention window is 90 days for stable builds and 14 days otherwise.
+The symbol files stay outside package archives and release assets.
+
 The canonical Zig runtime artifacts are tarballs named:
 
 - `antfly_<version>_Darwin_arm64.tar.gz`
