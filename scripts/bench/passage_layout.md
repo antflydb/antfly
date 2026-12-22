@@ -40,6 +40,39 @@ dividing. Both count requested positions, including duplicates. A zero
 denominator means the probes provide no cache evidence. Record post-load
 behavior separately because reopening changes memory residency.
 
+### Ordinal reuse diagnostics
+
+These experiments require `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1`
+and snapshot range reads. They leave the original defaults unchanged.
+
+| Extra setting | Treatment |
+| --- | --- |
+| `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1` | Use windows down to 1/16 density within the selected ordinal span, subject to the slot bound |
+| `ANTFLY_EXPERIMENT_ORDINAL_PARTIAL=1` | Gather missing positions from a partially valid window in batches of up to 256 and scatter back to request order |
+| `ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY=1` | Probe a second slot for an existing match or a vacant slot before replacing the preferred entry |
+| `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |
+
+The experimental `ANTFLY_EXPERIMENT_LSM_RELEASE_MIB` reduces the automatically
+sized LSM cache limit by up to 128 MiB while retaining the minimum. It does
+not increase the managed host limit. The hot-posting experiment can use an
+additional allowance up to the requested offset. Neither allowance reserves
+memory in advance. Check actual cache occupancy as well as configured limits.
+
+Compare `ordinal_window_lookups` to `ordinal_lookups` to detect selection of
+compact mappings. `ordinal_partial_hits` counts reused positions on a
+partial fill and is already included in `ordinal_cache_hits`. Do not sum
+these two counters.
+
+The test-only HBC ordinal plane captures the ordered membership of a frozen
+four-bit tree once and checks the full identity order on each selected leaf.
+It applies the bitmap before scoring and retains explicit vector exclusions.
+It fails closed on unmatched membership. It uses no serialized ordinal column
+and makes no physical skip claim. Run with
+
+```sh
+zig build antfly-cold-split-test -- --test-filter 'HBC ordinal plane filters'
+```
+
 ## DB route controls
 
 From `zig/`, run the standalone suite on the synthetic two-tenant fixture.

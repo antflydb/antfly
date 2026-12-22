@@ -122,7 +122,10 @@ fn hotPostingLimit() usize {
     if (builtin.os.tag != .linux or !builtin.link_libc) return 0;
     const value = std.c.getenv("ANTFLY_EXPERIMENT_HOT_POSTING_MIB") orelse return 0;
     const mib = std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch return 0;
-    return if (mib <= 256) mib * 1024 * 1024 else 0;
+    // Extra headroom is available only when the LSM experiment returns
+    // at least that much memory. Posting admission still charges the manager.
+    const released = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_LSM_RELEASE_MIB") orelse 0;
+    return if (mib <= 256 + @min(released, 128)) mib * 1024 * 1024 else 0;
 }
 
 // Resolve the policy once per activation. Delta directories use the same
@@ -48241,6 +48244,122 @@ test "hbc invalid codec creation leaves the index available for retry" {
     defer index.close();
     try std.testing.expectEqual(@as(u8, 1), index.config.quantization_bits);
     try std.testing.expect(!index.config.use_random_ortho_trans);
+}
+
+test "HBC ordinal plane filters real four-bit postings in scorer order" {
+    const Plane = @import("antfly_vectorindex").hbc_index.TestOrdinalPlane;
+    const dims = 64;
+    const n = 4096;
+    const Column = struct {
+        // Test ordinals intentionally differ from vector IDs. Build the
+        // per-leaf column once from the frozen fixture's known identity map.
+        const Row = struct { id: u64, ordinal: u32 };
+        arena: Allocator,
+        leaves: std.AutoHashMapUnmanaged(u64, []const Row) = .empty,
+        identity: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+        allowed: std.StaticBitSet(n) = .empty,
+        complete: bool = false,
+        generation: u64 = 1,
+        checked: usize = 0,
+        empty: usize = 0,
+
+        fn select(ptr: *anyopaque, leaf: u64, members: []const u64, out: []usize) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.generation != 1) return error.IncompletePublishedSnapshot;
+            if (!self.complete and !self.leaves.contains(leaf)) {
+                const rows = try self.arena.alloc(Row, members.len);
+                for (members, rows) |id, *row| row.* = .{ .id = id, .ordinal = self.identity.get(id) orelse return error.IncompletePublishedSnapshot };
+                try self.leaves.put(self.arena, leaf, rows);
+            }
+            const rows = self.leaves.get(leaf) orelse return error.IncompletePublishedSnapshot;
+            if (rows.len != members.len) return error.IncompletePublishedSnapshot;
+            var used: usize = 0;
+            var start: usize = 0;
+            while (start < members.len) : (start += 8) {
+                const before = used;
+                const stop = @min(start + 8, members.len);
+                for (rows[start..stop], members[start..stop], start..) |row, id, pos| {
+                    if (row.id != id) return error.IncompletePublishedSnapshot;
+                    if (!self.allowed.isSet(row.ordinal)) continue;
+                    out[used] = pos;
+                    used += 1;
+                }
+                self.checked += 1;
+                if (before == used) self.empty += 1;
+            }
+            return used;
+        }
+    };
+    var state: @import("test_allocator.zig").TestAllocator = .{};
+    defer state.deinit();
+    const alloc = state.allocator();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var column = Column{ .arena = a };
+    const data = try multiBitTestVectors(a, n, dims, 73);
+    const items = try a.alloc(BatchInsertItem, n);
+    for (items, 0..) |*item, i| {
+        const id: u64 = (i * 37) % n + 1;
+        try column.identity.put(a, id, @intCast(i));
+        item.* = .{ .vector_id = id, .vector = data[i * dims ..][0..dims], .metadata = "" };
+    }
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    var index = try HBCIndex.open(alloc, path, .{ .dims = dims, .leaf_size = 64, .branching_factor = 16, .search_width = 48, .use_quantization = true, .quantization_bits = 4, .use_random_ortho_trans = true, .rerank_policy = .boundary });
+    defer index.close();
+    try index.bulkBuildWithMetadata(items);
+    const allowed = try a.alloc(u64, n);
+    const old = Plane.active;
+    defer Plane.active = old;
+    // Materialize membership once on an exhaustive pass. Subsequent
+    // filtered queries cannot consult the reverse identity map.
+    {
+        Plane.active = .{ .ctx = &column, .select = Column.select };
+        var prepared = try index.searchProfiledRequest(.{ .query = data[0..dims], .k = 20, .exclude_ids = &.{1}, .load_metadata = false, .search_effort = 1.0 });
+        defer prepared.results.deinit();
+        try std.testing.expect(column.leaves.count() > 0);
+        column.complete = true;
+        column.checked = 0;
+        column.empty = 0;
+    }
+    for ([_]usize{ 2, 11, 97 }) |stride| {
+        column.allowed = .empty;
+        var len: usize = 0;
+        for (0..n) |i| {
+            if (i % stride != 0) continue;
+            column.allowed.set(i);
+            allowed[len] = (i * 37) % n + 1;
+            len += 1;
+        }
+        for (0..8) |qi| {
+            const req = SearchRequest{ .query = data[qi * dims ..][0..dims], .k = 20, .filter_ids = allowed[0..len], .exclude_ids = &.{ 1, 38 }, .load_metadata = false, .search_effort = 0.50 };
+            Plane.active = null;
+            var reference = try index.searchProfiledRequest(req);
+            defer reference.results.deinit();
+            var bitmap_req = req;
+            bitmap_req.filter_ids = &.{};
+            Plane.active = .{ .ctx = &column, .select = Column.select };
+            var actual = try index.searchProfiledRequest(bitmap_req);
+            defer actual.results.deinit();
+            const expected = reference.results.getHits();
+            const hits = actual.results.getHits();
+            try std.testing.expect(expected.len > 0);
+            try std.testing.expectEqual(expected.len, hits.len);
+            for (expected, hits) |want, hit| {
+                try std.testing.expectEqual(want.vector_id, hit.vector_id);
+                try std.testing.expectEqual(want.distance, hit.distance);
+                try std.testing.expect(column.allowed.isSet(column.identity.get(hit.vector_id).?));
+                try std.testing.expect(hit.vector_id != 1 and hit.vector_id != 38);
+            }
+        }
+    }
+    try std.testing.expect(column.checked > column.empty and column.empty > 0);
+    var positions: [1]usize = undefined;
+    try std.testing.expectError(error.IncompletePublishedSnapshot, Column.select(&column, std.math.maxInt(u64), &.{1}, &positions));
+    column.generation += 1;
+    try std.testing.expectError(error.IncompletePublishedSnapshot, Column.select(&column, 1, &.{1}, &positions));
 }
 
 test "hbc multi-bit codes refine leaf admission and survive reopen" {

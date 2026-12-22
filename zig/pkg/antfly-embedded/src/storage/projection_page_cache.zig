@@ -20,7 +20,7 @@
 const std = @import("std");
 const resources = @import("resource_manager.zig");
 pub const page_size = 16 * 1024;
-const slot_count = 2048; // 32 MiB maximum; pages are admitted lazily on reuse.
+const slot_count = 2048; // 32 MiB by default. Pages are admitted lazily on reuse.
 
 pub const Cache = struct {
     const Entry = struct {
@@ -74,10 +74,24 @@ pub const Cache = struct {
     // Only the manager's serialized idle pass advances this hand.
     idle_hand: usize = 0,
     entries: [slot_count]Entry = @splat(.{}),
+    extra: []Entry = &.{},
+
     hits: @import("antfly_platform").atomic.Value(u64) = .init(0),
     misses: @import("antfly_platform").atomic.Value(u64) = .init(0),
     resident: @import("antfly_platform").atomic.Value(u64) = .init(0),
     reclaimed: @import("antfly_platform").atomic.Value(u64) = .init(0),
+
+    fn capacitySlots(self: *const Cache) usize {
+        return slot_count + self.extra.len;
+    }
+
+    fn slotAt(self: *Cache, index: usize) *Entry {
+        return if (index < slot_count) &self.entries[index] else &self.extra[index - slot_count];
+    }
+
+    fn mappingEntry(self: *Cache, hash: u64) *Entry {
+        return self.slotAt(@intCast(hash & (self.capacitySlots() - 1)));
+    }
 
     pub fn create(manager: *resources.ResourceManager) !*Cache {
         return createWithAdmission(manager, false);
@@ -92,6 +106,22 @@ pub const Cache = struct {
         const self = try std.heap.page_allocator.create(Cache);
         errdefer std.heap.page_allocator.destroy(self);
         self.* = .{ .manager = manager, .metadata = reservation };
+        // File pages retain their original placement. Extra mapping slots
+        // remain optional and are fully charged, including their directory.
+        const extra_count: usize = if (manager.dense_snapshot_ordinal_windows and manager.dense_snapshot_ordinal_ranges)
+            switch (manager.ordinal_mib) {
+                64 => slot_count,
+                128 => 3 * slot_count,
+                else => 0,
+            }
+        else
+            0;
+        if (extra_count > 0 and reservation.tryGrowOptional(extra_count * @sizeOf(Entry))) {
+            self.metadata = reservation;
+            self.extra = try std.heap.page_allocator.alloc(Entry, extra_count);
+            @memset(self.extra, .{});
+        }
+        errdefer if (self.extra.len != 0) std.heap.page_allocator.free(self.extra);
         self.reclaimer = try manager.registerReclaimerWithOptions(.hbc_node_metadata_cache, self, reclaim, .{ .trim = trimIdle });
         return self;
     }
@@ -231,18 +261,24 @@ pub const Cache = struct {
         pub fn copy(self: *MappingScan, page: usize, ordinals: []const u32, ids: []u64) union(enum) { hit, miss, admit: Mapping } {
             // Visit each slot at most once. Wrapping can evict the scan's
             // own probation history before the next access.
-            if (page >= slot_count) return .miss;
+            if (page >= self.cache.capacitySlots()) return .miss;
             const window = if (self.windows) ordinals[0] / Mapping.width else null;
             if (window) |w| {
                 // A window must never conflate the same position in two ranges.
                 if (ordinals[ordinals.len - 1] / Mapping.width != w) return .miss;
             }
-            const key: Mapping = .{
+            var key: Mapping = .{
                 .hash = self.base +% (window orelse page),
                 .source = self.source,
                 .ordinals = ordinals,
                 .window = window,
             };
+            if (self.cache.manager.ordinal_two_way and self.cache.manager.dense_snapshot_ordinal_windows) {
+                const alternate = key.hash ^ (self.cache.capacitySlots() / 2);
+                const first = self.cache.mappingPriority(key.hash, key);
+                if (first < 2 and self.cache.mappingPriority(alternate, key) > first)
+                    key.hash = alternate;
+            }
             const found = self.cache.copyMapping(key, ids);
             if (found == .hit) {
                 self.hits += 1;
@@ -268,10 +304,52 @@ pub const Cache = struct {
     pub fn windowScan(self: *Cache, source: []const u8, ordinals: []const u32) MappingScan {
         const first = ordinals[0];
         const last = ordinals[ordinals.len - 1];
-        if (last / Mapping.width - first / Mapping.width >= slot_count or
-            (last - first) / 8 >= ordinals.len or source.len > 512)
+        const density_limit: usize = if (self.manager.ordinal_expand) 16 else 8;
+        if (last / Mapping.width - first / Mapping.width >= self.capacitySlots() or
+            (last - first) / density_limit >= ordinals.len or source.len > 512)
             return self.mappingScan(source, ordinals);
         return .{ .cache = self, .source = source, .base = std.hash.Wyhash.hash(0, source), .windows = true };
+    }
+
+    // Probe without changing probation. A race can only degrade placement.
+    // The lookup revalidates the key and source under its own pin.
+    fn mappingPriority(self: *Cache, hash: u64, key: Mapping) i8 {
+        const slot = self.mappingEntry(hash);
+        if (!slot.tryPin()) return -1;
+        defer slot.unpin();
+        const bytes = slot.bytes orelse return 1;
+        if (!key.windowMatches(slot, bytes)) return 0;
+        if (key.window != null) return 2;
+        const selection = std.mem.sliceAsBytes(key.ordinals);
+        if (slot.valid != key.source.len + 3 * selection.len) return 0;
+        return if (std.mem.eql(u8, bytes[key.source.len..][0..selection.len], selection)) 2 else 0;
+    }
+
+    pub const Missing = std.StaticBitSet(Mapping.width);
+
+    /// Return only positions actually proved by this window. No cache pin
+    /// may cross a storage permit, a cursor seek or a blocking wait.
+    pub fn available(self: *Cache, key: Mapping, ids: []u64, missing: *Missing) usize {
+        const window = key.window orelse return 0;
+        const slot = self.mappingEntry(key.hash);
+        if (!slot.tryPin()) return 0;
+        defer slot.unpin();
+        const bytes = slot.bytes orelse return 0;
+        if (!key.windowMatches(slot, bytes)) return 0;
+        const mask = bytes[key.source.len..][0..Mapping.mask_len];
+        const values = bytes[key.source.len + Mapping.mask_len ..];
+        var found: usize = 0;
+        missing.* = .empty;
+        for (key.ordinals, ids, 0..) |ordinal, *id, i| {
+            const pos = ordinal % Mapping.width;
+            if (ordinal / Mapping.width != window or mask[pos / 8] & (@as(u8, 1) << @intCast(pos % 8)) == 0) {
+                missing.set(i);
+                continue;
+            }
+            @memcpy(std.mem.asBytes(id), values[pos * 8 ..][0..8]);
+            found += 1;
+        }
+        return found;
     }
 
     fn copyMapping(self: *Cache, key: Mapping, ids: []u64) Lookup {
@@ -282,7 +360,7 @@ pub const Cache = struct {
     fn lookup(self: *Cache, file: u64, offset: usize, within: usize, out: []u8, comptime exact: bool, key: anytype) Lookup {
         const mapping = @TypeOf(key) == Mapping;
         const hash = if (mapping) key.hash else fingerprint(file, offset);
-        const slot = &self.entries[@intCast(hash & (slot_count - 1))];
+        const slot = if (mapping) self.mappingEntry(hash) else self.entry(file, offset);
         if (!slot.tryPin()) return .miss;
         if (slot.bytes) |bytes| {
             const hit = if (mapping) key.matches(slot, bytes, out) else slot.contains(file, offset, within, out.len);
@@ -382,7 +460,7 @@ pub const Cache = struct {
         std.debug.assert(bytes.len <= capacity);
         if (capacity > page_size or std.heap.pageSize() > page_size) return;
         const mapping = @TypeOf(key) == Mapping;
-        const slot = if (mapping) &self.entries[@intCast(key.hash & (slot_count - 1))] else self.entry(file, offset);
+        const slot = if (mapping) self.mappingEntry(key.hash) else self.entry(file, offset);
         if (!slot.tryClaim(0)) return;
         defer slot.publish();
         var reservation: resources.Reservation = undefined;
@@ -432,8 +510,8 @@ pub const Cache = struct {
         const start = if (idle) self.idle_hand else 0;
         var freed: u64 = 0;
         var visited: usize = 0;
-        while (visited < slot_count and freed < target) : (visited += 1) {
-            const slot = &self.entries[(start + visited) % slot_count];
+        while (visited < self.capacitySlots() and freed < target) : (visited += 1) {
+            const slot = self.slotAt((start + visited) % self.capacitySlots());
             if (!slot.tryClaim(0)) continue;
             if (idle and slot.bytes == null) {
                 slot.publish();
@@ -454,7 +532,7 @@ pub const Cache = struct {
                 _ = self.resident.fetchSub(owned.len, .monotonic);
             }
         }
-        if (idle) self.idle_hand = (start + visited) % slot_count;
+        if (idle) self.idle_hand = (start + visited) % self.capacitySlots();
         _ = self.reclaimed.fetchAdd(freed, .monotonic);
         return freed;
     }
@@ -463,6 +541,7 @@ pub const Cache = struct {
         self.manager.unregisterReclaimer(self.reclaimer);
         _ = reclaim(self, std.math.maxInt(u64));
         std.debug.assert(self.resident.load(.monotonic) == 0);
+        if (self.extra.len != 0) std.heap.page_allocator.free(self.extra);
         self.metadata.release();
         std.heap.page_allocator.destroy(self);
     }
@@ -876,4 +955,41 @@ test "projection page cache ordinal validity survives partial fills and expires 
     try std.testing.expect(cache.copyMapping(key, &out) != .hit);
     try std.testing.expectEqual(.hit, cache.copyMapping(compact, &out));
     try std.testing.expectEqualSlices(u64, &.{ 100, 101 }, &out);
+}
+
+test "projection page cache two ways keep colliding mappings and charge expanded directories" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    for ([_]u64{ 32, 64, 128 }) |mib| {
+        var manager = resources.ResourceManager.init(.{});
+        defer manager.deinit(std.testing.allocator);
+        manager.dense_snapshot_ordinal_windows = true;
+        manager.ordinal_mib = mib;
+        manager.ordinal_two_way = true;
+        const cache = try Cache.create(&manager);
+        defer cache.deinit();
+        try std.testing.expectEqual(mib * 1024 * 1024, cache.capacitySlots() * page_size);
+        const selection = [_]u32{ 1, 2, 40, 100 };
+        var a = cache.mappingScan("A", &selection);
+        var b = cache.mappingScan("B", &selection);
+        a.base = cache.capacitySlots() - 1;
+        b.base = a.base;
+        var result: [4]u64 = undefined;
+        for ([_]*Cache.MappingScan{ &a, &b }, 0..) |scan, j| {
+            try std.testing.expect(scan.copy(0, &selection, &result) == .miss);
+            const add = scan.copy(0, &selection, &result);
+            try std.testing.expect(add == .admit);
+            cache.putMapping(add.admit, &.{ j, 2, 40, 100 });
+        }
+        for ([_]*Cache.MappingScan{ &a, &b }, 0..) |scan, j| {
+            try std.testing.expect(scan.copy(0, &selection, &result) == .hit);
+            try std.testing.expectEqual(j, result[0]);
+            scan.finish();
+        }
+        try std.testing.expectEqual(2 * std.heap.pageSize(), Cache.reclaim(cache, std.math.maxInt(u64)));
+        try std.testing.expectEqual(0, manager.snapshot().memory.accounting_errors);
+        try std.testing.expect(!cache.windowScan("A", &selection).windows);
+        manager.ordinal_expand = true;
+        try std.testing.expect(cache.windowScan("A", &.{ 1, 2, 40, 60 }).windows);
+        try std.testing.expect(!cache.windowScan("A", &selection).windows);
+    }
 }

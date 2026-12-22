@@ -27,6 +27,8 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .constraint_ordinals_ns = profile.constraint_ordinals_ns,
         .ordinal_lookups = profile.ordinal_lookups,
         .ordinal_cache_hits = profile.ordinal_cache_hits,
+        .ordinal_window_lookups = profile.ordinal_window_lookups,
+        .ordinal_partial_hits = profile.ordinal_partial_hits,
         .constraint_keys_ns = profile.constraint_keys_ns,
         .constraint_intersect_ns = profile.constraint_intersect_ns,
         .hbc_search_ns = profile.hbc_search_ns,
