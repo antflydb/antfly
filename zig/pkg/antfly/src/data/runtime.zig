@@ -50196,11 +50196,11 @@ fn overlayLiveRuntimeGroupFacts(
 }
 
 fn controlPlaneDocumentCount(stats: antfly.db.types.DBStats) u64 {
-    // `doc_count` is derived-index visibility and may be partial by design.
-    // Placement, range ownership, and split safety require primary source
-    // cardinality instead. Keep the maximum as a conservative compatibility
-    // guard for synthetic/internal status producers that only set doc_count.
-    return @max(stats.source_doc_count, stats.doc_count);
+    // Graph endpoints can outnumber primary rows. Taking the maximum
+    // would pin a relocation watermark above the row count that a caught-up
+    // learner can report before activating the graph. Preserve conservative
+    // nonempty evidence for legacy reports without a primary count.
+    return if (stats.source_doc_count != 0) stats.source_doc_count else stats.doc_count;
 }
 
 fn groupHasActiveTransition(
@@ -58244,6 +58244,15 @@ fn consumerTests() type {
             try std.testing.expect(!server.runtime_status_disk_usage_cache.get(7).?.valid);
             try std.testing.expect(server.runtime_status_disk_usage_cache.get(8).?.valid);
             try std.testing.expectEqual(@as(u64, 800), server.runtime_status_disk_usage_cache.get(8).?.disk_bytes);
+        }
+
+        test "data runtime placement counts primary rows independently of graph activation" {
+            const serving = controlPlaneDocumentCount(.{ .source_doc_count = 2, .doc_count = 3 });
+            const learner = controlPlaneDocumentCount(.{ .source_doc_count = 2, .doc_count = 0 });
+            try std.testing.expectEqual(@as(u64, 2), serving);
+            try std.testing.expectEqual(serving, learner);
+            try std.testing.expectEqual(@as(u64, 3), controlPlaneDocumentCount(.{ .doc_count = 3 }));
+            try std.testing.expectEqual(@as(u64, 0), controlPlaneDocumentCount(.{}));
         }
 
         test "runtime status disk scan uses primary cardinality while derived indexes catch up" {
