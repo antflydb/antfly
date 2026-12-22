@@ -88,6 +88,12 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
 pub const MetalPolicy = struct {
     require_f32_linears: bool = false,
     prefer_vendor_batched_f32: bool = false,
+    /// Unmasked token-major attention at head width 64 keeps F32 operands,
+    /// probabilities and accumulation on the TensorOps row schedule, whose
+    /// online softmax sums in a different order than the one-row kernel.
+    f32_tensor_attention: bool = false,
+    /// Stride-1 conv1d runs as unfolded rows through the dense projection.
+    dense_conv1d: bool = false,
     encoder_rms_norm: bool = false,
     deferred_attention: bool = false,
     projection_fusions: bool = false,
@@ -139,6 +145,8 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     errdefer compute.deinit();
     compute.require_f32_linears = policy.require_f32_linears;
     compute.prefer_vendor_batched_f32 = policy.prefer_vendor_batched_f32;
+    compute.f32_tensor_attention = policy.f32_tensor_attention;
+    compute.dense_conv1d = policy.dense_conv1d;
     compute.qwen35_ocr_deferred_attention = policy.deferred_attention;
     compute.lightonocr3_projections = policy.projection_fusions;
     // Engine callers carry this explicit provider-operation capability through

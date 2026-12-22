@@ -166,6 +166,8 @@ pub fn entry(comptime op: Op) Entry {
         .ensureDeviceResident => .{ .behavior = .stateful },
         .linearRelu => .{ .behavior = .pure },
         .linearGelu => .{ .behavior = .pure },
+        .linearGeluExact => .{ .behavior = .pure },
+        .linearResidual => .{ .behavior = .pure },
         .linearQuickGelu => .{ .behavior = .pure },
         .linearSilu => .{ .behavior = .pure },
         .geluNew => .{ .behavior = .pure },
@@ -237,6 +239,8 @@ pub const FusionRule = struct { first: []const u8, second: []const u8, fused: []
 pub const fusion_rules = [_]FusionRule{
     .{ .first = "linear", .second = "relu", .fused = "linearRelu" },
     .{ .first = "linear", .second = "gelu", .fused = "linearGelu" },
+    .{ .first = "linear", .second = "geluExact", .fused = "linearGeluExact" },
+    .{ .first = "linear", .second = "add", .fused = "linearResidual" },
     .{ .first = "linear", .second = "quickGelu", .fused = "linearQuickGelu" },
     .{ .first = "linear", .second = "silu", .fused = "linearSilu" },
     .{ .first = "add", .second = "layerNorm", .fused = "addLayerNorm" },

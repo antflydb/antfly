@@ -393,3 +393,12 @@ kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(
 kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant antfly_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
     antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
 }
+// native-program:entry antfly_f32_affine_gelu_exact_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_affine_gelu_exact_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,1>(x,w,bias,bias,y,p,group); }
+// native-program:entry antfly_f32_affine_residual_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_affine_residual_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],device float*residual[[buffer(5)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,2>(x,w,bias,residual,y,p,group); }
+// native-program:entry antfly_f32_product_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_product_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*y[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,0>(x,w,y,y,y,p,group); }

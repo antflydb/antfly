@@ -2791,6 +2791,13 @@ pub const ComputeBackend = struct {
         try self.checkExecutionControl();
     }
 
+    /// Downloads of `tensors` are about to follow; a backend without staged
+    /// downloads ignores the hint.
+    pub fn glinerBoundaryStageDownloads(self: *const ComputeBackend, tensors: []const CT) void {
+        const op = self.vtable.regions.relative_boundary.stageDownloads orelse return;
+        op(self.ptr, tensors);
+    }
+
     fn cancelGlinerBoundaryOwnedScope(self: *const ComputeBackend) void {
         const op = self.vtable.regions.relative_boundary.scope orelse return;
         const state = op(self.ptr, &.{ .snapshot = {} }) catch return;
@@ -3344,6 +3351,11 @@ pub const ComputeBackend = struct {
         scope: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.ScopeRequest) anyerror!gliner_boundary_device.ScopeStats = null,
         residentPreparation: ?*const fn (ctx: *anyopaque, enabled: bool) anyerror!void = null,
         download: ?*const fn (ctx: *anyopaque, tensor: CT, output: []f32) anyerror!void = null,
+        /// Append copies of `tensors` into mapped storage to the open
+        /// scope's frame, so the `download` of each after the scope's fence
+        /// reads memory instead of committing and waiting for a command
+        /// buffer of its own.
+        stageDownloads: ?*const fn (ctx: *anyopaque, tensors: []const CT) void = null,
     };
 
     pub const ReplayRegion = struct {
@@ -3690,6 +3702,12 @@ pub const ComputeBackend = struct {
         /// Y = gelu(X @ W^T + bias). Backends may fuse projection,
         /// bias, and activation; callers fall back to linear + gelu.
         linearGelu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// `geluExact(x · wᵀ + bias)` in one operation; a plan fusion of
+        /// `linear` and `geluExact` (`plan/traits.zig`), null to decline.
+        linearGeluExact: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// `(x · wᵀ + bias) + residual` in one operation; a plan fusion of
+        /// `linear` and an `add` whose first operand is the projection.
+        linearResidual: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, residual: CT) anyerror!?CT = null,
         /// `silu(x · wᵀ + bias)` in one operation.
         linearSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
         /// `(x · wᵀ + bias) * scale` in one operation.

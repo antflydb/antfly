@@ -8256,8 +8256,10 @@ pub fn decoderRuntimeSdpaF32Device(self: anytype, request: anytype) !?MetalTenso
     const bias_tensor: ?MetalTensor = if (@hasField(@TypeOf(request), "bias")) request.bias else null;
     const mask_tensor: ?MetalTensor = if (@hasField(@TypeOf(request), "mask")) request.mask else null;
     const bias_mode: u32 = if (@hasField(@TypeOf(request), "bias_mode")) request.bias_mode else 0;
-    // Stable C ABI policy value: 0 generic, 1 Qwen3 VL, 2 Gemma4.
-    const qwen3vl_vision_flash: u32 = if (@hasField(@TypeOf(request), "embedding_gemma2_vision_f32") and request.embedding_gemma2_vision_f32) 3 else if (@hasField(@TypeOf(request), "gemma4_vision_flash") and request.gemma4_vision_flash) 2 else if (@hasField(@TypeOf(request), "qwen3vl_vision_flash") and request.qwen3vl_vision_flash) 1 else 0;
+    // Stable C ABI policy value: 0 generic, 1 Qwen3 VL, 2 Gemma4, 3 F32
+    // query tiles, 4 F32 TensorOps rows else generic, 5 the same else 3.
+    const tensor_rows = @hasField(@TypeOf(request), "tensor_rows_f32") and request.tensor_rows_f32;
+    const qwen3vl_vision_flash: u32 = if (@hasField(@TypeOf(request), "embedding_gemma2_vision_f32") and request.embedding_gemma2_vision_f32) (if (tensor_rows) 5 else 3) else if (tensor_rows) 4 else if (@hasField(@TypeOf(request), "gemma4_vision_flash") and request.gemma4_vision_flash) 2 else if (@hasField(@TypeOf(request), "qwen3vl_vision_flash") and request.qwen3vl_vision_flash) 1 else 0;
     if (bias_mode > 3) return null;
     if (bias_mode != 0 and (bias_tensor == null or !bias_tensor.?.isDevice())) return null;
     if (mask_tensor) |mask| {
@@ -22394,6 +22396,20 @@ pub extern fn antfly_metal_decode_runtime_apply_linear_multi_row_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_dense_linear_rows_epilogue(
+    runtime: ?*RawMetalDecodeRuntime,
+    slot: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    epilogue: u32,
+    residual_handle: ?*anyopaque,
+    residual_offset: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
 pub extern fn antfly_metal_dense_linear_assigned_rows(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
@@ -29021,6 +29037,49 @@ inline fn applyDenseLinearInto(
     else
         dispatch(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
     return if (strict_dispatch) assignedDenseDispatch(status) else status == 0;
+}
+
+/// The consumer a vendor-batched F32 projection folds into its store.
+pub const DenseLinearEpilogue = enum(u32) { gelu_exact = 1, residual = 2 };
+
+/// `epilogue(input W^T + b)` as one kernel: exact GELU, or `residual` added
+/// after the bias. Null when the slot or shape keeps separate kernels.
+pub fn tryApplyDenseRuntimeLinearEpilogue(
+    self: anytype,
+    slot: usize,
+    input: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    epilogue: DenseLinearEpilogue,
+    residual: ?MetalTensor,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or in_dim == 0 or out_dim == 0) return null;
+    if (!rawLinearSlotPrepared(self, slot) or self.raw_linear_slot_kinds[slot] != .dense or
+        self.raw_linear_slot_in_dims[slot] != in_dim or self.raw_linear_slot_out_dims[slot] != out_dim) return null;
+    if (!input.isDevice() or input.elemCount() != rows * in_dim) return null;
+    if ((epilogue == .residual) != (residual != null)) return null;
+    if (residual) |tensor| if (!tensor.isDevice() or tensor.elemCount() != rows * out_dim) return null;
+    const shape = [_]i32{ std.math.cast(i32, rows) orelse return null, std.math.cast(i32, out_dim) orelse return null };
+    var output_device = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output_device.deinit();
+    const rc = antfly_metal_dense_linear_rows_epilogue(
+        runtime,
+        slot,
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        rows,
+        in_dim,
+        out_dim,
+        @backingInt(epilogue),
+        if (residual) |tensor| tensor.deviceHandle() else null,
+        if (residual) |tensor| tensor.deviceByteOffset() else 0,
+        output_device.deviceHandle(),
+        output_device.deviceByteOffset(),
+    );
+    return finishDeviceOutput(&output_device, rc);
 }
 
 pub fn tryApplyDenseRuntimeMlp2(
@@ -51710,6 +51769,127 @@ test "embeddinggemma2 Metal video full F32 tiled attention preserves batched tai
             try std.testing.expectApproxEqAbs(sum / denominator, @as(f64, actual[(b * seq + row) * hidden + h * dim + d]), 5e-6);
         }
     };
+}
+
+test "metal F32 TensorOps row attention matches the one-row kernel and independent F64 scores" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.UnexpectedNull;
+    const batch = 2;
+    const heads = 2;
+    const dim = 64;
+    const hidden = heads * dim;
+    // A partial query tile and a partial key step (125), several key steps
+    // with both partial (300), and exact tiles (256).
+    for ([_]usize{ 125, 256, 300 }) |seq| {
+        const count = batch * seq * hidden;
+        const q_values = try a.alloc(f32, count);
+        defer a.free(q_values);
+        const k_values = try a.alloc(f32, count);
+        defer a.free(k_values);
+        const v_values = try a.alloc(f32, count);
+        defer a.free(v_values);
+        for (q_values, k_values, v_values, 0..) |*q, *k, *v, i| {
+            const x: f32 = @floatFromInt(i);
+            q.* = @sin(x * 0.273) * 1.71341 + @cos(x * 0.031) * 0.21317;
+            k.* = @cos(x * 0.193) * 1.29721 + @sin(x * 0.071) * 0.39133;
+            v.* = @sin(x * 0.097) * 0.91731 + @as(f32, @floatFromInt(i / (seq * hidden))) * 0.19317;
+        }
+        const shape = [_]i32{ @intCast(batch * seq), hidden };
+        var q = try testDeviceTensorFromSlice(runtime, q_values, &shape);
+        defer q.deinit();
+        var k = try testDeviceTensorFromSlice(runtime, k_values, &shape);
+        defer k.deinit();
+        var v = try testDeviceTensorFromSlice(runtime, v_values, &shape);
+        defer v.deinit();
+        var generic = (try decoderRuntimeSdpaF32Device(&provider, .{ .q = q, .k = k, .v = v, .batch = batch, .seq_len = seq, .num_heads = heads, .head_dim = dim })) orelse return error.UnexpectedNull;
+        defer generic.deinit();
+        const expected = try generic.toHostSlice();
+        var rows = (try decoderRuntimeSdpaF32Device(&provider, .{ .q = q, .k = k, .v = v, .batch = batch, .seq_len = seq, .num_heads = heads, .head_dim = dim, .tensor_rows_f32 = true })) orelse return error.UnexpectedNull;
+        defer rows.deinit();
+        const actual = try rows.toHostSlice();
+        for (expected, actual) |left, right| try std.testing.expectApproxEqAbs(left, right, 5e-6);
+        const scores = try a.alloc(f64, seq);
+        defer a.free(scores);
+        for (0..batch) |b| for (0..heads) |h| for ([_]usize{ 0, seq / 2 + 1, seq - 1 }) |row| {
+            var maximum: f64 = -std.math.inf(f64);
+            for (scores, 0..) |*score, key| {
+                var dot: f64 = 0;
+                for (0..dim) |d| dot += @as(f64, q_values[(b * seq + row) * hidden + h * dim + d]) * @as(f64, k_values[(b * seq + key) * hidden + h * dim + d]);
+                score.* = dot * 0.125;
+                maximum = @max(maximum, score.*);
+            }
+            var denominator: f64 = 0;
+            for (scores) |*score| {
+                score.* = @exp(score.* - maximum);
+                denominator += score.*;
+            }
+            for ([_]usize{ 0, 17, 63 }) |d| {
+                var sum: f64 = 0;
+                for (scores, 0..) |score, key| sum += score * @as(f64, v_values[(b * seq + key) * hidden + h * dim + d]);
+                try std.testing.expectApproxEqAbs(sum / denominator, @as(f64, actual[(b * seq + row) * hidden + h * dim + d]), 5e-6);
+            }
+        };
+    }
+}
+
+test "metal F32 product tile matches the vendor product" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.UnexpectedNull;
+    // Row counts at and across the 16-row tile, one and several 64-column
+    // tiles, and contractions that are not multiples of the tile's inner
+    // step. The off-switch sends the same operands to the vendor product.
+    // Up to a contraction of 2048 the two return the same bits. Past it the
+    // vendor product sums in another order, so this entry keeps the vendor
+    // product there (only the GLiNER fused FFN takes the tile that wide).
+    const Case = struct { m: usize, n: usize, k: usize };
+    for ([_]Case{
+        .{ .m = 16, .n = 128, .k = 128 },
+        .{ .m = 16, .n = 192, .k = 200 },
+        .{ .m = 33, .n = 768, .k = 768 },
+        .{ .m = 64, .n = 768, .k = 768 },
+        .{ .m = 125, .n = 512, .k = 2048 },
+        .{ .m = 131, .n = 3072, .k = 768 },
+        .{ .m = 37, .n = 768, .k = 3072 },
+    }) |case| {
+        const lhs_values = try a.alloc(f32, case.m * case.k);
+        defer a.free(lhs_values);
+        const rhs_values = try a.alloc(f32, case.n * case.k);
+        defer a.free(rhs_values);
+        for (lhs_values, 0..) |*value, i| {
+            const x: f32 = @floatFromInt(i);
+            value.* = @sin(x * 0.173) * 1.31741 + @cos(x * 0.029) * 0.41317;
+        }
+        for (rhs_values, 0..) |*value, i| {
+            const x: f32 = @floatFromInt(i);
+            value.* = @cos(x * 0.211) * 0.09721 + @sin(x * 0.067) * 0.03133;
+        }
+        var lhs = try testDeviceTensorFromSlice(runtime, lhs_values, &.{ @intCast(case.m), @intCast(case.k) });
+        defer lhs.deinit();
+        var rhs = try testDeviceTensorFromSlice(runtime, rhs_values, &.{ @intCast(case.n), @intCast(case.k) });
+        defer rhs.deinit();
+        var tile = (try decoderRuntimeDotGeneral2DF32DeviceImpl(&provider, lhs, rhs, case.m, case.n, case.k, 1, null, null)) orelse return error.UnexpectedNull;
+        defer tile.deinit();
+        _ = setenv("ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE", "1", 1);
+        const vendor_result = decoderRuntimeDotGeneral2DF32DeviceImpl(&provider, lhs, rhs, case.m, case.n, case.k, 1, null, null);
+        _ = unsetenv("ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE");
+        var vendor = (try vendor_result) orelse return error.UnexpectedNull;
+        defer vendor.deinit();
+        const actual = try tile.toHostSlice();
+        const expected = try vendor.toHostSlice();
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |left, right| try std.testing.expectEqual(@as(u32, @bitCast(left)), @as(u32, @bitCast(right)));
+        for ([_]usize{ 0, case.m / 2, case.m - 1 }) |row| for ([_]usize{ 0, 63, 64, case.n - 1 }) |column| {
+            var sum: f64 = 0;
+            for (0..case.k) |inner| sum += @as(f64, lhs_values[row * case.k + inner]) * @as(f64, rhs_values[column * case.k + inner]);
+            try std.testing.expectApproxEqAbs(sum, @as(f64, actual[row * case.n + column]), 1e-3);
+        };
+    }
 }
 
 test "metal paged suffix seed stays on frame across page growth" {

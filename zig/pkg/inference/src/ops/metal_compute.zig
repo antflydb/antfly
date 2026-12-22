@@ -1892,6 +1892,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     allocator: std.mem.Allocator,
     require_f32_linears: bool = false,
     prefer_vendor_batched_f32: bool = false,
+    f32_tensor_attention: bool = false,
+    dense_conv1d: bool = false,
     prefer_lossless_f16_linears: bool = false,
     /// Largest F32 weight, in elements, the lossless F16 preference scans.
     lossless_f16_linear_limit: usize = default_lossless_f16_linear_limit,
@@ -2060,6 +2062,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     boundary_scope_buffers: std.ArrayListUnmanaged(MetalTensor) = .empty,
     boundary_workspace: ?@import("gliner_boundary_resident.zig").Workspace.Borrow = null,
     boundary_workspace_cursor: ?ops.gliner_boundary_device.ProductWorkspaceCursor = null,
+    /// Mapped landing buffers of staged boundary downloads, kept across
+    /// requests and grown to the largest download staged in each slot.
+    boundary_download_staging: [boundary_download_slots]?MetalTensor = @splat(null),
+    /// What the open or last finished scope frame copied into them.
+    boundary_staged_downloads: [boundary_download_slots]BoundaryStagedDownload = undefined,
+    boundary_staged_download_count: usize = 0,
     /// A resident training transaction owns the active command frame.
     resident_batch: bool = false,
     boundary_resident_preparation: bool = false,
@@ -6763,6 +6771,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self.boundaryReleaseScopeBuffers();
         self.boundary_scope.retired();
         self.boundary_scope_buffers.deinit(self.allocator);
+        for (&self.boundary_download_staging) |*staging| if (staging.*) |*tensor| tensor.deinit();
+        self.boundary_download_staging = @splat(null);
+        self.boundary_staged_download_count = 0;
         self.boundary_workspace = null;
         self.boundary_workspace_cursor = null;
         self.finishPendingDebertaRelativeProjections(false);
@@ -10831,6 +10842,32 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    pub const boundary_download_slots = 4;
+
+    pub const BoundaryStagedDownload = struct {
+        handle: *anyopaque,
+        byte_offset: usize,
+        byte_len: usize,
+        /// The frame holding the copy was submitted and finished.
+        landed: bool = false,
+    };
+
+    /// `output` from the staged copy of `tensor`, when the scope that just
+    /// finished made one.
+    fn boundaryTakeStagedDownload(self: *MetalCompute, tensor: *const MetalTensor, output: []f32) bool {
+        const handle = tensor.deviceHandle() orelse return false;
+        for (self.boundary_staged_downloads[0..self.boundary_staged_download_count], 0..) |staged, slot| {
+            if (!staged.landed or staged.handle != handle or staged.byte_offset != tensor.deviceByteOffset() or
+                staged.byte_len != tensor.deviceByteLen() or staged.byte_len != output.len * @sizeOf(f32)) continue;
+            const staging = if (self.boundary_download_staging[slot]) |*metal| metal else return false;
+            const raw = metal_runtime.antfly_metal_buffer_contents(staging.deviceHandle() orelse return false) orelse return false;
+            const bytes: [*]const u8 = @ptrCast(raw);
+            @memcpy(std.mem.sliceAsBytes(output), bytes[0..staged.byte_len]);
+            return true;
+        }
+        return false;
+    }
+
     pub fn nextBoundaryScopeGeneration() !u64 {
         var previous = boundary_scope_serial.load(.monotonic);
         while (true) {
@@ -10993,6 +11030,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn boundaryCancelOwnedScope(self: *MetalCompute) !void {
         if (!self.boundary_scope.stats.active) return;
         const runtime = self.provider_impl.raw_decode_runtime;
+        self.boundary_staged_download_count = 0;
         defer {
             self.boundaryUpdateFrameCounters();
             self.boundaryReleaseScopeBuffers();
@@ -11021,6 +11059,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             try metal_runtime.submitFrame(runtime);
             try metal_runtime.waitFrame(runtime);
         } else try metal_runtime.cancelFrame(runtime);
+        for (self.boundary_staged_downloads[0..self.boundary_staged_download_count]) |*staged| staged.landed = true;
         self.boundaryUpdateFrameCounters();
         self.boundaryReleaseScopeBuffers();
         self.boundary_scope.retired();
@@ -11258,6 +11297,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.boundary_scope.stats.readback_drains +|= 1;
         } else if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) or
             metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime)) return error.GlinerBoundaryExternalFrame;
+        if (self.boundaryTakeStagedDownload(&tensor, output)) return;
         try tensor.downloadF32Into(output);
     }
 
@@ -17610,6 +17650,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         padding: usize,
     ) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (try self.tryDenseConv1d(input, weight, bias, batch, in_channels, out_channels, time_steps, kernel_size, stride, padding)) |dense| return dense;
         if (try self.tryDeviceConv1d(
             input,
             weight,
@@ -18294,6 +18335,42 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             );
         }
         return null;
+    }
+
+    /// A stride-1 convolution as unfolded rows through the dense projection
+    /// (`MetalPolicy.dense_conv1d`): the taps of each output are one row of
+    /// `in_channels * kernel` inputs against the `[out, in, kernel]` weight
+    /// read as `[out, in * kernel]`. The dot products associate as the dense
+    /// schedule does, not as the per-output loop of the direct kernel.
+    /// `ANTFLY_METAL_DISABLE_DENSE_CONV1D=1` keeps the direct kernel.
+    fn tryDenseConv1d(
+        self: *MetalCompute,
+        input: CT,
+        weight: CT,
+        bias: CT,
+        batch: usize,
+        in_channels: usize,
+        out_channels: usize,
+        time_steps: usize,
+        kernel_size: usize,
+        stride: usize,
+        padding: usize,
+    ) !?CT {
+        if (!self.dense_conv1d or batch != 1 or stride != 1 or kernel_size < 2 or out_channels % 64 != 0) return null;
+        if (time_steps + 2 * padding < kernel_size) return null;
+        if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_CONV1D")) return null;
+        const in_dim = std.math.mul(usize, in_channels, kernel_size) catch return null;
+        const out_time = time_steps + 2 * padding - kernel_size + 1;
+        if (bufHasAnyQuantizedStorage(toBuf(input)) or bufHasAnyQuantizedStorage(toBuf(weight)) or bufHasAnyQuantizedStorage(toBuf(bias))) return null;
+        if (bufElemCount(toBuf(weight)) != out_channels * in_dim or bufElemCount(toBuf(bias)) != out_channels) return null;
+        const ctx: *anyopaque = @ptrCast(self);
+        const cols = (try conv1dIm2colOp(ctx, input, batch, in_channels, time_steps, kernel_size, stride, padding, false)) orelse return null;
+        defer freeOp(ctx, cols);
+        const time_major = try linearOp(ctx, cols, weight, bias, out_time, in_dim, out_channels);
+        defer freeOp(ctx, time_major);
+        const channels_first = try primTransposeOp(ctx, time_major, &.{ 1, 0 }, &.{ @intCast(out_time), @intCast(out_channels) });
+        defer freeOp(ctx, channels_first);
+        return try primReshapeOp(ctx, channels_first, &.{ 1, @intCast(out_channels), @intCast(out_time) });
     }
 
     fn tryDeviceConv1d(
@@ -19648,6 +19725,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         head_dim: usize,
         vision_policy: enum { generic, qwen3vl, gemma4, embedding_gemma2 },
     ) anyerror!?CT {
+        // Declared by F32 encoders whose unmasked attention takes the
+        // TensorOps row schedule (see `MetalPolicy.f32_tensor_attention`).
+        const tensor_rows = self.f32_tensor_attention and mask == null and attn_bias_ct == null and
+            (vision_policy == .generic or vision_policy == .embedding_gemma2);
         if (batch == 0 or seq_len == 0 or num_heads == 0 or head_dim == 0) return null;
         const q_buf = toBuf(q_ct);
         const k_buf = toBuf(k_ct);
@@ -19713,6 +19794,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .qwen3vl_vision_flash = vision_policy == .qwen3vl,
             .gemma4_vision_flash = vision_policy == .gemma4,
             .embedding_gemma2_vision_f32 = vision_policy == .embedding_gemma2,
+            .tensor_rows_f32 = tensor_rows,
         })) orelse return null;
         return self.takeTensor(tensor);
     }
@@ -25737,6 +25819,46 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // path here; downstream row-1 last-dim slices remain cheap device views
         // when the result is device-resident.
         return linearNoBiasOp(ctx, input, weight, rows, in_dim, out_dim);
+    }
+
+    /// A vendor-batched F32 projection whose only consumer runs in its
+    /// store (`metal_runtime.DenseLinearEpilogue`). Null leaves the plan to
+    /// run the projection and its consumer as two kernels.
+    fn linearEpilogue(self: *MetalCompute, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, epilogue: metal_runtime.DenseLinearEpilogue, residual: ?CT) !?CT {
+        if (!self.prefer_vendor_batched_f32 or rows < 16 or in_dim < 64 or out_dim < 64 or out_dim % 64 != 0) return null;
+        const input_buf = toBuf(input);
+        const bias_buf = toBuf(bias);
+        if (input_buf.quantized_storage != null or bias_buf.quantized_storage != null or bufHasAnyQuantizedStorage(toBuf(weight))) return null;
+        if (input_buf.metal_tensor) |*input_metal| {
+            if (!deviceTensorMatchesLinearRows(input_metal, rows, in_dim)) return null;
+        } else return null;
+        if (bufElemCount(bias_buf) != out_dim) return null;
+        if (residual) |value| {
+            const residual_buf = toBuf(value);
+            if (residual_buf.quantized_storage != null or bufElemCount(residual_buf) != rows * out_dim) return null;
+            if (residual_buf.metal_tensor) |*tensor| {
+                if (!tensor.isDevice()) return null;
+            } else return null;
+        }
+        const slot = (try self.ensureDynamicLinearSlot(weight, bias, in_dim, out_dim)) orelse return null;
+        var input_mt = try self.ownedDeviceMetalTensorFromCt(input);
+        defer self.retireTemporaryWorkspaceValue(&input_mt);
+        var residual_mt: ?MetalTensor = if (residual) |value| try self.ownedDeviceMetalTensorFromCt(value) else null;
+        defer if (residual_mt) |*tensor| self.retireTemporaryWorkspaceValue(tensor);
+        const scope = self.beginActivePlannedComputeScopeIfPossible(.dense_linear, .ffn);
+        defer self.endActivePlannedComputeScope(scope);
+        const tensor = (try metal_runtime.tryApplyDenseRuntimeLinearEpilogue(self.provider_impl, slot, input_mt, rows, in_dim, out_dim, epilogue, residual_mt)) orelse return null;
+        return try self.takeTensor(tensor);
+    }
+
+    fn linearGeluExactOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.linearEpilogue(input, weight, bias, rows, in_dim, out_dim, .gelu_exact, null);
+    }
+
+    fn linearResidualOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, residual: CT) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.linearEpilogue(input, weight, bias, rows, in_dim, out_dim, .residual, residual);
     }
 
     pub fn linearOp(
@@ -41933,6 +42055,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.relative_boundary.scope = glinerBoundaryScopeOp;
         vt.regions.relative_boundary.residentPreparation = glinerBoundaryResidentPreparationOp;
         vt.regions.relative_boundary.download = glinerBoundaryDownloadOp;
+        vt.regions.relative_boundary.stageDownloads = glinerBoundaryStageDownloadsOp;
         vt.toFloat32 = toFloat32Op;
         vt.exportTensorData = exportTensorDataOp;
         vt.cloneTensorShape = cloneTensorShapeOp;
@@ -42157,6 +42280,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.commands.submitFrame = decoderRuntimeSubmitFrameOp;
         vt.regions.commands.waitSubmittedFrame = decoderRuntimeWaitSubmittedFrameOp;
         vt.linear = linearOp;
+        vt.linearGeluExact = linearGeluExactOp;
+        vt.linearResidual = linearResidualOp;
         vt.denseMlp2 = denseMlp2Op;
         vt.denseFfnLayerNorm = denseFfnLayerNormOp;
         vt.linearPlanned = linearPlannedOp;
@@ -42331,6 +42456,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     const glinerBoundaryPackedQkvOp = gliner_family.glinerBoundaryPackedQkvOp;
     const glinerBoundaryFusedFfnOp = gliner_family.glinerBoundaryFusedFfnOp;
     const glinerBoundaryScopeOp = gliner_family.glinerBoundaryScopeOp;
+    const glinerBoundaryStageDownloadsOp = gliner_family.glinerBoundaryStageDownloadsOp;
     const glinerWordEmbeddingsOp = gliner_family.glinerWordEmbeddingsOp;
     const glinerLabelGruCombinedOp = gliner_family.glinerLabelGruCombinedOp;
     pub const setLightOnActivationPoolConfigured = lightonocr_family.setLightOnActivationPoolConfigured;

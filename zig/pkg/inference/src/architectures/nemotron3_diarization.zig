@@ -301,7 +301,9 @@ fn encoderLayer(cb: *const ComputeBackend, config: Config, w: *Weights, layer: u
     defer cb.free(normed);
     const attn = try selfAttention(cb, config, w, layer, normed, rows);
     defer cb.free(attn);
-    const x = try cb.add(input, attn);
+    // The projection is the first operand of each residual add, where a
+    // plan can fold the add into the projection's store.
+    const x = try cb.add(attn, input);
     defer cb.free(x);
 
     const normed2 = try w.layerNorm(x, d, w.names.ln2, layer);
@@ -312,7 +314,7 @@ fn encoderLayer(cb: *const ComputeBackend, config: Config, w: *Weights, layer: u
     defer cb.free(act);
     const down = try w.linear(act, rows, config.intermediate_size, d, true, w.names.fc2, layer);
     defer cb.free(down);
-    return cb.add(x, down);
+    return cb.add(down, x);
 }
 
 fn selfAttention(cb: *const ComputeBackend, config: Config, w: *Weights, layer: usize, input: CT, rows: usize) !CT {
@@ -357,6 +359,13 @@ fn tileAttention() bool {
     return !std.mem.eql(u8, value, "0");
 }
 
+/// `ANTFLY_DIARIZATION_TILE_ATTENTION_MIN_ROWS` moves the step length above
+/// which the query-tile schedule applies (default 256).
+fn tileAttentionMinRows() usize {
+    const value = platform.env.getenv("ANTFLY_DIARIZATION_TILE_ATTENTION_MIN_ROWS") orelse return 256;
+    return std.fmt.parseInt(usize, value, 10) catch 256;
+}
+
 /// Unmasked attention of one step. Past 256 rows a Metal step takes the
 /// backend's F32 query-tile schedule, which shares each key tile across 32
 /// queries; the one-row kernel recomputes every score per output channel
@@ -365,7 +374,7 @@ fn tileAttention() bool {
 /// only (1.5e-6 at most on three minutes of speech). Other backends keep
 /// the attention they were qualified with.
 fn unmaskedAttention(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, heads: usize, head_dim: usize) !CT {
-    if (rows > 256 and cb.traits().tiled_unmasked_attention and tileAttention())
+    if (rows > tileAttentionMinRows() and cb.traits().tiled_unmasked_attention and tileAttention())
         return cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, 1, rows, heads, head_dim);
     return cb.scaledDotProductAttention(q, k, v, &.{}, null, 1, rows, heads, head_dim);
 }

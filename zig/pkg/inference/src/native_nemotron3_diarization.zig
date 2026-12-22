@@ -259,7 +259,7 @@ pub const Model = struct {
         }
         store.resident_weight_estimate_bytes = weight_bytes;
         try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
-        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = true });
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = true, .f32_tensor_attention = true, .dense_conv1d = true });
         const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         compute.upload_f32_inputs = true;
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
@@ -400,7 +400,24 @@ pub const Model = struct {
             }
             pub const discard = Forward.discard;
         };
+        const start = stageTraceStart();
+        defer stageTraceEnd("step", rows, start);
         return self.session.run(plan_mod.key("diarization-step", &.{rows}), Step, Forward{ .model = self, .allocator = allocator, .input = embeds, .rows = rows });
+    }
+
+    /// `ANTFLY_DIARIZATION_STAGE_TRACE=1` prints one line per forward with
+    /// its start and length; the gaps between lines are the host's share of
+    /// a served recording (reading, features, stream state, smoothing).
+    fn stageTraceStart() u64 {
+        const value = platform.env.getenv("ANTFLY_DIARIZATION_STAGE_TRACE") orelse return 0;
+        if (std.mem.eql(u8, value, "0")) return 0;
+        return platform.time.monotonicNs();
+    }
+
+    fn stageTraceEnd(name: []const u8, rows: usize, start: u64) void {
+        if (start == 0) return;
+        const ms = std.time.ns_per_ms;
+        std.debug.print("diarization_stage: op={s} rows={d} start_ms={d:.3} ms={d:.3}\n", .{ name, rows, @as(f64, @floatFromInt(start)) / ms, @as(f64, @floatFromInt(platform.time.monotonicNs() -| start)) / ms });
     }
 
     /// Encoder input embeddings for `frames` log-mel frames.
@@ -411,6 +428,8 @@ pub const Model = struct {
             }
             pub const discard = Forward.discard;
         };
+        const start = stageTraceStart();
+        defer stageTraceEnd("embed", frames, start);
         return self.session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, Forward{ .model = self, .allocator = allocator, .input = features, .rows = frames });
     }
 
@@ -991,7 +1010,11 @@ test "diarization plan speed on accelerated backends" {
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     defer plan_mod.test_override = null;
-    const frames: usize = 800;
+    // `ANTFLY_PLAN_BENCH_FRAMES` sets the spectrogram length (eight frames
+    // per step row) and `ANTFLY_PLAN_BENCH_GAP_MS` idles the device between
+    // iterations, as a served recording's host work does.
+    const frames: usize = if (platform.env.getenv("ANTFLY_PLAN_BENCH_FRAMES")) |value| try std.fmt.parseInt(usize, value, 10) else 800;
+    const gap_ms: u64 = if (platform.env.getenv("ANTFLY_PLAN_BENCH_GAP_MS")) |value| try std.fmt.parseInt(u64, value, 10) else 0;
     var checked: usize = 0;
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
         for ([_]bool{ false, true }) |planned| {
@@ -1005,6 +1028,10 @@ test "diarization plan speed on accelerated backends" {
                 const rows = arch.embedFrames(model.config, frames);
                 var best_ns: u64 = std.math.maxInt(u64);
                 for (0..12) |iteration| {
+                    if (gap_ms != 0) {
+                        const until = platform.time.monotonicNs() + gap_ms * std.time.ns_per_ms;
+                        while (platform.time.monotonicNs() < until) std.atomic.spinLoopHint();
+                    }
                     const start = platform.time.monotonicNs();
                     const embeds = try model.embed(a, features, frames);
                     defer a.free(embeds);
