@@ -1062,6 +1062,46 @@ test "an ordered imported prefix survives successor installation and cold reopen
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &successor_wal, expected));
 }
 
+test "offline survivors preserve a hidden fast quorum despite a competing vote" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    for (0..48) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var disks: [3]TestWal = @splat(.{ .allocator = a });
+        defer for (&disks) |*d| d.deinit();
+        var logs: [3]Log = undefined;
+        var live: usize = 0;
+        defer for (logs[0..live]) |*l| l.deinit();
+        for (&logs, &disks, 1..) |*l, *d, node| {
+            l.* = try Log.create(a, d, .{ .node = node, .members = .{ 1, 2, 3 }, .group = 7, .epoch = 1, .ordered_membership = true, .incarnation = @splat(5), .application = 9 });
+            live += 1;
+        }
+        // The preferred proposer saw both durable replies and then lost
+        // its disk without communicating the decision to either survivor.
+        const chosen = Log.digest(1, "chosen");
+        const witness: usize = 1 + seed % 2;
+        const competing = 3 - witness;
+        var fast = try logs[0].proposeWithPayload(1, chosen, 1, "chosen");
+        try logs[witness].retain(chosen, 1, "chosen");
+        for ([_]usize{ 0, witness }) |i| {
+            const reply = try logs[i].record(try fast.request(i, random));
+            _ = try fast.receive(i, reply);
+        }
+        try std.testing.expectEqual(chosen, fast.decided.?);
+        var alt = try logs[competing].proposeWithPayload(1, Log.digest(2, "other"), 2, "other");
+        _ = try logs[competing].record(try alt.request(competing, random));
+        for (1..3) |i| {
+            const cfg = logs[i].config;
+            logs[i].deinit();
+            logs[i] = try Log.recover(a, &disks[i], cfg);
+        }
+        const cut = try logs[competing].settleOfflinePair(a, &logs[witness], random);
+        try std.testing.expectEqual(1, cut.index);
+        for (logs[1..]) |*log| try std.testing.expectEqual(chosen, (try log.decision(try log.slot(1))).?);
+    }
+}
+
 test "offline majority rebuild survives interrupted decisions and prefix import" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, TestWal);

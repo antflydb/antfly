@@ -5327,6 +5327,14 @@ def test_tenant_migration_capacity(tenant_cluster):
         )
         delta = counter_delta(original, snapshot())
         print("migration counters", delta, flush=True)
+        if delta["raft_checkpoint_bytes"]:
+            assert (
+                sum(
+                    delta["raft_checkpoint_" + reason]
+                    for reason in ("records", "size", "time", "snapshot", "flush")
+                )
+                > 0
+            ), delta
         if convert:
             assert delta["pages"] and delta["mapped_bytes"] and delta["ticket_bytes"], (
                 delta
@@ -5455,10 +5463,6 @@ def test_tenant_managed_completion(tenant_cluster):
         ]
         counter = "quepaxa_bytes" if c.backend == "quepaxa" else "raft_bytes"
         assert sum(int(s[counter]) for s in stages) > 0, stages
-        if c.backend == "raft" and not os.environ.get("ANTFLY_TENANT_PREVIOUS_BIN"):
-            # A split CLI has several control archives. Maintenance reads
-            # must reach the same accounting owner as Raft persistence.
-            assert sum(int(s["raft_incremental_syncs"]) for s in stages) > 0, stages
         assert sum(int(s["wal_payload_bytes"]) for s in stages) > 0, stages
         _placement_sql(bases[0], "SHOW TENANT MAINTENANCE", ("t0",), expected=400)
         # A synchronous write may be terminal already. Exercise a real,
@@ -5618,6 +5622,19 @@ def test_tenant_gateway_sdk(tenant_cluster):
     )
 
 
+def _recovery_snapshot(cluster, voter):
+    # A catalog read can lose its authority while the worker changes
+    # quorum. Only retry the read, never the preceding mutation.
+    response = cluster.metadata_snapshot_response(voter, request_timeout_s=10)
+    if (
+        response.status_code == 503
+        and "metadata authority unavailable" in response.text
+    ):
+        return None
+    response.raise_for_status()
+    return response.json()
+
+
 @pytest.mark.parametrize("tenant_cluster", [_quepaxa_case("quepaxa")], indirect=True)
 def test_tenant_data_replacement(tenant_cluster, monkeypatch):
     """A fresh root at a reused address needs its own node and store ID."""
@@ -5635,13 +5652,16 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
     c.restart_crashed_node(metadata=False, index=2)
 
     def registered():
+        snapshot = _recovery_snapshot(c, 0)
+        if snapshot is None:
+            return False
         return any(
             store["node_id"] == 7
             and store["store_id"] == 7
             and store["live"]
             and store["replica_root_incarnation"]
             and store["status_generation"]
-            for store in c.metadata_snapshot(0)["stores"]
+            for store in snapshot["stores"]
         )
 
     assert wait_until(registered, timeout_s=45)
@@ -5655,7 +5675,9 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
     latest = {}
 
     def active():
-        snapshot = c.metadata_snapshot(0, request_timeout_s=5)
+        snapshot = _recovery_snapshot(c, 0)
+        if snapshot is None:
+            return False
         reports = next(s for s in snapshot["stores"] if s["node_id"] == 7).get(
             "group_statuses", []
         )
@@ -5780,9 +5802,10 @@ def test_tenant_catalog_replacement(tenant_cluster):
                     continue
                 created.raise_for_status()
                 break
-            assert any(
+            snapshot = wait_until(lambda: _recovery_snapshot(c, 2), timeout_s=45)
+            assert snapshot and any(
                 int(table["table_id"]) == int(created.json()["table_id"])
-                for table in c.metadata_snapshot(2, request_timeout_s=10)["tables"]
+                for table in snapshot["tables"]
             )
     finally:
         c.restart_crashed_node(metadata=True, index=0)

@@ -635,6 +635,36 @@ worker limits. These single-host debug runs shared resources with builds
 and other tests. They do not establish sustainable throughput. The earlier
 measurements below predate this scheduler and its counters.
 
+### Repeating the controls with bounded Raft replay
+
+The following repeat used the settings above on the same local host.
+It compared the previous 64-record fold policy with the adaptive policy.
+Both runs used development builds. The repeat overlapped a Linux image
+build and other tests. These are whole-operation samples, with one run
+per control, so the timings include competition for the host.
+
+| Control | Process writes | Raft | Of which checkpoints | LSM WAL | Flush | Compaction | Rows/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| read_only | 8,208,384 | 1,081,734 | 0 | 2,580,504 | 175,372 | 954,608 | — |
+| placement | 198,828,032 | 37,207,507 | 25,985,829 | 57,944,889 | 4,918,255 | 18,691,661 | — |
+| conversion | 663,969,792 | 109,168,955 | 73,696,506 | 178,810,031 | 15,178,865 | 65,890,091 | 5.43 |
+| combined | 900,059,136 | 139,651,613 | 91,133,937 | 233,439,363 | 19,503,727 | 93,614,203 | 3.82 |
+
+For 1,024 converted rows and 68,388 source bytes, the repeat measured
+85.8% fewer checkpoint bytes, 79.5% fewer encoded Raft bytes and 34.9%
+fewer process writes by byte count. Compaction bytes increased. Combined
+throughput fell from 4.86 to 3.82 rows/s. Neighbour p99 in the repeat
+was 884.75 ms at baseline and peaked at 979.25 ms during conversion.
+All four controls retained recall@1 of 1.0. The different baseline
+latencies preclude attributing throughput or latency changes to Raft.
+The byte measurements use the existing storage-owned counters. The run
+preceded the fix that forwards the additional trigger counters across
+split archives, so it cannot establish the distribution of fold reasons.
+A subsequent live smoke run with the corrected CLI measured 12 size
+triggers, six snapshot triggers, 5,341 folded records and 75 applied
+watermark writes. The live test checks the trigger totals whenever
+the replica emits checkpoint bytes.
+
 ### Local capacity observations
 
 The six-process loopback fixture registered a grant and one document per

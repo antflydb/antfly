@@ -2723,6 +2723,7 @@ test "wal replica state batches applied watermark persistence between durable ch
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
+    const baseline = wal_mod.processWriteTotals().raft_incremental_syncs;
     const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/wal-batched-watermark", .{tmp.sub_path});
     defer std.testing.allocator.free(root);
 
@@ -2753,6 +2754,7 @@ test "wal replica state batches applied watermark persistence between durable ch
         const stats = state.statsSnapshot();
         try std.testing.expectEqual(@as(u64, 3), stats.applied_index_updates);
         try std.testing.expectEqual(@as(u64, 1), stats.applied_index_persist_calls);
+        try std.testing.expect(wal_mod.processWriteTotals().raft_incremental_syncs > baseline);
     }
 
     {
