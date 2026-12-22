@@ -1741,6 +1741,12 @@ pub const ResourceManager = struct {
         cache: Cache,
         reclaimer: u64 = 0,
         fn reclaim(ptr: *anyopaque, target: u64) u64 {
+            return reclaimChunks(ptr, target, false);
+        }
+        fn trimIdle(ptr: *anyopaque, target: u64) u64 {
+            return reclaimChunks(ptr, target, true);
+        }
+        fn reclaimChunks(ptr: *anyopaque, target: u64, comptime idle: bool) u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             // Cache admission normally takes cache -> allocator locks. Reverse
             // that order only with tryLock on both; never wait for an owner.
@@ -1752,6 +1758,17 @@ pub const ResourceManager = struct {
             defer allocator_residency.Guard.endReclaim();
             const before = self.budget.reservation.bytes;
             // Spare credit is cheaper to return than useful cached payloads.
+            if (idle) {
+                // Keep physical credit until the final page is unmapped.
+                // Cache hits can proceed under their own lock while the
+                // allocator serializes this batch with cold allocations.
+                const remaining = target -| self.budget.unusedCredit();
+                const floor = self.budget.reservation_floor;
+                self.budget.reservation_floor = before;
+                self.cache.trimIdleExtensions(remaining);
+                self.budget.reservation_floor = floor;
+                return self.budget.releaseUnusedCredit();
+            }
             _ = self.budget.releaseUnusedCredit();
             const remaining = target -| (before - self.budget.reservation.bytes);
             if (remaining != 0) {
@@ -1791,7 +1808,7 @@ pub const ResourceManager = struct {
             .cache = undefined,
         };
         owner.cache = .{ .a = owner.budget.threadSafeAllocator(), .max_bytes = @min(max_bytes, 32 * 1024 * 1024) };
-        owner.reclaimer = self.registerReclaimer(.hbc_node_metadata_cache, owner, NativeChunks.reclaim) catch {
+        owner.reclaimer = self.registerReclaimerWithOptions(.hbc_node_metadata_cache, owner, NativeChunks.reclaim, .{ .trim = NativeChunks.trimIdle }) catch {
             owner.budget.deinit();
             metadata.release();
             std.heap.page_allocator.destroy(owner);
@@ -5039,10 +5056,14 @@ pub const BudgetedAllocator = struct {
         return self.denial_generation;
     }
 
+    fn unusedCredit(self: *const BudgetedAllocator) u64 {
+        return self.reservation.bytes -| @max(self.live_bytes - self.borrowed_bytes, @max(self.pinned_bytes, self.reservation_floor));
+    }
+
     /// Pressure reclamation must return amortized spare credit as well as
     /// freed buffers, without disturbing live bytes or an invocation's pin.
     pub fn releaseUnusedCredit(self: *BudgetedAllocator) u64 {
-        const bytes = self.reservation.bytes -| @max(self.live_bytes - self.borrowed_bytes, @max(self.pinned_bytes, self.reservation_floor));
+        const bytes = self.unusedCredit();
         self.reservation.shrink(bytes);
         return bytes;
     }
@@ -7816,6 +7837,52 @@ test "SQL host allocator optional residency includes owned spare credit and pres
     var ordinary = BudgetedAllocator.init(&manager, .sql_execution_working_set, a, 1);
     defer ordinary.deinit();
     try std.testing.expect(BudgetedAllocator.reclamationLayer(ordinary.threadSafeAllocator()) == null);
+}
+
+test "external lake native chunk reclamation lets readers run through idle page frees" {
+    const a = std.testing.allocator;
+    var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = a };
+    var manager = ResourceManager.init(.{ .identity_allocator = a, .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(a);
+    manager.post_ingest_reclaim = true;
+    const cache = manager.nativeChunkCache(512 * 1024).?;
+    const owner = manager.native_chunks.load(.acquire).?;
+    owner.budget.backing = probe.allocator();
+    owner.budget.credit_quantum = 1;
+    const pinned = try cache.create(8192);
+    defer pinned.release();
+    const live = try pinned.item.arena.allocator().dupe(u8, "live");
+    pinned.item.payload = .{ .extension = &live[0] };
+    cache.publish(@splat(0), pinned);
+    for (1..5) |i| {
+        const lease = try cache.create(8192);
+        defer lease.release();
+        const data = try lease.item.arena.allocator().dupe(u8, "idle");
+        lease.item.payload = .{ .extension = &data[0] };
+        cache.publish(@splat(@intCast(i)), lease);
+    }
+    _ = owner.budget.releaseUnusedCredit();
+    const before = owner.budget.reservation.bytes;
+    {
+        try std.testing.expect(cache.mutex.tryLock());
+        defer cache.mutex.unlock();
+        try std.testing.expectEqual(0, ResourceManager.NativeChunks.trimIdle(owner, before));
+    }
+    const epoch = manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    probe.mutex = &cache.mutex;
+    probe.charge = &owner.budget.reservation.bytes;
+    const freed = manager.trimAfterIngest();
+    try probe.expectUnlocked();
+    try std.testing.expectEqual(before, probe.charge_at_free);
+    try std.testing.expectEqual(epoch + 1, manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch);
+    try std.testing.expectEqual(1, cache.entries.count());
+    try std.testing.expectEqual(before - freed, owner.budget.live_bytes);
+    try std.testing.expectEqual(owner.budget.live_bytes, owner.budget.reservation.bytes);
+    const hit = cache.lookup(@splat(0)).?;
+    defer hit.release();
+    try std.testing.expectEqual(pinned.item, hit.item);
+    try std.testing.expectEqualStrings("live", live);
 }
 
 test "external lake native chunk reclamation returns allocator credit for required admission" {

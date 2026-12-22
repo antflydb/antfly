@@ -4034,7 +4034,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     graph_cleanup_runtime_step.dependOn(&addFilteredTestRunArtifact(b, graph_cleanup_wire_tests).step);
     const leann_regression_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = selectTestFilters(b, &.{ "leann replication round", "leann", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
+        .filters = selectTestFilters(b, &.{ "leann", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("leann-regression-test", "Run LEANN storage, provenance, split and recovery regressions")
@@ -5127,6 +5127,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "shared LSM resource reclaimer",
         "native read scratch pool",
         "leann managed reembed cache",
+        "external lake native chunk reclamation",
         "lsm backend resource manager throttles projected immutable state",
         "lsm backend resource manager reclaims local durable state before rejecting",
         "lsm local byte budget evicts cache ownership but charges pinned payload until final release",

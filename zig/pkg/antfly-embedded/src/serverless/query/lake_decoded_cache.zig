@@ -352,6 +352,36 @@ pub const Cache = struct {
         removed.value.cached = false;
         if (removed.value.refs == 0) removed.value.destroy(self);
     }
+    /// Native chunk extensions are self-contained arenas. Detach one batch
+    /// in a single pass, then unmap the pages without blocking lookup or
+    /// lease release. Leave composite items to the locked destruction path.
+    pub fn trimIdleExtensions(self: *Cache, target: u64) void {
+        if (target == 0 or !self.mutex.tryLock()) return;
+        var keys: [16][32]u8 = undefined;
+        var retired: [keys.len]*Item = undefined;
+        var count: usize = 0;
+        var bytes: u64 = 0;
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            const item = entry.value_ptr.*;
+            if (item.refs != 0 or item.payload != .extension or item.extension_deinit != null or
+                item.dependency != null or item.dependencies.len != 0 or item.foreign_dependencies.len != 0 or
+                item.budget.admission != null) continue;
+            keys[count] = entry.key_ptr.*;
+            count += 1;
+            bytes += @sizeOf(Item) + item.budget.live;
+            if (bytes >= target or count == keys.len) break;
+        }
+        for (keys[0..count], 0..) |key, i| {
+            const item = self.entries.fetchRemove(key).?.value;
+            self.bytes -= item.footprint();
+            item.cached = false;
+            retired[i] = item;
+        }
+        if (count != 0) _ = self.eviction_epoch.fetchAdd(1, .monotonic);
+        self.mutex.unlock();
+        for (retired[0..count]) |item| item.destroy(self);
+    }
     /// Pressure reclamation never waits for queries or discards pinned values.
     pub fn reclaim(self: *Cache, target: u64) u64 {
         if (!self.mutex.tryLock()) return 0;
