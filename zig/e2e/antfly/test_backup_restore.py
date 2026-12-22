@@ -2659,6 +2659,7 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
     """Transactional relation generations are owned by metadata sessions."""
 
     auth_enabled = True
+    session_limits = None
 
     def _write_config(self):
         super()._write_config()
@@ -2667,6 +2668,8 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
         for index, port in enumerate(self.pgwire_ports):
             config = json.loads(self.config_path.read_bytes())
             config["pgwire"] = dict(enabled=True, bind_host=self.host, bind_port=port)
+            if self.session_limits is not None:
+                config["transaction_sessions"] = self.session_limits
             path = self.root / f"pgwire-metadata-{index}.json"
             path.write_text(json.dumps(config))
             self.metadata_configs.append(path)
@@ -6544,6 +6547,71 @@ def _encrypted_frozen_cluster(binary, monkeypatch, work, *, data_voters=3):
     return cluster, rings
 
 
+def _quepaxa_session_keys(monkeypatch, work):
+    from test_encrypted_volume_recovery import keyring
+
+    monkeypatch.setenv("TMPDIR", str(work))
+    rings = {}
+    for role in ("METADATA", "PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
+        rings[role] = ring = keyring(work / f"{role}.json", role)
+        monkeypatch.setenv(f"ANTFLY_QUEPAXA_{role}_KEYRING", str(ring))
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+    return rings
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_encrypted_quepaxa_session_expiry(monkeypatch, request):
+    from encrypted_volumes import encrypted_image
+
+    psycopg = pytest.importorskip("psycopg")
+
+    class LimitedCluster(MetadataPgwireRecoveryCluster):
+        session_limits = dict(ttl_seconds=60, cleanup_interval_seconds=1, max_count=1)
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("quepaxa-session-expiry") as work:
+        _quepaxa_session_keys(monkeypatch, work)
+        cluster = LimitedCluster(binary, backend="quepaxa", root_parent=work)
+        try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            abandoned = cluster.connect()
+            try:
+                started = time.monotonic()
+                abandoned.execute("BEGIN")
+                owner = cluster.quepaxa_metadata_work_owner_once()
+                assert owner is not None
+
+                def begin_if_available():
+                    with cluster.connect() as db:
+                        try:
+                            db.execute("BEGIN")
+                        except psycopg.errors.TooManyConnections:
+                            return False
+                        db.execute("ROLLBACK")
+                        return True
+
+                assert not begin_if_available(), "session limit was ignored"
+                cluster.restart_cold_majority(
+                    metadata=True,
+                    voters=tuple(index for index in range(3) if index != owner),
+                )
+            finally:
+                abandoned.close()
+            assert not begin_if_available(), "cold restart lost the occupied slot"
+            assert cluster.quepaxa_metadata_work_owner_once() != owner
+            assert wait_until(begin_if_available, timeout_s=90, interval_s=2), (
+                cluster.debug_logs()
+            )
+            assert time.monotonic() - started >= 60, "slot released before expiry"
+        finally:
+            cluster.stop()
+    record_volume_evidence(request)
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
@@ -6551,16 +6619,10 @@ def _encrypted_frozen_cluster(binary, monkeypatch, work, *, data_voters=3):
 )
 def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
     from encrypted_volumes import encrypted_image
-    from test_encrypted_volume_recovery import keyring
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("quepaxa-sessions") as work:
-        monkeypatch.setenv("TMPDIR", str(work))
-        rings = {}
-        for role in ("METADATA", "PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
-            rings[role] = ring = keyring(work / f"{role}.json", role)
-            monkeypatch.setenv(f"ANTFLY_QUEPAXA_{role}_KEYRING", str(ring))
-        monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+        rings = _quepaxa_session_keys(monkeypatch, work)
         cluster = MetadataPgwireRecoveryCluster(
             binary, backend="quepaxa", root_parent=work
         )

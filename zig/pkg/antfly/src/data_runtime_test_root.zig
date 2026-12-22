@@ -300,7 +300,10 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
     const key = record.session_prefix ++ "catalog";
     const row = record.bound_session_header ++ "\"receipt\":\"committed\"}";
     var generation: u64 = 0;
-    for (0..2) |pass| {
+    const transactions = @import("api/transactions.zig");
+    var abandoned: transactions.SessionInfo = undefined;
+    var retained: transactions.SessionInfo = undefined;
+    for (0..3) |pass| {
         var genesis = try Voter.openDirectory(io, tmp.dir, "voter", cfg, if (pass == 0) .provision else .recover);
         defer genesis.deinit();
         var wal_owner: [192]u8 = undefined;
@@ -404,11 +407,41 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
             try std.testing.expectError(error.SessionLeaseLost, stale.commit());
         }
         try std.testing.expectEqual(generation, (try group.acquireWork()).generation);
+        var durable = transactions.DurableSessionStore.initRuntime(a, &logical);
+        const leases = transactions.SessionLeaseStore.initFromDurable(&durable);
+        // Include the original CAS row in the catalog capacity.
+        var registry = transactions.SessionRegistry.initWithOptions(&durable, leases, 15 * std.time.ns_per_s, 64, 3, 16 << 20);
+        registry.durable_scope = .cluster_shared;
+        defer registry.deinit(a);
+        if (pass == 0) {
+            // Leave both sessions open on disk. The next issuer starts with
+            // an empty cache and must use the replicated expiry index.
+            abandoned = try registry.begin(a, .{}, cfg.node);
+            retained = try registry.begin(a, .{}, cfg.node);
+            try std.testing.expect(retained.begin_timestamp > abandoned.begin_timestamp);
+            try std.testing.expectError(error.SessionLimitExceeded, registry.begin(a, .{}, cfg.node));
+        } else {
+            if (pass == 1) {
+                generation = (try group.claimWork(generation)).generation;
+                try std.testing.expectEqual(@as(usize, 1), try registry.cleanupExpired(a, retained.begin_timestamp));
+            }
+            try std.testing.expectEqual(@as(usize, 0), try registry.cleanupExpired(a, retained.begin_timestamp));
+            try std.testing.expect(try durable.load(abandoned.txn_id) == null);
+            try std.testing.expect(try leases.load(a, abandoned.txn_id) == null);
+            var live = (try durable.load(retained.txn_id)).?;
+            defer live.deinit(a);
+            try std.testing.expectEqual(retained.txn_id, live.txn_id);
+        }
+        var live_lease = (try leases.load(a, retained.txn_id)).?;
+        defer @import("antfly_local_sources").storage_db_lease.deinitRecord(a, &live_lease);
         var read = try logical.beginRead();
         defer read.abort();
         try std.testing.expectEqualStrings(row, try read.get(key));
         try std.testing.expectError(error.NotFound, read.get("stale"));
-        try std.testing.expectEqual(@as(u64, 1), try read.countPrefix(record.session_prefix));
+        const remaining: u64 = if (pass == 0) 2 else 1;
+        try std.testing.expectEqual(remaining + 1, try read.countPrefix(record.session_prefix));
+        try std.testing.expectEqual(remaining + 1, std.mem.readInt(u64, (try read.get(record.count_key))[0..8], .little));
+        try std.testing.expectEqual(remaining, try read.countPrefix("\x00\x00__api_txn_session_expiry__:"));
         const cp = (try store.latestCheckpoint(cfg.group)).?;
         try std.testing.expectEqual(try log.prefixHash(cp.commit_index), cp.quepaxa_prefix.?);
     }

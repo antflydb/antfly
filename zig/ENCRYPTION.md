@@ -11317,10 +11317,28 @@ the write committed. The linked voter test holds the quorum lock across
 deadlines and checks that a timed-out proposal never dispatched. It also
 checks lost ownership, conflicting writes and encrypted restart.
 
-The ready catalog owner schedules lease renewal and session expiry. Queued
-cleanup checks its assignment generation again before running. The store
+Raft and QuePaxa metadata issuers use the configured `transaction_sessions`
+limits. Defaults are 1,024 sessions, 16 MiB per record, 64 savepoints,
+a one-hour TTL and a one-minute cleanup interval. A full registry rejects
+a new SQL transaction with retryable SQLSTATE `53300`.
+
+The ready QuePaxa catalog owner schedules lease renewal and session expiry.
+Queued cleanup checks its assignment generation again before running. The store
 independently checks quorum ownership for reads and publications. This
 worker has no general SQL command or replication maintenance authority.
+
+The linked voter test starts with two open sessions and an existing catalog
+row, changes ownership after a cold restart and expires only the older
+session. A second cold restart checks the surviving session and lease,
+the absence of the expired pair, the expiry index and the replicated count.
+Deletion here means removal from the live projection. Retained encrypted
+WALs and checkpoints can still contain historical records.
+
+The encrypted volume case `test_encrypted_quepaxa_session_expiry` sets
+a single available slot, a 60-second TTL and a one-second cleanup interval.
+A second pgwire connection must be denied before and after crashing all
+metadata voters. The replacement quorum excludes the original issuer and
+must admit a new transaction after expiry without an operator intervention.
 
 The cluster case `test_encrypted_quepaxa_metadata_sessions` rolls back one
 insert, commits another and reads a third private insert through pgwire.

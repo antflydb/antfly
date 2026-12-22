@@ -1340,7 +1340,15 @@ pub fn runFromIterator(
     defer if (native_backup_signers) |*signers| signers.deinit();
     var native_restore_verifier = try @import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.fromEnvironment(alloc, setup_io.io(), init.environ_map);
     defer if (native_restore_verifier) |*verifier| verifier.deinit();
+    // Both metadata consensus backends own replicated transaction sessions.
+    // Without a TTL the issuer only sweeps tagged SQL terminal decisions.
+    const sessions = if (loaded_config) |*cfg| cfg.transaction_sessions else antfly.common.config.Config.TransactionSessionConfig{};
     const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
+        .session_ttl_ns = sessions.ttl_seconds * std.time.ns_per_s,
+        .session_cleanup_interval_ns = sessions.cleanup_interval_seconds * std.time.ns_per_s,
+        .session_max_count = sessions.max_count,
+        .session_max_record_bytes = sessions.max_record_bytes,
+        .session_savepoint_limit = sessions.max_savepoints,
         .sql_deployment = sql_config,
         .backup_staging_root = resolved.snapshot_root_dir,
         .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
