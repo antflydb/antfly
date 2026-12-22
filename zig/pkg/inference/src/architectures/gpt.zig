@@ -4160,6 +4160,8 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse default_layers, 1, limit);
     } else 1;
     const group_prefill_layers = prefill_frame_layers > 1;
+    const stream_prefill_layers = group_prefill_layers and
+        !@import("../util/resident_experts.zig").scheduleOff("prefill_stream_layers");
     if (trace_cpu) metalPrefillTimestamp("frame_begin", trace_rows);
     var a4b_frame: Submission = if (frame_needed or group_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
     defer a4b_frame.deinit();
@@ -4395,6 +4397,11 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             deferred_a4b_hidden_frees.clearRetainingCapacity();
             try cb.checkExecutionControl();
             a4b_frame = try Submission.beginDecoder(cb, .prefill, false, false);
+        } else if (group_prefill_layers and a4b_frame.owns and stream_prefill_layers and layer + 1 < config.num_hidden_layers) {
+            // Hand the device this layer while the host encodes the next:
+            // a stack that is committed whole leaves the device idle for the
+            // encode and the scheduling of all of it.
+            cb.decoderRuntimeStreamFrame();
         }
         if (lightOnStreamBoundary(layer + 1, config.num_hidden_layers, stream_first_layers, stream_chunks)) {
             try cb.checkExecutionControl();
