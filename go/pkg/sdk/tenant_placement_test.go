@@ -16,13 +16,17 @@
 package sdk
 
 import (
-	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 	"testing"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
 func TestCheckTenantPlacement(t *testing.T) {
 	fixture := func() oapi.ClusterDataStatus {
 		d := oapi.ClusterDataStatus{}
+		for _, id := range []uint64{1, 2, 3} {
+			d.Nodes = append(d.Nodes, oapi.ClusterDataNodeStatus{NodeId: id, DataId: id * 10, Live: true, HealthClass: "healthy"})
+		}
 		for _, r := range []oapi.ClusterDataRangeStatus{
 			{GroupId: 2, TableId: 7, StartKey: "t/YQ/key", EndKey: "t/YQ0"},
 			{GroupId: 1, TableId: 7, StartKey: "t/YQ/", EndKey: "t/YQ/key"},
@@ -141,6 +145,18 @@ func TestCheckTenantPlacement(t *testing.T) {
 		"duplicate store": func(d *oapi.ClusterDataStatus) { d.Replicas[1].DataId = 10 },
 		"missing voter":   func(d *oapi.ClusterDataStatus) { d.Replicas = d.Replicas[1:] },
 		"foreign pool":    func(d *oapi.ClusterDataStatus) { d.Replicas[0].NodeId = 4 },
+		"unknown store":   func(d *oapi.ClusterDataStatus) { d.Nodes = d.Nodes[1:] },
+		"draining":        func(d *oapi.ClusterDataStatus) { d.Nodes[1].DrainRequested = true },
+		"dead":            func(d *oapi.ClusterDataStatus) { d.Nodes[0].Live = false },
+		"unhealthy":       func(d *oapi.ClusterDataStatus) { d.Nodes[1].HealthClass = "unhealthy" },
+		"mismatched node": func(d *oapi.ClusterDataStatus) { d.Nodes[1].NodeId = 6 },
+		"foreign peer": func(d *oapi.ClusterDataStatus) {
+			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 99, NodeId: 4, PeerNodeIds: []uint64{4, 3}})
+		},
+		"duplicate node record": func(d *oapi.ClusterDataStatus) { d.Nodes = append(d.Nodes, d.Nodes[1]) },
+		"foreign store": func(d *oapi.ClusterDataStatus) {
+			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 99, NodeId: 4, DataId: 30})
+		},
 		"reserved node in use": func(d *oapi.ClusterDataStatus) {
 			d.Replicas = append(d.Replicas, oapi.ClusterDataReplicaStatus{GroupId: 99, NodeId: 3})
 		},

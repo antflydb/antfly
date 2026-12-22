@@ -332,7 +332,9 @@ physical tables belonging to the tenant. Ordinary ranges, including
 the tenant's original prefix, stay outside the pool. Before promotion
 check complete range coverage, desired voter counts of at least three,
 peer agreement, replay status and absence of other work on the reserved
-nodes. Raft requires a known leader in the verified roster. QuePaxa
+nodes. Bind each serving replica to its live, healthy, non-draining store
+in the same snapshot. A foreign placement still naming a reserved peer
+or learner prevents cutover. Raft requires a known leader in the verified roster. QuePaxa
 requires three healthy serving voters with a matching voter fingerprint.
 Antfly checks a linearizable administrative snapshot at cutover.
 

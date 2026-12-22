@@ -190,6 +190,16 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		}
 		healthy[g.GroupId] = true
 	}
+	// The merged health count also includes draining voters. Bind each
+	// replica to a live, eligible store in this same observation.
+	nodes := make(map[uint64]*oapi.ClusterDataNodeStatus, len(data.Nodes))
+	for i := range data.Nodes {
+		n := &data.Nodes[i]
+		if _, ok := nodes[n.DataId]; ok {
+			return fmt.Errorf("duplicate data store %d", n.DataId)
+		}
+		nodes[n.DataId] = n
+	}
 	rosters := map[uint64]map[uint64]bool{}
 	stores := map[uint64]map[uint64]bool{}
 	leaders := map[uint64]bool{}
@@ -198,8 +208,22 @@ func checkTenantCoverage(data oapi.ClusterDataStatus, tables map[uint64]uint32, 
 		if len(pool) > 0 && owned != reserved[replica.NodeId] {
 			return fmt.Errorf("group %d crosses the node pool boundary", replica.GroupId)
 		}
+		node := nodes[replica.DataId]
 		if !owned {
+			if len(reserved) > 0 {
+				if node != nil && reserved[node.NodeId] {
+					return fmt.Errorf("group %d occupies a reserved store", replica.GroupId)
+				}
+				for _, peer := range replica.PeerNodeIds {
+					if reserved[peer] {
+						return fmt.Errorf("group %d includes a reserved peer", replica.GroupId)
+					}
+				}
+			}
 			continue
+		}
+		if node == nil || node.NodeId != replica.NodeId || !node.Live || node.DrainRequested || node.HealthClass != "healthy" {
+			return fmt.Errorf("group %d has no eligible store %d on node %d", replica.GroupId, replica.DataId, replica.NodeId)
 		}
 		roster := rosters[r.GroupId]
 		if roster == nil {

@@ -19,15 +19,18 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const S = []const u8;
 const Span = struct {
+    table: u64,
     start: S,
     end: ?S,
     fn less(_: void, l: Span, r: Span) bool {
+        if (l.table != r.table) return l.table < r.table;
         return std.mem.lessThan(u8, l.start, r.start);
     }
 };
 const Group = struct {
     count: u16,
     leader: u64 = 0,
+    leader_present: bool = false,
     observed: bool = false,
     quepaxa: ?bool = null,
     fingerprint: ?[32]u8 = null,
@@ -39,32 +42,62 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
     if (targets.len == 0 or pool.len < 3 or pool.len > 256) return error.ReadUnavailable;
     var groups: std.AutoHashMapUnmanaged(u64, Group) = .empty;
     defer groups.deinit(a);
-    var stores: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    // A profile may contain thousands of physical tables. Index the one
+    // snapshot once, without a full range scan per table or node scan per peer.
+    var slots: std.AutoHashMapUnmanaged(u64, u8) = .empty;
+    defer slots.deinit(a);
+    for (pool, 0..) |node, i| {
+        if (node == 0 or slots.contains(node)) return error.ReadUnavailable;
+        try slots.put(a, node, @intCast(i));
+    }
+    const Store = struct { node: u64, eligible: bool };
+    var stores: std.AutoHashMapUnmanaged(u64, Store) = .empty;
     defer stores.deinit(a);
+    for (snapshot.stores) |store| {
+        if (stores.contains(store.store_id)) return error.ReadUnavailable;
+        try stores.put(a, store.store_id, .{
+            .node = store.node_id,
+            .eligible = store.live and !store.drain_requested and std.mem.eql(u8, store.health_class, "healthy"),
+        });
+    }
+    var tables: std.AutoHashMapUnmanaged(u64, u16) = .empty;
+    defer tables.deinit(a);
+    for (targets) |id| {
+        if (id == 0 or tables.contains(id)) return error.ReadUnavailable;
+        try tables.put(a, id, 0);
+    }
+    for (snapshot.tables) |table| {
+        const count = tables.getPtr(table.table_id) orelse continue;
+        if (count.* != 0 or table.desired_replica_count < 3 or table.desired_replica_count > pool.len) return error.ReadUnavailable;
+        count.* = table.desired_replica_count;
+    }
     var spans: std.ArrayList(Span) = .empty;
     defer spans.deinit(a);
-    for (targets) |id| {
-        const count = for (snapshot.tables) |table| {
-            if (table.table_id == id) break table.desired_replica_count;
-        } else return error.ReadUnavailable;
-        if (count < 3 or count > pool.len) return error.ReadUnavailable;
-        spans.clearRetainingCapacity();
-        for (snapshot.ranges) |range| {
-            if (range.table_id != id) continue;
-            if (range.group_id == 0 or groups.contains(range.group_id)) return error.ReadUnavailable;
-            try groups.put(a, range.group_id, .{ .count = count });
-            try spans.append(a, .{ .start = range.start_key, .end = range.end_key });
-        }
-        if (spans.items.len == 0) return error.ReadUnavailable;
-        std.mem.sort(Span, spans.items, {}, Span.less);
-        var cursor: ?S = "";
-        for (spans.items) |span| {
-            if (!std.mem.eql(u8, span.start, cursor orelse return error.ReadUnavailable)) return error.ReadUnavailable;
-            if (span.end) |end| if (!std.mem.lessThan(u8, span.start, end)) return error.ReadUnavailable;
-            cursor = span.end;
-        }
-        if (cursor != null) return error.ReadUnavailable;
+    for (snapshot.ranges) |range| {
+        const count = tables.get(range.table_id) orelse continue;
+        if (count == 0 or range.group_id == 0 or groups.contains(range.group_id)) return error.ReadUnavailable;
+        try groups.put(a, range.group_id, .{ .count = count });
+        try spans.append(a, .{ .table = range.table_id, .start = range.start_key, .end = range.end_key });
     }
+    for (snapshot.ranges) |range| {
+        if (!tables.contains(range.table_id) and groups.contains(range.group_id)) return error.ReadUnavailable;
+    }
+    std.mem.sort(Span, spans.items, {}, Span.less);
+    var previous: u64 = 0;
+    var covered: usize = 0;
+    var cursor: ?S = null;
+    for (spans.items) |span| {
+        if (previous != span.table) {
+            if (cursor != null) return error.ReadUnavailable;
+            previous = span.table;
+            covered += 1;
+            cursor = "";
+        }
+        if (!std.mem.eql(u8, span.start, cursor orelse return error.ReadUnavailable)) return error.ReadUnavailable;
+        if (span.end) |end| if (!std.mem.lessThan(u8, span.start, end)) return error.ReadUnavailable;
+        cursor = span.end;
+    }
+    if (covered != targets.len or cursor != null) return error.ReadUnavailable;
     for (snapshot.merged_group_statuses) |g| {
         const state = groups.getPtr(g.group_id) orelse continue;
         if (state.observed or g.leader_known != (g.leader_store_id != 0) or !g.voter_count_known or g.voter_count != state.count or
@@ -77,12 +110,17 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
     }
     for (snapshot.placement_intents) |intent| {
         const group = intent.record.group_id;
-        const index = std.mem.indexOfScalar(u64, pool, intent.record.local_node_id);
+        const index = slots.get(intent.record.local_node_id);
+        const bound = stores.get(intent.store_id);
         const state = groups.getPtr(group) orelse {
-            if (index != null) return error.ReadUnavailable;
+            if (index != null or (bound != null and slots.contains(bound.?.node))) return error.ReadUnavailable;
+            for (intent.peer_node_ids) |peer| if (slots.contains(peer)) return error.ReadUnavailable;
+            for (intent.learner_node_ids) |peer| if (slots.contains(peer)) return error.ReadUnavailable;
             continue;
         };
         const slot = index orelse return error.ReadUnavailable;
+        const store = bound orelse return error.ReadUnavailable;
+        if (!store.eligible or store.node != intent.record.local_node_id) return error.ReadUnavailable;
         const quepaxa = intent.record.bootstrap_mode == .quepaxa_genesis;
         if (state.quepaxa != null and state.quepaxa.? != quepaxa) return error.ReadUnavailable;
         state.quepaxa = quepaxa;
@@ -91,10 +129,10 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
         // matching, reported voter set can substitute for leader evidence.
         if (quepaxa and (state.count != 3 or state.leader != 0 or intent.record.metadata_version == 0 or
             state.fingerprint == null)) return error.ReadUnavailable;
-        if (intent.store_id == 0 or state.members.isSet(slot) or intent.peer_node_ids.len != state.count or
-            (try stores.getOrPut(a, .{ group, intent.store_id })).found_existing) return error.ReadUnavailable;
+        if (intent.store_id == 0 or state.members.isSet(slot) or intent.peer_node_ids.len != state.count) return error.ReadUnavailable;
+        if (state.leader == intent.store_id) state.leader_present = true;
         var peers: std.StaticBitSet(256) = .empty;
-        for (intent.peer_node_ids) |peer| peers.set(std.mem.indexOfScalar(u64, pool, peer) orelse return error.ReadUnavailable);
+        for (intent.peer_node_ids) |peer| peers.set(slots.get(peer) orelse return error.ReadUnavailable);
         if (peers.count() != state.count or (state.members.count() != 0 and !peers.eql(state.peers))) return error.ReadUnavailable;
         if (state.members.count() == 0) if (state.fingerprint) |expected| {
             if (!std.meta.eql(expected, fingerprint(intent.peer_node_ids, null))) return error.ReadUnavailable;
@@ -106,7 +144,7 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
     while (it.next()) |entry| {
         const g = entry.value_ptr;
         if (!g.observed or g.members.count() != g.count or !g.members.eql(g.peers)) return error.ReadUnavailable;
-        if (g.quepaxa != true and !stores.contains(.{ entry.key_ptr.*, g.leader })) return error.ReadUnavailable;
+        if (g.quepaxa != true and !g.leader_present) return error.ReadUnavailable;
     }
 }
 
@@ -136,6 +174,13 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
         learner_node_ids: []const u64 = &.{},
         serving_state: enum { serving, staging } = .serving,
     };
+    const Store = struct {
+        node_id: u64,
+        store_id: u64,
+        live: bool = true,
+        drain_requested: bool = false,
+        health_class: S = "healthy",
+    };
     const Test = struct {
         fn digest(_: []const u64, _: ?u64) [32]u8 {
             return @splat(7);
@@ -145,11 +190,37 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
     var intents: [4]Intent = undefined;
     for (&intents, 1..) |*intent, n| intent.* = .{ .record = .{ .local_node_id = n }, .store_id = n };
     intents[3].record.group_id = 9;
+    intents[3].peer_node_ids = &.{4};
+    var stores: [4]Store = undefined;
+    for (&stores, 1..) |*store, n| store.* = .{ .node_id = n, .store_id = n };
     var ranges = [_]Range{.{}};
     var statuses = [_]Status{.{}};
-    const snapshot = .{ .tables = [_]Table{.{}}, .ranges = &ranges, .merged_group_statuses = &statuses, .placement_intents = &intents };
+    const snapshot = .{ .stores = &stores, .tables = [_]Table{.{}}, .ranges = &ranges, .merged_group_statuses = &statuses, .placement_intents = &intents };
     const a = std.testing.allocator;
     try check(a, snapshot, &.{7}, pool, Test.digest);
+    // Even a unanimous merged status cannot qualify a draining voter or
+    // a replica bound to another node's physical store.
+    stores[1].drain_requested = true;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    stores[1].drain_requested = false;
+    stores[1].live = false;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    stores[1].live = true;
+    stores[1].health_class = "unhealthy";
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    stores[1].health_class = "healthy";
+    intents[1].store_id = 4;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[1].store_id = 2;
+    intents[3].peer_node_ids = &.{ 4, 2 };
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[3].peer_node_ids = &.{4};
+    intents[3].learner_node_ids = &.{2};
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[3].learner_node_ids = &.{};
+    intents[3].store_id = 1;
+    try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
+    intents[3].store_id = 4;
     intents[3].record.local_node_id = 3;
     try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
     intents[3].record.local_node_id = 4;
@@ -169,6 +240,26 @@ test "dedicated pool requires all ranges, live matching voters and no foreign wo
     try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
     for (intents[0..3]) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
     try check(a, snapshot, &.{7}, pool, Test.digest);
+    // Tables and ranges may arrive in different orders. One complete
+    // member must never stand in for a second with a missing or shared range.
+    var pair = [_]Range{ .{ .table_id = 8, .group_id = 3 }, .{} };
+    var voters = intents[0..3].* ++ intents[0..3].*;
+    for (voters[3..]) |*intent| intent.record.group_id = 3;
+    const family = .{
+        .stores = &stores,
+        .tables = [_]Table{ .{}, .{ .table_id = 8 } },
+        .ranges = &pair,
+        .merged_group_statuses = [_]Status{ statuses[0], .{ .group_id = 3, .leader_known = false, .leader_store_id = 0 } },
+        .placement_intents = &voters,
+    };
+    try check(a, family, &.{ 7, 8 }, pool, Test.digest);
+    pair[1].end_key = "last";
+    try std.testing.expectError(error.ReadUnavailable, check(a, family, &.{ 7, 8 }, pool, Test.digest));
+    pair[1].end_key = null;
+    pair[0].table_id = 9;
+    try std.testing.expectError(error.ReadUnavailable, check(a, family, &.{ 7, 8 }, pool, Test.digest));
+    pair[0].group_id = 2;
+    try std.testing.expectError(error.ReadUnavailable, check(a, family, &.{7}, pool, Test.digest));
     statuses[0].voter_set_fingerprint = @splat(9);
     try std.testing.expectError(error.ReadUnavailable, check(a, snapshot, &.{7}, pool, Test.digest));
 }
