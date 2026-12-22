@@ -530,6 +530,7 @@ def _install_document_cluster(
     staging_rule=None,
     migration_rows=0,
     gateway_writes=False,
+    placement=None,
 ):
     column = "account" if documents else "tenant_id"
     schema = {
@@ -561,7 +562,6 @@ def _install_document_cluster(
         _create_cluster_table_when_admitted(
             c, admin, "tenant_docs", {"num_shards": shards, "schema": schema}
         )
-        placement = None
         if staging_rule is not None:
             _create_cluster_table_when_admitted(
                 c, admin, "tenant_stage", {"num_shards": 1, "schema": schema}
@@ -626,7 +626,7 @@ def _install_document_cluster(
                 }
             for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
                 _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
-            if placement is not None:
+            if staging_rule is not None:
                 _seed_cluster_docs_when_writable(c, admin, "tenant_stage", docs)
         pin = _install_tenant_policy(
             c, admin, c.table_ids["tenant_docs"], column, declarative=partition_indexes
@@ -865,6 +865,47 @@ def _quepaxa_case(mode):
     )
 
 
+def _run_tenant_sdk(name, *args, timeout=180, payload=None):
+    # Both Go runners exit zero for a missing or skipped test. Require
+    # the named fixture to have completed before trusting its assertions.
+    if executable := os.getenv("ANTFLY_TENANT_SDK_PROBE"):
+        cmd = [executable, f"-test.run=^{name}$", "-test.v", "--"]
+        options = {}
+    else:
+        cmd = ["go", "test", ".", "-run", f"^{name}$", "-v", "-count=1", "-args"]
+        options = {
+            "cwd": Path(__file__).resolve().parents[3] / "go/pkg/sdk",
+            "env": {**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
+        }
+    result = subprocess.run(
+        [*cmd, *args],
+        input=payload,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=False,
+        timeout=timeout,
+        **options,
+    )
+    assert result.returncode == 0 and any(
+        line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
+    ), (name, result.returncode, result.stdout[-1500:])
+
+
+def test_tenant_sdk_requires_named_success(monkeypatch):
+    name = "TestTenantPoolNative"
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "tenant-sdk-test")
+    for output, code in [
+        ("PASS", 0),
+        (f"--- SKIP: {name} (0.00s)\nPASS", 0),
+        (f"--- PASS: {name}Other (0.00s)\nPASS", 0),
+        (f"--- PASS: {name} (0.00s)\nFAIL", 1),
+    ]:
+        run = subprocess.CompletedProcess([], code, output)
+        monkeypatch.setattr(subprocess, "run", lambda *_, result=run, **__: result)
+        with pytest.raises(AssertionError):
+            _run_tenant_sdk(name)
+
+
 def _placement_sql(
     base, statement="SHOW TENANT $1 PLACEMENT", params=("t0",), expected=200
 ):
@@ -1043,6 +1084,22 @@ def test_tenant_placement_catalog(tenant_cluster):
     status = _placement_sql(base)[0]
     assert status["mode"] == "automatic" and status["epoch"] == "2"
     assert status["generation"] == "6"
+
+    # A replacement cannot resume the old worker's checkpoint. It must
+    # reconcile the entire prefix and publish a new checkpoint under its grant.
+    desired(7, "indexes", text=True)
+    step("caught_up")
+    replacement_grant, _, replacement = _tenant_worker(
+        c, base, ["tenant_docs", "tenant_copy"], replication=True, username="standby"
+    )
+    replacement_grant(replicate=True)
+    desired(8, "indexes", text=True, worker="basic:standby")
+    command("SYNC TENANT REPLICA", {"source": "tenant_docs"}, 403, table="tenant_copy")
+    command = replacement
+    step("caught_up")
+    checkpoint = _tenant_control(c, child["table_id"], "partition/2")
+    assert checkpoint["principal"] == f"v1/{_encode(b't0')}/{_encode(b'basic:standby')}"
+    assert wait_until(lambda: search("root"), timeout_s=30)
     c.assert_processes_alive()
 
 
@@ -1120,6 +1177,35 @@ def test_tenant_group_cutover(tenant_cluster):
         replication=True,
     )
     grant(replicate=True)
+    # t1 has an enrollment in just one pool. The other pool is a template,
+    # and SQL must neither require nor create a t1 placement there.
+    single = f"c1/{more['table_id']}/t/{_encode(b't1')}/placement"
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                single: {
+                    "root": more["table_id"],
+                    "target": more_copy["table_id"],
+                    "generation": 1,
+                    "worker": "basic:tenant-worker",
+                    "mode": "observe",
+                }
+            },
+        )
+    _placement_sql(
+        endpoints[0],
+        "ALTER TENANT $1 SET PLACEMENT = 'shared' IF GENERATION 1",
+        ("t1",),
+    )
+    status = _placement_sql(endpoints[0], params=("t1",))
+    assert [(s["root"], s["mode"], s["generation"]) for s in status] == [
+        (str(more["table_id"]), "shared", "2")
+    ]
+
     plan = {
         "tenant_id": "t0",
         "grants_table_id": c.table_ids["tenant_grants"],
@@ -1138,23 +1224,11 @@ def test_tenant_group_cutover(tenant_cluster):
     }
     leader = 1 if c.backend == "quepaxa" else c.metadata_stable_leader_id(timeout_s=30)
     assert leader
-    subprocess.run(
-        [
-            "go",
-            "test",
-            ".",
-            "-run",
-            "^TestTenantPlacementNative$",
-            "-count=1",
-            "-args",
-            "tenant-placement",
-            endpoints[leader - 1],
-            json.dumps(plan),
-        ],
-        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
-        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
-        check=True,
-        timeout=180,
+    _run_tenant_sdk(
+        "TestTenantPlacementNative",
+        "tenant-placement",
+        endpoints[leader - 1],
+        json.dumps(plan),
     )
     for m in members:
         assert _tenant_control(c, m["root"], "placement")["members"] == members
@@ -1696,28 +1770,17 @@ def test_tenant_partition_pool(tenant_cluster):
     ]
     leader = 1 if c.backend == "quepaxa" else c.metadata_stable_leader_id(timeout_s=30)
     assert leader
-    subprocess.run(
-        [
-            "go",
-            "test",
-            ".",
-            "-run",
-            "^TestTenantPoolNative$",
-            "-count=1",
-            "-args",
-            "tenant-pool",
-            endpoints[leader - 1],
-            json.dumps(
-                {
-                    "Whole": {child["table_id"]: 3},
-                    "Pool": pool,
-                    "QuePaxa": c.backend == "quepaxa",
-                }
-            ),
-        ],
-        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
-        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
-        check=True,
+    _run_tenant_sdk(
+        "TestTenantPoolNative",
+        "tenant-pool",
+        endpoints[leader - 1],
+        json.dumps(
+            {
+                "Whole": {child["table_id"]: 3},
+                "Pool": pool,
+                "QuePaxa": c.backend == "quepaxa",
+            }
+        ),
         timeout=150,
     )
     grant, sql, command = _tenant_worker(c, base, ["tenant_docs", "tenant_copy"])
@@ -2273,10 +2336,11 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
     c.assert_processes_alive()
 
 
-def _tenant_worker(c, base, tables, *, replication=False, password=None):
+def _tenant_worker(
+    c, base, tables, *, replication=False, password=None, username="tenant-worker"
+):
     password = password or secrets.token_urlsafe(24)
-    username = "tenant-worker"
-    key = f"v1/{_encode(b't0')}/{_encode(b'basic:tenant-worker')}"
+    key = f"v1/{_encode(b't0')}/{_encode(('basic:' + username).encode())}"
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         # Data and metadata listeners have independent local account stores.
@@ -2356,7 +2420,14 @@ def _native_key(tenant, key):
 def test_tenant_tools(tenant_cluster):
     c = tenant_cluster
     c.tools = True
-    base = _install_document_cluster(c, 2, documents=True)[0]
+    base = _install_document_cluster(
+        c,
+        2,
+        documents=True,
+        placement={
+            "overrides": [{"tenant_id": "t0", "limits": {"memory_bytes": 8 << 20}}]
+        },
+    )[0]
     password = secrets.token_urlsafe(24)
     grant, sql, _ = _tenant_worker(c, base, ["tenant_docs"], password=password)
     url = c.data_urls[0] + "/mcp/v1/tenant"
@@ -2390,6 +2461,10 @@ def test_tenant_tools(tenant_cluster):
         == "2025-06-18"
     )
     rpc("notifications/initialized", expected=202)
+    # A valid request fits within the transport envelope but its parsed
+    # metadata exceeds this tenant's arena. The next request stays usable.
+    rpc("ping", {"_meta": {"items": [0] * 150000}}, expected=413)
+    rpc("ping")
     assert [tool["name"] for tool in rpc("tools/list")["result"]["tools"]] == [
         "tenant_lookup",
         "tenant_query",
@@ -3155,23 +3230,11 @@ def test_tenant_online_rekey(tenant_cluster):
         "GrantsTableID": cfg["grants_table_id"],
         "Rekey": True,
     }
-    subprocess.run(
-        [
-            "go",
-            "test",
-            ".",
-            "-run",
-            "^TestTenantWorkerNative$",
-            "-count=1",
-            "-args",
-            "tenant-worker",
-            base,
-            json.dumps(spec),
-        ],
-        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
-        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
-        check=True,
-        timeout=180,
+    _run_tenant_sdk(
+        "TestTenantWorkerNative",
+        "tenant-worker",
+        base,
+        json.dumps(spec),
     )
     c.assert_processes_alive()
 
@@ -3422,6 +3485,7 @@ def test_tenant_ranked_activation(tenant_cluster):
         r = _ranked_response(requests, endpoints[0])
         assert r.status_code == 503 and "rows" not in r.json(), r.text[:180]
         assert r.json()["code"] == "53300" and r.json()["retryable"]
+        assert "consistent SQL statement read" in r.json()["message"]
 
     blocked()
     _ranked_control(c, "activate", 0, expected=403, auth=False)
@@ -3636,6 +3700,7 @@ def test_tenant_ranked_catalog_readiness(tenant_cluster):
         )
         assert result.status_code == 503, result.text[:250]
         assert result.json()["code"] == "53300" and result.json()["retryable"]
+        assert "consistent SQL statement read" in result.json()["message"]
         assert "rows" not in result.json()
 
     # A predecessor with full live verification is already compatible
@@ -3969,18 +4034,12 @@ def test_tenant_transaction(tenant_cluster):
     command(commit, payload, 403)
     grant(**caps)
     command(commit, payload, 409)
-    if probe := os.getenv("ANTFLY_TENANT_SDK_PROBE"):
-        subprocess.run(
-            [
-                probe,
-                "-test.run=^TestTenantNativeTransaction$",
-                "--",
-                "tenant-transaction",
-                base,
-            ],
-            input=password,
-            text=True,
-            check=True,
+    if os.getenv("ANTFLY_TENANT_SDK_PROBE"):
+        _run_tenant_sdk(
+            "TestTenantNativeTransaction",
+            "tenant-transaction",
+            base,
+            payload=password,
             timeout=60,
         )
         assert sql("SELECT label FROM tenant_docs")["rows"] == [["second"]]
@@ -4123,11 +4182,11 @@ def test_tenant_restore_and_transform(tenant_cluster):
             for i in range(129)
         )
         sql("INSERT INTO tenant_docs (_id,account,label,embedding) VALUES " + values)
-        subprocess.run(
-            [probe, "-test.run=^TestTenantNativeBackup$", "--", "tenant-backup", base],
-            input=password,
-            text=True,
-            check=True,
+        _run_tenant_sdk(
+            "TestTenantNativeBackup",
+            "tenant-backup",
+            base,
+            payload=password,
             timeout=105,
         )
         assert sql("SELECT count(*) FROM tenant_restore")["rows"] == [["130"]]
@@ -4617,18 +4676,12 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
     def run(op, url, password):
-        subprocess.run(
-            [
-                os.environ["ANTFLY_TENANT_SDK_PROBE"],
-                "-test.run=^TestTenantNativeStream$",
-                "--",
-                op,
-                url,
-                str(tmp_path),
-            ],
-            input=json.dumps({"password": password, "key": key}),
-            text=True,
-            check=True,
+        _run_tenant_sdk(
+            "TestTenantNativeStream",
+            op,
+            url,
+            str(tmp_path),
+            payload=json.dumps({"password": password, "key": key}),
             timeout=90,
         )
 
@@ -4779,23 +4832,17 @@ def test_tenant_snapshot_and_log(tenant_cluster):
     assert read(deleted)["entry"]["sequence"] == deleted["cursor"] + 1
     probe = os.getenv("ANTFLY_TENANT_SDK_PROBE")
     if probe:
-        subprocess.run(
-            [
-                probe,
-                "-test.run=^TestTenantNativeDelivery$",
-                "--",
-                "tenant-delivery",
-                base,
-            ],
-            input=json.dumps(
+        _run_tenant_sdk(
+            "TestTenantNativeDelivery",
+            "tenant-delivery",
+            base,
+            payload=json.dumps(
                 {
                     "password": password,
                     "cursor": {"scope": deleted["scope"], "after": deleted["cursor"]},
                 }
             ),
-            text=True,
             timeout=45,
-            check=True,
         )
     grant(export_rows=True, raw_changes=True)
     command(export, resume(current), 409)
@@ -5992,22 +6039,10 @@ def test_tenant_gateway_sdk(tenant_cluster):
             url, headers={**headers, **extra}, data=body, timeout=10
         )
         assert rejected.status_code == 403
-    subprocess.run(
-        [
-            "go",
-            "test",
-            ".",
-            "-run",
-            "^TestTenantGatewayNative$",
-            "-count=1",
-            "-args",
-            "tenant-gateway",
-            bases[leader - 1],
-        ],
-        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
-        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
-        check=True,
-        timeout=180,
+    _run_tenant_sdk(
+        "TestTenantGatewayNative",
+        "tenant-gateway",
+        bases[leader - 1],
     )
 
 
