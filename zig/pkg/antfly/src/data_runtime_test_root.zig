@@ -3601,7 +3601,18 @@ const QuePaxaWorkHandoff = struct {
             wrong.hash[0] ^= 1;
             try std.testing.expectError(error.PrefixChanged, original.drainBaseline(request, wrong, plan, digest));
             try std.testing.expectEqual(cut.index, try voters[0].replica.appliedIndex());
-            const committed = try original.drainBaseline(request, cut, plan, digest);
+            const initial_keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(16));
+            const initial_signer = local.storage_db_root_signing_identity.State{ .root_incarnation = cut.placement.root, .seed = @splat(16), .public_key = initial_keys.public_key.toBytes() };
+            try std.testing.expectEqual(.legacy, try original.baselinePhase(group));
+            const probe = try original.inspectLegacyOwner(request, plan.logicalDigest(), initial_signer);
+            try probe.verifyPrefix(plan.logicalDigest(), plan.table, group, initial_signer.public_key, cut.config);
+            try std.testing.expect(!probe.drained);
+            try std.testing.expectError(error.InvalidTableTransitionFence, original.prepareDrain(request, plan, @splat(42), initial_signer));
+            const drained = try original.prepareDrain(request, plan, digest, initial_signer);
+            try drained.verifyPrefix(digest, plan.table, group, initial_signer.public_key, cut.config);
+            try std.testing.expect(drained.drained);
+            try std.testing.expectEqual(.drained, try original.baselinePhase(group));
+            const committed = try original.observeDrainedBaseline(request, plan.logicalDigest());
             try std.testing.expectEqual(cut.index + 1, committed.index);
             try std.testing.expectEqualDeep(plan.logicalDigest(), committed.authority.drain);
             network.isolated.store(members[0].node_id, .release);
@@ -3649,6 +3660,7 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectError(error.InvalidTimelineOwner, successor.deliverBaseline(request, plan, digest, signer));
             try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
             const delivered = try successor.deliverBaseline(request, rebound, accepted, signer);
+            try std.testing.expectEqual(.installed, try successor.baselinePhase(group));
             const installed = try successor.observeStatement(request);
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
             try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);

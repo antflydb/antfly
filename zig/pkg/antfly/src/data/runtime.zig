@@ -15482,6 +15482,49 @@ pub const DataServer = struct {
         // permit a legacy drain or protocol raise through this path.
         if (fence.table_id != table_id or (barrier and fence.statement_timeline == null) or (drain and fence.statement_timeline != null)) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+            .mounted => |mounted| {
+                // Split barriers use a different challenge and cannot
+                // authorize a baseline transition.
+                if (barrier or fence.statement_timeline != null) return error.InvalidTimelineOwner;
+                const expires = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+                var desc = try owner.loadDescriptorWithDeadline(a, group, table, expires);
+                defer desc.deinit(a);
+                const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+                const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, runtime_io, self.write_source.replica_root_dir);
+                var read = @import("quepaxa_table.zig").TableHost.StatementRead{
+                    .owner = owner,
+                    .table = table,
+                    .descriptor = desc,
+                    .fence = fence,
+                    .participant = null,
+                    .deadline_ns = deadline,
+                };
+                const stage = try mounted.baselinePhase(group);
+                const result = if (stage == .legacy and !drain)
+                    try mounted.inspectLegacyOwner(read, digest, identity)
+                else blk: {
+                    const prepared = try self.loadDrainPreparation(a, table, table_id, digest, deadline);
+                    if (prepared.table != table_id) return error.InvalidTimelineOwner;
+                    switch (stage) {
+                        .legacy => break :blk try mounted.prepareDrain(read, prepared, digest, identity),
+                        .drained => break :blk try mounted.proveDrainedOwner(read, prepared, digest, identity),
+                        .installed => {
+                            read.fence = try self.projectStatementGroupFence(a, table, group, deadline, try prepared.timeline());
+                            break :blk try mounted.proveInstalledOwner(read, prepared, digest, identity);
+                        },
+                    }
+                };
+                switch (shards.route(group)) {
+                    .mounted => |current| if (current != mounted) return error.ReadUnavailable,
+                    else => return error.ReadUnavailable,
+                }
+                if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+                return result;
+            },
+        };
         const before = try self.captureStatementProof(group, deadline);
         const apply = try self.readTransactionBarrier(group, deadline);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;

@@ -75,5 +75,5 @@ for cut in prepare commit seal; do
 done
 unset ANTFLY_HOURLY_CRASH_DECISION
 [[ "$stage" == release ]] || exit 0
-export ANTFLY_HOURLY_BATCHES=600 ANTFLY_HOURLY_RESOURCES=1
+export ANTFLY_HOURLY_BATCHES=1200 ANTFLY_HOURLY_RESOURCES=1
 run_profile distributed-120000-16-20

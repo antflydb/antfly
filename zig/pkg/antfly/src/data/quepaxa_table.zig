@@ -317,6 +317,41 @@ pub const TableHost = struct {
         mount_generation: u64 = 0,
     };
 
+    pub const BaselinePhase = enum { legacy, drained, installed };
+
+    // This is only a routing hint. Each operation verifies the durable
+    // cut again against a live quorum on its own mount.
+    pub fn baselinePhase(self: *TableHost, group: u64) !BaselinePhase {
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const phase = entry.work.baseline_phase orelse return error.ReadUnavailable;
+        return phase(entry.work.ptr, self.alloc, group);
+    }
+
+    pub fn inspectLegacyOwner(self: *TableHost, read: StatementRead, challenge: [32]u8, signer: signing.State) !Activation.OwnerProof {
+        const cut = try self.observeBaseline(read);
+        if (cut.authority != .work) return error.InvalidTimelineOwner;
+        return Activation.OwnerProof.signPrefix(challenge, read.fence.table_id, read.fence.route.group_id, cut.placement, cut.primary_root, .{
+            .config = cut.config,
+            .index = cut.index,
+            .hash = cut.hash,
+        }, signer, false);
+    }
+
+    // Raising the decoder floor can advance the position. The next
+    // proposal must use the returned cut and the original preparation.
+    pub fn prepareDrain(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+        const route = try self.preparedBaselineRange(read, plan, accepted);
+        if (signer.root_incarnation != route.placement.root) return error.InvalidTimelineOwner;
+        const initial = try self.observeBaseline(read);
+        try self.requireBaselinePlan(read, initial, plan, accepted);
+        const verifier = read.owner.statementVerifier(route.group, read.table, read.descriptor, read.deadline_ns);
+        try verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);
+        const ready = if (initial.batch_protocol >= protocol.statement_v1_batch_floor) initial else try self.ensureBaselineProtocol(read, initial);
+        _ = try self.drainBaseline(read, ready, plan, accepted);
+        return self.proveDrainedOwner(read, plan, accepted, signer);
+    }
+
     pub fn observeBaseline(self: *TableHost, read: StatementRead) !BaselineCut {
         return self.observeBaselineAt(read, null);
     }
@@ -467,8 +502,8 @@ pub const TableHost = struct {
         const entry = (try self.acquire(route.group)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         const recover = entry.work.recover_baseline orelse return error.ReadUnavailable;
-        const installed = entry.work.baseline_installed orelse return error.ReadUnavailable;
-        if (!try installed(entry.work.ptr, self.alloc, route.group)) {
+        const phase = entry.work.baseline_phase orelse return error.ReadUnavailable;
+        if (try phase(entry.work.ptr, self.alloc, route.group) != .installed) {
             const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
             const install = entry.work.install_baseline orelse return error.ReadUnavailable;
             const logical = plan.logicalDigest();
@@ -491,7 +526,7 @@ pub const TableHost = struct {
     }
 
     const Work = struct {
-        baseline_installed: ?*const fn (*anyopaque, std.mem.Allocator, u64) anyerror!bool = null,
+        baseline_phase: ?*const fn (*anyopaque, std.mem.Allocator, u64) anyerror!BaselinePhase = null,
         installed_owner: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.OwnerProof = null,
         recover_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.Ack = null,
         install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
@@ -965,7 +1000,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .installed_owner = proveMountedOwner, .baseline_installed = baselineInstalled, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .installed_owner = proveMountedOwner, .baseline_phase = readBaselinePhase, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -1172,11 +1207,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return after;
         }
 
-        fn baselineInstalled(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64) !bool {
+        fn readBaselinePhase(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64) !TableHost.BaselinePhase {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            return (try projection.observeMergeMembership(alloc, group)).installed();
+            const held = try projection.observeMergeMembership(alloc, group);
+            if (held.installed()) return .installed;
+            return if (held.statement_drain != null) .drained else .legacy;
         }
 
         fn recoverMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {

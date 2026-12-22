@@ -591,10 +591,34 @@ Implementation and qualification are tracked separately.
   observation and an altered hash both failed. The replacement preserved
   the logical cut. Installation still required all decoder capabilities.
   Repeated receipt recovery did not append another entry.
-- [ ] Connect that handoff to the replicated metadata preparation and
-  verify the enrolled voter and configuration under the metadata fence.
-  Exercise coordinator loss between rebind, install and activation.
-  Keep automatic QuePaxa activation disabled until these cases pass.
+- [x] Mounted recovery after partial installation. Build 1133 at
+  `c78bb66dc4` passed 16 mounted and 13 metadata cases. A voter with
+  an installed range proved the raw route and native baseline under a
+  stable quorum prefix. It could prove eligibility for rebind but could
+  only issue an installation receipt for the selected owner.
+- [x] Atomic rebind construction. Build 1134 at `b49adaad20` passed 44
+  tests. Require an observation for each range against a single full
+  preparation digest, including unchanged siblings. Change the physical
+  selection in one epoch, preserving the logical cut. Reject incomplete
+  sets, mixed challenges, invalid signatures and configuration changes.
+- [x] Mounted delivery. Build 1135 at `cb0e27bfcd` passed 17 tests.
+  A missing mount rejected the prepared voter. Lost replies recovered
+  the same signed receipt without appending again.
+- [x] Placement and receipt validation. Builds 1136–1137 ending at
+  `a0df3dfc1e` exercised the enrollment, version, ordered roster, routed
+  application, configuration epoch and native return checks. Build 1137
+  passed 31 tests. The validator derives the expected identity from one
+  catalog transaction. Reject an outstanding membership transition.
+  The active successor branch still needs a dedicated replacement test.
+- [x] Build 1138 passed 147 steps including 16 mounted cases and
+  one runtime protocol preflight. Mounted inspection distinguishes
+  legacy, drained and installed ranges. Require the accepted preparation
+  before draining and recheck the mount before returning evidence.
+- [ ] Connect discovery and the replicated preparation CAS end to end.
+  Preserve the Raft-only split and rollback guards. Qualify pre-drain
+  owner loss, partial installation and coordinator loss through activation
+  on a real metadata voter. Require ordered mutation, transaction recovery
+  and idle close parity before enabling automatic QuePaxa activation.
 - [x] Build 977 passed all 137 steps. Run 978 without verbose storage
   tracing passed all 3,289 reads (3,163 accelerated and 126 forced)
   over 600 batches. No internal waits, up to nine commits during a scan,
@@ -1048,8 +1072,8 @@ Implementation and qualification are tracked separately.
 From the repository root run `scripts/ci/zig-statement-ladder.sh` to
 build the migration candidate and run through medium. Pass `component`
 or `small` to stop earlier. Select `recovery` to also interrupt the
-coordinator at prepare, commit and seal in separate fixtures. Only `release` adds the 600-rotation
-120,000-row gate. The runner builds serially with `-Dstrip=true -j1`,
+coordinator at prepare, commit and seal in separate fixtures. Only `release` adds the 1,200-rotation
+120,000-row gate with a minute of idle sampling and a resumed read. The runner builds serially with `-Dstrip=true -j1`,
 uses fresh local Raft processes, clears external URLs and stress
 overrides, and checks one executed JUnit case per profile under
 `zig/.zig-cache/statement-ladder.*`. Set `ANTFLY_TEST_PYTHON` to the
@@ -1067,7 +1091,7 @@ attempt and never resubmit an ambiguous stateless batch.
 | Small | Under 60 s. 960 rows, 4 shards, 8 rotations, indexed and forced reads | 1126 passed in 21.20 s, 205 reads and 9 retired decisions |
 | Medium | 1–3 min. 12,000 rows, 16 shards, 32 rotations, same assertions | 1127 passed in 35.57 s, 94 reads and 35 retired decisions |
 | Recovery | Three independent four-shard runs including real five-minute prepare expiry. Require the chosen crash boundary, correct versions after restart and retirement without resubmission. | 1127 recovery passed prepare, commit and seal in 329.56, 25.70 and 26.47 seconds. |
-| Release | 120,000 rows, 16 shards, 600 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1128 passed the workload in 528.85 s. Attribution of 1111 and long-term retention remain open. |
+| Release | 120,000 rows, 16 shards, 1,200 rotations, exact hours, no mixed batches or internal deadline misses, bounded resources, recovery and retirement | 1128 passed 600 rotations in 528.85 s. Attribution of 1111 and long-term retention remain open. |
 
 Run 1128 used the same 1124 server at `5c32784971` as the small, medium
 and recovery fixtures. Phase and write-stall tracing were off. All 2,187
