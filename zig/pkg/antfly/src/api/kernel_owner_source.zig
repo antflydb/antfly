@@ -19032,8 +19032,15 @@ test "row-policy coupled Source CAPI desired descriptor preserves predecessor un
             return .{ .status = .{ .metadata_group_id = 1, .metrics = .{} }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn point(raw: *anyopaque, table: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (deadline_ns) |at| if (platform_time.monotonicNs() >= at) return error.CatalogRoutingSnapshotTimeout;
+            if (!std.mem.eql(u8, table, self.tables[0].name)) return error.TableNotFound;
+            return .{ .metadata_group_id = 1, .tables = &self.tables, .ranges = &self.ranges };
+        }
+        fn freePoint(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
         fn catalog(self: *@This()) table_catalog.CatalogSource {
-            return .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = free } };
+            return .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = free, .table_routing_snapshot = point, .free_routing_snapshot = freePoint } };
         }
     };
     const a = std.testing.allocator;

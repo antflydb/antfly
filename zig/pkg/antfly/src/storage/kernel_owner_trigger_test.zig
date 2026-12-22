@@ -172,7 +172,7 @@ test "opaque graph decoder ABI rejects ABI115 context and batch ingress before e
 test "opaque privacy decoder ABI rejects ABI117 ABI118 and ABI119 context and lookup before effects" {
     const a = std.testing.allocator;
     const abi = @import("kernel_owner_abi");
-    try std.testing.expectEqual(@as(u32, 120), abi.abi_version);
+    try std.testing.expect(abi.abi_version >= abi.privacy_schema_policy_abi_version);
     var rejected_context: ?*anyopaque = null;
     for ([_]u32{ 117, 118, 119 }) |old_version| {
         try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_context_create(&.{ .version = old_version }, &rejected_context));

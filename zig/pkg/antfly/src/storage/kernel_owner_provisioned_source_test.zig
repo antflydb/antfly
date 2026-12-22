@@ -758,12 +758,10 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     legacy: bool = false,
                     calls: usize = 0,
                     reopens: usize = 0,
-                    fn reopen(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, expected: ?retention.CapturedPayload, context: local.api_operation.RequestContext) !retention.RetainedSnapshot {
+                    fn reopen(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, _: local.api_operation.RequestContext) !retention.RetainedReader {
                         const self: *@This() = @ptrCast(@alignCast(ptr));
                         self.reopens += 1;
-                        var reader = try payloads.openRetained(a, std.testing.io, self.state.layout.snapshot_dir, request.reference, .{ .index = request.index, .term = request.term });
-                        defer reader.deinit();
-                        return if (expected) |capture| reader.readCaptured(a, capture, context) else reader.readWithContext(a, context);
+                        return payloads.openRetained(a, std.testing.io, self.state.layout.snapshot_dir, request.reference, .{ .index = request.index, .term = request.term });
                     }
                     fn retain(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, _: local.api_operation.RequestContext) !retention.RetainedSnapshot {
                         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -860,6 +858,13 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     .snapshot = .{ .index = producer_request.index, .term = producer_request.term },
                     .image = producer_request,
                 };
+                // An unenrolled root cannot reserve an outbox or pin a
+                // snapshot. Provision its independent signer before capture.
+                const before_enrollment = retainer.calls;
+                try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, outbox.captureParent(@TypeOf(control), &control, alloc, std.testing.io, schema_root, intent, producer_root, .{}));
+                try std.testing.expectEqual(before_enrollment, retainer.calls);
+                var pq = try local.storage_db_root_signing_identity.preparePqIdentity(alloc, std.testing.io, schema_root);
+                std.crypto.secureZero(u8, &pq.seed);
                 try std.testing.expectError(error.NotLeader, outbox.captureParent(@TypeOf(control), &control, alloc, std.testing.io, schema_root, intent, producer_root, .{}));
                 const namespace = local.storage_db_online_source_contract.namespaceBytes(actual_binding.fence.namespace);
                 const capture_serial = serial: {
@@ -2290,10 +2295,15 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
             var current = try snapshot(ptr);
             return contract.matches(&current);
         }
+        fn point(ptr: *anyopaque, name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            if (!std.mem.eql(u8, name, "warmup_probe")) return error.TableNotFound;
+            return table_catalog.TestAdminRoutingAdapter(snapshot, free).routingSnapshot(ptr, deadline_ns);
+        }
         fn source(self: *@This()) table_catalog.CatalogSource {
             return .{ .ptr = self, .vtable = &.{
                 .admin_snapshot = snapshot,
                 .free_admin_snapshot = free,
+                .table_routing_snapshot = point,
                 .routing_snapshot = table_catalog.TestAdminRoutingAdapter(snapshot, free).routingSnapshot,
                 .linearizable_routing_snapshot = table_catalog.TestAdminRoutingAdapter(snapshot, free).linearizableSnapshot,
                 .free_routing_snapshot = table_catalog.TestAdminRoutingAdapter(snapshot, free).freeRoutingSnapshot,
@@ -2336,9 +2346,7 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
     // bounded RPC. Speculative transient warmup alone would close it here.
     try owners.prepareOnlineMergeOwner(7502, "warmup_probe");
     try std.testing.expectEqual(@as(usize, 2), owners.ownerCountForTest());
-    // Cutover removes serving authority before donor cleanup. Lifecycle reads
-    // keep the exact admitted physical owner and still reject foreign identity.
-    catalog.route_removed = true;
+    // Fresh donor admission needs a current serving descriptor before cutover.
     const wire = @import("antfly_local_sources").storage_db_online_merge_io_contract;
     var request: wire.Request = .{ .scope = .{
         .fence = .{ .admission_epoch = 0, .attempt = 0, .transition_id = 7, .owner_group_id = 7501, .peer_group_id = 7502, .role = .merge_source, .namespace = .{ .table_id = 71, .shard_id = 7501, .range_id = 7501 }, .catalog_digest = @splat(0) },
@@ -2352,9 +2360,10 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
     var parsed = try std.json.parseFromSlice(wire.AdmissionFacts, alloc, facts, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(u64, 71), parsed.value.namespace.table_id);
-    request.scope.fence.namespace.table_id = 72;
-    request.scope.receiver_namespace.table_id = 72;
-    try std.testing.expectError(error.OnlineSourceScopeChanged, owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context));
+    var foreign = request;
+    foreign.scope.fence.namespace.table_id = 72;
+    foreign.scope.receiver_namespace.table_id = 72;
+    try std.testing.expectError(error.OnlineSourceScopeChanged, owners.onlineMergeIo(alloc, 7501, "warmup_probe", foreign, context));
     request.scope.fence.namespace = .{ .table_id = 71, .shard_id = 7502, .range_id = 7502 };
     request.scope.fence.owner_group_id = 7502;
     request.scope.fence.peer_group_id = 7501;
@@ -2364,6 +2373,19 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
     var cold_parsed = try std.json.parseFromSlice(wire.AdmissionFacts, alloc, cold_facts, .{});
     defer cold_parsed.deinit();
     try std.testing.expectEqual(@as(u64, 7502), cold_parsed.value.namespace.shard_id);
+
+    // After cutover, a new admission cannot establish a serving catalog.
+    // Lifecycle reads can still inspect the prepared donor's artifacts, but
+    // the physical owner must continue to reject a foreign namespace.
+    catalog.route_removed = true;
+    try std.testing.expectError(error.CatalogRoutingUnavailable, owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context));
+    request.operation = .{ .artifact_catalog = .donor };
+    const inventory = try owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context);
+    defer alloc.free(inventory);
+    try std.testing.expect(inventory.len != 0);
+    request.scope.fence.namespace.table_id = 72;
+    request.scope.receiver_namespace.table_id = 72;
+    try std.testing.expectError(error.OnlineSourceScopeChanged, owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context));
 }
 
 test "bulk callback ABI retains exact consumer error identity" {

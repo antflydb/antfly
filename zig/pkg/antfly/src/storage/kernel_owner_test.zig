@@ -661,7 +661,11 @@ test "opaque owner cold reopen preserves frozen document and relational backup c
         try std.testing.expectError(error.IntegrityTopologyBusy, owner.batchJson("rows", "{\"inserts\":{\"b\":{\"id\":2}}}"));
         const changed_schema = try std.mem.replaceOwned(u8, alloc, schema, "\"version\":0", "\"version\":1");
         defer alloc.free(changed_schema);
-        try std.testing.expectError(error.IntegrityTopologyBusy, owner.configure("rows", changed_schema, indexes));
+        // Configuration defers prospective descriptors on a frozen owner.
+        // Explicit reconciliation reports that deferral to the scheduler.
+        try owner.configure("rows", changed_schema, indexes);
+        const reconciliation = try owner.reconcile("rows", changed_schema, indexes, null, false);
+        try std.testing.expectEqual(abi.ReconcileState.busy, reconciliation.state);
         var wrong = fence;
         wrong.attempt += 1;
         const wrong_request = try json.encode(alloc, seal.Request{ .seal = .{ .id = "wrong", .fence = wrong } });
@@ -685,6 +689,12 @@ test "opaque owner cold reopen preserves frozen document and relational backup c
         defer alloc.free(cancel);
         var canceled = try applyCommittedOwnerEntry(&owner, "rows", cancel, 1, 2);
         canceled.deinit();
+        // Once the fence is gone, a stale ordinary descriptor is rejected.
+        // Reopen with version zero to prove version one never reached disk.
+        owner.deinit();
+        owner_open = false;
+        owner = try client.Owner.open(options);
+        owner_open = true;
         var resumed = try owner.batchJson("rows", "{\"inserts\":{\"b\":{\"id\":2}}}");
         resumed.deinit();
     }
@@ -5801,7 +5811,13 @@ test "storage query wire preserves empty projection and decoded sort profile lif
     try std.testing.expectEqualStrings("ordered_scan", decoded.sort_profile.?.plan);
     var allocation_wire = try query.encodeQueryResponses(alloc, "docs", .{ .profile = true }, .{}, native);
     defer allocation_wire.deinit(alloc);
-    try std.testing.checkAllAllocationFailures(alloc, struct {
+    // Parser arena growth can succeed in place depending on heap layout.
+    // Force each growth to allocate so the fault sweep visits stable indices.
+    var vtable = alloc.vtable.*;
+    vtable.resize = std.mem.Allocator.noResize;
+    vtable.remap = std.mem.Allocator.noRemap;
+    const backing: std.mem.Allocator = .{ .ptr = alloc.ptr, .vtable = &vtable };
+    try std.testing.checkAllAllocationFailures(backing, struct {
         fn decode(failing: std.mem.Allocator, bytes: []const u8) !void {
             var result = try @import("antfly_local_sources").api_local_query_contract.parseStorageKernelSearchResult(failing, bytes);
             defer result.deinit();
