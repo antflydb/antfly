@@ -15310,7 +15310,7 @@ fn deriveNativeDenseConstraintsAlloc(
     const control: QueryExecutionControl = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     const bench_profile = getenv("ANTFLY_BENCH_QUERY_PROFILE") != null;
     const measure = bench_profile or profile != null;
-    const total_start_ns = if (measure) platform_time.monotonicNs() else 0;
+    const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     var doc_constraints_ns: u64 = 0;
     var filter_doc_nums_ns: u64 = 0;
     var filter_doc_ids_ns: u64 = 0;
@@ -19028,7 +19028,11 @@ fn searchDenseInternalScoped(
     const prepared: ?*PassageFilter = if (builtin.is_test) passage_filter else null;
     if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
     const cover_predicate = if (prepared) |sel| try sel.effectivePredicate(req) else req.filter_query_json;
-    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed, if (include_hbc_profile or req.profile) profile else null);
+    const profile_constraints = include_hbc_profile or req.profile;
+    var native_constraints = if (prepared != null and !prepared.?.preparing)
+        try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate)
+    else
+        try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed, if (profile_constraints) profile else null);
     defer native_constraints.deinit(alloc);
     native_constraints.ordinal_hint.revision = mapping_revision;
     if (prepared) |snapshot| {
@@ -19043,13 +19047,19 @@ fn searchDenseInternalScoped(
     }
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
-        if (try select(predicate.ptr, alloc)) |selection| {
+        const key_start = if (profile_constraints) platform_time.monotonicNs() else 0;
+        const selected = try select(predicate.ptr, alloc);
+        const key_end = if (profile_constraints) platform_time.monotonicNs() else 0;
+        if (profile_constraints) profile.constraint_keys_ns += key_end - key_start;
+        if (selected) |selection| {
             defer selection.deinit(alloc);
             if (selection.include) |ids| {
                 const merged = if (native_constraints.positive_filter)
                     try intersectVectorIdsAlloc(alloc, native_constraints.filter_ids, ids)
                 else
                     try alloc.dupe(u64, ids);
+                if (profile_constraints and native_constraints.positive_filter)
+                    profile.constraint_intersect_ns += platform_time.monotonicNs() - key_end;
                 if (native_constraints.filter_ids_owned) alloc.free(native_constraints.filter_ids);
                 native_constraints.filter_ids = merged;
                 native_constraints.filter_ids_owned = true;
@@ -20998,6 +21008,9 @@ test "one percent native filter routes through integrated dense search exactly" 
     }, .{ .vector = &query, .k = result_count }, executor);
     defer native.result.deinit();
     try std.testing.expectEqualStrings("exact_native_filter", native.profile.search_route);
+    try std.testing.expect(native.profile.constraint_keys_ns > 0);
+    try std.testing.expect(native.profile.constraint_intersect_ns > 0);
+    try std.testing.expect(native.profile.constraint_keys_ns + native.profile.constraint_intersect_ns <= native.profile.constraint_ns);
     try std.testing.expectEqual(@as(u64, candidate_count - 3), native.profile.hbc_exact_vectors_scored);
     try std.testing.expectEqual(result_count, native.result.hits.len);
     harness.include_ids = &.{};
@@ -21010,6 +21023,7 @@ test "one percent native filter routes through integrated dense search exactly" 
     }, .{ .vector = &query, .k = result_count }, executor);
     defer empty.result.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.result.hits.len);
+    try std.testing.expectEqual(0, empty.profile.constraint_intersect_ns);
 
     var paging_executor = executor;
     paging_executor.exact_dense_search = Harness.exact;
