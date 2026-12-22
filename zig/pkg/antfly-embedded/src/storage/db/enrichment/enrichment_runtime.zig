@@ -3982,13 +3982,16 @@ const ScopedReplay = struct {
             if (std.mem.indexOfScalar(u64, delayed.items, logical) == null) try delayed.append(runtime.alloc, logical);
             if (try self.state.extendDocumentDeadline(key, digest, logical, deadline_ms)) self.unsaved = true;
         }
-        // A retry now restores only its own journal selection. It cannot
-        // implicitly replay a later admission's dependents or receipt owners.
+        // A retry restores only its own journal selection. A later ordinary
+        // write or explicit job can require additional downstream consumers
+        // even for identical source bytes.
         // Discovery has activated older tickets for this row and reserved a
         // slot for this sequence. Keep that scope behind the same clock.
-        if (group.producers != null and delayed.items.len != 0) {
+        if (delayed.items.len != 0) {
+            var selection = ReplaySelection.init(group, planned);
+            defer selection.downstream.deinit(runtime.alloc);
             for (planned) |request| {
-                if (!group.includesProducer(enrichment_types.generatedOutputName(request))) continue;
+                if (!try selection.includes(runtime.alloc, request)) continue;
                 const logical = logicalRequestFingerprint(request);
                 if (std.mem.indexOfScalar(u64, delayed.items, logical) == null) continue;
                 const inherited = self.state.inheritedDelay(key, digest, group.sequence, logical, now_ms) orelse continue;
@@ -18966,38 +18969,45 @@ fn prepareDocumentRequests(runtime: *EnrichmentRuntime, pending: enrichment_work
     return planned;
 }
 
-// The thin journal names a document, but an extraction receipt identifies
-// the specific producer forced at this sequence. Narrow before shared PDF
-// scheduling, retaining downstream consumers and independently owed retries.
-// The caller owns the original allocation and has reconciled ALL definitions
-// with the ticket ledger before we compact its borrowed request descriptors.
+// An explicit job names the start of a downstream walk. An index scan
+// already names the complete upstream path. Use the same selection for
+// scheduling and execution, including when the producer is delayed.
+const ReplaySelection = struct {
+    group: enrichment_worker.PendingDocumentGroup,
+    unrestricted: bool,
+    downstream: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn init(group: enrichment_worker.PendingDocumentGroup, requests: []const enrichment_types.GeneratedEnrichmentRequest) ReplaySelection {
+        const targeted = group.first_target_sequence != 0 or for (requests) |request| {
+            if (request.kind == .asset and group.targets(request.reprocess_generation)) break true;
+        } else false;
+        return .{ .group = group, .unrestricted = group.sequence == 0 or (!targeted and group.producers == null) };
+    }
+
+    fn includes(self: *@This(), alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest) !bool {
+        if (self.unrestricted) return true;
+        const output = enrichment_types.generatedOutputName(request);
+        const target = request.kind == .asset and self.group.targets(request.reprocess_generation);
+        const dependent = self.downstream.contains(request.upstream_artifact_name) or
+            (request.input_kind != .document and self.downstream.contains(request.artifact_name));
+        if (target or dependent) {
+            if (output.len != 0) try self.downstream.put(alloc, output, {});
+            return true;
+        }
+        // Other tickets have their own turns and publication guards.
+        return self.group.producers != null and self.group.includesProducer(output);
+    }
+};
+
+// The caller owns the allocation and reconciles every definition with the
+// ticket ledger before compacting these borrowed request descriptors.
 fn scopeExtractionReplay(runtime: *EnrichmentRuntime, pending: enrichment_worker.PendingDocumentGroup, requests: []enrichment_types.GeneratedEnrichmentRequest) ![]enrichment_types.GeneratedEnrichmentRequest {
-    if (pending.sequence == 0) return requests;
-    const targeted = pending.first_target_sequence != 0 or for (requests) |request| {
-        if (request.kind == .asset and pending.targets(request.reprocess_generation)) break true;
-    } else false;
-    if (!targeted and pending.producers == null) return requests;
-    var outputs: std.StringHashMapUnmanaged(void) = .empty;
-    defer outputs.deinit(runtime.alloc);
+    var selection = ReplaySelection.init(pending, requests);
+    if (selection.unrestricted) return requests;
+    defer selection.downstream.deinit(runtime.alloc);
     var count: usize = 0;
     for (requests) |request| {
-        const dependent = outputs.contains(request.upstream_artifact_name) or (request.input_kind != .document and outputs.contains(request.artifact_name));
-        const target = request.kind == .asset and pending.targets(request.reprocess_generation);
-        // Index discovery already planned the upstream closure. Unlike an
-        // explicit reprocess, it must not fan back out into sibling consumers.
-        const output = enrichment_types.generatedOutputName(request);
-        const selected = pending.producers != null and pending.includesProducer(output);
-        if (!selected and !target and !dependent) {
-            // A different scoped ticket has its own due turn and guard.
-            // Pulling it into this one can run extraction as an ordinary write.
-            if (pending.producers != null) continue;
-            const scheduler = runtime.retry_scheduler orelse continue;
-            const io = concurrencyIo(runtime);
-            scheduler.mutex.lockUncancelable(io);
-            defer scheduler.mutex.unlock(io);
-            if (!try scheduler.state.hasLogical(runtime.alloc, logicalRequestFingerprint(request))) continue;
-        }
-        if (output.len != 0 and (!selected or target or dependent)) try outputs.put(runtime.alloc, output, {});
+        if (!try selection.includes(runtime.alloc, request)) continue;
         requests[count] = request;
         count += 1;
     }
@@ -59640,6 +59650,58 @@ test "replay source enrichment keeps a new scoped wake behind an existing produc
     const selected = try scopeExtractionReplay(&runtime, group, &requests);
     try std.testing.expectEqual(@as(usize, 1), selected.len);
     try std.testing.expectEqualStrings("sibling", selected[0].index_name);
+
+    // A normal write can repeat the exact same bytes. Its dependents will
+    // not run on the narrower, already parked journal entry.
+    later.sequence = 4;
+    const ordinary = enrichment_worker.PendingDocumentGroup{ .doc_key = request.doc_key, .sequence = 4 };
+    const blocked = try scheduler.prepareDocument(&runtime, ordinary, &.{later});
+    defer a.free(blocked);
+    try std.testing.expectEqualSlices(u64, &.{logical}, blocked);
+    try std.testing.expectEqual(@as(usize, 3), scheduler.state.tickets.items.len);
+    try std.testing.expectEqual(@as(u64, 4), scheduler.state.tickets.items[2].sequence);
+
+    // An explicit retry is restricted to its target and dependents, even
+    // when another ticket for the same source is due.
+    const job = enrichment_worker.PendingDocumentGroup{ .doc_key = request.doc_key, .sequence = 5, .first_target_sequence = 5 };
+    other.sequence = 5;
+    other.reprocess_generation = 5;
+    requests = .{ later, other };
+    const unrelated = try scheduler.prepareDocument(&runtime, job, &requests);
+    defer a.free(unrelated);
+    try std.testing.expectEqual(@as(usize, 3), scheduler.state.tickets.items.len);
+    const targeted = try scopeExtractionReplay(&runtime, job, &requests);
+    try std.testing.expectEqual(@as(usize, 1), targeted.len);
+    try std.testing.expectEqualStrings("sibling", targeted[0].index_name);
+
+    // A job that actually targets the delayed producer needs its own turn.
+    later.sequence = 5;
+    later.reprocess_generation = 5;
+    const requested = try scheduler.prepareDocument(&runtime, job, &.{later});
+    defer a.free(requested);
+    try std.testing.expectEqual(@as(usize, 4), scheduler.state.tickets.items.len);
+    try std.testing.expectEqual(@as(u64, 5), scheduler.state.tickets.items[3].sequence);
+
+    // Discovery only retires earlier debt after the full plan drained and
+    // its delayed work acquired a ticket at the newer sequence. Repeated
+    // identical writes must not consume a slot each or reset the clock.
+    try scheduler.retireSuperseded(&runtime, &.{job});
+    try std.testing.expectEqual(@as(usize, 4), scheduler.state.tickets.items.len);
+    for (6..11) |sequence| {
+        scheduler.state.scanned_sequence = sequence - 1;
+        var write = ordinary;
+        write.sequence = sequence;
+        later.sequence = sequence;
+        later.reprocess_generation = 0;
+        const delayed = try scheduler.prepareDocument(&runtime, write, &.{later});
+        defer a.free(delayed);
+        try std.testing.expectEqualSlices(u64, &.{logical}, delayed);
+        try scheduler.retireSuperseded(&runtime, &.{write});
+        try std.testing.expectEqual(@as(usize, 1), scheduler.state.tickets.items.len);
+        try std.testing.expectEqual(sequence, scheduler.state.tickets.items[0].sequence);
+        try std.testing.expectEqual(@as(u64, 9000), scheduler.state.deadline());
+        try std.testing.expectEqual(@as(u32, 1), (try scheduler.state.priorLogical(a, logical, observed.logical_digest)).failures);
+    }
 }
 
 test "durable enrichment scoped retry permits healthy targets and restores exact budgets" {

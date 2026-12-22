@@ -428,6 +428,15 @@ pub const Source = struct {
                     .receipts_only = true,
                 });
                 defer ctx.scratch.trimRetainedCapacity(ctx.alloc, 64 * 1024);
+                // A newer job may already have replaced this producer's
+                // generation. Its old ticket must stay targeted even when
+                // no current request still has the original generation.
+                if (record.changed_artifact_keys.len == 1 and internal_keys.isAssetReprocessReceiptKey(record.changed_artifact_keys[0])) {
+                    const owner = try internal_keys.decodeDocumentComponentAlloc(ctx.alloc, record.changed_artifact_keys[0]) orelse return error.InvalidBinaryRecord;
+                    defer ctx.alloc.free(owner);
+                    if (ctx.rows.get(owner)) |group| group.first_target_sequence = sequence;
+                    return;
+                }
                 for (record.changed_artifact_keys) |key| {
                     const producer = try change_journal_mod.ReplayProducer.decode(key) orelse continue;
                     const group = ctx.rows.get(producer.document) orelse continue;
@@ -2219,12 +2228,15 @@ test "replay source enrichment resumable windows keep overlapping selections rec
     var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{ .name = "hinted" }));
     defer store.close();
     const doc = "doc";
-    for ([_][]const u8{ "", "pages", "chunks" }, 1..) |name, sequence| {
-        const key = if (name.len == 0) null else try (change_journal_mod.ReplayProducer{
-            .document = doc,
-            .name = name,
-            .index = if (sequence == 2) "text" else null,
-        }).encode(a);
+    for ([_][]const u8{ "", "pages", "chunks", "job" }, 1..) |name, sequence| {
+        const key = if (name.len == 0) null else if (sequence == 4)
+            try @import("../artifact_reprocess_intent.zig").receiptKeyAlloc(a, doc, "pages")
+        else
+            try (change_journal_mod.ReplayProducer{
+                .document = doc,
+                .name = name,
+                .index = if (sequence == 2) "text" else null,
+            }).encode(a);
         defer if (key) |k| a.free(k);
         const bytes = try change_journal_mod.encodeRecord(a, .{
             .sequence = sequence,
@@ -2238,7 +2250,7 @@ test "replay source enrichment resumable windows keep overlapping selections rec
     }
     for ([_]Source{ Source.fromJournal(&journal), Source.fromPrimaryStore(&store, null, null) }) |source| {
         var cursor: u64 = 0;
-        for (1..4) |sequence| {
+        for (1..5) |sequence| {
             const wave = try source.collectEnrichmentDocumentGroupsWindow(a, cursor, .{ .resumable = true, .max_records = 64 });
             defer freePendingDocumentGroups(a, wave.groups);
             try std.testing.expectEqual(sequence, wave.last_sequence);
@@ -2248,6 +2260,10 @@ test "replay source enrichment resumable windows keep overlapping selections rec
             defer freePendingDocumentGroups(a, retry);
             try source.restoreRetrySelections(a, retry);
             for ([_]PendingDocumentGroup{ wave.groups[0], retry[0] }) |group| {
+                if (sequence == 4) {
+                    try std.testing.expectEqual(@as(u64, 4), group.first_target_sequence);
+                    continue;
+                }
                 try std.testing.expectEqual(sequence == 1, group.includesProducer("other"));
                 try std.testing.expectEqual(sequence != 3, group.includesProducer("pages"));
                 try std.testing.expectEqual(sequence != 2, group.includesProducer("chunks"));
