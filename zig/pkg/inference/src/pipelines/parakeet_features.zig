@@ -29,6 +29,7 @@
 const std = @import("std");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const generic = @import("inference_audio");
+const platform = @import("antfly_platform");
 const parakeet = @import("../models/parakeet.zig");
 
 pub const log_zero_guard: f32 = 1.0 / 16777216.0; // 2^-24
@@ -150,14 +151,115 @@ pub const LogMelPlan = struct {
 
     /// Log-mel row of one frame from `n_fft` pre-emphasized samples.
     pub fn frame(self: *LogMelPlan, segment: []const f32, row: []f32) !void {
+        return self.frameWith(&self.fft, self.power, segment, row);
+    }
+
+    /// `frame` with the caller's FFT work area and power scratch.
+    fn frameWith(self: *const LogMelPlan, fft: *generic.FftPlan, power: []f32, segment: []const f32, row: []f32) !void {
         const n_freq = self.config.n_fft / 2 + 1;
-        try self.fft.powerSpectrumWindowed(segment, self.window, self.power);
+        try fft.powerSpectrumWindowed(segment, self.window, power);
         for (row, self.spans, 0..) |*value, span, m| {
             const filter = self.filters[m * n_freq ..][span[0]..span[1]];
             var sum: f64 = 0;
-            for (filter, self.power[span[0]..span[1]]) |f, p| sum += @as(f64, f) * @as(f64, p);
+            for (filter, power[span[0]..span[1]]) |f, p| sum += @as(f64, f) * @as(f64, p);
             value.* = @log(@as(f32, @floatCast(sum)) + log_zero_guard);
         }
+    }
+
+    /// The pre-emphasized, zero-padded samples of frame `index`.
+    fn fillSegment(self: *const LogMelPlan, segment: []f32, pcm: []const f32, pcm_start: u64, total: u64, index: u64) void {
+        const n_fft: usize = self.config.n_fft;
+        const pre = self.config.preemphasis;
+        const center = index * self.config.hop_length;
+        for (segment, 0..) |*value, k| {
+            const position = @as(i128, center) + @as(i128, k) - @as(i128, n_fft / 2);
+            if (position < 0 or position >= total) {
+                value.* = 0;
+                continue;
+            }
+            const at: u64 = @intCast(position);
+            const at_index: usize = @intCast(at - pcm_start);
+            const x = pcm[at_index];
+            value.* = if (at == 0) x else x - pre * pcm[at_index - 1];
+        }
+    }
+
+    /// One worker's share of a range: rows `[lo, hi)` of `out` with its own
+    /// scratch. Frames are independent, so the rows equal a serial pass.
+    const Share = struct {
+        plan: *const LogMelPlan,
+        fft: generic.FftPlan,
+        power: []f32,
+        segment: []f32,
+        pcm: []const f32,
+        pcm_start: u64,
+        total: u64,
+        first: u64,
+        out: []f32,
+        lo: usize,
+        hi: usize,
+        failed: bool = false,
+
+        fn run(share: *Share) void {
+            const n_mels: usize = share.plan.config.num_mel_bins;
+            for (share.lo..share.hi) |i| {
+                share.plan.fillSegment(share.segment, share.pcm, share.pcm_start, share.total, share.first + i);
+                share.plan.frameWith(&share.fft, share.power, share.segment, share.out[i * n_mels ..][0..n_mels]) catch {
+                    share.failed = true;
+                    return;
+                };
+            }
+        }
+    };
+
+    /// Frames a worker must have before a range is split.
+    const frames_per_worker = 256;
+
+    /// Workers for a range of `count` frames: up to
+    /// `ANTFLY_LOG_MEL_THREADS` (default 4; 1 computes every range serially).
+    fn workers(count: usize) usize {
+        const limit = if (platform.env.getenv("ANTFLY_LOG_MEL_THREADS")) |value| std.fmt.parseInt(usize, value, 10) catch 4 else 4;
+        return @max(1, @min(@min(limit, 16), count / frames_per_worker));
+    }
+
+    /// The frames of a range on several threads. False when the threads
+    /// could not start; the caller then computes the range serially.
+    fn rangeParallel(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize, out: []f32, n: usize) !bool {
+        const n_fft: usize = self.config.n_fft;
+        var shares: [16]Share = undefined;
+        var threads: [16]std.Thread = undefined;
+        var ready: usize = 0;
+        defer for (shares[1..@max(ready, 1)]) |*share| {
+            share.fft.deinit(allocator);
+            allocator.free(share.power);
+            allocator.free(share.segment);
+        };
+        shares[0] = .{ .plan = self, .fft = self.fft, .power = self.power, .segment = self.segment, .pcm = pcm, .pcm_start = pcm_start, .total = total, .first = first, .out = out, .lo = 0, .hi = count / n };
+        ready = 1;
+        for (1..n) |t| {
+            var fft = try generic.FftPlan.init(allocator, n_fft);
+            errdefer fft.deinit(allocator);
+            const power = try allocator.alloc(f32, n_fft / 2 + 1);
+            errdefer allocator.free(power);
+            const segment = try allocator.alloc(f32, n_fft);
+            shares[t] = shares[0];
+            shares[t].fft = fft;
+            shares[t].power = power;
+            shares[t].segment = segment;
+            shares[t].lo = count * t / n;
+            shares[t].hi = count * (t + 1) / n;
+            ready += 1;
+        }
+        var started: usize = 1;
+        while (started < n) : (started += 1) {
+            threads[started] = std.Thread.spawn(.{}, Share.run, .{&shares[started]}) catch break;
+        }
+        // What did not start runs here, after this thread's own share.
+        Share.run(&shares[0]);
+        for (started..n) |t| Share.run(&shares[t]);
+        for (threads[1..started]) |thread| thread.join();
+        for (shares[0..n]) |share| if (share.failed) return error.InvalidDimensions;
+        return true;
     }
 
     /// First sample a frame reads, including the pre-emphasis predecessor.
@@ -178,10 +280,9 @@ pub const LogMelPlan = struct {
         return self.rangeAllocWithControl(allocator, pcm, pcm_start, total, first, count, null);
     }
 
-    /// `rangeAlloc` that checks `control` every 32 frames.
+    /// `rangeAlloc` that checks `control` every 32 frames, or around a
+    /// range long enough to split across threads.
     pub fn rangeAllocWithControl(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize, control: ?Control) ![]f32 {
-        const n_fft: usize = self.config.n_fft;
-        const hop: u64 = self.config.hop_length;
         const n_mels: usize = self.config.num_mel_bins;
         if (count == 0) return allocator.alloc(f32, 0);
         const need_lo = self.firstSample(first);
@@ -190,21 +291,17 @@ pub const LogMelPlan = struct {
         for (pcm) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudioSamples;
         const out = try allocator.alloc(f32, count * n_mels);
         errdefer allocator.free(out);
-        const pre = self.config.preemphasis;
+        const n = workers(count);
+        if (n > 1) {
+            if (control) |active| try active.check();
+            if (try self.rangeParallel(allocator, pcm, pcm_start, total, first, count, out, n)) {
+                if (control) |active| try active.check();
+                return out;
+            }
+        }
         for (0..count) |i| {
             if (i % 32 == 0) if (control) |active| try active.check();
-            const center = (first + i) * hop;
-            for (self.segment, 0..) |*value, k| {
-                const position = @as(i128, center) + @as(i128, k) - @as(i128, n_fft / 2);
-                if (position < 0 or position >= total) {
-                    value.* = 0;
-                    continue;
-                }
-                const at: u64 = @intCast(position);
-                const index: usize = @intCast(at - pcm_start);
-                const x = pcm[index];
-                value.* = if (at == 0) x else x - pre * pcm[index - 1];
-            }
+            self.fillSegment(self.segment, pcm, pcm_start, total, first + i);
             try self.frame(self.segment, out[i * n_mels ..][0..n_mels]);
         }
         return out;
@@ -287,6 +384,34 @@ test "ranged log-mel rows match one full pass" {
     const tail = try plan.rangeAlloc(a, samples[plan.firstSample(48)..], plan.firstSample(48), samples.len, 48, 2);
     defer a.free(tail);
     try std.testing.expectEqualSlices(f32, whole.data[48 * 32 .. 50 * 32], tail);
+}
+
+test "log-mel rows split across threads equal the serial rows" {
+    const a = std.testing.allocator;
+    const config = LogMelConfig{ .num_mel_bins = 32, .normalize = false };
+    const samples = try a.alloc(f32, 160 * 701);
+    defer a.free(samples);
+    for (samples, 0..) |*s, i| s.* = 0.4 * @sin(@as(f32, @floatFromInt(i)) * 0.013) + 0.1 * @sin(@as(f32, @floatFromInt(i * i % 977)));
+    var plan = try LogMelPlan.init(a, config);
+    defer plan.deinit();
+    const count = 700;
+    const serial = try a.alloc(f32, count * 32);
+    defer a.free(serial);
+    for (0..count) |i| {
+        plan.fillSegment(plan.segment, samples, 0, samples.len, i);
+        try plan.frame(plan.segment, serial[i * 32 ..][0..32]);
+    }
+    for ([_]usize{ 2, 3, 7 }) |n| {
+        const split = try a.alloc(f32, count * 32);
+        defer a.free(split);
+        try std.testing.expect(try plan.rangeParallel(a, samples, 0, samples.len, 0, count, split, n));
+        try std.testing.expectEqualSlices(f32, serial, split);
+    }
+    // The default path splits a range this long.
+    try std.testing.expect(LogMelPlan.workers(count) >= 1 and LogMelPlan.workers(100) == 1);
+    const rows = try plan.rangeAlloc(a, samples, 0, samples.len, 0, count);
+    defer a.free(rows);
+    try std.testing.expectEqualSlices(f32, serial, rows);
 }
 
 test "chunks split long audio into equal pieces" {

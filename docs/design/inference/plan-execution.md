@@ -900,6 +900,13 @@ front end is faster. If the device front end fails, the forward falls back
 to host features with a warning. Parakeet plans are off when section
 profiling is on.
 
+The server's diarization session (`execution/nemotron3_diarization_session.zig`)
+calls the model's `embed` and `stepLogits`, so served diarization takes the
+same plans, with host features. Its requests are shaped `[1, rows, width]`:
+admission reads the leading dimension as a batch. On Metal a step over 256
+rows runs the F32 query-tile attention kernel;
+`ANTFLY_DIARIZATION_TILE_ATTENTION=0` restores one query row per threadgroup.
+
 On the native CPU backend the Nemotron 3 embedding and step forwards for 96
 feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a
 270 KB arena, and the arena serves all 1,509 allocations (19.0 MB) with no

@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
+const platform = @import("antfly_platform");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const model = @import("../models/nemotron3_diarization.zig");
@@ -344,9 +345,29 @@ fn selfAttention(cb: *const ComputeBackend, config: Config, w: *Weights, layer: 
     defer cb.free(q_rot);
     const k_rot = try cb.rope(k, rows, head_dim, head_dim, config.rope_theta, 1.0, 0, false);
     defer cb.free(k_rot);
-    const context = try cb.scaledDotProductAttention(q_rot, k_rot, v, &.{}, null, 1, rows, heads, head_dim);
+    const context = try unmaskedAttention(cb, q_rot, k_rot, v, rows, heads, head_dim);
     defer cb.free(context);
     return w.linear(context, rows, d, d, true, w.names.o_proj, layer);
+}
+
+/// `ANTFLY_DIARIZATION_TILE_ATTENTION=0` keeps the one-query-row attention
+/// for every step length.
+fn tileAttention() bool {
+    const value = platform.env.getenv("ANTFLY_DIARIZATION_TILE_ATTENTION") orelse return true;
+    return !std.mem.eql(u8, value, "0");
+}
+
+/// Unmasked attention of one step. Past 256 rows a Metal step takes the
+/// backend's F32 query-tile schedule, which shares each key tile across 32
+/// queries; the one-row kernel recomputes every score per output channel
+/// and was two thirds of a long step's GPU time. Operands, probabilities
+/// and accumulation stay F32, so activity probabilities move by rounding
+/// only (1.5e-6 at most on three minutes of speech). Other backends keep
+/// the attention they were qualified with.
+fn unmaskedAttention(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, heads: usize, head_dim: usize) !CT {
+    if (rows > 256 and cb.kind() == .metal and tileAttention())
+        return cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, 1, rows, heads, head_dim);
+    return cb.scaledDotProductAttention(q, k, v, &.{}, null, 1, rows, heads, head_dim);
 }
 
 /// Projection, sub-pixel upsampling and the speaker classifier:

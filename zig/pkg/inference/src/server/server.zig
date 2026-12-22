@@ -56758,12 +56758,21 @@ const MediaOutputExecution = struct {
                 if (work != null) self.retireSupersededParked(state);
             }
             if (count == 0) return;
-            if ((next_window + 1) % 16 == 0) checkpointSpeakers(self, true);
+            if ((next_window + 1) % (speaker_checkpoint_frames / speakerStepFrames()) == 0) checkpointSpeakers(self, true);
         }
     }
 
-    /// Spectrogram frames (10 ms each) analyzed per step: 16 encoder frames.
-    const speaker_step_frames: u64 = 128;
+    /// Spectrogram frames (10 ms each) analyzed per step: 128 encoder frames.
+    /// The offline profile finalizes a 27.2 s chunk at a time, so a shorter
+    /// step reports nothing sooner and only adds an embed round trip and a
+    /// state encode per 1.28 s of audio. `ANTFLY_SPEAKER_WIDE_STEPS=0`
+    /// restores 16 encoder frames per step.
+    fn speakerStepFrames() u64 {
+        return if (platform.env.getenvBoolDefault("ANTFLY_SPEAKER_WIDE_STEPS", true)) 1024 else 128;
+    }
+
+    /// Spectrogram frames between speaker checkpoints.
+    const speaker_checkpoint_frames: u64 = 2048;
 
     /// One analysis step: read the source audio the next frames need,
     /// resample it to 16 kHz exactly as a whole-recording pass would, push it
@@ -56773,7 +56782,8 @@ const MediaOutputExecution = struct {
         const scratch = self.speaker_scratch;
         try self.ensureAnalyzer(state, i, work);
         const analyzer = &state.analyzer.?;
-        const step = try analysis.readStep(analyzer, provider, scratch, speaker_step_frames);
+        const step_frames = speakerStepFrames();
+        const step = try analysis.readStep(analyzer, provider, scratch, step_frames);
         defer scratch.free(step.pcm);
         _ = self.node.speaker_analysis_preprocess_runs.fetchAdd(1, .monotonic);
         var regions: std.ArrayListUnmanaged(speakers.Span) = .empty;
@@ -56781,7 +56791,7 @@ const MediaOutputExecution = struct {
         while (true) {
             const backend = try self.analysisBackend(state);
             _ = self.node.speaker_analysis_model_runs.fetchAdd(1, .monotonic);
-            analyzer.advance(backend, step.pcm, step.first, step.total, speaker_step_frames, &regions) catch |err| {
+            analyzer.advance(backend, step.pcm, step.first, step.total, step_frames, &regions) catch |err| {
                 if (!self.reclaimForRequiredSpeaker(work, err)) return err;
                 continue;
             };

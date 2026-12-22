@@ -1059,6 +1059,13 @@ fn checkWindowedTdt(a: std.mem.Allocator, model: *Model, backend: []const u8) !v
         try std.testing.expectEqual(expected.timing.decode_steps, actual.timing.decode_steps);
         std.debug.print("parakeet {s} TDT window {d}{s}: decode {d:.1} ms\n", .{ backend, window, if (variant.device) " device" else "", @as(f64, @floatFromInt(actual.timing.decode_ns)) / 1e6 });
     }
+    // The default: on a host prediction network the window adapts.
+    var default = try model.transcribePcmWithOptions(a, pcm_list.items, 30, .{});
+    defer default.deinit(a);
+    try std.testing.expectEqualStrings(expected.text, default.text);
+    try std.testing.expectEqual(expected.tokens, default.tokens);
+    try std.testing.expectEqual(expected.timing.decode_steps, default.timing.decode_steps);
+    std.debug.print("parakeet {s} TDT default window: decode {d:.1} ms\n", .{ backend, @as(f64, @floatFromInt(default.timing.decode_ns)) / 1e6 });
 }
 
 test "parakeet plan accelerated backends match native eager" {

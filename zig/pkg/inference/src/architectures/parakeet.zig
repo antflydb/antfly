@@ -1621,6 +1621,13 @@ fn tdtWindow() usize {
 /// a blank never changes the prediction output the window was computed
 /// with. Device syncs drop from one per step to one per emitted token or
 /// window.
+///
+/// On a host backend a joint call costs its rows and nothing else, and in
+/// speech nearly every step emits a token, which discards the rest of its
+/// window. There the window starts at one frame, doubles after each window
+/// of blanks up to `window` and returns to one at a token, so speech pays
+/// one row per step and silence still batches.
+/// `ANTFLY_PARAKEET_TDT_ADAPTIVE_WINDOW=0` keeps every window at `window`.
 fn tdtGreedyWindowed(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -1649,10 +1656,13 @@ fn tdtGreedyWindowed(
     var frame: usize = 0;
     var symbols: u32 = 0;
     var steps: usize = 0;
+    const adaptive = options.tdt_window == null and !cb.traits().prefers_resident_inputs and
+        @import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_ADAPTIVE_WINDOW", true);
+    var span: usize = if (adaptive) 1 else window;
     while (frame < t) {
         if (options.control) |active| try active.check();
         const mark = now();
-        const rows = @min(window, t - frame);
+        const rows = @min(span, t - frame);
         for (0..rows) |row| {
             const enc_row = projected[(frame + row) * h ..][0..h];
             for (joint[row * h ..][0..h], enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
@@ -1684,6 +1694,7 @@ fn tdtGreedyWindowed(
             if (emitted != null) break;
         }
         joint_ns += now() -| mark;
+        if (adaptive) span = if (emitted != null) 1 else @min(window, span * 2);
         if (emitted) |id| {
             const predictor_mark = now();
             try predictor.step(id);
