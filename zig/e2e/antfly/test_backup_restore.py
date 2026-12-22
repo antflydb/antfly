@@ -77,10 +77,10 @@ with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
     from recovery.encrypted_indexes import (
         GraphEdge,
-        text_segments,
         verify_dense_postings,
         verify_graph_files,
         verify_index_lsm,
+        verify_text_segments,
     )
 
 
@@ -4020,15 +4020,6 @@ def test_retained_marker_scan_detects_embedded_rows(tmp_path):
             _assert_markers_absent(tmp_path, markers)
 
 
-def _assert_protected_text_segments(primary):
-    segments = text_segments(primary)
-    assert segments, primary
-    for segment in segments:
-        with segment.open("rb") as stream:
-            stream.seek(-84, os.SEEK_END)
-            assert stream.read(6) == b"AFSR\x01\x00", segment
-
-
 def _assert_table_protection(
     cluster,
     groups,
@@ -4097,13 +4088,12 @@ def _assert_table_protection(
             assert primary.stat().st_dev == home.stat().st_dev
             if not ring:
                 continue
-            for path, owner in _table_directory_stores(
-                replica, group, identity, "raft"
-            ):
+            table_stores = _table_directory_stores(replica, group, identity, "raft")
+            for path, owner in table_stores:
                 verify_store(path, owner, ring)
             _assert_markers_absent(primary, markers)
             if full_text:
-                _assert_protected_text_segments(primary)
+                verify_text_segments(cluster.cli_binary, *table_stores[0], ring)
     if not ring:
         return {}
     assert (
@@ -4172,7 +4162,7 @@ def _assert_quepaxa_table_protection(
             for path, owner in table_stores:
                 verify_store(path, owner, keyring, key_id)
             if full_text:
-                _assert_protected_text_segments(table_stores[0][0])
+                verify_text_segments(cluster.cli_binary, *table_stores[0], keyring)
             journal = root / f"group-{group}" / f"node-{node}" / "wal"
             assert (journal / "wal.protection").is_file()
             # These drills keep the original membership at epoch one. Bind
@@ -4615,6 +4605,99 @@ def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend, admission):
             cluster.stop()
 
 
+def _create_external_index(cluster, session, table, name, settings):
+    assert_created_index(
+        _check_response(
+            session.post(
+                f"{cluster.data_api_urls[0]}/tables/{table}/indexes/{name}",
+                json={
+                    "name": name,
+                    "type": "embeddings",
+                    "external": True,
+                    **settings,
+                },
+                timeout=30,
+            )
+        ),
+        name,
+        "embeddings",
+    )
+
+
+def _check_vector_probes(cluster, session, table, probes):
+    def matches(api, name, vector, expected, observations):
+        try:
+            response = session.post(
+                f"{api}/tables/{table}/query",
+                json={"embeddings": {name: vector}, "indexes": [name], "limit": 2},
+                timeout=5,
+            )
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            # The bounded poll may retry this read across a leader change.
+            observations.append(type(exc).__name__)
+            return False
+        if response.status_code in (404, 409, 503):
+            observations.append(response.status_code)
+            return False
+        (result,) = _check_response(response)["responses"]
+        assert not result.get("error"), f"vector recovery query failed for {name}"
+        hits = result["hits"]["hits"]
+        if name == "terms":
+            # Every term in this fixture has at most one live posting.
+            if [hit["_id"] for hit in hits] == ([] if expected is None else [expected]):
+                return True
+            observations.append(
+                f"unexpected sparse result count or identity ({len(hits)})"
+            )
+            return False
+        if hits and hits[0]["_id"] == expected:
+            return True
+        observations.append("different top hit" if hits else "no hits")
+        return False
+
+    for api in cluster.data_api_urls:
+        for name, vector, expected in probes:
+            observations = []
+            if not wait_until(
+                lambda: matches(api, name, vector, expected, observations),
+                timeout_s=45,
+            ):
+                pytest.fail(f"{api} {name} {observations}\n{cluster.debug_logs()}")
+
+
+def _verify_vector_files(binary, primary, owner, ring):
+    verify_index_lsm(binary, primary, owner, ring, "terms", "sparse")
+    verify_dense_postings(binary, primary, owner, ring, "dense")
+
+
+def _wait_vector_files(cluster, groups):
+    for group in groups:
+        # Routed search can succeed before another voter's local index is ready.
+        for node in cluster.data_node_ids:
+            primary = (
+                cluster.data_volumes[node - 4]
+                / f"data-{node}-replicas/group-{group}/table-db"
+            )
+            assert wait_until(
+                lambda: (
+                    any(primary.rglob("posting-segments/CURRENT"))
+                    and (
+                        any(primary.rglob("indexes/terms/wal/*.log"))
+                        or any(primary.rglob("indexes/terms/runs/*.tbl"))
+                    )
+                ),
+                timeout_s=45,
+                interval_s=0.25,
+            ), (
+                node,
+                "\n".join(
+                    str(p.relative_to(primary))
+                    for p in primary.rglob("*")
+                    if "terms" in str(p) or "posting" in str(p)
+                ),
+            )
+
+
 def _exercise_encrypted_vectors(cluster, session, admission):
     preexisting = admission == "backfill"
     table = f"vectors_{time.time_ns()}"
@@ -4662,24 +4745,6 @@ def _exercise_encrypted_vectors(cluster, session, admission):
             cluster.debug_logs()
         )
 
-    def create_index(name, settings):
-        assert_created_index(
-            _check_response(
-                session.post(
-                    f"{cluster.data_api_urls[0]}/tables/{table}/indexes/{name}",
-                    json={
-                        "name": name,
-                        "type": "embeddings",
-                        "external": True,
-                        **settings,
-                    },
-                    timeout=30,
-                )
-            ),
-            name,
-            "embeddings",
-        )
-
     last_status = {}
 
     def ready(api, name):
@@ -4714,13 +4779,17 @@ def _exercise_encrypted_vectors(cluster, session, admission):
 
     if admission == "immediate":
         # Write after catalog acceptance, without waiting for local activation.
-        create_index("dense", {"dimension": len(dense)})
-        create_index("terms", {"sparse": True})
+        _create_external_index(
+            cluster, session, table, "dense", {"dimension": len(dense)}
+        )
+        _create_external_index(cluster, session, table, "terms", {"sparse": True})
     elif admission == "resident":
-        create_index("terms", {"sparse": True})
+        _create_external_index(cluster, session, table, "terms", {"sparse": True})
         wait_complete("terms")
         if cluster.backend == "raft":
-            create_index("dense", {"dimension": len(dense)})
+            _create_external_index(
+                cluster, session, table, "dense", {"dimension": len(dense)}
+            )
             wait_complete("dense")
         # Cluster readiness is routed. Require each local catalog to install
         # its empty generation before exercising steady-state writes.
@@ -4742,9 +4811,11 @@ def _exercise_encrypted_vectors(cluster, session, admission):
         cluster, topology, {keys[0]: {"title": "alpha"}, keys[1]: {"title": "beta"}}
     )
     if preexisting or (admission == "resident" and cluster.backend == "quepaxa"):
-        create_index("dense", {"dimension": len(dense)})
+        _create_external_index(
+            cluster, session, table, "dense", {"dimension": len(dense)}
+        )
     if preexisting:
-        create_index("terms", {"sparse": True})
+        _create_external_index(cluster, session, table, "terms", {"sparse": True})
     wait_complete("dense")
     wait_complete("terms")
 
@@ -4776,50 +4847,7 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                 )
         _assert_group_local_rows(cluster, topology, documents)
 
-        def matches(api, name, vector, expected, observations):
-            try:
-                response = session.post(
-                    f"{api}/tables/{table}/query",
-                    json={"embeddings": {name: vector}, "indexes": [name], "limit": 2},
-                    timeout=5,
-                )
-            except (requests.Timeout, requests.ConnectionError) as exc:
-                # The bounded poll may retry this read across a leader change.
-                observations.append(type(exc).__name__)
-                return False
-            if response.status_code in (404, 409, 503):
-                observations.append(response.status_code)
-                return False
-            hits = _check_response(response)["responses"][0]["hits"]["hits"]
-            if name == "terms":
-                # Every term in this fixture has at most one live posting.
-                if [hit["_id"] for hit in hits] == (
-                    [] if expected is None else [expected]
-                ):
-                    return True
-                observations.append(
-                    f"unexpected sparse result count or identity ({len(hits)})"
-                )
-                return False
-            if hits and hits[0]["_id"] == expected:
-                return True
-            observations.append("different top hit" if hits else "no hits")
-            return False
-
-        for api in cluster.data_api_urls:
-            for name, vector, expected in probes:
-                observations = []
-                if not wait_until(
-                    lambda: matches(api, name, vector, expected, observations),
-                    timeout_s=45,
-                ):
-                    pytest.fail(
-                        f"{api} {name} replacement={order != keys} {observations}\n{cluster.debug_logs()}"
-                    )
-
-    def verify(binary, primary, owner, ring):
-        verify_index_lsm(binary, primary, owner, ring, "terms", "sparse")
-        verify_dense_postings(binary, primary, owner, ring, "dense")
+        _check_vector_probes(cluster, session, table, probes)
 
     previous = None
     for order in (keys, keys[::-1]):
@@ -4835,29 +4863,14 @@ def _exercise_encrypted_vectors(cluster, session, admission):
                 expected -= 1
             write(order)
         check(order)
-        # Routed search can succeed before another voter's local index is ready.
-        for node in cluster.data_node_ids:
-            primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
-            assert wait_until(
-                lambda: (
-                    any(primary.rglob("posting-segments/CURRENT"))
-                    and (
-                        any(primary.rglob("indexes/terms/wal/*.log"))
-                        or any(primary.rglob("indexes/terms/runs/*.tbl"))
-                    )
-                ),
-                timeout_s=45,
-                interval_s=0.25,
-            ), (
-                node,
-                "\n".join(
-                    str(p.relative_to(primary))
-                    for p in primary.rglob("*")
-                    if "terms" in str(p) or "posting" in str(p)
-                ),
-            )
+        _wait_vector_files(cluster, (group,))
         previous = _restart_index_voters(
-            cluster, group, markers, verify, rotate=preexisting, previous=previous
+            cluster,
+            group,
+            markers,
+            _verify_vector_files,
+            rotate=preexisting,
+            previous=previous,
         )
         check(order)
 
@@ -8419,7 +8432,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     if path.name == "api-transaction-sessions":
                         session_store_ids[node] = receipt["store_id"]
                 if storage_mode == "document":
-                    _assert_protected_text_segments(primary)
+                    verify_text_segments(cluster.cli_binary, *stores[0], primary_ring)
                 for store in (journal, projection, primary):
                     assert list((store / "wal").glob("*.log")), store
                 _assert_markers_absent(root, markers)
@@ -8911,7 +8924,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 # groups, restore staging and change journals still on disk.
                 _assert_markers_absent(root, markers)
                 if storage_mode == "document":
-                    _assert_protected_text_segments(stores[1][0])
+                    verify_text_segments(
+                        cluster.cli_binary, *stores[1], next_primary_ring
+                    )
                 retirement_roots.extend(
                     [session_directory[0].resolve(), stores[1][0].resolve()]
                 )
@@ -11258,7 +11273,7 @@ def test_encrypted_replica_handoff(
             True,
             storage_mode,
             offline,
-            graph_handoff=storage_mode == "document",
+            indexed_handoff=storage_mode == "document",
             raft_recipient=target_backend == "raft",
             protect_raft_replica=target_backend == "raft",
         )
@@ -11299,6 +11314,7 @@ def test_encrypted_lost_volume_recovery(
             offline,
             raft_recipient=True,
             protect_raft_replica=True,
+            indexed_handoff=storage_mode == "document",
             lose_source_volume=True,
         )
     record_volume_evidence(request)
@@ -11959,6 +11975,150 @@ def _lose_voter_volume(cluster, node, disk, stores, directories):
     assert coverage["reason"] == "invalid_directory_envelope_layout"
 
 
+class _IndexedHandoff:
+    """Three source ranges with independently observable graph and vector state."""
+
+    def __init__(self, session, table, documents):
+        self.session = session
+        self.table = table
+        self.documents = documents
+        self.keys = tuple(documents)
+        self.field, self.explicit, self.destination = self.keys
+        documents[self.field]["parent_id"] = self.destination
+        self.original = GraphEdge(self.explicit, self.destination)
+        self.redirected = GraphEdge(self.explicit, "new", (self.destination,))
+        # Every range owns outgoing adjacency, even when the other two move.
+        self.stable = GraphEdge(self.destination, self.field)
+        # Orthogonal prefixes make rankings deterministic. Random tails let
+        # the stopped-store scan recognize the original float payloads.
+        self.vectors = [
+            [float(i == j) for j in range(3)]
+            + [(1 + secrets.randbelow(255)) / 4096 for _ in range(13)]
+            for i in range(3)
+        ]
+        self.markers = _retained_row_markers(dict(enumerate(self.keys)))
+        self.markers.extend(struct.pack("<16f", *v) for v in self.vectors)
+        self.after_loss = None
+
+    def _embeddings(self, i, moved):
+        slot = 1 - i if moved and i < 2 else i
+        term = 44 if moved and i == 0 else 11 * (i + 1)
+        return {"_embeddings": {"dense": self.vectors[slot], "terms": {str(term): 1.0}}}
+
+    def seed(self):
+        return {
+            key: self.documents[key] | self._embeddings(i, False)
+            for i, key in enumerate(self.keys)
+        }
+
+    def backfill(self, cluster, groups):
+        _create_external_index(
+            cluster,
+            self.session,
+            self.table,
+            "dense",
+            {"dimension": len(self.vectors[0])},
+        )
+        _create_external_index(
+            cluster, self.session, self.table, "terms", {"sparse": True}
+        )
+        _create_graph_index(
+            self.session, cluster.data_api_urls[0], self.table, with_field=True
+        )
+        self.write(cluster, groups, self.original)
+
+    def after_disk_loss(self, newer):
+        # Preserve the pre-loss row's field and embeddings. Only the quorum
+        # receives the new edge and its independently searchable vector.
+        self.after_loss = GraphEdge("8:added", "z:added")
+        vector = [-v for v in self.vectors[0]]
+        self.markers.append(struct.pack("<16f", *vector))
+        newer[self.field]["parent_id"] = self.destination
+        updates = newer.copy()
+        updates[self.field] = newer[self.field] | self._embeddings(0, False)
+        source = self.after_loss.source
+        updates[source] = (
+            newer[source]
+            | self.after_loss.documents()[source]
+            | {"_embeddings": {"dense": vector, "terms": {"55": 1.0}}}
+        )
+        return updates
+
+    def audit(self, cluster, groups, nodes):
+        ring = Path(
+            cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+        )
+        for node in nodes:
+            root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+            identity = (root / "root_identity.checkpoint").read_bytes()
+            for group in groups:
+                primary, owner = _table_directory_stores(
+                    root, group, identity, cluster.backend
+                )[0]
+                verify_graph_files(cluster.cli_binary, primary, owner, ring)
+                _verify_vector_files(cluster.cli_binary, primary, owner, ring)
+
+    def check(self, cluster, groups, edge):
+        moved = bool(edge.previous)
+        ordered = (self.explicit, self.field, self.destination) if moved else self.keys
+        probes = [
+            ("dense", vector, key)
+            for vector, key in zip(self.vectors, ordered, strict=True)
+        ]
+        terms = {
+            11: None if moved else self.field,
+            22: self.explicit,
+            33: self.destination,
+            44: self.field if moved else None,
+        }
+        graphs = [
+            (self.stable, "cites"),
+            (edge, "cites"),
+            (GraphEdge(self.field, edge.target, edge.previous), "parent"),
+        ]
+        if self.after_loss:
+            probes.append(
+                ("dense", [-v for v in self.vectors[0]], self.after_loss.source)
+            )
+            terms[55] = self.after_loss.source
+            graphs.append((self.after_loss, "cites"))
+        for term, hit in terms.items():
+            probes.append(("terms", {"indices": [term], "values": [1.0]}, hit))
+        _check_vector_probes(cluster, self.session, self.table, probes)
+        _wait_vector_files(cluster, groups)
+        for probe, kind in graphs:
+            _check_graph_edge(
+                self.session,
+                cluster,
+                cluster.data_api_urls,
+                self.table,
+                probe,
+                edge_type=kind,
+            )
+
+    def write(self, cluster, groups, edge):
+        self.documents[self.field]["parent_id"] = edge.target
+        inserts = {
+            self.explicit: self.documents[self.explicit]
+            | edge.documents()[self.explicit]
+        }
+        if edge.previous:
+            inserts[self.field] = self.documents[self.field]
+        else:
+            inserts[self.destination] = (
+                self.documents[self.destination]
+                | self.stable.documents()[self.destination]
+            )
+        for i, key in enumerate(self.keys):
+            if key in inserts:
+                inserts[key] = inserts[key] | self._embeddings(i, bool(edge.previous))
+        result = _batch_cluster_docs_when_writable(
+            cluster, self.session, self.table, inserts=inserts, sync_level="full_index"
+        )
+        assert result is not None and result["inserted"] == len(inserts)
+        self.check(cluster, groups, edge)
+
+
 def _cross_backend_table_recovery(
     work,
     monkeypatch,
@@ -11969,7 +12129,7 @@ def _cross_backend_table_recovery(
     storage_mode,
     volume_offline,
     *,
-    graph_handoff=False,
+    indexed_handoff=False,
     raft_recipient=False,
     protect_raft_replica=False,
     evolve_index=False,
@@ -12015,67 +12175,12 @@ def _cross_backend_table_recovery(
     ) and not source_encrypted
     shard_count = 3 if encrypted_export else 1
     keys = ("0:first", "8:middle", "z:last") if encrypted_export else ("retained",)
-    if graph_handoff:
+    if indexed_handoff:
+        assert encrypted_export and storage_mode == "document" and not roll_order
         keys = tuple(f"{prefix}:{secrets.token_hex(24)}" for prefix in "08z")
     documents = {
         key: {"body": "beforemigration" + secrets.token_hex(24)} for key in keys
     }
-    if graph_handoff:
-        assert encrypted_export and storage_mode == "document"
-        field_source, explicit_source, destination = keys
-        documents[field_source]["parent_id"] = destination
-        # Give every range outgoing adjacency so a stopped voter must have
-        # authenticated payloads in both graph directions for every primary.
-        stable_edge = GraphEdge(destination, field_source)
-        graph_markers = _retained_row_markers(dict(enumerate(keys)))
-
-        def audit_graph(cluster, groups):
-            ring = Path(
-                cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
-            )
-            for node in cluster.data_node_ids:
-                root = cluster.root / f"data-{node}-replicas"
-                identity = (root / "root_identity.checkpoint").read_bytes()
-                for group in groups:
-                    primary, owner = _table_directory_stores(
-                        root, group, identity, cluster.backend
-                    )[0]
-                    verify_graph_files(binary, primary, owner, ring)
-
-        def check_graph(cluster, edge):
-            _check_graph_edge(
-                session, cluster, cluster.data_api_urls, table, stable_edge
-            )
-            for key, kind in ((field_source, "parent"), (explicit_source, "cites")):
-                _check_graph_edge(
-                    session,
-                    cluster,
-                    cluster.data_api_urls,
-                    table,
-                    GraphEdge(key, edge.target, edge.previous),
-                    edge_type=kind,
-                )
-
-        def write_graph(cluster, edge):
-            documents[field_source]["parent_id"] = edge.target
-            inserts = {
-                explicit_source: documents[explicit_source]
-                | edge.documents()[explicit_source],
-            }
-            if edge.previous:
-                inserts[field_source] = documents[field_source]
-            else:
-                inserts[destination] = (
-                    documents[destination] | stable_edge.documents()[destination]
-                )
-            result = _batch_cluster_docs_when_writable(
-                cluster, session, table, inserts=inserts, sync_level="full_index"
-            )
-            assert result is not None and result["inserted"] == len(inserts)
-            check_graph(cluster, edge)
-
-        original_edge = GraphEdge(explicit_source, destination)
-        redirected = GraphEdge(explicit_source, "new", (destination,))
     later_document = {"body": "aftermigration" + secrets.token_hex(24)}
     backup_dir = work / "repository"
     backup_dir.mkdir()
@@ -12097,6 +12202,9 @@ def _cross_backend_table_recovery(
         definition["schema"] = _indexed_body_schema()
 
     with requests.Session() as session:
+        indexes = (
+            _IndexedHandoff(session, table, documents) if indexed_handoff else None
+        )
         encrypted_raft_source = source_backend == "raft" and source_encrypted
         encrypted_handoff = source_encrypted and (
             encrypted_raft_source or protect_raft_replica
@@ -12151,12 +12259,11 @@ def _cross_backend_table_recovery(
                     timeout_s=90,
                 )
                 assert source_topology, source.debug_logs()
-                _seed_cluster_docs_when_writable(source, session, table, documents)
-                if graph_handoff:
-                    _create_graph_index(
-                        session, source.data_api_urls[0], table, with_field=True
-                    )
-                    write_graph(source, original_edge)
+                _seed_cluster_docs_when_writable(
+                    source, session, table, indexes.seed() if indexes else documents
+                )
+                if indexes:
+                    indexes.backfill(source, source_topology[1])
             if lose_source_volume:
                 _assert_group_local_rows(source, source_topology, documents)
                 if source_backend == "quepaxa":
@@ -12191,10 +12298,14 @@ def _cross_backend_table_recovery(
                 lost.kill()
                 lost.wait(timeout=10)
                 directories = []
+                lost_markers = [row["body"].encode() for row in documents.values()]
+                if indexes:
+                    lost_markers.extend(indexes.markers)
+                    indexes.audit(source, source_topology[1], source.data_node_ids[2:])
                 lost_stores = _assert_table_protection(
                     source,
                     source_topology[1],
-                    [row["body"].encode() for row in documents.values()],
+                    lost_markers,
                     selected_nodes=source.data_node_ids[2:],
                     inventory=directories,
                 )
@@ -12205,13 +12316,14 @@ def _cross_backend_table_recovery(
                 # never have reached the lost volume.
                 newer = {
                     key: {"body": "afterloss" + secrets.token_hex(24)}
-                    for key in ("0:first", "8:added", "z:added")
+                    for key in (keys[0], "8:added", "z:added")
                 }
+                updates = indexes.after_disk_loss(newer) if indexes else newer
                 _batch_cluster_docs_when_writable(
                     source,
                     session,
                     table,
-                    inserts=newer,
+                    inserts=updates,
                     offline_data=(2,),
                     timeout_s=60,
                 )
@@ -12288,9 +12400,13 @@ def _cross_backend_table_recovery(
                             proc.kill()
                     for proc in source.data_procs:
                         proc.wait(timeout=10)
-                    if graph_handoff:
-                        markers.extend(graph_markers)
-                        audit_graph(source, source_topology[1])
+                    if indexes:
+                        markers.extend(indexes.markers)
+                        indexes.audit(
+                            source,
+                            source_topology[1],
+                            surviving_nodes or source.data_node_ids,
+                        )
                     source_stores = _assert_table_protection(
                         source,
                         source_topology[1],
@@ -12451,9 +12567,9 @@ def _cross_backend_table_recovery(
                 target, session, table, inserts={"new": later_document}
             )
 
-            if graph_handoff:
-                check_graph(target, original_edge)
-                write_graph(target, redirected)
+            if indexes:
+                indexes.check(target, topology[1], indexes.original)
+                indexes.write(target, topology[1], indexes.redirected)
             post_restore_index = None
             if evolve_index:
                 post_restore_index = "after_restore"
@@ -12520,9 +12636,9 @@ def _cross_backend_table_recovery(
                 )
             ]
             markers = values + [base64.b64encode(value) for value in values]
-            if graph_handoff:
-                markers.extend(graph_markers)
-                audit_graph(target, topology[1])
+            if indexes:
+                markers.extend(indexes.markers)
+                indexes.audit(target, topology[1], target.data_node_ids)
             if target_backend == "quepaxa":
                 # Verify consensus WAL and apply keys as well as the table
                 # stores before trusting the recovered cluster.
@@ -12623,8 +12739,8 @@ def _cross_backend_table_recovery(
                 == topology
             ), target.debug_logs()
 
-            if graph_handoff:
-                check_graph(target, redirected)
+            if indexes:
+                indexes.check(target, topology[1], indexes.redirected)
             if plaintext_migration or encrypted_handoff:
                 _assert_group_local_rows(
                     target,

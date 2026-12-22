@@ -12403,6 +12403,18 @@ Relational secondary keys, uniqueness records and included column values share t
 encrypted primary store. A full-text search over the same relational table
 uses its own protected index. [Segment storage](pkg/antfly-embedded/src/storage/protected_text_segment.zig) · [Physical SDK regression](../py/packages/embedded/tests/test_file_encryption.py)
 
+The [full-text recovery drills](e2e/antfly/test_backup_restore.py)
+authenticate each stopped primary's segment files with
+`storage verify-directory-index-artifact`. The verifier checks the
+segment ID under the directory owner and logical index name. The
+[physical audit](../scripts/recovery/encrypted_indexes.py) also checks
+the envelope hash, file size and digest against the stopped files,
+including retained repair generations. Stripped macOS Debug CLI
+`cd841afaa4e9` passed Raft cold-majority split and merge, five-voter
+QuePaxa split and merge, and QuePaxa document data-key rotation. The
+rotation drill verified source and restored segments with their respective
+keyrings.
+
 Sparse indexes derive a key bound to the parent table key, the sparse index
 format and the logical index name. Their WAL, sorted runs, live manifests and
 checkpoints protect posting lists, document mappings, scores and compaction
@@ -12423,6 +12435,33 @@ write reverses the expected ranking. With the processes stopped, the
 [physical checks](../scripts/recovery/encrypted_indexes.py) authenticate dense
 posting controls, segments and committed WAL extents, plus sparse runs
 and WALs. Routed searches alone cannot prove local index readiness.
+
+Stripped macOS Debug CLI `cd841afaa4e9` passed ten local recovery
+cases on encrypted APFS. Six exercised resident, backfilled and
+immediately written external vector indexes on Raft and QuePaxa. Two
+moved a rewrapped portable archive between the backends, once in each
+direction. Two removed a voter disk from the source cluster before
+exporting the surviving quorum to a fresh Raft cluster.
+
+The four archive cases use three shards with external dense and sparse
+vectors alongside explicit and field-derived graph edges. A stopped
+replica audit checks both graph directions, dense postings and sparse
+storage under each primary's owner. The sparse and graph checks match
+WAL lane and segment number or immutable run kind and ID to each
+verification receipt. The recipient swaps two dense vectors across
+shards, replaces a sparse term and redirects both edge types. Each API
+must return the new top hits and no stale sparse posting or reverse edge
+after the archive is removed and the recipient cold restarts.
+
+In the disk-loss cases the drill checks the departing voter's indexes
+before detaching its separate volume. The surviving quorum then writes
+a new edge, dense vector and sparse term. Recovery checks those results
+before and after further writes and restart. This distinguishes recovery
+of the later quorum export from recovery of the earlier activation copy.
+These fixtures exercise externally supplied embeddings only. Four
+additional relational cases passed with the same CLI. They checked
+indexed row reads after both handoff directions and both source disk
+loss scenarios, including the post-restore write and cold restart.
 
 On Raft, a follower may advance replica-local repairs while its term,
 leader, voter set and visible storage root remain stable. Joint consensus
