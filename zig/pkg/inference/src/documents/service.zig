@@ -62,6 +62,82 @@ pub const ReadRequest = struct {
     max_tokens: ?i64 = null,
     cache_dtype: ?[]const u8 = null,
 };
+/// A read request body. `root` is the caller's parse of `bytes`, when it has
+/// one: the service then builds its typed request from that tree instead of
+/// scanning the body again. `bytes` stays the durable identity of the request.
+pub const ReadBody = struct {
+    bytes: []const u8,
+    root: ?V = null,
+};
+
+pub const ReadOutput = struct {
+    json: []u8,
+    /// The request's `retain_artifact`, so a caller that retains the result
+    /// does not parse the body again to find out.
+    retain_artifact: bool,
+};
+
+/// Type a request from a tree that was parsed from the body without duplicate
+/// keys. Field rules and errors match the typed parse of the same bytes.
+/// Source strings (the recording, image and document URLs) can be megabytes
+/// of inline data, so they are borrowed from the tree instead of copied; the
+/// tree must outlive the request.
+pub fn readRequestFromValue(a: A, root: V) !ReadRequest {
+    const Borrowed = struct { slot: *V, text: []const u8 };
+    var borrowed = std.ArrayList(Borrowed).empty;
+    defer {
+        for (borrowed.items) |entry| entry.slot.* = .{ .string = entry.text };
+        borrowed.deinit(a);
+    }
+    var audio: ?[]const u8 = null;
+    var document_count: usize = 0;
+    var image_count: usize = 0;
+    if (root == .object) {
+        if (root.object.getPtr("audio")) |slot| if (slot.* == .string) {
+            try borrowed.append(a, .{ .slot = slot, .text = slot.string });
+            audio = slot.string;
+            slot.* = .{ .string = "" };
+        };
+        inline for (.{ "documents", "images" }, .{ &document_count, &image_count }) |name, count| {
+            if (root.object.get(name)) |list| if (list == .array) {
+                count.* = list.array.items.len;
+                for (list.array.items) |*item| {
+                    if (item.* != .object) continue;
+                    const slot = item.object.getPtr("url") orelse continue;
+                    if (slot.* != .string) continue;
+                    try borrowed.append(a, .{ .slot = slot, .text = slot.string });
+                    slot.* = .{ .string = "" };
+                }
+            };
+        }
+    }
+    var request = std.json.parseFromValueLeaky(ReadRequest, a, root, .{}) catch |err| switch (err) {
+        // A fixed-size array of the wrong length is a token error in the
+        // typed parse of the bytes.
+        error.LengthMismatch => return error.UnexpectedToken,
+        else => return err,
+    };
+    if (audio) |text| request.audio = text;
+    // A successful parse kept every array element, in order, so the borrowed
+    // URLs line up with the typed items.
+    var next: usize = if (audio != null) 1 else 0;
+    if (request.documents) |documents| {
+        std.debug.assert(documents.len == document_count);
+        for (@constCast(documents)) |*document| {
+            document.url = borrowed.items[next].text;
+            next += 1;
+        }
+    }
+    if (request.images) |images| {
+        std.debug.assert(images.len == image_count);
+        for (@constCast(images)) |*entry| {
+            entry.url = borrowed.items[next].text;
+            next += 1;
+        }
+    }
+    return request;
+}
+
 pub fn wantsDocuments(root: V) bool {
     return cf.field(root, "documents") != null;
 }
@@ -269,17 +345,24 @@ pub fn Service(comptime Node: type) type {
         }
 
         pub fn readAttachedJson(node: *Node, backing: A, bytes: []const u8, supplied: Control, attached: ?Attachments) ![]u8 {
+            return (try readBody(node, backing, .{ .bytes = bytes }, supplied, attached)).json;
+        }
+
+        /// Read a request whose body the caller may already have parsed.
+        pub fn readBody(node: *Node, backing: A, body: ReadBody, supplied: Control, attached: ?Attachments) !ReadOutput {
+            var retain_artifact = false;
             if (supplied.document_store.configured() and supplied.document_session == null) {
-                const runtime = try durable.Runtime.create(backing, ioFor(node, supplied) orelse return error.DocumentStorageNotConfigured, bytes, supplied);
+                const runtime = try durable.Runtime.create(backing, ioFor(node, supplied) orelse return error.DocumentStorageNotConfigured, body.bytes, supplied);
                 defer runtime.deinit();
                 var control = supplied;
                 control.document_session = &runtime.session;
-                const result = try readJsonWithRun(node, backing, bytes, control, null, null, attached, .read);
+                const result = try readJsonWithRun(node, backing, body, control, null, null, attached, .read, &retain_artifact);
                 errdefer backing.free(result);
                 try runtime.finish(result);
-                return result;
+                return .{ .json = result, .retain_artifact = retain_artifact };
             }
-            return readJsonWithRun(node, backing, bytes, supplied, null, null, attached, .read);
+            const result = try readJsonWithRun(node, backing, body, supplied, null, null, attached, .read, &retain_artifact);
+            return .{ .json = result, .retain_artifact = retain_artifact };
         }
 
         pub fn readEncodedJson(node: *Node, backing: A, model: []const u8, request: readers.EncodedRequest, control: Control) ![]u8 {
@@ -294,7 +377,15 @@ pub fn Service(comptime Node: type) type {
                 .media_type = encoded.mime_type,
             };
             const bytes = try std.json.Stringify.valueAlloc(a, ReadRequest{ .model = model, .documents = inputs, .prompt = request.prompt, .max_tokens = request.max_tokens }, .{ .emit_null_optional_fields = false });
-            return readJsonWithRun(node, backing, bytes, control, null, null, .{ .images = request }, .read);
+            return readJsonWithRun(node, backing, .{ .bytes = bytes }, control, null, null, .{ .images = request }, .read, null);
+        }
+
+        /// The request-scoped validation of `url`, when this node can consume
+        /// it. The result describes exactly the URI text it was built from.
+        fn inlineAudio(audio_input: ?sources.AudioInput, url: []const u8) ?@import("antfly_scraping").data_uri.Validated {
+            if (!@hasDecl(Node, "documentDownloadValidated")) return null;
+            const validated = (audio_input orelse return null).inline_data orelse return null;
+            return if (validated.uri.ptr == url.ptr and validated.uri.len == url.len) validated else null;
         }
 
         fn validateAudioGraph(node: *Node, a: A, definition: c.Definition, graph: *Graph, requested: c.AudioReadOptions, prompt: ?[]const u8, max_tokens: ?i64, control: Control, depth: usize) !void {
@@ -323,24 +414,32 @@ pub fn Service(comptime Node: type) type {
             }
         }
 
-        fn readJsonWithRun(node: *Node, backing: A, bytes: []const u8, supplied: Control, shared: ?*c.Run, snapshot: ?*Graph, attached: ?Attachments, definition_operation: c.Operation) ![]u8 {
+        fn readJsonWithRun(node: *Node, backing: A, body: ReadBody, supplied: Control, shared: ?*c.Run, snapshot: ?*Graph, attached: ?Attachments, definition_operation: c.Operation, retain_artifact: ?*bool) ![]u8 {
             try supplied.check();
             var arena = std.heap.ArenaAllocator.init(backing);
             defer arena.deinit();
             const a = arena.allocator();
-            const request = try std.json.parseFromSliceLeaky(ReadRequest, a, bytes, .{ .duplicate_field_behavior = .@"error" });
+            // The body is scanned once per request: by the caller when it
+            // supplies its tree, otherwise here.
+            const request = if (body.root) |root|
+                try readRequestFromValue(a, root)
+            else
+                try std.json.parseFromSliceLeaky(ReadRequest, a, body.bytes, .{ .duplicate_field_behavior = .@"error" });
+            if (retain_artifact) |out| out.* = request.retain_artifact;
             if (request.metadata_only and (request.documents == null or definition_operation != .read)) return error.InvalidDocumentSource;
             const forms = @as(usize, @intFromBool(request.images != null)) + @intFromBool(request.documents != null) + @intFromBool(request.audio != null);
             if (forms != 1 or std.mem.trim(u8, request.model, " \t\r\n").len == 0) return error.InvalidDocumentSource;
-            const audio_input = if (request.audio) |value| blk: {
+            const audio_input: ?sources.AudioInput = if (request.audio) |value| blk: {
                 if (attached) |payload| if (payload == .audio) {
                     if (!std.mem.eql(u8, value, "attachment:0") or !sources.isAudioMediaType(payload.audio.mime_type)) return error.InvalidDocumentSource;
-                    break :blk sources.Input{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" };
+                    break :blk .{ .input = .{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" } };
                 };
                 // On resume the source stage supplies the persisted payload.
                 // A missing stage still fails through the download policy.
-                if (supplied.document_session != null and std.mem.eql(u8, value, "attachment:0")) break :blk sources.Input{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" };
-                break :blk try sources.audioInput(a, value);
+                if (supplied.document_session != null and std.mem.eql(u8, value, "attachment:0")) break :blk .{ .input = .{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" } };
+                // An inline recording is validated here, once, before any
+                // model work; the download below reuses that result.
+                break :blk try sources.audioInputValidated(a, value);
             } else null;
             if (attached) |payload| switch (payload) {
                 .audio => if (request.audio == null) return error.InvalidDocumentSource,
@@ -409,7 +508,7 @@ pub fn Service(comptime Node: type) type {
                 try inputs.appendSlice(a, documents);
             } else if (request.audio) |audio| {
                 if (audio.len == 0) return error.InvalidDocumentSource;
-                try inputs.append(a, audio_input.?);
+                try inputs.append(a, audio_input.?.input);
             } else for (request.images.?, 0..) |img, i| {
                 // MIME is verified from the actual bytes after download.
                 try inputs.append(a, .{ .id = try std.fmt.allocPrint(a, "image-{d}", .{i}), .url = img.url, .media_type = "" });
@@ -443,7 +542,10 @@ pub fn Service(comptime Node: type) type {
                 source_limits.max_source_bytes = run.limits.max_source_bytes -| run.source_bytes;
                 const source_bytes = if (pinned_sources) |refs|
                     try run.durable.?.store.read(source_alloc, refs[source_index], source_limits.max_source_bytes)
-                else if (attached) |attachments| attachments.bytes(source_index) else (try node.documentDownload(source_alloc, input.url, source_limits.max_source_bytes, control)).data;
+                else if (attached) |attachments| attachments.bytes(source_index) else if (inlineAudio(audio_input, input.url)) |validated|
+                    (try node.documentDownloadValidated(source_alloc, validated, source_limits.max_source_bytes, control)).data
+                else
+                    (try node.documentDownload(source_alloc, input.url, source_limits.max_source_bytes, control)).data;
                 if (source_bytes.len > source_limits.max_source_bytes) return error.DocumentSourceLimitExceeded;
                 run.source_bytes += source_bytes.len;
                 if (attached) |payload| if (payload == .audio) {
@@ -1773,7 +1875,7 @@ pub fn Service(comptime Node: type) type {
                     var read_control = extraction_control;
                     const read_deadline = reader.deadline_ns;
                     read_control.deadline_ns = if (read_control.deadline_ns) |d| @min(d, read_deadline) else read_deadline;
-                    const read_bytes = try readJsonWithRun(node, backing, try std.json.Stringify.valueAlloc(a, request, .{}), read_control, &run, &graph, null, reader.key.operation);
+                    const read_bytes = try readJsonWithRun(node, backing, .{ .bytes = try std.json.Stringify.valueAlloc(a, request, .{}) }, read_control, &run, &graph, null, reader.key.operation, null);
                     defer backing.free(read_bytes);
                     const read_result = try std.json.parseFromSliceLeaky(V, a, read_bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
                     try inputs.appendSlice(try inputsFromRead(a, backing, read_result, run.limits, run.control));
@@ -3844,6 +3946,8 @@ const AudioPlanTestNode = struct {
     reads: usize = 0,
     extracts: usize = 0,
     downloads: usize = 0,
+    validated_downloads: usize = 0,
+    validated_decoded_size: usize = 0,
     repair: bool = false,
     incomplete: bool = false,
     unresolved: bool = false,
@@ -3889,6 +3993,13 @@ const AudioPlanTestNode = struct {
     }
     fn documentDownload(self: *@This(), a: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
         self.downloads += 1;
+        return .{ .data = try @import("../pipelines/audio.zig").wav.encodeMono(a, &.{ 0, 0 }, .{ .audio_format = 1, .sample_rate = 16000, .bits_per_sample = 16 }) };
+    }
+    /// Inline recordings arrive already validated; record what was carried.
+    pub fn documentDownloadValidated(self: *@This(), a: A, validated: @import("antfly_scraping").data_uri.Validated, _: usize, _: Control) !struct { data: []const u8 } {
+        self.downloads += 1;
+        self.validated_downloads += 1;
+        self.validated_decoded_size = validated.decoded_size;
         return .{ .data = try @import("../pipelines/audio.zig").wav.encodeMono(a, &.{ 0, 0 }, .{ .audio_format = 1, .sample_rate = 16000, .bits_per_sample = 16 }) };
     }
     pub fn documentReadAudio(self: *@This(), a: A, model: []const u8, bytes: []const u8, _: ?[]const u8, _: ?i64, options: c.AudioReadOptions, control: Control, _: *c.Run) !struct { text: []const u8, prompt_tokens: ?usize, completion_tokens: ?usize, truncated: bool, silent_audio: bool, unresolved: bool, audio_json: ?[]const u8 = null } {
@@ -4207,4 +4318,129 @@ test "document audio run identity includes deployment decoder ceilings" {
 test "document audio unresolved prefix remains unresolved after durable replay" {
     var node = AudioPlanTestNode{ .unresolved = true };
     try testDurableReading(AudioPlanTestNode, &node, true);
+}
+
+test "document read types a caller-parsed body like the typed parse of its bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bodies = [_][]const u8{
+        "{\"model\":\"m\",\"audio\":\"data:audio/wav;base64,AAAA\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"audio_options\":{\"language\":\"en\",\"timestamps\":true,\"diarization\":{\"max_speakers\":2}},\"retain_artifact\":true}",
+        "{\"model\":\"m\",\"audio\":\"line\\nbreak \\u00e9\",\"prompt\":\"p\\t\",\"max_tokens\":12,\"cache_dtype\":\"f16\"}",
+        "{\"model\":\"m\",\"max_tokens\":1.0e1,\"images\":[{\"url\":\"data:image/png;base64,AQID\"},{\"url\":\"https://example.com/a.png\"}]}",
+        "{\"metadata_only\":true,\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"data:application/pdf;base64,AQID\",\"media_type\":\"application/pdf\",\"pages\":[1,3],\"include_notes\":true,\"quadrilateral\":[[0,0],[1,0.5],[1,1],[0,1e0]]},{\"id\":\"b\",\"url\":\"u\",\"media_type\":\"\"}]}",
+        "{\"model\":\"m\",\"audio\":null,\"documents\":null,\"images\":null,\"prompt\":null,\"max_tokens\":null}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"images\":[{\"url\":\"x\"}],\"documents\":[{\"id\":\"a\",\"url\":\"y\",\"media_type\":\"\"}]}",
+        // Rejected bodies fail with the same error either way.
+        "{\"audio\":\"AAAA\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"bogus\":1}",
+        "{\"bogus\":{\"nested\":[1,2]},\"model\":5}",
+        "{\"model\":5,\"audio\":\"AAAA\"}",
+        "{\"model\":\"m\",\"audio\":5}",
+        "{\"model\":\"m\",\"audio\":[\"AAAA\"]}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"retain_artifact\":\"yes\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"max_tokens\":1.5}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"max_tokens\":99999999999999999999}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"max_tokens\":\"7\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":1}}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"audio_options\":{\"speed\":2}}",
+        "{\"model\":\"m\",\"images\":[{\"url\":5}]}",
+        "{\"model\":\"m\",\"images\":[{}]}",
+        "{\"model\":\"m\",\"images\":[\"x\"]}",
+        "{\"model\":\"m\",\"images\":{\"url\":\"x\"}}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\"}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"pages\":[-1]}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"quadrilateral\":[[0,0],[1,0],[1,1]]}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"quadrilateral\":[[0,0],[1,0],[1,1],[0,1],[0,0]]}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"quadrilateral\":[[0,0],[1,0],[1,1],[0]]}]}",
+        "[]",
+        "\"text\"",
+    };
+    var accepted: usize = 0;
+    for (bodies) |body| {
+        const tree = try std.json.parseFromSliceLeaky(V, a, body, .{ .parse_numbers = false });
+        const before = try std.json.Stringify.valueAlloc(a, tree, .{});
+        const from_bytes = std.json.parseFromSliceLeaky(ReadRequest, a, body, .{ .duplicate_field_behavior = .@"error" });
+        const from_tree = readRequestFromValue(a, tree);
+        // The tree is whole again whether or not the request was accepted.
+        try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, tree, .{}));
+        const expected = from_bytes catch |err| {
+            try std.testing.expectError(err, from_tree);
+            continue;
+        };
+        const actual = try from_tree;
+        accepted += 1;
+        try std.testing.expectEqualStrings(
+            try std.json.Stringify.valueAlloc(a, expected, .{}),
+            try std.json.Stringify.valueAlloc(a, actual, .{}),
+        );
+        // Source strings are borrowed from the tree, never copied.
+        if (actual.audio) |audio| try std.testing.expectEqual(tree.object.get("audio").?.string.ptr, audio.ptr);
+        if (actual.images) |images| for (images, tree.object.get("images").?.array.items) |entry, item|
+            try std.testing.expectEqual(item.object.get("url").?.string.ptr, entry.url.ptr);
+        if (actual.documents) |documents| for (documents, tree.object.get("documents").?.array.items) |document, item|
+            try std.testing.expectEqual(item.object.get("url").?.string.ptr, document.url.ptr);
+    }
+    try std.testing.expectEqual(@as(usize, 7), accepted);
+}
+
+test "document audio validates an inline recording once and reads a caller-parsed body identically" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const S = Service(AudioPlanTestNode);
+    const body = "{\"model\":\"parent\",\"audio\":\"data:audio/wav;base64,Zml4dHVyZQ==\",\"audio_options\":{\"timestamps\":false}}";
+
+    var from_bytes = AudioPlanTestNode{};
+    const expected = try S.readBody(&from_bytes, a, .{ .bytes = body }, .{}, null);
+    try std.testing.expect(!expected.retain_artifact);
+    // The validation made when the request was typed reaches the download:
+    // the plain download, which validates the URI text again, is not used.
+    try std.testing.expectEqual(@as(usize, 1), from_bytes.downloads);
+    try std.testing.expectEqual(@as(usize, 1), from_bytes.validated_downloads);
+    try std.testing.expectEqual(@as(usize, 7), from_bytes.validated_decoded_size);
+    try std.testing.expectEqualStrings(expected.json, try S.readJson(&from_bytes, a, body, .{}));
+
+    var from_tree = AudioPlanTestNode{};
+    const tree = try std.json.parseFromSliceLeaky(V, a, body, .{ .parse_numbers = false });
+    const actual = try S.readBody(&from_tree, a, .{ .bytes = body, .root = tree }, .{}, null);
+    try std.testing.expectEqualStrings(expected.json, actual.json);
+    try std.testing.expectEqual(@as(usize, 1), from_tree.validated_downloads);
+    try std.testing.expectEqual(from_bytes.reads, from_tree.reads);
+
+    // A bare base64 recording is wrapped and carried the same way.
+    var bare = AudioPlanTestNode{};
+    _ = try S.readJson(&bare, a, "{\"model\":\"parent\",\"audio\":\"Zml4dHVyZQ==\"}", .{});
+    try std.testing.expectEqual(@as(usize, 1), bare.validated_downloads);
+    try std.testing.expectEqual(@as(usize, 7), bare.validated_decoded_size);
+
+    // `retain_artifact` is reported from the one typed parse.
+    var retaining = AudioPlanTestNode{};
+    const retain_body = "{\"model\":\"parent\",\"audio\":\"data:audio/wav;base64,Zml4dHVyZQ==\",\"retain_artifact\":true}";
+    try std.testing.expect((try S.readBody(&retaining, a, .{ .bytes = retain_body }, .{}, null)).retain_artifact);
+    try std.testing.expect((try S.readBody(&retaining, a, .{ .bytes = retain_body, .root = try std.json.parseFromSliceLeaky(V, a, retain_body, .{ .parse_numbers = false }) }, .{}, null)).retain_artifact);
+
+    // Rejections happen when the request is typed: nothing is downloaded and
+    // no model is called. A malformed payload wins over an unsupported type.
+    const Case = struct { audio: []const u8, err: anyerror };
+    for ([_]Case{
+        .{ .audio = "data:audio/wav;base64,Zml4*HVyZQ==", .err = error.InvalidBase64 },
+        .{ .audio = "Zml4*HVyZQ==", .err = error.InvalidBase64 },
+        // Canonical alphabet and padding with non-zero trailing bits.
+        .{ .audio = "data:audio/wav;base64,Zml4dHVyZR==", .err = error.InvalidBase64 },
+        .{ .audio = "data:audio/wav;base64,Zml4dHVyZQ=", .err = error.InvalidBase64 },
+        .{ .audio = "data:audio/wav,%4", .err = error.InvalidDataUri },
+        .{ .audio = "data:image/png;base64,Zml4dHVyZQ==", .err = error.UnsupportedInferenceMimeType },
+        .{ .audio = "data:image/png;base64,Zml4*HVyZQ==", .err = error.InvalidBase64 },
+    }) |case| {
+        inline for (.{ false, true }) |parsed| {
+            var node = AudioPlanTestNode{};
+            const request = try std.json.Stringify.valueAlloc(a, .{ .model = "parent", .audio = case.audio }, .{});
+            const root: ?V = if (parsed) try std.json.parseFromSliceLeaky(V, a, request, .{ .parse_numbers = false }) else null;
+            try std.testing.expectError(case.err, S.readBody(&node, a, .{ .bytes = request, .root = root }, .{}, null));
+            try std.testing.expectEqual(@as(usize, 0), node.downloads);
+            try std.testing.expectEqual(@as(usize, 0), node.reads);
+        }
+    }
 }

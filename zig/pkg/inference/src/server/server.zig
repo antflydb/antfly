@@ -2251,7 +2251,7 @@ fn inferenceDownloadContext(context: *const InferenceDownloadRequestContext) !sc
 fn downloadContentForInferenceRequest(
     alloc: std.mem.Allocator,
     request_context: ?InferenceDownloadRequestContext,
-    url: []const u8,
+    source: RequestMediaSource,
     security: *const scraping.ContentSecurityConfig,
     s3_credentials: ?*const scraping.S3CredentialsConfig,
 ) !scraping.DownloadedContent {
@@ -2259,10 +2259,13 @@ fn downloadContentForInferenceRequest(
         try inferenceDownloadContext(context)
     else
         null;
-    const downloaded = (if (download_context) |context|
-        scraping.downloadContentAllocWithContext(alloc, context, url, security, s3_credentials)
-    else
-        scraping.downloadContentAlloc(alloc, url, security, s3_credentials)) catch |err| {
+    const downloaded = (switch (source) {
+        .validated => |validated| scraping.downloadValidatedDataUriAlloc(alloc, download_context, validated, security),
+        .url => |url| if (download_context) |context|
+            scraping.downloadContentAllocWithContext(alloc, context, url, security, s3_credentials)
+        else
+            scraping.downloadContentAlloc(alloc, url, security, s3_credentials),
+    }) catch |err| {
         if (request_context) |context| context.control.check() catch |control_err| return control_err;
         return err;
     };
@@ -4855,6 +4858,8 @@ pub const Node = struct {
     native_checkpoint_active: std.atomic.Value(bool) = .init(false),
     config: NodeConfig,
     document_artifacts: @import("../documents/artifacts.zig").Store = .{},
+    /// Listing metadata of managed models, per publication generation.
+    listing_manifests: @import("../models/listing_manifest_cache.zig").Cache = .{},
     provider_credentials: ?*ProviderCredentials = null,
     provider_credentials_mutex: std.atomic.Mutex = .unlocked,
     fixed_chunk_runtime: lib_chunker.fixed_text.Runtime = .{},
@@ -5185,6 +5190,7 @@ pub const Node = struct {
 
     pub fn deinit(self: *Node) void {
         self.document_artifacts.deinit(self.allocator);
+        self.listing_manifests.deinit(self.allocator);
         if (self.provider_credentials) |credentials| {
             credentials.manager.deinit();
             if (credentials.owned_io) |*owned| owned.deinit();
@@ -5553,6 +5559,29 @@ pub const Node = struct {
         const publication = try self.model_manager.publicationForRequest(path, control);
         const io = control.io orelse self.model_manager.session_manager.io orelse std.Options.debug_io;
         return manifest_mod.loadBoundFromDir(allocator, io, path, publication, listing);
+    }
+
+    /// The listing manifest bound to the request's publication. A managed
+    /// generation's parse is reused across the several binding checks of one
+    /// request and across warm requests; the publication is still resolved
+    /// and compared on every call.
+    fn loadBoundListingManifest(self: *Node, allocator: std.mem.Allocator, path: []const u8, control: InferenceExecutionControl) !manifest_mod.ModelManifest {
+        const publication = try self.model_manager.publicationForRequest(path, control);
+        const io = control.io orelse self.model_manager.session_manager.io orelse std.Options.debug_io;
+        if (listingManifestCacheDisabled()) return manifest_mod.loadBoundFromDir(allocator, io, path, publication, true);
+        return self.listing_manifests.loadBound(self.allocator, allocator, io, path, publication);
+    }
+
+    /// Bisecting switch: read listing metadata from the directory every time.
+    fn listingManifestCacheDisabled() bool {
+        return platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_LISTING_MANIFEST_CACHE");
+    }
+
+    /// `manifest_mod.loadListingFromDir` for a request path that has only the
+    /// model directory, with the same reuse for a managed generation.
+    fn loadListingManifest(self: *Node, allocator: std.mem.Allocator, path: []const u8) !manifest_mod.ModelManifest {
+        if (listingManifestCacheDisabled()) return manifest_mod.loadListingFromDir(allocator, path);
+        return self.listing_manifests.load(self.allocator, allocator, self.model_manager.session_manager.io orelse std.Options.debug_io, path);
     }
 
     fn readAdmissionManifest(self: *Node, allocator: std.mem.Allocator, selected: ResolvedModel, supplied: InferenceExecutionControl) !manifest_mod.ModelManifest {
@@ -12084,7 +12113,7 @@ pub const Node = struct {
             const definition = try self.documentDefinition(allocator, model_name, .read);
             defer if (definition) |bytes| allocator.free(bytes);
             if (definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
-                const result = try self.documentOperationJson(allocator, model_name, execution_control, .read, .{ .images = request });
+                const result = try self.documentOperationJson(allocator, model_name, null, execution_control, .read, .{ .images = request });
                 defer allocator.free(result);
                 if (request.max_response_bytes) |limit| if (result.len > limit) return error.ResponseTooLarge;
                 const batch = try readers_api.documentBatchResult(allocator, result);
@@ -24648,11 +24677,17 @@ pub const Node = struct {
     }
 
     pub fn readDocumentsJsonWithControl(self: *Node, a: std.mem.Allocator, json: []const u8, control: InferenceExecutionControl) ![]u8 {
-        return self.documentOperationJson(a, json, control, .read, null);
+        return self.documentOperationJson(a, json, null, control, .read, null);
+    }
+
+    /// `readDocumentsJsonWithControl` for a caller that already parsed `json`
+    /// into `root` (rejecting duplicate keys); the body is not scanned again.
+    fn readParsedDocumentsWithControl(self: *Node, a: std.mem.Allocator, json: []const u8, root: std.json.Value, control: InferenceExecutionControl) ![]u8 {
+        return self.documentOperationJson(a, json, root, control, .read, null);
     }
 
     pub fn extractDocumentsJsonWithControl(self: *Node, a: std.mem.Allocator, json: []const u8, control: InferenceExecutionControl) ![]u8 {
-        return self.documentOperationJson(a, json, control, .extract, null);
+        return self.documentOperationJson(a, json, null, control, .extract, null);
     }
 
     fn admitDocumentHost(self: *Node, bytes: usize) !runtime.tier.memory.AdmissionLease {
@@ -24670,7 +24705,7 @@ pub const Node = struct {
         }
     }
 
-    fn documentOperationJson(self: *Node, output: std.mem.Allocator, json: []const u8, supplied: InferenceExecutionControl, operation: enum { read, extract }, encoded: ?document_service.Attachments) ![]u8 {
+    fn documentOperationJson(self: *Node, output: std.mem.Allocator, json: []const u8, parsed_root: ?std.json.Value, supplied: InferenceExecutionControl, operation: enum { read, extract }, encoded: ?document_service.Attachments) ![]u8 {
         const Admission = struct {
             fn acquire(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
                 const node: *Node = @ptrCast(@alignCast(raw));
@@ -24684,11 +24719,16 @@ pub const Node = struct {
         var control = self.bindExecutionControl(null, supplied);
         var request_slot = try ReadRequestSlot.acquire(self, &control);
         defer request_slot.deinit();
+        // The typed request the service parsed reports `retain_artifact`,
+        // so retention does not parse the body a second time.
+        var retain_artifact = false;
         const result = (switch (operation) {
-            .read => if (encoded) |request| switch (request) {
-                .images => |images| document_service.Service(Node).readEncodedJson(self, a, json, images, control),
-                .audio, .framed_images => document_service.Service(Node).readAttachedJson(self, a, json, control, request),
-            } else document_service.Service(Node).readJson(self, a, json, control),
+            .read => if (encoded != null and encoded.? == .images)
+                document_service.Service(Node).readEncodedJson(self, a, json, encoded.?.images, control)
+            else if (document_service.Service(Node).readBody(self, a, .{ .bytes = json, .root = parsed_root }, control, encoded)) |read| read_result: {
+                retain_artifact = read.retain_artifact;
+                break :read_result read.json;
+            } else |err| err,
             .extract => document_service.Service(Node).extractJson(self, a, json, control),
         }) catch |err| {
             if (err == error.OutOfMemory) {
@@ -24699,9 +24739,7 @@ pub const Node = struct {
         };
         defer a.free(result);
         if (operation == .read and (encoded == null or encoded.? != .images)) {
-            const request = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
-            const retain = cloudflare_provider.field(request, "retain_artifact");
-            if (retain != null and retain.? == .bool and retain.?.bool) {
+            if (retain_artifact) {
                 // Timer failure disables optional retention; reading still succeeds.
                 self.document_artifacts.startMaintenance(self.allocator, self.session_manager.io, platform.time.monotonicNs) catch return output.dupe(u8, result);
                 const Lease = struct {
@@ -24914,7 +24952,7 @@ pub const Node = struct {
         const selected = if (binding.operation == .read) try self.resolveReadRequestModelSelection(a, io, binding.model) else try self.resolveRequestModelSelection(a, io, binding.model, if (binding.operation == .decide) "deciders" else "extractors");
         const path = selected.path;
         errdefer a.free(path);
-        var manifest = try self.loadBoundManifest(a, path, true, self.bindModelSelection(selected, null));
+        var manifest = try self.loadBoundListingManifest(a, path, self.bindModelSelection(selected, null));
         defer manifest.deinit();
         switch (binding.operation) {
             .read => {
@@ -25116,6 +25154,17 @@ pub const Node = struct {
         const io = self.inferenceIo(a, null, &owned_io);
         var budget = RequestMediaBudget.init(@min(max_bytes, requestMediaMaxBytes(self)));
         return downloadRemoteContentWithBudgetForRequestWithContext(self, a, .{ .io = io, .control = control }, url, &budget);
+    }
+
+    /// `documentDownload` for an inline source the document service already
+    /// validated in this request. Budget, content security, cancellation and
+    /// deadline policy are the same; only the repeated validity scan is gone.
+    pub fn documentDownloadValidated(self: *Node, a: std.mem.Allocator, validated: data_uri_mod.Validated, max_bytes: usize, control: InferenceExecutionControl) !scraping.DownloadedContent {
+        var owned_io: ?std.Io.Threaded = null;
+        defer if (owned_io) |*owned| owned.deinit();
+        const io = self.inferenceIo(a, null, &owned_io);
+        var budget = RequestMediaBudget.init(@min(max_bytes, requestMediaMaxBytes(self)));
+        return downloadRemoteContentWithBudgetForRequestSource(self, a, .{ .io = io, .control = control }, .{ .validated = validated }, &budget);
     }
 
     /// Credentials outlive individual document runs. A stable allocation keeps
@@ -25468,7 +25517,7 @@ pub const Node = struct {
             const effective = hostedAudioOptions(cfg, options);
             return transcribing_api.validateReadOptions(cfg, .{ .language = effective.language, .timestamps = effective.timestamps, .diarization = readDiarizationOptions(effective.diarization) });
         }
-        var manifest = try manifest_mod.loadListingFromDir(a, path);
+        var manifest = try self.loadListingManifest(a, path);
         defer manifest.deinit();
         if (!try self.supportsDocumentAudio(&manifest)) return error.DocumentCapabilityMismatch;
         try @import("../documents/audio.zig").capabilities(manifest.model_type == .transcriber).validate(options);
@@ -25499,7 +25548,7 @@ pub const Node = struct {
         if (self.hostedAudioReader(model_path)) |cfg| return self.readHostedAudio(a, model_path, cfg, bytes, options, supplied_control, run);
         const control = self.bindExecutionControl(null, supplied_control);
         try control.check();
-        var manifest = try manifest_mod.loadListingFromDir(a, model_path);
+        var manifest = try self.loadListingManifest(a, model_path);
         defer manifest.deinit();
         const transcriber = manifest.model_type == .transcriber;
         const audio_admission = audioDecodeAdmission(self, bytes.len);
@@ -26104,7 +26153,7 @@ pub const Node = struct {
             if (metadata.value == .object) if (metadata.value.object.get("audio")) |audio| {
                 if (audio != .string or envelope.attachments.len != 1 or !std.mem.eql(u8, audio.string, "attachment:0")) return ctx.status(400).json(.{ .@"error" = "InvalidAudioAttachment" });
                 const attachment = envelope.attachments[0];
-                const result = self.documentOperationJson(ctx.allocator, envelope.metadata, httpInferenceExecutionControl(self, ctx), .read, .{ .audio = .{ .bytes = attachment.data, .mime_type = attachment.mime_type } }) catch |err| return documentFailureResponse(ctx, err);
+                const result = self.documentOperationJson(ctx.allocator, envelope.metadata, null, httpInferenceExecutionControl(self, ctx), .read, .{ .audio = .{ .bytes = attachment.data, .mime_type = attachment.mime_type } }) catch |err| return documentFailureResponse(ctx, err);
                 defer ctx.allocator.free(result);
                 _ = ctx.response.body(result);
                 try ctx.setHeader("content-type", "application/json");
@@ -26132,7 +26181,7 @@ pub const Node = struct {
                     if (forms != 1) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "read requires exactly one input form" });
                     if (object.get("audio")) |audio| {
                         if (audio != .string or audio.string.len == 0 or (object.get("model") == null) or object.get("model").? != .string or std.mem.trim(u8, object.get("model").?.string, " \t\r\n").len == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
-                        const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
+                        const result = self.readParsedDocumentsWithControl(ctx.allocator, raw, parsed_document.value, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
                         defer ctx.allocator.free(result);
                         try ctx.setHeader("content-type", "application/json");
                         _ = ctx.response.body(result);
@@ -26143,7 +26192,7 @@ pub const Node = struct {
                     var diagnostic = @import("../execution_control.zig").DocumentDiagnostic{};
                     var ctl = httpInferenceExecutionControl(self, ctx);
                     ctl.document_diagnostic = &diagnostic;
-                    const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, ctl) catch |err| {
+                    const result = self.readParsedDocumentsWithControl(ctx.allocator, raw, parsed_document.value, ctl) catch |err| {
                         if (err == error.InvalidDocumentSelection and diagnostic.page_count != null)
                             return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Selected page exceeds the source page count", .page_count = diagnostic.page_count });
                         if (err == error.DocumentOutputTooLarge and diagnostic.max_output_bytes != 0)
@@ -26229,7 +26278,7 @@ pub const Node = struct {
                 validateEncodedImageMime(attachment.mime_type, attachment.data) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
                 image.* = .{ .bytes = attachment.data, .mime_type = attachment.mime_type };
             }
-            const result = self.documentOperationJson(ctx.allocator, envelope.metadata, execution_control, .read, .{
+            const result = self.documentOperationJson(ctx.allocator, envelope.metadata, null, execution_control, .read, .{
                 .framed_images = .{ .images = encoded[0..attachment_indexes.len] },
             }) catch |err| return documentFailureResponse(ctx, err);
             defer ctx.allocator.free(result);
@@ -48498,6 +48547,31 @@ fn downloadRemoteContentWithBudgetForRequestOptionalContext(
     url: []const u8,
     budget: *RequestMediaBudget,
 ) !scraping.DownloadedContent {
+    return downloadRemoteContentWithBudgetForRequestSource(self, alloc, request_context, .{ .url = url }, budget);
+}
+
+/// A media source for one request: a URL still to be parsed and validated, or
+/// an inline data URI whose validation the caller already holds.
+const RequestMediaSource = union(enum) {
+    url: []const u8,
+    validated: data_uri_mod.Validated,
+
+    fn text(self: RequestMediaSource) []const u8 {
+        return switch (self) {
+            .url => |url| url,
+            .validated => |validated| validated.uri,
+        };
+    }
+};
+
+fn downloadRemoteContentWithBudgetForRequestSource(
+    self: *Node,
+    alloc: std.mem.Allocator,
+    request_context: ?InferenceDownloadRequestContext,
+    source: RequestMediaSource,
+    budget: *RequestMediaBudget,
+) !scraping.DownloadedContent {
+    const url = source.text();
     const remaining = budget.remaining();
     // data: URLs are already resident in the request body. Enforce the
     // encoded-source ceiling before allocating their decoded payload; remote
@@ -48522,7 +48596,7 @@ fn downloadRemoteContentWithBudgetForRequestOptionalContext(
     var downloaded = downloadContentForInferenceRequest(
         alloc,
         request_context,
-        url,
+        source,
         &bounded_security,
         s3_credentials,
     ) catch |err| return normalizeRemoteContentRequestError(err);
@@ -48964,7 +49038,7 @@ fn downloadReadBatchContentOptionalContext(
     // absent or empty override into an allow-all policy for this read path.
     var bounded_security = boundedReadContentSecurity(effectiveRequestContentSecurity(self), url, remaining_u64, inline_content_trust);
     const s3_credentials = if (self.config.s3_credentials) |*cfg| cfg else null;
-    return downloadContentForInferenceRequest(alloc, request_context, url, &bounded_security, s3_credentials);
+    return downloadContentForInferenceRequest(alloc, request_context, .{ .url = url }, &bounded_security, s3_credentials);
 }
 
 fn downloadReadBatchContentForRequest(

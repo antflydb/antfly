@@ -535,7 +535,7 @@ fn downloadContentOutcomeAllocImpl(
             try DownloadCeiling.init(context, security)
         else
             null;
-        var downloaded = try parseDataUriAlloc(alloc, uri, security);
+        var downloaded = try decodeValidatedDataUriAlloc(alloc, try data_uri.validate(uri), security);
         errdefer downloaded.deinit(alloc);
         if (maybe_ceiling) |ceiling| try ceiling.check();
         return .{ .ok = downloaded };
@@ -618,10 +618,30 @@ fn maxDownloadSize(security: ?*const ContentSecurityConfig) usize {
     return std.math.cast(usize, maxDownloadSizeBytes(security)) orelse std.math.maxInt(usize);
 }
 
-fn parseDataUriAlloc(alloc: Allocator, uri: []const u8, security: ?*const ContentSecurityConfig) !DownloadedContent {
-    const parsed = try data_uri.parseRequired(uri);
-    try validateDownloadSize(try parsed.decodedSize(), security);
-    var decoded = try data_uri.decodeAlloc(alloc, uri);
+/// Materialize a data URI the caller has already validated in this request.
+/// Applies the same cancellation, deadline and size policy as a data URI
+/// given to `downloadContentAllocWithContext`, without scanning the payload
+/// for validity a second time.
+pub fn downloadValidatedDataUriAlloc(
+    alloc: Allocator,
+    maybe_context: ?DownloadContext,
+    validated: data_uri.Validated,
+    security: ?*const ContentSecurityConfig,
+) !DownloadedContent {
+    if (maybe_context) |context| try context.check();
+    const maybe_ceiling: ?DownloadCeiling = if (maybe_context) |context|
+        try DownloadCeiling.init(context, security)
+    else
+        null;
+    var downloaded = try decodeValidatedDataUriAlloc(alloc, validated, security);
+    errdefer downloaded.deinit(alloc);
+    if (maybe_ceiling) |ceiling| try ceiling.check();
+    return downloaded;
+}
+
+fn decodeValidatedDataUriAlloc(alloc: Allocator, validated: data_uri.Validated, security: ?*const ContentSecurityConfig) !DownloadedContent {
+    try validateDownloadSize(validated.decoded_size, security);
+    var decoded = try validated.decodeAlloc(alloc);
     errdefer decoded.deinit(alloc);
     const result = DownloadedContent{ .content_type = decoded.media_type, .data = decoded.data };
     decoded = undefined;
@@ -3485,4 +3505,32 @@ test "warm local receipts bypass busy and saturated verification flights" {
     try std.testing.expectEqualStrings("6789", &bytes);
     try std.testing.expectEqual(@as(u64, 1), cache.hash_count.load(.monotonic));
     try std.testing.expectError(error.SourceVersionChanged, PinnedRange.createWithLocalCache(a, .{ .io = std.testing.io }, fixture.uri, "0000000000000000000000000000000000000000000000000000000000000000", .file_sha256, fixture.length, &security, null, &.{}, &cache));
+}
+
+test "validated data URI download applies the size and cancellation policy without revalidating" {
+    const alloc = std.testing.allocator;
+    const uri = "data:audio/wav;base64,AQIDBA==";
+    const validated = try data_uri.validate(uri);
+
+    var plain = try downloadContentAlloc(alloc, uri, null, null);
+    defer plain.deinit(alloc);
+    var carried = try downloadValidatedDataUriAlloc(alloc, null, validated, null);
+    defer carried.deinit(alloc);
+    try std.testing.expectEqualStrings(plain.content_type, carried.content_type);
+    try std.testing.expectEqualSlices(u8, plain.data, carried.data);
+
+    // The decoded-size ceiling is checked before the payload is allocated.
+    const exact = ContentSecurityConfig{ .max_download_size_bytes = 4 };
+    var fits = try downloadValidatedDataUriAlloc(alloc, null, validated, &exact);
+    defer fits.deinit(alloc);
+    const small = ContentSecurityConfig{ .max_download_size_bytes = 3 };
+    try std.testing.expectError(error.StreamTooLong, downloadValidatedDataUriAlloc(std.testing.failing_allocator, null, validated, &small));
+    try std.testing.expectError(error.StreamTooLong, downloadContentAlloc(std.testing.failing_allocator, uri, &small, null));
+
+    // A cancelled request stops before decoding, as it does for the URI text.
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    const context = DownloadContext{ .io = std.testing.io, .cancellation = .fromAtomic(&cancelled) };
+    if (downloadContentAllocWithContext(std.testing.failing_allocator, context, uri, null, null)) |_| {
+        return error.TestExpectedError;
+    } else |expected| try std.testing.expectError(expected, downloadValidatedDataUriAlloc(std.testing.failing_allocator, context, validated, null));
 }

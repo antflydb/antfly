@@ -151,16 +151,27 @@ pub fn mediaTypeEssence(value: []const u8) ![]const u8 {
     return data_uri.mediaTypeEssence(value);
 }
 
+/// An audio source normalized to a URL. `inline_data` is set for a data URI
+/// and is the evidence that its whole payload was validated here, once; the
+/// caller passes it on instead of validating the same bytes again.
+pub const AudioSource = struct {
+    url: []const u8,
+    inline_data: ?data_uri.Validated = null,
+};
+
 /// Normalize all audio transports to a source URL. Complete URLs are borrowed;
 /// a bare base64 recording is wrapped using the caller's invocation arena.
-pub fn audioSourceUrl(a: Allocator, value: []const u8) ![]const u8 {
+pub fn audioSource(a: Allocator, value: []const u8) !AudioSource {
     if (value.len == 0) return error.InvalidDocumentSource;
     const remote = std.ascii.startsWithIgnoreCase(value, "https://") or
         std.ascii.startsWithIgnoreCase(value, "http://") or
         std.ascii.startsWithIgnoreCase(value, "s3://");
     const url = if (data_uri.hasScheme(value) or remote) value else try std.fmt.allocPrint(a, "data:application/octet-stream;base64,{s}", .{value});
-    if (try data_uri.parse(url)) |parsed| _ = try parsed.decodedSize();
-    return url;
+    return .{ .url = url, .inline_data = if (data_uri.hasScheme(url)) try data_uri.validate(url) else null };
+}
+
+pub fn audioSourceUrl(a: Allocator, value: []const u8) ![]const u8 {
+    return (try audioSource(a, value)).url;
 }
 
 pub const InlineContentTrust = enum {
@@ -2334,4 +2345,32 @@ test "weighted HTTP admission preserves Retry-After only for the refused invocat
     response.status.code = 429;
     try std.testing.expectEqual(error.InferenceUpstreamRateLimited, readAntflyResponseError(a, response, std.testing.io, &delay));
     try std.testing.expectEqual(@as(?u64, 12000), delay);
+}
+
+test "audio source validates an inline recording once and carries the result" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uri = "data:audio/wav;base64,AQIDBA==";
+    const inline_source = try audioSource(a, uri);
+    try std.testing.expectEqual(uri.ptr, inline_source.url.ptr);
+    try std.testing.expectEqual(@as(usize, 4), inline_source.inline_data.?.decoded_size);
+    try std.testing.expectEqualStrings("audio/wav", inline_source.inline_data.?.parsed.media_type_essence);
+
+    const wrapped = try audioSource(a, "AQIDBA==");
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,AQIDBA==", wrapped.url);
+    try std.testing.expectEqual(wrapped.url.ptr, wrapped.inline_data.?.uri.ptr);
+    try std.testing.expectEqual(@as(usize, 4), wrapped.inline_data.?.decoded_size);
+
+    inline for (.{ "https://example.com/a.wav", "HTTP://example.com/a.wav", "s3://bucket/a.wav" }) |remote| {
+        const source = try audioSource(a, remote);
+        try std.testing.expectEqual(@as([]const u8, remote).ptr, source.url.ptr);
+        try std.testing.expect(source.inline_data == null);
+    }
+    try std.testing.expectError(error.InvalidDocumentSource, audioSource(a, ""));
+    try std.testing.expectError(error.InvalidBase64, audioSource(a, "data:audio/wav;base64,AQID*A=="));
+    try std.testing.expectError(error.InvalidBase64, audioSource(a, "data:audio/wav;base64,AQIDBB=="));
+    try std.testing.expectError(error.InvalidBase64, audioSource(a, "not audio"));
+    try std.testing.expectError(error.InvalidDataUri, audioSource(a, "data:audio/wav"));
+    try std.testing.expectEqualStrings(uri, try audioSourceUrl(a, uri));
 }
