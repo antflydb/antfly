@@ -50,6 +50,7 @@ for required in \
     "retained read client admission retries require an exact unpublished owner rejection" \
     "retained read client preserves canonical admission, normalization and graph failures without replay" \
     "frozen proof never waits for apply owner" \
+    "recovery rejects busy driver before catalog discovery" \
     "ordered worker drains overlapping readers without blocking driver" \
     "ordered late publication contention preserves the staged batch before WAL" \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
@@ -105,6 +106,7 @@ PY
 run_profile() {
     run_case "test_hourly_statement_versions[$1]" "${2:-$1}"
 }
+run_case test_hourly_admission_timeout_accounting timeout-accounting
 run_profile stress-small
 [[ "$stage" != small ]] || exit 0
 run_profile stress-medium

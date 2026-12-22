@@ -1206,6 +1206,8 @@ pub const ReplicationAcknowledgement = struct {
 };
 
 pub const TimelinePrepare = struct {
+    /// Local scheduling only. Never included in the replicated vote.
+    independent_worker: bool = false,
     roster: ?[]const []const u8 = null,
     ordinal: ?u32 = null,
     entry: range_visibility.Entry,

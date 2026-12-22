@@ -9863,6 +9863,10 @@ pub const DB = struct {
     /// Internal ordered row command. The caller must validate the route,
     /// writer protocol and dependency lineage before appending this entry.
     pub fn applyOrderedTimelineMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool) anyerror!void {
+        return self.applyOrderedTimelineMutationWithAdmission(request, identity, clock, bypass_write_gate, false);
+    }
+
+    pub fn applyOrderedTimelineMutationWithAdmission(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool, worker: bool) anyerror!void {
         if (request.transaction != null) return error.InvalidBatchRequest;
         if (request.graph_endpoint_cleanup and !request.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
         var opts: BatchExecutionOptions = .{
@@ -9871,6 +9875,7 @@ pub const DB = struct {
             .bypass_replication_write_gate = bypass_write_gate,
             .ordered_apply_receipt = identity,
             .timeline_clock = clock,
+            .ordered_worker = worker,
         };
         if (comptime @hasField(types.BatchRequest, "source_producer")) {
             if (request.source_producer == .scoped_source) return error.InvalidSourceAdmission;
@@ -10503,13 +10508,14 @@ pub const DB = struct {
     /// Only the ordered apply owner may supply an idle close. No read or
     /// local clock observation can advance the replicated floor.
     pub fn applyOrderedTimelineClose(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time) !void {
-        // The data Raft driver holds its shared owner mutex here. Let
-        // the existing ordered retry path redeliver this exact entry if
-        // storage is busy. No receipt or frontier is written on contention.
-        if (!self.core.tryLockApplyExclusive()) {
-            self.core.apply_mutex.traceDeferral("close_apply", identity.index);
-            return error.RaftApplyWriterUnavailable;
-        }
+        return self.applyOrderedTimelineCloseWithAdmission(identity, owner, through, false);
+    }
+
+    pub fn applyOrderedTimelineCloseWithAdmission(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time, worker: bool) !void {
+        self.admitOrderedMetadata(worker) catch |err| {
+            if (err == error.RaftApplyWriterUnavailable) self.core.apply_mutex.traceDeferral("close_apply", identity.index);
+            return err;
+        };
         defer self.core.unlockApply();
         // Correlate the probe, writer admission, WAL and flush phases
         // without logging a document key or changing receipt identity.
@@ -10528,8 +10534,12 @@ pub const DB = struct {
     /// Data Raft serializes apply. A conflicting PREPARE or ordinary row
     /// consumes its position without assigning a time or installing intents.
     pub fn recordTimelineConflict(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8) !void {
+        return self.recordTimelineConflictWithAdmission(identity, lineage, false);
+    }
+
+    pub fn recordTimelineConflictWithAdmission(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8, worker: bool) !void {
         const visibility = apply_receipts.visibility;
-        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+        try self.admitOrderedMetadata(worker);
         defer self.core.unlockApply();
         const binding = self.statementBinding();
         var metadata: visibility.MetadataReceipt = .{};
@@ -33374,20 +33384,31 @@ pub const DB = struct {
 
     pub fn beginReplicatedTransactionScoped(self: *DB, txn_id: transactions_mod.TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: OrderedApplyReceipt, scope: ?[32]u8) !transactions_mod.TxnId {
         if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedTransactionScoped", .{ self, txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope });
-        return self.beginReplicatedTransactionProducerInternal(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, .unlabelled);
+        return self.beginReplicatedTransactionProducerInternal(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, .unlabelled, false);
     }
 
     /// Protocol 45. Actual data-Raft entry, origin and BEGIN metadata commit
     /// together; no completion admission is invented on a non-history root.
     pub fn beginReplicatedProducerTransactionScoped(self: *DB, txn_id: transactions_mod.TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: OrderedApplyReceipt, scope: ?[32]u8, producer: @import("../source_producer_policy.zig").Producer) !transactions_mod.TxnId {
-        if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedProducerTransactionScoped", .{ self, txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, producer });
-        if (producer != .ordinary and producer != .legacy_cdc) return error.InvalidSourceAdmission;
-        return self.beginReplicatedTransactionProducerInternal(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, producer);
+        return self.beginReplicatedProducerWithAdmission(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, producer, false);
     }
 
-    fn beginReplicatedTransactionProducerInternal(self: *DB, txn_id: transactions_mod.TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: OrderedApplyReceipt, scope: ?[32]u8, producer: @import("../source_producer_policy.zig").Producer) !transactions_mod.TxnId {
+    fn admitOrderedMetadata(self: *DB, worker: bool) !void {
+        self.core.apply_mutex.admitOrdered(worker, if (worker) self.backend_runtime.io() else null) catch |err| switch (err) {
+            error.WriterLocked => return error.RaftApplyWriterUnavailable,
+            else => return err,
+        };
+    }
+
+    pub fn beginReplicatedProducerWithAdmission(self: *DB, txn_id: transactions_mod.TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: OrderedApplyReceipt, scope: ?[32]u8, producer: @import("../source_producer_policy.zig").Producer, worker: bool) !transactions_mod.TxnId {
+        if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedProducerTransactionScoped", .{ self, txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, producer, worker });
+        if (producer != .ordinary and producer != .legacy_cdc) return error.InvalidSourceAdmission;
+        return self.beginReplicatedTransactionProducerInternal(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, producer, worker);
+    }
+
+    fn beginReplicatedTransactionProducerInternal(self: *DB, txn_id: transactions_mod.TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: OrderedApplyReceipt, scope: ?[32]u8, producer: @import("../source_producer_policy.zig").Producer, worker: bool) !transactions_mod.TxnId {
         if (producer == .ordinary) {
-            if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+            try self.admitOrderedMetadata(worker);
         } else lockApply(self);
         defer self.core.unlockApply();
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
@@ -34984,7 +35005,7 @@ pub const DB = struct {
             // Serialize this observation with decisions and prepared writes.
             // An actual already-applied Raft entry is immutable and must stay
             // replayable even after its transaction has committed or retired.
-            if (timeline_vote != null) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
+            if (timeline_vote) |vote| try local_mutation.lockOrderedApply(self, vote.independent_worker) else try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
             if (ordered_receipt) |identity| switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
                 .already_applied => return backend_erased_mod.Ticket.alreadyDurable(),
@@ -35616,7 +35637,7 @@ pub const DB = struct {
             try self.commitNativeAtomicIntents(execution, preparation_alloc, intents.items, &checked, row_policy_principal, row_policy_lease);
             return backend_erased_mod.Ticket.alreadyDurable();
         }
-        if (timeline_vote != null) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
+        if (timeline_vote) |vote| try local_mutation.lockOrderedApply(self, vote.independent_worker) else try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (packet) |value| {
             var plan = try self.core.index_manager.acquireWritePlanSnapshot();
@@ -40207,7 +40228,7 @@ pub const DB = struct {
     /// the exact local outcome under the same exclusion as terminal GC.
     pub fn purgeTimelineRetirement(self: *DB, id: transactions_mod.TxnId, version: u64, retry_cut: u64, decision: transactions_mod.TimelineDecision) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
+        try self.admitOrderedMetadata(decision.independent_worker);
         defer self.core.unlockApply();
         const binding = self.statementBinding();
         if (!std.meta.eql(decision.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
@@ -40228,10 +40249,10 @@ pub const DB = struct {
     pub fn acknowledgeTimelineDecision(self: *DB, id: transactions_mod.TxnId, version: u64, seal: bool, decision: transactions_mod.TimelineDecision) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         const route = decision.route orelse return error.InvalidTimelineDecision;
-        if (!self.core.tryLockApplyExclusive()) {
-            self.core.apply_mutex.traceDeferral("completion_apply", decision.entry.index);
-            return error.RaftApplyWriterUnavailable;
-        }
+        self.admitOrderedMetadata(decision.independent_worker) catch |err| {
+            if (err == error.RaftApplyWriterUnavailable) self.core.apply_mutex.traceDeferral("completion_apply", decision.entry.index);
+            return err;
+        };
         defer self.core.unlockApply();
         const binding = self.statementBinding();
         if (!std.meta.eql(decision.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))

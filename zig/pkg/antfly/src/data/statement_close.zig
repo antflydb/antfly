@@ -194,6 +194,10 @@ pub const Stamp = struct {
     /// Resolve only under the caller's descriptor lease. The owner rechecks
     /// its physical incarnation and receipt during the primary commit.
     pub fn apply(db: anytype, expected: *const Fence, receipt: Receipt, bytes: []const u8, rows: ?local.storage_db_selected_root.db.types.BatchRequest, bypass: bool) !void {
+        return applyWithAdmission(db, expected, receipt, bytes, rows, bypass, false);
+    }
+
+    pub fn applyWithAdmission(db: anytype, expected: *const Fence, receipt: Receipt, bytes: []const u8, rows: ?local.storage_db_selected_root.db.types.BatchRequest, bypass: bool, worker: bool) !void {
         const payload = try decode(bytes, expected);
         // The descriptor lease pins the mount. MetadataReceipt.prepareAt
         // validates the durable lineage, physical domain and ordered position
@@ -205,13 +209,13 @@ pub const Stamp = struct {
             return error.InvalidTimelineOwner;
         switch (payload) {
             .participant, .seal, .backup => return error.UnsupportedTimelineEffect,
-            .rows => |clock| try db.applyOrderedTimelineMutation(rows orelse return error.MissingTimelineRows, receipt, clock, bypass),
+            .rows => |clock| try db.applyOrderedTimelineMutationWithAdmission(rows orelse return error.MissingTimelineRows, receipt, clock, bypass, worker),
             .close => |through| {
                 if (rows != null) return error.UnsupportedTimelineEffect;
-                try db.applyOrderedTimelineClose(receipt, .{
+                try db.applyOrderedTimelineCloseWithAdmission(receipt, .{
                     .lineage = expected.statement_timeline.?.lineage,
                     .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
-                }, through);
+                }, through, worker);
             },
         }
     }

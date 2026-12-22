@@ -8201,6 +8201,16 @@ pub const DataServer = struct {
             const deadline = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs());
             const group = job.decision.groups[0];
             if (!try server.acceptsTimelineHint(group)) return error.NotLeader;
+            // Probe the mounted prefix before contending for the catalog and
+            // descriptor. No lease is held while waiting. The recovery driver
+            // checks continuation again before any read or proposal.
+            var budget = ObservationBudget{ .deadline = deadline };
+            const proof = while (true) {
+                break captureFrozenReadProof(server, group) catch |err| {
+                    try server.waitForStatementObservation(&budget, err);
+                    continue;
+                };
+            };
             const fence = try server.statementGroupFence(server.alloc, job.table, group, deadline);
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(job.lineage, timeline.lineage)) return error.InvalidTimelineOwner;
@@ -8210,13 +8220,6 @@ pub const DataServer = struct {
             defer desc.deinit(server.alloc);
             const binding = try owner.statementVerifier(group, job.table, desc, deadline).statementBinding();
             if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, job.incarnation)) return error.InvalidTimelineOwner;
-            var budget = ObservationBudget{ .deadline = deadline };
-            const proof = while (true) {
-                break captureFrozenReadProof(server, group) catch |err| {
-                    try server.waitForStatementObservation(&budget, err);
-                    continue;
-                };
-            };
             var driver = TimelineRecoveryDriver{
                 .job = job,
                 .proof = proof,
@@ -8420,21 +8423,31 @@ pub const DataServer = struct {
             // Each authenticated observation is read-only. Contention at
             // the final peer must not restart every earlier quorum read.
             var budget = ObservationBudget{ .deadline = self.deadline };
+            // Keep one authoritative route for the observation. Both local
+            // and remote receivers still validate it around the actual read.
+            // Only retry discovery if no route was obtained.
+            var selected: ?antfly.metadata_api.CatalogRouteFence = null;
             while (true) {
                 if (platform_time.monotonicNs() >= self.deadline) return error.ReadUnavailable;
-                return self.observe(group, id) catch |err| {
+                if (selected == null) {
+                    const peer = self.server.statementGroupFence(self.alloc, self.table, group, self.deadline) catch |err| {
+                        try self.server.waitForStatementObservation(&budget, err);
+                        continue;
+                    };
+                    if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
+                        peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
+                        !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline)) return error.TopologyChanged;
+                    selected = peer;
+                }
+                return self.observe(group, id, selected.?) catch |err| {
                     try self.server.waitForStatementObservation(&budget, err);
                     continue;
                 };
             }
         }
 
-        fn observe(self: @This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
+        fn observe(self: @This(), group: u64, id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence) !@import("statement_entry.zig").ParticipantProbe {
             const server = self.server;
-            const peer = try server.statementGroupFence(self.alloc, self.table, group, self.deadline);
-            if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
-                peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
-                !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline)) return error.TopologyChanged;
             if (server.quepaxa_shards) |shards| switch (shards.route(group)) {
                 .mounted => return readStatementParticipant(server, self.alloc, group, self.table, id, peer, self.deadline),
                 .unavailable => return error.ReadUnavailable,
@@ -17030,9 +17043,7 @@ pub const DataServer = struct {
                 break :blk .{ .backlog = if (trace_statement_rounds) raft.host.http_host.host.runtime_host.groupBacklog(group_id) else {}, .capacity = if (apply_sm.workers) |*pool| pool.hasCapacity() else true, .leader = status.soft.leader_id, .term = status.hard.current_term, .commit = status.hard.commit_index, .applied = status.applied_index };
             };
             if (trace_statement_rounds) {
-                if (observed) |o| std.log.warn("data read-index backlog group_id={d} capacity={} persistence={s} durable_index={d} persistence_ms={d} tasks={d} first_index={d} entries={d} reads={d} snapshot={} queued_ms={d} attempts={d} retry={s} progress={s}", .{
-                    group_id, o.capacity, o.backlog.persistence, o.backlog.durable_index, o.backlog.persistence_ms, o.backlog.tasks, o.backlog.first_index, o.backlog.entries, o.backlog.reads, o.backlog.snapshot, o.backlog.queued_ms, o.backlog.attempts, o.backlog.retry, @tagName(o.backlog.progress),
-                });
+                if (observed) |o| logRaftBacklog("read-index", group_id, o);
             }
             std.log.warn("data read-index wait failed error={s} group_id={d} needs_quorum={} installed={d} raft_lock_busy={} budget_ms={d} submissions={d} first_submission_ms={?} leader={?} term={?} commit={?} applied={?}", .{
                 @errorName(err),                      group_id,                           needs_quorum,                         installed,                             busy, timeout_ns / std.time.ns_per_ms, submissions, first_submission_ms,
@@ -25495,15 +25506,40 @@ pub const DataServer = struct {
         };
     }
 
+    fn logRaftBacklog(comptime phase: []const u8, group_id: u64, o: anytype) void {
+        std.log.warn("data " ++ phase ++ " backlog group_id={d} capacity={} persistence={s} durable_index={d} persistence_ms={d} tasks={d} first_index={d} entries={d} reads={d} snapshot={} queued_ms={d} attempts={d} retry={s} progress={s}", .{
+            group_id, o.capacity, o.backlog.persistence, o.backlog.durable_index, o.backlog.persistence_ms, o.backlog.tasks, o.backlog.first_index, o.backlog.entries, o.backlog.reads, o.backlog.snapshot, o.backlog.queued_ms, o.backlog.attempts, o.backlog.retry, @tagName(o.backlog.progress),
+        });
+    }
+
     fn waitForLocalRaftBatchApply(
         self: *DataServer,
         token: RaftTableApplyStateMachine.ApplyOutcomeToken,
         deadline_ns: u64,
     ) !void {
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
+        const apply_started_ns = if (trace_statement_rounds) self.dataRaftMonotonicNs() else 0;
         apply_sm.waitApplyOutcome(token, deadline_ns) catch |err| {
-            if (err == error.Timeout)
+            if (err == error.Timeout) {
+                if (trace_statement_rounds) {
+                    const elapsed = self.dataRaftMonotonicNs() -| apply_started_ns;
+                    // Never wait on the driver or log while holding it. An
+                    // expired proposal may have left no local apply budget.
+                    const observed = if (self.data_raft_mutex.tryLock()) blk: {
+                        defer self.data_raft_mutex.unlock();
+                        const raft = self.data_raft orelse break :blk null;
+                        break :blk .{
+                            .backlog = raft.host.http_host.host.runtime_host.groupBacklog(token.group_id),
+                            .capacity = if (apply_sm.workers) |*pool| pool.hasCapacity() else true,
+                        };
+                    } else null;
+                    if (observed) |o| logRaftBacklog("apply", token.group_id, o);
+                    std.log.warn("data raft local apply group_id={d} target={d} budget_ms={d} elapsed_ms={d} backlog_available={}", .{
+                        token.group_id, token.index, (deadline_ns -| apply_started_ns) / std.time.ns_per_ms, elapsed / std.time.ns_per_ms, observed != null,
+                    });
+                }
                 self.logRaftBatchApplyTimeout(token.group_id, token.index, apply_sm.appliedIndex(token.group_id));
+            }
             return err;
         };
     }
@@ -53891,6 +53927,38 @@ fn consumerTests() type {
             try std.testing.expect(DataServer.recoveredReadProgress(old, 305, 304).?.behind());
             try std.testing.expect(DataServer.recoveredReadProgress(old, 303, 303) == null);
             try std.testing.expect(DataServer.recoveredReadProgress(old, 304, 305) == null);
+        }
+
+        test "data raft read safety barrier recovery rejects busy driver before catalog discovery" {
+            const a = std.testing.allocator;
+            var runtime = try backend_runtime_mod.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = std.testing.io } });
+            defer runtime.deinit();
+            const server = try a.create(DataServer);
+            defer a.destroy(server);
+            server.alloc = a;
+            server.backend_runtime = &runtime;
+            server.background_jobs_shutdown = .init(false);
+            server.hot_standby_cfg = .{};
+            server.quepaxa_shards = null;
+            server.data_raft_mutex = .unlocked;
+            server.data_raft = null;
+            server.data_raft_apply = null;
+            // The empty catalog would return a topology error if consulted.
+            server.write_source.catalog = antfly.public_api.table_catalog.emptyCatalogSource();
+            var job = DataServer.TimelineRecoveryJob{
+                .server = server,
+                .slot = 1,
+                .table = "rows",
+                .id = @splat(1),
+                .lineage = @splat(2),
+                .incarnation = @splat(3),
+                .decision = .{ .count = 1, .phase = .aborted, .timestamp = 1 },
+                .retry_cut = 0,
+            };
+            job.decision.groups[0] = 7;
+            try std.testing.expect(server.data_raft_mutex.tryLock());
+            defer server.data_raft_mutex.unlock();
+            try std.testing.expectError(error.ReadUnavailable, DataServer.TimelineRecoveryJob.run(&job));
         }
 
         test "data raft read safety barrier frozen proof never waits for apply owner" {

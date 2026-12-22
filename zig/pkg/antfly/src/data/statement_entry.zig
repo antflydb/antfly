@@ -273,11 +273,13 @@ pub const Participant = struct {
         for (self.groups, roster) |group, *name| name.* = try local.api_local_transaction_contract.participantIdForGroup(scratch, table, group);
         switch (self.operation) {
             .purge => |p| try db.purgeTimelineRetirement(self.id, p.timestamp, p.retry_cut, .{
+                .independent_worker = worker,
                 .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
                 .route = .{ .ordinal = ordinal, .roster = roster },
                 .commit = if (p.commit) |value| @fromBackingInt(std.mem.readInt(u128, &value, .big)) else null,
             }),
             .complete => |c| try db.acknowledgeTimelineDecision(self.id, c.timestamp, c.seal, .{
+                .independent_worker = worker,
                 .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
                 .route = .{ .ordinal = ordinal, .roster = roster },
                 .commit = if (c.commit) |value| @fromBackingInt(std.mem.readInt(u128, &value, .big)) else null,
@@ -299,7 +301,9 @@ pub const Participant = struct {
                 });
             },
             .begin => |b| {
-                if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerTransactionScoped")) {
+                if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerWithAdmission")) {
+                    _ = try db.beginReplicatedProducerWithAdmission(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt, null, .ordinary, worker);
+                } else if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerTransactionScoped")) {
                     _ = try db.beginReplicatedProducerTransactionScoped(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt, null, .ordinary);
                 } else {
                     _ = try db.beginReplicatedTransactionAtOrderedReceipt(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt);
@@ -309,6 +313,7 @@ pub const Participant = struct {
                 const writes = try scratch.alloc(local.storage_db_selected_root.db.types.TransactionWrite, p.writes.len);
                 for (writes, p.writes) |*dest, row| dest.* = .{ .key = row.key, .value = row.value };
                 try db.prepareTimelineVote(self.id, writes, p.deletes, .{
+                    .independent_worker = worker,
                     .ordinal = ordinal,
                     .roster = roster,
                     .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
@@ -575,18 +580,22 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
     if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
     parsed.value.applyTo(a, db, table, fence, receipt, worker) catch |err| {
         if (err != error.IntentConflict) return err;
-        try db.recordTimelineConflict(receipt, lineage);
+        try db.recordTimelineConflictWithAdmission(receipt, lineage, worker);
         return error.IntentConflict;
     };
 }
 
 pub fn applyMutation(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool) !void {
-    if (rows == null) return Stamp.apply(db, fence, receipt, stamp, null, bypass);
+    return applyMutationWithAdmission(db, fence, receipt, stamp, rows, bypass, false);
+}
+
+pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool, worker: bool) !void {
+    if (rows == null) return Stamp.applyWithAdmission(db, fence, receipt, stamp, null, bypass, worker);
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
     if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
-    Stamp.apply(db, fence, receipt, stamp, rows, bypass) catch |err| {
+    Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker) catch |err| {
         if (err != error.IntentConflict) return err;
-        try db.recordTimelineConflict(receipt, lineage);
+        try db.recordTimelineConflictWithAdmission(receipt, lineage, worker);
         return error.IntentConflict;
     };
 }

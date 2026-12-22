@@ -386,11 +386,11 @@ pub const ApplyRwLock = struct {
         stall.deferredWithState(stage, self.trace_id, index, state & ~writer_bit, state & writer_bit != 0, self.exclusive_waiters.load(.acquire), self.priority_shared_waiters.load(.acquire));
     }
 
-    /// Isolated workers already own prepared intents. Register short-lived
-    /// writer intent to drain existing readers without admitting a new wave.
-    /// Callers on a progress driver must use tryLockExclusive directly.
-    pub fn admitOrderedWorker(self: *@This(), fallback: ?std.Io) !void {
+    /// Every phase of ordered apply competes with reader acquisition. Only
+    /// isolated workers may register bounded writer intent to drain readers.
+    pub fn admitOrdered(self: *@This(), worker: bool, fallback: ?std.Io) !void {
         if (self.tryLockExclusive()) return;
+        if (!worker) return error.WriterLocked;
         const io = self.io orelse fallback orelse return error.WriterLocked;
         self.lockExclusiveDeadlineIo(io, .fromNow(io, .{
             .raw = .fromMilliseconds(10),
@@ -1102,10 +1102,12 @@ test "apply rw lock VOPR ordered worker drains overlapping readers without block
     for ([_]bool{ false, true }) |expire| {
         var lock: ApplyRwLock = .{ .io = io };
         lock.lockShared();
+        try std.testing.expectError(error.WriterLocked, lock.admitOrdered(false, io));
+        try std.testing.expectEqual(0, lock.exclusive_waiters.load(.acquire));
         var held = true;
         var future = io.async(struct {
             fn run(gate: *ApplyRwLock) anyerror!void {
-                try gate.admitOrderedWorker(null);
+                try gate.admitOrdered(true, null);
                 gate.unlockExclusive();
             }
         }.run, .{&lock});

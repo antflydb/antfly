@@ -1376,6 +1376,8 @@ pub const BatchExecutionOptions = struct {
     replication_applied_lsn_marker: ?u64 = null,
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
+    /// Local scheduling context, never supplied by a client or the log.
+    ordered_worker: bool = false,
     // Internal ordered row commands only. Never inferred from physical time.
     timeline_clock: ?@import("../statement_range.zig").RowClock = null,
     timeline_assignment: ?@import("../statement_range.zig").AssignmentAt = null,

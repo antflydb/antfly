@@ -880,7 +880,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // lock, and admission repeats authorization after inference.
                     if (decoded_prepared == null and (requires_inline_generated or opts.preparation_capture != null)) if (opts.row_policy_principal) |principal| {
                         if (opts.ordered_apply_receipt != null) {
-                            try tryLockApplyForPortableRuntime(self);
+                            try lockOrderedApply(self, opts.ordered_worker);
                         } else {
                             try self.lockApplyForPortableRuntime();
                         }
@@ -1220,11 +1220,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             types.write_stall_trace.phase(stall_batch, "apply_lock");
             const apply_lock_wait_start_ns = monotonicTimeNs();
             if (opts.ordered_apply_receipt != null) {
-                const worker = if (opts.transaction_resolution) |resolution|
-                    if (resolution.timeline_decision) |stamp| stamp.independent_worker else false
-                else
-                    false;
-                lockOrderedApply(self, worker) catch |err| {
+                lockOrderedApply(self, opts.ordered_worker) catch |err| {
                     if (err == error.WriterLocked)
                         S.ownerField(self, "core").*.apply_mutex.traceDeferral("ordered_batch_apply", opts.ordered_apply_receipt.?.index);
                     return err;
@@ -6229,12 +6225,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return lockOrderedApply(self, false);
         }
 
-        fn lockOrderedApply(self: anytype, worker: bool) !void {
+        pub fn lockOrderedApply(self: anytype, worker: bool) !void {
             try self.enforcePortableRuntimeGate();
             const core = S.ownerField(self, "core").*;
-            if (worker) {
-                try core.apply_mutex.admitOrderedWorker(S.ownerField(self, "backend_runtime").*.io());
-            } else if (!core.tryLockApplyExclusive()) return error.WriterLocked;
+            try core.apply_mutex.admitOrdered(worker, if (worker) S.ownerField(self, "backend_runtime").*.io() else null);
             errdefer S.ownerField(self, "core").*.unlockApply();
             try self.enforcePortableRuntimeGate();
         }
@@ -6545,6 +6539,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var staging_progress = if (S.ownerField(self, "local_execution").*.restore_staging_required.load(.acquire)) try self.restoreStagingStatus(alloc) else null;
             defer if (staging_progress) |*progress| progress.deinit();
             const restore_scope: ?[32]u8 = if (staging_progress) |progress| progress.value.scope.digest() else null;
+            // The scheduling capability comes from this invocation, including
+            // aborts and replays that no longer have any intents to hydrate.
+            const ordered_worker = if (decision) |stamp| stamp.independent_worker else false;
             const mirror_scoped_restore = restore_scope != null and S.ownerField(self, "local_execution").*.replication_async_batch_mirror != null;
             const bypass_replication_write_gate = ordered_receipt != null and !mirror_scoped_restore;
             var replication_mutation = if (!bypass_replication_write_gate) self.acquireReplicationMutationShared() else null;
@@ -6553,7 +6550,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (mirror_scoped_restore) try self.flushDurableReplicationOutboxes();
             if (status != .committed) {
                 if (dag_source_preview != null) return error.InvalidBatchRequest;
-                if (decision != null) try tryLockApplyForPortableRuntime(self) else try self.lockApplyForPortableRuntime();
+                if (decision != null) try lockOrderedApply(self, ordered_worker) else try self.lockApplyForPortableRuntime();
                 defer S.ownerField(self, "core").*.unlockApply();
                 var marker_value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
                 const marker_writes: []const docstore_mod.KVPair = if (ordered_receipt) |identity| blk: {
@@ -6607,7 +6604,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (intents.deletes, 0..) |key, i| intent_keys[intents.writes.len + i] = key;
                 if (intents.writes.len == 0 and intents.deletes.len == 0) {
                     if (dag_source_preview != null) return error.GraphConstraintNotReady;
-                    if (decision != null) try tryLockApplyForPortableRuntime(self) else try self.lockApplyForPortableRuntime();
+                    if (decision != null) try lockOrderedApply(self, ordered_worker) else try self.lockApplyForPortableRuntime();
                     if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) {
                         S.ownerField(self, "core").*.unlockApply();
                         return error.PreparedGenerationChanged;
@@ -6714,6 +6711,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .visibility_cancellation = visibility_cancellation,
                     .bypass_replication_write_gate = bypass_replication_write_gate,
                     .ordered_apply_receipt = ordered_receipt,
+                    .ordered_worker = ordered_worker,
                     // Original immutable provenance travels with the captured
                     // intent revision, including restart resolution.
                     .source_producer = if (intents.ordinary_producer) .ordinary else if (intents.legacy_producer) .legacy_cdc else .unlabelled,

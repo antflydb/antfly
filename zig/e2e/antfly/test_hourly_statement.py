@@ -608,14 +608,27 @@ def admission_wait_counts(lines):
     """Keep only bounded categories from the local fixture after timing."""
     counts = Counter()
     for line in lines:
-        if "data read-index backlog " in line:
+        apply = "data apply backlog " in line
+        if apply or "data read-index backlog " in line:
+            prefix = "apply_" if apply else ""
             progress = re.search(r" progress=(idle|running|ready)\b", line)
             if progress:
-                counts["worker_" + progress[1]] += 1
+                counts[prefix + "worker_" + progress[1]] += 1
             if " capacity=false " in line:
-                counts["pool_full"] += 1
+                counts[prefix + "pool_full"] += 1
             if " persistence=none " not in line:
-                counts["persisting"] += 1
+                counts[prefix + "persisting"] += 1
+        if "data raft apply wait timed out " in line:
+            counts["apply_timeout"] += 1
+        if "data raft local apply " in line:
+            if " budget_ms=0 " in line:
+                counts["apply_budget_below_ms"] += 1
+            if " backlog_available=false" in line:
+                counts["apply_backlog_unavailable"] += 1
+        if "operation=TimelineRecoveryJob.run err=ReadUnavailable" in line:
+            counts["recovery_read_unavailable"] += 1
+        if "transaction participant acknowledgement deferred " in line:
+            counts["deferred_ack"] += 1
         if "data read-index wait failed error=ReadIndexTimeout " in line:
             counts["read_index_timeout"] += 1
             position = re.search(r" commit=(\d+) applied=(\d+)", line)
@@ -640,6 +653,7 @@ def check_statement_admission(path, boundaries):
     print(f"hourly statement_failures={failures} waits={dict(waits)}")
     assert not (
         waits["read_index_timeout"]
+        or waits["apply_timeout"]
         or waits["uncertain_apply"]
         or waits["callback_error"]
     ), (waits, failures)
@@ -650,6 +664,7 @@ def check_statement_admission(path, boundaries):
     [
         "data read-index wait failed error=ReadIndexTimeout group=7",
         "data raft batch outcome unknown after proposal group=7",
+        "data raft apply wait timed out group_id=7 target=9 applied=8",
         "runtime callback returned untransportable error code=1",
     ],
 )
@@ -669,6 +684,11 @@ def test_hourly_admission_timeout_accounting():
         [
             "data read-index backlog capacity=false persistence=ready progress=running",
             "data read-index backlog capacity=true persistence=none progress=ready",
+            "data apply backlog capacity=false persistence=none progress=running",
+            "data raft local apply group_id=7 budget_ms=0 elapsed_ms=0 backlog_available=false",
+            "data raft apply wait timed out group_id=7 target=9 applied=8",
+            "operation=TimelineRecoveryJob.run err=ReadUnavailable",
+            "transaction participant acknowledgement deferred group_id=7",
             prefix + "raft_lock_busy=true commit=null applied=null",
             prefix + "raft_lock_busy=false commit=85 applied=84",
             prefix + "raft_lock_busy=false commit=91 applied=91",
@@ -681,6 +701,13 @@ def test_hourly_admission_timeout_accounting():
         "pool_full": 1,
         "persisting": 1,
         "read_index_timeout": 3,
+        "apply_worker_running": 1,
+        "apply_pool_full": 1,
+        "apply_timeout": 1,
+        "apply_budget_below_ms": 1,
+        "apply_backlog_unavailable": 1,
+        "recovery_read_unavailable": 1,
+        "deferred_ack": 1,
         "apply_behind": 1,
         "raft_busy": 1,
         "uncertain_apply": 1,
