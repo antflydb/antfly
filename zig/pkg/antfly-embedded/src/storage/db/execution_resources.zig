@@ -1388,6 +1388,30 @@ pub const DocumentExtractionUnitDescriptor = struct {
     fingerprint: []const u8,
 };
 
+/// A first publication has no prior metadata to drive recovery. A
+/// backfill does have a verified parent, whose receipt must stay readable.
+/// Both markers are replaced with the final inventory in the last writer.
+pub const ExtractionPublication = struct {
+    pub const first = "{\"publication_pending\":true}";
+    const prefix = "{\"publishing_chunks\":true,";
+
+    pub fn hasParent(state: ?[]const u8) bool {
+        return !std.mem.eql(u8, state orelse return false, first);
+    }
+
+    pub fn markingChunks(alloc: Allocator, state: []const u8) ![]u8 {
+        const object = std.mem.trimStart(u8, state, " \t\r\n");
+        if (object.len < 2 or object[0] != '{') return error.InvalidDocumentExtractionState;
+        return std.mem.concat(alloc, u8, &.{ prefix, object[1..] });
+    }
+
+    pub fn retainMarker(alloc: Allocator, pending: bool, state: []u8) ![]u8 {
+        if (!pending) return state;
+        defer alloc.free(state);
+        return markingChunks(alloc, state);
+    }
+};
+
 pub const DocumentExtractionPreviousState = struct {
     unit_keys: []const []const u8 = &.{},
     unit_descriptors: []DocumentExtractionUnitDescriptor = &.{},
@@ -1395,6 +1419,7 @@ pub const DocumentExtractionPreviousState = struct {
     navigation_block_count: u32 = 0,
     navigation_block_keys: []const []const u8 = &.{},
     recovered_from_store_scan: bool = false,
+    publishing_chunks: bool = false,
     decoded: ?std.heap.ArenaAllocator = null,
 
     pub fn decode(alloc: Allocator, state: []const u8) !@This() {
@@ -1405,6 +1430,7 @@ pub const DocumentExtractionPreviousState = struct {
             unit_descriptors: ?[]DocumentExtractionUnitDescriptor = null,
             chunk_keys: []const []const u8 = &.{},
             navigation_block_count: u32 = 0,
+            publishing_chunks: bool = false,
         };
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
@@ -1427,6 +1453,7 @@ pub const DocumentExtractionPreviousState = struct {
             .unit_descriptors = descriptors,
             .chunk_keys = saved.chunk_keys,
             .navigation_block_count = saved.navigation_block_count,
+            .publishing_chunks = saved.publishing_chunks,
         };
     }
 
@@ -1495,6 +1522,15 @@ pub const DocumentExtractionPreviousState = struct {
         errdefer out.deinit(alloc);
         out.unit_keys = try @import("artifact_extraction_generation.zig").unitKeysAlloc(alloc, txn, doc_key, artifact_name);
 
+        out.chunk_keys = try scanChunkKeys(alloc, txn, doc_key, artifact_name, chunks);
+        out.navigation_block_keys = try scanNavigationBlockKeysFrom(alloc, txn, doc_key, artifact_name, 0);
+        out.unit_descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, out.unit_keys.len);
+        // Recovered keys already live as long as the inventory.
+        for (out.unit_descriptors, out.unit_keys) |*descriptor, key| descriptor.* = .{ .key = key, .fingerprint = "" };
+        return out;
+    }
+
+    pub fn scanChunkKeys(alloc: Allocator, txn: anytype, doc_key: []const u8, artifact_name: []const u8, chunks: anytype) ![]const []const u8 {
         var keys = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (keys.items) |key| alloc.free(key);
@@ -1511,13 +1547,7 @@ pub const DocumentExtractionPreviousState = struct {
                 try @import("owned_keys.zig").appendOwnedKey(alloc, &keys, row.key);
             }
         }
-
-        out.chunk_keys = try keys.toOwnedSlice(alloc);
-        out.navigation_block_keys = try scanNavigationBlockKeysFrom(alloc, txn, doc_key, artifact_name, 0);
-        out.unit_descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, out.unit_keys.len);
-        // Recovered keys already live as long as the inventory.
-        for (out.unit_descriptors, out.unit_keys) |*descriptor, key| descriptor.* = .{ .key = key, .fingerprint = "" };
-        return out;
+        return keys.toOwnedSlice(alloc);
     }
 
     pub fn scanNavigationBlockKeysFrom(alloc: Allocator, txn: anytype, doc_key: []const u8, artifact_name: []const u8, first: u32) ![]const []const u8 {

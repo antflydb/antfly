@@ -119,6 +119,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const DocumentExtractionPreviousState = execution_resources.DocumentExtractionPreviousState;
         const DocumentExtractionRangeRoute = execution_resources.DocumentExtractionRangeRoute;
         const DocumentExtractionUnitDescriptor = execution_resources.DocumentExtractionUnitDescriptor;
+        const extraction_merge = @import("document_extraction_merge.zig");
         const EmbeddingArtifactOrigin = execution_resources.EmbeddingArtifactOrigin;
         const EnrichmentTerminalFailureMarkerWrite = execution_resources.EnrichmentTerminalFailureMarkerWrite;
         const GeneratedEmbeddingMemo = execution_resources.GeneratedEmbeddingMemo;
@@ -1558,44 +1559,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        pub fn appendDocumentExtractionMergeOperation(
-            alloc: Allocator,
-            out: *std.ArrayListUnmanaged(u8),
-            first_operation: *bool,
-            op: []const u8,
-            range_kind: []const u8,
-            artifact_name: []const u8,
-            keys: []const []const u8,
-            exclude_keys: []const []const u8,
-        ) !void {
-            const count = countKeysNotIn(keys, exclude_keys);
-            if (count == 0) return;
-
-            var first_key: ?[]const u8 = null;
-            var last_key: ?[]const u8 = null;
-            for (keys) |key| {
-                if (containsDeleteKey(exclude_keys, key)) continue;
-                if (first_key == null) first_key = key;
-                last_key = key;
-            }
-
-            if (first_operation.*) {
-                first_operation.* = false;
-            } else {
-                try out.append(alloc, ',');
-            }
-
-            var first = true;
-            try out.append(alloc, '{');
-            try appendJsonFieldString(alloc, out, &first, "op", op);
-            try appendJsonFieldString(alloc, out, &first, "range_kind", range_kind);
-            try appendJsonFieldString(alloc, out, &first, "artifact_name", artifact_name);
-            try appendJsonFieldString(alloc, out, &first, "first_key", first_key.?);
-            try appendJsonFieldString(alloc, out, &first, "last_key", last_key.?);
-            try appendJsonFieldUsize(alloc, out, &first, "key_count", count);
-            try out.append(alloc, '}');
-        }
-
         fn appendObsoleteNavigationDeletes(
             alloc: Allocator,
             doc_key: []const u8,
@@ -1654,7 +1617,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(digest);
             const unit_count = std.math.cast(u32, descriptors.len) orelse return error.InvalidDocumentExtractionState;
             const block_count = hierarchy_navigation.blockCount(unit_count);
-            const indexed_state = try documentExtractionStateValueForStagesAlloc(
+            const indexed_state = try execution_resources.ExtractionPublication.retainMarker(alloc, saved.publishing_chunks, try documentExtractionStateValueForStagesAlloc(
                 alloc,
                 false,
                 source_fingerprint,
@@ -1665,7 +1628,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 digest,
                 block_count,
                 header.current(null),
-            );
+            ));
             defer alloc.free(indexed_state);
             const summary = try hierarchy_navigation.summaryValueAlloc(alloc, generation, digest, unit_count, block_count);
             defer alloc.free(summary);
@@ -1715,46 +1678,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendJsonFieldUsize(alloc, out, &first, "unit_target_text_bytes", document_extraction_range_target_text_bytes);
             try appendJsonFieldUsize(alloc, out, &first, "chunk_target_children", document_extraction_range_target_children);
             try appendJsonFieldString(alloc, out, &first, "oversized_unit_policy", "single_unit_range");
-            try out.append(alloc, '}');
-        }
-
-        pub fn appendDocumentExtractionUnitMergeOperation(
-            alloc: Allocator,
-            out: *std.ArrayListUnmanaged(u8),
-            first_operation: *bool,
-            op: []const u8,
-            artifact_name: []const u8,
-            descriptors: []const DocumentExtractionUnitDescriptor,
-            comparison: []const DocumentExtractionUnitDescriptor,
-            want_fingerprint_match: bool,
-        ) !void {
-            const count = countUnitDescriptorsByFingerprintMatch(descriptors, comparison, want_fingerprint_match);
-            if (count == 0) return;
-
-            var first_key: ?[]const u8 = null;
-            var last_key: ?[]const u8 = null;
-            for (descriptors) |descriptor| {
-                const matched = unitDescriptorFingerprintMatches(comparison, descriptor.key, descriptor.fingerprint);
-                if (matched != want_fingerprint_match) continue;
-                if (first_key == null) first_key = descriptor.key;
-                last_key = descriptor.key;
-            }
-
-            if (first_operation.*) {
-                first_operation.* = false;
-            } else {
-                try out.append(alloc, ',');
-            }
-
-            var first = true;
-            try out.append(alloc, '{');
-            try appendJsonFieldString(alloc, out, &first, "op", op);
-            try appendJsonFieldString(alloc, out, &first, "range_kind", "unit");
-            try appendJsonFieldString(alloc, out, &first, "artifact_name", artifact_name);
-            try appendJsonFieldString(alloc, out, &first, "first_key", first_key.?);
-            try appendJsonFieldString(alloc, out, &first, "last_key", last_key.?);
-            try appendJsonFieldUsize(alloc, out, &first, "key_count", count);
-            try appendJsonFieldBool(alloc, out, &first, "fingerprint_match", want_fingerprint_match);
             try out.append(alloc, '}');
         }
 
@@ -1829,25 +1752,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const payload = try buildDocumentUnitChunkPayloadAlloc(scratch, doc_key, unit_key, unit_fingerprint, entry.name, source_artifact_name, entry.source_field, unit, chunk, true, chunk_route);
                     try appendPreparedArtifactCopy(alloc, artifact_writes, chunk_key, payload);
 
-                    if (text_indexes.len > 0) {
-                        const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                        errdefer {
-                            for (targets) |target| alloc.free(target.index_name);
-                            alloc.free(targets);
-                        }
-                        for (text_indexes, 0..) |index_name, i| {
-                            targets[i] = .{
-                                .kind = .full_text,
-                                .index_name = try alloc.dupe(u8, index_name),
-                            };
-                        }
-                        try documents.append(alloc, .{
-                            .key = try alloc.dupe(u8, chunk_key),
-                            .action = .upsert,
-                            .cleaned_value = try alloc.dupe(u8, payload),
-                            .targets = targets,
-                        });
-                    }
+                    try appendInlineFullTextDocument(alloc, documents, chunk_key, payload, text_indexes);
 
                     if (chunk.text) |chunk_text| {
                         if (dense_embedder) |embedder| {
@@ -1961,17 +1866,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             key: []const u8,
             text_indexes: []const []const u8,
         ) !void {
-            if (text_indexes.len == 0) return;
-            const targets = try fullTextTargetRefsAlloc(alloc, text_indexes);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            try documents.append(alloc, .{
-                .key = try alloc.dupe(u8, key),
-                .action = .delete,
-                .targets = targets,
-            });
+            try derived_types.appendFullTextDocument(alloc, documents, .delete, key, null, text_indexes);
         }
 
         pub fn appendGeneratedEnrichmentRef(
@@ -2290,18 +2185,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             value: []const u8,
             text_indexes: []const []const u8,
         ) !void {
-            if (text_indexes.len == 0) return;
-            const targets = try fullTextTargetRefsAlloc(alloc, text_indexes);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            try documents.append(alloc, .{
-                .key = try alloc.dupe(u8, key),
-                .action = .upsert,
-                .cleaned_value = try alloc.dupe(u8, value),
-                .targets = targets,
-            });
+            try derived_types.appendFullTextDocument(alloc, documents, .upsert, key, value, text_indexes);
         }
 
         pub fn appendJsonFieldBool(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), first: *bool, name: []const u8, value: bool) !void {
@@ -3189,17 +3073,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             key: []const u8,
             text_indexes: []const []const u8,
         ) !void {
-            if (text_indexes.len == 0) return;
-            const targets = try fullTextTargetRefsAlloc(alloc, text_indexes);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            try documents.append(alloc, .{
-                .key = try alloc.dupe(u8, key),
-                .action = .upsert,
-                .targets = targets,
-            });
+            try derived_types.appendFullTextDocument(alloc, documents, .upsert, key, null, text_indexes);
         }
 
         pub fn appendUniqueBorrowedKeyWithSet(
@@ -5017,17 +4891,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             desired_unit_fingerprints: *std.ArrayListUnmanaged([]const u8),
             desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
         ) !void {
+            try desired_unit_keys.ensureUnusedCapacity(alloc, units.len);
+            try desired_unit_fingerprints.ensureUnusedCapacity(alloc, units.len);
             for (units) |unit| {
-                try desired_unit_keys.append(alloc, try internal_keys.documentUnitArtifactKeyAlloc(alloc, doc_key, artifact_name, unit.unit_id));
-                try desired_unit_fingerprints.append(alloc, try documentExtractionUnitFingerprintAlloc(alloc, unit));
+                desired_unit_keys.appendAssumeCapacity(try internal_keys.documentUnitArtifactKeyAlloc(alloc, doc_key, artifact_name, unit.unit_id));
+                desired_unit_fingerprints.appendAssumeCapacity(try documentExtractionUnitFingerprintAlloc(alloc, unit));
                 for (view.chunks) |entry| {
                     const chunks = if (entry.chunker_json.len > 0)
                         try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
                     else
                         try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
                     defer chunker_mod.freeChunks(alloc, chunks);
+                    try desired_chunk_keys.ensureUnusedCapacity(alloc, chunks.len);
                     for (chunks) |chunk| {
-                        try desired_chunk_keys.append(alloc, try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id)));
+                        desired_chunk_keys.appendAssumeCapacity(try internal_keys.documentUnitChunkArtifactKeyAlloc(alloc, doc_key, entry.name, unit.unit_id, @intCast(chunk.chunk_id)));
                     }
                 }
             }
@@ -6579,7 +6456,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
             defer if (parsed_manifest) |parsed| parsed.deinit();
             const published = if (parsed_manifest) |*parsed| &parsed.value else null;
-            const from_generation = if (published) |h| h.generation else 0;
+            const from_generation = if (published) |h| h.generation else try extraction_completion.previousGeneration(alloc, existing_manifest);
             const must_force = force_reprocess and (request.reprocess_generation == 0 or from_generation < request.reprocess_generation);
 
             const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config);
@@ -6803,18 +6680,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const navigation_summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, request.doc_key, artifact_name);
             defer alloc.free(navigation_summary_key);
 
+            var operations = extraction_merge.Operations{};
             var previous_state = DocumentExtractionPreviousState{};
             defer previous_state.deinit(alloc);
             if (existing_state != null or existing_manifest != null) {
                 previous_state = try loadDocumentExtractionPreviousState(alloc, db, view, request.doc_key, artifact_name, existing_state);
-                for (previous_state.unit_keys) |previous_key| {
-                    if (containsDeleteKey(desired_unit_keys.items, previous_key)) continue;
-                    try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
-                }
-                for (previous_state.chunk_keys) |previous_key| {
-                    if (containsDeleteKey(desired_chunk_keys.items, previous_key)) continue;
-                    try appendOwnedKey(alloc, artifact_delete_keys, previous_key);
-                }
+                const Retire = struct {
+                    a: Allocator,
+                    keys: @TypeOf(artifact_delete_keys),
+
+                    pub fn remove(self: @This(), key: []const u8) !void {
+                        try appendOwnedKey(self.a, self.keys, key);
+                    }
+                };
+                const retire = Retire{ .a = alloc, .keys = artifact_delete_keys };
+                try operations.retire(alloc, .unit, previous_state.unit_keys, desired_unit_keys.items, retire);
+                try operations.retire(alloc, .chunk, previous_state.chunk_keys, desired_chunk_keys.items, retire);
                 if (existing_state != null and previous_state.recovered_from_store_scan) {
                     try appendOwnedKey(alloc, artifact_delete_keys, state_key);
                 }
@@ -6857,14 +6738,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const text_indexes: []const []const u8 = request.consumer_indexes;
 
             const chunk_range_base_index = documentExtractionUnitRangeCount(extraction.units);
+            var prior = extraction_merge.Units{ .entries = previous_state.unit_descriptors };
+            defer prior.deinit(alloc);
+            var range_index: usize = 0;
+            var range_end: usize = 0;
             for (extraction.units, desired_unit_descriptors, 0..) |unit, unit_descriptor, unit_index| {
-                const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, unit.unit_id);
-                defer alloc.free(unit_key);
-                const unit_range_id = try documentExtractionRangeIdAlloc(alloc, documentExtractionUnitRangeIndex(extraction.units, unit_index));
+                const unit_key = unit_descriptor.key;
+                if (unit_index == range_end) {
+                    if (unit_index != 0) range_index += 1;
+                    range_end = documentExtractionRangeEnd(extraction.units.len, extraction.units, unit_index);
+                }
+                const unit_range_id = try documentExtractionRangeIdAlloc(alloc, range_index);
                 defer alloc.free(unit_range_id);
                 const unit_route = documentExtractionRangeRoute(previous_child_ranges, unit_range_id, "unit", artifact_name);
-                const unit_unchanged = std.mem.eql(u8, unit_descriptor.key, unit_key) and
-                    unitDescriptorFingerprintMatches(previous_state.unit_descriptors, unit_key, unit_descriptor.fingerprint);
+                const unit_unchanged = try prior.contains(alloc, unit_index, unit_descriptor);
+                operations.include(unit_key, unit_unchanged);
                 if (unit_unchanged and
                     try documentUnitCanSkipLocalWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges))
                 {
@@ -6872,25 +6760,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_route);
                         defer alloc.free(payload);
                         try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
-                        if (text_indexes.len > 0) {
-                            const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                            errdefer {
-                                for (targets) |target| alloc.free(target.index_name);
-                                alloc.free(targets);
-                            }
-                            for (text_indexes, 0..) |index_name, i| {
-                                targets[i] = .{
-                                    .kind = .full_text,
-                                    .index_name = try alloc.dupe(u8, index_name),
-                                };
-                            }
-                            try documents.append(alloc, .{
-                                .key = try alloc.dupe(u8, unit_key),
-                                .action = .upsert,
-                                .cleaned_value = try alloc.dupe(u8, payload),
-                                .targets = targets,
-                            });
-                        }
+                        try appendInlineFullTextDocument(alloc, documents, unit_key, payload, text_indexes);
                         try appendDocumentUnitStoredChunkFullTextDocuments(alloc, view, request.doc_key, unit, documents);
                     } else {
                         try appendDocumentUnitStoredFullTextDocuments(alloc, view, request.doc_key, unit_key, unit, text_indexes, documents);
@@ -6900,25 +6770,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const payload = try documentUnitPayloadAlloc(alloc, request.doc_key, artifact_name, unit, unit_descriptor.fingerprint, source_url, extraction.content_type, unit_route);
                 defer alloc.free(payload);
                 try appendPreparedArtifactCopy(alloc, artifact_writes, unit_key, payload);
-                if (text_indexes.len > 0) {
-                    const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-                    errdefer {
-                        for (targets) |target| alloc.free(target.index_name);
-                        alloc.free(targets);
-                    }
-                    for (text_indexes, 0..) |index_name, i| {
-                        targets[i] = .{
-                            .kind = .full_text,
-                            .index_name = try alloc.dupe(u8, index_name),
-                        };
-                    }
-                    try documents.append(alloc, .{
-                        .key = try alloc.dupe(u8, unit_key),
-                        .action = .upsert,
-                        .cleaned_value = try alloc.dupe(u8, payload),
-                        .targets = targets,
-                    });
-                }
+                try appendInlineFullTextDocument(alloc, documents, unit_key, payload, text_indexes);
 
                 try appendDocumentUnitChunkWrites(alloc, db, view, request.doc_key, artifact_name, unit_key, unit_descriptor.fingerprint, unit, desired_chunk_keys.items, chunk_range_base_index, previous_child_ranges, artifact_writes, documents, dense_embeddings, sparse_embeddings, preparation_memo);
             }
@@ -6931,12 +6783,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 source_fingerprint,
                 extraction,
                 desired_unit_keys.items,
-                desired_unit_descriptors,
+                operations,
                 desired_chunk_keys.items,
                 previous_child_ranges,
-                previous_state.unit_keys,
-                previous_state.unit_descriptors,
-                previous_state.chunk_keys,
                 to_generation,
                 from_generation,
                 to_generation,
@@ -7267,27 +7116,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             try out.append(alloc, ']');
             return try out.toOwnedSlice(alloc);
-        }
-
-        pub fn countKeysNotIn(keys: []const []const u8, exclude_keys: []const []const u8) usize {
-            var count: usize = 0;
-            for (keys) |key| {
-                if (!containsDeleteKey(exclude_keys, key)) count += 1;
-            }
-            return count;
-        }
-
-        pub fn countUnitDescriptorsByFingerprintMatch(
-            descriptors: []const DocumentExtractionUnitDescriptor,
-            comparison: []const DocumentExtractionUnitDescriptor,
-            want_match: bool,
-        ) usize {
-            var count: usize = 0;
-            for (descriptors) |descriptor| {
-                const matched = unitDescriptorFingerprintMatches(comparison, descriptor.key, descriptor.fingerprint);
-                if (matched == want_match) count += 1;
-            }
-            return count;
         }
 
         pub fn decisionName(decision: resolver_lib.Decision) []const u8 {
@@ -7745,12 +7573,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             fingerprint: []const u8,
             extraction: document_extraction_mod.Result,
             unit_keys: []const []const u8,
-            unit_descriptors: []const DocumentExtractionUnitDescriptor,
+            operations: extraction_merge.Operations,
             chunk_keys: []const []const u8,
             previous_child_ranges: []const types.DocumentArtifactChildRange,
-            previous_unit_keys: []const []const u8,
-            previous_unit_descriptors: []const DocumentExtractionUnitDescriptor,
-            previous_chunk_keys: []const []const u8,
             manifest_generation: u64,
             from_generation: u64,
             to_generation: u64,
@@ -7853,12 +7678,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendJsonFieldString(alloc, &out, &merge_first, "operation_granularity", "unit_fingerprint");
             try appendJsonFieldName(alloc, &out, &merge_first, "operations");
             try out.append(alloc, '[');
-            var first_operation = true;
-            try appendDocumentExtractionUnitMergeOperation(alloc, &out, &first_operation, "keep", artifact_name, unit_descriptors, previous_unit_descriptors, true);
-            try appendDocumentExtractionUnitMergeOperation(alloc, &out, &first_operation, "upsert", artifact_name, unit_descriptors, previous_unit_descriptors, false);
-            try appendDocumentExtractionMergeOperation(alloc, &out, &first_operation, "upsert", "chunk", "derived_chunks", chunk_keys, &.{});
-            try appendDocumentExtractionMergeOperation(alloc, &out, &first_operation, "delete", "unit", artifact_name, previous_unit_keys, unit_keys);
-            try appendDocumentExtractionMergeOperation(alloc, &out, &first_operation, "delete", "chunk", "derived_chunks", previous_chunk_keys, chunk_keys);
+            try operations.append(alloc, &out, artifact_name, chunk_keys);
             try out.append(alloc, ']');
             try out.append(alloc, '}');
             try appendJsonFieldName(alloc, &out, &first, "coverage_plan");
@@ -8863,24 +8683,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc.free(item.state_value);
         }
 
-        pub fn fullTextTargetRefsAlloc(
-            alloc: Allocator,
-            text_indexes: []const []const u8,
-        ) ![]derived_types.DerivedTargetRef {
-            const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
-            errdefer {
-                for (targets) |target| alloc.free(target.index_name);
-                alloc.free(targets);
-            }
-            for (text_indexes, 0..) |index_name, i| {
-                targets[i] = .{
-                    .kind = .full_text,
-                    .index_name = try alloc.dupe(u8, index_name),
-                };
-            }
-            return targets;
-        }
-
         pub fn generatedConsumerSetsEqual(left: []const []const u8, right: []const []const u8) bool {
             if (left.len != right.len) return false;
             for (left, right) |a, b| if (!std.mem.eql(u8, a, b)) return false;
@@ -9353,7 +9155,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !DocumentExtractionPreviousState {
             if (existing_state) |state| {
                 if (DocumentExtractionPreviousState.decodeForArtifact(alloc, state, doc_key, artifact_name, S.ownerField(db, "core").*.index_manager)) |parsed| {
-                    return parsed;
+                    if (!parsed.publishing_chunks) return parsed;
+                    // A split backfill can have committed keys that were
+                    // never part of the last published child inventory.
+                    var incomplete = parsed;
+                    incomplete.deinit(alloc);
                 } else |err| switch (err) {
                     error.InvalidDocumentExtractionState => {},
                     else => return err,
@@ -12390,14 +12196,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc.free(incoming.*);
             incoming.* = &.{};
             return out;
-        }
-
-        pub fn unitDescriptorFingerprintMatches(descriptors: []const DocumentExtractionUnitDescriptor, key: []const u8, fingerprint: []const u8) bool {
-            if (fingerprint.len == 0) return false;
-            for (descriptors) |descriptor| {
-                if (std.mem.eql(u8, descriptor.key, key) and std.mem.eql(u8, descriptor.fingerprint, fingerprint)) return true;
-            }
-            return false;
         }
 
         pub fn upsertOwnedStoreWrite(
