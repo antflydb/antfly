@@ -653,6 +653,12 @@ pub fn renderEntries(comptime desc: DecodeAttention, comptime lang: Lang) []cons
     return renderParts(desc, lang, "// native-program:entry " ++ desc.name ++ "_partial\n" ++ renderHelpers(lang), "// native-program:entry " ++ desc.name ++ "_combine\n");
 }
 
+/// `renderEntries` for another storage of the schedule in a source that
+/// already holds the helpers: the two kernels only.
+pub fn renderEntriesSharingHelpers(comptime desc: DecodeAttention, comptime lang: Lang) []const u8 {
+    return renderParts(desc, lang, "// native-program:entry " ++ desc.name ++ "_partial\n", "// native-program:entry " ++ desc.name ++ "_combine\n");
+}
+
 fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime before_partial: []const u8, comptime before_combine: []const u8) []const u8 {
     @setEvalBranchQuota(200_000);
     const d: D = .{ .lang = lang };

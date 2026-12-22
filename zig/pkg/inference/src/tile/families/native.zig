@@ -182,6 +182,8 @@ pub const regions = r.regions(&.{
     // Single-query decode attention as the schedule every backend shares
     // (lib/tile/src/decode_attention.zig).
     r.metalSourceFamily("attention.decode_shared", @import("antfly_tile").decode_attention.renderEntries(.{ .name = "antfly_decode_attention_f16" }, .metal)),
+    // The same schedule over a dense F32 cache, whose rows are in key order.
+    r.metalSourceFamily("attention.decode_shared_f32", @import("antfly_tile").decode_attention.renderEntriesSharingHelpers(.{ .name = "antfly_decode_attention_f32", .key = .f32, .value = .f32 }, .metal)),
     r.cudaFamily("attention.block", @import("native/cuda_attention_block.zig")),
     r.cudaFamily("attention.f32_hd64_prefill", @import("native/cuda_attention_f32_hd64_prefill.zig")),
     r.cudaFamily("attention.gqa_fast", @import("native/cuda_attention_gqa_fast.zig")),

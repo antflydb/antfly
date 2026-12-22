@@ -56727,6 +56727,70 @@ test "Metal short-query cross attention uses tuned kernels with masked keys" {
     }
 }
 
+test "Metal dense F32 cross attention runs the shared decode schedule for one and several queries" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime;
+    const heads = 3;
+    const dim = 64;
+    const width = heads * dim;
+    var prng = std.Random.DefaultPrng.init(0x5eed_d3c0);
+    const random = prng.random();
+    // 1500 keys is a ragged last chunk; 256 is the schedule's floor.
+    for ([_]usize{ 256, 1500 }) |keys| {
+        const k_values = try a.alloc(f32, keys * width);
+        defer a.free(k_values);
+        const v_values = try a.alloc(f32, keys * width);
+        defer a.free(v_values);
+        for (k_values) |*value| value.* = random.float(f32) * 2 - 1;
+        for (v_values) |*value| value.* = random.float(f32) * 2 - 1;
+        const k = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ @intCast(keys), width }));
+        defer cb.free(k);
+        const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ @intCast(keys), width }));
+        defer cb.free(v);
+        for ([_]usize{ 1, 4 }) |queries| {
+            const q_values = try a.alloc(f32, queries * width);
+            defer a.free(q_values);
+            for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
+            const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ @intCast(queries), width }));
+            defer cb.free(q);
+            const before = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+            const output = try cb.crossAttention(q, k, v, null, 1, queries, keys, heads, dim);
+            defer cb.free(output);
+            const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+            try std.testing.expectEqual(before.shared_decode_attention_calls + queries, after.shared_decode_attention_calls);
+            const actual = try cb.toFloat32(output, a);
+            defer a.free(actual);
+            const scores = try a.alloc(f64, keys);
+            defer a.free(scores);
+            for (0..queries) |row| for (0..heads) |head| {
+                var best = -std.math.inf(f64);
+                for (scores, 0..) |*score, key| {
+                    var dot: f64 = 0;
+                    for (0..dim) |e| dot += @as(f64, q_values[row * width + head * dim + e]) * k_values[key * width + head * dim + e];
+                    score.* = dot / 8.0;
+                    best = @max(best, score.*);
+                }
+                var denom: f64 = 0;
+                for (scores) |*score| {
+                    score.* = @exp(score.* - best);
+                    denom += score.*;
+                }
+                for (0..dim) |e| {
+                    var value: f64 = 0;
+                    for (scores, 0..) |score, key| value += score * v_values[key * width + head * dim + e];
+                    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value / denom)), actual[row * width + head * dim + e], 2e-5);
+                }
+            };
+        }
+    }
+}
+
 test "Metal assigned suffix attention preserves causal positions and sliding window" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
@@ -58790,6 +58854,118 @@ test "Metal escaped charged output retirement never hides backing in an unrelate
     frame_open = false;
     _ = @import("../execution/resource_retirement.zig").pollRawController(&controller);
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backendTotalBytes());
+}
+
+const StreamedPreparedUse = struct {
+    retained: std.atomic.Value(u32) = .init(0),
+    released: std.atomic.Value(u32) = .init(0),
+    uncertain: std.atomic.Value(u32) = .init(0),
+
+    extern fn antfly_metal_prepared_use_scope_begin(runtime: ?*metal_runtime_mod.RawMetalDecodeRuntime, context: *anyopaque, retain_use: *const fn (*anyopaque) callconv(.c) void, release_use: *const fn (*anyopaque) callconv(.c) void, uncertain_use: *const fn (*anyopaque) callconv(.c) void, scope_nonce: *u64) c_int;
+    extern fn antfly_metal_prepared_use_scope_end(runtime: ?*metal_runtime_mod.RawMetalDecodeRuntime, nonce: u64) c_int;
+
+    fn retain(raw: *anyopaque) callconv(.c) void {
+        const self: *StreamedPreparedUse = @ptrCast(@alignCast(raw));
+        _ = self.retained.fetchAdd(1, .monotonic);
+    }
+    fn release(raw: *anyopaque) callconv(.c) void {
+        const self: *StreamedPreparedUse = @ptrCast(@alignCast(raw));
+        _ = self.released.fetchAdd(1, .monotonic);
+    }
+    fn uncertainUse(raw: *anyopaque) callconv(.c) void {
+        const self: *StreamedPreparedUse = @ptrCast(@alignCast(raw));
+        _ = self.uncertain.fetchAdd(1, .monotonic);
+    }
+    fn register(self: *StreamedPreparedUse, runtime: *metal_runtime_mod.RawMetalDecodeRuntime) c_int {
+        return metal_runtime_mod.antfly_metal_frame_retain_prepared_use(runtime, self, retain, release, uncertainUse);
+    }
+    /// Completion handlers run on a driver thread after the wait returns.
+    fn expectReleased(self: *const StreamedPreparedUse, count: u32) !void {
+        var spins: usize = 0;
+        while (self.released.load(.monotonic) != count and spins < 2000) : (spins += 1) platform.time.sleepNs(std.time.ns_per_ms);
+        try std.testing.expectEqual(count, self.released.load(.monotonic));
+        try std.testing.expectEqual(@as(u32, 0), self.uncertain.load(.monotonic));
+    }
+};
+
+test "Metal streamed frame parts each hold and release their own prepared uses" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    var cb = context.computeBackend();
+    const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.ExpectedMetalRuntime;
+    const ones: [64]f32 = @splat(1);
+    const input = try auditDeviceTensor(compute, &cb, &ones, &.{64});
+    defer cb.free(input);
+
+    // Submitted: the first part's ticket retires with that part, and work
+    // encoded after the hand-off registers on the part that carries it.
+    {
+        var use = StreamedPreparedUse{};
+        try metal_runtime_mod.beginFrame(runtime);
+        errdefer if (metal_runtime_mod.hasActiveFrame(runtime)) metal_runtime_mod.cancelFrame(runtime) catch {};
+        try std.testing.expectEqual(@as(c_int, 0), use.register(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), use.register(runtime));
+        try std.testing.expectEqual(@as(u32, 1), use.retained.load(.monotonic));
+        const first = try cb.add(input, input);
+        defer cb.free(first);
+        try std.testing.expectEqual(@as(c_int, 1), metal_runtime_mod.antfly_metal_decode_runtime_stream_active_frame(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), use.register(runtime));
+        try std.testing.expectEqual(@as(u32, 2), use.retained.load(.monotonic));
+        const second = try cb.add(first, input);
+        defer cb.free(second);
+        try metal_runtime_mod.submitFrame(runtime);
+        try metal_runtime_mod.waitFrame(runtime);
+        try use.expectReleased(2);
+        const values = try cb.toFloat32(second, a);
+        defer a.free(values);
+        for (values) |value| try std.testing.expectEqual(@as(f32, 3), value);
+    }
+
+    // An open scope takes a ticket on the part that follows a hand-off.
+    {
+        var use = StreamedPreparedUse{};
+        try metal_runtime_mod.beginFrame(runtime);
+        errdefer if (metal_runtime_mod.hasActiveFrame(runtime)) metal_runtime_mod.cancelFrame(runtime) catch {};
+        var nonce: u64 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), StreamedPreparedUse.antfly_metal_prepared_use_scope_begin(runtime, &use, StreamedPreparedUse.retain, StreamedPreparedUse.release, StreamedPreparedUse.uncertainUse, &nonce));
+        var scope_open = true;
+        errdefer if (scope_open) {
+            _ = StreamedPreparedUse.antfly_metal_prepared_use_scope_end(runtime, nonce);
+        };
+        const first = try cb.add(input, input);
+        defer cb.free(first);
+        try std.testing.expectEqual(@as(c_int, 1), metal_runtime_mod.antfly_metal_decode_runtime_stream_active_frame(runtime));
+        try std.testing.expectEqual(@as(u32, 2), use.retained.load(.monotonic));
+        const second = try cb.add(first, input);
+        defer cb.free(second);
+        scope_open = false;
+        try std.testing.expectEqual(@as(c_int, 0), StreamedPreparedUse.antfly_metal_prepared_use_scope_end(runtime, nonce));
+        try metal_runtime_mod.submitFrame(runtime);
+        try metal_runtime_mod.waitFrame(runtime);
+        try use.expectReleased(2);
+    }
+
+    // Cancelled after a hand-off: the committed part completes and releases
+    // its ticket, and the part that never ran returns its own.
+    {
+        var use = StreamedPreparedUse{};
+        try metal_runtime_mod.beginFrame(runtime);
+        errdefer if (metal_runtime_mod.hasActiveFrame(runtime)) metal_runtime_mod.cancelFrame(runtime) catch {};
+        try std.testing.expectEqual(@as(c_int, 0), use.register(runtime));
+        const first = try cb.add(input, input);
+        defer cb.free(first);
+        try std.testing.expectEqual(@as(c_int, 1), metal_runtime_mod.antfly_metal_decode_runtime_stream_active_frame(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), use.register(runtime));
+        const second = try cb.add(first, input);
+        defer cb.free(second);
+        try metal_runtime_mod.cancelFrame(runtime);
+        try use.expectReleased(2);
+        try std.testing.expectEqual(@as(u32, 2), use.retained.load(.monotonic));
+    }
 }
 
 test "Metal charged legacy exports retire across 64 fixed quota generations" {
