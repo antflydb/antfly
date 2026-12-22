@@ -25396,6 +25396,18 @@ pub const DB = struct {
             self.scheduleInactiveRepairShadowCleanup();
         }
 
+        // Shadow replay advances the posting root independently of the
+        // exact-vector plane. Reconcile the installed index after releasing
+        // apply and catalog ownership, including on workerless databases.
+        // Online publication revalidates the primary tip before installing.
+        if (cfg.kind == .dense_vector) {
+            _ = try self.publishVectorBlockBasesOnlineReported(.{
+                .only_index = cfg.name,
+                .require_quiescence = false,
+                .cancel_check = options.cancel_check,
+            });
+        }
+
         return .{
             .reprocessed = reprocessed_this_pass,
             .applied_sequence = final_target,

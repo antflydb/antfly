@@ -26,6 +26,17 @@ targets=(antfly-placement-planner-test antfly-data-runtime-test antfly-statement
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
+# Keep the broad storage suite out of the short feedback stages.
+dense_checks=()
+if [[ "$stage" == release ]]; then
+    targets+=(antfly-cold-split-test)
+    dense_checks+=(
+        "dense replacement publishes a vector acknowledged after its build snapshot"
+        "DB query snapshot activates for public single-dense request envelopes"
+        "dense bulk-ingest populates primary ordinal pages for identical pinned sources only"
+        "dense scoped snapshot keeps two tenant rankings across physical publication"
+    )
+fi
 mkdir -p .zig-cache
 reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
 echo "Statement qualification reports in $reports"
@@ -39,6 +50,7 @@ zig build "${targets[@]}" \
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
+    ${dense_checks[@]+"${dense_checks[@]}"} \
     "placement planner counts established voters outside an incremental planning pass" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "rejects an advanced physical interval before apply" \

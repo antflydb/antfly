@@ -60150,6 +60150,21 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
     try db.batch(.{ .deletes = &.{"doc:a"} });
     var after_delete = try db.searchWithDenseProfile(alloc, req);
     defer after_delete.result.deinit();
+    if (!with_authority) {
+        // With replay stopped, the old posting/primary pair still proves
+        // revision one. The delete belongs to a later primary revision.
+        try std.testing.expectEqualStrings(expected_route, after_delete.dense_profile.?.search_route);
+        try std.testing.expectEqual(@as(u64, 1), after_delete.result.read_revision.?);
+        try std.testing.expectEqual(@as(u64, 2), after_delete.result.target_revision.?);
+        try std.testing.expectEqual(@as(u32, 1), after_delete.result.total_hits);
+        try std.testing.expectEqualStrings("doc:a", after_delete.result.hits[0].id);
+        var current = req;
+        current.read_mode = .at_least;
+        current.minimum_revision = after_delete.result.target_revision;
+        current.execution_deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_ms;
+        try std.testing.expectError(error.Timeout, db.search(alloc, current));
+        return;
+    }
     if (after_delete.dense_profile) |profile| try std.testing.expect(!std.mem.startsWith(u8, profile.search_route, "hbc_snapshot"));
     try std.testing.expectEqual(@as(u32, 0), after_delete.result.total_hits);
 }
