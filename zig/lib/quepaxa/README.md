@@ -1132,6 +1132,26 @@ while each voter is offline, then verifies acknowledged state and exact
 catalog receipts after reopening cold majorities.
 [Distributed rolling restarts](../../bench/consensus/README.md#rolling-restarts-of-the-distributed-servers)
 
+The [backlog variant](../../e2e/antfly/test_replication_recovery.py)
+adds eight writes while each data voter is offline. Each write inserts a
+unique row and overwrites the same shared row. After a cold restart both
+surviving gateways must return all 31 rows by strong lookup, SQL and
+full-text search. The search also checks that superseded terms are gone.
+
+An interrupted index rebuild must resume from its own snapshot and repair
+intent. The serving index can advance under the same name while the
+candidate is paused. Borrowing its position caused one QuePaxa voter to
+report complete replay with five of seven documents. The [storage tests](../../pkg/antfly-embedded/src/storage/db/db.zig)
+force that ordering during replay and activation. With separate checkpoints
+the original rolling scenario passed 32 consecutive QuePaxa runs.
+
+Raft placement fallback now leaves the receiving voter time for a leader
+hop before starting a blind forward. An observed 58 ms transport budget
+left just 8 ms after the response reserve. A timeout after possible
+delivery still returns an unknown outcome. Both rolling scenarios passed
+on each engine with the combined changes, followed by ten more Raft runs
+of the original scenario. These were stripped Debug correctness checks.
+
 The public transaction suite runs the same cross-table optimistic transaction on three metadata voters and three data voters, with Raft or QuePaxa in both roles. It verifies two separate shard groups and checks that each publishes its committed row at the default sync level and at `write`. It also submits a write-level transaction through an API process that hosts neither group. [Public transaction suite](../../e2e/antfly/test_transactions.py)
 
 A shared foreign-key cascade test passes for both engines when a participant voter crashes after the coordinator commits or when the proxy drops the reply to an applied participant decision. QuePaxa also passes when the submitting API process is killed after the durable decision with participant delivery still blocked. The test checks that the original rows disappear on all voters and that the same key can be reused with UNIQUE and foreign-key enforcement active. In QuePaxa, a recovery attempt holds one committed shard ownership token through delivery, acknowledgement, and cleanup. A stale token is rejected at publication and the current owner can finish the work. [Foreign-key recovery suite](../../e2e/antfly/test_relational_integrity_recovery.py) · [Shard work handoff test](../../pkg/antfly/src/data_runtime_test_root.zig)

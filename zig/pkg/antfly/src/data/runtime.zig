@@ -25153,7 +25153,7 @@ pub const DataServer = struct {
         if (local.node_id == remote.node_id) return false;
         // A lost or ambiguous reply must never fall back to a second
         // submission. The forwarding client separates that from refusal.
-        return self.forwardBatchToReplica(alloc, group, table_name, req, local.node_id, remote.node_id, remote.base_uri, deadline, route, false, identity) catch |err| switch (err) {
+        return self.forwardBatchToReplica(alloc, group, table_name, req, local.node_id, remote.node_id, remote.base_uri, deadline, route, .quepaxa, identity) catch |err| switch (err) {
             error.StorageReadTemporarilyUnavailable => false,
             else => err,
         };
@@ -25203,7 +25203,7 @@ pub const DataServer = struct {
                         uri,
                         deadline,
                         route,
-                        false,
+                        .quepaxa,
                         identity,
                     ) catch |err| switch (err) {
                         // A typed refusal proves that no proposal was dispatched.
@@ -25255,10 +25255,30 @@ pub const DataServer = struct {
             base_uri,
             deadline_ns,
             route,
-            request_campaign_consumed,
+            .{ .raft_placement = request_campaign_consumed },
             if (route.write_identity) |identity| .{ .id = identity.id } else null,
         );
     }
+
+    const ReplicaForward = union(enum) {
+        quepaxa,
+        raft_placement: bool,
+
+        fn context(self: @This(), now_ns: u64, deadline_ns: u64, route: DataRaftBatchRoute) ?antfly.public_api.internal_batch_forwarding.Context {
+            const campaign_consumed = switch (self) {
+                .quepaxa => false,
+                .raft_placement => |consumed| consumed,
+            };
+            const forwarding = dataRaftBatchForwardingAt(now_ns, deadline_ns, route, campaign_consumed) orelse return null;
+            // A blind placement may itself have to reach the elected leader.
+            // Leave that hop a response reserve and one leader retry interval.
+            // Otherwise keep waiting locally without risking a lost reply.
+            if (self == .raft_placement and forwarding.forwards_remaining != 0 and
+                dataRaftForwardedLeaderWaitNs(forwarding) < data_raft_forward_response_reserve_ns + data_raft_batch_leader_retry_sleep_ns)
+                return null;
+            return forwarding;
+        }
+    };
 
     fn forwardBatchToReplica(
         self: *DataServer,
@@ -25271,7 +25291,7 @@ pub const DataServer = struct {
         base_uri: []const u8,
         deadline_ns: u64,
         route: DataRaftBatchRoute,
-        request_campaign_consumed: bool,
+        destination: ReplicaForward,
         identity: ?antfly.public_api.internal_batch_forwarding.RequestIdentity,
     ) !bool {
         if (self.read_endpoint_backoff.coolingDown(base_uri, self.dataRaftMonotonicNs())) return false;
@@ -25291,12 +25311,12 @@ pub const DataServer = struct {
         );
         const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, req);
         defer alloc.free(body);
-        const forwarding = self.nextDataRaftBatchForwarding(deadline_ns, route, request_campaign_consumed) orelse return false;
         const encoded_route_fence = if (route.write_route_fence) |fence|
             try std.json.Stringify.valueAlloc(alloc, fence, .{})
         else
             null;
         defer if (encoded_route_fence) |encoded| alloc.free(encoded);
+        const forwarding = destination.context(self.dataRaftMonotonicNs(), deadline_ns, route) orelse return false;
         try self.reachDataRequestLifecycle(.{
             .phase = .remote_forward_started,
             .group_id = group_id,
@@ -68975,6 +68995,17 @@ fn consumerTests() type {
 
             const now_ns = std.time.ns_per_s;
             const deadline_ns = now_ns + 500 * std.time.ns_per_ms;
+            const placement: DataServer.ReplicaForward = .{ .raft_placement = true };
+            const direct: DataServer.ReplicaForward = .quepaxa;
+            const route = DataRaftBatchRoute{ .discovery = .catalog };
+            const late = now_ns + 58 * std.time.ns_per_ms;
+            try std.testing.expect(placement.context(now_ns, late, route) == null);
+            try std.testing.expectEqual(@as(u32, 8), direct.context(now_ns, late, route).?.remaining_ms);
+            const minimum = now_ns + 2 * data_raft_forward_response_reserve_ns + data_raft_batch_leader_retry_sleep_ns;
+            try std.testing.expect(placement.context(now_ns, minimum - 1, route) == null);
+            const admitted = placement.context(now_ns, minimum, route).?;
+            try std.testing.expect(!admitted.campaign_allowed);
+            try std.testing.expectEqual(@as(u8, 1), admitted.forwards_remaining);
             const consumed_campaign_forwarding = DataServer.dataRaftBatchForwardingAt(
                 now_ns,
                 deadline_ns,
