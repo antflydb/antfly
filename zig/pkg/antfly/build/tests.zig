@@ -5126,6 +5126,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "shared LSM cache yields to foreground aggregate admission",
         "shared LSM resource reclaimer",
         "native read scratch pool",
+        "leann managed reembed cache",
         "lsm backend resource manager throttles projected immutable state",
         "lsm backend resource manager reclaims local durable state before rejecting",
         "lsm local byte budget evicts cache ownership but charges pinned payload until final release",
