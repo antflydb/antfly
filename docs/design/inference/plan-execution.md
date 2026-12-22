@@ -2087,6 +2087,87 @@ What changed to get here:
   checkpoint as its complete shard set, merges it, re-parses the merged
   file and only then removes the shards and writes the receipt.
 
+## Gemma 4 CUDA prefill on the GB10, 2026-12-22
+
+Warm servers, one request at a time with `max_tokens` 1 and a prompt
+prefix that changes per request, seven requests an arm with the arms
+alternated, GPU otherwise idle. Milliseconds, median (the spread was
+under 3% unless noted); llama.cpp is v1.2.0 with the same GGUF. The
+token ids of every row are those of the previous build.
+
+| Model | Prompt tokens | Before | Now | llama.cpp |
+|-------|---------------|--------|-----|-----------|
+| E2B | 31 | 18.9 | 19.3 | 22.4 |
+| E2B | 198 | 26.4 | 26.5 | 31.7 |
+| E2B | 801 | 69.6 | 49.5 | 60.1 |
+| E2B | 3,481 | 442 | 205 | 179 |
+| E4B | 31 | 44.7 | 44.2 | 44.7 |
+| E4B | 198 | 60.0 | 59.7 | 63.2 |
+| E4B | 801 | 131 | 132 | 143 |
+| E4B | 3,481 | 532 | 530 | 472 |
+| A4B | 35 | 120 | 120 | 101 |
+| A4B | 202 | 212 | 152 | 157 |
+| A4B | 805 | 632-648 | 635 | 385 |
+| A4B | 3,485 | 2,710-2,793 | 2,697 | 1,202 |
+
+Decode on the same servers: E2B 131 against 121 tok/s, E4B 72 against 68,
+A4B 83 against 80 to 85. The two A4B ranges are the same configuration on
+two server starts; the change at those lengths is inside that spread.
+
+Two changes:
+
+- **Single-KV prefill attention.** A model with one KV head (E2B) kept the
+  16-row MMA prefill tiles up to 8,192 keys and only then took the wide
+  flash kernel E4B already uses. With a synchronization after every
+  launch, the 30 attention launches of a 3,473-token prompt were 263 of
+  431 ms of GPU time on the tiles and 26 of 193 ms on the flash kernel.
+  The flash kernel now serves a single-KV prefill past 512 keys
+  (`ANTFLY_INFERENCE_CUDA_SINGLE_KV_FLASH_MIN_KEYS=8192` restores the
+  tiles). Below 512 keys the two kernels' sums differ enough to change a
+  greedy continuation of the short baseline prompt, so short prompts keep
+  the tiles.
+- **Routed expert tiles below a full packet.** The grouped 16x8 MMA tiles
+  of the resident A4B expert projections were taken only for 256-row
+  packets; a short prompt and the tail packet of a long one ran the
+  per-route row kernels. They now start at 64 rows
+  (`ANTFLY_INFERENCE_CUDA_ROUTED_TILE_MIN_ROWS=256` restores full packets
+  only). Below 64 rows the tiles are slower, because every expert's
+  routes are padded to whole tiles.
+
+Where a 3,473-token prefill spends its GPU time now (synchronized
+launches; these sums match the wall time within 10%):
+
+- E2B, 193 ms: vendor GEMM 80, the GELU-gate multiply 17, the PLE gate
+  slice 16, attention 26, F32 to BF16 conversion 13, norms and rotary
+  the rest.
+- E4B, 502 ms: vendor GEMM 247, the gate multiply 44, the PLE gate slice
+  38, F32 to BF16 conversion 33, attention 41, residual norms 22.
+- A4B, 2.64 s over 17,400 launches: routed expert tiles 1,015 (gate/up
+  686, down 330), paged two-stage attention 790, and the dense
+  projections 650 (291 of it dequantizing each Q4_0 weight to BF16 again
+  for every 256-row packet, 282 the vendor GEMM, 70 the activation
+  conversion).
+
+What is left against llama.cpp is in that list. E2B and E4B are 12 to 15%
+behind at 3,500 tokens and the elementwise passes around the GEMMs are
+the part not shared with it. A4B is behind by 2.2 times at 3,500 tokens:
+llama.cpp runs every Q4_0 product, routed or dense, as one integer
+tensor-core kernel on quantized activations and attends with one flash
+kernel, where the A4B path dequantizes dense weights per packet and reads
+its TurboQuant KV pages in two stages. Tried and not kept: resident BF16
+mirrors of the 205 dense A4B weights (identical ids, about 5% at 3,500
+tokens and more below 1,000, but 3.1 GiB past the resident envelope), and
+the Q16 flash prefill for A4B at all lengths (2.95 to 2.55 s in a debug
+build, but it reads unquantized keys and the ids change).
+
+A plan frame recorded without an executable was launched anyway: the
+graph handle type is nullable and `keepLog` returned it inside an
+optional, so "no executable yet" arrived as a present null handle.
+`cuGraphLaunch(NULL)` failed with `CUDA_ERROR_INVALID_VALUE`, which was
+logged once per request for Qwen3 generation and Nemotron 3 diarization,
+and the segment ran again without a frame. The first recording now takes
+the ordinary executable path; output and timing are unchanged.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
