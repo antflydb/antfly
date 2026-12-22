@@ -1868,6 +1868,17 @@ read-committed transaction once if its first read receives the retryable
 snapshot refusal (SQLSTATE `40001`). The original repeatable-read snapshot
 check still runs once.
 
+The [December 22 stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-22-120-debug-macos-arm64.json)
+at `3675dc1e5f` passed all 120 pairs with recovery enabled (240 cases
+in 7,488.05 seconds). Both engines succeeded on 241 routes and had
+rejection coverage only on eight. The run includes the rolling index
+backlog case after isolating replacement replay progress and reserving
+time for the Raft leader hop. Server SHA-256 was
+`5d74a9af87564b0725f30c634f494e37c86bb52db704c044bf5ae5b8cd6559ae`.
+The 12 catalog pairs added in `e3f93ab13d` passed separately on that
+binary, along with two mixed-backend cases and six PostgreSQL cases.
+The archived report covers the 120 pairs selected at launch.
+
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
 resolver progress. A cold savepoint test also received a precommit abort.
