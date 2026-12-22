@@ -13449,7 +13449,7 @@ static NSString *antfly_metal_shader_source(void) {
            "        device packed_float4 *results = (device packed_float4 *)(output + row_base);\n"
            "        const uint vectors = p.hidden_size / 4u;\n"
            "        float inv_rms = 0.0f;\n"
-           "        if (cooperative && grid.x == 32u && p.hidden_size == 2816u && (p.rows == 896u || p.rows == 166u)) {\n"
+           "        if (cooperative && grid.x == 32u && (vectors & 31u) == 0u) {\n"
            "            // Stage consecutive packed vectors while retaining the scalar sum order.\n"
            "            float sum = 0.0f;\n"
            "            for (uint base = 0; base < vectors; base += 32u) {\n"
@@ -40594,7 +40594,6 @@ static void antfly_metal_dispatch_scalar_norm_rows(
 ) {
     // Keep the ordinary math library and scalar accumulation order. The packed
     // specialization reads four consecutive values per load on resident prompt rows.
-    bool packed_rows = false;
     if (runtime->resident_packed_norm_enabled && antfly_metal_resident_decode_request && hidden_size == 2816 &&
         (rows == 870 || rows == 896 || rows == 166)) {
         if (!runtime->resident_packed_norm_pipeline) {
@@ -40604,10 +40603,8 @@ static void antfly_metal_dispatch_scalar_norm_rows(
                 runtime->resident_packed_norm_pipeline.maxTotalThreadsPerThreadgroup < runtime->rms_norm_rows_pipeline.maxTotalThreadsPerThreadgroup)
                 runtime->resident_packed_norm_enabled = false;
         }
-        if (runtime->resident_packed_norm_enabled) {
+        if (runtime->resident_packed_norm_enabled)
             antfly_metal_set_compute_pipeline(encoder, runtime->resident_packed_norm_pipeline);
-            packed_rows = true;
-        }
     }
     if (antfly_metal_ordered_scalar_norm_rows(runtime, rows, hidden_size, grouped_prefill)) {
         // The first lane in each row preserves its scalar sum order.
@@ -40626,8 +40623,9 @@ static void antfly_metal_dispatch_scalar_norm_rows(
     // With a row per SIMD group the kernel stages each row's values across
     // the group's lanes and keeps the serial sum order, so the result is the
     // one-thread-per-row schedule's bit for bit. It needs two rows to tell
-    // the grid apart and four-value vectors.
-    if (!packed_rows && rows > 1 && (hidden_size & 3u) == 0 && runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u) {
+    // the grid apart and four-value vectors. The packed specialization
+    // stages the same way for its 32-lane width.
+    if (rows > 1 && (hidden_size & 3u) == 0 && runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u) {
         static int staged = -1;
         if (staged < 0) staged = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_STAGED_ROW_RMS")) ? 0 : 1;
         if (staged) {

@@ -73,7 +73,7 @@ fn packedRowRms(comptime gather: bool) []const u8 {
     \\        const uint vectors = p.hidden_size / 4u;
     \\        float inv_rms = 0.0f;
     ++ "\n" ++ (if (gather)
-        \\        if (cooperative && grid.x == 32u && p.hidden_size == 2816u && (p.rows == 896u || p.rows == 166u)) {
+        \\        if (cooperative && grid.x == 32u && (vectors & 31u) == 0u) {
         \\            // Stage consecutive packed vectors while retaining the scalar sum order.
         \\            float sum = 0.0f;
         \\            for (uint base = 0; base < vectors; base += 32u) {
