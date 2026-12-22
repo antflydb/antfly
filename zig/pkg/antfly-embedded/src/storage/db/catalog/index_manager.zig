@@ -5639,6 +5639,18 @@ pub const IndexManager = struct {
         return true;
     }
 
+    fn prepareNativeVectorBlockAtPostingSequence(self: *IndexManager, entry: *DenseIndex, sequence: u64) !void {
+        if (!self.vectorBlockReadyAtSequenceAndCount(sequence, entry, entry.index.stats().active_count)) {
+            if (!try self.compactVectorBlockGenerationAtStableTip(entry, sequence))
+                return error.VectorBlockSourceCoveragePending;
+        }
+        // A concurrent append may survive compaction as a newer WAL suffix.
+        if (self.vector_block_projection_dirty.load(.acquire) or
+            entry.index.experimentalPostingDurableAppliedSequence() != sequence or
+            !self.vectorBlockReadyAtSequenceAndCount(sequence, entry, entry.index.stats().active_count))
+            return error.VectorBlockSourceCoveragePending;
+    }
+
     fn ensureVectorBlockBaseAtAppliedSequenceWithEncoding(self: *IndexManager, name: []const u8, applied_sequence: u64, require_storage_encoding: bool, allow_primary_snapshot: bool) !void {
         if (self.vector_block_storage == null) return;
         const entry = self.denseIndex(name) orelse return error.IndexNotFound;
@@ -13027,7 +13039,16 @@ pub const IndexManager = struct {
         if (healthy and !entry.index.nativePostingAccelerationPending() and
             (!options.require_storage_encoding or self.vectorBlockUsesDesiredEncoding())) return .{ .published = published, .deferred = deferred };
         const sequence = entry.index.experimentalPostingDurableAppliedSequence() orelse return .{ .published = published, .deferred = deferred };
-        if (sequence != primary.lastReplaySequence(0)) {
+        // A source-only tail (for example an enrichment receipt) can leave
+        // both native ledgers at the same earlier boundary indefinitely.
+        // Only compact that exact transaction chain. Never read a newer
+        // primary snapshot or advance coverage on behalf of replay.
+        const primary_tip = primary.lastReplaySequence(0);
+        const native_only = sequence < primary_tip;
+        if (sequence > primary_tip or (native_only and
+            (!entry.native_physical_v2 or self.vector_block_projection_dirty.load(.acquire) or
+                (options.require_storage_encoding and !self.vectorBlockUsesDesiredEncoding()))))
+        {
             deferred = true;
             return .{ .published = published, .deferred = deferred };
         }
@@ -13058,7 +13079,11 @@ pub const IndexManager = struct {
             self.vector_block_stable_tip_index.store(0, .release);
             self.vector_block_stable_tip_finalizing.store(false, .release);
         };
-        self.ensureVectorBlockBaseForEntryAtAppliedSequenceWithEncoding(entry, sequence, options.require_storage_encoding, options.allow_primary_snapshot) catch |err| switch (err) {
+        const preparation = if (native_only)
+            self.prepareNativeVectorBlockAtPostingSequence(entry, sequence)
+        else
+            self.ensureVectorBlockBaseForEntryAtAppliedSequenceWithEncoding(entry, sequence, options.require_storage_encoding, options.allow_primary_snapshot);
+        preparation catch |err| switch (err) {
             error.PostingCheckpointSequenceMismatch,
             error.VectorBlockSnapshotAdvancedWithoutWal,
             error.VectorBlockGenerationReservationLost,
@@ -57121,6 +57146,82 @@ test "authoritative posting capture starts inside an existing replay session" {
         error.PostingWalCaptureSuperseded,
         manager.finishDensePostingSidecarCaptureLeaseByName("dv_v1", second_lease, 0),
     );
+}
+
+test "native projection compacts a matched WAL behind a source-only tail" {
+    const alloc = std.testing.allocator;
+    var runtime = std.Io.Threaded.init(alloc, .{});
+    defer runtime.deinit();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var memory = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var manager = try IndexManager.initWithOptions(alloc, path, .{ .resource_manager = &resources });
+    defer manager.deinit();
+    manager.setIo(runtime.io());
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "completion",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
+    }});
+    const entry = manager.denseIndex("completion").?;
+    const Loader = struct {
+        fn load(_: *anyopaque, a: Allocator, _: u64, _: []const u8) ![]f32 {
+            return a.dupe(f32, &.{ 1, 0 });
+        }
+    };
+    var context: u8 = 0;
+    entry.index.setExternalVectorLoader(&context, Loader.load);
+    entry.index.setExperimentalPostingAuthorityTransitionPermitted(true);
+    try entry.index.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = true });
+    try entry.index.beginExperimentalPostingMutationCapture();
+    try entry.index.batchInsertWithMetadataOptions(&.{.{ .vector_id = 1, .vector = &.{ 1, 0 }, .metadata = "doc:1" }}, .{ .skip_vector_store = true });
+    try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
+
+    // No-backfill setup skips catalog publication. Model the native root
+    // only after its authoritative posting WAL is durable.
+    entry.native_physical_v2 = true;
+    manager.primary_store = &store;
+    manager.setVectorBlockStorage(memory.storage());
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    const old = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:1", "completion");
+    defer alloc.free(old);
+    const scopes = try manager.vectorBlockArtifactScopesAlloc();
+    defer alloc.free(scopes);
+    try store.appendReplayOpaque(alloc, 1, "source");
+    try store.appendReplayOpaque(alloc, 2, "receipt");
+    const tip = store.lastReplaySequence(0);
+    try std.testing.expectEqual(@as(u64, 2), tip);
+    {
+        var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .artifact_scopes = scopes, .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = old, .source_sequence = 1, .revision = 1, .vector = &.{ 1, 0 } }}, 1, .{});
+    }
+    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    test_vector_block_primary_snapshot_builds.store(0, .release);
+    manager.vector_block_projection_dirty.store(true, .release);
+    const blocked = try manager.publishVectorBlockBaseForEntryOnlineReported(entry, .{});
+    try std.testing.expect(blocked.deferred);
+    try std.testing.expect(!manager.vectorBlockReadyAtSequenceAndCount(1, entry, 1));
+
+    manager.vector_block_projection_dirty.store(false, .release);
+    _ = try manager.publishVectorBlockBaseForEntryOnlineReported(entry, .{});
+    try std.testing.expect(manager.vectorBlockReadyAtSequenceAndCount(1, entry, 1));
+    try std.testing.expect(!manager.vectorBlockReadyAtSequenceAndCount(tip, entry, 1));
+    try std.testing.expectEqual(@as(?u64, 1), entry.index.experimentalPostingDurableAppliedSequence());
+    try std.testing.expectEqual(@as(usize, 0), test_vector_block_primary_snapshot_builds.load(.acquire));
 }
 
 test "posting capacity rejection preserves exact vector capture through retry and reopen" {

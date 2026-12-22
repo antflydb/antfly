@@ -12524,6 +12524,20 @@ assignment may verify a current receipt after resolving the model
 revision. The focused producer test checks that a changed revision
 cannot trigger inference through this path.
 
+A follower can have matching native postings, vector WAL and replay
+at sequence N while the primary has advanced to N+1. Online publication
+can compact the clean native generation at N without scanning the newer
+primary or advancing the coverage certificate. It rechecks the posting
+sequence and vector cardinality after compaction. Dirty projections
+and unmatched sequences still defer.
+
+Stripped macOS Debug CLI `cb0693c8951a` passed three consecutive
+generated QuePaxa cold restarts on fresh encrypted clusters. A separate
+six-case run passed generated and chunked recovery under both consensus
+protocols and standalone native and portable chunked restore. These
+checks cover finite writes and cold restarts on encrypted APFS.
+Generated vectors across membership changes remain unqualified.
+
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared
 [journal policy](pkg/antfly/src/storage/replica_protection.zig) reserves
