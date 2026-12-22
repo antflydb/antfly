@@ -350,19 +350,51 @@ def test_tenant_quota_process_loss(tenant_cluster):
     c.assert_processes_alive()
 
 
-def _policy_precommit_read_failure(diagnostic):
-    # Only the idle consistency-read rejection is safe to replay. A
-    # transaction ID or mutation outcome requires reconciliation instead.
-    message = "A consistent SQL statement read is temporarily unavailable."
-    return (
+def _setup_ddl_rejected(diagnostic, *, policy=False):
+    # Listening can precede catalog publication. A transaction ID, receipt
+    # or mutation outcome requires reconciliation instead of a blind retry.
+    if not (
         isinstance(diagnostic, dict)
         and diagnostic.keys() == {"code", "message", "retryable", "transaction_status"}
         and diagnostic["code"] == "53300"
         and diagnostic["retryable"] is True
         and diagnostic["transaction_status"] == "idle"
-        and diagnostic["message"]
-        in (message, message + " Retry the complete statement after a bounded delay.")
+    ):
+        return False
+    if diagnostic["message"] == (
+        "The relation catalog publication is not ready to authorize this DDL. "
+        "No schema change was admitted. Wait for catalog publication, "
+        "then retry the complete DDL."
+    ):
+        return True
+    message = "A consistent SQL statement read is temporarily unavailable."
+    return policy and diagnostic["message"] in (
+        message,
+        message + " Retry the complete statement after a bounded delay.",
     )
+
+
+def _setup_ddl(admin, endpoint, statement, *params, policy=False):
+    payload = {"statement": statement}
+    if params:
+        payload["parameters"] = list(params)
+    deadline = time.monotonic() + 45
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"DDL admission timed out for {statement}")
+        response = admin.post(
+            endpoint + "/sql", json=payload, timeout=min(30, remaining)
+        )
+        if response.status_code != 503 or not _setup_ddl_rejected(
+            response.json(), policy=policy
+        ):
+            assert response.status_code in (200, 202), (
+                response.status_code,
+                response.text[:500],
+            )
+            return response
+        time.sleep(0.25)
 
 
 def test_policy_precommit_read_failure():
@@ -372,7 +404,7 @@ def test_policy_precommit_read_failure():
         "transaction_status": "idle",
         "retryable": True,
     }
-    assert _policy_precommit_read_failure(idle)
+    assert _setup_ddl_rejected(idle, policy=True)
     for changed in (
         {"transaction_id": "1"},
         {"mutation_outcome": "unknown"},
@@ -380,7 +412,52 @@ def test_policy_precommit_read_failure():
         {"message": "tenant capacity unavailable"},
         {"retryable": False},
     ):
-        assert not _policy_precommit_read_failure({**idle, **changed})
+        assert not _setup_ddl_rejected({**idle, **changed}, policy=True)
+
+
+def _create_documents(admin, endpoint):
+    return _setup_ddl(
+        admin,
+        endpoint,
+        "CREATE TABLE documents (tenant_id TEXT NOT NULL, id TEXT NOT NULL, "
+        "content TEXT, PRIMARY KEY (tenant_id,id))",
+    )
+
+
+def test_tenant_ddl_publication_retry(monkeypatch):
+    from unittest.mock import Mock
+
+    admin = Mock()
+    idle = {
+        "code": "53300",
+        "message": (
+            "The relation catalog publication is not ready to authorize this DDL. "
+            "No schema change was admitted. Wait for catalog publication, "
+            "then retry the complete DDL."
+        ),
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    pending = Mock(status_code=503, ok=False, text="pending")
+    pending.json.return_value = idle
+    created = Mock(status_code=202)
+    admin.post.side_effect = [pending, created]
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert _create_documents(admin, "http://test") is created
+    first, second = admin.post.call_args_list
+    assert first.kwargs["json"] == second.kwargs["json"]
+
+    for changed in (
+        {"ddl_receipt": {}},
+        {"transaction_id": "1"},
+        {"transaction_status": "active"},
+        {"retryable": False},
+        {"message": "A consistent SQL statement read is temporarily unavailable."},
+    ):
+        pending.json.return_value = {**idle, **changed}
+        admin.post.side_effect = [pending]
+        with pytest.raises(AssertionError, match="pending"):
+            _create_documents(admin, "http://test")
 
 
 def _install_tenant_policy(
@@ -405,24 +482,7 @@ def _install_tenant_policy(
         sql_base = base + ANTFLY_PUBLIC_API_ROOT
 
     def ddl(statement, *params):
-        deadline = time.monotonic() + 45
-        while True:
-            response = admin.post(
-                sql_base + "/sql",
-                json={"statement": statement, "parameters": list(params)},
-                timeout=30,
-            )
-            if (
-                response.status_code != 503
-                or time.monotonic() >= deadline
-                or not _policy_precommit_read_failure(response.json())
-            ):
-                break
-            time.sleep(1)
-        assert response.status_code in (200, 202), (
-            response.status_code,
-            response.text[:500],
-        )
+        _setup_ddl(admin, sql_base, statement, *params, policy=True)
 
     ddl(
         f"CREATE POLICY app_access ON {table} AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)"
@@ -3273,15 +3333,13 @@ def test_tenant_online_rekey(tenant_cluster):
             assert leader
             endpoint = c.metadata_admin_urls[leader - 1] + ANTFLY_PUBLIC_API_ROOT
 
-        def ddl(statement):
+        def insert(statement):
             response = admin.post(
                 endpoint + "/sql", json={"statement": statement}, timeout=30
             )
             assert response.ok, response.text[:280]
 
-        ddl(
-            "CREATE TABLE documents (tenant_id TEXT NOT NULL, id TEXT NOT NULL, content TEXT, PRIMARY KEY (tenant_id,id))"
-        )
+        _create_documents(admin, endpoint)
 
         def identity():
             response = admin.get(endpoint + "/tables/documents", timeout=10)
@@ -3302,8 +3360,10 @@ def test_tenant_online_rekey(tenant_cluster):
             timeout_s=30,
         )
         seed = "INSERT INTO documents (_id,tenant_id,id,content) VALUES "
-        ddl(seed + ",".join(f"('old{i:03}','t0','n{i}','original')" for i in range(67)))
-        ddl(seed + "('foreign','t1','n0','other')")
+        insert(
+            seed + ",".join(f"('old{i:03}','t0','n{i}','original')" for i in range(67))
+        )
+        insert(seed + "('foreign','t1','n0','other')")
         pin = _install_tenant_policy(
             c, admin, table_id, table="documents", declarative=True, migrate=True
         )
@@ -3546,14 +3606,7 @@ def test_tenant_sql_primary_key(tenant_cluster):
         leader = c.metadata_stable_leader_id(timeout_s=30)
         assert leader
         endpoint = c.metadata_admin_urls[leader - 1] + ANTFLY_PUBLIC_API_ROOT
-        create = admin.post(
-            endpoint + "/sql",
-            json={
-                "statement": "CREATE TABLE documents (tenant_id TEXT NOT NULL, id TEXT NOT NULL, content TEXT, PRIMARY KEY (tenant_id,id))"
-            },
-            timeout=30,
-        )
-        assert create.ok, create.text[:300]
+        create = _create_documents(admin, endpoint)
 
         def relation():
             c.assert_processes_alive()
