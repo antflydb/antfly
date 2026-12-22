@@ -8101,6 +8101,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             primary_stores = []
             original_store_ids = set()
             session_store_ids = {}
+            inventory_args = []
+            applications = set()
+            receipts = {}
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
                 journal = root / f"group-{group}" / f"node-{node}" / "wal"
@@ -8110,8 +8113,37 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 identity = (root / "root_identity.checkpoint").read_bytes()
                 assert identity.startswith(b"AFROOTI1") and len(identity) == 32
                 owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
-                verify_key(root / "data-apply-store", owner + "/root", data_ring)
-                verify_key(projection, f"{owner}/group-{group}", data_ring)
+                cursor = (journal.parent / "quepaxa-applied.v1").read_bytes()
+                assert len(cursor) == 92 and cursor[:4] == b"QPC2"
+                assert int.from_bytes(cursor[4:12], "little") == group
+                app = int.from_bytes(cursor[12:20], "little")
+                assert app
+                applications.add(app)
+                inventory_args.extend(
+                    [
+                        "--voter",
+                        str(node),
+                        root,
+                        identity[12:28].hex(),
+                        "wal",
+                        "data",
+                        "primary",
+                    ]
+                )
+                for path, member, profile, keyring in (
+                    (
+                        journal,
+                        f"quepaxa-wal/{scope}/{app}/{group}/1/{node}",
+                        "wal",
+                        ring,
+                    ),
+                    (root / "data-apply-store", owner + "/root", "data", data_ring),
+                    (projection, f"{owner}/group-{group}", "data", data_ring),
+                ):
+                    receipts[path / "directory.key"] = (
+                        profile,
+                        verify_key(path, member, keyring),
+                    )
                 stores = (
                     *_table_directory_stores(root, group, identity),
                     _session_directory(root, identity),
@@ -8122,6 +8154,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     receipt = verify_key(
                         path, directory_owner, primary_ring, "table-original"
                     )
+                    receipts[path / "directory.key"] = ("primary", receipt)
                     original_store_ids.add(receipt["store_id"])
                     if path.name == "api-transaction-sessions":
                         session_store_ids[node] = receipt["store_id"]
@@ -8130,6 +8163,35 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 for store in (journal, projection, primary):
                     assert list((store / "wal").glob("*.log")), store
                 _assert_markers_absent(root, markers)
+
+            (application,) = applications
+            manifest = json.loads(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-B",
+                        REPO_ROOT.parent / "scripts/collect_quepaxa_data_inventory.py",
+                        "--incarnation",
+                        cluster.catalog_incarnation,
+                        "--members",
+                        "4",
+                        "5",
+                        "6",
+                        "--shard",
+                        str(group),
+                        str(application),
+                        "1",
+                        *inventory_args,
+                    ],
+                    timeout=30,
+                )
+            )
+            assert len(manifest["copies"]) == len(receipts) == 18
+            for copy_row in manifest["copies"]:
+                profile, receipt = receipts.pop(Path(copy_row["path"]))
+                assert copy_row["recovery_profile"] == profile
+                assert copy_row["owner"] == receipt["key_dependency"]["member"]
+                assert copy_row["sha256"] == receipt["sha256"]
 
             data_command = debuggable_command(cluster._data_command(0))
             env = {**cluster.process_env, data_keyring: str(wrong_ring)}
