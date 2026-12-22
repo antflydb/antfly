@@ -206,10 +206,12 @@ const TestModel = struct {
     }
 
     /// Publish `declaration` as the model's metadata with a matching receipt.
-    /// `note` only varies the receipt bytes, and with them the generation.
+    /// `note` (hex digits) only varies the receipt revision, and with them the generation.
     fn publish(self: *TestModel, a: std.mem.Allocator, io: std.Io, declaration: []const u8, note: []const u8) ![32]u8 {
         try self.tmp.dir.writeFile(io, .{ .sub_path = "model/model_manifest.json", .data = declaration });
-        const receipt = try std.fmt.allocPrint(a, "{{\"version\":1,\"note\":\"{s}\",\"artifacts\":[{{\"path\":\"model_manifest.json\",\"size\":{d}}}]}}", .{ note, declaration.len });
+        var revision: [40]u8 = @splat('0');
+        @memcpy(revision[0..note.len], note);
+        const receipt = try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 2), .source = .{ .owner = "acme", .name = "model", .variant = "native", .resolved_revision = @as([]const u8, &revision) }, .artifacts = .{.{ .path = "model_manifest.json", .size = declaration.len }} }, .{});
         defer a.free(receipt);
         try self.tmp.dir.writeFile(io, .{ .sub_path = "model/" ++ managed_receipt.complete_filename, .data = receipt });
         return (try managed_receipt.publicationGeneration(a, io, self.path)).?;
