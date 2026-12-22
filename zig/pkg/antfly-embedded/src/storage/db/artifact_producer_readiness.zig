@@ -804,7 +804,7 @@ pub const LocalCoverage = struct {
 
     pub fn projectionFor(self: *const @This(), plan: *const Manager.WritePlanSnapshot, request: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest) !Projection {
         const name = @import("enrichment/enrichment_types.zig").requestArtifactName(request);
-        const route = self.by_producer.getPtr(name) orelse return .{};
+        const route = self.by_producer.getPtr(name) orelse return error.EnrichmentSourceChanged;
         // Check the actual recipe on every publication. Usually there is
         // one candidate. If several definitions share an output, fall back
         // to the plan's canonical lookup.
@@ -857,13 +857,12 @@ pub const LocalCoverage = struct {
         for (plan.nodes) |node| {
             if (node.kind != .generated or (node.generated_kind != .asset and node.generated_kind != .chunk_text)) continue;
             const ordinal = node.template orelse return error.ArtifactCatalogDrift;
-            if (result.by_producer.getPtr(node.artifact)) |route| {
-                route.ordinal = ordinal;
-            } else if (templates[ordinal].consumer_indexes.len != 0) {
-                // Some legacy defaults receive text without an artifact
-                // receipt. Preserve the template's routing in this case too.
-                try result.by_producer.putNoClobber(plan.arena.allocator(), node.artifact, .{ .ordinal = ordinal });
-            }
+            // A vector-only chunker can still withdraw stored rows. Keep a
+            // definition even when there is no text or graph receipt.
+            const name = @import("enrichment/enrichment_types.zig").requestArtifactName(templates[ordinal]);
+            const route = try result.by_producer.getOrPut(plan.arena.allocator(), name);
+            if (!route.found_existing) route.value_ptr.* = .{};
+            route.value_ptr.ordinal = ordinal;
         }
         return result;
     }
