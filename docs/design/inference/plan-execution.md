@@ -2050,9 +2050,23 @@ What changed to get here:
   | 8 | 2.60–2.63 s | 5.64–5.71 s | 1.92–1.94 s |
 
   Planned batching is therefore on by default on Metal. A step still
-  launches attention once a sequence and takes at most four requests. On CUDA the same
-  admission failed concurrent requests with `InvalidBatchDecodeState`, so
-  CUDA keeps its cooperative path.
+  launches attention once a sequence and takes at most four requests.
+
+  CUDA keeps its cooperative path by default; planned batching there is
+  opt-in (`ANTFLY_INFERENCE_PLANNED_BATCH_CUDA=1`). Steps of three or more
+  requests used to fail with `InvalidBatchDecodeState`: the admission cohort
+  a CUDA step borrows was written for the cooperative pair and capped at two
+  owners. A planned step now sizes the cohort by its rows, and the planned
+  lease keeps prefill chunks out of decode steps. A wide CUDA step also
+  changed greedy tokens (27 of 48 requests at 16 concurrent), because the
+  K-quant decode kernels are one-row and rows 2–4 take a different kernel
+  with different rounding. A planned CUDA step therefore runs its rows one
+  at a time (`ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE=1` keeps wide rows
+  for measurement), which is token-identical to the default at 1–16
+  requests. It is not faster: on Qwen3-0.6B Q4_K_M on a GB10 shared with a
+  training job it took 1.04 s against 0.79 s for one request and 17.6 s
+  against 12.0 s for 16. Making it the default needs multi-row K-quant
+  kernels that are row-identical to the one-row ones.
 
   Three follow-ups were measured on the Q4_K_M GGUF and not kept. GPU time
   for a step grows almost in proportion to its rows (6.6 ms for four rows,
