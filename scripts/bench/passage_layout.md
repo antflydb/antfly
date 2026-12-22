@@ -53,10 +53,14 @@ and snapshot range reads. They leave the original defaults unchanged.
 | `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |
 
 The experimental `ANTFLY_EXPERIMENT_LSM_RELEASE_MIB` reduces the automatically
-sized LSM cache limit by up to 128 MiB while retaining the minimum. It does
-not increase the managed host limit. The hot-posting experiment can use an
-additional allowance up to the requested offset. Neither allowance reserves
-memory in advance. Check actual cache occupancy as well as configured limits.
+sized LSM cache limit by up to 128 MiB while retaining the minimum. It leaves
+the managed host limit unchanged. Linux hot posting copies are accounted
+separately by a process-wide counter. With `ANTFLY_EXPERIMENT_HOT_POSTING_MIB`
+the experiment allows up to 256 MiB plus the requested offset capped at
+128 MiB. The offset is an experimental allowance. An explicit LSM budget or
+a cache already at its minimum can prevent an equal reduction in its actual
+limit. Check measured occupancy and both limits before interpreting a run.
+Neither setting reserves pages in advance.
 
 Compare `ordinal_window_lookups` to `ordinal_lookups` to detect selection of
 compact mappings. `ordinal_partial_hits` counts reused positions on a
