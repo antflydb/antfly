@@ -3865,7 +3865,30 @@ const QuePaxaWorkHandoff = struct {
         };
         const proposal = try local.storage_db_artifact_catalog_proposal.encode(a, admit.artifact_catalog.?);
         defer a.free(proposal);
-        // Admission makes the first assignment and holds it in the queued job.
+        if (drain_only) {
+            // An empty table can reach migration before any foreground
+            // write or maintenance job has established a work assignment.
+            var descriptor = try voters[0].bound.owner.loadDescriptorWithDeadline(a, group, binding.table, null);
+            defer descriptor.deinit(a);
+            const cold = mounted.TableHost.StatementRead{
+                .owner = voters[0].bound.owner,
+                .table = binding.table,
+                .descriptor = descriptor,
+                .fence = fence,
+                .participant = null,
+                .deadline_ns = std.math.maxInt(u64),
+            };
+            try std.testing.expectError(error.ShardWorkChanged, original.observeBaseline(cold));
+            try std.testing.expectError(error.ShardWorkChanged, original.acquireWork(group, .none));
+            const keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(16));
+            const signer = local.storage_db_root_signing_identity.State{ .root_incarnation = members[0].root_incarnation, .seed = @splat(16), .public_key = keys.public_key.toBytes() };
+            const proof = try original.inspectLegacyOwner(cold, @splat(42), signer);
+            const current = try original.observeBaseline(cold);
+            try proof.verifyPrefix(@splat(42), binding.table_id, group, signer.public_key, current.config);
+            try std.testing.expectEqual(current.index, proof.quepaxa.?.index);
+            try std.testing.expectEqual(current.hash, proof.quepaxa.?.hash);
+        }
+        // Admission retains the current assignment in the queued job.
         try original_dispatch.server.artifactPublicationPort().enqueue(group, namespace, proposal);
         var write: [1]app.db.types.BatchWrite = undefined;
         const suspended = try original.acquireWork(group, .none);

@@ -332,7 +332,7 @@ pub const TableHost = struct {
     }
 
     pub fn inspectLegacyOwner(self: *TableHost, read: StatementRead, challenge: [32]u8, signer: signing.State) !Activation.OwnerProof {
-        const cut = try self.observeBaseline(read);
+        const cut = try self.observeBaselineAt(read, .discover);
         if (cut.authority != .work) return error.InvalidTimelineOwner;
         return Activation.OwnerProof.signPrefix(challenge, read.fence.table_id, read.fence.route.group_id, cut.placement, cut.primary_root, .{
             .config = cut.config,
@@ -372,14 +372,14 @@ pub const TableHost = struct {
     }
 
     pub fn observeBaseline(self: *TableHost, read: StatementRead) !BaselineCut {
-        return self.observeBaselineAt(read, null);
+        return self.observeBaselineAt(read, .current);
     }
 
     /// A read-only recovery observation. Only a separately verified
     /// metadata preparation may authorize the subsequent installation.
     pub fn observeDrainedBaseline(self: *TableHost, read: StatementRead, logical: [32]u8) !BaselineCut {
         if (std.mem.allEqual(u8, &logical, 0)) return error.InvalidTimelineOwner;
-        return self.observeBaselineAt(read, logical);
+        return self.observeBaselineAt(read, .{ .drained = logical });
     }
 
     /// Recover the signer of a prepared, drained range after owner loss.
@@ -394,7 +394,7 @@ pub const TableHost = struct {
         defer self.release(entry);
         const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
         const logical = plan.logicalDigest();
-        const cut = try observe(entry.work.ptr, &read, logical);
+        const cut = try observe(entry.work.ptr, &read, .{ .drained = logical });
         if (cut.authority != .drain or !std.meta.eql(cut.authority.drain, logical) or
             cut.batch_protocol < protocol.mounted_timeline_batch_floor) return error.InvalidTimelineOwner;
         mounted_range.placement = cut.placement;
@@ -410,12 +410,14 @@ pub const TableHost = struct {
         }, signer, true);
     }
 
-    fn observeBaselineAt(self: *TableHost, read: StatementRead, drain: ?[32]u8) !BaselineCut {
+    const BaselineRequest = union(enum) { current, discover, drained: [32]u8 };
+
+    fn observeBaselineAt(self: *TableHost, read: StatementRead, request: BaselineRequest) !BaselineCut {
         if (read.fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
-        var cut = try observe(entry.work.ptr, &read, drain);
+        var cut = try observe(entry.work.ptr, &read, request);
         cut.mount_generation = entry.generation;
         return cut;
     }
@@ -547,7 +549,7 @@ pub const TableHost = struct {
             const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
             const install = entry.work.install_baseline orelse return error.ReadUnavailable;
             const logical = plan.logicalDigest();
-            var expected = try observe(entry.work.ptr, &read, logical);
+            var expected = try observe(entry.work.ptr, &read, .{ .drained = logical });
             expected.mount_generation = entry.generation;
             try self.requireBaselinePlan(read, expected, plan, accepted);
             if (expected.authority != .drain or !std.meta.eql(expected.authority.drain, logical))
@@ -571,7 +573,7 @@ pub const TableHost = struct {
         recover_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.Ack = null,
         install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
-        observe_baseline: ?*const fn (*anyopaque, *const StatementRead, ?[32]u8) anyerror!BaselineCut = null,
+        observe_baseline: ?*const fn (*anyopaque, *const StatementRead, BaselineRequest) anyerror!BaselineCut = null,
         submit_statement: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, *const StatementCut, StatementAction) anyerror!u64 = null,
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
@@ -1227,10 +1229,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return quorum;
         }
 
-        fn observeMountedBaseline(ptr: *anyopaque, read: *const TableHost.StatementRead, drain: ?[32]u8) !TableHost.BaselineCut {
+        fn observeMountedBaseline(ptr: *anyopaque, read: *const TableHost.StatementRead, request: TableHost.BaselineRequest) !TableHost.BaselineCut {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.captureBaseline(read, null, drain);
+            const drain = if (request == .drained) request.drained else null;
+            return self.captureBaseline(read, null, drain) catch |err| {
+                // Only catalog discovery may establish missing work. An idle
+                // range need not have received its first user mutation yet.
+                // A claim advances the log, so discard the old observation
+                // and certify a new prefix under the same request deadline.
+                if (request != .discover or err != error.ShardWorkChanged) return err;
+                _ = try self.acquireAvailableWorkWithin(try self.statementWait(read));
+                return self.captureBaseline(read, null, null);
+            };
         }
 
         fn ensureMountedBaselineProtocol(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut, drain: ?StatementDrain) !TableHost.BaselineCut {
@@ -2227,8 +2238,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
+            return self.acquireAvailableWorkWithin(self.workWait(cancellation));
+        }
+
+        fn acquireAvailableWorkWithin(self: *Self, quorum: ConsensusWait) !WorkToken {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const quorum = self.workWait(cancellation);
             var observation: WorkObservation = .{ .mount = self };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, entropy.interface() });
             const assignment = observation.assignment orelse return self.claimWorkWithin(0, quorum);
