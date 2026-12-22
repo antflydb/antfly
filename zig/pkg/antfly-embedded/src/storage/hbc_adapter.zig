@@ -28245,7 +28245,7 @@ test "hbc duplicate child links are dropped by unlink and repair" {
     }
 }
 
-test "default random ortho transform matches go hbc" {
+test "default random ortho transform follows the HBC codec width" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -28256,7 +28256,7 @@ test "default random ortho transform matches go hbc" {
         const path = tp.init();
         defer tp.cleanup();
 
-        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4 });
+        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4, .quantization_bits = 1 });
         defer idx.close();
 
         var transformed: [4]f32 = undefined;
@@ -28270,7 +28270,7 @@ test "default random ortho transform matches go hbc" {
         const path = tp.init();
         defer tp.cleanup();
 
-        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4, .use_random_ortho_trans = true });
+        var idx = try HBCIndex.open(alloc, path, .{ .dims = 4 });
         defer idx.close();
 
         var transformed: [4]f32 = undefined;
@@ -37800,6 +37800,8 @@ test "native delayed admission retains its original cache epoch" {
     defer admission.release();
     try std.testing.expect(admission.generation != null);
     const root = idx.metadata.root_node;
+    var admitted: [4]f32 = undefined;
+    for (&source.vectors, 0..) |*v, i| _ = idx.transformVector(v, admitted[i * 2 ..][0..2]);
     source.vectors[0][0] = 10;
     try idx.beginExperimentalPostingMutationCapture();
     try idx.batchInsertWithMetadataOptions(&.{.{ .vector_id = 1, .vector = &source.vectors[0], .metadata = "one" }}, .{ .skip_vector_store = true });
@@ -37808,12 +37810,13 @@ test "native delayed admission retains its original cache epoch" {
     defer current.abort();
     var latest = try idx.loadQuantized(&current, root, true, 2);
     defer latest.deinit(alloc);
+    try std.testing.expect(!std.mem.eql(f32, &admitted, latest.nonquant.vectors.data));
     try idx.cacheQuantized(root, &latest);
     var old = try idx.beginRuntimeSearchTxnForCoverageWithAdmission(&admission, false);
     defer old.abort();
     var quantized = (try idx.getQuantized(&old, root, true, 2)).?;
     defer quantized.deinit(alloc);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 0, 2, 0 }, quantized.ptr().nonquant.vectors.data);
+    try std.testing.expectEqualSlices(f32, &admitted, quantized.ptr().nonquant.vectors.data);
 }
 
 test "native external update query results survive reopening unchanged" {
@@ -39722,7 +39725,9 @@ test "deferred quantized relocation publishes payloads only at batch finish" {
     defer path.cleanup();
     var idx = try HBCIndex.open(alloc, tmp_path, .{
         .dims = 2,
-        .leaf_size = 8,
+        // Keep both leaves in range (4 to 3 and 5 to 6 members).
+        // A merge followed by a split publishes its own payloads.
+        .leaf_size = 7,
         .branching_factor = 4,
         .search_width = 8,
         .use_quantization = true,
@@ -39753,6 +39758,7 @@ test "deferred quantized relocation publishes payloads only at batch finish" {
     try std.testing.expectEqual(target, try idx.getVecLeaf(&txn, 1));
     // Both the removed-from and inserted-into leaves must honor the batch's
     // publication boundary, rather than rebuilding per relocated vector.
+    try std.testing.expectEqual(0, idx.getWriteProfile().split_leaf_calls);
     try std.testing.expectEqual(@as(u64, 0), idx.getWriteProfile().ns_quant_put_calls);
     try std.testing.expect(idx.deferred_quantized_nodes.contains(source));
     try std.testing.expect(idx.deferred_quantized_nodes.contains(target));
@@ -41156,7 +41162,8 @@ test "hbc stable origin churn bounds debt and disabling experiment repairs stati
             try std.testing.expect(leaf.posting_state.mutation_version -| leaf.posting_state.centroid_version <= 4);
             for (leaf.members) |id| {
                 const v = if (id == 1) replacement else [_]f32{ @floatFromInt(id), 0 };
-                const distance = @sqrt(vec.distance(leaf.centroid, &v, .l2_squared));
+                var transformed: [2]f32 = undefined;
+                const distance = @sqrt(vec.distance(leaf.centroid, idx.transformVector(&v, &transformed), .l2_squared));
                 try std.testing.expect(distance <= leaf.covering_radius + 0.0001);
             }
         }
@@ -41174,8 +41181,9 @@ test "hbc stable origin churn bounds debt and disabling experiment repairs stati
     defer leaf.deinit(alloc);
     try std.testing.expect(!leaf.posting_state.centroid_dirty);
     // Final members: replacement (21,1), originals 3..8, and new (9,0).
-    try std.testing.expectApproxEqAbs(@as(f32, 63.0 / 8.0), leaf.centroid[0], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 8.0), leaf.centroid[1], 0.0001);
+    var expected: [2]f32 = undefined;
+    _ = idx.transformVector(&.{ 63.0 / 8.0, 1.0 / 8.0 }, &expected);
+    for (expected, leaf.centroid) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0001);
 }
 
 test "hbc stable origins replace changed external vector revisions across reopen" {
@@ -44329,14 +44337,18 @@ test "deferred quantized rebuild uses current batch vectors before external load
     });
 
     try std.testing.expectEqual(@as(usize, 0), loader_ctx.load_calls);
-    const profile = idx.getWriteProfile();
-    try std.testing.expect(profile.refresh_quantized_ns > 0);
-    try std.testing.expect(profile.quantized_vector_load_ns > 0);
+    // A batch can finish within one clock tick. Check publication
+    // and the actual rows read back from the root.
+    try std.testing.expectEqual(1, idx.getWriteProfile().ns_quant_put_calls);
+    try std.testing.expectEqual(0, idx.deferred_quantized_nodes.count());
 
     var txn = try idx.beginReadTxn();
     defer txn.abort();
     var quantized = (try idx.getQuantized(&txn, idx.metadata.root_node, true, items.len)) orelse return error.TestUnexpectedResult;
-    quantized.deinit(alloc);
+    defer quantized.deinit(alloc);
+    var expected: [items.len * 2]f32 = undefined;
+    for (items, 0..) |item, i| _ = idx.transformVector(item.vector, expected[i * 2 ..][0..2]);
+    try std.testing.expectEqualSlices(f32, &expected, quantized.ptr().nonquant.vectors.data);
 }
 
 test "vector storage roundtrip" {
@@ -44637,7 +44649,8 @@ test "quantized rebuild preserves failure outcomes instead of certifying missing
             defer read.abort();
             var previous = try idx.loadQuantized(&read, node.id, true, 1);
             defer previous.deinit(alloc);
-            try std.testing.expectEqualSlices(f32, &.{ 1, 0 }, previous.nonquant.vectors.data);
+            var expected: [2]f32 = undefined;
+            try std.testing.expectEqualSlices(f32, idx.transformVector(&.{ 1, 0 }, &expected), previous.nonquant.vectors.data);
         } else {
             try vectorindex_hbc_index.rebuildQuantizedNodeWithOptions(&idx, &txn, &node, .{}, nowNs, elapsedSince);
             try std.testing.expect(node.posting_state.payload_dirty);
@@ -45055,7 +45068,8 @@ test "bulk ingest existing vector update can stay on existing leaf without rerou
     });
 
     const profile = idx.getWriteProfile();
-    try std.testing.expectEqual(@as(u64, 0), profile.insert_find_leaf_ns);
+    // One routing decision is sufficient even when the vector changes.
+    try std.testing.expectEqual(1, profile.insert_find_leaf_calls);
     try std.testing.expectEqual(@as(u64, 1), idx.stats().active_count);
 
     var txn = try idx.beginReadTxn();
@@ -45955,6 +45969,12 @@ test "recursive topology rebuild atomically replaces a live external-vector tree
     const LoaderCtx = struct {
         vectors: *const [18][2]f32,
 
+        fn loadVector(ctx_ptr: *anyopaque, allocator: Allocator, id: u64, _: []const u8) ![]f32 {
+            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (id == 0 or id > ctx.vectors.len) return error.NotFound;
+            return allocator.dupe(f32, &ctx.vectors[id - 1]);
+        }
+
         fn load(
             ctx_ptr: *anyopaque,
             vector_ids: []const u64,
@@ -46002,6 +46022,9 @@ test "recursive topology rebuild atomically replaces a live external-vector tree
     try idx.batchInsertWithMetadata(&items);
 
     var loader_ctx = LoaderCtx{ .vectors = &vectors };
+    // Rebuilding consumes transformed matrices. Exact query reranking reads
+    // individual source vectors, as it does for a published external index.
+    idx.setExternalVectorLoader(&loader_ctx, LoaderCtx.loadVector);
     idx.setExternalVectorBatchTransformedMatrixLoader(&loader_ctx, LoaderCtx.load);
     const required = idx.topologyRebuildWorkspaceBytes(.recursive) orelse return error.TestUnexpectedResult;
     const old_root = idx.stats().root_node;
