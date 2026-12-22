@@ -77,6 +77,32 @@ and the actual leader path. Keep the gate open until both pass.
 
 ### December 21 recovery and restore gates
 
+- [x] Main `7fde191c15` incorporates `origin/main` through `aa4810bd65`.
+  Clean serial run 1161 (`scripts/ci/zig-statement-ladder.sh medium`)
+  passed 114 component tests without skips or reported leaks. Small took
+  23.47 s and medium took 62.00 s excluding the build. The temporary
+  Zig cache was cleared after the run. Binary SHA-256 for follow-up
+  workloads is `821a2c46cb56c869707a09faf1d32fd81edc190e7025f69740875db03776d591`.
+
+  | Profile | Reads (materialized / forced) | Reads/s | Read p99 | Batch p99 | Retired / pending |
+  |---|---:|---:|---:|---:|---:|
+  | 960 rows, four shards | 218 / 72 | 46.27 | 282 ms | 1,081 ms | 9 / 0 |
+  | 12,000 rows, sixteen shards | 222 / 44 | 7.31 | 1,396 ms | 2,679 ms | 35 / 0 |
+
+- [ ] Resolve the empty-table activation timeout. Run 1162 reused the
+  1161 executable. Both storage isolation cases and the cold restart
+  passed. The prepare and commit interruptions recovered without client
+  resubmission. Before the seal injection, the empty four-shard histogram
+  returned HTTP 504 at 5,001 ms. There was one admission attempt, 18
+  failed fence captures and a final validation timeout. The trace does
+  not isolate the slowest operation. A separate traced seal run passed
+  in 38.04 s without resubmission. Keep the original failure open.
+  Ten consecutive tight-loop activations with tracing and ten paced
+  controls without tracing passed on the same binary. Two paced runs
+  recaptured after topology changes. No internal waits were recorded.
+  Reproduce with `activation_paced-0-4-0` using the same isolated
+  environment as the ladder. Keep the unpaced case as a separate control.
+
 - [x] Main `863ea35f4d`, run 1160, `scripts/ci/zig-statement-ladder.sh component`
   passed 113 tests with zero skips or leaks. The durable cursor case
   persists a snapshot at 10 with the installed cursor at 5, reopens,
@@ -1159,7 +1185,7 @@ Implementation and qualification are tracked separately.
 From the repository root run `scripts/ci/zig-statement-ladder.sh` to
 build the migration candidate and run through medium. Pass `component`
 or `small` to stop earlier. Select `isolation` to add a parked commit,
-a parked projection and a cold read of a previously unseen frontier.
+a parked projection, tight and paced activation probes, and a cold read of a previously unseen frontier.
 Select `recovery` to also interrupt the coordinator at prepare, commit
 and seal in separate fixtures. Only `release` adds the 1,200-rotation
 120,000-row gate with a minute of idle sampling and a resumed read.

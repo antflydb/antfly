@@ -613,6 +613,39 @@ def admission_wait_counts(lines):
     return counts
 
 
+def check_statement_admission(path, boundaries):
+    # Topology changes during activation invalidate old route proofs. Count
+    # these recaptures separately from missed deadlines or ambiguous writes.
+    with path.open(errors="replace") as stream:
+        waits = admission_wait_counts(stream)
+    with path.open("rb") as stream:
+        failures = statement_failures(stream, boundaries)
+    print(f"hourly statement_failures={failures} waits={dict(waits)}")
+    assert not (
+        waits["read_index_timeout"]
+        or waits["uncertain_apply"]
+        or waits["callback_error"]
+    ), (waits, failures)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "data read-index wait failed error=ReadIndexTimeout group=7",
+        "data raft batch outcome unknown after proposal group=7",
+        "runtime callback returned untransportable error code=1",
+    ],
+)
+def test_activation_recapture_cannot_erase_internal_failure(tmp_path, event):
+    path = tmp_path / "data.log"
+    recapture = "statement_failure phase=fence cause=TopologyChanged\n"
+    path.write_text(recapture)
+    check_statement_admission(path, [])
+    path.write_text(f"{event}\n{recapture}")
+    with pytest.raises(AssertionError):
+        check_statement_admission(path, [])
+
+
 def test_hourly_admission_timeout_accounting():
     prefix = "data read-index wait failed error=ReadIndexTimeout "
     assert admission_wait_counts(
@@ -895,7 +928,7 @@ def hourly_config(shards, mode):
         # between successful legacy probes or seeding a large table.
         *[
             pytest.param(
-                "activation",
+                cadence,
                 0,
                 width,
                 0,
@@ -904,7 +937,16 @@ def hourly_config(shards, mode):
                     reason="requires an isolated timeline qualification cluster",
                 ),
             )
-            for width in (16, 32, 64)
+            # The seal failure happened before the first write, while
+            # polling every 250 ms. Exercise both that cadence and a tight
+            # loop, since frequent probes can keep a cold owner resident.
+            for cadence, width in (
+                ("activation_paced", 4),
+                ("activation", 4),
+                ("activation", 16),
+                ("activation", 32),
+                ("activation", 64),
+            )
         ],
         ("empty_ranges", 960, 4, 0),
         ("restart_indexed", 960, 4, 8),
@@ -949,6 +991,47 @@ def hourly_config(shards, mode):
 def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, rounds):
     trace_start = time.monotonic_ns()
     api = stateful_api
+
+    def report_failure_phases():
+        try:
+            read_failure_phases()
+        except OSError:
+            # Teardown must not obscure the original request failure.
+            pass
+
+    def read_failure_phases():
+        path = getattr(getattr(api, "_server", None), "data_log_path", None)
+        if path and path.is_file() and os.getenv("ANTFLY_STATEMENT_PHASES"):
+            # Keep failure evidence when the isolated fixture is removed.
+            with path.open(errors="replace") as stream:
+                duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
+                bins, worst = fence_profile(stream, trace_duration_ms=duration)
+                outcomes = {
+                    k: sum(v.values())
+                    for k, v in bins.items()
+                    if k.endswith("_total") or "_at_" in k
+                }
+                print(f"hourly failed_fences={outcomes} worst_us={worst}", flush=True)
+                stream.seek(0)
+                _, acquisition = acquisition_profile(stream, trace_duration_ms=duration)
+                print(f"hourly failed_acquisition_worst_us={acquisition}", flush=True)
+                stream.seek(0)
+                errors = Counter()
+                deferrals = Counter()
+                for line in stream:
+                    if match := re.search(r"antfly_stall_deferred stage=(\w+)", line):
+                        deferrals[match[1]] += 1
+                    match = re.search(
+                        r"ordered participant apply group=\d+ index=\d+ result=(\w+)",
+                        line,
+                    )
+                    if match:
+                        errors[match[1]] += 1
+                print(
+                    f"hourly participant_errors={dict(errors)} sampled_deferrals={dict(deferrals)}",
+                    flush=True,
+                )
+
     stress = mode == "stress"
     if stress:
         # Keep one exact scan. A soak can cross the same number of
@@ -1016,6 +1099,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             )
             if response.status_code >= 400:
                 print_admission_failure(api.debug_logs())
+                # Empty-table admission can fail before the write loop starts.
+                # Record the same bounded phase diagnostics before teardown.
+                report_failure_phases()
             state = activated_read(response, shards)
             probes[state] += 1
             if state in ("http_503", "query_503") and state not in first_unavailable:
@@ -1056,11 +1142,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     flush=True,
                 )
                 path = api._server.data_log_path
-                if mode == "activation":
-                    with path.open("rb") as stream:
-                        print(
-                            f"hourly statement_failures={statement_failures(stream, boundaries)}"
-                        )
+                if mode in ("activation", "activation_paced"):
+                    check_statement_admission(path, boundaries)
                     check_activation_probes(probes)
                     return
                 check_activation_probes(probes)
@@ -1103,43 +1186,6 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert (
             distributed_indexed and os.getenv("ANTFLY_BENCH_WRITE_STALL_TRACE") == "1"
         )
-
-    def report_failure_phases():
-        try:
-            read_failure_phases()
-        except OSError:
-            # Teardown must not obscure the original request failure.
-            pass
-
-    def read_failure_phases():
-        path = getattr(getattr(api, "_server", None), "data_log_path", None)
-        if path and path.is_file() and os.getenv("ANTFLY_STATEMENT_PHASES"):
-            # Keep failure evidence when the isolated fixture is removed.
-            with path.open(errors="replace") as stream:
-                duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
-                bins, worst = fence_profile(stream, trace_duration_ms=duration)
-                outcomes = {
-                    k: sum(v.values())
-                    for k, v in bins.items()
-                    if k.endswith("_total") or "_at_" in k
-                }
-                print(f"hourly failed_fences={outcomes} worst_us={worst}", flush=True)
-                stream.seek(0)
-                errors = Counter()
-                deferrals = Counter()
-                for line in stream:
-                    if match := re.search(r"antfly_stall_deferred stage=(\w+)", line):
-                        deferrals[match[1]] += 1
-                    match = re.search(
-                        r"ordered participant apply group=\d+ index=\d+ result=(\w+)",
-                        line,
-                    )
-                    if match:
-                        errors[match[1]] += 1
-                print(
-                    f"hourly participant_errors={dict(errors)} sampled_deferrals={dict(deferrals)}",
-                    flush=True,
-                )
 
     def write(ids, shift):
         nonlocal committed
@@ -1806,17 +1852,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     if qualified and (stress or (mode == "distributed" and rounds >= 600)):
         # Include seed, final exact scan and retirement. A successful HTTP
         # response cannot erase a missed internal read deadline.
-        with api._server.data_log_path.open(errors="replace") as stream:
-            waits = admission_wait_counts(stream)
-        with api._server.data_log_path.open("rb") as stream:
-            print(
-                f"hourly statement_failures={statement_failures(stream, boundaries)} waits={dict(waits)}"
-            )
-        assert not (
-            waits["read_index_timeout"]
-            or waits["uncertain_apply"]
-            or waits["callback_error"]
-        ), (waits, results)
+        check_statement_admission(api._server.data_log_path, boundaries)
 
     # Preserve every failed request, but collect retirement and high-water
     # evidence even when the workload missed its availability gate.

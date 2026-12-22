@@ -4052,7 +4052,13 @@ pub const ProvisionedTableReadSource = struct {
         // Never retain operation admission across owner RPCs or scoring.
         prepared.releaseActivity();
         const plan = planFanout(.query, self.io_impl, count);
-        const parallel = if (plan.parallel and prepared.statement_timeline != null and self.join_statement == null)
+        // A rolling activation still has physical readers. The cohort
+        // chooses parallel capture only when every owner can validate
+        // an immutable interval after the final pin.
+        const can_validate_intervals = admission_deadline != null and consistency != .stale and
+            self.local_read_source != null and self.local_read_source.?.remote_statement_fences_safe and
+            self.read_safety_barrier.vtable.certify_completed_prefix != null;
+        const parallel = if (plan.parallel and (prepared.statement_timeline != null or can_validate_intervals) and self.join_statement == null)
             try sc.ParallelCapture.create(a, self.io_impl.?.io(), plan.width)
         else
             null;

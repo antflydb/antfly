@@ -45,6 +45,7 @@ for required in \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
     "recovers a completed cursor without another callback" \
     "restarts every completion phase from durable state" \
+    "joins physical windows before interval validation" \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
@@ -102,6 +103,10 @@ run_profile stress-medium
 # finish its writes, read barriers and aggregations before release.
 ANTFLY_TEST_PARK_ORDERED_COMMIT=1 run_case test_ordered_storage_managed_isolation isolation-commit
 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
+# Probe empty-table migration independently of crash delivery. Preserve
+# failures on both the continuous and ordinary setup polling paths.
+run_profile activation-0-4-0
+run_profile activation_paced-0-4-0
 run_profile restart_indexed-960-4-8
 [[ "$stage" != isolation ]] || exit 0
 # Constrain crash injection to a disposable tagged fixture. Require proof

@@ -12563,7 +12563,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn validateAdmission(raw: *anyopaque, deadline: u64, unchanged: bool) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.authority != .certified) return error.SqlStatementSnapshotRequired;
-            try RoutedStatementSnapshot.checkPosition(self, .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation }, if (unchanged) .unchanged else .prefix);
+            try RoutedStatementSnapshot.checkPosition(self, self.alloc, .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation }, if (unchanged) .unchanged else .prefix);
             try self.native.validate();
             if (unchanged) try self.native.checkPrimaryInterval();
         }
@@ -12609,10 +12609,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         fn temporal(raw: *anyopaque, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.check();
+            // Parallel reductions use slot-local scratch for both the
+            // operation and its temporary catalog checks. Pin storage may
+            // share an unsynchronized arena with the workspace budget.
+            const opts = db_types.ScanOptions{ .execution_deadline_ns = self.deadline_ns, .cancellation = self.cancellation };
+            try RoutedStatementSnapshot.checkPosition(self, a, opts, .prefix);
             const result = try self.native.temporalReduce(a, shards);
             errdefer a.free(result);
-            try self.check();
+            try RoutedStatementSnapshot.checkPosition(self, a, opts, .prefix);
             return result;
         }
         fn search(raw: *anyopaque, a: std.mem.Allocator, lists: []const Read.Stats) !db_types.SearchResult {
@@ -12650,9 +12654,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             return checkAuthority(self, request);
         }
         fn checkAuthority(self: anytype, request: db_types.ScanOptions) !void {
-            return checkPosition(self, request, .prefix);
+            return checkPosition(self, self.alloc, request, .prefix);
         }
-        fn checkPosition(self: anytype, request: db_types.ScanOptions, position: read_gate.ReadSafetyBarrier.Position) !void {
+        fn checkPosition(self: anytype, scratch: std.mem.Allocator, request: db_types.ScanOptions, position: read_gate.ReadSafetyBarrier.Position) !void {
             if (position == .unchanged and self.route.route.execution != .raft) return error.SqlStatementSnapshotRequired;
             if (self.cancellation) |token| try token.check();
             const now = platform_time.monotonicNs();
@@ -12665,11 +12669,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             // The owner lease pins the immutable local root. Recheck the
             // catalog fence before each use so replacement invalidates it.
             const proof = switch (self.authority) {
-                .standalone => return self.source.validateRoutedRead(self.alloc, route, self.group, self.table),
+                .standalone => return self.source.validateRoutedRead(scratch, route, self.group, self.table),
                 .certified => |proof| proof,
             };
             if (route.route.execution == .native_local) {
-                try self.source.validateRoutedRead(self.alloc, route, self.group, self.table);
+                try self.source.validateRoutedRead(scratch, route, self.group, self.table);
                 try self.source.validateNativeRoute(route);
                 try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
                 return;
@@ -12684,7 +12688,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // A historical root holds no mutation fence. Retry only pure
                 // authority checks which could not establish a quorum prefix.
                 // The retained root stays fixed across retries.
-                self.source.validateRoutedRead(self.alloc, route, self.group, self.table) catch |err| {
+                self.source.validateRoutedRead(scratch, route, self.group, self.table) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
