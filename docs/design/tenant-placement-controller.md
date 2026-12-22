@@ -337,8 +337,12 @@ old route by writing its cached checkpoint.
   pays for a physical row copy.
 * **A group of relations.** Supply the same ordered list of two through
   eight root IDs, destination IDs and source names, mode, worker and
-  generation on all members. Stage each with `SYNC TENANT REPLICA`. A
-  worker requesting cutover resolves every relation again and checks
+  generation on all members. With external workers, stage each member
+  with `SYNC TENANT REPLICA`. Managed workers stage their own copies.
+  A cutover that replays a final write can return `caught_up`. The Go SDK
+  requests a quiet confirmation step and reports an error if the server
+  again returns `caught_up` without transferring ownership.
+  The publishing worker resolves every relation again and checks
   permissions and checkpoints in the same direction. Publish all owner
   records and invalidate the positions in one control transaction. A
   concurrent writer holds the group back. In automatic mode any hot

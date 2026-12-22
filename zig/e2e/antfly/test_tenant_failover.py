@@ -1206,11 +1206,13 @@ def test_tenant_group_cutover(tenant_cluster):
             "migration_interval_ms": 1000,
         },
     )
+    password = secrets.token_urlsafe(24)
     grant, sql, command = _tenant_worker(
         c,
         endpoints[0],
         ["tenant_docs", "tenant_more", "tenant_copy", "tenant_more_copy"],
         replication=True,
+        password=password,
     )
     grant(replicate=True)
     # t1 has an enrollment in just one pool. The other pool is a template,
@@ -1291,13 +1293,14 @@ def test_tenant_group_cutover(tenant_cluster):
     )
     sql("UPDATE tenant_docs SET label='staged' WHERE _id=$1", [key])
     assert sql("SELECT label FROM tenant_copy")["rows"] != [["staged"]]
-    for _, _, name, replica in pairs:
-        stage(name, replica)
-    assert (
-        command(
-            "CUTOVER TENANT REPLICA", {"source": "tenant_docs"}, table="tenant_copy"
-        )["status"]
-        == "cutover"
+    # Leave the initiating member one event behind. The final replay page
+    # must be followed by a fresh, zero-write handoff across both members.
+    stage("tenant_more", "tenant_more_copy")
+    _run_tenant_sdk(
+        "TestTenantNativeGroupHandoff",
+        "tenant-group-handoff",
+        endpoints[0],
+        payload=json.dumps(password),
     )
     for _, _, name, replica in pairs:
         sql(f"UPDATE {name} SET label='moved' WHERE _id=$1", [key])

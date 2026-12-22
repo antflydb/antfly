@@ -39,7 +39,10 @@ func TestTenantWork(t *testing.T) {
 		{"CANCEL TENANT JOB", "replica", "job", `{"id":"follow","task":"replicate","status":"canceled","rows_affected":8192}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":1,"head":1,"rows_affected":1}`},
 		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"replaying","sequence":1,"head":2,"rows_affected":1}`},
-		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":1}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":2,"head":2,"rows_affected":1}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":0}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":2,"head":2,"rows_affected":0}`},
+		{"CUTOVER TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":2,"head":2,"rows_affected":0}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"cutover","sequence":2,"head":2,"rows_affected":0}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"caught_up","sequence":1,"head":2,"rows_affected":0}`},
 		{"SYNC TENANT REPLICA", "replica", "replica", `{"status":"retiring","sequence":3,"head":3,"rows_affected":4}`},
@@ -112,6 +115,9 @@ func TestTenantWork(t *testing.T) {
 	}
 	if p, err := c.CutoverTenantReplica(ctx, "docs", "replica"); err != nil || p.Status != "cutover" {
 		t.Fatal(p, err)
+	}
+	if _, err := c.CutoverTenantReplica(ctx, "docs", "replica"); err == nil {
+		t.Fatal("accepted repeated catch-up without a handoff")
 	}
 	if err := c.RunTenantReplica(ctx, "docs", "replica", time.Second); err != nil {
 		t.Fatal(err)
@@ -216,6 +222,26 @@ func TestTenantDelivery(t *testing.T) {
 	server.Close()
 	if len(responses) != 0 {
 		t.Fatal("incomplete sequence")
+	}
+}
+
+// TestTenantNativeGroupHandoff starts after a staged group receives a
+// final write. Replay that write, then confirm the atomic owner change.
+func TestTenantNativeGroupHandoff(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 2 || args[0] != "tenant-group-handoff" {
+		t.Skip("requires the grouped tenant placement fixture")
+	}
+	var password string
+	if err := json.NewDecoder(os.Stdin).Decode(&password); err != nil {
+		t.Fatal(err)
+	}
+	c := tenantFixtureClient(t, args[1], "tenant-worker", password)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	progress, err := c.CutoverTenantReplica(ctx, "tenant_docs", "tenant_copy")
+	if err != nil || progress.Status != "cutover" || progress.RowsAffected != 0 {
+		t.Fatal(progress, err)
 	}
 }
 
