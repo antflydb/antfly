@@ -1092,6 +1092,10 @@ pub const WalReplicaState = struct {
                 entry.data;
             var cursor: usize = @sizeOf(u32);
             const tag = try peekRecordMagic(bytes);
+            // A pristine log can start with a delta at LSN 1. Any later
+            // suffix must start with a complete image, even if the WAL
+            // cursor skipped unreadable records before its first result.
+            if (entry.lsn == scan.start and entry.lsn != 1 and tag != magic) return error.InvalidReplicaState;
             const v = try readInt(u32, bytes, &cursor);
             scan.migrate = scan.migrate or (tag == magic and v != version) or (tag == delta_magic and v != delta_version);
             const started = nowNs();
@@ -3290,6 +3294,31 @@ test "wal replica state async maintenance bounds debt and preserves newer applic
     var snapshot = try reopened.storage().snapshot(std.testing.allocator);
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("immutable-snapshot", snapshot.data);
+}
+
+test "wal replica state refuses a retained suffix without its base checkpoint" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/wal-prefix", .{tmp.sub_path});
+    defer a.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, root, 921, 1);
+    defer layout.deinit(a);
+    {
+        var state = try WalReplicaState.init(a, layout, .{});
+        defer state.deinit();
+        try state.groupStorage().persistReady(921, .{ .hard_state = .{ .current_term = 9, .voted_for = 1, .commit_index = 0 } });
+        try state.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+        try std.testing.expectEqual(2, state.wal.lastLsn());
+        // Simulate the streaming cursor skipping a damaged first record.
+        // The remaining membership delta carries neither the term nor vote.
+        try state.wal.truncate(1);
+    }
+    if (WalReplicaState.init(a, layout, .{})) |accepted| {
+        var state = accepted;
+        defer state.deinit();
+        return error.ExpectedInvalidReplicaState;
+    } else |err| try std.testing.expectEqual(error.InvalidReplicaState, err);
 }
 
 test "wal replica state gates checkpoint and snapshot tails before copying payloads" {
