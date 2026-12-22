@@ -67,16 +67,18 @@ fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
 // Use the same bounded walk at admission and when collecting private
 // inputs. An aggregate FILTER sees the input row, never another aggregate.
 const ScalarInputs = struct {
-    fn lengthFunction(name: []const u8) bool {
-        return std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "octet_length") or std.mem.eql(u8, name, "bit_length");
-    }
-
-    fn rowFunction(name: []const u8) bool {
-        if (lengthFunction(name)) return true;
-        for ([_][]const u8{ "coalesce", "nullif", "greatest", "least" }) |builtin| {
-            if (std.mem.eql(u8, name, builtin)) return true;
+    // Keep admission and aggregate classification on one allowlist.
+    // Zero denotes a variadic call with at least one argument.
+    fn rowArity(name: []const u8) ?usize {
+        for ([_][]const u8{ "length", "octet_length", "bit_length" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return 1;
         }
-        return false;
+        if (std.mem.eql(u8, name, "nullif") or std.mem.eql(u8, name, "digest")) return 2;
+        if (std.mem.eql(u8, name, "hmac")) return 3;
+        for ([_][]const u8{ "coalesce", "greatest", "least" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return 0;
+        }
+        return null;
     }
 
     source: ?*const local.sql_ast.Relation,
@@ -174,10 +176,9 @@ const ScalarInputs = struct {
             .call => |call| {
                 if (call.operator or call.aggregate != null or call.window != null or
                     call.subquery != null or call.within_group != null) return error.Forbidden;
-                if (rowFunction(call.name)) {
+                if (rowArity(call.name)) |arity| {
                     if (call.star or call.distinct or call.filter != null or call.args.len == 0 or
-                        (std.mem.eql(u8, call.name, "nullif") and call.args.len != 2)) return error.Forbidden;
-                    if (lengthFunction(call.name) and call.args.len != 1) return error.Forbidden;
+                        (arity != 0 and call.args.len != arity)) return error.Forbidden;
                     // Bind all operands, even after a non-null COALESCE input.
                     // Aggregates remain top-level for materialization and spill.
                     for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
@@ -208,7 +209,7 @@ fn directHaving(having: ?*const local.sql_ast.Scalar) bool {
 }
 
 fn directAggregate(node: *const local.sql_ast.Scalar) bool {
-    return node.* == .call and !ScalarInputs.rowFunction(node.call.name) and directHaving(node);
+    return node.* == .call and ScalarInputs.rowArity(node.call.name) == null and directHaving(node);
 }
 
 fn hasAggregate(columns: []const local.sql_ast.Projection) bool {

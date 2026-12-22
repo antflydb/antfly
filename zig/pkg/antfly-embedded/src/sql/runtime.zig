@@ -1094,72 +1094,108 @@ pub const Context = struct {
         }
     };
 
-    // Keep only the public key interval. A non-key branch invalidates the
-    // whole disjunction. Gaps and NULL semantics stay in the SQL residual.
-    const KeyAlternatives = struct {
-        first: ?[]const u8 = null,
-        last: ?[]const u8 = null,
+    // Unknown leaves cover all keys. Keep the complete SQL residual.
+    const KeyInterval = struct {
+        const Bounds = catalog.Scan.ManagedPrimaryBounds;
+        const none: KeyInterval = .{ .empty = true };
+        bounds: Bounds = .{},
+        empty: bool = false,
 
-        fn add(self: *@This(), ctx: Context, input: ast.Value) !bool {
+        fn outer(a: ?Bounds.Bound, b: ?Bounds.Bound, lower: bool) ?Bounds.Bound {
+            const x = a orelse return null;
+            const y = b orelse return null;
+            return switch (std.mem.order(u8, x.key, y.key)) {
+                .eq => .{ .key = x.key, .inclusive = x.inclusive or y.inclusive },
+                .lt => if (lower) x else y,
+                .gt => if (lower) y else x,
+            };
+        }
+
+        fn contradictory(bounds: Bounds) bool {
+            const lo = bounds.lower orelse return false;
+            const hi = bounds.upper orelse return false;
+            const order = std.mem.order(u8, lo.key, hi.key);
+            return order == .gt or (order == .eq and (!lo.inclusive or !hi.inclusive));
+        }
+
+        fn apply(self: KeyInterval, output: *BoundPredicates) void {
+            if (self.empty) output.empty = true;
+            if (self.bounds.lower) |lo| output.narrowPrimaryInterval(if (lo.inclusive) .gte else .gt, lo.key);
+            if (self.bounds.upper) |hi| output.narrowPrimaryInterval(if (hi.inclusive) .lte else .lt, hi.key);
+        }
+
+        fn combine(a: KeyInterval, b: KeyInterval, intersect: bool) KeyInterval {
+            if (a.empty) return if (intersect) none else b;
+            if (b.empty) return if (intersect) none else a;
+            if (intersect) {
+                var result: BoundPredicates = .{ .managed_primary_bounds = a.bounds };
+                b.apply(&result);
+                const bounds = result.managed_primary_bounds;
+                return .{ .bounds = bounds, .empty = contradictory(bounds) };
+            }
+            return .{ .bounds = .{
+                .lower = outer(a.bounds.lower, b.bounds.lower, true),
+                .upper = outer(a.bounds.upper, b.bounds.upper, false),
+            } };
+        }
+
+        fn comparison(ctx: Context, op: ast.Comparison, input: ast.Value) !KeyInterval {
             const key = switch (input) {
-                .null => return true,
+                .null => return none,
                 .string => |text| text,
                 .parameter => |position| blk: {
-                    if (position == 0) return false;
+                    if (position == 0) return .{};
                     const datum = try ctx.parameterDatum(position - 1);
-                    if (datum.sql_null) return true;
-                    if (datum.value != .string) return false;
+                    if (datum.sql_null) return none;
+                    if (datum.value != .string) return .{};
                     break :blk datum.value.string;
                 },
-                else => return false,
+                else => return .{},
             };
-            if (key.len == 0) return true;
-            if (self.first == null or std.mem.lessThan(u8, key, self.first.?)) self.first = key;
-            if (self.last == null or std.mem.lessThan(u8, self.last.?, key)) self.last = key;
-            return true;
+            if (key.len == 0) return if (op == .eq) none else .{};
+            const bound: Bounds.Bound = .{ .key = key, .inclusive = op == .eq or op == .lte or op == .gte };
+            return .{ .bounds = switch (op) {
+                .eq => .{ .lower = bound, .upper = bound },
+                .gt, .gte => .{ .lower = bound },
+                .lt, .lte => .{ .upper = bound },
+                .neq => .{},
+            } };
         }
 
-        fn collect(self: *@This(), ctx: Context, node: *const ast.Predicate) anyerror!bool {
+        fn collect(ctx: Context, node: *const ast.Predicate) anyerror!KeyInterval {
             return switch (node.*) {
-                .comparison => |term| term.op == .eq and std.mem.eql(u8, term.field, "_id") and try self.add(ctx, term.value),
-                .disjunction => |pair| try self.collect(ctx, pair.left) and try self.collect(ctx, pair.right),
-                .scalar => |expr| self.collectScalar(ctx, expr),
-                else => false,
+                .comparison => |term| if (std.mem.eql(u8, term.field, "_id")) try comparison(ctx, term.op, term.value) else .{},
+                .disjunction, .conjunction => |pair| combine(try collect(ctx, pair.left), try collect(ctx, pair.right), node.* == .conjunction),
+                .scalar => |expr| collectScalar(ctx, expr),
+                else => .{},
             };
         }
 
-        fn collectScalar(self: *@This(), ctx: Context, expr: *const ast.Scalar) anyerror!bool {
+        fn collectScalar(ctx: Context, expr: *const ast.Scalar) anyerror!KeyInterval {
             switch (expr.*) {
                 .in_list => |list| {
-                    if (list.negated or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return false;
-                    for (list.values) |item| if (item.* != .literal or !try self.add(ctx, item.literal)) return false;
-                    return true;
+                    if (list.negated or list.operand.* != .column or !std.mem.eql(u8, list.operand.column, "_id")) return .{};
+                    var keys = none;
+                    for (list.values) |item| {
+                        if (item.* != .literal) return .{};
+                        keys = combine(keys, try comparison(ctx, .eq, item.literal), false);
+                    }
+                    return keys;
                 },
                 .binary => |pair| {
-                    if (pair.op == .@"or") return try self.collectScalar(ctx, pair.left) and try self.collectScalar(ctx, pair.right);
-                    return pair.op == .eq and pair.left.* == .column and std.mem.eql(u8, pair.left.column, "_id") and
-                        pair.right.* == .literal and try self.add(ctx, pair.right.literal);
+                    if (pair.op == .@"or" or pair.op == .@"and")
+                        return combine(try collectScalar(ctx, pair.left), try collectScalar(ctx, pair.right), pair.op == .@"and");
+                    if (pair.left.* != .column or !std.mem.eql(u8, pair.left.column, "_id") or pair.right.* != .literal) return .{};
+                    const op: ast.Comparison = switch (pair.op) {
+                        inline .eq, .lt, .lte, .gt, .gte => |tag| @field(ast.Comparison, @tagName(tag)),
+                        else => return .{},
+                    };
+                    return comparison(ctx, op, pair.right.literal);
                 },
-                else => return false,
+                else => return .{},
             }
         }
-
-        fn apply(self: @This(), output: *BoundPredicates) void {
-            if (self.first) |first| {
-                output.narrowPrimaryInterval(.gte, first);
-                output.narrowPrimaryInterval(.lte, self.last.?);
-            } else output.empty = true;
-        }
     };
-
-    fn boundScalarKeys(self: Context, expr: *const ast.Scalar, output: *BoundPredicates) anyerror!void {
-        if (expr.* == .binary and expr.binary.op == .@"and") {
-            try self.boundScalarKeys(expr.binary.left, output);
-            return self.boundScalarKeys(expr.binary.right, output);
-        }
-        var keys: KeyAlternatives = .{};
-        if (try keys.collectScalar(self, expr)) keys.apply(output);
-    }
 
     pub fn conditions(self: Context, table_def: catalog.Table, predicate: ?*const ast.Predicate) !BoundPredicates {
         var conditions_out: BoundPredicates = .{};
@@ -1172,11 +1208,7 @@ pub const Context = struct {
                 check.narrowPrimaryInterval(.gte, point);
                 check.narrowPrimaryInterval(.lte, point);
             }
-            const bounds = check.managed_primary_bounds;
-            if (bounds.lower) |lo| if (bounds.upper) |hi| {
-                const order = std.mem.order(u8, lo.key, hi.key);
-                if (order == .gt or (order == .eq and (!lo.inclusive or !hi.inclusive))) conditions_out.empty = true;
-            };
+            if (KeyInterval.contradictory(check.managed_primary_bounds)) conditions_out.empty = true;
         }
         // The bound program, including casts and parameter identities, is the
         // authority for exact operands. JSON-only AST lowering cannot prove
@@ -1371,12 +1403,7 @@ pub const Context = struct {
             .disjunction, .negation, .scalar => {
                 output.complete = false;
                 if (table_def.managed_relational != null) {
-                    if (node.* == .scalar) {
-                        try self.boundScalarKeys(node.scalar, output);
-                    } else if (node.* == .disjunction) {
-                        var keys: KeyAlternatives = .{};
-                        if (try keys.collect(self, node)) keys.apply(output);
-                    }
+                    (try KeyInterval.collect(self, node)).apply(output);
                 }
             },
         }
@@ -7546,6 +7573,10 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE _id IN ('5', '2', NULL, '5') LIMIT 2",
         "SELECT _id FROM things WHERE _id = '2' OR _id = '5' LIMIT 2",
         "SELECT _id FROM things WHERE _id IN ($1, $2) AND id IS NOT NULL LIMIT 2",
+        "SELECT _id FROM things WHERE (_id = '2' AND id IS NOT NULL) OR (_id = '5' AND id IS NOT NULL) LIMIT 2",
+        "SELECT _id FROM things WHERE (_id >= '2' AND _id < '3') OR (_id > '4' AND _id <= '5') LIMIT 2",
+        "SELECT _id FROM things WHERE (_id IN ('1','2') AND _id >= '2') OR (_id IN ('5','6') AND _id <= '5') LIMIT 2",
+        "SELECT _id FROM things WHERE (_id > '2' AND _id < '2') OR _id IN ('2','5') LIMIT 2",
     }, 0..) |sql, index| {
         var prepared = try compiler.compile(a, sql, .{});
         defer prepared.deinit();
@@ -7559,6 +7590,7 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
     for ([_][]const u8{
         "SELECT _id FROM things WHERE _id > '5' AND _id <= '5'",
         "SELECT _id FROM things WHERE _id = '2' AND _id < '2'",
+        "SELECT _id FROM things WHERE (_id > '2' AND _id <= '2') OR (_id >= '5' AND _id < '5')",
     }) |sql| {
         var prepared = try compiler.compile(a, sql, .{});
         defer prepared.deinit();

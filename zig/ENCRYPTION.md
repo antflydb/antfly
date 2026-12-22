@@ -8074,18 +8074,23 @@ Public predicates and ordering use the SQL read path, and direct protected
 projections require the corresponding decrypt roles. The coordinator intersects conjunctive
 `_id` inequalities and sends the interval to metadata and storage.
 Metadata omits shards outside that interval, and the primary cursors seek
-within it. For a positive `_id IN (...)` or a disjunction of `_id`
-equalities, the planner keeps the smallest and largest candidate keys
-and intersects that interval with other bounds. It can skip a contradictory
-interval. Sparse lists can still scan intervening rows. A negated list or
-a disjunction containing a non-key branch supplies no such bound.
+within it. For a positive `_id IN (...)`, the planner keeps the smallest
+and largest candidate keys. For nested predicates it intersects the
+intervals under `AND` and takes the smallest interval covering both
+branches under `OR`. This keeps the key restrictions in expressions like
+`(_id = 'a' AND visits > 0) OR (_id = 'z' AND visits < 0)`. A branch
+with no usable key restriction spans the entire keyspace. Contradictory
+branches contribute no keys. Sparse lists can still scan intervening rows.
 SQL evaluates the full predicate before applying the result limit.
 
 Managed expressions support `length`, `octet_length` and `bit_length`.
 For text, `length` counts characters. For `bytea` it counts raw bytes,
 including zero bytes. The other two functions measure bytes and bits
-respectively. SQL NULL stays NULL. Each protected operand requires its
-decrypt grant, including operands in a conditional branch that the executor
+respectively. Managed reads also accept `digest(data, algorithm)` and
+`hmac(data, key, algorithm)` and return binary results. The key argument
+is an SQL value supplied by the caller or read from a column. These
+functions have no access to storage keys. SQL NULL stays NULL.
+Each protected operand requires its decrypt grant, including operands in a conditional branch that the executor
 might skip. A changed receipt
 aborts the read before row delivery. The stripped pgwire fixture on encrypted APFS verified
 a public filtered and ordered query, a binary private projection, and
@@ -11429,6 +11434,45 @@ authenticates the envelopes. Compare the candidate inventory with the
 independent retention register before pinning it for fleet reconciliation.
 Neither step discovers an omitted volume or proves recovery of its payload.
 Record data-voter histories and external backups separately.
+
+#### Collect stopped QuePaxa data dependencies
+
+Use [collect_quepaxa_data_inventory.py](../scripts/collect_quepaxa_data_inventory.py)
+when all supplied data disks have the same shard placements and epochs.
+Supply each shard's group ID, application ID and epoch from trusted placement
+records. For each disk, supply the node ID, root path, local root identity
+as 32 lowercase hex characters from its apply owner, and the WAL, data apply
+and primary recovery profile names. A retained copy can share its original
+voter's root identity. Different voters require distinct identities.
+The collector checks each disk's root checkpoint version, checksum and
+identity against the supplied root ID before assigning owners.
+
+```sh
+python3.12 scripts/collect_quepaxa_data_inventory.py \
+  --incarnation "$catalog_incarnation" --members 4 5 6 \
+  --shard 12 91 2 --shard 13 92 1 \
+  --voter 4 "$node4" "$root4" wal_current apply_current table_current \
+  --voter 5 "$node5" "$root5" wal_current apply_current table_current \
+  --voter 6 "$node6" "$root6" wal_current apply_current table_current \
+  --retained 4 "$previous" "$root4" wal_previous apply_previous table_previous \
+  > "$data_inventory"
+```
+
+Each disk contributes two shared stores (apply and transaction sessions)
+plus four stores per shard (WAL, apply, table and change journal). The
+collector rejects missing and extra envelopes, including unlisted retained
+generations. Disks with additional histories or snapshots require a separate
+complete inventory. Authenticate the candidate inventory with
+`verify_retained_backup_keys.py` as above, supplying all data roots and
+retiring key IDs. Recovery still needs an independent drill.
+
+The [encrypted replica test](e2e/antfly/test_backup_restore.py) compared
+18 entries per run with authenticated engine receipts across three
+stopped data voters. Both the document and relational single-shard
+fixtures passed local cold restart and key rotation. These checks use
+the application ID agreed by the three fixture cursors. A fleet audit
+must supply independent placement records and account for retained
+copies outside those disks.
 
 The [QuePaxa enrollment test](pkg/antfly/src/storage/kernel_owner_handoff_reopen_test.zig)
 starts with a native checkpoint containing paired current and historical

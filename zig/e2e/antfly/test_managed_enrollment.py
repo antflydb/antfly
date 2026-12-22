@@ -6815,8 +6815,20 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 ).fetchall()
             )
 
+        def private_guarded_or(first, second):
+            return sorted(
+                reads.execute(
+                    "SELECT _id, notes FROM range_records "
+                    "WHERE (_id = %s AND notes IS NOT NULL) "
+                    "OR (_id = %s AND octet_length(notes) > 0)",
+                    (first, second),
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            )
+
         def check_private_keys():
-            for query in (private_in, private_or):
+            for query in (private_in, private_or, private_guarded_or):
                 assert query(rows[0][0], rows[-1][0]) == [
                     (rows[0][0], rows[0][2]),
                     (rows[-1][0], rows[-1][2]),
@@ -6856,6 +6868,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             for query in (
                 lambda: private_in(rows[0][0], rows[-1][0]),
                 lambda: private_or("0-absent", "z-absent"),
+                lambda: private_guarded_or("0-absent", "z-absent"),
                 bare_projection,
                 lambda: bare_residual(rows[0][2]),
                 bare_filter,
@@ -7039,6 +7052,17 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
                 (label_marker, label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def derived_bytes():
+            # Even when a label is used only as the HMAC key, both decrypt
+            # grants must be checked on every execution of the prepared plan.
+            return reads.execute(
+                "SELECT digest(r.notes, 'sha256'), hmac(r.notes, l.notes, 'sha256') "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
                 binary=True,
                 prepare=True,
             ).fetchall()
@@ -7458,6 +7482,17 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     len(rows[0][2]),
                 ),
             ]
+            assert derived_bytes() == [
+                (
+                    hashlib.sha256(rows[0][2]).digest(),
+                    hmac.digest(label_marker, rows[0][2], "sha256"),
+                ),
+                (hashlib.sha256(rows[1][2]).digest(), None),
+                (
+                    hashlib.sha256(rows[-1][2]).digest(),
+                    hmac.digest(rows[0][2], rows[-1][2], "sha256"),
+                ),
+            ]
             assert conditional_values() == [
                 ("0-lower", rows[0][2], label_marker, rows[0][2]),
                 (split_key, rows[1][2], rows[1][2], rows[1][2]),
@@ -7667,6 +7702,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_join,
             projected_comparisons,
             conditional_projection,
+            derived_bytes,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -7780,6 +7816,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             filtered_join,
             projected_comparisons,
             conditional_projection,
+            derived_bytes,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,
@@ -8440,6 +8477,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             projected_comparisons()
         for query in (
             conditional_projection,
+            derived_bytes,
             conditional_values,
             conditional_fallback,
             conditional_unreachable,

@@ -47188,6 +47188,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     for ([_]struct { sql: []const u8, predicate: bool = false }{
         .{ .sql = "SELECT reverse(notes) FROM research.records WHERE _id = 'row'" },
         .{ .sql = "SELECT length(notes) FROM research.records WHERE _id = 'row'", .predicate = true },
+        .{ .sql = "SELECT digest(notes, 'sha256') FROM research.records WHERE _id = 'row'", .predicate = true },
+        .{ .sql = "SELECT hmac('public', notes, 'sha256') FROM research.records WHERE _id = 'row'", .predicate = true },
         .{ .sql = "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL", .predicate = true },
     }) |statement| {
         const calls_before = fixture.delivered;
@@ -47206,7 +47208,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqual(calls_before, fixture.delivered);
     }
     fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
-    req.statement = "SELECT notes AS payload, visits, length(notes), octet_length(notes), bit_length(notes) FROM research.records WHERE _id = 'row' ORDER BY notes";
+    req.statement = "SELECT notes AS payload, visits, length(notes), octet_length(notes), bit_length(notes), digest(notes, 'sha256'), hmac('public', notes, 'sha256') FROM research.records WHERE _id = 'row' ORDER BY notes";
     {
         var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
         defer result.deinit();
@@ -47218,6 +47220,11 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqual(@as(i64, 7), (try result.cell(ra, 0, 2)).value.integer);
         try std.testing.expectEqual(@as(i64, 7), (try result.cell(ra, 0, 3)).value.integer);
         try std.testing.expectEqual(@as(i64, 56), (try result.cell(ra, 0, 4)).value.integer);
+        var expected_bytes: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("notes\x00\xff", &expected_bytes, .{});
+        try std.testing.expectEqualSlices(u8, &expected_bytes, (try result.cell(ra, 0, 5)).bytea.?);
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&expected_bytes, "public", "notes\x00\xff");
+        try std.testing.expectEqualSlices(u8, &expected_bytes, (try result.cell(ra, 0, 6)).bytea.?);
         try std.testing.expectEqual(before + 1, fixture.decrypted);
     }
     for ([_][]const u8{ "notes\x00\xff", "notes\x00\xfe" }, 0..) |input, index| {
