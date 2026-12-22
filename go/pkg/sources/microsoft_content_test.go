@@ -356,3 +356,16 @@ func TestM365ProtectedPDFNameEscapes(t *testing.T) {
 	require.False(t, microsoftProtectedPDF([]byte("%PDF-1.7\ntrailer<</EncryptMetadata false>>")))
 	require.False(t, microsoftProtectedPDF([]byte("plain text /Encrypt")))
 }
+
+func TestMicrosoftAttachmentBudgetIsDocumentLocal(t *testing.T) {
+	fixture := newMicrosoftConnectorFixture(t)
+	fixture.connector.Extractor = func(ctx context.Context, _, _ string, data []byte) ([]byte, error) {
+		expired, cancel := context.WithTimeoutCause(ctx, 0, errAttachmentTimeout)
+		defer cancel()
+		return attachmentCommand(expired, data, "unused")
+	}
+	_, err := fixture.connector.microsoftExtract(t.Context(), fixture.items["file"], []byte("abc"))
+	var failure *microsoftItemFailure
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, microsoftUnreadable, failure.Reason)
+}

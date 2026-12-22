@@ -81,7 +81,7 @@ pub fn Runtime(comptime Group: type) type {
             _ = self.writes.withSecretStore(base.secret_store);
             _ = self.reads.withRemoteContent(base.remote_content);
             _ = self.writes.withRemoteContent(base.remote_content);
-            _ = self.writes.withDestinationAuthorization(.{ .manager = base.user_manager, .auth_enabled = base.auth_enabled });
+            _ = self.writes.withDestinationAuthorization(base.destinationAuthorizer());
 
             var cfg = base;
             cfg.deployment_mode = .distributed;

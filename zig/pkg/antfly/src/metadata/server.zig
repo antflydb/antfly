@@ -228,10 +228,7 @@ pub const MetadataServer = struct {
         const setting_authority = cfg.api_server_cfg.effectiveSettingAuthority();
         service_cfg.setting_authority_secret = if (setting_authority) |authority| authority.secret else null;
         service_cfg.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
-        service_cfg.destination_authorizer = .{
-            .manager = cfg.api_server_cfg.user_manager,
-            .auth_enabled = cfg.api_server_cfg.auth_enabled,
-        };
+        service_cfg.destination_authorizer = cfg.api_server_cfg.destinationAuthorizer();
         var http_config = cfg.http;
         http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire.max_wire_bytes + 4096);
         if (online_capabilities != null) {
@@ -432,10 +429,7 @@ pub const MetadataServer = struct {
                 cfg.api_server_cfg.internal_service_issuer,
             );
             _ = public_write_source.withIndexActivationAdapter(owned_hosted_shard_db.?.adapter());
-            _ = public_write_source.withDestinationAuthorization(.{
-                .manager = cfg.api_server_cfg.user_manager,
-                .auth_enabled = cfg.api_server_cfg.auth_enabled,
-            });
+            _ = public_write_source.withDestinationAuthorization(cfg.api_server_cfg.destinationAuthorizer());
             owned_public_write_source = public_write_source;
 
             var api_server_cfg = cfg.api_server_cfg;

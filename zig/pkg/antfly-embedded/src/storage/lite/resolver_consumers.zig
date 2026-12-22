@@ -125,7 +125,7 @@ pub fn nextEntry(cursor: anytype) anyerror!?cursorValue(@TypeOf(cursor.next())) 
 }
 fn definitions(a: A, raw: []const u8) ![]Definition {
     const root = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
-    const rows = if (root == .array) root else root.object.get("resolvers") orelse return error.InvalidResolverConfig;
+    const rows = if (root == .array) root else root.object.get("delegated_resolvers") orelse root.object.get("resolvers") orelse return error.InvalidResolverConfig;
     return std.json.parseFromValueLeaky([]Definition, a, rows, .{ .ignore_unknown_fields = true });
 }
 pub fn targetPrefix(a: A, table: []const u8) ![]u8 {

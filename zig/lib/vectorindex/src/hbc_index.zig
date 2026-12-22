@@ -617,7 +617,11 @@ fn loadNativeLeafScanForProbe(self: anytype, txn: anytype, probe: search_types.F
                 profile.native_adjacent_leaf_hints += 1;
                 profile.native_adjacent_leaf_hint_bytes +|= hint.bytes;
             }
-            return self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle) catch |err| {
+            const loaded = if (comptime @hasDecl(childType(@TypeOf(self)), "loadPlannedLeafScanView"))
+                self.loadPlannedLeafScanView(txn, probe.posting_id, handle, probe.refill_checked)
+            else
+                self.loadNativeLeafScanViewFromHandle(txn, probe.posting_id, handle);
+            return loaded catch |err| {
                 if (err == error.Corrupted) {
                     profile.native_leaf_misses.getPtr(.invalid).* += 1;
                     return null;
@@ -2083,6 +2087,15 @@ fn includeSplitRangeBounds(
 test "internal node split range loads child ranges in one sorted batch" {
     const TestIndex = struct {
         alloc: Allocator,
+        write_profile: hbc_runtime.WriteProfile = .{},
+
+        fn putNamespaced(_: *@This(), _: anytype, _: store.Namespace, _: []const u8, _: []const u8) !void {
+            return error.WriteFailed;
+        }
+
+        fn deleteNamespaced(_: *@This(), _: anytype, _: store.Namespace, _: []const u8) !void {
+            return error.UnexpectedDelete;
+        }
 
         fn getCachedMetadata(_: @This(), _: u64) ?[]const u8 {
             return null;
@@ -2138,14 +2151,17 @@ test "internal node split range loads child ranges in one sorted batch" {
         .children = &children,
         .members = &.{},
     };
-    const index = TestIndex{ .alloc = std.testing.allocator };
+    var index = TestIndex{ .alloc = std.testing.allocator };
     var txn = TestTxn{ .first = first, .second = second };
-    var range = (try computeNodeSplitRange(index, &txn, &node, isNotFoundGeneric)).?;
+    var range = (try computeNodeSplitRange(&index, &txn, &node, isNotFoundGeneric)).?;
     defer range.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), txn.calls);
     try std.testing.expectEqualStrings("a", range.min_key);
     try std.testing.expectEqualStrings("z", range.max_key);
+
+    // The computed bounds still belong to the caller if persistence fails.
+    try std.testing.expectError(error.WriteFailed, saveNodeSplitRange(&index, &txn, &node, isNotFoundGeneric));
 }
 
 test "leaf node split range loads member metadata in one sorted batch" {
@@ -2204,12 +2220,9 @@ test "leaf node split range loads member metadata in one sorted batch" {
 }
 
 pub fn saveNodeSplitRange(self: anytype, txn: anytype, node: *const types.Node, is_not_found: fn (anyerror) bool) !void {
-    const maybe_range = try computeNodeSplitRange(self, txn, node, is_not_found);
+    var maybe_range = try computeNodeSplitRange(self, txn, node, is_not_found);
+    defer if (maybe_range) |*range| range.deinit(self.alloc);
     try putNodeSplitRange(self, txn, node.id, if (maybe_range) |*range| range else null, is_not_found);
-    if (maybe_range) |range| {
-        var owned = range;
-        owned.deinit(self.alloc);
-    }
 }
 
 pub fn putNodeSplitRange(
@@ -4752,12 +4765,9 @@ fn scoreLeafMemberIds(
     else
         false;
     if (!direct_native_scoring) {
-        try scratch.ensureVectorFetchCapacity(self.alloc, member_ids.len);
-    } else if (borrow_ids and !direct_no_copy) {
-        // The row lease pins IDs in scoring order. Keep the array kernel
-        // and its whole-leaf refinement pass, but grow only the two score
-        // columns. Neither a position map nor an exact decode is needed.
-        try scratch.ensureScoreCapacity(self.alloc, member_ids.len);
+        // Borrowed IDs have no relationship to the capacity of the last
+        // cached workspace. A pressure trim can drop any oversized plane.
+        try scratch.ensureLeafSelectionCapacity(self.alloc, member_ids.len, req.filter_prefix.len > 0 or req.key_predicate != null);
     }
     // Native unfiltered scoring consumes the leased IDs and identity row
     // order directly. Do not write two scratch arrays for every routed vector
@@ -4926,6 +4936,7 @@ fn scoreLeafMemberIds(
                 .cosine => exact_query_measure,
                 .l2_squared => 0,
             };
+            try scratch.ensureScoreCapacity(self.alloc, filtered_count);
             const distances = scratch.distances[0..filtered_count];
             const error_bounds = scratch.error_bounds[0..filtered_count];
             for (original_positions, 0..) |original_position, i| {
@@ -5007,6 +5018,7 @@ fn scoreLeafMemberIds(
         if (quantized) |quantized_set| {
             profile.approx_leaves_scored += 1;
             const count = member_ids.len;
+            try scratch.ensureScoreCapacity(self.alloc, count);
             const distances = scratch.distances[0..count];
             const error_bounds = scratch.error_bounds[0..count];
             const scored_count = blk: {
@@ -5093,6 +5105,8 @@ fn scoreLeafMemberIds(
         }
     }
 
+    // Only an authoritative fetch needs the wide float32 decode buffer.
+    try scratch.ensureVectorFetchCapacity(self.alloc, scoring_member_ids.len);
     const fetch_member_ids = scratch.vector_ids[0..scoring_member_ids.len];
     // Complete coverage still observes every posting and validates its members.
     // A deterministic projection interval can nevertheless prove that a member
@@ -10942,7 +10956,12 @@ fn appendReplayWindow(
             if (existing.len != dims) return error.InvalidDimensions;
             @memcpy(transformed, existing);
         } else _ = self.transformVector(item.vector, transformed);
-        try kmeans.validateClusteringVector(transformed, dims);
+        // A cancelling directory centroid is valid, but a zero source
+        // row would leave this posting unsplittable on a later insert.
+        // Match the cosine leaf splitter before staging the new members.
+        const norm = vec.norm(transformed);
+        if (!std.math.isFinite(norm)) return error.InvalidEmeansVector;
+        if (@abs(norm - 1.0) > 1e-3) return error.NonUnitVector;
         inputs[i] = .{ .vector_id = item.vector_id, .metadata = item.metadata, .vector = item.vector, .transformed = transformed };
     }
     for (inputs) |input| {
@@ -11051,6 +11070,16 @@ pub fn batchInsertWithMetadataOptions(
             try self.beginRuntimeBatchTxn();
         errdefer batch.abort();
         errdefer abortVectorCacheMutationsIfSupported(self);
+        // A bulk session skips per-batch publication, so the normal
+        // publication abort cannot restore a partially split tree. Preserve
+        // earlier committed batches, which may be ahead of the public root.
+        const before = self.metadata;
+        errdefer if (comptime @hasDecl(Index, "crossBatchPublicationActive")) {
+            if (self.crossBatchPublicationActive()) {
+                self.metadata = before;
+                self.clearAllCaches();
+            }
+        };
         const appended = if (comptime @hasField(Index, "bulk_commit_rotation")) options.append_replay_subtree and
             self.bulk_commit_rotation.budget == 0 and try appendReplaySubtree(self, &batch, items, options, now_fn, elapsed_fn) else false;
         const grouped = if (appended) true else if (options.coalesce_leaf_writes)
