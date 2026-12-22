@@ -26004,6 +26004,32 @@ fn implementationTests() type {
             }
         }
 
+        test "lsm monotone seeks and next recover excluded runs when a bound widens" {
+            const a = std.testing.allocator;
+            var backend = Backend.init(a, .{ .flush_threshold = 1, .compact_threshold_runs = 100 });
+            defer backend.close();
+            var store = try backend.runtimeStore(a, .{ .name = "edges" });
+            defer store.deinit();
+            for ([_][]const u8{ "z", "a" }) |key| {
+                var writer = try store.beginWrite();
+                try writer.put(key, key);
+                try writer.commit();
+            }
+            var txn = try store.beginRead();
+            defer txn.abort();
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            cursor.setUpperBound("b");
+            try std.testing.expectEqualStrings("a", (try cursor.first()).?.key);
+            cursor.setUpperBound(null);
+            cursor.setUpperBound("zz");
+            try std.testing.expectEqualStrings("z", (try cursor.seekAtOrAfter("z") orelse return error.MissingRunAfterSeek).key);
+            cursor.setUpperBound("b");
+            try std.testing.expectEqualStrings("a", (try cursor.seekAtOrAfter("a")).?.key);
+            cursor.setUpperBound(null);
+            try std.testing.expectEqualStrings("z", (try cursor.next() orelse return error.MissingRunAfterNext).key);
+        }
+
         test "lsm monotone prefix seeks retain unaffected sources after churn" {
             const alloc = std.testing.allocator;
             for ([_]usize{ 0, 8, 32 }) |companions| {
