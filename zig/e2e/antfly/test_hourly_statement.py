@@ -406,6 +406,12 @@ def hourly_resources(server, batch):
         "metadata_wal": allocated_kib(wal),
     }
     print(f"hourly sample_kib batch={batch} {usage}", flush=True)
+    # Report host pressure separately from the fixture's resource limits.
+    # A load average alone cannot attribute latency to the database.
+    if hasattr(os, "getloadavg"):
+        print(
+            f"hourly host batch={batch} load1={os.getloadavg()[0]:.2f} cpus={os.cpu_count()}"
+        )
     return usage
 
 
@@ -550,6 +556,60 @@ def test_hourly_admission_timeout_accounting():
         "uncertain_apply": 1,
         "callback_error": 1,
     }
+
+
+def fence_profile(lines, *, trace_duration_ms):
+    fields = "start_ns total_us status phase route prepare owner native retain proof validate".split()
+    pattern = re.compile(
+        "statement_fence " + " ".join(rf"{key}=(\d+)" for key in fields)
+    )
+    bins = {}
+    worst = {}
+    for line in lines:
+        match = pattern.fullmatch(line.rstrip("\r\n"))
+        if not match:
+            continue
+        sample = dict(zip(fields, map(int, match.groups()), strict=True))
+        total = sample["total_us"]
+        residual = total - sum(sample[key] for key in fields[4:])
+        if not 0 <= residual < 7 or total > trace_duration_ms * 1000:
+            continue
+        if sample["status"] not in (0, 1, 2, 3, 4) or sample["phase"] > 6:
+            continue
+        outcome = ("failed", "busy", "acquired", "behind", "reused")[sample["status"]]
+        if outcome in ("busy", "failed"):
+            stage = fields[4 + sample["phase"]]
+            bins.setdefault(f"fence_{outcome}_at_{stage}", Counter())[
+                (total + 999) // 1000
+            ] += 1
+        for key in ["total_us", *fields[4:]]:
+            name = "total" if key == "total_us" else key
+            hist = bins.setdefault(f"fence_{outcome}_{name}", Counter())
+            hist[(sample[key] + 999) // 1000] += 1
+        if not worst or total > worst["total_us"]:
+            worst = sample
+    return bins, worst
+
+
+def test_fence_profile_distinguishes_contention_and_rejects_partial_traces():
+    head = "statement_fence start_ns=123 total_us=1003 status="
+    tail = " route=11 prepare=41 owner=950 native=0 retain=0 proof=0 validate=0"
+    bins, worst = fence_profile(
+        [
+            head + "1 phase=2" + tail,
+            head + "2 phase=6" + tail,
+            head + "0 phase=0",
+            head + "0 phase=7" + tail,
+            head + "4 phase=6" + tail,
+        ],
+        trace_duration_ms=100,
+    )
+    assert bins["fence_busy_owner"] == {1: 1}
+    assert bins["fence_busy_at_owner"] == {2: 1}
+    assert bins["fence_acquired_total"] == {2: 1}
+    assert bins["fence_reused_total"] == {2: 1}
+    assert "fence_failed_owner" not in bins
+    assert worst["phase"] == 2
 
 
 def acquisition_profile(lines, *, trace_duration_ms):
@@ -779,6 +839,27 @@ def hourly_config(shards, mode):
         ("indexed", 8192, 4, 40),
         ("plain", 32000, 1, 80),
         ("indexed", 32000, 1, 80),
+        # Fast #2164 gates for the isolated migration fixture. Select
+        # [stress-small] or [stress-medium] with the same timeline and
+        # retirement tracing settings as the sustained qualification run.
+        # Keep the 120k release gate independent of the short profiles.
+        *[
+            pytest.param(
+                "stress",
+                rows,
+                width,
+                rotations,
+                id=f"stress-{size}",
+                marks=pytest.mark.skipif(
+                    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+                    reason="requires an isolated timeline qualification cluster",
+                ),
+            )
+            for size, rows, width, rotations in (
+                ("small", 960, 4, 8),
+                ("medium", 12000, 16, 32),
+            )
+        ],
         ("distributed_fallback", 960, 16, 20),
         ("distributed", 120000, 16, 20),
         # Exceed the flat result budget without depending on a replay race.
@@ -788,6 +869,11 @@ def hourly_config(shards, mode):
 def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, rounds):
     trace_start = time.monotonic_ns()
     api = stateful_api
+    stress = mode == "stress"
+    if stress:
+        # Three indexed readers and one exact scan. Keep the shorter runs
+        # eligible for scans that finish before two rotations can commit.
+        mode = "distributed_fallback"
     if mode == "distributed":
         # Keep the default CI control and let a quiet host run a longer
         # sample without weakening or changing any correctness assertion.
@@ -926,15 +1012,56 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             distributed_indexed and os.getenv("ANTFLY_BENCH_WRITE_STALL_TRACE") == "1"
         )
 
+    def report_failure_phases():
+        try:
+            read_failure_phases()
+        except OSError:
+            # Teardown must not obscure the original request failure.
+            pass
+
+    def read_failure_phases():
+        path = getattr(getattr(api, "_server", None), "data_log_path", None)
+        if path and path.is_file() and os.getenv("ANTFLY_STATEMENT_PHASES"):
+            # Keep failure evidence when the isolated fixture is removed.
+            with path.open(errors="replace") as stream:
+                duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
+                bins, worst = fence_profile(stream, trace_duration_ms=duration)
+                outcomes = {
+                    k: sum(v.values())
+                    for k, v in bins.items()
+                    if k.endswith("_total") or "_at_" in k
+                }
+                print(f"hourly failed_fences={outcomes} worst_us={worst}", flush=True)
+                stream.seek(0)
+                errors = Counter()
+                deferrals = Counter()
+                for line in stream:
+                    if match := re.search(r"antfly_stall_deferred stage=(\w+)", line):
+                        deferrals[match[1]] += 1
+                    match = re.search(
+                        r"ordered participant apply group=\d+ index=\d+ result=(\w+)",
+                        line,
+                    )
+                    if match:
+                        errors[match[1]] += 1
+                print(
+                    f"hourly participant_errors={dict(errors)} sampled_deferrals={dict(deferrals)}",
+                    flush=True,
+                )
+
     def write(ids, shift):
         nonlocal committed
-        confirm_batch(
-            api,
-            name,
-            documents(ids, shift),
-            wait_for_index=not lag_run or shift == 0 or shift == rounds,
-            indexed=distributed_indexed or mode in ("indexed", "empty_ranges"),
-        )
+        try:
+            confirm_batch(
+                api,
+                name,
+                documents(ids, shift),
+                wait_for_index=not lag_run or shift == 0 or shift == rounds,
+                indexed=distributed_indexed or mode in ("indexed", "empty_ranges"),
+            )
+        except requests.RequestException:
+            report_failure_phases()
+            raise
 
         committed = shift
 
@@ -1047,6 +1174,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             # and query execution errors. This fixture uses synthetic data.
             # The server logs a physical table ID. Keep only error names
             # from the local fixture, never query payloads or storage keys.
+            report_failure_phases()
             print_admission_failure(api.debug_logs())
             diagnostics = re.findall(
                 r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
@@ -1420,6 +1548,11 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 if worst:
                     print(f"hourly acquisition_worst_us={worst}")
                     phases.update({f"acquire_{k}": v for k, v in breakdown.items()})
+                stream.seek(0)
+                fences, slowest = fence_profile(stream, trace_duration_ms=duration)
+                if slowest:
+                    print(f"hourly fence_worst_us={slowest}")
+                    phases.update(fences)
                 for phase, samples in phases.items():
                     if samples:
                         print(
@@ -1558,7 +1691,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     # evidence even when the workload missed its availability gate.
     assert sum(results.values()) > 4 and all(map(successful, results)), results
 
-    if qualified and mode == "distributed" and rounds >= 600:
+    if qualified and (stress or (mode == "distributed" and rounds >= 600)):
         # Include seed, final exact scan and retirement. A successful HTTP
         # response cannot erase a missed internal read deadline.
         with api._server.data_log_path.open(errors="replace") as stream:

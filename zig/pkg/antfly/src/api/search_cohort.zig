@@ -594,7 +594,117 @@ pub const Companion = struct {
     capture: *const fn (*anyopaque, *FenceBatch) anyerror!void,
 };
 
+/// The allocator can escape capture in a remote preparation or native
+/// reader. Keep its address stable until the last pin has been released.
+pub const ParallelCapture = struct {
+    memory: @import("antfly_platform").allocator.SynchronizedAllocator,
+    io: std.Io,
+    width: usize,
+
+    pub fn create(parent: std.mem.Allocator, io: std.Io, width: usize) !*@This() {
+        const pool = try parent.create(@This());
+        pool.* = .{ .memory = .{ .child = parent }, .io = io, .width = std.math.clamp(width, 1, 4) };
+        return pool;
+    }
+
+    pub fn destroy(self: *@This()) void {
+        self.memory.child.destroy(self);
+    }
+};
+
+fn captureFailurePriority(err: anyerror) u8 {
+    return switch (err) {
+        error.Cancelled, error.Timeout => 3,
+        error.ReadUnavailable, error.Backpressured, error.IndexRebuilding, error.CatalogGenerationChanged => 1,
+        else => 2,
+    };
+}
+
+/// Only a catalog-bound logical timeline permits non-overlapping owner
+/// fences. Legacy physical cuts and multi-table companions stay serial.
+/// Each worker owns a distinct participant and all its transient fences.
+fn acquireTimeline(comptime Pin: type, participants: []const Participant(Pin), readers: []Reader(Pin), pinned: *usize, opts: Options, pool: *ParallelCapture) !void {
+    const Slot = struct {
+        turn: CaptureQueue.Turn = .{},
+        failure: ?anyerror = null,
+        ready: bool = false,
+        elapsed: u64 = 0,
+
+        fn run(slot: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator, profile: bool) void {
+            var local = config;
+            local.capture_turn = &slot.turn;
+            const start = if (profile) time.monotonicNs() else 0;
+            if (profile) slot.turn.phase_start = start;
+            defer if (profile) {
+                slot.turn.stopPhase();
+                slot.elapsed = time.monotonicNs() -| start;
+            };
+            slot.turn.enter(.admit, part.group_id);
+            slot.capture(part, dest, local, a) catch |err| {
+                slot.failure = err;
+            };
+        }
+        fn capture(slot: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator) !void {
+            try config.check();
+            try part.admit(part.ctx);
+            try config.check();
+            dest.* = try captureWindow(Pin, a, part, config, false);
+            slot.ready = true;
+        }
+    };
+    const profile = if (opts.capture_turn) |turn| turn.phase_start != null else false;
+    if (opts.capture_turn) |turn| turn.stopPhase();
+    defer if (profile) {
+        opts.capture_turn.?.phase_start = time.monotonicNs();
+    };
+    var start: usize = 0;
+    while (start < participants.len) : (start += pool.width) {
+        try opts.check();
+        const end = @min(start + pool.width, participants.len);
+        var batch: [4]Slot = @splat(.{});
+        const slots = batch[0 .. end - start];
+        var group: std.Io.Group = .init;
+        for (slots, participants[start..end], readers[start..end]) |*slot, part, *dest|
+            group.async(pool.io, Slot.run, .{ slot, part, dest, opts, pool.memory.allocator(), profile });
+        // Even a cancelled join must drain and account for every successful
+        // sibling. Compact those pins into the outer unwind prefix on error.
+        var failure: ?anyerror = null;
+        group.await(pool.io) catch |err| {
+            failure = err;
+        };
+        var longest: usize = 0;
+        for (slots, start..) |*slot, i| {
+            if (slot.elapsed > slots[longest].elapsed) longest = i - start;
+            if (opts.capture_turn) |turn| {
+                turn.window_retries +|= slot.turn.window_retries;
+                for (&turn.capture_failures, slot.turn.capture_failures) |*sum, n| sum.* +|= n;
+            }
+            if (slot.ready) {
+                if (pinned.* != i) readers[pinned.*] = readers[i];
+                pinned.* += 1;
+            } else {
+                // A busy sibling must not hide a permanent denial.
+                const cause = slot.failure orelse error.Cancelled;
+                if (failure) |prior| if (captureFailurePriority(prior) >= captureFailurePriority(cause)) continue;
+                failure = cause;
+                if (opts.capture_turn) |turn| turn.enter(slot.turn.phase, slot.turn.group);
+            }
+        }
+        // Charge only the critical worker in each window. Scheduling and
+        // join overhead are visible as residual acquisition time.
+        if (profile) for (&opts.capture_turn.?.phase_ns, slots[longest].turn.phase_ns) |*ns, value| {
+            ns.* +|= value;
+        };
+        if (failure) |err| return err;
+        for (readers[start..end]) |*entry| {
+            if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
+            entry.fenced = .{ .revision = entry.proof.target_revision, .identity = try entry.proof.fencedIdentity() };
+        }
+    }
+}
+
 pub const Options = struct {
+    parallel: ?*ParallelCapture = null,
     /// Extra primary relations require an overlapping current cut. Their
     /// timestamps are not comparable to this table's logical clock.
     companion: ?Companion = null,
@@ -718,6 +828,7 @@ pub fn Cohort(comptime Pin: type) type {
     return struct {
         alloc: std.mem.Allocator,
         readers: []Reader(Pin),
+        parallel: ?*ParallelCapture = null,
         revision_domain: ?[16]u8 = null,
         catalog_timeline: bool = false,
         read_time: ?visibility_clock.Time = null,
@@ -754,6 +865,8 @@ pub fn Cohort(comptime Pin: type) type {
             self.readers = &.{};
             releaseReaders(Pin, readers);
             self.alloc.free(readers);
+            if (self.parallel) |pool| pool.destroy();
+            self.parallel = null;
         }
 
         pub fn deinit(self: *@This()) void {
@@ -1010,10 +1123,13 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     errdefer alloc.free(readers);
     var pinned: usize = 0;
     errdefer releaseReaders(Pin, readers[0..pinned]);
-    for (participants) |part| {
-        try opts.check();
-        if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
-        try part.admit(part.ctx);
+    const parallel = if (opts.required_lineage != null and opts.companion == null and participants.len > 1) opts.parallel else null;
+    if (parallel == null) {
+        for (participants) |part| {
+            try opts.check();
+            if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
+            try part.admit(part.ctx);
+        }
     }
     // With immutable local owners, prove overlap using the primary
     // mutation epoch. Every pin precedes every validation. If no primary
@@ -1031,7 +1147,10 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     {
         if (part.validate_interval == null) break false;
     } else true;
-    if (intervals or (opts.required_lineage != null and opts.companion == null)) {
+    if (parallel) |pool| {
+        try acquireTimeline(Pin, participants, readers, &pinned, opts, pool);
+        try opts.check();
+    } else if (intervals or (opts.required_lineage != null and opts.companion == null)) {
         for (participants, readers) |part, *entry| {
             try opts.check();
             entry.* = try captureWindow(Pin, alloc, part, opts, intervals);
@@ -2682,5 +2801,48 @@ test "retained read client search cohort join forks inside overlap and unwinds f
         try std.testing.expectEqual(probe.calls, probe.closes);
         try std.testing.expect(!probe.blocked_local);
         if (probe.calls != 0) try std.testing.expect(probe.cleanup_ms > 0 and probe.cleanup_ms <= 100);
+    }
+}
+
+test "retained read client search cohort drains timeline siblings on failed admission and incompatible cuts" {
+    const a = std.testing.allocator;
+    const T = visibility_clock.Time;
+    const pool = try ParallelCapture.create(a, std.testing.io, 2);
+    defer pool.destroy();
+    var options = Fixture.options;
+    options.required_lineage = @splat(1);
+    options.parallel = pool;
+    for (0..4) |trial| {
+        const x = visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(2), .upper = T.tick(8) }, 5, 6);
+        const y = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(if (trial == 1) 8 else 5), .upper = T.tick(10) }, 40, 41);
+        var first = Fixture{ .independent = true, .width = 1, .windows = .{ x, x } };
+        var second = Fixture{ .independent = true, .width = 1, .windows = .{ y, y } };
+        var left = Fixture.Owner{ .state = &first, .id = 10 };
+        var right = Fixture.Owner{ .state = &second, .id = 4 };
+        var parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
+        if (trial == 0 or trial == 3) parts[0].admit = struct {
+            fn reject(_: *anyopaque) !void {
+                return error.ReadUnavailable;
+            }
+        }.reject;
+        if (trial == 3) {
+            parts[1].admit = struct {
+                fn reject(_: *anyopaque) !void {
+                    return error.InvalidQueryRequest;
+                }
+            }.reject;
+            try std.testing.expectError(error.InvalidQueryRequest, acquireRouted(Fixture.Pin, a, &parts, &.{ 10, 4 }, options));
+            try std.testing.expectEqual(0, first.pinned + second.pinned + first.held + second.held);
+            continue;
+        }
+        const attempt = acquireRouted(Fixture.Pin, a, &parts, &.{ 10, 4 }, options);
+        if (trial == 2) {
+            var cohort = try attempt;
+            defer cohort.deinit();
+            try std.testing.expect(cohort.read_time != null);
+            _ = try cohort.orderedReaders(&.{ 10, 4 });
+        } else try std.testing.expectError(if (trial == 0) error.ReadUnavailable else error.IndexRebuilding, attempt);
+        try std.testing.expectEqual(1, second.validated);
+        try std.testing.expectEqual(0, first.pinned + second.pinned + first.held + second.held);
     }
 }

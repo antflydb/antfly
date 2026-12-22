@@ -4882,7 +4882,14 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             const early = self.batch_options.reservesAtOpen();
             if (primary and !early) {
                 if (!@hasDecl(BackendType, "tryReserveMetadata")) return error.Unsupported;
-                if (!self.backend.tryReserveMetadata()) return error.WriterLocked;
+                const reserved = if (self.batch_options.worker_publication and @hasDecl(BackendType, "reserveWorkerPublication"))
+                    self.backend.reserveWorkerPublication()
+                else
+                    self.backend.tryReserveMetadata();
+                if (!reserved) {
+                    @import("../db/write_stall_trace.zig").deferred("lsm_late_publication", @intFromPtr(self.backend), 0);
+                    return error.WriterLocked;
+                }
             }
             if (@hasDecl(BackendType, "enterOrdinaryCommit") and !primary) self.backend.enterOrdinaryCommit();
             defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) {

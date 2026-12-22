@@ -386,6 +386,21 @@ pub const ApplyRwLock = struct {
         stall.deferredWithState(stage, self.trace_id, index, state & ~writer_bit, state & writer_bit != 0, self.exclusive_waiters.load(.acquire), self.priority_shared_waiters.load(.acquire));
     }
 
+    /// Isolated workers already own prepared intents. Register short-lived
+    /// writer intent to drain existing readers without admitting a new wave.
+    /// Callers on a progress driver must use tryLockExclusive directly.
+    pub fn admitOrderedWorker(self: *@This(), fallback: ?std.Io) !void {
+        if (self.tryLockExclusive()) return;
+        const io = self.io orelse fallback orelse return error.WriterLocked;
+        self.lockExclusiveDeadlineIo(io, .fromNow(io, .{
+            .raw = .fromMilliseconds(10),
+            .clock = .awake,
+        })) catch |err| switch (err) {
+            error.Timeout => return error.WriterLocked,
+            else => return err,
+        };
+    }
+
     pub fn tryLockExclusive(self: *@This()) bool {
         if (self.exclusive_waiters.load(.acquire) != 0 or self.priority_shared_waiters.load(.acquire) != 0) return false;
         if (!self.writer_gate.tryLock()) return false;
@@ -1075,5 +1090,57 @@ test "apply rw lock VOPR unlock before parking does not lose its wake" {
     try harness.drain();
     try future.await(io);
     try std.testing.expectEqual(start, std.Io.Clock.awake.now(io).nanoseconds);
+    try runtime.ensureNoCapabilityViolation();
+}
+
+test "apply rw lock VOPR ordered worker drains overlapping readers without blocking driver" {
+    var runtime = try LockVoprHarness.vopr.vopr_io.VoprIo.init(.{});
+    defer runtime.deinit();
+    const io = runtime.io();
+    var harness: LockVoprHarness = .{ .runtime = &runtime };
+    defer harness.deinit();
+    for ([_]bool{ false, true }) |expire| {
+        var lock: ApplyRwLock = .{ .io = io };
+        lock.lockShared();
+        var held = true;
+        var future = io.async(struct {
+            fn run(gate: *ApplyRwLock) anyerror!void {
+                try gate.admitOrderedWorker(null);
+                gate.unlockExclusive();
+            }
+        }.run, .{&lock});
+        defer {
+            if (held) lock.unlockShared();
+            _ = runtime.cancelAndDrainTasksForTeardown(std.testing.allocator, 64) catch @panic("lock cleanup failed");
+            _ = future.cancel(io) catch {};
+        }
+        _ = try harness.park(future);
+        try std.testing.expect(!lock.tryLockExclusive());
+        try std.testing.expect(!lock.tryLockShared());
+        try std.testing.expectEqual(1, lock.exclusive_waiters.load(.acquire));
+        // Both transitions are legal. Canonical order depends on stable
+        // task IDs, so deliberately exercise both schedules.
+        harness.enabled.items.clearRetainingCapacity();
+        if (!expire) {
+            lock.unlockShared();
+            held = false;
+        }
+        try runtime.scheduler().enumerateReady(&harness.enabled, std.testing.allocator);
+        const action = if (expire) "vopr-io.time_advance" else "vopr-io.futex_wake";
+        for (harness.enabled.items.items) |transition| {
+            if (!std.mem.eql(u8, transition.name, action)) continue;
+            try runtime.scheduler().executeReady(transition.id, &harness.events, std.testing.allocator);
+            break;
+        } else return error.MissingAdmissionTransition;
+        try harness.drain();
+        if (expire) {
+            try std.testing.expectError(error.WriterLocked, future.await(io));
+            lock.unlockShared();
+            held = false;
+        } else try future.await(io);
+        try std.testing.expectEqual(0, lock.exclusive_waiters.load(.acquire));
+        try std.testing.expect(lock.tryLockShared());
+        lock.unlockShared();
+    }
     try runtime.ensureNoCapabilityViolation();
 }

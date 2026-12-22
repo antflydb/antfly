@@ -248,6 +248,7 @@ test "retained read client search cohort restarts every completion phase from du
         other: Probe = .{},
         sends: u32 = 0,
         drop: u32,
+        interrupt_before_apply: bool = false,
 
         pub fn beginOperation(_: *@This()) !void {}
 
@@ -262,12 +263,16 @@ test "retained read client search cohort restarts every completion phase from du
             const local = if (group == 1) &self.root else &self.other;
             switch (action) {
                 .resolve => {
-                    try std.testing.expect(group == 2 and self.root.certified == 0 and self.other.phase == .absent);
+                    try std.testing.expect(group == 2 and self.root.certified == 0);
+                    if (self.root.phase == .committed) {
+                        try std.testing.expect(self.other.phase == .prepared);
+                    } else try std.testing.expect(self.other.phase == .absent);
+                    if (self.interrupt_before_apply) return error.LostReply;
                     self.other = self.root;
                     self.other.ordinal = 1;
                 },
                 .seal => {
-                    try std.testing.expect(group == 1 and self.other.phase == .aborted and self.root.certified == 0);
+                    try std.testing.expect(group == 1 and sameDecision(self.root, self.other) and self.root.certified == 0);
                     self.root.certified = 1;
                 },
                 .retire => {
@@ -295,6 +300,39 @@ test "retained read client search cohort restarts every completion phase from du
         try std.testing.expectEqual(6, durable.sends);
         try std.testing.expect(durable.root.phase == .absent and durable.other.phase == .absent);
     }
+    // The same ambiguous response may precede or follow participant
+    // apply. Replace the worker with only durable probes, dropping all
+    // progress counters and fault state. Even a stale hint after retirement
+    // must not cause a second delivery or a second decision.
+    var commit = hint;
+    commit.phase = .committed;
+    commit.logical = @splat(7);
+    var vote = commit;
+    vote.phase = .prepared;
+    vote.ordinal = 1;
+    vote.logical = @splat(5);
+    for (0..5) |boundary| {
+        var original = Fake{
+            .root = commit,
+            .other = vote,
+            .interrupt_before_apply = boundary == 0,
+            .drop = @intCast(boundary),
+        };
+        try std.testing.expectError(error.LostReply, resumeDecision(&original, commit, 0));
+        try std.testing.expectEqual(boundary, original.sends);
+        var replacement = Fake{ .root = original.root, .other = original.other, .drop = 0 };
+        var conflicting = commit;
+        conflicting.logical = @splat(8);
+        try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&replacement, conflicting, 0));
+        try std.testing.expectEqual(0, replacement.sends);
+        try resumeDecision(&replacement, commit, 0);
+        try std.testing.expect(sameDecision(commit, replacement.root) and sameDecision(commit, replacement.other));
+        try std.testing.expect(replacement.root.certified == 1 and replacement.root.retired == 1 and replacement.other.retired == 1);
+        try std.testing.expectEqual(4, original.sends + replacement.sends);
+        try resumeDecision(&replacement, commit, 0);
+        try std.testing.expectEqual(4, original.sends + replacement.sends);
+    }
+
     var fresh = Fake{ .root = hint, .drop = 0 };
     try resumeDecision(&fresh, hint, 9);
     try std.testing.expectEqual(4, fresh.sends);

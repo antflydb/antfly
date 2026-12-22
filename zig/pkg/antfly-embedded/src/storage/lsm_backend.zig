@@ -8578,6 +8578,23 @@ pub const Backend = struct {
         return self.publication_fence.tryLockExclusive();
     }
 
+    /// Hold only the admission gate while pre-existing publishers drain.
+    /// This is called before commitTracked, with the original primary writer
+    /// domain still held. No WAL operation or staging is repeated.
+    pub fn reserveWorkerPublication(self: *Backend) bool {
+        const fence = &self.publication_fence;
+        if (!fence.reader_gate.tryLock()) return false;
+        const until = platform_time.monotonicNs() +| 2 * std.time.ns_per_ms;
+        while (!fence.resource_mutex.tryLock()) {
+            if (platform_time.monotonicNs() >= until) {
+                fence.reader_gate.unlock();
+                return false;
+            }
+            platform_time.yieldNow();
+        }
+        return true;
+    }
+
     pub fn releaseMetadata(self: *Backend) void {
         self.publication_fence.unlockExclusive();
     }
@@ -15146,6 +15163,55 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("recreated", try txn.get(.{}, "a"));
             try txn.commit();
             try std.testing.expectEqualStrings("recreated", try backend.getMergedWithMutable(&backend.mutable, .{}, "a"));
+        }
+
+        test "lsm backend ordered late publication contention preserves the staged batch before WAL" {
+            const alloc = std.testing.allocator;
+            for ([_]bool{ false, true }) |worker| {
+                var storage = storage_io.MemoryStorage.init(alloc);
+                defer storage.deinit();
+                var backend = try Backend.open(alloc, "/late-publication", .{ .storage = storage.storage() });
+                defer backend.close();
+                const ns = backend_types.Namespace{ .name = "docs" };
+                var intent = try runtime_mod.BoundWriteTxn(Backend).openWithOptions(&backend, ns, .{ .try_write_gate = true, .write_domain = .primary, .worker_publication = worker });
+                defer intent.abort();
+                try intent.put("doc", "prepared");
+                try intent.put("receipt", "committed");
+                const attempts = backend.write_publication_attempts;
+                const bytes = backend.write_stats.wal_append_bytes;
+                var progress: backend_types.CommitProgress = .{};
+                const previous = backend_types.commit_progress;
+                backend_types.commit_progress = &progress;
+                defer backend_types.commit_progress = previous;
+                {
+                    // An ordinary publisher arrives after preparation. Only a
+                    // refusal before commitTracked leaves this exact overlay live.
+                    backend.enterOrdinaryCommit();
+                    defer backend.leaveOrdinaryCommit();
+                    for (0..2) |_| {
+                        try std.testing.expectError(error.WriterLocked, intent.commit());
+                        try std.testing.expect(!progress.maybe_applied);
+                        try std.testing.expectEqual(attempts, backend.write_publication_attempts);
+                        try std.testing.expectEqual(bytes, backend.write_stats.wal_append_bytes);
+                        try std.testing.expectEqualStrings("prepared", try intent.get("doc"));
+                        try std.testing.expectError(error.NotFound, backend.getMergedWithMutable(&backend.mutable, ns, "doc"));
+                        try std.testing.expectError(error.NotFound, backend.getMergedWithMutable(&backend.mutable, ns, "receipt"));
+                    }
+                }
+                // No second begin, no restaging, and no intervening mutation.
+                try intent.commit();
+                try std.testing.expectEqual(attempts + 1, backend.write_publication_attempts);
+                const committed = backend.write_stats.wal_append_bytes;
+                try std.testing.expect(committed > bytes);
+                try std.testing.expectEqualStrings("prepared", try backend.getMergedWithMutable(&backend.mutable, ns, "doc"));
+                try std.testing.expectEqualStrings("committed", try backend.getMergedWithMutable(&backend.mutable, ns, "receipt"));
+                try std.testing.expectError(error.TransactionClosed, intent.commit());
+                try std.testing.expectEqual(committed, backend.write_stats.wal_append_bytes);
+                try std.testing.expectEqual(attempts + 1, backend.write_publication_attempts);
+                try std.testing.expectEqual(0, backend.active_readers);
+                try std.testing.expect(backend.tryReserveMetadata());
+                backend.releaseMetadata();
+            }
         }
 
         test "ordered batch admission yields before retaining a bound or namespace writer" {

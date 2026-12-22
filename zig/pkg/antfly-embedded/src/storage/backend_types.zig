@@ -161,6 +161,9 @@ pub const BatchOptions = struct {
     /// Short primary metadata operations require admission before staging.
     /// Longer intent batches reserve only at the atomic publication boundary.
     reserve_publication_at_open: bool = false,
+    /// Only isolated workers can queue at publication while holding a
+    /// staged primary overlay. Consensus drivers must yield immediately.
+    worker_publication: bool = false,
     mode: BatchMode = .default,
     defer_commit_flush: bool = false,
     /// Topology copy materializes rows whose logical mutations were already

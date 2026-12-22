@@ -4042,6 +4042,14 @@ pub const ProvisionedTableReadSource = struct {
         const opts = db_mod.types.ScanOptions{ .execution_deadline_ns = admission_deadline, .cancellation = req.cancellation };
         // Never retain operation admission across owner RPCs or scoring.
         prepared.releaseActivity();
+        const plan = planFanout(.query, self.io_impl, count);
+        const parallel = if (plan.parallel and prepared.statement_timeline != null and self.join_statement == null)
+            try sc.ParallelCapture.create(a, self.io_impl.?.io(), plan.width)
+        else
+            null;
+        // Prepared remote clients share this backing allocator with their
+        // retained pins. Unwind the groups before destroying it on error.
+        errdefer if (parallel) |pool| pool.destroy();
         var encoded: ?[]u8 = null;
         defer if (encoded) |bytes| a.free(bytes);
         const groups = try a.alloc(RankedGroup, count);
@@ -4069,7 +4077,7 @@ pub const ProvisionedTableReadSource = struct {
                 if (self.distributed_router) |router| if (router.localNodeId() == 0)
                     return error.CatalogGenerationChanged;
             }
-            state.* = .{ .alloc = a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .consistency = consistency, .admission_deadline_ns = admission_deadline };
+            state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .consistency = consistency, .admission_deadline_ns = admission_deadline };
             ready += 1;
             if (route == .remote) {
                 // A local-only capability must never issue remote tokens.
@@ -4083,7 +4091,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        const options: sc.Options = .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.statement_timeline == null and prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation };
+        const options: sc.Options = .{ .parallel = parallel, .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.statement_timeline == null and prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation };
         if (self.join_statement) |binding| if (binding.view.join_targets.len != 0) {
             binding.reset();
             const clock = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = admission_deadline }));
@@ -4133,7 +4141,9 @@ pub const ProvisionedTableReadSource = struct {
             binding.view.joined_snapshot = try binding.coordinator.openSnapshotInputs(binding.alloc, targets, consistency, req.cancellation, req.execution_deadline_ns, &joined);
             return joined.result.?;
         };
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, options);
+        var result = try sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, options);
+        result.parallel = parallel;
+        return result;
     }
 
     fn acquireLocalRankedCohort(
@@ -4192,7 +4202,14 @@ pub const ProvisionedTableReadSource = struct {
             groups[i] = .{ .db = owners[i].db(), .request = &req, .group_id = group_id, .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch };
             participants[i] = groups[i].participant();
         }
-        var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
+        const lineage = try prepared.requiredLineage();
+        const plan = planFanout(.query, self.io_impl, count);
+        const parallel = if (plan.parallel and lineage != null)
+            try sc.ParallelCapture.create(alloc, self.io_impl.?.io(), plan.width)
+        else
+            null;
+        var pins = sc.acquireRouted(db_mod.DB.RankedStatement, alloc, participants, prepared.group_ids, .{
+            .parallel = parallel,
             .replay_budget = if (prepared.activity == null) prepared.replay_budget else null,
             .minimums = prepared.statement_minimums,
             .floor_domain = prepared.statement_floor_domain,
@@ -4201,12 +4218,17 @@ pub const ProvisionedTableReadSource = struct {
             .frontier = prepared.ranked_frontier,
             .metadata_group_id = prepared.metadata_group_id,
             .metadata_incarnation = prepared.metadata_incarnation,
-            .required_lineage = try prepared.requiredLineage(),
+            .required_lineage = lineage,
             .table_id = prepared.table_id,
             .topology_epoch = prepared.topology_epoch,
             .deadline_ns = admission.execution_deadline_ns,
             .cancellation = req.cancellation,
-        });
+        }) catch |err| {
+            if (parallel) |pool| pool.destroy();
+            return err;
+        };
+        pins.parallel = parallel;
+
         errdefer pins.deinit();
         // Never call the catalog or wait for a generation while holding a
         // primary or replay fence. Activity protects structural admission.

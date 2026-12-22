@@ -260,7 +260,7 @@ pub const Participant = struct {
         return parsed;
     }
 
-    fn applyTo(self: Participant, a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt) !void {
+    fn applyTo(self: Participant, a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, worker: bool) !void {
         const ordinal = try self.validate(a, fence.route.group_id);
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         const current = try visibility.TimelineProbe.require(db, timeline.lineage);
@@ -290,6 +290,7 @@ pub const Participant = struct {
                     .at = @fromBackingInt(std.mem.readInt(u128, &encoded, .big)),
                 };
                 try db.resolveTimelineDecision(self.id, d.timestamp, .{
+                    .independent_worker = worker,
                     .fence_unstarted = ordinal != 0 and d.commit == null,
                     .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
                     .route = .{ .ordinal = ordinal, .roster = roster },
@@ -558,17 +559,21 @@ fn encodeBody(a: std.mem.Allocator, target: Target, header: Stamp.Bytes, body: [
 }
 
 pub fn applyParticipant(a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8) !void {
+    return applyParticipantWithAdmission(a, db, table, fence, receipt, stamp, body, false);
+}
+
+pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, worker: bool) !void {
     const payload = try Stamp.decode(stamp, fence);
     if (payload != .participant) return error.UnsupportedTimelineEffect;
     const parsed = try Participant.parse(a, fence, payload.participant, body);
     defer parsed.deinit();
-    if (parsed.value.operation != .prepare) return parsed.value.applyTo(a, db, table, fence, receipt) catch |err| {
+    if (parsed.value.operation != .prepare) return parsed.value.applyTo(a, db, table, fence, receipt, worker) catch |err| {
         if (err == error.IntentConflict) return error.InvalidTimelineDecision;
         return err;
     };
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
     if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
-    parsed.value.applyTo(a, db, table, fence, receipt) catch |err| {
+    parsed.value.applyTo(a, db, table, fence, receipt, worker) catch |err| {
         if (err != error.IntentConflict) return err;
         try db.recordTimelineConflict(receipt, lineage);
         return error.IntentConflict;

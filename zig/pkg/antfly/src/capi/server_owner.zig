@@ -6535,7 +6535,7 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     const ordered = @import("../data/statement_entry.zig");
     const Stamp = @import("../data/statement_close.zig").Stamp;
     const Fence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
-    if (entry._reserved0 != 0 or entry.raft_term == 0 or entry.raft_index == 0 or
+    if (entry._reserved0 & ~kernel_owner_abi.StatementAtRaftEntryRequest.worker_flag != 0 or entry.raft_term == 0 or entry.raft_index == 0 or
         request.fence_json.len == 0 or request.fence_json.len > 1024 * 1024 or
         !borrowedBytesValid(entry.table_name) or entry.request_json.len > ordered.max_bytes or !borrowedBytesValid(entry.request_json) or
         !borrowedBytesValid(request.fence_json)) return .invalid_argument;
@@ -6552,7 +6552,9 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
         return .ok;
     }
     if (payload == .participant) {
-        ordered.applyParticipant(handle.alloc, &handle.db, entry.table_name.slice(), fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice()) catch |err| {
+        ordered.applyParticipantWithAdmission(handle.alloc, &handle.db, entry.table_name.slice(), fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice(), entry._reserved0 != 0) catch |err| {
+            if (comptime @hasDecl(@import("root"), "trace_ordered_projection") and @import("root").trace_ordered_projection)
+                std.log.warn("ordered participant apply group={d} index={d} result={s}", .{ handle.storage_owner_group_id, entry.raft_index, @errorName(err) });
             return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
         };
         return .ok;

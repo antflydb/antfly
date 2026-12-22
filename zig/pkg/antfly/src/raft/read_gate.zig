@@ -44,7 +44,7 @@ pub const AppliedReadTracker = struct {
     incarnation: u128,
     mutex: std.atomic.Mutex = .unlocked,
     next_request_id: u64 = 1,
-    applied_indexes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    applied_indexes: std.AutoHashMapUnmanaged(u64, ReadSafetyBarrier.Progress) = .empty,
     waiters: std.AutoHashMapUnmanaged(Token, Waiter) = .empty,
 
     /// The owner supplies a fresh identity on every restart. VOPR obtains it
@@ -116,14 +116,33 @@ pub const AppliedReadTracker = struct {
         return waiter.target_index == null;
     }
 
+    /// One slot per mounted group, shared with ReadIndex completion.
+    /// A missed scheduling hint must never reject a durable write.
+    pub fn noteDelivered(self: *AppliedReadTracker, group_id: u64, index: u64) void {
+        if (index == 0) return;
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const entry = self.applied_indexes.getOrPut(self.allocator, group_id) catch return;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.delivered = @max(index, entry.value_ptr.delivered);
+    }
+
+    pub fn progress(self: *AppliedReadTracker, group_id: u64) ReadSafetyBarrier.Progress {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        return self.applied_indexes.get(group_id) orelse .{};
+    }
+
     pub fn noteApplied(self: *AppliedReadTracker, group_id: u64, applied_index: u64) !void {
         if (applied_index == 0) return;
         lock(&self.mutex);
         defer self.mutex.unlock();
         const entry = try self.applied_indexes.getOrPut(self.allocator, group_id);
-        if (entry.found_existing and applied_index <= entry.value_ptr.*) return;
-        entry.value_ptr.* = applied_index;
-        const visible_index = entry.value_ptr.*;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (applied_index <= entry.value_ptr.completed) return;
+        entry.value_ptr.completed = applied_index;
+        entry.value_ptr.delivered = @max(applied_index, entry.value_ptr.delivered);
+        const visible_index = applied_index;
         var waiters = self.waiters.iterator();
         while (waiters.next()) |waiter| {
             if (waiter.key_ptr.group_id != group_id) continue;
@@ -135,7 +154,7 @@ pub const AppliedReadTracker = struct {
     pub fn appliedIndex(self: *AppliedReadTracker, group_id: u64) u64 {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        return self.applied_indexes.get(group_id) orelse 0;
+        return (self.applied_indexes.get(group_id) orelse ReadSafetyBarrier.Progress{}).completed;
     }
 
     /// Consume the quorum proof independently of apply completion. Frozen
@@ -158,7 +177,7 @@ pub const AppliedReadTracker = struct {
         if (read_states.len == 0) return;
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const applied_index = self.applied_indexes.get(group_id) orelse 0;
+        const applied_index = (self.applied_indexes.get(group_id) orelse ReadSafetyBarrier.Progress{}).completed;
         for (read_states) |read_state| {
             if (!std.mem.startsWith(u8, read_state.request_ctx, context_prefix)) continue;
             const suffix = read_state.request_ctx[context_prefix.len..];

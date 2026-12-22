@@ -1488,6 +1488,9 @@ pub extern fn antfly_storage_owner_statement_progress(owner: ?*anyopaque, reques
 /// Internal ordered apply only. The fence comes from the descriptor
 /// lease at this position, independently of the replicated stamp.
 pub const StatementAtRaftEntryRequest = extern struct {
+    /// Only the isolated storage executor may request bounded writer
+    /// admission. All other entry request types still require zero.
+    pub const worker_flag: u32 = 1;
     entry: ReplicatedBatchAtRaftEntryRequest = .{},
     fence_json: BorrowedBytes = .{},
     stamp: [128]u8 = @splat(0),

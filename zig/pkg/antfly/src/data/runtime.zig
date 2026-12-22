@@ -1298,7 +1298,7 @@ pub const RaftTableApplyStateMachine = struct {
                 if (DataServer.trace_statement_rounds and elapsed >= 100 * std.time.ns_per_ms)
                     std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d} result={s} end_ns={d}", .{ job.group, job.index, if (prepared.decoded.committed_participant) "commit" else prepared.decoded.operation_tag, elapsed / std.time.ns_per_ms, result, start +| elapsed });
             }
-            job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, prepared.record.value.target(), .{ .term = job.term, .index = job.index }, &prepared.decoded, terminalFailure) catch |err| {
+            job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, prepared.record.value.target(), .{ .term = job.term, .index = job.index }, &prepared.decoded, terminalFailure, true) catch |err| {
                 result = @errorName(err);
                 return err;
             };
@@ -2463,7 +2463,7 @@ pub const RaftTableApplyStateMachine = struct {
 
     fn applyInlineStatement(self: *RaftTableApplyStateMachine, owner: *antfly.public_api.ProvisionedKernelOwnerSource, group_id: u64, entry: raft_engine.core.Entry, target: @import("statement_entry.zig").Target, decoded: *@import("statement_entry.zig").Owned) !void {
         const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
-        owner.applyDecodedStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, decoded, terminalFailure) catch |err| {
+        owner.applyDecodedStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, decoded, terminalFailure, false) catch |err| {
             if (err != error.IntentConflict) return err;
             self.recordApplyFailure(group_id, entry.index, entry.term, .intent_conflict);
             return;
@@ -3251,6 +3251,10 @@ pub const RaftTableApplyStateMachine = struct {
         }
         const snapshot_index: u64 = if (snapshot) |value| value.metadata.index else 0;
         var last_index: u64 = snapshot_index;
+        // ReadIndex waiters are woken only by the completed boundary.
+        // A reader can cheaply skip an owner already known to be applying.
+        if (driver == .raft and committed_entries.len != 0)
+            self.read_barriers.noteDelivered(group_id, committed_entries[committed_entries.len - 1].index);
         var completed_index = try self.prepareRetryApplyCheckpoint(group_id, snapshot, committed_entries);
         if (snapshot) |value| if (value.metadata.index > completed_index) {
             // The native-aware raw builder already prepared both stores from
@@ -15131,10 +15135,36 @@ pub const DataServer = struct {
         };
     }
 
+    fn rankedReadProgress(ptr: *anyopaque, group: u64) ?antfly.raft.ReadSafetyBarrier.Progress {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        // Mounted voters own a separate apply boundary and prefix proof.
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted, .unavailable => return null,
+            .raft => {},
+        };
+        const sm = self.data_raft_apply orelse return null;
+        const observed = sm.read_barriers.progress(group);
+        if (!observed.behind() or !self.data_raft_mutex.tryLock()) return observed;
+        defer self.data_raft_mutex.unlock();
+        // Completed WAL recovery may have advanced without another apply
+        // callback. Don't let the hint suppress the proof that seeds it.
+        // Ignore hints from a previous mount or a group being retired.
+        const raft = self.data_raft orelse return null;
+        const status = raft.host.http_host.host.raftStatus(group) orelse return null;
+        return recoveredReadProgress(observed, status.hard.commit_index, self.completedDataReadIndexLocked(group));
+    }
+
+    // A scheduling hint never publishes completion to waiters. Only the
+    // subsequent frozen proof seeds and validates the active mount.
+    fn recoveredReadProgress(observed: antfly.raft.ReadSafetyBarrier.Progress, committed: u64, installed: u64) ?antfly.raft.ReadSafetyBarrier.Progress {
+        if (observed.delivered > committed or installed > committed) return null;
+        return .{ .delivered = committed, .completed = @max(observed.completed, installed) };
+    }
+
     fn dataReadSafetyBarrier(self: *DataServer) antfly.raft.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .ranked_progress = rankedReadProgress, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
         };
     }
 
@@ -16704,15 +16734,18 @@ pub const DataServer = struct {
     /// advanced only after the native delegate and projection finish. Neither
     /// live core applied nor persisted snapshot index proves installation.
     fn seedCompletedDataReadIndexLocked(self: *DataServer, group_id: u64) !void {
-        const raft = self.data_raft orelse return;
         const apply_sm = self.data_raft_apply orelse return;
-        const completed = if (raft.host.owned_wal_replica_provider) |provider|
+        try apply_sm.read_barriers.noteApplied(group_id, self.completedDataReadIndexLocked(group_id));
+    }
+
+    fn completedDataReadIndexLocked(self: *DataServer, group_id: u64) u64 {
+        const raft = self.data_raft orelse return 0;
+        return if (raft.host.owned_wal_replica_provider) |provider|
             if (provider.stateForGroup(group_id)) |state| state.completedAppliedIndex() else 0
         else if (raft.host.owned_file_replica_provider) |provider|
             if (provider.stateForGroup(group_id)) |state| state.completedAppliedIndex() else 0
         else
             0;
-        try apply_sm.read_barriers.noteApplied(group_id, completed);
     }
 
     fn waitDataReadSafeWithCancellation(
@@ -53442,6 +53475,16 @@ fn consumerTests() type {
             try std.testing.expectError(error.DeadlineExceeded, DataServer.certifyCompletedPrefix(&server, 7, 2, 5, 0, .none));
         }
 
+        test "data raft read safety barrier recovers a completed cursor without another callback" {
+            const old: antfly.raft.ReadSafetyBarrier.Progress = .{ .delivered = 304, .completed = 303 };
+            try std.testing.expect(old.behind());
+            try std.testing.expect(DataServer.recoveredReadProgress(old, 304, 303).?.behind());
+            try std.testing.expect(!DataServer.recoveredReadProgress(old, 304, 304).?.behind());
+            try std.testing.expect(DataServer.recoveredReadProgress(old, 305, 304).?.behind());
+            try std.testing.expect(DataServer.recoveredReadProgress(old, 303, 303) == null);
+            try std.testing.expect(DataServer.recoveredReadProgress(old, 304, 305) == null);
+        }
+
         test "data raft read safety barrier frozen proof never waits for apply owner" {
             var server: DataServer = undefined;
             server.quepaxa_shards = null;
@@ -53474,6 +53517,27 @@ fn consumerTests() type {
             // Recovery exposes the host's durable applied cursor without a
             // new command applying. Only read readiness may inherit it.
             try restarted.read_barriers.noteApplied(7, 10);
+            // Independent of the Raft mutex, retirement and unrelated groups.
+            {
+                var server: DataServer = undefined;
+                server.quepaxa_shards = null;
+                server.data_raft = null;
+                server.data_raft_apply = &restarted;
+                server.data_raft_mutex = .unlocked;
+                restarted.read_barriers.noteDelivered(8, 12);
+                // A missing mount cannot keep serving stale negative hints.
+                try std.testing.expect(DataServer.rankedReadProgress(&server, 8) == null);
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                restarted.read_barriers.noteDelivered(8, 11);
+                try restarted.read_barriers.noteApplied(8, 11);
+                try std.testing.expect(DataServer.rankedReadProgress(&server, 8).?.behind());
+                try std.testing.expect(!DataServer.rankedReadProgress(&server, 7).?.behind());
+                try restarted.read_barriers.noteApplied(8, 12);
+                try std.testing.expect(!DataServer.rankedReadProgress(&server, 8).?.behind());
+                restarted.read_barriers.retireGroup(8);
+                try std.testing.expectEqual(0, DataServer.rankedReadProgress(&server, 8).?.completed);
+            }
             try std.testing.expectEqual(@as(u64, 0), restarted.appliedIndex(7));
             try std.testing.expectEqual(@as(usize, 0), restarted.apply_outcomes.count());
             restarted.read_barriers.observeReadStates(7, &.{.{ .index = 10, .request_ctx = @constCast(old_read.request_ctx) }});

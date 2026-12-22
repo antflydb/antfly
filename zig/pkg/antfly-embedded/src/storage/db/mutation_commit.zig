@@ -1220,9 +1220,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             types.write_stall_trace.phase(stall_batch, "apply_lock");
             const apply_lock_wait_start_ns = monotonicTimeNs();
             if (opts.ordered_apply_receipt != null) {
-                // A committed Raft entry must yield its progress mutex when
-                // apply is busy, including a reader arriving after preflight.
-                try tryLockApplyForPortableRuntime(self);
+                const worker = if (opts.transaction_resolution) |resolution|
+                    if (resolution.timeline_decision) |stamp| stamp.independent_worker else false
+                else
+                    false;
+                lockOrderedApply(self, worker) catch |err| {
+                    if (err == error.WriterLocked)
+                        S.ownerField(self, "core").*.apply_mutex.traceDeferral("ordered_batch_apply", opts.ordered_apply_receipt.?.index);
+                    return err;
+                };
             } else {
                 try self.lockApplyForPortableRuntime();
             }
@@ -6219,8 +6225,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         pub fn tryLockApplyForPortableRuntime(self: anytype) !void {
+            return lockOrderedApply(self, false);
+        }
+
+        fn lockOrderedApply(self: anytype, worker: bool) !void {
             try self.enforcePortableRuntimeGate();
-            if (!S.ownerField(self, "core").*.tryLockApplyExclusive()) return error.WriterLocked;
+            const core = S.ownerField(self, "core").*;
+            if (worker) {
+                try core.apply_mutex.admitOrderedWorker(S.ownerField(self, "backend_runtime").*.io());
+            } else if (!core.tryLockApplyExclusive()) return error.WriterLocked;
             errdefer S.ownerField(self, "core").*.unlockApply();
             try self.enforcePortableRuntimeGate();
         }

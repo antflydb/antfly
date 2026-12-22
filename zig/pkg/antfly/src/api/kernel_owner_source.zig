@@ -4068,7 +4068,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
         var decoded = try @import("../data/statement_entry.zig").decode(alloc, target, bytes);
         errdefer decoded.deinit(alloc);
-        try self.applyDecodedStatementAtRaftEntry(alloc, group_id, target, position, &decoded, terminal_failure);
+        try self.applyDecodedStatementAtRaftEntry(alloc, group_id, target, position, &decoded, terminal_failure, false);
         return decoded;
     }
 
@@ -4080,6 +4080,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         position: db_types.OrderedApplyReceipt,
         decoded: *@import("../data/statement_entry.zig").Owned,
         terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
+        worker: bool,
     ) !void {
         if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
         const fence = try std.json.Stringify.valueAlloc(alloc, target.fence.*, .{});
@@ -4088,7 +4089,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer if (rows) |body| alloc.free(body);
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null or decoded.participant_body != null, position);
         defer lease.deinit();
-        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
+        lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
             if (decoded.backup_body != null) switch (err) {
                 error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
                     decoded.backup_rejection = rejection;
@@ -12266,6 +12267,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         group: u64,
         table: []const u8,
 
+        trace: if (FenceTrace.enabled) ?FenceTrace else void = if (FenceTrace.enabled) null else {},
         frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
         graph_capture: ?*GraphCaptureState = null,
         graph_capture_mutex: std.atomic.Mutex = .unlocked,
@@ -12316,6 +12318,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             self.native.deinit();
             self.owner.deinit();
+            if (comptime FenceTrace.enabled) {
+                if (self.trace) |*completed| completed.emit();
+            }
             self.alloc.free(self.table);
             self.alloc.destroy(self);
         }
@@ -12747,34 +12752,140 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.open, .open_guarded = RoutedStatementSnapshot.openGuarded, .close = RoutedStatementSnapshot.close } };
     }
 
+    // One record per attempt. A failed stage includes error unwinding.
+    // Deliberately omit owner, table, range and request identifiers.
+    const FenceTrace = struct {
+        const enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+        const Phase = enum { route, prepare, owner, native, retain, proof, validate };
+        const Outcome = enum { failed, busy, acquired, behind, reused };
+
+        started: u64,
+        last: u64,
+        phase: Phase = .route,
+        outcome: Outcome = .failed,
+        ns: [7]u64 = @splat(0),
+
+        fn init() ?FenceTrace {
+            if (comptime !enabled) return null;
+            if (std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") == null) return null;
+            const now = platform_time.monotonicNs();
+            return .{ .started = now, .last = now };
+        }
+
+        fn enter(self: *FenceTrace, next: Phase) void {
+            const now = platform_time.monotonicNs();
+            self.ns[@backingInt(self.phase)] +|= now -| self.last;
+            self.last = now;
+            self.phase = next;
+        }
+
+        fn emit(self: *const FenceTrace) void {
+            const ns = self.ns;
+            std.debug.print("statement_fence start_ns={d} total_us={d} status={d} phase={d} route={d} prepare={d} owner={d} native={d} retain={d} proof={d} validate={d}\n", .{
+                self.started, (self.last -| self.started) / 1000, @backingInt(self.outcome), @backingInt(self.phase),
+                ns[0] / 1000, ns[1] / 1000,                       ns[2] / 1000,              ns[3] / 1000,
+                ns[4] / 1000, ns[5] / 1000,                       ns[6] / 1000,
+            });
+        }
+    };
+
     fn tryStatementReadFenceRouted(ptr: *anyopaque, alloc: std.mem.Allocator, route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !?table_read_source.StatementReadFence {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        var trace = FenceTrace.init();
+        defer if (trace) |*t| {
+            t.enter(t.phase);
+            t.emit();
+        };
         try self.validateRoutedRead(alloc, route, group, table);
+        if (trace) |*t| t.enter(.prepare);
         if (route.route.execution == .native_local) try self.validateNativeRoute(route) else try self.prepareRetainedScanRead(group, "", "", opts, consistency);
+        const barrier = self.read_safety_barrier;
+        const progress = if (opts.ranked_fence_only and route.statement_timeline != null and route.route.execution == .raft)
+            barrier.vtable.ranked_progress
+        else
+            null;
+        // Skip descriptor loading when ordered apply already knows that
+        // a frozen proof would fail. Only a fresh proof can grant a read.
+        if (progress) |observe| if (observe(barrier.ptr, group)) |prefix| {
+            if (prefix.behind()) {
+                if (trace) |*t| t.outcome = .behind;
+                return null;
+            }
+        };
+        if (trace) |*t| t.enter(.owner);
         var controls = ReadControls.from(opts).withRoute(route);
         controls.statement_capture = true;
         var owner = self.acquireWithControls(group, table, controls) catch |err| switch (err) {
-            error.Backpressured => return null,
+            error.Backpressured => {
+                if (trace) |*t| t.outcome = .busy;
+                return null;
+            },
             else => return err,
         };
         errdefer owner.deinit();
+        if (trace) |*t| t.enter(.native);
         const provider = try @import("../storage/relational_read_provider.zig").acquire(owner.owner().handle);
-        const native = (try provider.tryFence(alloc, table, opts)) orelse {
-            owner.deinit();
-            return null;
+        var proof: ?read_gate.ReadSafetyBarrier.FrozenProof = null;
+        var recaptured = false;
+        const native = capture: while (true) {
+            const candidate = (try provider.tryFence(alloc, table, opts)) orelse {
+                if (trace) |*t| t.outcome = .busy;
+                owner.deinit();
+                return null;
+            };
+            if (route.route.execution != .native_local) {
+                if (barrier.vtable.capture_frozen) |certify| {
+                    if (trace) |*t| t.enter(.proof);
+                    proof = certify(barrier.ptr, group) catch |err| {
+                        candidate.deinit();
+                        // The driver can be busy even for a fully applied
+                        // shard. Reuse only its admitted shared lease, once.
+                        // Drop all storage fences before rechecking identity.
+                        if (recaptured or err != error.ReadUnavailable) return err;
+                        const observe = progress orelse return err;
+                        const prefix = observe(barrier.ptr, group) orelse return err;
+                        if (prefix.behind()) return err;
+                        recaptured = true;
+                        if (trace) |*t| t.enter(.route);
+                        try controls.check();
+                        try self.validateRoutedRead(alloc, route, group, table);
+                        {
+                            lock(&self.mutex.state);
+                            defer self.mutex.unlock();
+                            if (self.quiescing or owner.entry.retired or owner.entry.closing or
+                                self.publicationPendingLocked(group, table)) return error.ReadUnavailable;
+                        }
+                        if (trace) |*t| t.enter(.native);
+                        continue :capture;
+                    };
+                }
+            }
+            break :capture candidate;
         };
         errdefer native.deinit();
+        if (trace) |*t| t.enter(.retain);
         const retained = try alloc.create(RetainedStatementFence);
         errdefer alloc.destroy(retained);
         retained.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = route, .group = group, .table = try alloc.dupe(u8, table) };
         errdefer alloc.free(retained.table);
+        if (trace) |*t| t.enter(.proof);
         if (route.route.execution == .native_local) {
             const descriptor = owner.entry.sql_persistence orelse return error.SqlRelationOwnerChanged;
             if (!descriptor.eql(route.route.execution.native_local)) return error.SqlRelationOwnerChanged;
             retained.frozen_proof = try read_gate.ReadSafetyBarrier.FrozenProof.fromNative(descriptor, try self.nativeExecutionInstance(), try native.nativeSequence());
-        } else if (self.read_safety_barrier.vtable.capture_frozen) |capture_proof|
-            retained.frozen_proof = try capture_proof(self.read_safety_barrier.ptr, group);
+        } else retained.frozen_proof = proof;
+        if (trace) |*t| t.enter(.validate);
         try RetainedStatementFence.validateLocal(retained);
+        // Stop timing now but never block on diagnostic output with
+        // the native apply fence held. Failures unwind before emitting.
+        if (comptime FenceTrace.enabled) {
+            if (trace) |*t| {
+                t.outcome = if (recaptured) .reused else .acquired;
+                t.enter(t.phase);
+                retained.trace = t.*;
+            }
+            trace = null;
+        }
         return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .native_sequence = RetainedStatementFence.nativeSequence, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_snapshot_with_graphs = RetainedStatementFence.captureSnapshotWithGraphs, .capture_graph = RetainedStatementFence.captureGraph, .capture_ranked = RetainedStatementFence.captureRanked, .release = RetainedStatementFence.release } };
     }
 

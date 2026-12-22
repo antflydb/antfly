@@ -948,6 +948,7 @@ pub const CoordinatorDecision = struct {
 };
 
 const TimelineEffect = struct {
+    independent_worker: bool = false,
     unstarted: bool = false,
     decision_route: ?DecisionRoute = null,
     prepare_roster: ?[]const []const u8 = null,
@@ -1061,6 +1062,8 @@ pub const DecisionRoute = struct {
 };
 
 pub const TimelineDecision = struct {
+    /// Local scheduling only. Never encoded in the decision or receipt.
+    independent_worker: bool = false,
     /// Only an authenticated participant delivery may fence an absent BEGIN.
     fence_unstarted: bool = false,
     route: ?DecisionRoute = null,
@@ -3171,7 +3174,7 @@ pub const TxnManager = struct {
                 if (decision.votes.len != 0) return error.InvalidVote;
                 break :blk .{ .entry = decision.entry, .decision_route = decision.route, .command = .{ .abort_unprepared = .{ .id = txn_id, .ordinal = decision.ordinal() } } };
             }
-            break :blk .{ .entry = decision.entry, .decision_route = decision.route, .votes = decision.votes, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit, .ordinal = decision.ordinal() } } };
+            break :blk .{ .independent_worker = decision.independent_worker, .entry = decision.entry, .decision_route = decision.route, .votes = decision.votes, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit, .ordinal = decision.ordinal() } } };
         } else null;
         if (record.external_decision_owner) |owner| {
             if (extra_batch.external_decision_owner) |requested| {
@@ -6331,6 +6334,7 @@ pub const TxnManager = struct {
                 .try_write_gate = true,
                 .write_domain = if (writer_admission == .ordered_metadata or independent_resolution or (reservation != null and reservation.?.primary_only)) .primary else .general,
                 .reserve_publication_at_open = writer_admission == .ordered_metadata,
+                .worker_publication = independent_resolution and reservation.?.timeline.?.independent_worker,
             }) catch |err| switch (err) {
                 error.WriterLocked => return error.RaftApplyWriterUnavailable,
                 else => return err,
