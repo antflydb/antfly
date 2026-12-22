@@ -1664,7 +1664,7 @@ In separate stress runs on the matrix binary, the resolver namespace
 migration case passed all 12 times. Schema check repair passed 39 of 40
 times. One unscoped Raft run timed out after 90 seconds with two of three
 schema acknowledgments. The third voter reported replay at sequence 2
-with a target of 3. This remains a release blocker.
+with a target of 3. The CHECK scan had already enforced the constraint.
 
 A later [stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-19-debug-macos-arm64.json)
 at `f25d3faaa4` passed all 156 tests in 1 hour 3 minutes 13 seconds. It
@@ -1672,8 +1672,35 @@ covered the same 249 operations and exercised SQL foreign-key validation
 after cold restart. The paired schema repair stress run at `ea15972b7a`
 passed 40 of 40 cases. A previous Debug run stalled on Raft resolver
 promotion with resolution at sequence 15 and the accepted decision at 17.
-Five additional repetitions per engine passed at `f25d3faaa4`. These runs
-did not establish the cause of the earlier stalls.
+Five additional repetitions per engine passed at `f25d3faaa4`.
+
+Two subsequent investigations narrowed the stalled stages.
+
+- **Schema repair.** The missing acknowledgment was on the voter still
+  rebuilding `full_text_index_v1`. A shorter Raft reproduction had the same
+  one-record debt and one repair attempt in 18 completed scheduler runs.
+  Its diagnostic checkpoint recorded `ReplayDocumentNotVisible` during
+  catch-up. Since `d885a01f33`, when an ordinary initial text build has
+  a newer primary sequence and cannot replay the old input, it discards
+  the inactive candidate and takes a fresh snapshot. The
+  [storage regression](../../pkg/antfly-embedded/src/storage/write.zig)
+  injects that error after updating a row and checks the completion gate,
+  the new and untouched terms, and absence of the old term.
+- **Resolver promotion.** The Raft promotion cursor already covered the
+  target (19 vs 18). Resolution was at 15 awaiting the accepted source
+  receipt for `kg` on `doc-1`. A QuePaxa reproduction also had resolution
+  at 15, promotion at 18 and the same missing receipt. Its two-document
+  producer page kept retrying with zero completions. An earlier copy can
+  wait for graph planning that depends on a later input in the page.
+  Since `aa3ea66ba1` that wait parks only the affected input. The
+  [scoped retry regression](../../pkg/antfly-embedded/src/storage/db/enrichment/enrichment_runtime.zig)
+  reloads the parked ticket, checks admission of the next document and
+  holds the applied cursor until the first ticket retires.
+
+The original runs lacked the repair checkpoint and per-request producer
+trace needed to prove the exact initiating interleavings. Treat the fixes
+as coverage of the reproduced mechanisms. Repetitions alone cannot
+establish historical causality.
 
 The [merge suite](../../e2e/antfly/test_online_merge_recovery.py) at
 `aad114420c` passed 16 cases after internal graph reads began preserving

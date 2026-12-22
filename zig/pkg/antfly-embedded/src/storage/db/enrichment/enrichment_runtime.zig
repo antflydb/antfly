@@ -60346,7 +60346,7 @@ test "durable enrichment scoped retry pins graph dependencies without charging p
         .kind = .asset,
         .index_name = "copy",
         .artifact_name = "copy",
-        .doc_key = "doc",
+        .doc_key = "doc-0",
         .source_field = "body",
         .producer_json = "{\"type\":\"copy\"}",
         .sequence = 7,
@@ -60372,6 +60372,27 @@ test "durable enrichment scoped retry pins graph dependencies without charging p
     const budget = restored.tickets.items[0].budgets.items[0];
     try std.testing.expectEqual(@as(u32, 0), budget.failures);
     try std.testing.expectEqual(@as(u32, 1), budget.waits);
+
+    // The resolver needs a receipt from the next document in this page.
+    // Reload the parked work before admitting the same producer on doc-1.
+    var next = request;
+    next.doc_key = "doc-1";
+    next.sequence += 1;
+    var restarted = ScopedReplay{ .state = restored, .lease_epoch = runtime.ownership.lease_epoch };
+    restored = .{};
+    defer restarted.deinit(a);
+    runtime.retry_scheduler = &restarted;
+    const delayed = try restarted.prepareDocument(&runtime, .{ .doc_key = next.doc_key, .sequence = next.sequence }, &.{next});
+    defer a.free(delayed);
+    try std.testing.expectEqual(0, delayed.len);
+    try std.testing.expectEqual(6, restarted.state.appliedThrough(next.sequence));
+
+    const ready = try restarted.state.due(a, budget.deadline_ms);
+    defer ready.deinit(a);
+    try std.testing.expectEqual(1, ready.groups.len);
+    try std.testing.expectEqualStrings(request.doc_key, ready.groups[0].doc_key);
+    restarted.state.retire(a, ready.tokens);
+    try std.testing.expectEqual(123, restarted.state.appliedThrough(123));
 }
 
 test "durable enrichment scoped retry fences superseded metadata writers" {

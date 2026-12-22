@@ -2360,7 +2360,9 @@ test "storage owner restarts a superseded initial text snapshot without skipping
             fn supersede(ptr: *anyopaque, owner: *db_mod.DB, _: []const u8, _: u64) !void {
                 const invoked: *bool = @ptrCast(ptr);
                 invoked.* = true;
-                try owner.batch(.{ .writes = &.{.{ .key = "a", .value = "{}" }}, .sync_level = .write });
+                const pinned = owner.core.nextDerivedSequence();
+                try owner.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"text\":\"repaired page\"}" }}, .sync_level = .write });
+                try std.testing.expectEqual(pinned + 1, owner.core.nextDerivedSequence());
                 return error.ReplayDocumentNotVisible;
             }
         }.supersede,
@@ -2381,6 +2383,15 @@ test "storage owner restarts a superseded initial text snapshot without skipping
     }
     const resumed = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{});
     try std.testing.expect(resumed.repaired);
+    // Schema acknowledgment requires the replacement to cover the new row
+    // version. A cleared intent alone cannot prove the snapshot was rebuilt.
+    const done = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{});
+    try std.testing.expectEqual(.complete, done.state);
+    for ([_][]const u8{ "first", "repaired", "second" }, [_]usize{ 0, 1, 1 }) |term, expected| {
+        var result = try db.search(alloc, .{ .index_name = name, .full_text = .{ .match = .{ .field = "text", .text = term } } });
+        defer result.deinit();
+        try std.testing.expectEqual(expected, result.hits.len);
+    }
 }
 
 test "storage owner preserves transient cancellation across a durable text build" {
