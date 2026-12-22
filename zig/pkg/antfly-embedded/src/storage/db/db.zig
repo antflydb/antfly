@@ -17119,6 +17119,40 @@ pub const DB = struct {
         return true;
     }
 
+    fn restoreMissingReceiptCounts(self: *DB, alloc: Allocator, index: []const u8, generation: u64, deadline: ?u64) !bool {
+        const readiness = @import("artifact_producer_readiness.zig");
+        const manager = self.core.index_manager;
+        var pin = try manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+        defer arena.deinit();
+        const a = arena.allocator();
+        const sources, const epoch = blk: {
+            manager.catalog_mutex.lockShared();
+            defer manager.catalog_mutex.unlockShared();
+            if (pin.generation() != generation or manager.writePlanGeneration() != generation) return error.EnrichmentSourceChanged;
+            break :blk .{ try manager.artifactSourceNamesForIndexAlloc(a, index), manager.coverageGenerationForIndex(index) orelse return error.IndexNotFound };
+        };
+        const store = self.core.store;
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
+        for (sources) |name| {
+            const scope = try readiness.localScopeAlloc(a, index, name, pin.plan());
+            const page = try readiness.LocalReceiptRecount.scan(a, store, &read, scope, epoch, deadline) orelse continue;
+            var guard = manager.lockLocalCoverage();
+            defer guard.release();
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            if (generation != manager.writePlanGeneration() or try @import("artifact_publication.zig").authority(&txn) != null) return error.EnrichmentSourceChanged;
+            if (try page.stage(store, &txn)) {
+                try txn.commit();
+            } else txn.abort();
+            return true;
+        }
+        return false;
+    }
+
     /// Executes one repair quantum while `active_index_repairs[index_name]` is
     /// held by the caller. Keeping the lease outside every phase makes pause,
     /// cancel, deletion, rollback, and activation share one ownership domain.
@@ -17269,6 +17303,14 @@ pub const DB = struct {
             // idempotent page; a crash after it can never skip source rows.
             const scoped = entry.intent.kind == .full_text or entry.intent.kind == .graph;
             const generation = self.core.index_manager.writePlanGeneration();
+            const receipts = scoped and entry.intent.work_class == .initial_build and entry.intent.trigger == .replay_artifact_unavailable;
+            const deadline: ?u64 = if (effective_options.source_replay_only) self.graphReplacementWorkNow() +| 25 * std.time.ns_per_ms else null;
+            if (receipts and entry.intent.source_replay_resume_key == null and try self.restoreMissingReceiptCounts(alloc, entry.intent.index_name, generation, deadline)) {
+                result.attempted = true;
+                result.checkpoint_advanced = true;
+                result.deferred = true;
+                return result;
+            }
             const artifact_names = try self.replayProducerNamesForIndexAlloc(alloc, entry.intent.index_name);
             defer {
                 for (artifact_names) |name| alloc.free(name);
@@ -17281,14 +17323,10 @@ pub const DB = struct {
                 entry.intent.source_replay_resume_key,
                 128,
                 .{
-                    .deadline_ns = if (effective_options.source_replay_only) self.graphReplacementWorkNow() +| 25 * std.time.ns_per_ms else null,
+                    .deadline_ns = deadline,
                     .min_records_before_deadline = if (effective_options.source_replay_only) 1 else 0,
                     .scope_generation = if (scoped) generation else null,
-                    .receipt_index = if (scoped and entry.intent.work_class == .initial_build and
-                        entry.intent.trigger == .replay_artifact_unavailable)
-                        entry.intent.index_name
-                    else
-                        null,
+                    .receipt_index = if (receipts) entry.intent.index_name else null,
                 },
             );
             defer page.deinit(alloc);
@@ -39792,17 +39830,21 @@ pub const DB = struct {
         if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
         var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
         defer scratch.deinit();
+        const revision = readiness.local_receipt_revision_prefix;
         for (writes, rows) |write, *row| {
             row.* = .{};
             _ = scratch.reset(.retain_capacity);
             var proof = readiness.LocalReceiptCheck{ .document = write.key };
             for (prefixes, paths) |prefix, path| {
-                const marker = try scratch.allocator().alloc(u8, prefix.len + internal_keys.encodedComponentLen(write.key));
+                // A revision key ends with the complete marker. Encode the
+                // document once and fill its prefix only on a marker hit.
+                const revision_key = try scratch.allocator().alloc(u8, revision.len + prefix.len + internal_keys.encodedComponentLen(write.key));
+                const marker = revision_key[revision.len..];
                 @memcpy(marker[0..prefix.len], prefix);
                 _ = internal_keys.encodeComponent(marker[prefix.len..], write.key);
                 if (read.get(marker)) |raw| {
                     _ = std.meta.stringToEnum(DerivedCoverageOutcome, raw) orelse return error.InvalidDerivedCoverageOutcome;
-                    const revision_key = try readiness.localReceiptRevisionKeyAlloc(scratch.allocator(), marker);
+                    @memcpy(revision_key[0..revision.len], revision);
                     if (try proof.current(scratch.allocator(), &read, revision_key)) continue;
                 } else |err| if (err != error.NotFound) return err;
                 try row.paths.append(a, path);
@@ -121249,6 +121291,48 @@ test "producer readiness local receipt migration follows vector labels without w
     try std.testing.expectEqual(@as(usize, 1), groups.len);
     try std.testing.expect(groups[0].includesProducer("sibling"));
     try std.testing.expect(!groups[0].includesProducer("vectors"));
+
+    const readiness = @import("artifact_producer_readiness.zig");
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const old = try readiness.localScopeAlloc(a, "text", "labels", pin.plan());
+    defer a.free(old);
+    const gen = manager.coverageGenerationForIndex("text").?;
+    const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, old, gen, "old");
+    defer a.free(marker);
+    const stamp = try readiness.localReceiptRevisionKeyAlloc(a, marker);
+    defer a.free(stamp);
+    var bytes: [8]u8 = undefined;
+    try store.put(marker, "produced");
+    try store.put(stamp, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, retried.target_sequence));
+
+    // Replacing a different embedding over the same chunks cannot
+    // invalidate labels that have already been accepted.
+    _ = try db.upsertEnrichment(.{ .name = "vectors", .kind = .embedding, .field = "text", .source_artifact_name = "clips", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"other\"}" });
+    var unchanged = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .scope_generation = manager.writePlanGeneration(), .receipt_index = "text" });
+    defer unchanged.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), unchanged.generated_ref_count);
+
+    // A named embedding reads "text" on each chunk. Its own request
+    // does not identify the primary field that produced those chunks.
+    _ = try db.upsertEnrichment(.{ .name = "clips", .kind = .chunk, .field = "alternate", .chunk_size = 16 });
+    var changed = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .scope_generation = manager.writePlanGeneration(), .receipt_index = "text" });
+    defer changed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), changed.generated_ref_count);
+    var latest = try manager.acquireWritePlanSnapshot();
+    defer latest.release();
+    const updated = try readiness.localScopeAlloc(a, "text", "labels", latest.plan());
+    defer a.free(updated);
+    try std.testing.expect(!std.mem.eql(u8, old, updated));
+    var budget: @import("artifact_scan_budget.zig").Budget = .{};
+    const checked = try readiness.localScopeAllocWithBudget(a, "text", "labels", latest.plan(), &budget);
+    defer a.free(checked);
+    try std.testing.expectEqualStrings(updated, checked);
+    const template = for (latest.plan().generated_templates) |request| {
+        if (std.mem.eql(u8, request.artifact_name, "labels")) break request;
+    } else return error.TestUnexpectedResult;
+    const targets = try latest.plan().local_coverage.targetsFor(latest.plan(), template);
+    try std.testing.expectEqualStrings(updated, targets[0].scope.?);
 }
 
 test "producer readiness local receipt migration only schedules missing rows and their producer path" {
@@ -121339,6 +121423,95 @@ test "producer readiness local receipt migration only schedules missing rows and
     try std.testing.expectEqual(@as(usize, 2), repeat.documents_scanned);
     try std.testing.expectEqual(@as(usize, 0), repeat.generated_ref_count);
     try std.testing.expectEqual(@as(u64, 0), repeat.target_sequence);
+}
+
+test "producer readiness local receipt migration restores missing counters across restart without replaying current rows" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("receipt-counts");
+    defer directory.cleanup();
+    const opts = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const id, const count_key, const before = blk: {
+        var db = try DB.open(a, directory.path(), opts);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "copy", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" });
+        var docs: [135]types.BatchWrite = undefined;
+        for (&docs, 0..) |*doc, i| doc.* = .{
+            .key = try std.fmt.allocPrint(scratch, "row-{d:0>3}", .{i}),
+            .value = if (i % 3 == 0) "{}" else "{\"body\":\"silver submarine\"}",
+        };
+        try db.batch(.{ .writes = &docs, .sync_level = .full_index });
+        try db.runUntilIdle();
+        const manager = db.core.index_manager;
+        var pin = try manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(scratch, "text", "copy", pin.plan());
+        const generation = manager.coverageGenerationForIndex("text").?;
+        const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, scope, generation, "produced");
+        const original = try db.core.store.get(scratch, count);
+        try std.testing.expectEqual(@as(u64, 90), try internal_keys.decodeDerivedCoverageOutcomeCount(original));
+        try db.core.store.delete(count);
+        const cut = db.core.nextDerivedSequence();
+        try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+        const repair = (try db.indexRepairIdForIndex(a, "text")).?;
+        const first = try db.advanceIndexRepairIntent(a, repair, .{});
+        try std.testing.expect(first.attempted and first.deferred);
+        try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+        break :blk .{ repair, count, cut };
+    };
+    var db = try DB.open(a, directory.path(), opts);
+    defer db.close();
+    try drainManagedAdmissionSourceReplayForTest(&db, a, id);
+    try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+    if (try db.generatedCoverageReplayNeeded(a)) return error.MissingReceiptCounts;
+    const restored = try db.core.store.get(scratch, count_key);
+    try std.testing.expectEqual(@as(u64, 90), try internal_keys.decodeDerivedCoverageOutcomeCount(restored));
+    // The idle driver may already have retired the serviceable intent.
+    if (try db.indexRepairIdForIndex(a, "text")) |active| {
+        try std.testing.expectEqual(id, active);
+        const final = try db.advanceIndexRepairIntent(a, active, repair_completion_test_options);
+        try std.testing.expect(final.repaired);
+    }
+    try std.testing.expect(!try db.hasPendingIndexRepairIntents(a));
+
+    // Change a marker from the already counted prefix while the final
+    // page is awaiting publication. The stale page cannot overwrite the
+    // foreground transition, and its durable cursor must be rechecked.
+    const store = db.core.store;
+    try store.delete(count_key);
+    try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+    const pending = (try db.indexRepairIdForIndex(a, "text")).?;
+    _ = try db.advanceIndexRepairIntent(a, pending, .{});
+    const manager = db.core.index_manager;
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const readiness = @import("artifact_producer_readiness.zig");
+    const scope = try readiness.localScopeAlloc(scratch, "text", "copy", pin.plan());
+    const gen = manager.coverageGenerationForIndex("text").?;
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const stale = (try readiness.LocalReceiptRecount.scan(scratch, store, &read, scope, gen, null)).?;
+        try std.testing.expect(stale.next == null);
+        try db.batch(.{ .writes = &.{.{ .key = "row-000", .value = "{\"body\":\"gold submarine\"}" }}, .sync_level = .full_index });
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect(!try stale.stage(store, &txn));
+    }
+    try drainManagedAdmissionSourceReplayForTest(&db, a, pending);
+    const updated = try store.get(scratch, count_key);
+    try std.testing.expectEqual(@as(u64, 91), try internal_keys.decodeDerivedCoverageOutcomeCount(updated));
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+    const progress = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, scope, gen, "receipt_recount_v1");
+    try std.testing.expectError(error.NotFound, store.get(scratch, progress));
 }
 
 test "producer readiness local receipt migration serves the published text checkpoint across restart" {
