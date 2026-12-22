@@ -9391,7 +9391,10 @@ pub const HBCIndex = struct {
     write_session_kind: ?WriteSessionKind = null,
     bulk_publication_may_have_mutated: bool = false,
     hilbert: ?vec.Hilbert,
+    // Warm requests take only scratch_mu. Growth, deallocation and manager
+    // accounting must not serialize borrowing and returning other slots.
     scratch_mu: std.atomic.Mutex,
+    scratch_accounting_mu: std.atomic.Mutex = .unlocked,
     cached_scratch: ?SearchScratch,
     /// The first slot remains separate for the serial fast path and test
     /// visibility. Additional entries absorb normal concurrent-query fanout
@@ -11406,6 +11409,16 @@ pub const HBCIndex = struct {
             return;
         }
 
+        // Quiesce callbacks before sampling the balances to transfer. They
+        // may run outside DB admission and release bytes during detach.
+        if (self.resource_manager) |old_manager| {
+            old_manager.unregisterReclaimer(self.local_reclaimer_identity);
+            self.local_reclaimer_identity = 0;
+            old_manager.unregisterReclaimer(self.search_workspace_reclaimer_identity);
+            self.search_workspace_reclaimer_identity = 0;
+            old_manager.unregisterReclaimer(self.flat_centroid_reclaimer_identity);
+            self.flat_centroid_reclaimer_identity = 0;
+        }
         const current_search_bytes = self.search_workspace_bytes_accounted;
         const current_flat_directory_bytes = self.flat_centroid_directory_bytes_accounted;
         const current_flat_build_bytes = self.flat_centroid_build_bytes_accounted;
@@ -11414,12 +11427,6 @@ pub const HBCIndex = struct {
         const current_apply_bytes = self.currentApplyWorkspaceBytes();
         const current_hbc_bytes = if (self.shared_cache == null) self.hbcCacheBytes() else 0;
         if (self.resource_manager) |old_manager| {
-            old_manager.unregisterReclaimer(self.local_reclaimer_identity);
-            self.local_reclaimer_identity = 0;
-            old_manager.unregisterReclaimer(self.search_workspace_reclaimer_identity);
-            self.search_workspace_reclaimer_identity = 0;
-            old_manager.unregisterReclaimer(self.flat_centroid_reclaimer_identity);
-            self.flat_centroid_reclaimer_identity = 0;
             old_manager.observeUsage(.dense_search_working_set, &self.search_workspace_bytes_accounted, 0);
             old_manager.observeUsage(.dense_search_working_set, &self.flat_centroid_build_bytes_accounted, 0);
             old_manager.observeUsage(.hbc_node_metadata_cache, &self.flat_centroid_directory_bytes_accounted, 0);
@@ -11555,34 +11562,45 @@ pub const HBCIndex = struct {
 
     fn reclaimSearchWorkspaceForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
         const self: *HBCIndex = @ptrCast(@alignCast(context));
-        if (target_bytes == 0 or !self.scratch_mu.tryLock()) return 0;
-        defer self.scratch_mu.unlock();
-        const max_candidates = @max(
-            @as(usize, @intCast(self.metadata.branching_factor)),
-            @as(usize, @intCast(self.metadata.leaf_size)),
-        );
+        if (target_bytes == 0 or !self.scratch_accounting_mu.tryLock()) return 0;
+        defer self.scratch_accounting_mu.unlock();
+
+        // Effective geometry is fixed at open. Publication replaces metadata
+        // under a separate lock, which idle maintenance must never require.
+        const max_candidates: usize = @max(self.config.branching_factor, self.config.leaf_size);
         var reclaimed: u64 = 0;
-        if (self.cached_scratch) |*scratch| {
-            reclaimed +|= scratch.reclaimRetainedWorkspace(self.alloc, target_bytes, max_candidates);
-        }
-        for (self.cached_search_scratches.items) |*scratch| {
-            if (reclaimed >= target_bytes) break;
-            reclaimed +|= scratch.reclaimRetainedWorkspace(self.alloc, target_bytes - reclaimed, max_candidates);
-        }
-        // If trimming oversized buffers was insufficient, discard secondary
-        // baseline entries. Keep one serial slot hot unless the index has no
-        // such slot, balancing prompt pressure relief with steady-state UX.
-        while (reclaimed < target_bytes) {
-            const scratch_value = self.cached_search_scratches.pop() orelse break;
-            var scratch = scratch_value;
-            const bytes = scratch.bytes();
-            scratch.deinit(self.alloc);
-            reclaimed +|= bytes;
+        var slot: usize = 0;
+        // At most one trim and one eviction per slot, even if foreground
+        // requests return additional entries while we are releasing memory.
+        for (0..2 * max_cached_search_scratches) |_| {
+            if (reclaimed >= target_bytes or !self.scratch_mu.tryLock()) break;
+            var retired: SearchScratch = undefined;
+            const bytes = self.detachSearchWorkspaceLocked(&slot, &retired, target_bytes - reclaimed, max_candidates);
+            self.scratch_mu.unlock();
+            if (bytes == 0) break;
+            retired.deinit(self.alloc);
+            reclaimed += bytes;
         }
         if (reclaimed != 0) {
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| reclaimed);
         }
         return reclaimed;
+    }
+
+    fn detachSearchWorkspaceLocked(self: *HBCIndex, slot: *usize, retired: *SearchScratch, target_bytes: u64, max_candidates: usize) u64 {
+        while (slot.* <= self.cached_search_scratches.items.len) {
+            const index = slot.*;
+            slot.* += 1;
+            const scratch = if (index == 0)
+                if (self.cached_scratch) |*value| value else continue
+            else
+                &self.cached_search_scratches.items[index - 1];
+            const bytes = scratch.detachRetainedWorkspace(retired, target_bytes, max_candidates);
+            if (bytes != 0) return bytes;
+        }
+        // Preserve one serial slot after trimming all oversized buffers.
+        retired.* = self.cached_search_scratches.pop() orelse return 0;
+        return retired.bytes();
     }
 
     pub fn searchScratchCacheLimit(self: *const HBCIndex) usize {
@@ -11591,8 +11609,8 @@ pub const HBCIndex = struct {
     }
 
     pub fn admitNewSearchScratchBytes(self: *HBCIndex, bytes: u64) !void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
         const next = std.math.add(u64, self.search_workspace_bytes_accounted, bytes) catch
             return error.ResourceBudgetExceeded;
         if (self.resource_manager) |manager| {
@@ -11603,8 +11621,8 @@ pub const HBCIndex = struct {
     }
 
     pub fn releaseSearchScratchBytes(self: *HBCIndex, bytes: u64) void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
         self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| bytes);
     }
 
@@ -11716,8 +11734,8 @@ pub const HBCIndex = struct {
     /// telemetry-only path.
     pub fn reserveSearchScratchBytes(self: *HBCIndex, handle: *ScratchHandle, target_bytes: u64) !void {
         if (target_bytes <= handle.accounted_bytes) return;
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
 
         const delta = target_bytes - handle.accounted_bytes;
         const next_total = std.math.add(u64, self.search_workspace_bytes_accounted, delta) catch {
@@ -11749,8 +11767,8 @@ pub const HBCIndex = struct {
     /// succeeded partially before the failure, so rolling all the way back to
     /// the old value would temporarily make live memory invisible.
     pub fn rollbackSearchScratchBytes(self: *HBCIndex, handle: *ScratchHandle, previous_bytes: u64) void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
 
         const live_bytes = handle.scratch.bytes();
         const reconciled_bytes = @max(previous_bytes, live_bytes);
@@ -11770,8 +11788,8 @@ pub const HBCIndex = struct {
     /// pre-admission. Growth here remains telemetry-only because all
     /// index-sized growth is admitted before allocation.
     pub fn reconcileSearchScratchBytes(self: *HBCIndex, handle: *ScratchHandle, next_bytes: u64) void {
-        lockAtomic(&self.scratch_mu);
-        defer self.scratch_mu.unlock();
+        lockAtomic(&self.scratch_accounting_mu);
+        defer self.scratch_accounting_mu.unlock();
         if (next_bytes > handle.accounted_bytes) {
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted +| (next_bytes - handle.accounted_bytes));
         } else if (next_bytes < handle.accounted_bytes) {
@@ -20444,7 +20462,7 @@ pub const HBCIndex = struct {
     }
 
     pub fn acquireSearchScratch(self: *HBCIndex) !ScratchHandle {
-        return try vectorindex_hbc_runtime.acquireSearchScratch(self);
+        return vectorindex_hbc_runtime.acquireSearchScratchForConfig(self, &self.config);
     }
 
     pub fn releaseSearchScratch(self: *HBCIndex, handle: *ScratchHandle) void {
@@ -30341,6 +30359,21 @@ test "hbc retains a bounded pool of concurrent search scratch" {
     for (&handles) |*handle| idx.releaseSearchScratch(handle);
 
     const primary_bytes = idx.cached_scratch.?.bytes();
+    {
+        try std.testing.expect(idx.scratch_mu.tryLock());
+        defer idx.scratch_mu.unlock();
+        try std.testing.expectEqual(0, HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated));
+    }
+    {
+        // A release in progress can hold accounting across allocator work.
+        // A warm checkout and return still make progress.
+        try std.testing.expect(idx.scratch_accounting_mu.tryLock());
+        defer idx.scratch_accounting_mu.unlock();
+        try std.testing.expectEqual(0, HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated));
+        var warm = try idx.acquireSearchScratch();
+        defer idx.releaseSearchScratch(&warm);
+        try std.testing.expect(warm.from_cache);
+    }
     const reclaimed = HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, allocated);
     try std.testing.expect(reclaimed > 0);
     try std.testing.expectEqual(@as(usize, 0), idx.cached_search_scratches.items.len);
@@ -41324,6 +41357,26 @@ fn exerciseNativePostingRowLifecycle(trim: bool) !void {
                 defer diagnostic.results.deinit();
                 try std.testing.expect(diagnostic.profile.native_row_resident_hits > 0);
                 try std.testing.expectEqual(diagnostic.profile.native_row_scans, diagnostic.profile.native_row_resident_hits);
+
+                // A filtered row scan borrows the source IDs. Rebuild the
+                // selection arrays from empty after an oversized request.
+                {
+                    var handle = try idx.acquireSearchScratch();
+                    defer idx.releaseSearchScratch(&handle);
+                    defer idx.refreshSearchScratchAccounting(&handle);
+                    try handle.scratch.ensureMemberIdCapacity(alloc, 128);
+                    try handle.scratch.ensureRerankCapacity(alloc, 128);
+                }
+                const before = idx.search_workspace_bytes_accounted;
+                const reclaimed = HBCIndex.reclaimSearchWorkspaceForResourceManager(&idx, std.math.maxInt(u64));
+                try std.testing.expectEqual(before - reclaimed, idx.cached_scratch.?.bytes());
+                try std.testing.expectEqual(0, idx.cached_scratch.?.member_ids.len);
+                var filtered = try idx.searchProfiledRequest(.{ .query = &Fixture.vector(20), .k = 8, .filter_prefix = "member" });
+                defer filtered.results.deinit();
+                try std.testing.expect(filtered.profile.native_row_scans > 0);
+                try std.testing.expect(filtered.profile.filter_candidates > 0);
+                try std.testing.expectEqualDeep(diagnostic.results.getHits(), filtered.results.getHits());
+                try std.testing.expectEqual(idx.cached_scratch.?.bytes(), idx.search_workspace_bytes_accounted);
             }
             // Compare the same captured prefix before publication. A no-op
             // implementation must fail even if the resulting rankings agree.
