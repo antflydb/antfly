@@ -6580,7 +6580,7 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     roots = {node: work / f"metadata-{node}-replicas" for node in range(1, 4)}
     retained = shutil.copytree(roots[issuer], work / "retained-catalog", symlinks=True)
     profiles = {}
-    copies = {}
+    receipts = {}
     next_rings = {}
     for role in ("WAL", "METADATA"):
         successor = f"{role}-next"
@@ -6625,16 +6625,8 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
                 None,
                 require_unavailable=True,
             )
-        ref = f"{root.name}-{target.role}"
-        copies[ref] = dict(
-            ref=ref,
-            format="directory_key",
-            path=str((path / "directory.key").resolve()),
-            owner=target.owner,
-            recovery_profile=current["wrapping_key_id"],
-            sha256=current["sha256"],
-        )
-        return ref
+        receipts[path / "directory.key"] = current
+        return target.role
 
     for node, root in roots.items():
         _assert_markers_absent(root, markers)
@@ -6648,8 +6640,32 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     profile_file.write_text(json.dumps(profiles))
 
     def audit(code, *, omit=None):
-        selected = [row for ref, row in copies.items() if ref != omit]
-        manifest.write_text(json.dumps(dict(version=1, copies=selected)))
+        command = [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/collect_quepaxa_catalog_inventory.py",
+            "--incarnation",
+            cluster.catalog_incarnation,
+            "--members",
+            "1",
+            "2",
+            "3",
+        ]
+        for node, root in roots.items():
+            command.extend(["--voter", str(node), root, "WAL-next", "METADATA-next"])
+        command.extend(["--retained", str(issuer), retained])
+        for role in ("wal", "metadata"):
+            command.append(role.upper() if role in pending else f"{role.upper()}-next")
+        candidate = json.loads(subprocess.check_output(command, timeout=15))
+        rows = candidate["copies"]
+        assert {Path(row["path"]) for row in rows} == receipts.keys()
+        for row in rows:
+            receipt = receipts[Path(row["path"])]
+            assert row["sha256"] == receipt["sha256"]
+            assert row["recovery_profile"] == receipt["wrapping_key_id"]
+            assert row["owner"] == receipt["key_dependency"]["member"]
+        candidate["copies"] = [row for row in rows if row["ref"] != omit]
+        manifest.write_text(json.dumps(candidate))
         result = subprocess.run(
             [
                 sys.executable,
@@ -6681,14 +6697,14 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
         full = audit(1 if pending else 0)
         assert {
             item["ref"] for item in full["copies"] if item["status"] == "requires_key"
-        } == pending
+        } == {f"retained-0/node-{issuer}/{role}" for role in pending}
         assert [
             (row["status"], row["envelope_count"])
             for row in full["directory_envelope_coverage"]
         ] == [("verified", 2)] * 4
 
     for target in targets:
-        partial = audit(2, omit=f"{retained.name}-{target.role}")
+        partial = audit(2, omit=f"retained-0/node-{issuer}/{target.role}")
         missing = partial["directory_envelope_coverage"][-1]
         assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
     check_dependencies()

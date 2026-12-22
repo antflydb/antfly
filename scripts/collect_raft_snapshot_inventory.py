@@ -17,44 +17,17 @@
 """Collect a candidate inventory for verify_retained_backup_keys.py from stopped Raft voters."""
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
-import stat
 import sys
 
-from recovery.evidence import file_generation
+from recovery.evidence import pin_inventory_file as _pin
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
 from verify_retained_backup_keys import (
     directory_envelope_members,
     inventory,
     raft_snapshot_members,
 )
-
-
-def _pin(path, generation, cache):
-    """Hash hard-linked snapshots once while keeping each pathname in the inventory."""
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:
-        raise ValueError("expected an unchanged physical file")
-    if generation not in cache:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            current = os.fstat(fd)
-            if (
-                not stat.S_ISREG(current.st_mode)
-                or file_generation(current) != generation
-            ):
-                raise ValueError("file changed before collection")
-            header = stream.read(48)
-            digest = hashlib.sha256(header)
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-            if file_generation(os.fstat(stream.fileno())) != generation:
-                raise ValueError("file changed during collection")
-            cache[generation] = header, digest.hexdigest()
-    return cache[generation]
 
 
 def collect(voters):

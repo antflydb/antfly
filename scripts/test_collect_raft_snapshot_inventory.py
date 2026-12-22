@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+import os
 
 import pytest
 
@@ -58,14 +59,14 @@ def test_links_and_voters_are_separate_dependencies(tmp_path):
 def test_hard_link_hashing_is_bounded(tmp_path, monkeypatch):
     target = voter(tmp_path, 4)
     opened = []
-    original = collector.os.open
+    original = os.open
 
     def track(path, flags):
         opened.append(path)
         return original(path, flags)
 
     with monkeypatch.context() as patch:
-        patch.setattr(collector.os, "open", track)
+        patch.setattr(os, "open", track)
         rows = collector.collect([target])["copies"]
     assert len(rows) == 3
     assert len([path for path in opened if path.suffix == ".snap"]) == 1

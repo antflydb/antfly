@@ -17,7 +17,9 @@
 
 import hashlib
 import json
+import os
 import re
+import stat
 from datetime import UTC, datetime
 
 from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS, TENANT_SNAPSHOT
@@ -143,6 +145,30 @@ def string_set(values):
 def file_generation(info):
     """Identify the file generation through verification, ignoring access time."""
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def pin_inventory_file(path, generation, cache):
+    """Hash hard-linked artifacts once while keeping each pathname in the inventory."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:
+        raise ValueError("expected an unchanged physical file")
+    if generation not in cache:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            current = os.fstat(fd)
+            if (
+                not stat.S_ISREG(current.st_mode)
+                or file_generation(current) != generation
+            ):
+                raise ValueError("file changed before collection")
+            header = stream.read(48)
+            digest = hashlib.sha256(header)
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+            if file_generation(os.fstat(stream.fileno())) != generation:
+                raise ValueError("file changed during collection")
+            cache[generation] = header, digest.hexdigest()
+    return cache[generation]
 
 
 def key_reference_index(scopes):

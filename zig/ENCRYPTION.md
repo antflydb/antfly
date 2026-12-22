@@ -11367,6 +11367,38 @@ rows. This drill covers these stopped directories. It does not establish
 erasure of historical records, cloud retention coverage or resumption of
 an in-flight connection.
 
+#### Collect stopped QuePaxa catalog dependencies
+
+Use [collect_quepaxa_catalog_inventory.py](../scripts/collect_quepaxa_catalog_inventory.py)
+for a fixed epoch-one catalog. Supply the trusted 32-character lowercase
+hex incarnation, the expected node IDs and one stopped replica root per
+voter. For each root the last two arguments name the WAL and metadata
+recovery profiles, in that order. List every retained disk separately,
+even when its voter ID and keys match a live disk. Keep the output and
+profile files outside the inspected roots.
+
+```sh
+python3.12 scripts/collect_quepaxa_catalog_inventory.py \
+  --incarnation "$catalog_incarnation" --members 1 2 3 \
+  --voter 1 "$node1" wal_current catalog_current \
+  --voter 2 "$node2" wal_current catalog_current \
+  --voter 3 "$node3" wal_current catalog_current \
+  --retained 1 "$previous" wal_previous catalog_previous > "$inventory" &&
+python3.12 scripts/verify_retained_backup_keys.py "$inventory" \
+  --antfly "$ANTFLY_BINARY" --require-key-descriptors \
+  --keyring-profiles "$profiles" \
+  --directory-envelope-root "$node1" --directory-envelope-root "$node2" \
+  --directory-envelope-root "$node3" --directory-envelope-root "$previous" \
+  --retiring-key "$old_wal_id" --retiring-key "$old_catalog_id"
+```
+
+The collector derives the expected owners, hashes the two envelopes per
+root and rechecks file generations across the supplied trees. The verifier
+authenticates the envelopes. Compare the candidate inventory with the
+independent retention register before pinning it for fleet reconciliation.
+Neither step discovers an omitted volume or proves recovery of its payload.
+Record data-voter histories and external backups separately.
+
 The [QuePaxa enrollment test](pkg/antfly/src/storage/kernel_owner_handoff_reopen_test.zig)
 starts with a native checkpoint containing paired current and historical
 values. It checks the committed term and range before publication, opens
