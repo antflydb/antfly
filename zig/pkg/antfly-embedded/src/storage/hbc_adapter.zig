@@ -25417,7 +25417,12 @@ pub const HBCIndex = struct {
 
     /// Called only after exact selected-byte admission, while the transaction
     /// pins both the selected handles and their immutable backing mapping.
-    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *SearchAdmissionLease, txn: anytype, probes: []vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+    /// Read-only frontiers keep the original advice path. Mutable search
+    /// scratch can carry a successful residency check through to scoring.
+    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *SearchAdmissionLease, txn: anytype, frontier: anytype, req: SearchRequest) !void {
+        const Probe = vectorindex_search_types.FlatCentroidProbe;
+        const writable = !@typeInfo(@TypeOf(frontier)).pointer.attrs.@"const";
+        const probes: if (writable) []Probe else []const Probe = frontier;
         if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
         if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
@@ -25441,7 +25446,7 @@ pub const HBCIndex = struct {
                 if (!dir.wantsOrderedRead(handle.entry_index)) {
                     // Avoid a second mincore syscall on a warm posting.
                     // Misses retain per-leaf advice if the plan falls back.
-                    probe.refill_checked = true;
+                    if (writable) probe.refill_checked = true;
                     continue;
                 }
                 cadence.miss();
@@ -31006,12 +31011,17 @@ test "native flat admission sums authenticated selected leaf costs" {
         try std.testing.expectEqual(@as(u64, 72), stats.peak_active_bytes);
         try std.testing.expectEqual(@as(u64, 1), stats.admissions);
         try std.testing.expect(probes[0].native_scan_resolved);
+        const read_only: []const vectorindex_search_types.FlatCentroidProbe = &probes;
         if (builtin.os.tag == .linux) {
             const dir = &state.quantized_directory.?;
             try dir.enableOrderedReads();
             dir.refill_evicted = true;
             admission.ordered_flat_reads = true;
             _ = try dir.getAt(1, 22);
+        }
+        try idx.readAdmittedFlatPostings(&admission, &txn, read_only, .{ .query = &.{ 0, 0 }, .k = 1 });
+        try std.testing.expect(!probes[1].refill_checked);
+        if (builtin.os.tag == .linux) {
             try idx.readAdmittedFlatPostings(&admission, &txn, &probes, .{ .query = &.{ 0, 0 }, .k = 1 });
             try std.testing.expect(!probes[0].refill_checked);
             try std.testing.expect(probes[1].refill_checked);
