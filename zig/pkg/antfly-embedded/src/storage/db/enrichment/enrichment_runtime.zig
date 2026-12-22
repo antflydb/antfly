@@ -683,7 +683,7 @@ fn authorityRetryExecutor(runtime: *EnrichmentRuntime, clock: platform_clock.Clo
     return null;
 }
 
-const CoverageOutcome = enum { produced, skipped, terminal_failed };
+const CoverageOutcome = @import("../execution_resources.zig").DerivedCoverageOutcome;
 const coverage_outcome_count = @typeInfo(CoverageOutcome).@"enum".field_names.len;
 
 const CoverageOutcomeTransition = struct {
@@ -46076,15 +46076,32 @@ fn storePutBatchWithRetry(runtime: anytype, writes: []const KVPair, deletes: []c
     }
 }
 
-fn coverageReceiptIsCurrent(runtime: *EnrichmentRuntime, txn: anytype, transition: CoverageOutcomeTransition) !bool {
-    if (!transition.source_specific) return true;
-    const document = transition.guard_document orelse return error.InvalidDerivedCoverageOutcome;
-    const identity = @import("../doc_identity.zig");
-    const ordinal = (try identity.lookupOrdinalTxn(runtime.alloc, txn, document)) orelse return false;
-    const state = (try identity.lookupStateTxn(txn, ordinal)) orelse return error.InvalidDocIdentity;
-    const revision = (try @import("../artifact_producer_readiness.zig").localPrimaryRevision(runtime.alloc, txn, document)) orelse state.created_generation;
-    return state.isLive() and transition.source_sequence != 0 and revision <= transition.source_sequence;
-}
+/// The sorted transitions for a multi-source consumer share primary
+/// identities. Only these consumers need a map. All keys borrow the
+/// transition list for this transaction.
+const CoverageRevisions = struct {
+    cached: std.StringHashMapUnmanaged(?u64) = .empty,
+
+    fn primary(a: Allocator, txn: anytype, document: []const u8) !?u64 {
+        const identity = @import("../doc_identity.zig");
+        const ordinal = (try identity.lookupOrdinalTxn(a, txn, document)) orelse return null;
+        const state = (try identity.lookupStateTxn(txn, ordinal)) orelse return error.InvalidDocIdentity;
+        if (!state.isLive()) return null;
+        return (try @import("../artifact_producer_readiness.zig").localPrimaryRevision(a, txn, document)) orelse state.created_generation;
+    }
+
+    fn current(self: *@This(), a: Allocator, txn: anytype, transition: CoverageOutcomeTransition, reuse: bool) !bool {
+        if (!transition.source_specific) return true;
+        if (transition.source_sequence == 0) return false;
+        const doc = transition.guard_document orelse return error.InvalidDerivedCoverageOutcome;
+        const revision = if (reuse) blk: {
+            const entry = try self.cached.getOrPut(a, doc);
+            if (!entry.found_existing) entry.value_ptr.* = try primary(a, txn, doc);
+            break :blk entry.value_ptr.*;
+        } else try primary(a, txn, doc);
+        return (revision orelse return false) <= transition.source_sequence;
+    }
+};
 
 fn appliedRuntimeStatus(before: enrichment_state.RuntimeStatus, sequence: u64) enrichment_state.RuntimeStatus {
     var status = before;
@@ -46941,28 +46958,6 @@ fn applyCoverageOutcomeTransitionsForIndexGuarded(runtime: *EnrichmentRuntime, t
     }
 }
 
-fn coverageCounterInTxn(alloc: Allocator, txn: *backend_erased.Batch, transition: CoverageOutcomeTransition, outcome: CoverageOutcome) !u64 {
-    const raw = txn.get(transition.counter_keys[@backingInt(outcome)]) catch |err| if (err == error.NotFound) null else return err;
-    if (raw) |value| {
-        if (value.len != 8) return error.InvalidDerivedCoverageCounter;
-        return std.mem.readInt(u64, value[0..8], .little);
-    }
-    if (transition.source_specific) return 0;
-    // Legacy aggregate counters may predate their maintained tuples.
-    const lower = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(alloc, transition.index_name, transition.generation);
-    defer alloc.free(lower);
-    var cursor = try txn.openCursor();
-    defer cursor.close();
-    var row = try cursor.seekAtOrAfter(lower);
-    var result: u64 = 0;
-    while (row) |entry| {
-        if (!std.mem.startsWith(u8, entry.key, lower)) break;
-        if (std.mem.eql(u8, entry.value, coverageOutcomeName(outcome))) result += 1;
-        row = try cursor.next();
-    }
-    return result;
-}
-
 fn applyCurrentCoverageOutcomeTransitionsForIndex(runtime: *EnrichmentRuntime, transitions: []const CoverageOutcomeTransition, source_guards: []const GeneratedSourceGuard) !void {
     if (transitions.len == 0) return;
     try heartbeatEnrichmentLease(runtime);
@@ -46986,96 +46981,65 @@ fn applyCurrentCoverageOutcomeTransitionsForIndex(runtime: *EnrichmentRuntime, t
         }
     }
 
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(runtime.alloc);
-
-    const CounterState = struct {
-        key: []const u8,
-        outcome: CoverageOutcome,
-        count: u64,
-        value: [8]u8 = undefined,
-    };
-    var counter_states = std.ArrayListUnmanaged(CounterState).empty;
-    defer counter_states.deinit(runtime.alloc);
-    var counter_indexes = std.StringHashMapUnmanaged(usize).empty;
-    defer counter_indexes.deinit(runtime.alloc);
-    var seen_transitions = std.StringHashMapUnmanaged(void).empty;
-    defer seen_transitions.deinit(runtime.alloc);
-    const counterState = struct {
-        fn get(
-            runtime_value: *EnrichmentRuntime,
-            txn: *backend_erased.Batch,
-            states: *std.ArrayListUnmanaged(CounterState),
-            indexes: *std.StringHashMapUnmanaged(usize),
-            transition: CoverageOutcomeTransition,
-            outcome: CoverageOutcome,
-        ) !usize {
-            const outcome_index = @backingInt(outcome);
-            const counter_key = transition.counter_keys[outcome_index];
-            if (indexes.get(counter_key)) |index| return index;
-            const current_count = try coverageCounterInTxn(runtime_value.alloc, txn, transition, outcome);
-            const index = states.items.len;
-            try states.append(runtime_value.alloc, .{ .key = counter_key, .outcome = outcome, .count = current_count });
-            try indexes.put(runtime_value.alloc, counter_key, index);
-            return index;
-        }
-    }.get;
-
+    const readiness = @import("../artifact_producer_readiness.zig");
+    var scratch = std.heap.ArenaAllocator.init(runtime.alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var revisions = CoverageRevisions{};
+    defer revisions.cached.deinit(runtime.alloc);
+    var revision_key = std.ArrayList(u8).empty;
+    defer revision_key.deinit(runtime.alloc);
     var skipped_delta: i64 = 0;
-    var receipt_arena = std.heap.ArenaAllocator.init(runtime.alloc);
-    defer receipt_arena.deinit();
-    for (transitions) |transition| {
-        if (!try coverageReceiptIsCurrent(runtime, &batch, transition)) continue;
-        const target_outcome = transition.outcome;
-        if (seen_transitions.contains(transition.marker_key)) continue;
-        try seen_transitions.put(runtime.alloc, transition.marker_key, {});
-
-        inline for (std.meta.tags(CoverageOutcome)) |candidate_outcome| {
-            _ = try counterState(runtime, &batch, &counter_states, &counter_indexes, transition, candidate_outcome);
-        }
-
-        const existing_value = batch.get(transition.marker_key) catch |err| if (err == error.NotFound) null else return err;
-        const existing_outcome: ?CoverageOutcome = if (existing_value) |value|
-            std.meta.stringToEnum(CoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
-        else
-            null;
-
-        // Producer failures are authoritative for the current source version.
-        // A later successful replay may replace one, but an empty downstream
-        // consumer must not relabel the same failure as an intentional skip.
-        const weaker_than_existing_failure = existing_outcome == .terminal_failed and target_outcome == .skipped;
-        if (transition.source_specific and !weaker_than_existing_failure) {
-            const receipt_alloc = receipt_arena.allocator();
-            const key = try @import("../artifact_producer_readiness.zig").localReceiptRevisionKeyAlloc(receipt_alloc, transition.marker_key);
-            const value = try receipt_alloc.alloc(u8, 8);
-            std.mem.writeInt(u64, value[0..8], transition.source_sequence, .little);
-            try writes.append(runtime.alloc, .{ .key = key, .value = value });
-        }
-        if (!weaker_than_existing_failure and (existing_outcome == null or existing_outcome.? != target_outcome)) {
-            if (existing_outcome) |previous_outcome| {
-                const previous_state_index = try counterState(runtime, &batch, &counter_states, &counter_indexes, transition, previous_outcome);
-                if (counter_states.items[previous_state_index].count == 0) return error.InvalidDerivedCoverageCounter;
-                counter_states.items[previous_state_index].count -= 1;
-                if (previous_outcome == .skipped) skipped_delta -= 1;
+    var changed = false;
+    // The caller sorts by physical marker. Each scope forms one run,
+    // including any duplicate document transitions. Load its counters
+    // once and apply only the changed members in this transaction.
+    var start: usize = 0;
+    while (start < transitions.len) {
+        const first = transitions[start];
+        var end = start + 1;
+        while (end < transitions.len and std.mem.eql(u8, first.counter_keys[0], transitions[end].counter_keys[0])) : (end += 1) {}
+        const run = transitions[start..end];
+        const reuse = first.source_specific and (end != transitions.len or revisions.cached.count() != 0);
+        start = end;
+        var counts: ?readiness.OutcomeCounts = null;
+        var previous_marker: ?[]const u8 = null;
+        for (run) |transition| {
+            if (previous_marker) |prior| if (std.mem.eql(u8, prior, transition.marker_key)) continue;
+            if (!try revisions.current(runtime.alloc, &batch, transition, reuse)) continue;
+            previous_marker = transition.marker_key;
+            const raw = batch.get(transition.marker_key) catch |err| if (err == error.NotFound) null else return err;
+            const existing: ?CoverageOutcome = if (raw) |value|
+                std.meta.stringToEnum(CoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
+            else
+                null;
+            // An empty downstream consumer cannot reclassify a producer failure.
+            if (existing == .terminal_failed and transition.outcome == .skipped) continue;
+            if (transition.source_specific) {
+                const prefix = readiness.local_receipt_revision_prefix;
+                try revision_key.resize(runtime.alloc, prefix.len + transition.marker_key.len);
+                @memcpy(revision_key.items[0..prefix.len], prefix);
+                @memcpy(revision_key.items[prefix.len..], transition.marker_key);
+                var bytes: [8]u8 = undefined;
+                try batch.put(revision_key.items, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, transition.source_sequence));
+                changed = true;
             }
-            const state_index = try counterState(runtime, &batch, &counter_states, &counter_indexes, transition, target_outcome);
-            counter_states.items[state_index].count +|= 1;
-            try writes.append(runtime.alloc, .{
-                .key = transition.marker_key,
-                .value = coverageOutcomeName(target_outcome),
-            });
-            if (target_outcome == .skipped) skipped_delta += 1;
+            if (existing == transition.outcome) continue;
+            if (counts == null) {
+                counts = try readiness.OutcomeCounts.readCounters(&batch, transition.counter_keys);
+                if (!counts.?.complete()) try counts.?.fillMissing(a, &batch, transition.source_specific);
+            }
+            try counts.?.apply(transition.marker_key, existing, transition.outcome);
+            try batch.put(transition.marker_key, @tagName(transition.outcome));
+            if (existing == .skipped) skipped_delta -= 1;
+            if (transition.outcome == .skipped) skipped_delta += 1;
+        }
+        if (counts) |*tuple| {
+            try tuple.write(&batch);
+            changed = true;
         }
     }
-
-    if (writes.items.len == 0) return;
-    for (counter_states.items) |*state| {
-        try writes.append(runtime.alloc, .{
-            .key = state.key,
-            .value = internal_keys.encodeDerivedCoverageOutcomeCount(&state.value, state.count),
-        });
-    }
-    for (writes.items) |write| try batch.put(write.key, write.value);
+    if (!changed) return;
     try validateRuntimeStoreWriteFenceTxn(runtime, &batch, fence);
     try batch.commit();
     committed = true;
@@ -47252,6 +47216,10 @@ test "producer readiness local receipt migration isolates deferred assets from t
     defer current.deinit();
     try std.testing.expectEqual(@as(usize, 1), old.projection.text_indexes.len);
     try std.testing.expectEqual(@as(usize, 2), current.projection.text_indexes.len);
+    var limit = @import("../artifact_scan_budget.zig").Budget{ .max_visits = 1 };
+    const late = @import("../artifact_producer_readiness.zig").localScopeAllocWithBudget(a, "late", "summary", current.pin.?.plan(), &limit);
+    defer if (late) |value| a.free(value) else |_| {};
+    try std.testing.expectError(error.ResourceBudgetExceeded, late);
     try current.queue(runtime, &lane.window, lane.requests[0], .produced);
     try std.testing.expectEqual(@as(usize, 4), lane.window.coverage_transitions.items.len);
 }

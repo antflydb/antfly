@@ -2759,6 +2759,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             outcomes: []const PrecomputedCoverageOutcome,
             source_sequence: u64,
             writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            deletes: *std.ArrayListUnmanaged([]const u8),
             owned_keys: *std.ArrayListUnmanaged([]u8),
             owned_values: *std.ArrayListUnmanaged([]u8),
         ) !void {
@@ -2784,93 +2785,106 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            const readiness = @import("artifact_producer_readiness.zig");
+            var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+            defer arena.deinit();
+            var writer = CoverageBuffer{ .alloc = alloc, .writes = writes, .deletes = deletes, .keys = owned_keys, .values = owned_values };
             var groups = grouped.iterator();
             while (groups.next()) |group| {
                 const index_name = group.key_ptr.*;
-                const generation = index_manager.coverageGenerationForIndex(@import("artifact_producer_readiness.zig").localScopeIndex(index_name)) orelse continue;
-                // Multiple generated requests may feed one index for the same source
-                // document. The strongest exact terminal result wins deterministically.
-                const final_outcomes = group.value_ptr;
-
-                const tags = std.meta.tags(DerivedCoverageOutcome);
-                var counter_counts: [tags.len]u64 = undefined;
-                inline for (tags, 0..) |outcome, i| {
-                    counter_counts[i] = try derivedCoverageOutcomeCounterValueForStore(
-                        alloc,
-                        store,
-                        index_name,
-                        generation,
-                        @tagName(outcome),
-                    );
+                const index = readiness.localScopeIndex(index_name);
+                const source_specific = index.len != index_name.len;
+                const generation = index_manager.coverageGenerationForIndex(index) orelse continue;
+                _ = arena.reset(.retain_capacity);
+                const scratch = arena.allocator();
+                const counters = try readiness.OutcomeCounts.keysAlloc(scratch, index_name, generation);
+                var counts = blk: {
+                    var probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
+                    defer probe.abort();
+                    break :blk try readiness.OutcomeCounts.readCounters(&probe, counters);
+                };
+                if (!counts.complete()) {
+                    var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+                    defer read.abort();
+                    try counts.fillMissing(scratch, &read, source_specific);
                 }
-
                 var changed = false;
-                var outcome_it = final_outcomes.iterator();
-                while (outcome_it.next()) |entry| {
-                    const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(
-                        alloc,
-                        index_name,
-                        generation,
-                        entry.key_ptr.*,
-                    );
-                    errdefer alloc.free(marker_key);
-                    if (!std.mem.eql(u8, index_name, @import("artifact_producer_readiness.zig").localScopeIndex(index_name))) {
-                        const revision_key = try @import("artifact_producer_readiness.zig").localReceiptRevisionKeyAlloc(alloc, marker_key);
-                        owned_keys.append(alloc, revision_key) catch |err| {
-                            alloc.free(revision_key);
-                            return err;
-                        };
-                        const revision_value = try alloc.alloc(u8, 8);
-                        std.mem.writeInt(u64, revision_value[0..8], source_sequence, .little);
-                        owned_values.append(alloc, revision_value) catch |err| {
-                            alloc.free(revision_value);
-                            return err;
-                        };
-                        try writes.append(alloc, .{ .key = revision_key, .value = revision_value });
+                var outcome_it = group.value_ptr.iterator();
+                var remaining = group.value_ptr.count();
+                while (remaining != 0) {
+                    // Probe results pin their blocks until abort. Bound the
+                    // retained set independently of the foreground batch.
+                    const page_len = @min(128, remaining);
+                    remaining -= page_len;
+                    var markers = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
+                    defer markers.abort();
+                    for (0..page_len) |_| {
+                        const entry = outcome_it.next().?;
+                        const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(
+                            alloc,
+                            index_name,
+                            generation,
+                            entry.key_ptr.*,
+                        );
+                        errdefer alloc.free(marker_key);
+                        if (source_specific) {
+                            const revision_key = try readiness.localReceiptRevisionKeyAlloc(alloc, marker_key);
+                            var bytes: [8]u8 = undefined;
+                            try writer.putOwnedKey(revision_key, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, source_sequence));
+                        }
+                        const existing = markers.get(marker_key) catch |err| if (err == error.NotFound) null else return err;
+                        const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value|
+                            std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
+                        else
+                            null;
+                        const target = entry.value_ptr.*;
+                        if (existing_outcome != null and existing_outcome.? == target) {
+                            alloc.free(marker_key);
+                            continue;
+                        }
+                        try counts.apply(marker_key, existing_outcome, target);
+                        try writes.ensureUnusedCapacity(alloc, 1);
+                        try owned_keys.append(alloc, marker_key);
+                        writes.appendAssumeCapacity(.{ .key = marker_key, .value = @tagName(target) });
+                        changed = true;
                     }
-                    const existing = store.get(alloc, marker_key) catch |err| switch (err) {
-                        error.NotFound => null,
-                        else => return err,
-                    };
-                    const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value| blk: {
-                        defer alloc.free(value);
-                        break :blk std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse
-                            return error.InvalidDerivedCoverageOutcome;
-                    } else null;
-                    const target = entry.value_ptr.*;
-                    if (existing_outcome != null and existing_outcome.? == target) {
-                        alloc.free(marker_key);
-                        continue;
-                    }
-                    if (existing_outcome) |previous| {
-                        const previous_index = @backingInt(previous);
-                        if (counter_counts[previous_index] == 0) return error.InvalidDerivedCoverageCounter;
-                        counter_counts[previous_index] -= 1;
-                    }
-                    counter_counts[@backingInt(target)] +|= 1;
-                    try owned_keys.append(alloc, marker_key);
-                    try writes.append(alloc, .{ .key = marker_key, .value = @tagName(target) });
-                    changed = true;
                 }
-                if (!changed) continue;
-
-                inline for (tags, 0..) |outcome, i| {
-                    const counter_key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(
-                        alloc,
-                        index_name,
-                        generation,
-                        @tagName(outcome),
-                    );
-                    errdefer alloc.free(counter_key);
-                    const counter_value = try alloc.alloc(u8, @sizeOf(u64));
-                    errdefer alloc.free(counter_value);
-                    std.mem.writeInt(u64, counter_value[0..8], counter_counts[i], .little);
-                    try owned_keys.append(alloc, counter_key);
-                    try owned_values.append(alloc, counter_value);
-                    try writes.append(alloc, .{ .key = counter_key, .value = counter_value });
-                }
+                if (changed) try counts.write(&writer);
             }
         }
+
+        /// The primary commit owns these buffers through backend publication.
+        /// Transfer each key exactly once, even if a later allocation fails.
+        const CoverageBuffer = struct {
+            alloc: Allocator,
+            writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            deletes: *std.ArrayListUnmanaged([]const u8),
+            keys: *std.ArrayListUnmanaged([]u8),
+            values: *std.ArrayListUnmanaged([]u8),
+
+            pub fn put(self: *const @This(), key: []const u8, value: []const u8) !void {
+                try self.putOwnedKey(try self.alloc.dupe(u8, key), value);
+            }
+
+            fn putOwnedKey(self: *const @This(), key: []u8, value: []const u8) !void {
+                errdefer self.alloc.free(key);
+                try self.writes.ensureUnusedCapacity(self.alloc, 1);
+                try self.keys.ensureUnusedCapacity(self.alloc, 1);
+                try self.values.ensureUnusedCapacity(self.alloc, 1);
+                const bytes = try self.alloc.dupe(u8, value);
+                self.keys.appendAssumeCapacity(key);
+                self.values.appendAssumeCapacity(bytes);
+                self.writes.appendAssumeCapacity(.{ .key = key, .value = bytes });
+            }
+
+            pub fn delete(self: *const @This(), key: []const u8) !void {
+                try self.deletes.ensureUnusedCapacity(self.alloc, 1);
+                try self.keys.ensureUnusedCapacity(self.alloc, 1);
+                const owned = try self.alloc.dupe(u8, key);
+                self.keys.appendAssumeCapacity(owned);
+                self.deletes.appendAssumeCapacity(owned);
+            }
+        };
 
         pub fn appendPrecomputedEmbeddingCoverageOutcomes(
             db: anytype,
@@ -10090,32 +10104,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        fn derivedCoverageOutcomeCounterValueForTxn(
-            alloc: Allocator,
-            txn: *docstore_mod.DocStore.Txn,
-            index_name: []const u8,
-            generation: u64,
-            outcome: []const u8,
-        ) !u64 {
-            const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, outcome);
-            defer alloc.free(key);
-            const raw = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
-            if (raw) |value| return try internal_keys.decodeDerivedCoverageOutcomeCount(value);
-            // Only legacy tuples without maintained counters need a prefix scan.
-            const prefix = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(alloc, index_name, generation);
-            defer alloc.free(prefix);
-            var cursor = try txn.openCursor();
-            defer cursor.close();
-            var row = try cursor.seekAtOrAfter(prefix);
-            var count: u64 = 0;
-            while (row) |entry| {
-                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-                if (std.mem.eql(u8, entry.value, outcome)) count += 1;
-                row = try cursor.next();
-            }
-            return count;
-        }
-
         fn deleteDerivedCoverageScopeForDocKeys(
             alloc: Allocator,
             store: *docstore_mod.DocStore,
@@ -10133,14 +10121,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer arena.deinit();
             const scratch = arena.allocator();
             var seen: std.StringHashMapUnmanaged(void) = .empty;
-            const outcomes = std.meta.tags(DerivedCoverageOutcome);
-            var counts: [outcomes.len]u64 = undefined;
-            inline for (outcomes, 0..) |outcome, i| {
-                counts[i] = try derivedCoverageOutcomeCounterValueForTxn(scratch, &txn, index_name, generation, @tagName(outcome));
-            }
-            var removed_counts = @as([outcomes.len]u64, @splat(0));
             const readiness = @import("artifact_producer_readiness.zig");
-            const source_specific = !std.mem.eql(u8, index_name, readiness.localScopeIndex(index_name));
+            const source_specific = index_name.len != readiness.localScopeIndex(index_name).len;
+            var counts: ?readiness.OutcomeCounts = null;
             for (doc_keys) |doc_key| {
                 const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(scratch, index_name, generation, doc_key);
                 if (seen.contains(marker_key)) continue;
@@ -10154,19 +10137,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (try proof.current(scratch, &txn, revision_key)) continue;
                     txn.delete(revision_key) catch |err| if (err != error.NotFound) return err;
                 }
+                if (counts == null) {
+                    counts = try readiness.OutcomeCounts.readCounters(&txn, try readiness.OutcomeCounts.keysAlloc(scratch, index_name, generation));
+                    if (!counts.?.complete()) try counts.?.fillMissing(scratch, &txn, source_specific);
+                }
+                try counts.?.apply(marker_key, outcome, null);
                 try txn.delete(marker_key);
-                removed_counts[@backingInt(outcome)] += 1;
             }
-            var removed: u64 = 0;
-            for (outcomes, removed_counts, 0..) |outcome, count, i| {
-                if (count == 0) continue;
-                removed += count;
-                if (counts[i] < count) return error.InvalidDerivedCoverageCounter;
-                const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, index_name, generation, @tagName(outcome));
-                var bytes: [8]u8 = undefined;
-                try txn.put(key, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, counts[i] - count));
-            }
-            if (removed == 0) return;
+            if (counts == null) return;
+            try counts.?.write(&txn);
             try txn.commit();
             committed = true;
         }
@@ -10230,17 +10209,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn denseIndexIsArtifactBacked(entry: anytype) bool {
             return entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0;
-        }
-
-        pub fn derivedCoverageOutcomeCounterValueForStore(
-            alloc: Allocator,
-            store: *docstore_mod.DocStore,
-            index_name: []const u8,
-            generation: u64,
-            outcome: []const u8,
-        ) !u64 {
-            return (try loadDerivedCoverageOutcomeCounterFromStore(alloc, store, index_name, generation, outcome)) orelse
-                try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, outcome);
         }
 
         pub fn directGraphNeighborContextHintsAlloc(
