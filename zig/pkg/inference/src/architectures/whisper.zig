@@ -745,6 +745,15 @@ pub fn metalPackedPrefillEnabled(config: Config) bool {
         platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", qualifiedMetalSmall(config));
 }
 
+/// Layers a decoder frame encodes between hand-offs to the device.
+/// `ANTFLY_WHISPER_METAL_STREAM_LAYERS` overrides it; 0 keeps each frame
+/// whole until it is submitted.
+fn whisperMetalStreamLayers() usize {
+    const default_layers: usize = 2;
+    const value = platform.env.getenv("ANTFLY_WHISPER_METAL_STREAM_LAYERS") orelse return default_layers;
+    return std.fmt.parseInt(usize, value, 10) catch default_layers;
+}
+
 fn whisperMetalProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_WHISPER_METAL_PROFILE");
 }
@@ -2243,8 +2252,13 @@ fn decodeBlockCached(
     embedded_live = false;
     profile.mark(cb, .embed);
 
+    // Hand the device each group of layers as it is encoded: a frame held
+    // back until the whole step is encoded leaves the GPU idle meanwhile,
+    // and an idle Apple GPU clocks down.
+    const stream_layers: usize = if (frame.owns and !pipelined and !profile.enabled) whisperMetalStreamLayers() else 0;
     for (0..config.decoder_layers) |layer| {
         try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, attend_to_cache, &profile);
+        if (stream_layers != 0 and (layer + 1) % stream_layers == 0) cb.decoderRuntimeStreamFrame();
     }
 
     if (output == .none) {
