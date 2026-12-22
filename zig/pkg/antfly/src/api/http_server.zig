@@ -17284,16 +17284,15 @@ pub const ApiHttpServer = struct {
         while (start < participants.count()) {
             const end = @min(participants.count(), start + 256);
             const names = participants.keys()[start..end];
-            const bytes = try self.source.systemCatalog(alloc, request, .{ .resolve_many = .{ .storage_names = names, .expected_revision = revision } });
-            const resolved = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{});
-            if (resolved.logical_names.len != names.len) return error.RowPolicyCatalogChanged;
+            var scratch = std.heap.ArenaAllocator.init(@import("antfly_local_sources").sql_memory_budget.reclaimingAllocator(alloc));
+            defer scratch.deinit();
+            const resolved = try @import("sql/execution/policy_integrity_reads.zig").resolveOwners(self.source, scratch.allocator(), request, names, revision, .sign);
             revision = resolved.revision;
-            for (names, resolved.logical_names, participants.values()[start..end]) |physical, logical, *participant| {
-                const id = participant.table_id orelse return error.RowPolicyCatalogChanged;
-                const target = try system_catalog.Target.parse(logical orelse return error.RowPolicyCatalogChanged);
-                if (try self.rowPolicyWriteProofForPurpose(alloc, request, id, physical, target.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |proof| {
+            for (names, resolved.owners, participants.values()[start..end]) |physical, owner, *participant| {
+                const id = try owner.requireId(participant.table_id);
+                if (try self.rowPolicyWriteProofForPurpose(alloc, request, id, physical, owner.database, participant.schema_version, if (participant.sql_intent) .sql_write else .ordinary)) |proof| {
                     participant.proof = proof;
-                    participant.database = target.database;
+                    participant.database = try alloc.dupe(u8, owner.database);
                     participant.admitted_at = @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s));
                 }
             }

@@ -2643,6 +2643,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants",
             "SQL privileges integrity normalization preserves admitted intent and discovered native participants",
             "SQL privileges integrity proof caches remain bound to their admission authority",
+            "SQL privileges legacy policy owners require a matching forward identity",
             "mounted SQL original role defaults retain old logins admit future defaults and recover cold connections",
             "mounted SQL original database defaults",
             "SQL database defaults read authority",
@@ -3004,7 +3005,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_authorization_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{"mounted SQL original authorization preserves PostgreSQL matrices credential caps filtered mutations and cold revocation"});
     sql_authorization_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-authorization-test", "Run original SQL authorization through native HTTP and cold catalog recovery").dependOn(&sql_authorization_run.step);
-    const sql_privileges_runtime_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL privileges staged intent survives private recovery without public injection or native authority loss", "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants", "SQL privileges integrity normalization preserves admitted intent and discovered native participants", "SQL privileges integrity proof caches remain bound to their admission authority" });
+    const sql_privileges_runtime_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL privileges staged intent survives private recovery without public injection or native authority loss", "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants", "SQL privileges integrity normalization preserves admitted intent and discovered native participants", "SQL privileges integrity proof caches remain bound to their admission authority", "SQL privileges legacy policy owners require a matching forward identity" });
     sql_privileges_runtime_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-privileges-runtime-test", "Verify SQL authorization staging and private recovery contracts").dependOn(&sql_privileges_runtime_run.step);
     const sql_maintenance_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "mounted SQL original maintenance preserves all owners rows authorization and cold progress", "SQL statistics cache cannot start owner work after native read admission" });

@@ -70,6 +70,14 @@ and policy tables private, including on other listeners and older nodes.
    change invalidates the request. Changes committed after the final check can
    race network delivery. A later revocation cannot recall delivered bytes.
 
+When preparing a write or discovering an integrity read, reverse-resolve
+physical table names at a single catalog revision. Some older tables in
+`default.public` have no reverse entry. For each such table, resolve the
+literal name at that revision and check the returned physical identity.
+A write also requires the ID from its prepared catalog snapshot. Reject
+unbound generated `table:` names. These checks confer no permissions and
+leave the serving policy and tenant enrollment requirements in place.
+
 ### PostgreSQL wire protocol
 
 Adding `tenant_isolation` enables authentication when the setting is
@@ -1008,6 +1016,7 @@ plus three data processes. The SDK probe runs inside the mounted SQL tests.
 ```sh
 (cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
 (cd zig && ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test db-index-race-vopr-test)
+(cd zig && zig build antfly-api-sql-privileges-runtime-test production-cluster-authenticated-tenant-vopr-test)
 (cd zig && ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly pytest e2e/antfly/test_tenant_failover.py -k 'tenant_pgwire or tenant_gateway_sql_writes or tenant_native_sql_writes or tenant_tools')
 ```
 
