@@ -2093,6 +2093,11 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
     assert baseline
     stage(sibling, units)
     stage("document_units_v3", units)
+    # Producer registration is not atomic. This write already has a page
+    # when the new chunk producer arrives and must still be searchable.
+    api.batch_write(
+        table, inserts={"pilot": document("pilotcanary")}, sync_level="full_index"
+    )
     stage("document_chunks_v3", {**chunk, "source_artifact_name": "document_units_v3"})
     attach(pages, "document_units_v3")
     assert search() == ["original"]
@@ -2120,6 +2125,7 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
     # receipts and a clean replay cursor. Check every source before cutover.
     for index in (old, pages, new):
         assert search(index) == ["original"]
+        assert search(index, "pilotcanary") == ["pilot"]
         assert search(index, "concurrentcanary") == ["late"]
         assert set(search(index, "word", len(docs))) == set(docs) - {"original"}
     bind(new, "promote", old)
@@ -2128,6 +2134,7 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
     api.restart_server()
     assert api.get(alias)["index"] == new
     assert search() == ["original"]
+    assert search(term="pilotcanary") == ["pilot"]
     bind(old, "rollback", new)
     assert search() == ["original"]
     assert search(term="concurrentcanary") == ["late"]

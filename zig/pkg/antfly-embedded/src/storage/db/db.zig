@@ -69090,6 +69090,8 @@ fn appendGeneratedEnrichments(
         planned.deinit(self.alloc);
     }
 
+    var snapshot = if (scope_producers) try self.core.index_manager.acquireWritePlanSnapshot() else null;
+    defer if (snapshot) |*view| view.release();
     for (req.writes, 0..) |write, i| {
         if (recovery) |rows| if (rows[i].paths.items.len == 0) continue;
         const cleaned = (try extracted[i].logicalJson()) orelse continue;
@@ -69137,6 +69139,24 @@ fn appendGeneratedEnrichments(
                 const output = enrichment_types.generatedOutputName(request);
                 if (!containsName(force_generated_artifact_names, output)) continue;
                 if (recovery) |rows| if (!rows[i].requires(output)) continue;
+                // Unit chunkers execute inside the extraction request. Keep
+                // their names in the journal so a reused parent can distinguish
+                // a missing child from an unrelated registered sibling.
+                if (request.kind == .asset) {
+                    const plan = if (snapshot.?.plan().completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+                    for (force_generated_artifact_names) |name| {
+                        const child = plan.unit_children.get(name) orelse continue;
+                        if (!std.mem.eql(u8, plan.nodes[child].upstream, output)) continue;
+                        if (recovery) |rows| if (!rows[i].requires(name)) continue;
+                        try appendGeneratedEnrichmentRef(self.alloc, &planned, .{
+                            .kind = .chunk_text,
+                            .index_name = name,
+                            .artifact_name = name,
+                            .doc_key = request.doc_key,
+                            .source_field = "",
+                        });
+                    }
+                }
             } else {
                 if (!generatedRequestMatchesForcedArtifact(force_generated_artifact_names, request)) continue;
                 if (skip_terminally_covered and try generatedRequestHasTerminalCoverage(self, request)) continue;
@@ -134459,6 +134479,67 @@ test "producer readiness local receipt migration isolates page and chunk admissi
     try db.runUntilIdle();
     const generated = try db.core.store.get(alloc, sibling);
     defer alloc.free(generated);
+}
+
+test "producer readiness local receipt migration adds only the requested chunks to retained units" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+        ,
+    });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const state_key = try assetStateKeyAlloc(a, "early", "units");
+    defer a.free(state_key);
+    const before = try db.core.store.get(a, state_key);
+    defer a.free(before);
+    const Keys = struct { unit_keys: []const []const u8, chunk_keys: []const []const u8 };
+    var prior = try std.json.parseFromSlice(Keys, a, before, .{ .ignore_unknown_fields = true });
+    defer prior.deinit();
+    try std.testing.expectEqual(@as(usize, 1), prior.value.unit_keys.len);
+    try std.testing.expectEqual(@as(usize, 0), prior.value.chunk_keys.len);
+    const page = try db.core.store.get(a, prior.value.unit_keys[0]);
+    defer a.free(page);
+    for ([_][]const u8{ "first", "second", "unrelated" }) |name|
+        try db.addEnrichment(.{ .name = name, .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+    for ([_][]const u8{ "first", "second" }, [_][]const u8{ "one", "two" }, 1..) |child, index, count| {
+        const config = try std.json.Stringify.valueAlloc(a, .{ .field = "text", .sources = .{.{ .artifact = child }} }, .{});
+        defer a.free(config);
+        const id = (try db.admitManagedIndex(.{ .name = index, .kind = .full_text, .config_json = config })) orelse return error.NoCatalogRepair;
+        for (0..32) |_| {
+            if ((try db.advanceIndexRepairIntent(a, id, repair_completion_test_options)).repaired) break;
+            try db.runUntilIdle();
+        } else return error.RepairDidNotFinish;
+        var hits = try db.search(a, .{ .index_name = index, .full_text = .{ .match = .{ .field = "text", .text = "silver" } }, .return_mode = .chunk, .limit = 10 });
+        defer hits.deinit();
+        try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
+        const current = try db.core.store.get(a, state_key);
+        defer a.free(current);
+        var state = try std.json.parseFromSlice(Keys, a, current, .{ .ignore_unknown_fields = true });
+        defer state.deinit();
+        try std.testing.expectEqual(count, state.value.chunk_keys.len);
+        for (state.value.chunk_keys, 0..) |key, i| {
+            try std.testing.expect(internal_keys.matchesChunkArtifactName(key, if (i == 0) "first" else "second"));
+        }
+        const retained = try db.core.store.get(a, prior.value.unit_keys[0]);
+        defer a.free(retained);
+        try std.testing.expectEqualStrings(page, retained);
+    }
 }
 
 fn removeTestExtractionReceipts(db: *DB, docs: []const []const u8) ![]u8 {
