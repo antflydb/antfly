@@ -5353,75 +5353,163 @@ pub const DeclaredEnrichment = struct {
     context_sources_json: []const u8 = "",
 };
 
-/// Reject a candidate whose generated inputs, followed across tables
-/// through context reads of `_artifacts.X` and upstream artifact streams,
-/// reach the candidate itself (a producer feedback loop).
-/// `candidate_source_artifact` is the candidate's own derived input (empty
-/// when none): a derived enrichment closes a loop through what it reads.
-pub fn rejectCrossTableCycle(alloc: Allocator, declared: []const DeclaredEnrichment, owner_table_id: []const u8, candidate_name: []const u8, candidate_json: []const u8, candidate_source_artifact: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const Node = struct { table: []const u8, name: []const u8 };
-    var stack = std.ArrayListUnmanaged(Node).empty;
-    var seen = std.StringHashMapUnmanaged(void).empty;
-    const Push = struct {
-        fn reads(pa: Allocator, list: *std.ArrayListUnmanaged(Node), table: []const u8, stored: []const u8) !void {
-            if (stored.len == 0) return;
-            var config = parseStoredJson(pa, stored) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return,
-            };
-            defer config.deinit();
-            for (config.sources) |source| {
-                const target = if (source.table_id.len == 0) table else source.table_id;
-                for (source.artifact_names) |name| try list.append(pa, .{ .table = try pa.dupe(u8, target), .name = try pa.dupe(u8, name) });
-            }
+/// Traverse the generated-input graph once per declaration. A
+/// producer can be read by many fields and many other producers. Counting
+/// those visits as a cycle would silently drop valid inbound dependencies.
+const DeclarationGraph = struct {
+    const Key = struct { table: []const u8, name: []const u8 };
+    const KeyContext = struct {
+        pub fn hash(_: @This(), key: Key) u64 {
+            return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, key.table), key.name);
+        }
+
+        pub fn eql(_: @This(), l: Key, r: Key) bool {
+            return std.mem.eql(u8, l.table, r.table) and std.mem.eql(u8, l.name, r.name);
         }
     };
-    try Push.reads(a, &stack, owner_table_id, candidate_json);
-    if (candidate_source_artifact.len != 0) try stack.append(a, .{ .table = owner_table_id, .name = candidate_source_artifact });
-    var steps: usize = 0;
-    while (stack.pop()) |node| {
-        steps += 1;
-        if (steps > 10_000) return error.ContextSourceFeedbackCycle;
-        if (std.mem.eql(u8, node.table, owner_table_id) and std.mem.eql(u8, node.name, candidate_name)) return error.ContextSourceFeedbackCycle;
-        const id = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ node.table, node.name });
-        if ((try seen.getOrPut(a, id)).found_existing) continue;
-        for (declared) |d| {
-            if (!std.mem.eql(u8, d.table_id, node.table) or !std.mem.eql(u8, d.name, node.name)) continue;
-            if (d.source_artifact.len != 0) try stack.append(a, .{ .table = node.table, .name = d.source_artifact });
-            try Push.reads(a, &stack, node.table, d.context_sources_json);
+    const Node = struct {
+        declaration: *const DeclaredEnrichment,
+        same_name: ?usize = null,
+        queued_by: ?usize = null,
+        order: usize = 0,
+        low: usize = 0,
+        active: bool = false,
+        cyclic: bool = false,
+    };
+    const Frame = struct { id: usize, edge_start: usize };
+
+    nodes: []Node,
+    names: std.HashMapUnmanaged(Key, usize, KeyContext, 80) = .empty,
+    pending: std.ArrayListUnmanaged(usize) = .empty,
+    active: std.ArrayListUnmanaged(usize) = .empty,
+    frames: std.ArrayListUnmanaged(Frame) = .empty,
+    serial: usize = 0,
+
+    /// The candidate, when present, replaces its old declaration. Keep
+    /// separate declarations sharing a name in the rest of the catalog.
+    fn init(a: Allocator, declared: []const DeclaredEnrichment, candidate: ?*const DeclaredEnrichment) !DeclarationGraph {
+        var graph = DeclarationGraph{ .nodes = try a.alloc(Node, declared.len + @as(usize, @intFromBool(candidate != null))) };
+        for (graph.nodes, 0..) |*node, i| {
+            const d = if (i == declared.len) candidate.? else &declared[i];
+            node.* = .{ .declaration = d };
+            if (d.source_artifact.len == 0 and d.context_sources_json.len == 0) continue;
+            const slot = try graph.names.getOrPut(a, .{ .table = d.table_id, .name = d.name });
+            if (slot.found_existing and i != declared.len) node.same_name = slot.value_ptr.*;
+            slot.value_ptr.* = i;
+        }
+        return graph;
+    }
+
+    fn read(self: *DeclarationGraph, a: Allocator, from: usize, table: []const u8, name: []const u8) !void {
+        var next = self.names.get(.{ .table = table, .name = name });
+        while (next) |to| {
+            const node = &self.nodes[to];
+            if (node.queued_by == from) return;
+            node.queued_by = from;
+            if (to == from) node.cyclic = true else try self.pending.append(a, to);
+            next = node.same_name;
         }
     }
-}
 
-/// `declared` without every declaration that lies on a generated-input cycle.
-/// Admission rejects cycles, but two concurrent declarations on different
-/// tables can each pass against a catalog without the other; maintenance
-/// never wires a cyclic declaration into a source's topology, so a loop that
-/// slipped through cannot drive a rebuild storm.
-pub fn acyclicDeclarationsAlloc(alloc: Allocator, declared: []const DeclaredEnrichment) ![]DeclaredEnrichment {
-    var out = std.ArrayListUnmanaged(DeclaredEnrichment).empty;
-    errdefer out.deinit(alloc);
-    // The walk stops as soon as it reaches its root. It never needs a
-    // private copy of the catalog excluding that declaration.
+    fn enter(self: *DeclarationGraph, a: Allocator, scratch: *std.heap.ArenaAllocator, id: usize) !void {
+        const node = &self.nodes[id];
+        self.serial += 1;
+        node.order = self.serial;
+        node.low = self.serial;
+        node.active = true;
+        try self.active.append(a, id);
+        try self.frames.append(a, .{ .id = id, .edge_start = self.pending.items.len });
+        const d = node.declaration;
+        if (d.source_artifact.len != 0) try self.read(a, id, d.table_id, d.source_artifact);
+        if (d.context_sources_json.len == 0) return;
+
+        // Only node indices survive expansion. Reuse the parse storage
+        // across declarations even when the caller uses a request arena.
+        _ = scratch.reset(.retain_capacity);
+        var config = parseStoredJson(scratch.allocator(), d.context_sources_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer config.deinit();
+        for (config.sources) |source| {
+            const target = if (source.table_id.len == 0) d.table_id else source.table_id;
+            for (source.artifact_names) |name| try self.read(a, id, target, name);
+        }
+    }
+
+    /// Iterative Tarjan traversal. Only a self-edge or membership in a
+    /// nontrivial strongly connected component marks a producer cyclic.
+    /// Deep catalogs cannot exhaust the call stack.
+    fn visit(self: *DeclarationGraph, a: Allocator, scratch: *std.heap.ArenaAllocator, root: usize) !void {
+        if (self.nodes[root].order != 0) return;
+        try self.enter(a, scratch, root);
+        while (self.frames.last()) |frame| {
+            const node = &self.nodes[frame.id];
+            if (self.pending.items.len > frame.edge_start) {
+                const child = self.pending.pop().?;
+                const other = &self.nodes[child];
+                if (other.order == 0) {
+                    try self.enter(a, scratch, child);
+                } else if (other.active) {
+                    node.low = @min(node.low, other.order);
+                }
+                continue;
+            }
+            _ = self.frames.pop();
+            if (self.frames.last()) |parent| {
+                const p = &self.nodes[parent.id];
+                p.low = @min(p.low, node.low);
+            }
+            if (node.low == node.order) {
+                const cyclic = self.active.getLast() != frame.id;
+                while (self.active.pop()) |id| {
+                    self.nodes[id].active = false;
+                    if (cyclic) self.nodes[id].cyclic = true;
+                    if (id == frame.id) break;
+                }
+            }
+        }
+    }
+};
+
+/// Check only the candidate and its reachable generated inputs.
+pub fn rejectCrossTableCycle(alloc: Allocator, declared: []const DeclaredEnrichment, owner_table_id: []const u8, candidate_name: []const u8, candidate_json: []const u8, candidate_source_artifact: []const u8) !void {
+    if (candidate_json.len == 0 and candidate_source_artifact.len == 0) return;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    for (declared) |d| {
-        if (d.context_sources_json.len != 0 or d.source_artifact.len != 0) {
-            _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
-            rejectCrossTableCycle(scratch.allocator(), declared, d.table_id, d.name, d.context_sources_json, d.source_artifact) catch |err| switch (err) {
-                error.ContextSourceFeedbackCycle => {
-                    std.log.warn("context declaration on a generated-input cycle ignored table={s} enrichment={s}", .{ d.table_id, d.name });
-                    continue;
-                },
-                else => return err,
-            };
-        }
-        try out.append(alloc, d);
+    const candidate = DeclaredEnrichment{ .table_id = owner_table_id, .name = candidate_name, .context_sources_json = candidate_json, .source_artifact = candidate_source_artifact };
+    var graph = try DeclarationGraph.init(arena.allocator(), declared, &candidate);
+    try graph.visit(arena.allocator(), &scratch, declared.len);
+    if (graph.nodes[declared.len].cyclic) return error.ContextSourceFeedbackCycle;
+}
+
+/// Two simultaneous admissions can each pass against a catalog missing
+/// the other. Filter cycle members in one pass over the resulting snapshot.
+pub fn acyclicDeclarationsAlloc(alloc: Allocator, declared: []const DeclaredEnrichment) ![]DeclaredEnrichment {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = arena.allocator();
+    var graph = try DeclarationGraph.init(a, declared, null);
+    var count: usize = 0;
+    for (declared, 0..) |d, i| {
+        if (d.context_sources_json.len != 0 or d.source_artifact.len != 0) try graph.visit(a, &scratch, i);
+        if (!graph.nodes[i].cyclic) count += 1;
     }
-    return out.toOwnedSlice(alloc);
+    const out = try alloc.alloc(DeclaredEnrichment, count);
+    var pos: usize = 0;
+    for (declared, graph.nodes) |d, node| {
+        if (node.cyclic) {
+            std.log.warn("context declaration on a generated-input cycle ignored table={s} enrichment={s}", .{ d.table_id, d.name });
+            continue;
+        }
+        out[pos] = d;
+        pos += 1;
+    }
+    return out;
 }
 
 /// Whether a stored declaration (of an enrichment on `consumer_identity`)
@@ -5455,13 +5543,13 @@ test "impact follows declarations that read another table's artifact" {
     try testing.expect(!declarationReadsArtifact(alloc, stored, "srv:9", "srv:3", "brief"));
 }
 
-/// Index one catalog snapshot for a sweep over many tables. Keys live
-/// in the caller's arena, and declaration strings borrow from that snapshot.
-/// Each config is parsed once, with its tree released before the next.
+/// Index one catalog snapshot for a sweep over many tables. A persistent
+/// cache owns only inbound declarations. A single sweep can borrow the
+/// snapshot. Each config is released before parsing the next.
 pub const InboundIndex = struct {
     by_table: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(DeclaredEnrichment)) = .empty,
 
-    pub fn build(arena: Allocator, scratch: Allocator, declared: []const DeclaredEnrichment) !InboundIndex {
+    pub fn build(arena: Allocator, scratch: Allocator, declared: []const DeclaredEnrichment, comptime storage: enum { borrow, copy }) !InboundIndex {
         var index = InboundIndex{};
         for (declared) |d| {
             if (d.context_sources_json.len == 0) continue;
@@ -5470,6 +5558,7 @@ pub const InboundIndex = struct {
                 else => continue,
             };
             defer config.deinit();
+            var retained: ?DeclaredEnrichment = null;
             for (config.sources, 0..) |source, i| {
                 const target = source.table_id;
                 if (target.len == 0 or std.mem.eql(u8, target, d.table_id)) continue;
@@ -5483,7 +5572,17 @@ pub const InboundIndex = struct {
                         slot.key_ptr.* = try arena.dupe(u8, target);
                         slot.value_ptr.* = .empty;
                     }
-                    try slot.value_ptr.append(arena, d);
+                    // A multi-table producer shares a single owned copy.
+                    if (retained == null) retained = switch (storage) {
+                        .borrow => d,
+                        .copy => .{
+                            .table_id = try arena.dupe(u8, d.table_id),
+                            .name = try arena.dupe(u8, d.name),
+                            .source_artifact = try arena.dupe(u8, d.source_artifact),
+                            .context_sources_json = try arena.dupe(u8, d.context_sources_json),
+                        },
+                    };
+                    try slot.value_ptr.append(arena, retained.?);
                 }
             }
         }
@@ -5534,12 +5633,16 @@ test "context topology cannot drop an inbound dependency on allocation failure" 
             try testing.expectEqual(@as(usize, 1), inbound.len);
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            const index = try InboundIndex.build(arena.allocator(), a, declarations);
+            const index = try InboundIndex.build(arena.allocator(), a, declarations, .copy);
             const matches = index.get("srv:1");
             try testing.expectEqual(@as(usize, 1), matches.len);
             try testing.expectEqualStrings(inbound[0].name, matches[0].name);
+            try testing.expect(matches[0].context_sources_json.ptr != declarations[0].context_sources_json.ptr);
             try testing.expectEqual(@as(usize, 0), index.get("srv:2").len);
-            try rejectCrossTableCycle(a, declarations, "srv:2", "other", declarations[0].context_sources_json, "");
+            try rejectCrossTableCycle(a, declarations, "srv:2", "other", "", declarations[0].name);
+            const live = try acyclicDeclarationsAlloc(a, declarations);
+            defer a.free(live);
+            try testing.expectEqual(declarations.len, live.len);
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Case.run, .{@as([]const DeclaredEnrichment, &declared)});
@@ -5564,6 +5667,68 @@ test "context topology bounds scratch for many independent declarations" {
     defer scratch.deinit();
     const live = try acyclicDeclarationsAlloc(scratch.allocator(), declarations);
     try testing.expectEqual(declarations.len, live.len);
+}
+
+test "shared generated inputs do not turn a wide acyclic catalog into a cycle" {
+    const alloc = testing.allocator;
+    var data = std.heap.ArenaAllocator.init(alloc);
+    defer data.deinit();
+    const a = data.allocator();
+    const Reads = struct {
+        fn of(arena: Allocator, target: []const u8, count: usize, prefix: []const u8, fields: usize) ![]const u8 {
+            var raw = std.ArrayListUnmanaged(u8).empty;
+            try raw.appendSlice(arena, "{\"sources\":{");
+            for (0..count) |i| {
+                if (i != 0) try raw.append(arena, ',');
+                try raw.print(arena, "\"src{d}\":{{\"document\":{{\"table_id\":\"{s}\",\"key_from\":\"/doc{d}\"}},\"fields\":[", .{ i, target, i });
+                for (0..fields) |j| {
+                    if (j != 0) try raw.append(arena, ',');
+                    try raw.print(arena, "\"_artifacts.{s}{d}\"", .{ prefix, j });
+                }
+                try raw.appendSlice(arena, "]}");
+            }
+            try raw.appendSlice(arena, "}}");
+            return raw.items;
+        }
+    };
+    // A reads sixteen producers on B. Each reads the same forty artifacts
+    // from sixteen documents on C. No producer reads anything back from A.
+    const middle = try Reads.of(a, "srv:3", 16, "leaf", 40);
+    var declared: [17]DeclaredEnrichment = undefined;
+    for (declared[0..16], 0..) |*d, i| d.* = .{
+        .table_id = "srv:2",
+        .name = try std.fmt.allocPrint(a, "m{d}", .{i}),
+        .context_sources_json = middle,
+    };
+    const root = try Reads.of(a, "srv:2", 1, "m", 16);
+    declared[16] = .{ .table_id = "srv:1", .name = "root", .context_sources_json = root };
+    const live = try acyclicDeclarationsAlloc(alloc, &declared);
+    defer alloc.free(live);
+    try testing.expectEqual(declared.len, live.len);
+    try rejectCrossTableCycle(alloc, declared[0..16], "srv:1", "root", root, "");
+}
+
+test "context topology keeps chains feeding a cycle and filters only its members" {
+    const alloc = testing.allocator;
+    var data = std.heap.ArenaAllocator.init(alloc);
+    defer data.deinit();
+    const a = data.allocator();
+    const n = 10_002;
+    const declared = try a.alloc(DeclaredEnrichment, n);
+    for (declared, 0..) |*d, i| d.* = .{
+        .table_id = "t",
+        .name = try std.fmt.allocPrint(a, "d{d}", .{i}),
+        .source_artifact = try std.fmt.allocPrint(a, "d{d}", .{i + 1}),
+    };
+    try rejectCrossTableCycle(alloc, declared, "t", "d0", "", "d1");
+    declared[n - 1].source_artifact = declared[n - 2].name;
+    const live = try acyclicDeclarationsAlloc(alloc, declared);
+    defer alloc.free(live);
+    try testing.expectEqual(n - 2, live.len);
+    try testing.expectEqualStrings(declared[n - 3].name, live[live.len - 1].name);
+    try rejectCrossTableCycle(alloc, declared, "t", "d0", "", "d1");
+    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycle(alloc, declared, "t", declared[n - 1].name, "", "d0"));
+    try testing.expectError(error.ContextSourceFeedbackCycle, rejectCrossTableCycle(alloc, declared, "t", "d0", "", "d0"));
 }
 
 test "cross-table generated-input cycles are rejected" {

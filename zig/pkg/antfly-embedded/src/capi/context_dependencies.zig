@@ -318,7 +318,7 @@ pub fn sync(handle: *h.Handle) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const open = try openTables(a, root);
-    const inbound_index = try ctx.InboundIndex.build(a, alloc, try declarations(a, open, false));
+    const inbound_index = try ctx.InboundIndex.build(a, alloc, try declarations(a, open, false), .borrow);
     // Tables that failed to open this time: their declarations are unknown,
     // not removed, so each source keeps what it last persisted for them.
     var unavailable = std.StringHashMapUnmanaged(void).empty;

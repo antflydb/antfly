@@ -245,13 +245,7 @@ pub fn admitResolvingAlloc(
     try rejectEmbeddingSearches(a, config.sources);
     const owner_identity = try identityAlloc(a, owner.table_id);
     const declared = try declarationsAlloc(a, tables, collect);
-    // The candidate replaces any previous declaration of the same name.
-    var others = std.ArrayListUnmanaged(ctx.DeclaredEnrichment).empty;
-    for (declared) |d| {
-        if (std.mem.eql(u8, d.table_id, owner_identity) and std.mem.eql(u8, d.name, enrichment_name)) continue;
-        try others.append(a, d);
-    }
-    try ctx.rejectCrossTableCycle(a, others.items, owner_identity, enrichment_name, stored, source_artifact);
+    try ctx.rejectCrossTableCycle(a, declared, owner_identity, enrichment_name, stored, source_artifact);
     return alloc.dupe(u8, stored);
 }
 
@@ -266,15 +260,9 @@ pub fn rejectDerivedCycle(alloc: Allocator, tables: []const TableInfo, collect: 
     const owner = findByName(tables, owner_table) orelse return error.ContextSourceTableUnavailable;
     const owner_identity = try identityAlloc(a, owner.table_id);
     const declared = try declarationsAlloc(a, tables, collect);
-    var others = std.ArrayListUnmanaged(ctx.DeclaredEnrichment).empty;
-    var any_context = false;
-    for (declared) |d| {
-        if (d.context_sources_json.len != 0) any_context = true;
-        if (std.mem.eql(u8, d.table_id, owner_identity) and std.mem.eql(u8, d.name, enrichment_name)) continue;
-        try others.append(a, d);
-    }
-    if (!any_context) return;
-    try ctx.rejectCrossTableCycle(a, others.items, owner_identity, enrichment_name, "", source_artifact);
+    for (declared) |d| if (d.context_sources_json.len != 0) {
+        return ctx.rejectCrossTableCycle(a, declared, owner_identity, enrichment_name, "", source_artifact);
+    };
 }
 
 /// Distributed snapshot sources run their search request on the data
@@ -366,24 +354,19 @@ pub const Host = struct {
             if (self.valid and std.mem.eql(u8, &digest, &self.digest)) return;
             var arena = std.heap.ArenaAllocator.init(alloc);
             errdefer arena.deinit();
-            const owned = arena.allocator();
-            // Parsed declarations may alias the caller's catalog buffers:
-            // copy every string into the cache's own arena.
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
-            const parsed = try ctx.acyclicDeclarationsAlloc(scratch.allocator(), try declarationsAlloc(scratch.allocator(), tables, collect));
-            const declared = try owned.alloc(ctx.DeclaredEnrichment, parsed.len);
-            for (parsed, declared) |d, *o| o.* = .{
-                .table_id = try owned.dupe(u8, d.table_id),
-                .name = try owned.dupe(u8, d.name),
-                .source_artifact = try owned.dupe(u8, d.source_artifact),
-                .context_sources_json = try owned.dupe(u8, d.context_sources_json),
-            };
-            var any = false;
-            for (declared) |d| if (d.context_sources_json.len != 0) {
-                any = true;
-            };
-            const inbound = try ctx.InboundIndex.build(owned, alloc, declared);
+            const a = scratch.allocator();
+            const declared = try declarationsAlloc(a, tables, collect);
+            // A catalog with no context sources needs neither a graph walk
+            // nor storage in the long-lived cache.
+            const live: []const ctx.DeclaredEnrichment = for (declared) |d| {
+                if (d.context_sources_json.len != 0) break try ctx.acyclicDeclarationsAlloc(a, declared);
+            } else &.{};
+            const any = for (live) |d| {
+                if (d.context_sources_json.len != 0) break true;
+            } else false;
+            const inbound = try ctx.InboundIndex.build(arena.allocator(), alloc, live, .copy);
             if (self.arena) |*old| old.deinit();
             self.arena = arena;
             self.inbound = inbound;
@@ -839,6 +822,23 @@ var test_collect_calls: usize = 0;
 fn countingTestCollect(a: Allocator, indexes_json: []const u8) anyerror![]const db_types.EnrichmentConfig {
     test_collect_calls += 1;
     return testCollect(a, indexes_json);
+}
+
+test "context host does not retain declarations without cross-table readers" {
+    const alloc = std.testing.allocator;
+    var cache = Host.DeclarationCache{};
+    defer if (cache.arena) |*arena| arena.deinit();
+    const own =
+        \\{"sources":{"org":{"document":{"key_from":"/org"},"fields":["name"]}}}
+    ;
+    const indexes = try std.fmt.allocPrint(alloc, "{{\"enrichments\":[{{\"name\":\"brief\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(own, .{})});
+    defer alloc.free(indexes);
+    var tables: [256]TableInfo = undefined;
+    for (&tables, 0..) |*table, i| table.* = .{ .table_id = i + 1, .name = "docs", .indexes_json = indexes };
+    try cache.refreshLocked(alloc, &tables, .{ .collect_fn = testCollect });
+    try std.testing.expect(cache.any_context_sources);
+    try std.testing.expectEqual(@as(usize, 0), cache.inbound.by_table.count());
+    try std.testing.expectEqual(@as(usize, 0), cache.arena.?.queryCapacity());
 }
 
 test "context host caches catalog declarations until the catalog changes" {
