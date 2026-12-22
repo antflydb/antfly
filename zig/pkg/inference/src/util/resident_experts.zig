@@ -62,13 +62,32 @@ pub fn featureFor(resident: bool, comptime property: []const u8) bool {
 }
 
 pub fn scheduleOff(comptime property: []const u8) bool {
+    const slot = scheduleOffSlot(property);
+    if (slot.*) |value| return value;
+    const value = listNames(platform.env.getenv("ANTFLY_A4B_SCHEDULE_OFF") orelse "", property);
+    slot.* = value;
+    return value;
+}
+
+/// One cached answer per property. The container must name the property: a
+/// type that captures nothing is the same type in every instantiation, and
+/// its variable would hand the first property's answer to all the others.
+fn scheduleOffSlot(comptime property: []const u8) *?bool {
     const Cache = struct {
+        const name = property;
         var value: ?bool = null;
     };
-    if (Cache.value) |value| return value;
-    const value = listNames(platform.env.getenv("ANTFLY_A4B_SCHEDULE_OFF") orelse "", property);
-    Cache.value = value;
-    return value;
+    return &Cache.value;
+}
+
+test "each schedule property caches its own answer" {
+    const first = scheduleOffSlot("test_property_one");
+    const second = scheduleOffSlot("test_property_two");
+    try std.testing.expect(first != second);
+    try std.testing.expect(first == scheduleOffSlot("test_property_one"));
+    first.* = true;
+    try std.testing.expect(second.* == null);
+    first.* = null;
 }
 
 fn listNames(list: []const u8, property: []const u8) bool {
