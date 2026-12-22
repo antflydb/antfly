@@ -75,8 +75,11 @@ The worker may create missing outputs and check existing fingerprints as
 usual. Attaching an index can therefore process **all** missing sources for
 that index. Finish a bounded pilot before attaching either consumer.
 
-When the same document appears in both builds, the worker combines the
-selected paths. An explicit reprocess also includes the requested producer's
+The worker batches disjoint documents. If another build selects a document
+already in the batch, the worker ends the batch before the new selection.
+Each parked retry can then recover its exact scope from one journal entry.
+A new consumer that depends on a delayed producer shares its retry deadline.
+An explicit reprocess also includes the requested producer's
 downstream consumers. An ordinary source mutation still runs the full plan.
 Opening the table after a catalog change does not start a second scan.
 For a new text consumer, a current replay cursor and producer receipts do
@@ -90,9 +93,9 @@ alias keeps routing searches to the previously qualified generation.
 A local text or graph consumer may have a published projection but lack the
 current per-source completion records. Startup checks bounded pages of primary
 keys. It skips live rows with current receipts for the index generation, recipe
-and primary revision. Each remaining journal entry names the missing producers
-and their prerequisites. Entries for the same document combine their producer
-sets. An ordinary write still runs the normal plan. Previously queued journal
+and primary revision. Each remaining journal entry combines the missing producers
+and their prerequisites for a document. An ordinary write still runs the
+normal plan. Previously queued journal
 entries without this information retain their original behavior.
 
 When a document extraction already exists, receipt recovery checks the source
