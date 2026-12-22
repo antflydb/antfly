@@ -111,6 +111,28 @@ and the actual leader path. Keep the gate open until both pass.
   remaining budget at entry to local apply, elapsed time and a
   nonblocking queue sample. Compare on a quiet host before activation.
 
+### Managed isolation and testing ladder
+
+Run `scripts/ci/zig-statement-ladder.sh release` with a dedicated
+Python environment in `ANTFLY_TEST_PYTHON`. Use the same stripped,
+single-job binary throughout. Do not edit a running shell script.
+Run 1338 at `04b586371d` passed 207 component and 30 local integration
+cases before a script edit interrupted the release handoff. It did
+not exercise the final 120k workload.
+
+Run 1343 at `094ac7e37d` passed 317 component tests but failed the
+projection hold prerequisite. The request succeeded before the fixture
+observed a parked projection. Select the fault by the decoded participant
+commit effect that invalidates the projection, independent of envelope
+serialization. Preserve the ten-second hold and assert sibling progress
+before release. The hook is limited to traced builds and explicit opt-in.
+
+Run 1344 passed all 317 component checks and both ten-second isolation
+tests. The 960-row small stage passed in 21.52s (259 reads), 12k medium
+in 41.54s (163 reads), and indexed restart in 15.87s (220 reads).
+These are per-fixture pytest times including setup, excluding compilation.
+The medium read and batch p99 were 1,257 and 839 ms.
+
 ### Abort delivery and merge qualification
 
 - [x] Main component regression. At merge `8d432fbae1` (upstream

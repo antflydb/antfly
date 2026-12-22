@@ -2932,10 +2932,10 @@ pub const RaftApplyStore = struct {
             };
             // Exercise the actual unlocked I/O boundary, with the group
             // and all cache reservations held, in traced local tests.
-            if (trace_projection and
+            // Use the validated participant decision that invalidates the
+            // projection proof. The wire envelope may be encoded or batched.
+            if (trace_projection and metadata.invalidate_projection and
                 @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_PROJECTION") and
-                std.mem.indexOf(u8, entries_bytes, "\\\"decision\\\":{") != null and
-                std.mem.indexOf(u8, entries_bytes, "\\\"commit\\\":[") != null and
                 !parked_projection.swap(true, .acq_rel))
             {
                 std.log.warn("ordered projection parked group={d} index={d}", .{ group_id, commit_index });
