@@ -8270,9 +8270,18 @@ batch closes its cursor before handing back its permit. The lookup copies
 only requested values before advancing. Missing mappings still trigger
 the ordinary primary lookup.
 Invalid selected values still fail validation. Partial, duplicate and
-more scattered batches keep the existing point lookups. Set
-`ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` to use point lookups
-for all batches. Restart the process after changing these settings.
+more scattered batches keep the existing point lookups.
+
+Repeated selections can reuse up to five full batches per page in
+the existing 32 MiB projection cache. A hit requires the same pinned
+LSM run version, mutable snapshot, ordered immutable memtables,
+namespace, index and every selected ordinal. A hit checks cancellation
+without taking a storage permit. A busy slot or a backend without a
+stable snapshot key falls back to the pinned read. New pages require
+space within the resource manager's soft limits.
+
+Set `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0` to disable both
+range reads and decoded mapping reuse. Restart after changing the setting.
 
 Run the focused comparison from `zig/`.
 

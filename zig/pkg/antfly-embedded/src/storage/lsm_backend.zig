@@ -1849,6 +1849,7 @@ pub const Backend = struct {
     mutable_wal_range: WalSegmentRange = .{},
     empty_mutable_snapshot: State = .{},
     mutable_read_snapshot: ?*State = null,
+    last_memtable_snapshot_id: u64 = 0,
     mutable_snapshot_reader_refs: std.ArrayListUnmanaged(MutableSnapshotReaderRef) = .empty,
     mutable_snapshot_reader_ref_by_state: std.AutoHashMapUnmanaged(*const State, usize) = .empty,
     immutable_memtables: std.ArrayListUnmanaged(*State) = .empty,
@@ -3900,6 +3901,11 @@ pub const Backend = struct {
         return snapshot;
     }
 
+    fn stampMemtable(self: *Backend, state: *State) void {
+        self.last_memtable_snapshot_id +|= 1;
+        state.snapshot_id = self.last_memtable_snapshot_id;
+    }
+
     pub fn snapshotMutableStateWithReason(self: *Backend, reason: MutableSnapshotReason) !*const State {
         if (self.mutable_read_snapshot) |snapshot| {
             self.retainMutableSnapshotReader(snapshot);
@@ -3920,6 +3926,7 @@ pub const Backend = struct {
             .readers = 1,
         });
         self.mutable_snapshot_reader_ref_by_state.putAssumeCapacity(snapshot, ref_index);
+        self.stampMemtable(snapshot);
         self.mutable_read_snapshot = snapshot;
         self.syncTrackedInMemoryStateUsageCurrentLocked();
         return snapshot;
@@ -5132,6 +5139,7 @@ pub const Backend = struct {
     }
 
     fn appendImmutableAssumeCapacity(self: *Backend, queued: *State, logical_bytes: u64) void {
+        self.stampMemtable(queued);
         self.immutable_memtables.appendAssumeCapacity(queued);
         self.immutable_wal_ranges.appendAssumeCapacity(self.mutable_wal_range);
         self.mutable_wal_range = .{};
@@ -14477,6 +14485,67 @@ fn implementationTests() type {
             try std.testing.expect(backend.runs.count() > 0);
             try std.testing.expectEqualStrings(value[0..], try read.get(.{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings("doc:a", (try cursor.seekAtOrAfter("doc:a")).?.key);
+        }
+
+        test "lsm backend read cache keys bind the run version, namespace and every pinned memtable" {
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/lsm-read-keys", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_memtables = 8,
+            });
+            defer backend.close();
+            var docs = try backend.runtimeStore(a, .{ .name = "docs" });
+            defer docs.deinit();
+            var other = try backend.runtimeStore(a, .{ .name = "also" });
+            defer other.deinit();
+            var buf: [128]u8 = undefined;
+            var tmp: [128]u8 = undefined;
+            {
+                var write = try docs.beginWrite();
+                try write.put("key", "base");
+                try write.commit();
+            }
+            try backend.sync(true);
+            var pinned = try docs.beginRead();
+            defer pinned.abort();
+            const key = pinned.snapshotCacheKey(&buf) orelse return error.MissingSnapshotKey;
+            try std.testing.expect(pinned.snapshotCacheKey(tmp[0 .. key.len - 1]) == null);
+            {
+                var read = try other.beginRead();
+                defer read.abort();
+                try std.testing.expect(!std.mem.eql(u8, key, read.snapshotCacheKey(&tmp).?));
+                var transient = try docs.beginReadWithBlockCacheAdmission(.transient);
+                defer transient.abort();
+                try std.testing.expect(transient.snapshotCacheKey(&tmp) == null);
+            }
+            var keys: [2][128]u8 = undefined;
+            var previous = key;
+            for (&keys, 0..) |*dst, i| {
+                var write = try docs.beginWrite();
+                if (i == 0) try write.put("key", "new") else try write.delete("key");
+                try write.commit();
+                try std.testing.expectEqual(i + 1, backend.activeImmutableMemtableCount());
+                var read = try docs.beginRead();
+                defer read.abort();
+                const next = read.snapshotCacheKey(dst).?;
+                try std.testing.expect(!std.mem.eql(u8, previous, next));
+                previous = next;
+                var fork = try read.forkRead();
+                defer fork.abort();
+                try std.testing.expectEqualSlices(u8, next, fork.snapshotCacheKey(&tmp).?);
+                if (i == 0) try std.testing.expectEqualStrings("new", try fork.get("key")) else try std.testing.expectError(error.NotFound, fork.get("key"));
+            }
+            try backend.sync(true);
+            var latest = try docs.beginRead();
+            defer latest.abort();
+            try std.testing.expect(!std.mem.eql(u8, key, latest.snapshotCacheKey(&tmp).?));
+            try std.testing.expectError(error.NotFound, latest.get("key"));
+            try std.testing.expectEqualSlices(u8, key, pinned.snapshotCacheKey(&tmp).?);
+            try std.testing.expectEqualStrings("base", try pinned.get("key"));
         }
 
         test "lsm backend bulk ingest byte threshold uses byte multiplier" {
