@@ -2232,6 +2232,17 @@ pub const Executor = struct {
             const logits = try gpt_arch.forwardBatchLastLogits(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, lengths[0..claimed.len], max_query_seq_len, &owned_ctx.context);
             return .{ .logits = logits, .max_query_seq_len = max_query_seq_len, .last_rows_only = true };
         }
+        // A lone Metal prefill samples only its final row. Projecting every
+        // row made a 3,600-token Qwen3 prompt compute and download a 953 MB
+        // logit matrix for one row of it (about a quarter of the prefill).
+        // `ANTFLY_METAL_PREFILL_LAST_ROW_HEAD=0` restores the full projection.
+        if (self.context.cb.kind() == .metal and self.graph_cache == null and self.context.compiled_partition_backend == null and
+            claimed.len == 1 and claimed[0].phase == .prefill and max_query_seq_len > 1 and
+            platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_LAST_ROW_HEAD", true))
+        {
+            const logits = try gpt_arch.forwardLastLogitsFromTokens(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, 1, max_query_seq_len, &owned_ctx.context, "gpt.metal_prefill_last_logits");
+            return .{ .logits = logits, .max_query_seq_len = max_query_seq_len, .last_rows_only = true };
+        }
         const logits = try self.forwardAllLogits(input_ids, claimed.len, max_query_seq_len, &owned_ctx.context);
         // Past this point the forward has committed: the prefill state is
         // valid and rollback would corrupt it. Returning normally cancels the
