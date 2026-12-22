@@ -449,6 +449,14 @@ pub const TableHost = struct {
         return cut;
     }
 
+    pub fn proveInstalledOwner(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+        if (read.participant != null) return error.InvalidTimelineOwner;
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const prove = entry.work.installed_owner orelse return error.ReadUnavailable;
+        return prove(entry.work.ptr, self.alloc, &read, plan, accepted, signer);
+    }
+
     pub fn recoverBaseline(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
         if (read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
@@ -458,6 +466,7 @@ pub const TableHost = struct {
     }
 
     const Work = struct {
+        installed_owner: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.OwnerProof = null,
         recover_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.Ack = null,
         install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
@@ -930,7 +939,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .observe_baseline = observeMountedBaseline, .ensure_baseline_protocol = ensureMountedBaselineProtocol, .install_baseline = installMountedBaseline, .recover_baseline = recoverMountedBaseline, .installed_owner = proveMountedOwner, .observe_statement = observeMountedStatement, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -1137,9 +1146,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return after;
         }
 
+        fn recoverMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
+            return readInstalled(false, ptr, alloc, read, plan, accepted, signer);
+        }
+
+        fn proveMountedOwner(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+            return readInstalled(true, ptr, alloc, read, plan, accepted, signer);
+        }
+
         // A lost response must never cause a new proposal. Observe a
         // quorum before and after checking the raw route and native owner.
-        fn recoverMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
+        fn readInstalled(comptime rebinding: bool, ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !(if (rebinding) Activation.OwnerProof else Activation.Ack) {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
@@ -1155,14 +1172,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const target = @import("statement_entry.zig").Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
             if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
             const verifier = read.owner.statementVerifier(group, read.table, read.descriptor, read.deadline_ns);
-            const ack = try Activation.Ack.recoverOrdered(alloc, plan, accepted, &record.value, member, verifier, signer, .{
+            const prefix = Activation.QuePaxaPrefix{
                 .config = config,
                 .index = before.proof.applied_index,
                 .hash = proof.prefix,
-            });
+            };
+            const attestation = if (rebinding)
+                try Activation.Ack.installedOwner(alloc, plan, accepted, &record.value, member, before.observed.progress.binding.root, verifier, signer, prefix)
+            else
+                try Activation.Ack.recoverOrdered(alloc, plan, accepted, &record.value, member, verifier, signer, prefix);
             const after = try observeMountedStatement(ptr, read);
             if (!std.meta.eql(before.proof, after.proof)) return error.PrefixChanged;
-            return ack;
+            return attestation;
         }
 
         fn installMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: TableHost.BaselineCut, plan: Activation.Intent, accepted: [32]u8) !TableHost.StatementCut {

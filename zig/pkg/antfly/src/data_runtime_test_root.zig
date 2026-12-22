@@ -3649,6 +3649,18 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
             try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);
             try std.testing.expectEqual(recovered.primary_root, installed.observed.progress.binding.root);
+            // Simulate recovery from the previous owner selection after
+            // installation. The surviving replica can prove the logical
+            // cut but cannot acknowledge on behalf of the old placement.
+            try std.testing.expectError(error.InvalidTimelineOwner, successor.recoverBaseline(request, plan, digest, signer));
+            try std.testing.expectError(error.InvalidTableTransitionFence, successor.proveInstalledOwner(request, plan, accepted, signer));
+            const installed_owner = try successor.proveInstalledOwner(request, plan, digest, signer);
+            try std.testing.expectEqual(installed.proof.applied_index, installed_owner.quepaxa.?.index);
+            try std.testing.expectEqualDeep(installed.proof.quepaxa.?.prefix, installed_owner.quepaxa.?.hash);
+            const after_install = try installed_owner.successor(a, plan, group, signer.public_key);
+            defer a.free(after_install.ranges);
+            try std.testing.expectEqualDeep(accepted, try after_install.digest(a));
+            try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
             const ack = try successor.recoverBaseline(request, rebound, accepted, signer);
             try ack.verifyPrefix(accepted, replacement_route, signer.public_key, .{
                 .config = recovered.config,

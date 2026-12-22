@@ -1297,6 +1297,30 @@ pub const Ack = struct {
             _ = try prefixMessage(accepted, route, cut);
         } else if (route.quepaxa != null) return error.InvalidTimelineOwner;
         if (!std.meta.eql(route.placement, placement) or signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        const installed = try verifyInstalled(intent, record, route, db);
+        return signOrdered(a, intent, ordinal, installed, signer, prefix);
+    }
+
+    /// A voter can already hold the installed cut when a sibling loses
+    /// its owner. This certifies eligibility for rebind only. A new Ack
+    /// still requires the accepted preparation naming the selected voter.
+    pub fn installedOwner(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, record: anytype, placement: Placement, primary_root: u128, db: anytype, signer: root_signing.State, prefix: QuePaxaPrefix) !OwnerProof {
+        try record.verifyPreparation(a, intent, accepted);
+        const group = record.fence.route.group_id;
+        var mounted = for (intent.ranges) |r| {
+            if (r.group == group) break r;
+        } else return error.InvalidTimelineOwner;
+        mounted.placement = placement;
+        mounted.primary_root = primary_root;
+        mounted.quepaxa = prefix.config;
+        _ = try intent.validateMountedRange(mounted);
+        if (record.installed.term != prefix.config.epoch or record.installed.index != prefix.index)
+            return error.InvalidTimelinePosition;
+        _ = try verifyInstalled(intent, record, mounted, db);
+        return OwnerProof.signPrefix(accepted, intent.table, group, placement, primary_root, prefix, signer, true);
+    }
+
+    fn verifyInstalled(intent: Intent, record: anytype, route: Range, db: anytype) !visibility.InstalledBaseline {
         const installed = try db.verifyOrderedTimelineBaseline(.{
             .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) },
             .term = record.installed.term,
@@ -1304,7 +1328,7 @@ pub const Ack = struct {
             .predecessor = 0,
         }, Time.tick(intent.baseline), route.bounds);
         if (!std.meta.eql(installed.progress.position, record.installed)) return error.InvalidTimelinePosition;
-        return signOrdered(a, intent, ordinal, installed, signer, prefix);
+        return installed;
     }
 
     /// Only the ordered baseline installer supplies this result. A
