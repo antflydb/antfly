@@ -914,6 +914,22 @@ second is guided. Six test forwards over two keys run in 13 segments.
 resident envelope on machines with at least 32 GiB (16 GiB budget, every
 expert mapped, the streamed envelope's 512 MB KV reservation; requests admit
 their own KV on top, so a larger reservation refused ~3k-token prompts).
+That default also needs the room now: the resident lane keeps every expert
+page resident, so the 16 GiB is real memory, and live admission adds its
+node headroom to it (9 GiB on a 36 GiB Mac, so 70% of memory free; at 69%
+the capacity is 17,008 MB against 17,180 asked and the load was refused
+where the 2 GiB streamed envelope loads). The first request that names
+neither a budget nor a placement samples the host once
+(`metalA4bResidentDefault`, with `liveHostAdmissionCapacity`, the same
+arithmetic as the live check, so file cache counts exactly as it does for
+admission) and the process keeps the answer: resident when admission would
+take the envelope, otherwise the streamed envelope with a warning that
+names the shortfall. The load plan, the loader and each request resolve
+the envelope separately, which is why the answer is kept rather than
+sampled again. A request that asks for resident placement or a budget is
+not a default and is still refused when it does not fit; the reserve is
+unchanged. `ANTFLY_A4B_METAL_RESIDENT_LIVE_FALLBACK=0` keeps the resident
+default whatever the host reports.
 The model's own runtime is marked as having its routed experts resident when
 its provider is created (`antfly_metal_decode_runtime_set_resident_experts`,
 `gpt.Config.resident_experts`), and the kernel properties that pay only with
@@ -1689,7 +1705,8 @@ five; decode over 128 tokens):
 The served 2,999-token prefill spends 2,564–2,570 ms on the GPU in a wall
 time of 3,187–3,288: 620–720 ms of it the GPU is not busy, across 258
 command buffers (173 and 336 ms for the one-shot run). That, not a kernel,
-is the largest part of the long-prompt difference and is not yet located.
+was the largest part of the long-prompt difference; it is located and
+removed below.
 
 One decode step is GPU-bound at 11.3 ms (CLI, short prompt, 88.7 tok/s
 against `llama-bench` tg128 at 105.4). By kernel, with an encoder each:
@@ -1698,6 +1715,112 @@ the fused expert gate/up with its activation 3.1 ms (30 calls), 140
 projections 1.65 (12 us each, where every other kernel's gap is under
 1 us), `antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2` 1.1, decode
 attention 0.55, the Q/K/V head 0.47, the rest 1.5.
+
+Those gaps are not in a served step. `ANTFLY_METAL_TRACE_ENCODER_TIMING_SEQUENCE=1`
+lists a frame's encoders in order, and a planned scope's encoder is now
+timed like the others (it was the one encoder a layer that the trace
+missed, the layer's first norm). With every encoder listed, the idle time
+of a traced step is five pauses of 0.31 to 0.47 ms, one after every 80th
+encoder of the command buffer whatever kernel that is; the earlier table
+spread them over the 140 projections that happened to follow. A traced
+step has 482 encoders and an untraced one has one, so the untraced step
+has no 80th encoder: its frame takes 9.3 to 9.6 ms on the GPU, against
+10.3 to 10.6 with an encoder per kernel and 9.5 to 10.2 of kernels in the
+traced one. The step is its kernels. The fused expert gate/up reads 17.8 MB
+of Q4_0 weights in 85 to 105 us a layer, about 170 to 210 GB/s, and takes
+three tenths of the step; llama.cpp runs the same products for one row
+through its per-expert matrix-vector kernel (`mul_mv_id`, one dispatch
+each for gate, up and down) and keeps its indexed matrix kernel for 32
+rows and more.
+
+**The idle device in a served prefill.** `ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`
+prints, for every command buffer, when the host committed it, when the
+kernel began and finished scheduling it and when the device ran it, on one
+clock. A served 3,003-token prefill was four chunks of thirty layer frames,
+each followed by a wait and a synchronous hidden-state copy: 258 command
+buffers, 725 to 746 ms of them with the device idle. About 617 ms of that
+was inside the kernel scheduling the layer frames (5 ms for each 896-row
+frame, 0.2 ms for a 19-row one): a frame's activation scratch was freed
+when the frame was submitted, the next frame allocated it again, and the
+kernel wired the new pages before the device could start. The other 100 ms
+was the host between frames (the wait, the copy, the next commit). Three
+changes remove it, each a property of the resident A4B schedule that
+`ANTFLY_A4B_SCHEDULE_OFF` can name:
+
+- `frame_scratch_retain`: a runtime with resident experts keeps up to
+  512 MiB of released private scratch between frames, fenced by the command
+  buffer that last used it (350 MB is held after a 3,000-token prompt).
+  `ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB` sets the limit for any runtime.
+- `prefill_stack_frame`: every single-sequence prefill chunk takes the
+  whole stack in one frame, as the raw-prompt 870-, 896- and 166-row chunks
+  already did; a chunk above 896 rows takes proportionally fewer layers a
+  frame. No wait and no copy between layers.
+- `prefill_stream_layers`: the frame commits each layer as soon as it is
+  encoded (`decoderRuntimeStreamFrame`) instead of the stack at the end, so
+  the host's encoding and the kernel's scheduling of thirty layers run
+  under the device's work on the earlier ones.
+
+With all three the same prefill is 130 command buffers with the device idle
+for 18 to 20 ms, and a 19-token one is idle for 7 ms of 77.
+
+A request that arrives a second or more after the last one paid for
+something else: the first command buffer then sat 120 to 175 ms in the
+kernel, because the residency request on the mapped model had lapsed and
+its pages were made resident again. `residency_keep_alive` renews the
+request every 500 ms for 180 s after the process's last command buffer
+(`ANTFLY_METAL_RESIDENCY_KEEP_ALIVE_S`; llama.cpp does the same for its
+residency sets).
+
+Through both servers' chat endpoints again (ReleaseFast, the second M4 Max,
+warm, one output token, medians of five in each of three alternating
+rounds; "off" names all four properties in `ANTFLY_A4B_SCHEDULE_OFF`;
+`llama-server`'s template makes each prompt three tokens longer; the ids on
+the 2,990-, 340- and 18-token prompts, on an image prompt and on E2B are
+the same with the properties on and off):
+
+| Prompt tokens | Antfly | Off | `llama-server` |
+| --- | --- | --- | --- |
+| 19 | 57.6–57.8 ms | 73.9–74.4 ms | 67.2–67.3 ms |
+| 57 | 101.2–101.6 ms | 122.2–122.8 ms | 121.8–122.4 ms |
+| 195 | 223.0–223.3 ms | 257.5–258.5 ms | 215.3 ms |
+| 809 | 673.4–673.8 ms | 772.3–773.9 ms | 682.8–686.1 ms |
+| 2,999 | 2,621–2,625 ms | 3,115–3,126 ms | 2,517–2,677 ms (2,477–2,830) |
+| 19, three seconds after the last request | 95.6–97.2 ms | 241–251 ms | 115–121 ms |
+| decode, 128 tokens | 95.6–98.4 tok/s | 95.7–97.8 tok/s | 93.0–95.5 tok/s |
+
+With one property off at a time (two alternating rounds, the others on):
+
+| Off | 19 | 57 | 195 | 809 | 2,999 | 19 after 3 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| none | 57.7 ms | 101.3 | 223.2 | 672.5 | 2,626 | 96.4 |
+| `prefill_stack_frame` | 70.0–70.7 | 113.7–113.8 | 236.3 | 687.6 | 2,731–2,749 | 212–218 |
+| `prefill_stream_layers` | 57.5–58.0 | 101.1–101.8 | 222.5–223.5 | 673.4–674.3 | 2,660–2,661 | 128.5–129.5 |
+| `frame_scratch_retain` | 57.9–58.0 | 101.7–101.8 | 223.2–223.3 | 675.5–675.9 | 2,635–2,636 | 97.7–98.1 |
+| `residency_keep_alive` | 57.4–57.6 | 101.3–101.5 | 223.0 | 673.4–673.7 | 2,728–2,730 | 204–207 |
+
+The stack frame is most of it. Kept scratch is worth little once the stack
+is one frame (the frame reuses its own releases); it is what a chunk that
+still runs a frame per layer has. The keep-alive shows at 2,999 tokens
+because those requests were spaced by admission retries. The served
+2,999-token prefill is now 2,612 to 2,617 ms of wall with the device busy
+for 2,576 to 2,578 and idle between command buffers for 23 to 27 (130
+buffers); with the four properties off the same build takes 3,109 to 3,114
+with 2,568 to 2,573 busy (258 buffers).
+
+What is left is GPU time. At 195 tokens the prefill frame is 222 ms of
+kernels: `antfly_q4_0_linear_mm_sg_aligned_tail` 56, the routed expert
+projections 75 (`q4_0_f32_routed_projection_32x64` 50, the short pair and
+projection 25), the grouped projection 24, the ordered K/V pair 22, and
+13 in 239 `antfly_apply_rms_norm_rows` calls, which above 32 rows still sum
+each row on one thread (the threadgroup reduce that 32 rows and fewer take
+is a different summation order). At 2,999 tokens the device is busy for
+2,576 to 2,578 of the 2,621 ms, and the F32 K/V pair that was not adopted
+is 180 ms of that.
+
+`ANTFLY_A4B_SCHEDULE_OFF` did not work for names read on the Zig side:
+`scheduleOff` cached its answer in a container that captured nothing, so
+every property shared the first one's answer. Each property now has its
+own.
 
 On CUDA, Qwen3 GGUF decode cost 12 ms a token in every mode (planned,
 legacy replay, eager), and the time was on the device: with a stream
