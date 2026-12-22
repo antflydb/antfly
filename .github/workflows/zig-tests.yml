@@ -433,6 +433,8 @@ jobs:
             scripts/bench/test_lite_backup_encryption.py \
             scripts/bench/test_embedded_archive_restore.py \
             scripts/bench/test_embedded_volume_recovery.py \
+            scripts/bench/vector_fixture.py \
+            scripts/bench/test_directory_primary_encryption.py \
             scripts/bench/directory_primary_encryption.py \
             scripts/test_key_dependency.py \
             scripts/collect_quepaxa_catalog_inventory.py \
@@ -2320,6 +2322,7 @@ jobs:
           scripts/test_verify_local_backup_recovery.py
           scripts/test_storage_callback_abi.py
           scripts/bench/test_lite_backup_encryption.py
+          scripts/bench/test_directory_primary_encryption.py
           scripts/bench/test_embedded_archive_restore.py
           scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py

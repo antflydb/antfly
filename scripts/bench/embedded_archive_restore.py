@@ -36,6 +36,7 @@ from itertools import islice
 from pathlib import Path
 
 from directory_primary_encryption import write_keyring
+from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
 from lite_backup_encryption import DEFAULT_TEXT_INDEX, index_term, measure_index_reads
 
 
@@ -62,70 +63,6 @@ def measure_export(source, source_key, archive, archive_key):
         "archive_export_bytes_per_second": archive.stat().st_size / elapsed,
         "peak_rss_bytes": peak,
     }
-
-
-def vector_value(name, index, dimensions):
-    if name == "profiles":
-        # Row-local deterministic data allows random probes without a vector cache.
-        return list(random.Random(2011 + index).randbytes(dimensions))
-    if name == "terms":
-        # A shared posting plus a row-specific posting gives a unique top hit.
-        return {"indices": [0, index + 1], "values": [1, 4]}
-    raise ValueError(f"unknown vector index {name}")
-
-
-def vector_request(name, dimensions):
-    def request(index):
-        return {
-            "embeddings": {name: vector_value(name, index, dimensions)},
-            "indexes": [name],
-            "limit": 1,
-        }
-
-    return request
-
-
-def vector_indexes(dimensions, *, primary_dense=False):
-    return {
-        "profiles": (
-            "dense_vector",
-            {
-                "field": "embedding",
-                "dims": dimensions,
-                "metric": "l2_squared",
-                "external": not primary_dense,
-            },
-        ),
-        "terms": ("sparse_vector", {"field": "sparse_embedding", "external": True}),
-    }
-
-
-def verify_vectors(table, rows, dimensions, *, primary_dense=False):
-    indexes = table.status()["stats"]["indexes"]
-    expected = vector_indexes(dimensions, primary_dense=primary_dense)
-    for name, (kind, _) in expected.items():
-        matches = [index for index in indexes if index["name"] == name]
-        if (
-            len(matches) != 1
-            or matches[0]["kind"] != kind
-            or matches[0]["doc_count"] != rows
-            or matches[0]["repair_degraded"]
-            or matches[0].get("index_repair_id")
-            or matches[0].get("load_error")
-        ):
-            raise ValueError(f"incomplete {name} index: {matches}")
-
-    # Runtime counts alone do not establish the field, metric, dimensions,
-    # or whether restored writes consume external or document vectors.
-    catalog = table.list_indexes()
-    for name, (kind, config) in expected.items():
-        matches = [index for index in catalog if index["name"] == name]
-        if (
-            len(matches) != 1
-            or matches[0]["kind"] != kind
-            or json.loads(matches[0]["config_json"]) != config
-        ):
-            raise ValueError(f"missing or changed {name} projection")
 
 
 def indexed_rows(rows, size, dimensions=0, *, primary_dense=False):

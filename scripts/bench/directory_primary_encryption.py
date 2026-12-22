@@ -17,6 +17,7 @@
 """Compare embedded directory primary I/O and optionally verify a stopped key rotation."""
 
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -30,6 +31,8 @@ import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+
+from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
 
 
 def write_keyring(path, key_id):
@@ -86,7 +89,7 @@ def storage_options(root, managed, *, create):
     return options
 
 
-def build(db_path, options, batches, indexed):
+def build(db_path, options, batches, indexed, dimensions=0):
     import antfly_embedded as af
 
     start = time.monotonic_ns()
@@ -100,9 +103,15 @@ def build(db_path, options, batches, indexed):
                     "config_json": {"field": "term"},
                 }
             )
+        if dimensions:
+            for name, (kind, config) in vector_indexes(dimensions).items():
+                db.add_index(
+                    {"name": name, "kind": kind, "config_json": json.dumps(config)}
+                )
+            db.add_index({"name": "links", "kind": "graph", "config_json": "{}"})
         for batch in batches:
             db.batch_json({"inserts": batch})
-        if indexed:
+        if indexed or dimensions:
             db.run_until_idle()
     closed = time.monotonic_ns()
     size = sum(p.stat().st_size for p in db_path.rglob("*") if p.is_file())
@@ -133,7 +142,102 @@ def verified_segments(db, rows):
     return index["text_active_segments"]
 
 
-def read(db_path, options, probes, repeat_reads, search_probes, *, profile_rows=None):
+def verify_secondary(db, rows, dimensions):
+    verify_vectors(db, rows, dimensions)
+    indexes = db.status()["stats"]["indexes"]
+    for name in ("profiles", "terms", "links"):
+        (index,) = (item for item in indexes if item["name"] == name)
+        if (
+            index["replay_catch_up_required"]
+            or index["catch_up_active"]
+            or index["replay_applied_sequence"] != index["replay_target_sequence"]
+            or index["repair_degraded"]
+            or index.get("load_error") is not None
+            or index.get("index_repair_id") is not None
+            or (
+                name == "links"
+                and (
+                    index["kind"] != "graph"
+                    or index["edge_count"] != rows
+                    or index["doc_count"] != rows
+                )
+            )
+        ):
+            raise ValueError(f"incomplete reopened secondary index: {index}")
+
+
+def latency_metrics(prefix, samples):
+    samples.sort()
+    result = {}
+    for percentile in (50, 95, 99):
+        rank = math.ceil(len(samples) * percentile / 100)
+        result[f"{prefix}_p{percentile}_ms"] = samples[rank - 1] / 1e6
+    return result
+
+
+def secondary_pass(db, ids, rows, dimensions, name, direction=None):
+    samples = []
+    request = vector_request(name, dimensions) if direction is None else None
+    for i in ids:
+        key = f"key-{i:05}"
+        if request:
+            query = request(i)
+            start = time.monotonic_ns()
+            response = db.search(query)
+            samples.append(time.monotonic_ns() - start)
+            hits = response["responses"][0]["hits"]["hits"]
+            if [hit["_id"] for hit in hits] != [key]:
+                raise ValueError(f"{name} search failed for {key}")
+        else:
+            start = time.monotonic_ns()
+            edges = db.edges("links", key, "next", direction)
+            samples.append(time.monotonic_ns() - start)
+            origin = i if name == "outgoing" else (i - 1) % rows
+            pair = (
+                f"key-{origin:05}".encode(),
+                f"key-{(origin + 1) % rows:05}".encode(),
+            )
+            if (
+                len(edges) != 1
+                or tuple(
+                    base64.b64decode(edges[0][field], validate=True)
+                    for field in ("source_b64", "target_b64")
+                )
+                != pair
+            ):
+                raise ValueError(f"{name} edge failed for {key}")
+    return samples
+
+
+def measure_secondary(db, rows, searches, dimensions):
+    import antfly_embedded as af
+
+    ids = random.Random(2011).sample(range(rows), searches)
+    result = {}
+    for name, direction in (
+        ("profiles", None),
+        ("terms", None),
+        ("outgoing", af.GraphDirection.OUT),
+        ("incoming", af.GraphDirection.IN),
+    ):
+        for phase in ("first", "repeat"):
+            samples = secondary_pass(db, ids, rows, dimensions, name, direction)
+            result[f"{phase}_{name}_ms"] = sum(samples) / 1e6
+            result.update(latency_metrics(f"{phase}_{name}", samples))
+    return result
+
+
+def read(
+    db_path,
+    options,
+    probes,
+    repeat_reads,
+    search_probes,
+    *,
+    profile_rows=None,
+    secondary_searches=0,
+    dimensions=0,
+):
     import antfly_embedded as af
 
     profile = profile_rows is not None
@@ -144,6 +248,8 @@ def read(db_path, options, probes, repeat_reads, search_probes, *, profile_rows=
         reader_ready = time.monotonic_ns()
         if profile and search_probes:
             segments = verified_segments(db, profile_rows)
+        if secondary_searches:
+            verify_secondary(db, profile_rows, dimensions)
         lookup_start = time.monotonic_ns()
         verify_lookups(db, probes)
         read_end = time.monotonic_ns()
@@ -157,6 +263,10 @@ def read(db_path, options, probes, repeat_reads, search_probes, *, profile_rows=
             search_end = time.monotonic_ns()
             verify_searches(db, search_probes, repeat)
             search_repeat_end = time.monotonic_ns()
+        if secondary_searches:
+            secondary = measure_secondary(
+                db, profile_rows, secondary_searches, dimensions
+            )
     result = {
         "reopen_ms": (reader_ready - read_start) / 1e6,
         "lookup_ms": (read_end - lookup_start) / 1e6,
@@ -168,13 +278,12 @@ def read(db_path, options, probes, repeat_reads, search_probes, *, profile_rows=
         result["repeat_lookup_ms_per_pass"] = (
             (repeat_end - read_end) / 1e6 / repeat_reads
         )
+    if secondary_searches:
+        result.update(secondary)
     if search_probes and profile:
         result["reopened_segments"] = segments
         for phase, values in (("first", first), ("repeat", repeat)):
-            values.sort()
-            for percentile in (50, 95, 99):
-                rank = math.ceil(len(values) * percentile / 100)
-                result[f"{phase}_search_p{percentile}_ms"] = values[rank - 1] / 1e6
+            result.update(latency_metrics(f"{phase}_search", values))
     return result
 
 
@@ -253,7 +362,13 @@ def isolated_worker(root, managed, args, phase):
         else storage_options(root, managed, create=phase == "build")
     )
     if phase == "build":
-        result = build(root / "db", options, stream_batches(args), bool(args.searches))
+        result = build(
+            root / "db",
+            options,
+            stream_batches(args),
+            bool(args.searches),
+            args.vector_dimensions if args.secondary_searches else 0,
+        )
     else:
         probes, searches = sample_probes(args)
         result = read(
@@ -263,6 +378,8 @@ def isolated_worker(root, managed, args, phase):
             args.repeat_reads,
             searches,
             profile_rows=args.rows,
+            secondary_searches=args.secondary_searches,
+            dimensions=args.vector_dimensions,
         )
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     result[f"{phase}_peak_rss_bytes"] = rss if sys.platform == "darwin" else rss * 1024
@@ -280,6 +397,14 @@ def stream_batches(args):
             doc = {"value": fixture_value(i, args.value_bytes)}
             if args.searches:
                 doc["term"] = f"uniquesearchterm{i:06d}"
+            if args.secondary_searches:
+                doc["_embeddings"] = {
+                    name: vector_value(name, i, args.vector_dimensions)
+                    for name in vector_indexes(args.vector_dimensions)
+                }
+                doc["_edges"] = {
+                    "links": {"next": [{"target": f"key-{(i + 1) % args.rows:05}"}]}
+                }
             batch[f"key-{i:05}"] = doc
         yield batch
 
@@ -333,6 +458,13 @@ def main():
         default=0,
         help="verify this many unique full-text queries twice after reopen",
     )
+    parser.add_argument(
+        "--secondary-searches",
+        type=int,
+        default=0,
+        help="isolated dense, sparse and bidirectional graph probes per pass",
+    )
+    parser.add_argument("--vector-dimensions", type=int, default=128)
     parser.add_argument("--trials", type=int, default=6)
     parser.add_argument(
         "--repeat-reads",
@@ -349,6 +481,15 @@ def main():
         "--work-dir", type=Path, help="parent filesystem for disposable databases"
     )
     args = parser.parse_args()
+    if args.secondary_searches and (
+        not args.isolate
+        or args.rows < 2
+        or not 1 <= args.secondary_searches <= args.rows
+        or args.vector_dimensions < 8
+    ):
+        parser.error(
+            "secondary probes require --isolate, at least two rows, 1..rows searches and at least 8 dimensions"
+        )
     if args.repeat_reads < 0:
         parser.error("--repeat-reads must be nonnegative")
     if (
@@ -406,6 +547,19 @@ def main():
             json.dumps(
                 {
                     "mode": mode,
+                    "workload": {
+                        "rows": args.rows,
+                        "value_bytes": args.value_bytes,
+                        "lookups": args.lookups,
+                        "repeat_reads": args.repeat_reads,
+                        "searches": args.searches,
+                        "secondary_searches": args.secondary_searches,
+                        "vector_dimensions": args.vector_dimensions
+                        if args.secondary_searches
+                        else 0,
+                        "isolated": args.isolate,
+                        "rotated": bool(args.binary and mode == "managed"),
+                    },
                     "trials": trials,
                     "median": {
                         key: statistics.median(row[key] for row in trials)

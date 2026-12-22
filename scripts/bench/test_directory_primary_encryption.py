@@ -25,7 +25,9 @@ from directory_primary_encryption import (
 
 @pytest.mark.parametrize("searches", [0, 65])
 def test_streamed_fixture_matches_fresh_reader_probes(searches):
-    args = SimpleNamespace(rows=65, lookups=65, value_bytes=33, searches=searches)
+    args = SimpleNamespace(
+        secondary_searches=0, rows=65, lookups=65, value_bytes=33, searches=searches
+    )
     batches = list(stream_batches(args))
     assert [len(batch) for batch in batches] == [32, 32, 1]
     rows = {key: doc for batch in batches for key, doc in batch.items()}
@@ -121,7 +123,13 @@ def test_successor_repeats_all_probes_after_rewrap(tmp_path, monkeypatch):
 
     calls = []
     args = SimpleNamespace(
-        rows=65, lookups=13, value_bytes=33, searches=17, repeat_reads=2, binary="cli"
+        secondary_searches=0,
+        rows=65,
+        lookups=13,
+        value_bytes=33,
+        searches=17,
+        repeat_reads=2,
+        binary="cli",
     )
     monkeypatch.setattr(
         bench,
@@ -157,3 +165,104 @@ def test_successor_repeats_all_probes_after_rewrap(tmp_path, monkeypatch):
         and result["recovery_lookup_ms"] == 2
         and result["rewrap_ms"] == 3
     )
+
+
+def test_secondary_fixture_reconstructs_both_vectors_and_cross_batch_edges():
+    from vector_fixture import vector_request
+
+    args = SimpleNamespace(
+        rows=65, value_bytes=8, secondary_searches=5, vector_dimensions=32, searches=0
+    )
+    batches = list(stream_batches(args))
+    assert [len(b) for b in batches] == [32, 32, 1]
+    rows = {key: doc for batch in batches for key, doc in batch.items()}
+    for i, doc in enumerate(rows.values()):
+        assert doc["_edges"]["links"]["next"] == [
+            {"target": f"key-{(i + 1) % args.rows:05}"}
+        ]
+        for name in ("terms", "profiles"):
+            assert (
+                doc["_embeddings"][name]
+                == vector_request(name, 32)(i)["embeddings"][name]
+            )
+
+
+@pytest.mark.parametrize("name", ["profiles", "terms", "links"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"catch_up_active": True},
+        {"replay_target_sequence": 4},
+        {"repair_degraded": True},
+        {"load_error": "bad"},
+        {"index_repair_id": 7},
+        {"doc_count": 64},
+    ],
+)
+def test_secondary_rejects_unready_or_short_indexes(name, fault):
+    import json
+    from directory_primary_encryption import verify_secondary
+    from vector_fixture import vector_indexes
+
+    catalog = [
+        dict(name=n, kind=k, config_json=json.dumps(c))
+        for n, (k, c) in vector_indexes(32).items()
+    ]
+    catalog.append(dict(name="links", kind="graph", config_json="{}"))
+    indexes = [
+        dict(
+            **entry,
+            doc_count=65,
+            edge_count=65,
+            replay_catch_up_required=False,
+            catch_up_active=False,
+            replay_target_sequence=3,
+            replay_applied_sequence=3,
+            repair_degraded=False,
+        )
+        for entry in catalog
+    ]
+    db = SimpleNamespace(
+        status=lambda: {"stats": {"indexes": indexes}}, list_indexes=lambda: catalog
+    )
+    verify_secondary(db, 65, 32)
+    target = next(index for index in indexes if index["name"] == name)
+    target.update(fault)
+    with pytest.raises(ValueError, match="incomplete"):
+        verify_secondary(db, 65, 32)
+
+
+def test_secondary_requires_correct_hits_and_both_edge_endpoints():
+    import base64
+    from directory_primary_encryption import secondary_pass
+
+    hit = {"_id": "key-00000"}
+    edge = {
+        "source_b64": base64.b64encode(b"key-00002"),
+        "target_b64": base64.b64encode(b"key-00000"),
+    }
+    db = SimpleNamespace(
+        search=lambda query: {"responses": [{"hits": {"hits": [hit]}}]},
+        edges=lambda *args: [edge],
+    )
+    for name in ("profiles", "terms"):
+        assert len(secondary_pass(db, [0], 3, 32, name)) == 1
+        with pytest.raises(ValueError, match="search failed"):
+            secondary_pass(db, [1], 3, 32, name)
+    for name, i in (("outgoing", 2), ("incoming", 0)):
+        assert len(secondary_pass(db, [i], 3, 32, name, 1)) == 1
+        with pytest.raises(ValueError, match="edge failed"):
+            secondary_pass(db, [1], 3, 32, name, 1)
+    edge["source_b64"] = base64.b64encode(b"key-00001")
+    with pytest.raises(ValueError, match="edge failed"):
+        secondary_pass(db, [0], 3, 32, "incoming", 1)
+
+
+def test_latency_percentiles_use_nearest_rank():
+    from directory_primary_encryption import latency_metrics
+
+    assert latency_metrics("first", [i * 1000000 for i in range(101, 0, -1)]) == {
+        "first_p50_ms": 51,
+        "first_p95_ms": 96,
+        "first_p99_ms": 100,
+    }

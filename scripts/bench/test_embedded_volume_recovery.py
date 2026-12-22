@@ -235,3 +235,83 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                 )
                 if limit is not None:
                     assert peak <= limit, f"trial {trial} exceeded recovery RSS limit"
+
+
+def test_directory_secondary_indexes_after_rotation_and_volume_remount(monkeypatch):
+    import multiprocessing
+    import struct
+    from concurrent.futures import ProcessPoolExecutor
+    from types import SimpleNamespace
+
+    from directory_primary_encryption import (
+        fixture_value,
+        inventory,
+        isolated_worker,
+        recovery_metrics,
+        rewrap,
+    )
+    from vector_fixture import vector_value
+
+    monkeypatch.syspath_prepend(str(HERE.parents[1] / "zig/e2e/antfly"))
+    from encrypted_volumes import encrypted_disk, volume_skip_reason
+
+    if reason := volume_skip_reason():
+        pytest.skip(reason)
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve(strict=True)
+    library = Path(os.environ["ANTFLY_LIBRARY"]).resolve(strict=True)
+    pins = {path: archive_sha256(path) for path in (binary, library)}
+    args = SimpleNamespace(
+        rows=1025,
+        value_bytes=512,
+        lookups=128,
+        searches=128,
+        repeat_reads=0,
+        secondary_searches=128,
+        vector_dimensions=128,
+    )
+
+    def phase(root, name):
+        with ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
+            return pool.submit(isolated_worker, root, True, args, name).result()
+
+    with encrypted_disk("directory-secondary") as (volume, offline):
+        root = volume / "trial"
+        root.mkdir(mode=0o700)
+        monkeypatch.setenv("TMPDIR", str(root))
+        phase(root, "build")
+        db = root / "db"
+        assert db.stat().st_dev == volume.stat().st_dev
+        before = phase(root, "read")
+        markers = (
+            fixture_value(0, args.value_bytes).encode(),
+            b"uniquesearchterm000000",
+            b"key-00000",
+            struct.pack("<128f", *vector_value("profiles", 0, args.vector_dimensions)),
+        )
+        overlap = max(map(len, markers)) - 1
+        for path in db.rglob("*"):
+            if not path.is_file():
+                continue
+            with path.open("rb") as stream:
+                tail = b""
+                while chunk := stream.read(1024 * 1024):
+                    window = tail + chunk
+                    assert all(marker not in window for marker in markers), path
+                    tail = window[-overlap:]
+        rewrap(root, binary)
+        assert not (root / "writer.json").exists()
+        sealed = inventory(db)
+        with offline():
+            assert not db.exists()
+        assert inventory(db) == sealed
+        after = phase(root, "recovery")
+        recovery_metrics(before, after)
+        for name in ("profiles", "terms", "incoming", "outgoing"):
+            for stage in ("first", "repeat"):
+                assert before[f"{stage}_{name}_ms"] > 0
+                assert after[f"{stage}_{name}_ms"] > 0
+        assert inventory(db) == sealed
+    for path, digest in pins.items():
+        assert archive_sha256(path) == digest

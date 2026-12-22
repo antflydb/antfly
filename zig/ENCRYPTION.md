@@ -12940,6 +12940,66 @@ repeat pass took 491 ms and 377 ms respectively. The five macOS ARM64 Debug
 trials alternated library order after warmup, with other builds on the host.
 [Paired search benchmark](../scripts/bench/directory_search_encryption.py)
 
+### Mixed directory index recovery and query cost
+
+The [directory benchmark](../scripts/bench/directory_primary_encryption.py)
+can build full-text, dense, sparse and graph indexes on the same documents.
+It checks index counts and replay state after read-only reopen, then verifies
+the expected document for each vector and full-text query and both endpoints
+of each graph probe. The graph forms a ring across write batches. The sparse
+query includes a posting shared by every row and a second posting unique to
+the expected row. The dense queries use the stored 128-dimensional vectors
+as probes. This measures exact self matches, not recall on unseen queries.
+
+Two alternating pairs on encrypted APFS used the same pinned macOS arm64
+stripped ReleaseFast SDK `ca60734ee436` and CLI `825e11933b23` as the
+full-text rotation runs above. Each pair streamed 16,384 rows in batches of
+32. Both the initial and successor-only readers used fresh processes.
+Each cell gives both observations. First-pass times cover 128 calls per
+operation. Vector and edge times sum the SDK calls, excluding probe
+generation and validation. Full-text totals include result checks.
+
+| Measurement | Volume only | Volume plus directory | After rewrap |
+| --- | ---: | ---: | ---: |
+| Generate, index, drain and close (s) | 31.56 / 29.80 | 28.66 / 28.82 | — |
+| Writer peak RSS (MiB) | 295.8 / 312.6 | 297.0 / 297.1 | — |
+| Reader peak RSS (MiB) | 86.5 / 85.2 | 107.5 / 106.0 | 107.2 / 107.5 |
+| Full-text first pass (ms) | 24.7 / 38.3 | 58.8 / 65.5 | 38.8 / 40.3 |
+| Dense first pass (ms) | 53.1 / 61.0 | 149.4 / 163.4 | 133.4 / 135.8 |
+| Dense repeat pass (ms) | 38.2 / 37.2 | 129.2 / 136.8 | 134.9 / 136.0 |
+| Dense first pass p99 (ms) | 0.72 / 0.80 | 1.85 / 2.03 | 1.31 / 1.31 |
+| Sparse first pass (ms) | 3,585 / 3,595 | 3,481 / 3,565 | 3,531 / 3,504 |
+| Outgoing edges (ms) | 97.8 / 52.7 | 35.1 / 32.6 | 33.6 / 24.7 |
+| Incoming edges (ms) | 85.3 / 43.8 | 34.0 / 35.9 | 34.3 / 34.4 |
+
+Every reader reported a missing optional dense sidecar count and used the
+recovered native WAL. The reader RSS includes Python. Other workloads ran
+on this host, full-text segment counts varied and the rotation hash passes
+warmed the filesystem cache. The two pairs cannot establish a general
+speedup or a regression threshold. Dense read cost and the shared sparse
+posting warrant separate profiling.
+
+Set `ANTFLY_LIBRARY` and `ANTFLY_BIN` to the stripped library and CLI.
+From the repository root, use a disposable encrypted volume for both
+`TMPDIR` and `--work-dir`.
+
+```sh
+PYTHONPATH=py/packages/embedded/src TMPDIR="$ENCRYPTED_VOLUME" \
+  python3 scripts/bench/directory_primary_encryption.py --isolate \
+  --work-dir "$ENCRYPTED_VOLUME" --binary "$ANTFLY_BIN" \
+  --rows 16384 --value-bytes 512 --lookups 128 --searches 128 \
+  --secondary-searches 128 --vector-dimensions 128 --trials 2
+```
+
+The separate [remount test](../scripts/bench/test_embedded_volume_recovery.py)
+passed on encrypted APFS with 1,025 rows. It scanned files for selected
+plaintext markers, removed the writer keyring after rewrap, detached and
+reattached the volume, and repeated the probes in a new process. It checked
+that remount and read-only recovery preserved every file hash. Run it with
+`ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` and the same SDK and CLI settings.
+
+### Directory key providers and recovery
+
 The Python SDK test uses a signed local AWS KMS endpoint to check the root
 and named table use different encryption contexts. It denies the writer key
 after mount, serves writes and reads, and exports a portable backup under an
