@@ -43230,6 +43230,44 @@ test "bounded remote content helper enforces cumulative data URI bytes" {
     try std.testing.expectEqual(first_uri.len, budget.used_bytes);
 }
 
+test "validated inline source download charges and bounds like its URI text" {
+    const alloc = std.testing.allocator;
+    var node: Node = undefined;
+    node.selector_cache = null;
+    node.config = .{};
+    const uri = "data:audio/wav;base64,YWJj";
+    const validated = try data_uri_mod.validate(uri);
+
+    var text_budget = RequestMediaBudget.init(uri.len + 1);
+    var from_text = try downloadRemoteContentWithBudgetForRequest(&node, alloc, uri, &text_budget);
+    defer from_text.deinit(alloc);
+    var carried_budget = RequestMediaBudget.init(uri.len + 1);
+    var carried = try downloadRemoteContentWithBudgetForRequestSource(&node, alloc, null, .{ .validated = validated }, &carried_budget);
+    defer carried.deinit(alloc);
+    try std.testing.expectEqualStrings(from_text.content_type, carried.content_type);
+    try std.testing.expectEqualStrings("abc", carried.data);
+    try std.testing.expectEqualSlices(u8, from_text.data, carried.data);
+    try std.testing.expectEqual(uri.len, text_budget.used_bytes);
+    try std.testing.expectEqual(text_budget.used_bytes, carried_budget.used_bytes);
+
+    // The encoded-source ceiling rejects before the decoded copy is made.
+    try std.testing.expectError(
+        error.RemoteContentTooLarge,
+        downloadRemoteContentWithBudgetForRequestSource(&node, std.testing.failing_allocator, null, .{ .validated = validated }, &carried_budget),
+    );
+    try std.testing.expectEqual(uri.len, carried_budget.used_bytes);
+    var short_budget = RequestMediaBudget.init(uri.len - 1);
+    try std.testing.expectError(
+        error.RemoteContentTooLarge,
+        downloadRemoteContentWithBudgetForRequestSource(&node, std.testing.failing_allocator, null, .{ .validated = validated }, &short_budget),
+    );
+    try std.testing.expectError(
+        error.RemoteContentTooLarge,
+        downloadRemoteContentWithBudgetForRequest(&node, std.testing.failing_allocator, uri, &short_budget),
+    );
+    try std.testing.expectEqual(@as(usize, 0), short_budget.used_bytes);
+}
+
 test "inline media budgets charge encoded sources before decoding" {
     const alloc = std.testing.allocator;
     resetRequestWorkTestCounters();

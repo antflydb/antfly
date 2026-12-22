@@ -380,12 +380,18 @@ pub fn Service(comptime Node: type) type {
             return readJsonWithRun(node, backing, .{ .bytes = bytes }, control, null, null, .{ .images = request }, .read, null);
         }
 
-        /// The request-scoped validation of `url`, when this node can consume
-        /// it. The result describes exactly the URI text it was built from.
-        fn inlineAudio(audio_input: ?sources.AudioInput, url: []const u8) ?@import("antfly_scraping").data_uri.Validated {
-            if (!@hasDecl(Node, "documentDownloadValidated")) return null;
-            const validated = (audio_input orelse return null).inline_data orelse return null;
-            return if (validated.uri.ptr == url.ptr and validated.uri.len == url.len) validated else null;
+        /// Fetch one source. An inline recording validated when the request
+        /// was typed is handed to the node with that result, which describes
+        /// exactly the URI text it was built from; every other source, and a
+        /// node without the validated entry point, takes the URL.
+        fn downloadSource(node: *Node, a: A, audio_input: ?sources.AudioInput, url: []const u8, max_bytes: usize, control: Control) ![]const u8 {
+            if (comptime @hasDecl(Node, "documentDownloadValidated")) {
+                if (audio_input) |audio| if (audio.inline_data) |validated| {
+                    if (validated.uri.ptr == url.ptr and validated.uri.len == url.len)
+                        return (try node.documentDownloadValidated(a, validated, max_bytes, control)).data;
+                };
+            }
+            return (try node.documentDownload(a, url, max_bytes, control)).data;
         }
 
         fn validateAudioGraph(node: *Node, a: A, definition: c.Definition, graph: *Graph, requested: c.AudioReadOptions, prompt: ?[]const u8, max_tokens: ?i64, control: Control, depth: usize) !void {
@@ -542,10 +548,7 @@ pub fn Service(comptime Node: type) type {
                 source_limits.max_source_bytes = run.limits.max_source_bytes -| run.source_bytes;
                 const source_bytes = if (pinned_sources) |refs|
                     try run.durable.?.store.read(source_alloc, refs[source_index], source_limits.max_source_bytes)
-                else if (attached) |attachments| attachments.bytes(source_index) else if (inlineAudio(audio_input, input.url)) |validated|
-                    (try node.documentDownloadValidated(source_alloc, validated, source_limits.max_source_bytes, control)).data
-                else
-                    (try node.documentDownload(source_alloc, input.url, source_limits.max_source_bytes, control)).data;
+                else if (attached) |attachments| attachments.bytes(source_index) else try downloadSource(node, source_alloc, audio_input, input.url, source_limits.max_source_bytes, control);
                 if (source_bytes.len > source_limits.max_source_bytes) return error.DocumentSourceLimitExceeded;
                 run.source_bytes += source_bytes.len;
                 if (attached) |payload| if (payload == .audio) {

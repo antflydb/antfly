@@ -1024,9 +1024,10 @@ pub fn decodeInlineDataUriAlloc(
     alloc: std.mem.Allocator,
     uri: []const u8,
 ) !DecodedInlineDataUri {
-    const parsed = parseInlineDataUri(uri) catch return error.InvalidDataURI;
-    if (parsed == null) return error.InvalidDataURI;
-    const decoded = data_uri.decodeAlloc(alloc, uri) catch |err| switch (err) {
+    // One validation covers both the admission rule and the decode.
+    const validated = data_uri.validate(uri) catch return error.InvalidDataURI;
+    if (!validated.parsed.has_explicit_media_type) return error.InvalidDataURI;
+    const decoded = validated.decodeAlloc(alloc) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDataURI,
     };
@@ -1463,6 +1464,26 @@ test "inline data URI parser validates canonical metadata" {
     try std.testing.expectError(error.InvalidDataURI, parseInlineDataUri("data:;base64,AQID"));
     try std.testing.expectError(error.InvalidDataURI, parseInlineDataUri("data:image/png;base64,YR=="));
     try std.testing.expectError(error.InvalidDataURI, parseInlineDataUri("data:image/png,%8"));
+}
+
+test "inline data URI decode validates once and rejects what the parser rejects" {
+    const alloc = std.testing.allocator;
+    var decoded = try decodeInlineDataUriAlloc(alloc, "data:image/png;charset=binary;base64,AQID");
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqualStrings("image/png;charset=binary", decoded.mime_type);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, decoded.data);
+    var percent = try decodeInlineDataUriAlloc(alloc, "data:image/png,%89PNG");
+    defer percent.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &.{ 0x89, 'P', 'N', 'G' }, percent.data);
+    // Every rejection is reported before the decoded copy is allocated.
+    inline for (.{
+        "https://example.invalid/image.png",
+        "data:;base64,AQID",
+        "data:image/png;base64,AQ*D",
+        "data:image/png;base64,YR==",
+        "data:image/png;base64,AQID=",
+        "data:image/png,%8",
+    }) |uri| try std.testing.expectError(error.InvalidDataURI, decodeInlineDataUriAlloc(std.testing.failing_allocator, uri));
 }
 
 test "inference capabilities keep every model family output typed" {
