@@ -732,6 +732,7 @@ pub const WalReplicaState = struct {
                     defer task.append_ns = elapsedSince(started);
                     break :blk try owner.wal.append(task.encoded);
                 };
+                wal_mod.recordRaft(task.encoded.len, task.checkpoint);
                 // A checkpoint supersedes only the prefix captured before its
                 // worker started. No other WAL writer runs until completion.
                 if (task.checkpoint and lsn > 1) {
@@ -1197,6 +1198,7 @@ pub const WalReplicaState = struct {
 
         const append_started_ns = nowNs();
         const lsn = try self.wal.append(encoded);
+        wal_mod.recordRaft(encoded.len, reason == .checkpoint);
         self.stats.wal_append_ns += elapsedSince(append_started_ns);
         if (reason == .checkpoint and lsn > 1) {
             const truncate_started_ns = nowNs();
@@ -1277,6 +1279,7 @@ pub const WalReplicaState = struct {
         const wal_stats_before = if (diagnostics != null) self.wal.statsSnapshot() else null;
         const append_started_ns = nowNs();
         _ = try self.wal.append(encoded);
+        wal_mod.recordRaft(encoded.len, false);
         const wal_append_elapsed_ns = elapsedSince(append_started_ns);
         self.stats.wal_append_ns += wal_append_elapsed_ns;
         if (diagnostics) |diag| {
@@ -1306,6 +1309,7 @@ pub const WalReplicaState = struct {
 
         const append_started_ns = nowNs();
         _ = try self.wal.append(encoded);
+        wal_mod.recordRaft(encoded.len, false);
         self.stats.wal_append_ns += elapsedSince(append_started_ns);
         self.stats.persist_ns += elapsedSince(started_ns);
         self.deltaRecordsPersisted(encoded.len);

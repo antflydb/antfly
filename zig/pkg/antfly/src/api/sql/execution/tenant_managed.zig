@@ -27,6 +27,8 @@ const Context = local.api_operation.RequestContext;
 const Server = http.ApiHttpServer;
 const Row = local.api_table_read_source.LookupResponse;
 const eq = std.mem.eql;
+const Process = local.storage_write_amplification_trace.Process;
+const monotonicNs = @import("antfly_platform").time.monotonicNs;
 
 pub const Phase = enum { queued, inspecting, checked, copying, validating, ready, canceled };
 pub const Reason = enum { none, authorization, capacity, conflict, unavailable, schema, incompatible };
@@ -75,8 +77,9 @@ pub const Task = struct {
     }
 
     pub fn persist(self: Task, a: A, tx: *docs.Control, id: S) !void {
-        // Keep ordinary job records readable by earlier workers.
-        try tx.writes.append(a, .{ .key = id, .value = try std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = false }) });
+        const encoded = try std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = false });
+        try tx.writes.append(a, .{ .key = id, .value = encoded });
+        Process.record(.ticket_bytes, id.len + encoded.len);
     }
 
     pub fn store(self: Task, a: A, tx: *docs.Control, id: S, enqueue: bool) !void {
@@ -188,7 +191,11 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
     };
     context.table_read_authorization = .{ .ptr = &identity, .allows = Permissions.read };
     context.table_write_authorization = .{ .ptr = &identity, .allows = Permissions.write };
-    const attempt = jobs.Attempt.controller(id, row, &task);
+    const governor = &server.tenant_jobs.governor;
+    const turn = governor.begin(id, task.generation, profile.placement.transfers orelse .{}, if (task.migration) 32 else 64, monotonicNs()) orelse return;
+    const prior_rows = task.rows;
+    var attempt = jobs.Attempt.controller(id, row, &task);
+    attempt.page_rows = turn.rows;
     const route = docs.Route{ .table = name, .op = if (task.migration) .native_job else .sync_replica, .attempt = attempt };
     const body = try std.json.Stringify.valueAlloc(a, .{ .source = task.source }, .{});
     task.stage = .admission;
@@ -203,6 +210,11 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
             error.InvalidConfig, error.UnsupportedSqlExecution => .incompatible,
             else => .unavailable,
         };
+        Process.record(.retries, 1);
+        if (reason == .capacity) {
+            Process.record(.throttled, 1);
+            governor.finish(turn, monotonicNs(), if (err == error.SqlProgramLimitExceeded) .oversized else .busy);
+        }
         var original = try parse(a, row);
         if (original.reason != reason or original.stage != task.stage) {
             if (comptime @import("builtin").mode == .debug) std.log.warn("tenant maintenance blocked at {s}: {s}", .{ @tagName(task.stage), @errorName(err) });
@@ -215,4 +227,8 @@ pub fn perform(a: A, server: *Server, ctx: Context, control: S, id: S, tenant: S
         }
         return;
     };
+    governor.finish(turn, monotonicNs(), .success);
+    Process.record(.pages, 1);
+    if (turn.rows < turn.ceiling) Process.record(.reduced_pages, 1);
+    Process.record(.rows, task.rows -| prior_rows);
 }

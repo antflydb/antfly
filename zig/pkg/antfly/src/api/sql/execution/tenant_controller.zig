@@ -47,6 +47,8 @@ pub fn charge(x: Access, dest: Stream, tx: *docs.Control, key: S, data: docs.Bat
 }
 
 pub fn chargeTable(x: Access, name: S, tx: *docs.Control, key: S, data: docs.Batch, done: bool) !void {
+    // Inspection and validation never acquire or extend a transfer lease.
+    if (!done and data.deletes.len == 0 and data.inserts.object.count() == 0) return;
     const ledger = "placement/v1/transfers";
     const row = try Stream.read(x, name, ledger);
     const prior = if (row) |value| try std.json.parseFromSliceLeaky(control.Ledger, x.a, value.json, .{}) else control.Ledger{};
@@ -56,7 +58,8 @@ pub fn chargeTable(x: Access, name: S, tx: *docs.Control, key: S, data: docs.Bat
     const next = try prior.charge(x.a, budget, key, now(x), counter.fullCount(), done);
     if (done and counter.fullCount() == 0 and prior.slots.len == next.slots.len) return;
     try tx.observe(x.a, ledger, row);
-    try tx.put(x.a, ledger, next);
+    // Preserve the original ledger encoding when quantum scheduling is off.
+    try tx.writes.append(x.a, .{ .key = ledger, .value = try std.json.Stringify.valueAlloc(x.a, next, .{ .emit_null_optional_fields = false }) });
 }
 
 // Retirement removes only the inactive tenant prefix. It cannot destroy

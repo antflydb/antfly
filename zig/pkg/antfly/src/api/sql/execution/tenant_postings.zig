@@ -40,6 +40,7 @@ fn save(x: Access, writes: *Writes, key: S, entries: []const S) !void {
     const value = try std.json.Stringify.valueAlloc(x.a, Directory{ .entries = entries }, .{});
     if (value.len > 2 << 20) return error.SqlProgramLimitExceeded;
     try writes.append(x.a, .{ .key = key, .value = value });
+    @import("antfly_local_sources").storage_write_amplification_trace.Process.record(.posting_bytes, key.len + value.len);
 }
 fn posting(x: Access, stream: Stream, term: S) !S {
     return std.fmt.allocPrint(x.a, "{s}i1/p/{s}", .{ stream.prefix, term });

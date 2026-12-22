@@ -96,6 +96,7 @@ pub const Attempt = struct {
     row: Row,
     record: Record,
     task: ?*managed.Task = null,
+    page_rows: u8 = 128,
 
     pub fn controller(id: S, row: Row, task: *managed.Task) Attempt {
         return .{ .id = id, .row = row, .task = task, .record = .{ .table = task.source, .input = .{ .id = id, .task = .replicate, .source = task.source }, .username = "", .principal = task.worker, .instance = task.instance, .status = .pending, .sources = (&task.root)[0..1] } };
@@ -297,6 +298,7 @@ fn dispatch(server: *Server, id: S, tenant_id: S) !void {
 // resumes after its previous page, including when a credential is offline.
 // Different ingresses can race, but at most one attempt can publish.
 pub const Recovery = struct {
+    governor: local.common_config.TenantProfile.placement_types.control.Governor = .{},
     running: std.atomic.Value(bool) = .init(false),
     next_ns: u64 = 0,
     sweep: usize = 0,
@@ -311,7 +313,8 @@ pub const Recovery = struct {
         defer self.running.store(false, .release);
         const now = @import("antfly_platform").time.monotonicNs();
         if (now < self.next_ns) return;
-        self.next_ns = now +| std.time.ns_per_s;
+        const interval: u64 = if (profile.placement.transfers) |b| if (b.target_page_ms != 0) std.math.clamp(b.target_page_ms, 100, 1000) else 1000 else 1000;
+        self.next_ns = now +| interval * std.time.ns_per_ms;
         for (profile.tables) |entry| {
             if (entry.server_jobs or entry.online_rekey) break;
         } else return;
@@ -350,10 +353,27 @@ pub const Recovery = struct {
         }
         // Rotate first choice so continuous jobs cannot monopolize the
         // per-tenant worker slots at the front of a stable page.
+        // Give each tenant a first opportunity before filling spare
+        // capacity with more work for the same tenant.
+        var first: [8]S = undefined;
+        var distinct: usize = 0;
+        var repeats: [8]Marker = undefined;
+        var deferred: usize = 0;
         for (0..count) |i| {
             const item = batch[(self.sweep % count + i) % count];
-            try dispatch(server, item.job_id, item.tenant);
+            for (first[0..distinct]) |tenant| {
+                if (std.mem.eql(u8, tenant, item.tenant)) {
+                    repeats[deferred] = item;
+                    deferred += 1;
+                    break;
+                }
+            } else {
+                first[distinct] = item.tenant;
+                distinct += 1;
+                try dispatch(server, item.job_id, item.tenant);
+            }
         }
+        for (repeats[0..deferred]) |item| try dispatch(server, item.job_id, item.tenant);
     }
 };
 

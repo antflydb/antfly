@@ -198,7 +198,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     const bounds = try scope.Range.init(a, tenant, null);
     // Reuse only an actual ingress lease. The operation name alone
     // cannot distinguish a nested SQL dispatch from a worker or tool.
-    var lease = if (req.admission != null and req.admission.?.* != null) null else try server.tenant_admission.acquireRequest(server.owner_alloc, tenant, config);
+    var lease = if (req.admission != null and req.admission.?.* != null) null else if (req.attempt != null and req.attempt.?.task != null) try server.tenant_admission.acquireMaintenance(server.owner_alloc, tenant, config) else try server.tenant_admission.acquireRequest(server.owner_alloc, tenant, config);
     defer if (lease) |slot| slot.release();
     var active = try context.platformDeadline();
     const limits = config.placement.forTenant(tenant).limits;

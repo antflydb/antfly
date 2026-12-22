@@ -347,7 +347,7 @@ fn advancePage(access: Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     var managed = x.entry.partition;
     var request: ?routing.Request = null;
     const budget = x.server.tenantProfile().?.placement.transfers;
-    const limit = if (managed != null and budget != null) @min(input.limit, budget.?.page_rows) else input.limit;
+    const limit = if (managed != null and budget != null) @min(input.limit, budget.?.page_rows, if (req.attempt) |attempt| attempt.page_rows else 128) else input.limit;
     const job_access = x;
     if (managed) |p| {
         if (!(cuts.cuts.get(id) orelse return error.Forbidden).portable or !(cuts.cuts.get(x.table.id) orelse return error.Forbidden).portable) return error.Forbidden;

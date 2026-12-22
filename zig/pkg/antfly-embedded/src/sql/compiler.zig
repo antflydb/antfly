@@ -421,6 +421,7 @@ pub const TenantPlacement = struct {
     physical_id: ?u64 = null,
     retention_seconds: ?u64 = null,
     writer_check: bool = false,
+    maintenance_stats: bool = false,
     worker: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     expected: ?u64 = null,
@@ -450,6 +451,11 @@ pub fn tenantPlacement(a: std.mem.Allocator, sql: []const u8) Error!?TenantPlace
     var diagnostic: Diagnostic = .{};
     var p: Parser = .{ .alloc = a, .source = sql, .tokens = tokens, .limits = .{ .max_parameters = 2 }, .diagnostic = &diagnostic, .control = null };
     if (!p.ddlWord(first) or !p.ddlWord("TENANT")) return null;
+    if (!alter and p.ddlWord("MAINTENANCE")) {
+        _ = p.take(.semicolon);
+        if (p.pos != tokens.len) return error.InvalidSqlSyntax;
+        return .{ .tenant = .null, .maintenance_stats = true };
+    }
     if (!alter and p.ddlWord("WRITER")) {
         if (!p.ddlWord("ON")) return error.InvalidSqlSyntax;
         const table = try p.identifier();
@@ -6351,6 +6357,8 @@ test "tenant SQL declarations lower to one boundary and a bounded control reques
     try std.testing.expectEqual(3600, ack.retention_seconds.?);
     try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'collect' AT 72"));
     try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "ALTER TENANT $1 SET MIGRATION ON docs = 'acknowledged' RETAIN 0 AT 72 IF GENERATION 1"));
+    try std.testing.expect((try tenantPlacement(a, "SHOW TENANT MAINTENANCE;")).?.maintenance_stats);
+    try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "SHOW TENANT MAINTENANCE extra"));
     try std.testing.expect((try tenantPlacement(a, "SHOW TENANT WRITER ON docs")).?.writer_check);
     try std.testing.expectError(error.InvalidSqlSyntax, tenantPlacement(a, "SHOW TENANT $1 MIGRATION ON docs KEY $1"));
     try std.testing.expectEqualStrings("basic:worker", migrate.worker.?);

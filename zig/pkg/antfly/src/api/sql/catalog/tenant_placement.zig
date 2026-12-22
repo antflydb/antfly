@@ -416,6 +416,10 @@ fn enqueue(a: A, source: S, tx: *docs.Control, request: control.Request, prefix:
 pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, context: Context, command: local.sql_compiler.TenantPlacement, params: []const std.json.Value) !?S {
     try authorize(server, identity);
     const profile = server.tenantProfile() orelse return error.Forbidden;
+    if (command.maintenance_stats) {
+        if (params.len != 0) return error.InvalidSqlParameters;
+        return try std.json.Stringify.valueAlloc(a, @import("../../../storage/wal_runtime.zig").processWriteTotals(), .{});
+    }
     if (command.migration == null and !profile.placement.sql_management and (command.mode != null or !profile.placement.managed_workers)) return error.Forbidden;
     if (command.writer_check) {
         if (params.len != 0 or command.mode != null or command.migration == null) return error.InvalidSqlParameters;

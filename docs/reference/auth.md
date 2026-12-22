@@ -1169,6 +1169,9 @@ two in-flight moves across a single pooled destination.
     "lease_ms": 60000,
     "bytes_per_second": 104857600,
     "page_rows": 64,
+    "target_page_ms": 2000,
+    "foreground_slots": 2,
+    "page_quantum": 4,
     "meter_reads": true
   },
   "document_units": 128,
@@ -1181,6 +1184,19 @@ object the defaults are one active move, 60 seconds, 100 MiB per
 second, 64 rows and no read meter. Supported bounds are 1–256 moves,
 1–300 seconds, at least 2 MiB per second and 1–128 baseline rows.
 Document work limits are optional and independent of the transfer budget.
+
+All three scheduling settings default to zero. Enable them only after
+upgrading all readers and workers. `foreground_slots` leaves at least that
+many tenant request slots and, when configured, shared request slots for
+foreground work. Set it below each effective concurrency limit and the
+shared limit. `target_page_ms` accepts 1–30,000 for adaptive baseline and
+rekey pages. `page_quantum` accepts 1–64 for a bounded turn before a worker
+must compete again for a transfer lease. Leave time for existing leases
+to expire before rolling back to readers without the turn counter.
+
+An administrator can use `SHOW TENANT MAINTENANCE` or the Go SDK's
+`ShowTenantMaintenance` to read process counters without selecting a tenant.
+See the [sampling and load test procedure](../design/tenant-placement-controller.md#sampling-maintenance-work).
 
 After verifying all serving pins, use a private operator client to publish
 a plan. Replace the three physical IDs with the verified live IDs.

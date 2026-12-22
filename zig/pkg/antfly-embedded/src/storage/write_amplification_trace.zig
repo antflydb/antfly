@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Diagnostic-only write-amplification counting layer for Lite.
+//! Process-level write counters and diagnostic-only tracing for Lite.
 //!
-//! Every public function here is gated by `enabled` (== `builtin.is_test`),
+//! Lite tracing functions are gated by `enabled` (== `builtin.is_test`),
 //! a comptime-known constant, so every call site compiles to nothing at all
 //! outside test binaries. This module exists solely to back the
 //! `zig build lite-write-amplification` harness
@@ -37,6 +37,42 @@ const builtin = @import("builtin");
 /// True only inside test binaries. Every function below is a no-op (and,
 /// because this is comptime-known, dead code eliminated) when false.
 pub const enabled = builtin.is_test;
+
+/// Aggregate process counters for operator sampling. These measure different
+/// layers of the same writes. They must not be added as physical device bytes.
+/// No per-tenant allocations, clocks or global locks on storage hot paths.
+pub const Process = struct {
+    pub const Totals = extern struct {
+        raft_bytes: u64 = 0,
+        raft_checkpoint_bytes: u64 = 0,
+        quepaxa_bytes: u64 = 0,
+        wal_payload_bytes: u64 = 0,
+        lsm_wal_bytes: u64 = 0,
+        flush_bytes: u64 = 0,
+        compaction_bytes: u64 = 0,
+        manifest_bytes: u64 = 0,
+        posting_bytes: u64 = 0,
+        ticket_bytes: u64 = 0,
+        mapped_bytes: u64 = 0,
+        pages: u64 = 0,
+        reduced_pages: u64 = 0,
+        throttled: u64 = 0,
+        retries: u64 = 0,
+        rows: u64 = 0,
+        pub fn add(self: *@This(), more: @This()) void {
+            inline for (@typeInfo(Totals).@"struct".field_names) |field| @field(self.*, field) +%= @field(more, field);
+        }
+    };
+    var counts: Totals = .{};
+    pub fn record(comptime field: std.meta.FieldEnum(Totals), bytes: u64) void {
+        if (bytes != 0) _ = @atomicRmw(u64, &@field(counts, @tagName(field)), .Add, bytes, .monotonic);
+    }
+    pub fn snapshot() Totals {
+        var result: Totals = .{};
+        inline for (@typeInfo(Totals).@"struct".field_names) |field| @field(result, field) = @atomicLoad(u64, &@field(counts, field), .monotonic);
+        return result;
+    }
+};
 
 pub const Stage = enum(u8) {
     primary_commit,

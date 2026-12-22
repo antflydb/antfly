@@ -92,7 +92,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
     for (x.table.columns, fields) |column, *out| out.* = column.name;
     const backend = state.native;
     task.stage = .scan;
-    const limit = if (x.server.tenantProfile().?.placement.transfers) |b| @min(batch_size, b.page_rows) else batch_size;
+    const limit = if (x.server.tenantProfile().?.placement.transfers) |b| @min(batch_size, b.page_rows, attempt.page_rows) else batch_size;
     const cursor = try backend.vtable.open_scan.?(backend.ptr, a, x.table, .{
         .fields = fields,
         .primary_order = true,
@@ -134,6 +134,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
             const id = try managed.mappingKey(a, x.table.id, x.bounds.from, row.id);
             try tx.observe(a, id, null);
             try tx.put(a, id, managed.Mapping{ .old = row.id, .new = key });
+            local.storage_write_amplification_trace.Process.record(.mapped_bytes, id.len + tx.writes.items[tx.writes.items.len - 1].value.len);
             if (task.retention == null) task.retention = .{ .bytes = if (task.rows == 0) 0 else null };
             if (task.retention.?.bytes) |n| {
                 task.retention.?.bytes = try std.math.add(u64, n, id.len + tx.writes.items[tx.writes.items.len - 1].value.len);
@@ -167,7 +168,7 @@ pub fn advance(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         if (item.row) |doc| try batch.inserts.object.put(a, item.key, doc) else try deletes.append(a, item.key);
     }
     batch.deletes = deletes.items;
-    if (profile.placement.transfers != null) try @import("tenant_controller.zig").chargeTable(x, table, &tx, attempt.id, batch, done);
+    if (profile.placement.transfers != null) try @import("tenant_controller.zig").chargeTable(x, table, &tx, attempt.id, batch, done or task.phase == .validating);
     task.stage = .publish;
     if (prepared.len != 0) {
         _ = try state.publishNative(a, prepared, batch, predicates, tx);

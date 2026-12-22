@@ -252,6 +252,25 @@ def test_outage_counts_only_interior_rounds(monkeypatch):
     assert result["verified_tenants"] == [1, 1, 1]
 
 
+def test_measure_each_maintenance_process_before_aggregation():
+    from tenant_migration_capacity import COUNTERS, check_limits, counter_delta
+
+    start = dict.fromkeys(COUNTERS, 10)
+    end = dict.fromkeys(COUNTERS, 42)
+    delta = counter_delta({"a": start, "b": start}, {"a": end, "b": end})
+    assert delta["lsm_wal_bytes"] == 64
+    with pytest.raises(ValueError, match="reset"):
+        counter_delta(
+            {"a": start, "b": start}, {"a": end, "b": dict(end, raft_bytes=0)}
+        )
+    with pytest.raises(ValueError):
+        counter_delta({"a": start}, {"b": end})
+    with pytest.raises(AssertionError):
+        check_limits({"counters": delta}, {"max_lsm_wal_bytes": 63})
+    with pytest.raises(AssertionError):
+        check_limits({"moves_per_second": 3}, {"min_moves_per_second": 4})
+
+
 def test_outage_covers_non_coprime_populations(monkeypatch):
     states = iter(["ok"] + ["offline"] * 20 + ["ok"])
     monkeypatch.setattr(runner, "probe_data_listener", lambda _: next(states))

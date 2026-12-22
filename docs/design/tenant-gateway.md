@@ -112,3 +112,33 @@ by sending an empty POST to /db/v1/sql with X-Antfly-SQL-Probe set to 12 and
 X-Antfly-SQL-Fence set to capability-probe-v12. Check the capability and
 empty completion receipt on that socket before dispatch. Private settlement
 and acknowledgement still require a separate operator credential.
+
+### Distributed completion and voter recovery
+
+Raft and QuePaxa use the same catalog operations for protocol readiness,
+registration reads and registration changes. A gateway must qualify the
+actual connection. A version string, a healthy catalog, or a successful
+document lookup alone cannot establish that a SQL writer has durable
+completion support. For a data-only ingress topology, probe every data
+server and keep the catalog endpoints private. Never route a SQL request
+to a catalog health endpoint.
+
+The catalog checks the authenticated service and the operation-specific
+read or administrative grant, then checks the required decoder version.
+A read uses the backend's linearizable cut. A write validates the current
+owner and command under the mutation lock before submission and verifies
+the applied registration after commit. A QuePaxa prefix mismatch before
+application permits a fresh preflight. A timeout after submission can
+leave the outcome unknown. Keep the receipt for resolution and avoid
+blindly replaying the SQL statement or acknowledging an unknown result.
+
+An already terminal synchronous write can return a known empty receipt.
+For outstanding work, preserve the issuer's registration journal and the
+transaction owner's durable state across replacement. A catalog majority
+alone cannot recover an erased transaction owner. Keep the same voter
+identity, volume and group incarnation when restarting a process. The
+six-process tests `test_tenant_gateway_sdk` and
+`test_tenant_managed_completion` exercise both backends with
+`ANTFLY_E2E_QUEPAXA=1`. The latter prepares an independent live
+registration, stops one catalog voter, finishes the registration through
+another voter and verifies recovery and idempotent acknowledgement.

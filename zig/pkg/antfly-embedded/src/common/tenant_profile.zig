@@ -219,7 +219,10 @@ pub const Profile = struct {
         try self.placement.validate(self.placement.tenant_index_ranges or staging.len != 0 or for (self.tables) |t| {
             if (t.tenant_keys or t.exclusive_tenant != null) break true;
         } else false);
+        const foreground = if (self.placement.transfers) |b| b.foreground_slots else 0;
+        if (foreground >= self.max_concurrent_requests or (self.placement.shared_slots != null and foreground >= self.placement.shared_slots.?)) return error.InvalidConfig;
         for (self.placement.overrides) |r| {
+            if (foreground >= (r.limits.concurrency orelse self.max_concurrent_requests)) return error.InvalidConfig;
             if (r.consensus_groups == .partition) {
                 for (self.tables) |t| {
                     const part = t.partition orelse continue;
@@ -443,6 +446,15 @@ pub const Admission = struct {
         return self.admit(a, tenant, limits.concurrency orelse profile.max_concurrent_requests, profile.placement.shared_slots, limits.reserved_slots, 1);
     }
 
+    /// Apply the reservation inside the same admission critical section as
+    /// foreground requests. Count all in-flight work against the lower cap.
+    pub fn acquireMaintenance(self: *Admission, a: Allocator, tenant: []const u8, profile: Profile) !Lease {
+        const limits = profile.placement.forTenant(tenant).limits;
+        const floor = if (profile.placement.transfers) |b| b.foreground_slots else 0;
+        const pool = if (profile.placement.shared_slots) |n| n -| floor else null;
+        return self.admit(a, tenant, (limits.concurrency orelse profile.max_concurrent_requests) -| floor, pool, limits.reserved_slots, 1);
+    }
+
     pub fn acquireUnits(self: *Admission, a: Allocator, tenant: []const u8, limit: ?u16, shared: ?u32, units: u16) !Lease {
         return self.admit(a, tenant, limit orelse std.math.maxInt(u16), shared, 0, units);
     }
@@ -514,6 +526,22 @@ test "profile refuses ambiguous, missing, stale and deactivated table generation
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{ shared, shared } }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 1 }} }).validate());
     try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 2, .shared_reference = true, .tenant_keys = true }} }).validate());
+}
+
+test "maintenance leaves tenant and aggregate headroom for foreground work" {
+    const a = std.testing.allocator;
+    var gate: Admission = .{};
+    defer gate.deinit(a);
+    var p: Profile = .{ .tables = &.{}, .max_concurrent_requests = 2, .placement = .{ .shared_slots = 2, .transfers = .{ .foreground_slots = 1 } } };
+    try p.validate();
+    const first = try gate.acquireMaintenance(a, "a", p);
+    defer first.release();
+    try std.testing.expectError(error.TenantOverloaded, gate.acquireMaintenance(a, "a", p));
+    try std.testing.expectError(error.TenantOverloaded, gate.acquireMaintenance(a, "b", p));
+    const read = try gate.acquireRequest(a, "a", p);
+    defer read.release();
+    p.placement.transfers.?.foreground_slots = 2;
+    try std.testing.expectError(error.InvalidConfig, p.validate());
 }
 
 test "weighted document requests release their exact charge and never enqueue" {

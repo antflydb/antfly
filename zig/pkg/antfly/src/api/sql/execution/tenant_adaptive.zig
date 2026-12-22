@@ -62,6 +62,7 @@ const Store = struct {
         self.budget.writes += 1;
         if (self.budget.writes > 4096 or value.len > layout.max_record or self.budget.bytes_written > self.x.rule().limits.index_write_bytes) return error.SqlProgramLimitExceeded;
         try self.writes.?.append(self.x.a, .{ .key = try self.x.a.dupe(u8, key), .value = try self.x.a.dupe(u8, value) });
+        @import("antfly_local_sources").storage_write_amplification_trace.Process.record(.posting_bytes, key.len + value.len);
     }
 
     pub fn remove(self: Store, key: S) !void {

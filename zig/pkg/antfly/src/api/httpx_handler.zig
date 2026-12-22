@@ -10321,7 +10321,7 @@ pub const AntflyApiHandler = struct {
                 },
             };
             if (result) |status| return ctx.status(200).json(sql_wire.SQLResponse{
-                .columns = &.{.{ .name = if (cmd.migration != null) "migration" else "placement", .type = .string }},
+                .columns = &.{.{ .name = if (cmd.maintenance_stats) "maintenance" else if (cmd.migration != null) "migration" else "placement", .type = .string }},
                 .rows = &.{&.{.{ .string = status }}},
                 .rows_affected = 0,
                 .command_tag = "SHOW",

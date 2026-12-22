@@ -21,6 +21,36 @@ const storage_source_options = @import("storage_source_options");
 const native = @import("antfly_local_sources").storage_wal;
 const client = @import("kernel_wal_client.zig");
 
+const Process = @import("antfly_local_sources").storage_write_amplification_trace.Process;
+extern fn antfly_process_write_totals_v1(out: *Process.Totals) callconv(.c) void;
+
+extern fn antfly_replication_bytes_v1(raft: u64, checkpoint: u64, quepaxa: u64) callconv(.c) void;
+pub fn recordReplication(raft: u64, checkpoint: u64, quepaxa: u64) void {
+    if (storage_source_options.control_only) {
+        antfly_replication_bytes_v1(raft, checkpoint, quepaxa);
+    } else {
+        Process.record(.raft_bytes, raft);
+        Process.record(.raft_checkpoint_bytes, checkpoint);
+        Process.record(.quepaxa_bytes, quepaxa);
+    }
+}
+
+pub fn recordRaft(bytes: usize, checkpoint: bool) void {
+    recordReplication(bytes, if (checkpoint) bytes else 0, 0);
+}
+
+pub fn processWriteTotals() Process.Totals {
+    var totals = Process.snapshot();
+    // Split builds link two independent owners. A monolithic test process
+    // already sees both control and storage through a single module.
+    if (storage_source_options.control_only) {
+        var storage: Process.Totals = undefined;
+        antfly_process_write_totals_v1(&storage);
+        totals.add(storage);
+    }
+    return totals;
+}
+
 pub const WAL = if (storage_source_options.control_only) client.WAL else native.WAL;
 pub const WalOptions = if (storage_source_options.control_only) client.WalOptions else native.WalOptions;
 pub const WalEntry = if (storage_source_options.control_only) client.WalEntry else native.WalEntry;

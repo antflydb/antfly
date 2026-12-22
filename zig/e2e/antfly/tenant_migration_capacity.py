@@ -144,6 +144,45 @@ class MigrationSample:
         }
 
 
+COUNTERS = {
+    "raft_bytes",
+    "raft_checkpoint_bytes",
+    "quepaxa_bytes",
+    "wal_payload_bytes",
+    "lsm_wal_bytes",
+    "flush_bytes",
+    "compaction_bytes",
+    "manifest_bytes",
+    "posting_bytes",
+    "ticket_bytes",
+    "mapped_bytes",
+    "pages",
+    "reduced_pages",
+    "throttled",
+    "retries",
+    "rows",
+}
+
+
+def counter_delta(before, after):
+    """Reject node-local resets before aggregating. Layers overlap."""
+    if not before or before.keys() != after.keys():
+        raise ValueError("maintenance process set changed")
+    delta = dict.fromkeys(COUNTERS, 0)
+    for node, start in before.items():
+        end = after[node]
+        for sample in (start, end):
+            if sample.keys() != COUNTERS or any(
+                type(n) is not int or n < 0 for n in sample.values()
+            ):
+                raise ValueError("invalid maintenance sample")
+        for field in COUNTERS:
+            if end[field] < start[field]:
+                raise ValueError("maintenance counter reset")
+            delta[field] += end[field] - start[field]
+    return delta
+
+
 def check_limits(report, limits):
     """Always check correctness. Hardware-specific thresholds are opt-in."""
     for metric, limit in limits.items():
@@ -151,6 +190,8 @@ def check_limits(report, limits):
             metric
             not in {
                 "min_qps",
+                "min_moves_per_second",
+                *("max_" + field for field in COUNTERS),
                 "max_other_p99_ratio",
                 "max_peak_rss_bytes",
                 "max_rss_growth_bytes",
@@ -161,8 +202,19 @@ def check_limits(report, limits):
             or limit < 0
         ):
             raise ValueError("invalid limit " + metric)
+        if metric == "min_moves_per_second":
+            if report["moves_per_second"] < limit:
+                raise AssertionError(metric)
+            continue
+        if metric[4:] in COUNTERS:
+            if report["counters"][metric[4:]] > limit:
+                raise AssertionError(metric)
+            continue
         if metric == "max_write_amplification":
-            if report["write_amplification"] > limit:
+            if (
+                report["write_amplification"] is None
+                or report["write_amplification"] > limit
+            ):
                 raise AssertionError(metric)
             continue
         for name, run in report["phases"].items():

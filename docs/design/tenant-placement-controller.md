@@ -274,6 +274,38 @@ Admission has independent layers.
   event. An oversized batch needs a larger budget or smaller writes.
   The ledger is a shared contention point only for managed transfers.
 
+### Worker scheduling under load
+
+The committed ledger remains the authority for bytes and active transfers.
+Inspection and validation do not renew a lease. The final copy page,
+completion or retirement can release it. With `page_quantum` enabled the
+ledger counts charged pages across workers and drops the lease at the end
+of a turn. A page that releases a slot still owes its entire byte charge.
+The field is omitted for normal leases. Upgrade every worker before enabling
+turns. Drain outstanding leases before a downgrade.
+
+A recovery scan reads at most eight marker keys and rotates its first
+choice on successive sweeps. It gives distinct tenants the first pass,
+then tries additional jobs for those tenants. This provides opportunities
+to run under contention. It cannot guarantee a strict global order across
+ingresses, outages or unserviceable tickets. The request admission lock
+reserves `foreground_slots` for foreground traffic before a managed job
+can start document work. It counts in-flight requests against the reduced
+tenant and shared caps. Existing document unit, maintenance and cluster
+limits continue to apply independently.
+
+With `target_page_ms` enabled, each ingress keeps 256 fixed-size timing
+estimates keyed by job and generation. Only the estimate is lost on a
+collision or restart. A successful slow page halves the row count down
+to a quarter of its ceiling, bounded below by one. A page faster than
+half the target adds up to a sixteenth of the ceiling, rounded down with
+a minimum increment of one row. A size rejection can shrink further.
+A busy admission or transfer lease backs off without repeatedly splitting
+a transaction that would fit. The feedback lock covers no network or
+storage operations. The rekey ceiling is 32 and managed replica baseline
+pages are capped at 64. The configured row limit can reduce both.
+Replay still consumes a complete event.
+
 ## Consistency and rollback
 
 Copy a bounded merge of source and destination keys, including deletes,
@@ -410,6 +442,85 @@ Set `ANTFLY_MIGRATION_LIMITS` to a JSON object with any of `min_qps`,
 `max_rss_growth_bytes` or `max_write_amplification`. Thresholds apply per
 phase except for write amplification, which covers the entire move.
 Correctness checks apply even without performance limits.
+
+### Sampling maintenance work
+
+Sample `SHOW TENANT MAINTENANCE` on each public process at both boundaries.
+Subtract per process before aggregating. Reject a changed process set,
+restart, or regressing counter. The SQL result has a single string column
+named `maintenance` containing JSON. Counters are monotonic process totals
+with no tenant labels. Sampling is approximate across concurrent writes.
+
+| Fields | Interpretation |
+| --- | --- |
+| `raft_bytes`, `raft_checkpoint_bytes` | Encoded Raft persistence including the checkpoint subset |
+| `quepaxa_bytes` | Synced QuePaxa log frame payloads |
+| `wal_payload_bytes`, `lsm_wal_bytes` | Generic WAL payloads and LSM WAL appends at different layers |
+| `manifest_bytes`, `flush_bytes`, `compaction_bytes` | LSM metadata, flushed runs and compaction outputs |
+| `posting_bytes`, `ticket_bytes`, `mapped_bytes` | Prepared index and control records, including attempts that can lose a race |
+| `pages`, `rows`, `reduced_pages` | Successful local worker calls, row progress and calls below the configured ceiling |
+| `retries`, `throttled` | Failed worker calls and the subset blocked by capacity |
+
+These layers overlap. Never sum them to estimate device writes. All
+co-located workloads contribute. Catalog-only processes are outside the
+SQL sample. Use process or device measurements for total amplification.
+The benchmark samples each phase and the full operation separately,
+including gaps for control statements only in the full interval.
+
+Run matched controls with the same size, worker settings and minimum
+seconds per phase. `read_only` keeps both datasets stationary.
+`conversion` runs only the legacy rewrites. `placement` only changes
+owner. `combined` runs both and is the default. A run with no conversion
+reports zero moved rows and null rewrite amplification.
+
+```sh
+for control in read_only conversion placement combined
+do
+  ANTFLY_MIGRATION_CONTROL="$control" ANTFLY_MIGRATION_TENANTS=1000 \
+  ANTFLY_MIGRATION_ROWS=512 ANTFLY_MIGRATION_SECONDS=30 \
+  ANTFLY_MIGRATION_REPORT="$control.json" \
+  uv run pytest -s test_tenant_failover.py::test_tenant_migration_capacity || exit 1
+done
+```
+
+Use `ANTFLY_MIGRATION_TARGET_MS` and `ANTFLY_MIGRATION_QUANTUM` to change
+the default test values of 2000 and 2. A minimum window keeps issuing
+foreground reads after a fast phase completes. Increase the copy size
+until the migration itself spans the desired measurement interval.
+`min_moves_per_second` and `max_` followed by any counter name apply to
+the whole operation. Set application thresholds using repeated runs on
+the intended hardware.
+
+### Matched migration controls
+
+A six-process local Raft run used 1,000 registrations, two 512-row
+relations, a ten-second minimum per phase, a 32-row ceiling, a two-second
+page target, a two-page turn and two reserved foreground slots. Each
+control includes its own baseline. The intervals differ in length because
+they follow the work to completion. Treat these byte totals as observations
+of complete operations. Subtracting them would mix different durations
+and different amounts of foreground work.
+
+| Control | Process writes | Raft | Of which checkpoints | LSM WAL | Flush | Compaction | Rows/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| read_only | 18,776,064 | 9,143,278 | 7,851,247 | 10,857,229 | 1,005,935 | 1,422,422 | — |
+| placement | 210,165,760 | 93,817,880 | 86,680,620 | 107,822,343 | 10,396,333 | 10,602,425 | — |
+| conversion | 1,115,906,048 | 542,897,080 | 510,493,262 | 608,844,670 | 59,286,564 | 59,395,915 | 5.91 |
+| combined | 1,383,354,368 | 682,092,713 | 642,333,015 | 761,782,271 | 72,830,602 | 72,888,466 | 4.86 |
+
+In the combined run, 1,024 source rows comprised 68,388 bytes. The mapping
+used 171,008 bytes. All searches returned the expected first result and one
+foreground request retried. Neighbour p99 rose from 94.5 ms at baseline to
+218.5 ms during promotion. The workers completed 146 calls, four with
+smaller page budgets. Of 38 unsuccessful calls, 34 reported capacity
+pressure.
+
+Checkpoints accounted for 94% of measured Raft bytes in that run. Total
+process writes reached 20,228 times the small logical source payload. Measure
+checkpoint frequency and size on a representative deployment before raising
+worker limits. These single-host debug runs shared resources with builds
+and other tests. They do not establish sustainable throughput. The earlier
+measurements below predate this scheduler and its counters.
 
 ### Local capacity observations
 

@@ -75,10 +75,13 @@ pub const Budget = struct {
     bytes_per_second: u64 = 100 << 20,
     page_rows: u8 = 64,
     meter_reads: bool = false,
+    target_page_ms: u32 = 0,
+    foreground_slots: u16 = 0,
+    page_quantum: u8 = 0,
 
     pub fn validate(self: Budget) !void {
         if (self.concurrent == 0 or self.concurrent > 256 or self.lease_ms < 1000 or self.lease_ms > 300000 or
-            self.bytes_per_second < 2 << 20 or self.page_rows == 0 or self.page_rows > 128) return error.InvalidConfig;
+            self.bytes_per_second < 2 << 20 or self.page_rows == 0 or self.page_rows > 128 or self.target_page_ms > 30000 or self.page_quantum > 64) return error.InvalidConfig;
     }
 };
 
@@ -159,8 +162,92 @@ pub const Work = struct {
 // A renewed worker and a replacement can race, but the ledger version is
 // a predicate of the same commit as the page and the position. Expiration
 // only releases capacity. It cannot publish a stale page.
+/// Per-ingress feedback only. A collision evicts an estimate, never a quota,
+/// lease, or cursor. No scheduler lock spans storage or network I/O.
+pub const Governor = struct {
+    const Sample = struct { tag: u64 = 0, rows: u8 = 0, resume_ns: u64 = 0 };
+    mutex: std.Io.Mutex = .init,
+    samples: [256]Sample = @splat(.{}),
+
+    pub const Turn = struct { tag: u64, rows: u8, ceiling: u8, start: u64, target: u64 };
+    pub fn begin(self: *Governor, id: S, generation: u64, budget: Budget, ceiling: u8, at: u64) ?Turn {
+        const tag = std.hash.Wyhash.hash(generation, id);
+        const cap = @min(budget.page_rows, ceiling);
+        var turn: Turn = .{ .tag = tag, .rows = cap, .ceiling = cap, .start = at, .target = @as(u64, budget.target_page_ms) * std.time.ns_per_ms };
+        if (turn.target == 0) return turn;
+        self.mutex.lockUncancelable(std.Options.debug_io);
+        defer self.mutex.unlock(std.Options.debug_io);
+        const sample = self.samples[tag % self.samples.len];
+        if (tag == sample.tag and sample.rows != 0) {
+            if (sample.resume_ns > at) return null;
+            turn.rows = @min(sample.rows, cap);
+        }
+        return turn;
+    }
+
+    pub const Result = enum { success, busy, oversized };
+
+    pub fn finish(self: *Governor, turn: Turn, at: u64, result: Result) void {
+        if (turn.target == 0) return;
+        const elapsed = at -| turn.start;
+        // Storage and replication have a fixed per-commit cost. Cutting
+        // every slow page down to a single row can amplify that cost. A
+        // busy lease needs a delay, not a smaller transaction. Only an
+        // actual size limit may force a page below the latency floor.
+        const floor = @min(turn.rows, @max(1, turn.ceiling / 4));
+        const next = switch (result) {
+            .busy => turn.rows,
+            .oversized => @max(1, turn.rows / 2),
+            .success => if (elapsed > turn.target) @max(floor, turn.rows / 2) else if (elapsed < turn.target / 2) @min(turn.ceiling, turn.rows +| @max(1, turn.ceiling / 16)) else turn.rows,
+        };
+        self.mutex.lockUncancelable(std.Options.debug_io);
+        defer self.mutex.unlock(std.Options.debug_io);
+        self.samples[turn.tag % self.samples.len] = .{ .tag = turn.tag, .rows = next, .resume_ns = if (result != .success) at +| @min(turn.target, std.time.ns_per_s) else 0 };
+    }
+};
+
+test "migration feedback shrinks, backs off and recovers within the configured ceiling" {
+    var g: Governor = .{};
+    const b: Budget = .{ .page_rows = 12, .target_page_ms = 100 };
+    const ms = std.time.ns_per_ms;
+    const first = g.begin("a", 1, b, 32, 0).?;
+    try std.testing.expectEqual(12, first.rows);
+    g.finish(first, 101 * ms, .success);
+    const slow = g.begin("a", 1, b, 32, 102 * ms).?;
+    try std.testing.expectEqual(6, slow.rows);
+    g.finish(slow, 103 * ms, .oversized);
+    try std.testing.expect(g.begin("a", 1, b, 32, 150 * ms) == null);
+    const ready = g.begin("a", 1, b, 32, 204 * ms).?;
+    try std.testing.expectEqual(3, ready.rows);
+    g.finish(ready, 405 * ms, .success);
+    const floor = g.begin("a", 1, b, 32, 406 * ms).?;
+    try std.testing.expectEqual(3, floor.rows);
+    g.finish(floor, 407 * ms, .busy);
+    const resumed = g.begin("a", 1, b, 32, 508 * ms).?;
+    try std.testing.expectEqual(3, resumed.rows);
+    g.finish(resumed, 509 * ms, .success);
+    try std.testing.expectEqual(4, g.begin("a", 1, b, 32, 510 * ms).?.rows);
+    try std.testing.expectEqual(12, g.begin("a", 2, b, 32, 510 * ms).?.rows);
+    try std.testing.expectEqual(2, g.begin("a", 1, b, 2, 510 * ms).?.rows);
+}
+
+test "turns release leases across ingresses without refunding a single byte" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b: Budget = .{ .page_quantum = 2 };
+    const held = try (Ledger{}).charge(a, b, "a", 1000, 100, false);
+    try std.testing.expectError(error.TenantOverloaded, held.charge(a, b, "b", 1001, 1, false));
+    const yielded = try held.charge(a, b, "a", 1002, 200, false);
+    try std.testing.expectEqual(0, yielded.slots.len);
+    const other = try yielded.charge(a, b, "b", 1003, 50, false);
+    try std.testing.expectEqual(350, other.used);
+    try std.testing.expectError(error.InvalidConfig, (Budget{ .page_quantum = 65 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Budget{ .target_page_ms = 30001 }).validate());
+}
+
 pub const Ledger = struct {
-    const Slot = struct { key: [32]u8, until_ms: u64 };
+    const Slot = struct { key: [32]u8, until_ms: u64, pages: ?u8 = null };
     slots: []const Slot = &.{},
     second: u64 = 0,
     used: u64 = 0,
@@ -175,18 +262,20 @@ pub const Ledger = struct {
         std.crypto.hash.Blake3.hash(identity, &digest, .{});
         var slots: std.ArrayList(Slot) = .empty;
         errdefer slots.deinit(a);
+        var pages: u8 = 1;
         var renewed = false;
         for (self.slots) |slot| {
             if (slot.until_ms <= now) continue;
             if (std.meta.eql(digest, slot.key)) {
                 renewed = true;
+                pages +|= slot.pages orelse 0;
                 continue;
             }
             try slots.append(a, slot);
         }
         if (!renewed and slots.items.len >= budget.concurrent and (!done or bytes != 0)) return error.TenantOverloaded;
-        if (!done) {
-            try slots.append(a, .{ .key = digest, .until_ms = now +| budget.lease_ms });
+        if (!done and (budget.page_quantum == 0 or pages < budget.page_quantum)) {
+            try slots.append(a, .{ .key = digest, .until_ms = now +| budget.lease_ms, .pages = if (budget.page_quantum == 0) null else pages });
         }
         return .{ .slots = try slots.toOwnedSlice(a), .second = second, .used = used + bytes };
     }

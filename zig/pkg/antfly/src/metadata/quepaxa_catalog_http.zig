@@ -715,6 +715,10 @@ fn AdapterFor(comptime Group: type) type {
             switch (input) {
                 .snapshot => return operations.snapshotJson(&session, a, request),
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
+                .sql_completion_ready, .sql_completion_reference => return operations.callSqlCompletion(&session, a, request, input),
+                // A prefix mismatch proves this proposal was never applied.
+                // Preserve unknown outcomes for the issuer's durable outbox.
+                .sql_completion_reference_mutate => return retryUnapplied(&session, request, operations.callSqlCompletion, .{ a, request, input }),
                 .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
