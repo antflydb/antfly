@@ -21168,21 +21168,34 @@ pub const DataServer = struct {
         if (remaining == 0) return error.DeadlineExceeded;
         const deadline = self.dataRaftMonotonicNs() +| remaining;
         var budget = ObservationBudget{ .deadline = platform_time.monotonicNs() +| remaining };
-        var desc = try owner.loadDescriptorWithDeadline(alloc, group, table, until);
-        defer desc.deinit(alloc);
+        const recovery_api = @import("statement_recovery.zig");
         const participant = try @import("statement_entry.zig").transactionId(req);
         while (true) {
             try cancellation.check();
             try fence.admission_cancellation.check();
             if (platform_time.monotonicNs() >= budget.deadline) return error.DeadlineExceeded;
-            const input = (try self.sampleStatementAdmission(alloc, group, table, fence, desc, req, .{
+            var desc = owner.loadDescriptorWithDeadline(alloc, group, table, until) catch |err| {
+                if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
+                try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
+                continue;
+            };
+            const input = (self.sampleStatementAdmission(alloc, group, table, fence, desc, req, .{
                 .discovery = .catalog,
                 .visibility_cancellation = cancellation,
                 .write_route_fence = fence,
                 .allow_remote_forward = false,
                 .forwarded_participant_only = authority == .forwarded_catalog,
                 .expired_coordinator = if (recovery) |operation| operation.expired else null,
-            }, deadline)) orelse return;
+            }, deadline) catch |err| {
+                desc.deinit(alloc);
+                if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
+                try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
+                continue;
+            }) orelse {
+                desc.deinit(alloc);
+                return;
+            };
+            defer desc.deinit(alloc);
             const prefix = input.before.quepaxa orelse return error.ReadUnavailable;
             if (recovery) |operation| {
                 // Decision fanout can overlap a remount. Validate the original
@@ -21219,8 +21232,12 @@ pub const DataServer = struct {
                     .history_commit_ns = if (@import("history_clock_entry.zig").eligible(req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
                 },
             } }) catch |err| switch (err) {
-                // Only a rejected prefix is safe to resample. Never repeat
-                // a dispatched mutation after an ambiguous quorum result.
+                // Only the pre-dispatch owner check and a certified prefix
+                // rejection may repeat. Never classify raw storage errors here.
+                error.MountedOwnerPending => {
+                    try self.waitForStatementObservation(&budget, err);
+                    continue;
+                },
                 error.PrefixChanged => {
                     try self.waitForStatementObservation(&budget, error.ReadUnavailable);
                     continue;

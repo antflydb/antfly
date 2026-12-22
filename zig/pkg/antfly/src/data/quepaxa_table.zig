@@ -1451,7 +1451,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = read.fence.route.group_id;
             const quorum = try self.statementWait(read);
             var prefix: Peer.AppliedPrefix = undefined;
-            var current = try captureMountedStatement(ptr, read, &prefix);
+            var current = captureMountedStatement(ptr, read, &prefix) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
             current.proof.quepaxa.?.mount_generation = expected.proof.quepaxa.?.mount_generation;
             if (!std.meta.eql(current.proof, expected.proof) or !std.meta.eql(current.observed.progress.binding, expected.observed.progress.binding) or
                 !std.meta.eql(current.observed.participant, expected.observed.participant)) return error.PrefixChanged;
@@ -1519,7 +1519,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const random = entropy.interface();
             const id = if (identity) |request| request.id else random.int(u128) | 1;
             const index = chosen: {
-                var gate = try self.admitStatement(alloc, read, action, target);
+                var gate = self.admitStatement(alloc, read, action, target) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
                 defer gate.deinit();
                 _ = try quorum.nextWait();
                 var dispatched = false;

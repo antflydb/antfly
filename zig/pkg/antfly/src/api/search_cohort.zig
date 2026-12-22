@@ -427,6 +427,10 @@ pub const CaptureQueue = struct {
         pub fn canRediscoverOwner(self: *const Turn, err: anyerror) bool {
             if (self.phase != .route and self.phase != .admit) return false;
             return switch (err) {
+                // A restarted voter may be registered before its local
+                // storage owner has remounted. Only the admission barrier
+                // may rediscover it under the original statement budget.
+                error.StorageReadTemporarilyUnavailable, error.UnknownGroup => self.phase == .admit,
                 error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => true,
                 else => false,
             };
@@ -547,6 +551,8 @@ test "retained read client search cohort rediscovers missing leaders only before
     for (std.enums.values(CaptureQueue.Turn.Phase)) |phase| {
         turn.enter(phase, 7);
         try std.testing.expectEqual(phase == .route or phase == .admit, turn.canRediscoverOwner(error.GroupLeaderUnavailable));
+        try std.testing.expectEqual(phase == .admit, turn.canRediscoverOwner(error.StorageReadTemporarilyUnavailable));
+        try std.testing.expectEqual(phase == .admit, turn.canRediscoverOwner(error.UnknownGroup));
         try std.testing.expect(!turn.canRediscoverOwner(error.ConnectionResetByPeer));
         try std.testing.expect(!turn.canRediscoverOwner(error.Canceled));
         try std.testing.expect(!turn.canRediscoverOwner(error.RowPolicyDenied));

@@ -48,6 +48,15 @@ pub fn retryStatementObservation(err: anyerror) bool {
     };
 }
 
+/// Classify only descriptor, prefix and admission reads. An identical
+/// storage error after proposal is ambiguous and must never enter here.
+pub fn beforeMountedProposal(err: anyerror) anyerror {
+    return switch (err) {
+        error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup => error.MountedOwnerPending,
+        else => err,
+    };
+}
+
 /// Used only between read-only attempts after releasing owner and Raft
 /// locks. Never wrap an append, a delivery or a transaction in this loop.
 pub const ObservationBudget = struct {
@@ -55,6 +64,14 @@ pub const ObservationBudget = struct {
     pause: u64 = std.time.ns_per_ms,
 
     pub fn delay(self: *@This(), err: anyerror, now: u64) !u64 {
+        if (err == error.MountedOwnerPending) {
+            // Reacquiring a cold owner may outlast a single latch conflict.
+            // No lease or prepared proposal is held between observations.
+            const wait = self.pause;
+            if (self.deadline -| now <= wait) return error.StorageReadTemporarilyUnavailable;
+            self.pause = @min(25 * std.time.ns_per_ms, wait * 2);
+            return wait;
+        }
         const wait = self.pause;
         if (!retryStatementObservation(err) or wait > 4 * std.time.ns_per_ms or self.deadline -| now <= wait) return err;
         self.pause *= 2;
@@ -74,6 +91,21 @@ test "retained read client search cohort bounds coordinator recapture without re
     try std.testing.expectError(error.ReadUnavailable, b.delay(error.ReadUnavailable, 7 * ms));
     var short = ObservationBudget{ .deadline = ms };
     try std.testing.expectError(error.ReadUnavailable, short.delay(error.ReadUnavailable, 0));
+}
+
+test "retained read client search cohort bounds cold admission without retrying ambiguous writes" {
+    const ms = std.time.ns_per_ms;
+    var budget = ObservationBudget{ .deadline = 100 * ms };
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Canceled, error.TopologyChanged, error.RowPolicyDenied, error.ConnectionResetByPeer }) |failure| {
+        try std.testing.expectError(failure, budget.delay(beforeMountedProposal(failure), 0));
+    }
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(error.StorageReadTemporarilyUnavailable, 0));
+    var now: u64 = 0;
+    for ([_]u64{ 1, 2, 4, 8, 16, 25, 25 }) |pause| {
+        try std.testing.expectEqual(pause * ms, try budget.delay(beforeMountedProposal(error.StorageReadTemporarilyUnavailable), now));
+        now += pause * ms;
+    }
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(beforeMountedProposal(error.UnknownGroup), now));
 }
 
 // Recovery has at most three passes over a validated, fixed-size roster.

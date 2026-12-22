@@ -28,6 +28,13 @@ const time = @import("antfly_platform").time;
 
 fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), status: u16, acknowledged: bool, body: []const u8) ?anyerror {
     if (status != 503 or !acknowledged) return null;
+    // A registered peer can be recovering a catalog group. Preserve
+    // its precise admission failure only before a handle exists. The
+    // caller must recertify the route, never reuse the rejected client.
+    if (operation == .admit) {
+        if (std.mem.eql(u8, body, "UnknownGroup")) return error.UnknownGroup;
+        if (std.mem.eql(u8, body, "StorageReadTemporarilyUnavailable")) return error.StorageReadTemporarilyUnavailable;
+    }
     // A remote nonblocking capture must report the same contention as
     // a local one. The cohort owns cleanup and the bounded wait budget.
     if (std.mem.eql(u8, body, "Backpressured")) return switch (operation) {
@@ -890,7 +897,10 @@ fn consumerTests() type {
                 };
                 try std.testing.expectEqual(@as(?anyerror, if (expected) error.ReadUnavailable else null), unpublishedAdmissionError(operation, 503, true, "ReadUnavailable"));
                 try std.testing.expectEqual(@as(?anyerror, if (pressure) error.Backpressured else null), unpublishedAdmissionError(operation, 503, true, "Backpressured"));
-                for ([_][]const u8{ "ReadUnavailable", "Backpressured" }) |reason| {
+                for ([_]anyerror{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable }) |failure| {
+                    try std.testing.expectEqual(@as(?anyerror, if (operation == .admit) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
+                }
+                for ([_][]const u8{ "ReadUnavailable", "Backpressured", "UnknownGroup", "StorageReadTemporarilyUnavailable" }) |reason| {
                     try std.testing.expect(unpublishedAdmissionError(operation, 503, false, reason) == null);
                     try std.testing.expect(unpublishedAdmissionError(operation, 409, true, reason) == null);
                 }
@@ -1249,6 +1259,9 @@ fn consumerTests() type {
                 .{ .status = 409 },
                 .{ .body = "RelationalCheckViolation\n" },
                 .{ .body = "PrivateProviderSecret" },
+                .{ .operation = .admit, .status = 503, .body = "UnknownGroup", .expected = error.UnknownGroup },
+                .{ .operation = .admit, .status = 503, .body = "UnknownGroup", .ack = false },
+                .{ .operation = .admit, .status = 503, .body = "StorageReadTemporarilyUnavailable", .expected = error.StorageReadTemporarilyUnavailable },
                 .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .ack = false },
                 .{ .operation = .admit, .status = 409, .body = "TopologyChanged" },
