@@ -8188,6 +8188,14 @@ interval. The original pattern still runs before LIMIT. Leading wildcards,
 negation, case folding, escapes and patterns over 1,024 bytes disable
 this optimization.
 
+Equality on `left(_id, n)`, `substr(_id, 1, n)` or `substring(_id, 1, n)`
+uses the UTF-8 character count of the comparison string for a positive
+literal width. A shorter string requires an exact key. A longer one cannot
+match. Equal lengths give a prefix scan. Equality on
+`split_part(_id, delimiter, 1)` can also restrict the prefix. The residual
+still checks the component boundary. Other field numbers retain the
+ordinary scan.
+
 When both inclusive bounds resolve to the same routable key, the planner
 requests a point read. It still checks the original predicate, since the
 key can fall in a gap between two members of an `IN` list. The existing
@@ -8197,13 +8205,20 @@ apply.
 Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
 `starts_with`, `strpos`, `replace`, `split_part`, `LIKE`, `ILIKE`,
 `substring` / `substr`, `left`, `right`, `trim` / `btrim`, `ltrim`, `rtrim`,
-`reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`
-and `character_length`. All operands require the corresponding grants,
-including a protected pattern, encoding, delimiter, padding width, fill
-string or slice bound inside a conditional.
+`reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`,
+`character_length`, `overlay`, `repeat` and `chr`. All operands require
+the corresponding grants, including a protected pattern, encoding,
+delimiter, padding width, fill string, repetition count, removal length
+or slice bound inside a conditional.
 The same checks cover `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`,
 `sqrt`, `power`, `mod`, `concat` and `concat_ws`, including the separator
 and each variadic input.
+
+Stripped Debug CLI `3c456403f58b` passed the six-process managed range
+test across a shard split with prepared key slices and first-component
+comparisons. A prepared left join computed the repeat count and overlay
+removal length from separately protected columns. Revoking either grant
+blocked the query. The planner test also checked a multibyte prefix.
 
 Stripped Debug CLI `7c9e3c4422d4` passed the six-process range test with
 prepared `strpos` prefixes across a split and a left join with the padding
@@ -10010,8 +10025,16 @@ literal packet. After authenticating the message, the reader concatenates
 consecutive literal packets, including literals inside one leading
 compressed container and any following it. It applies CRLF conversion
 per packet and enforces the output budget across all packets. A binary
-packet anywhere in the sequence prevents a text read. PostgreSQL 18.7
-also decoded both definite-length and indeterminate-length fixtures.
+packet anywhere in the sequence prevents a text read. The binary reader
+skips the optional literal file name and preserves payload bytes for local
+and unknown literal formats. These formats also prevent a text read.
+PostgreSQL 18.7 also decoded both definite-length and indeterminate-length
+fixtures.
+Stripped Debug CLI `3c456403f58b` matched PostgreSQL 18.7 over Pgwire for
+a named local-format literal and a compressed sequence ending in an
+unknown literal format. The codec test also rejected a damaged integrity
+check.
+
 Stripped Debug CLI `1e49aad19346` passed the prepared Pgwire comparison
 with PostgreSQL for multiple literals across a ZLIB boundary, split
 CRLF and a binary packet following text. The codec suite covers fragmented input.
@@ -12446,11 +12469,32 @@ Traversal, direct edge reads and reverse probes now check repair admission
 under the apply lease. The incoming route cache invalidates earlier hints,
 and single-group frontier expansion goes directly to its sole owner.
 
-An owning replica can rebuild an explicit-edge graph from committed,
-generation-bound edge artifacts without writing to the source. This path
-excludes TTL, producer-backed and mixed field/explicit configurations.
+Batched reverse lookups use one cursor with a separate upper bound for
+each destination. Replacing a bound invalidates the merge cursor's
+previous position across runs. The next seek or advance repositions every
+source, including runs skipped under the earlier bound. Repeated forward
+seeks under an unchanged bound still reuse the merge heap.
+
+An owning replica can rebuild ordinary adjacency from committed rows,
+generation-bound edge artifacts or both, without writing to the source.
+Explicit-only graphs skip row-key decoding during the scan. This path
+excludes TTL, producer-backed graphs and constrained topologies.
 Field-based DAGs retain their own activation check. Portable edges requiring
 a generation binding still need an authoritative writer.
+
+A field backfill can create adjacency before any corresponding edge
+artifact exists. On overwrite, ordered apply reads the old field targets
+from the existing overwrite probe and journals their keys alongside the
+new ones. Replay checks the committed state for each distinct key so a
+removed destination loses its reverse edge and a surviving contributor
+keeps its edge.
+
+Stripped Debug CLI `045978866242` passed all four encrypted APFS graph
+restart cases across Raft and QuePaxa. In the nonempty cases, a seed row
+supplied a field edge before index creation. After rotation and restart,
+one batch redirected that edge and an explicit edge. All three voter APIs
+showed the new forward and reverse edges and no reverse edge at the old
+destination, both immediately and after another rotation and restart.
 
 Stripped Debug CLI `309182a96472` passed the empty and nonempty graph
 cases on encrypted APFS with Raft and QuePaxa. Each checked adjacency
