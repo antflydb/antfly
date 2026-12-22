@@ -11935,21 +11935,16 @@ pub const MetadataHttpService = struct {
             defer store.freeStores(a, stores);
             // Metadata validates every placement in one CAS. Repairing a
             // single range cannot converge after a multi-owner election.
-            const routes = try a.dupe(TimelineActivation.Range, plan.ranges);
-            var changed = false;
-            for (routes) |*route| {
+            const observations = try a.alloc(TimelineActivation.OwnerProof.Observation, plan.ranges.len);
+            for (plan.ranges, observations) |route, *observation| {
                 const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, false) orelse return false;
-                changed = changed or !std.meta.eql(found.placement, route.placement);
-                route.placement = found.placement;
-                route.primary_root = found.primary_root;
+                var candidate = route;
+                candidate.placement = found.placement;
+                const selected = try MetadataHttpService.installationStore(stores, candidate);
+                observation.* = .{ .proof = found, .key = selected.replica_root_public_key };
             }
-            if (!changed) return false;
-            var next = plan;
-            next.ranges = routes;
-            next.placement_epoch = try std.math.add(u64, plan.placement_epoch, 1);
-            next.previous = digest;
-            if (!next.sameCut(plan)) return error.InvalidTableTransitionFence;
-            _ = try next.digest(a);
+            const next = try plan.rebind(a, observations) orelse return false;
+            try self.checkpoint();
             const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
             try self.submit(.{ .prepare_statement_timeline = bytes });
             const saved = try store.getStatementPreparationWithBudget(a, group, plan.table, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation }) orelse return error.InvalidTableTransitionFence;

@@ -132,6 +132,37 @@ pub const Intent = struct {
         return true;
     }
 
+    /// All observations, including unchanged owners, must answer the
+    /// same preparation. Never chain per-range epochs after a joint move.
+    pub fn rebind(self: Intent, a: std.mem.Allocator, observations: []const OwnerProof.Observation) !?Intent {
+        if (observations.len != self.ranges.len) return error.InvalidTimelineOwner;
+        const challenge = try self.digest(a);
+        const routes = try a.dupe(Range, self.ranges);
+        errdefer a.free(routes);
+        var changed = false;
+        for (observations, routes) |observation, *route| {
+            const previous_placement = route.placement;
+            try observation.proof.applyOwner(self, challenge, route, observation.key);
+            changed = changed or !std.meta.eql(route.placement, previous_placement);
+        }
+        if (!changed) {
+            a.free(routes);
+            return null;
+        }
+        return try self.withOwners(a, routes, challenge);
+    }
+
+    fn withOwners(self: Intent, a: std.mem.Allocator, routes: []const Range, challenge: [32]u8) !Intent {
+        if (self.placement_epoch == std.math.maxInt(u64)) return error.InvalidTableTransitionFence;
+        var next = self;
+        next.ranges = routes;
+        next.placement_epoch += 1;
+        next.previous = challenge;
+        if (!next.sameCut(self)) return error.InvalidTableTransitionFence;
+        _ = try next.digest(a);
+        return next;
+    }
+
     /// Apply the committed range baseline on each replica. The caller
     /// resolves the local member and database under the apply lease at this
     /// position. Only the selected placement can sign the metadata receipt.
@@ -1194,33 +1225,37 @@ pub const OwnerProof = struct {
         root_signing.verify(key, &payload, self.signature) catch return error.InvalidTimelineOwner;
     }
 
+    pub const Observation = struct {
+        proof: OwnerProof,
+        // Taken from the metadata store enrollment, never the RPC body.
+        key: [32]u8,
+    };
+
+    fn applyOwner(self: @This(), prior: Intent, challenge: [32]u8, route: *Range, key: [32]u8) !void {
+        if (route.quepaxa) |voter_config| {
+            if (!self.drained) return error.InvalidTimelineOwner;
+            try self.verifyPrefix(challenge, prior.table, route.group, key, voter_config);
+        } else try self.verify(challenge, prior.table, route.group, key);
+        if (std.meta.eql(self.placement, route.placement)) {
+            if (self.primary_root != route.primary_root) return error.InvalidTimelineOwner;
+            return;
+        }
+        route.placement = self.placement;
+        route.primary_root = self.primary_root;
+        if (route.quepaxa != null) _ = try prior.validateMountedRange(route.*);
+    }
+
     pub fn successor(self: @This(), a: std.mem.Allocator, prior: Intent, group: u64, key: [32]u8) !Intent {
         const challenge = try prior.digest(a);
-        if (prior.placement_epoch == std.math.maxInt(u64)) return error.InvalidTableTransitionFence;
         const routes = try a.dupe(Range, prior.ranges);
         errdefer a.free(routes);
         for (routes) |*r| {
             if (r.group != group) continue;
             if (std.meta.eql(self.placement, r.placement)) return error.InvalidTimelineOwner;
-            if (r.quepaxa) |voter_config| {
-                // Rebinding a sealed voter is not a leader election. Only
-                // a fresh, drained proof of this exact preparation can move
-                // the signer. Installation still requires its own receipt.
-                if (!self.drained) return error.InvalidTimelineOwner;
-                try self.verifyPrefix(challenge, prior.table, group, key, voter_config);
-            } else try self.verify(challenge, prior.table, group, key);
-            r.placement = self.placement;
-            r.primary_root = self.primary_root;
-            if (r.quepaxa != null) _ = try prior.validateMountedRange(r.*);
+            try self.applyOwner(prior, challenge, r, key);
             break;
         } else return error.InvalidTimelineOwner;
-        var next = prior;
-        next.ranges = routes;
-        next.placement_epoch += 1;
-        next.previous = challenge;
-        if (!next.sameCut(prior)) return error.InvalidTableTransitionFence;
-        _ = try next.digest(a);
-        return next;
+        return prior.withOwners(a, routes, challenge);
     }
 };
 
@@ -1480,4 +1515,44 @@ test "metadata raft apply store statement frontier distinguishes a voter prefix 
         }
         try std.testing.expectError(error.InvalidTimelineOwner, changed.verifyPrefix(challenge, 9, 8, signer.public_key, config));
     }
+}
+
+test "metadata raft apply store statement frontier rebinds every owner against one challenge" {
+    const a = std.testing.allocator;
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
+    const signer = root_signing.State{ .root_incarnation = 7, .seed = @splat(9), .public_key = pair.public_key.toBytes() };
+    const old = Placement{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = 6 };
+    const moved = Placement{ .node = 2, .store = 3, .replica = 2, .version = 3, .root = 7 };
+    const config = try QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 });
+    const ranges = [_]Range{
+        .{ .group = 8, .shard = 4, .range = 5, .bounds = @splat(6), .primary_root = 11, .placement = old, .quepaxa = config },
+        .{ .group = 9, .shard = 5, .range = 6, .bounds = @splat(7), .primary_root = 12, .placement = old },
+        .{ .group = 10, .shard = 6, .range = 7, .bounds = @splat(8), .primary_root = 13, .placement = moved },
+    };
+    const intent = Intent{ .metadata_group = 1, .incarnation = @splat('1'), .table = 9, .generation = 2, .definition = @splat(12), .baseline = 1, .ranges = &ranges };
+    const challenge = try intent.digest(a);
+    const prefix = QuePaxaPrefix{ .config = config, .index = 10, .hash = @splat(55) };
+    var votes = [_]OwnerProof.Observation{
+        .{ .proof = try OwnerProof.signPrefix(challenge, 9, 8, moved, 21, prefix, signer, true), .key = signer.public_key },
+        .{ .proof = try OwnerProof.sign(challenge, 9, 9, moved, 22, 5, signer), .key = signer.public_key },
+        .{ .proof = try OwnerProof.sign(challenge, 9, 10, moved, 13, 8, signer), .key = signer.public_key },
+    };
+    try std.testing.expectError(error.InvalidTimelineOwner, intent.rebind(a, votes[0..2]));
+    const rebound = (try intent.rebind(a, &votes)).?;
+    defer a.free(rebound.ranges);
+    try std.testing.expectEqual(1, rebound.placement_epoch);
+    try std.testing.expectEqualDeep(challenge, rebound.previous.?);
+    try std.testing.expectEqualDeep(intent.logicalDigest(), rebound.logicalDigest());
+    for (rebound.ranges) |route| try std.testing.expectEqualDeep(moved, route.placement);
+    const next = try rebound.digest(a);
+    try std.testing.expectError(error.InvalidTimelineOwner, rebound.rebind(a, &votes));
+    votes[2].proof = try OwnerProof.sign(next, 9, 10, moved, 13, 8, signer);
+    try std.testing.expectError(error.InvalidTimelineOwner, intent.rebind(a, &votes));
+    votes[1].proof = try OwnerProof.sign(next, 9, 9, moved, 22, 5, signer);
+    votes[0].proof = try OwnerProof.signPrefix(next, 9, 8, moved, 21, prefix, signer, true);
+    try std.testing.expect(try rebound.rebind(a, &votes) == null);
+    var stale = prefix;
+    stale.config.epoch += 1;
+    votes[0].proof = try OwnerProof.signPrefix(next, 9, 8, moved, 21, stale, signer, true);
+    try std.testing.expectError(error.InvalidTimelineOwner, rebound.rebind(a, &votes));
 }
