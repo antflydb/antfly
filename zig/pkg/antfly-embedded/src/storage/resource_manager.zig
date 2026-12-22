@@ -2072,9 +2072,9 @@ pub const ResourceManager = struct {
 
     fn trimBusy(self: *const ResourceManager, epoch: u64) bool {
         return self.physical_maintenance_stopping.load(.acquire) or
-            self.foreground_write_quiet_until_ns.load(.acquire) != epoch or
             self.maintenancePressure() != .idle or
-            self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0;
+            self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0 or
+            self.foreground_write_quiet_until_ns.load(.acquire) != epoch;
     }
 
     const Trim = struct { epoch: u64, limit: u64 };
@@ -2282,15 +2282,26 @@ pub const ResourceManager = struct {
         _ = self.foreground_query_sessions.fetchAdd(1, .release);
     }
 
-    pub fn finishForegroundQuery(self: *ResourceManager) void {
-        const previous = self.foreground_query_sessions.fetchSub(1, .acq_rel);
-        std.debug.assert(previous > 0);
-        if (previous == 1) {
-            self.foreground_query_quiet_until_ns.store(
-                self.quietWindowNowNs() +| foreground_query_maintenance_quiet_ns,
-                .release,
-            );
+    // Keep the last session visible while sampling and publishing its
+    // deadline. Otherwise an idle poll can see zero active callers and
+    // complete the previous write epoch in the middle of this release.
+    fn finishForegroundSession(self: *ResourceManager, comptime kind: enum { query, write }) void {
+        const sessions = if (kind == .write) &self.foreground_write_sessions else &self.foreground_query_sessions;
+        var active = sessions.load(.monotonic);
+        // Overlapping callers need no clock read. Only subtract early if
+        // another caller will still own the final deadline publication.
+        while (active > 1) {
+            active = sessions.cmpxchgWeak(active, active - 1, .acq_rel, .monotonic) orelse return;
         }
+        std.debug.assert(active == 1);
+        const deadline = if (kind == .write) &self.foreground_write_quiet_until_ns else &self.foreground_query_quiet_until_ns;
+        const delay = if (kind == .write) foreground_write_maintenance_quiet_ns else foreground_query_maintenance_quiet_ns;
+        deadline.store(self.quietWindowNowNs() +| delay, .release);
+        _ = sessions.fetchSub(1, .acq_rel);
+    }
+
+    pub fn finishForegroundQuery(self: *ResourceManager) void {
+        self.finishForegroundSession(.query);
     }
 
     pub const ForegroundWriteLease = struct {
@@ -2298,14 +2309,7 @@ pub const ResourceManager = struct {
 
         pub fn release(self: *ForegroundWriteLease) void {
             const manager = self.manager orelse return;
-            const previous = manager.foreground_write_sessions.fetchSub(1, .acq_rel);
-            std.debug.assert(previous > 0);
-            if (previous == 1) {
-                manager.foreground_write_quiet_until_ns.store(
-                    manager.quietWindowNowNs() +| foreground_write_maintenance_quiet_ns,
-                    .release,
-                );
-            }
+            manager.finishForegroundSession(.write);
             self.manager = null;
         }
     };
@@ -6528,6 +6532,55 @@ test "post-ingest trimming and snapshot ranges default on with independent overr
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES") orelse true, manager.dense_snapshot_ordinal_ranges);
 }
 
+test "post-ingest trim stays deferred until the last foreground deadline is visible" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Clock = struct {
+        manager: *ResourceManager,
+        sample: bool = true,
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const ns = 4 * std.time.ns_per_s;
+            // Schedule an idle poll as the last lease samples the clock.
+            // The prior write is old enough that this would complete its
+            // trim if the session count had already fallen to zero.
+            if (self.sample) {
+                self.sample = false;
+                _ = self.manager.trimAfterIngestAt(ns);
+            }
+            return .fromNanoseconds(ns);
+        }
+    };
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    var clock: Clock = .{ .manager = &manager };
+    manager.quiet_window_io = .{ .vtable = &vtable, .userdata = &clock };
+    manager.post_ingest_reclaim = true;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+
+    manager.beginForegroundQuery();
+    manager.beginForegroundQuery();
+    manager.finishForegroundQuery();
+    try std.testing.expect(clock.sample);
+    manager.finishForegroundQuery();
+    try std.testing.expect(!clock.sample);
+    try std.testing.expectEqual(0, manager.trimmed_write_epoch.load(.acquire));
+
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    clock.sample = true;
+    var first = manager.beginForegroundWrite();
+    var second = manager.beginForegroundWrite();
+    first.release();
+    try std.testing.expect(clock.sample);
+    second.release();
+    try std.testing.expect(!clock.sample);
+    try std.testing.expectEqual(0, manager.trimmed_write_epoch.load(.acquire));
+    try std.testing.expectEqual(ResourceManager.trim_idle_ns + foreground_write_maintenance_quiet_ns, manager.nextTrimDelayNs().?);
+}
+
 test "post-ingest trim respects active leases and aggregate soft limits across owners" {
     const Owner = struct {
         manager: *ResourceManager,
@@ -6556,6 +6609,10 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     manager.observeUsage(.hbc_node_metadata_cache, &b.bytes, step + 11);
     try std.testing.expectEqual(0, manager.trimAfterIngestAt(std.math.maxInt(u64)));
     var writer = manager.beginForegroundWrite();
+    var overlapping = manager.beginForegroundWrite();
+    overlapping.release();
+    try std.testing.expectEqual(1, manager.foreground_write_sessions.load(.acquire));
+    try std.testing.expectEqual(0, manager.foreground_write_quiet_until_ns.load(.acquire));
     writer.release();
     const epoch = manager.foreground_write_quiet_until_ns.load(.acquire);
     var later = epoch + 3 * std.time.ns_per_s;
