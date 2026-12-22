@@ -22,7 +22,7 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-data-runtime-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -41,6 +41,7 @@ zig build "${targets[@]}" \
 for required in \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "rejects an advanced physical interval before apply" \
+    "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" \
     "retained read client search cohort confirms a newer pinned activation against the same authority" \
     "retained read client search cohort rediscovers missing leaders only before capture" \
     "retained read client search cohort bounds cold admission without retrying ambiguous writes" \

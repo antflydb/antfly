@@ -25,6 +25,7 @@ import test_backup_restore as backups
 from test_hourly_statement import (
     activated_read,
     check_activation_probes,
+    check_statement_admission,
     histogram_errors,
     hourly_config,
 )
@@ -211,3 +212,12 @@ def _exercise_hourly_activation(cluster):
             cuts = [row[3] for row in observations if row[0] == hour]
             if any(cut != cuts[0] for cut in cuts[1:]):
                 print("replica-local sequences", hour, cuts)
+
+        # Both process incarnations append to the same fixture logs.
+        # A successful HTTP response cannot excuse an ambiguous proposal,
+        # an internal ReadIndex timeout or a lost callback on another voter.
+        for handle, path in zip(
+            cluster.data_log_files, cluster.data_log_paths, strict=True
+        ):
+            handle.flush()
+            check_statement_admission(path, [])

@@ -3801,6 +3801,10 @@ fn executeMultiTableCommitOnce(
                     });
                     abort_on_error = false;
                     try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
+                    // A routing retry can start a new transaction immediately.
+                    // Preserve terminal policy and constraint errors unchanged.
+                    if (err == error.TopologyChanged or err == error.CatalogGenerationChanged)
+                        try requireStatementAbortDelivery(participants.items, fanout_slots);
                     // The durable abort proves this prepare cannot commit.
                     // Preserve a typed retryable result without claiming
                     // not-proposed for the individual participant RPC. An
@@ -3823,6 +3827,7 @@ fn executeMultiTableCommitOnce(
         validateParticipantEpochs(alloc, catalog, participants.items, admitted, &conflict_table) catch |err| {
             abort_on_error = false;
             try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
+            try requireStatementAbortDelivery(participants.items, fanout_slots);
             // The abort above is durable even when this invocation is a replay.
             return switch (err) {
                 error.TopologyChanged, error.CatalogGenerationChanged, error.TableNotFound => .{ .conflict = .{ .table_name = conflict_table, .key = "", .message = "topology changed", .phase = .prepare, .retryable = true } },
@@ -3900,6 +3905,7 @@ fn executeMultiTableCommitOnce(
                 if (err == error.DecisionNotProposed and (!options.retain_terminal or options.fresh_retained_id) and !resume_committed) {
                     abort_on_error = false;
                     try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
+                    try requireStatementAbortDelivery(participants.items, fanout_slots);
                     return error.TopologyChanged;
                 }
                 const durable_status = resolveCoordinatorDecisionAfterFailure(
@@ -4440,6 +4446,16 @@ fn allowStatementRediscovery(options: ExecuteOptions) !void {
     if (options.external_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
 }
 
+// A durable decision permits one fresh routing attempt for each known
+// unavailable follower. Both outcomes must leave ambiguous delivery to
+// recovery. The original fanout window has joined before this check.
+fn rediscoverFollower(slot: ParticipantFanoutSlot, options: ExecuteOptions) !bool {
+    const failure = slot.err orelse return false;
+    if (slot.acknowledgement_ready or !retryStatementDelivery(failure)) return false;
+    try allowStatementRediscovery(options);
+    return true;
+}
+
 const ResolveFollowerFanoutTask = struct {
     fn run(
         worker: ParticipantWorker,
@@ -4556,9 +4572,7 @@ fn runResolveFollowerFanout(
         // tasks have joined, so no two dispatches can own the same slot.
         if (participants[0].route_fence) |route| if (route.statement_timeline != null) {
             for (start..end) |i| {
-                const err = slots[i].err orelse continue;
-                if (slots[i].acknowledgement_ready or !retryStatementDelivery(err)) continue;
-                allowStatementRediscovery(options) catch break;
+                if (!(rediscoverFollower(slots[i], options) catch break)) continue;
                 slots[i].reset();
                 ResolveFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, commit_version, sync_level, resume_committed, options.post_commit_cancellation, &slots[i]);
             }
@@ -6769,12 +6783,21 @@ fn abortParticipantsWithContactMask(
     runAbortFollowerFanout(worker, txn_id, timestamp, participants, participant_ids, null, true, slots, options);
 }
 
+// Do not hand a topology conflict to a caller that could immediately
+// start a replacement transaction while the previous intents are live.
+// Retirement alone can lag once every participant has resolved its intent.
+fn requireStatementAbortDelivery(participants: []const ParticipantTxn, slots: []const ParticipantFanoutSlot) !void {
+    const route = participants[0].route_fence orelse return;
+    if (route.statement_timeline == null) return;
+    for (slots[1..]) |slot| if (!slot.acknowledgement_ready) return error.TransactionPrepareAbortedUnavailable;
+}
+
 const AbortFollowerFanoutTask = struct {
     fn run(
         worker: ParticipantWorker,
         coordinator: *const ParticipantTxn,
         participant: *const ParticipantTxn,
-        participant_id: []const u8,
+        retry: ?struct { deadline: u64, cancellation: db_mod.types.CancellationToken },
         txn_id: db_mod.types.TxnId,
         timestamp: u64,
         resolve: bool,
@@ -6785,7 +6808,7 @@ const AbortFollowerFanoutTask = struct {
         defer arena.deinit();
         slot.reset();
         const timeline = if (coordinator.route_fence) |fence| fence.statement_timeline != null else false;
-        if (resolve or timeline) worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+        const req = TxnResolveRequest{
             .restore_staging_scope = participant.restore_staging_scope,
             .restore_staging_plan_id = participant.restore_staging_plan_id,
             .txn_id = txn_id,
@@ -6793,16 +6816,22 @@ const AbortFollowerFanoutTask = struct {
             .status = .aborted,
             .commit_version = timestamp,
             .sync_level = .write,
-        }) catch |err| {
-            if (timeline or !allow_missing_state or err != error.TxnNotFound) {
-                slot.err = err;
-                return;
-            }
         };
+        if (resolve or timeline) {
+            const result = if (retry) |budget|
+                worker.resolveBarrierUntil(arena.allocator(), participant.group_id, participant.table_name, req, budget.deadline, budget.cancellation)
+            else
+                worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, req);
+            result catch |err| {
+                if (timeline or !allow_missing_state or err != error.TxnNotFound) {
+                    slot.err = err;
+                    return;
+                }
+            };
+        }
         // Join the independently proven resolutions before constructing a
         // bounded coordinator command. Failed followers retain recovery debt.
         slot.acknowledgement_ready = true;
-        _ = participant_id;
     }
 };
 
@@ -6918,6 +6947,8 @@ fn runAbortFollowerFanout(
         _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, false, options);
     }
     const width = fanoutWidth(options, participants.len - 1);
+    // All unavailable followers share a single bounded recovery budget.
+    var retry_deadline: ?u64 = null;
     var start: usize = 1;
     while (start < participants.len) : (start += width) {
         const end = @min(start + width, participants.len);
@@ -6926,13 +6957,24 @@ fn runAbortFollowerFanout(
             // Copy contact evidence before the worker resets its result slot.
             const resolve = if (attempted_count) |count| i < count else slots[i].may_have_transaction_state;
             if (options.fanout_io) |io| {
-                group.concurrent(io, AbortFollowerFanoutTask.run, .{ worker, &participants[0], &participants[i], participant_ids[i], txn_id, timestamp, resolve, allow_missing_state, &slots[i] }) catch
-                    AbortFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, timestamp, resolve, allow_missing_state, &slots[i]);
+                group.concurrent(io, AbortFollowerFanoutTask.run, .{ worker, &participants[0], &participants[i], null, txn_id, timestamp, resolve, allow_missing_state, &slots[i] }) catch
+                    AbortFollowerFanoutTask.run(worker, &participants[0], &participants[i], null, txn_id, timestamp, resolve, allow_missing_state, &slots[i]);
             } else {
-                AbortFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, timestamp, resolve, allow_missing_state, &slots[i]);
+                AbortFollowerFanoutTask.run(worker, &participants[0], &participants[i], null, txn_id, timestamp, resolve, allow_missing_state, &slots[i]);
             }
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
+        // Timeline aborts resolve every enlisted owner, including owners
+        // with no local intent. A durable abort alone does not remove a
+        // prepared follower's conflicting intent before a topology replan.
+        if (participants[0].route_fence) |route| if (route.statement_timeline != null) {
+            for (start..end) |i| {
+                if (!(rediscoverFollower(slots[i], options) catch break)) continue;
+                const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+                if (retry_deadline == null) retry_deadline = @min(limit, options.external_deadline_ns orelse limit);
+                AbortFollowerFanoutTask.run(worker, &participants[0], &participants[i], .{ .deadline = retry_deadline.?, .cancellation = options.post_commit_cancellation }, txn_id, timestamp, true, false, &slots[i]);
+            }
+        };
         if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, false, options))
             acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, false);
     }
@@ -7220,11 +7262,16 @@ fn implementationTests() type {
             }
         }
 
-        test "distributed txn acknowledgement windows bind ordinary writes without explicit catalog guards" {
+        test "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" {
             const manager = @import("../metadata/table_manager.zig");
             const Fixture = struct {
                 tables: [1]manager.TableRecord,
                 delivered: usize = 0,
+                abort_failure: ?anyerror = null,
+                prepare_error: anyerror = error.TopologyChanged,
+                persistent: bool = false,
+                decisions: usize = 0,
+                deliveries: usize = 0,
 
                 fn snapshot(ptr: *anyopaque) !@import("../metadata/api.zig").AdminSnapshot {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -7253,10 +7300,32 @@ fn implementationTests() type {
                     const route = req.route_fence orelse return error.MissingTimeline;
                     try std.testing.expectEqualDeep(self.tables[0].statement_timeline, route.statement_timeline);
                     try std.testing.expectEqual(group, route.route.group_id);
+                    if (self.abort_failure != null and group == 7002) return self.prepare_error;
                 }
 
-                fn resolve(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest) !void {
+                fn resolve(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnResolveRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.abort_failure) |failure| {
+                        try std.testing.expect(req.status == .aborted);
+                        try std.testing.expectEqualDeep(@as(db_mod.types.TxnId, @splat(8)), req.txn_id);
+                        if (group == 7001) {
+                            self.decisions += 1;
+                            return;
+                        }
+                        try std.testing.expectEqual(7002, group);
+                        try std.testing.expectEqual(7001, req.statement_abort_group);
+                        try std.testing.expectEqual(1, self.decisions);
+                        self.deliveries += 1;
+                        if (self.deliveries == 1 or self.persistent) return failure;
+                        return;
+                    }
                     try std.testing.expect(req.status == .committed);
+                }
+
+                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, deadline: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try std.testing.expect(deadline > platform_time.monotonicNs());
+                    try cancellation.check();
+                    try resolve(ptr, alloc, group, table, req);
                 }
 
                 fn status(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
@@ -7277,13 +7346,36 @@ fn implementationTests() type {
             };
             var fixture = Fixture{ .tables = .{.{ .table_id = 7, .name = "docs", .placement_role = "data", .statement_timeline = try manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1) }} };
             const source = table_catalog.CatalogSource{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.release } };
-            const worker = ParticipantWorker{ .ptr = &fixture, .vtable = &.{ .begin_group = Fixture.begin, .prepare_group = Fixture.prepare, .resolve_group = Fixture.resolve, .status_group = Fixture.status, .acknowledge_group = Fixture.legacy, .acknowledge_many_group = Fixture.complete } };
+            const worker = ParticipantWorker{ .ptr = &fixture, .vtable = &.{ .begin_group = Fixture.begin, .prepare_group = Fixture.prepare, .resolve_group = Fixture.resolve, .resolve_group_until = Fixture.resolveUntil, .status_group = Fixture.status, .acknowledge_group = Fixture.legacy, .acknowledge_many_group = Fixture.complete } };
             const outcome = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
                 .table_name = "docs",
                 .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
             }}, .write, null, .{ .report_post_commit_failure = true });
             try std.testing.expect(outcome == .committed);
             try std.testing.expectEqual(3, fixture.delivered);
+            for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+                fixture = .{ .tables = fixture.tables, .abort_failure = failure };
+                const expected: anyerror = if (failure == error.RaftBatchWriteOutcomeUnknown) error.TransactionPrepareAbortedUnavailable else error.TopologyChanged;
+                try std.testing.expectError(expected, executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(8), 10_000, 10_001, &.{.{
+                    .table_name = "docs",
+                    .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+                }}, .write, null, .{ .report_post_commit_failure = true }));
+                try std.testing.expectEqual(1, fixture.decisions);
+                const unknown = failure == error.RaftBatchWriteOutcomeUnknown;
+                try std.testing.expectEqual(@as(usize, if (unknown) 1 else 2), fixture.deliveries);
+                try std.testing.expectEqual(@as(usize, if (unknown) 0 else 3), fixture.delivered);
+            }
+            for ([_]anyerror{ error.RowPolicyDenied, error.TopologyChanged }) |cause| {
+                fixture = .{ .tables = fixture.tables, .abort_failure = error.LeaderUnavailable, .persistent = true, .prepare_error = cause };
+                const expected: anyerror = if (cause == error.RowPolicyDenied) error.TransactionPrepareAbortedRowPolicyDenied else error.TransactionPrepareAbortedUnavailable;
+                try std.testing.expectError(expected, executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(8), 10_000, 10_001, &.{.{
+                    .table_name = "docs",
+                    .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+                }}, .write, null, .{ .report_post_commit_failure = true }));
+                try std.testing.expectEqual(1, fixture.decisions);
+                try std.testing.expectEqual(2, fixture.deliveries);
+                try std.testing.expectEqual(0, fixture.delivered);
+            }
         }
 
         test "distributed txn acknowledgement windows preserve the abort routing hint only for ordinary aborts" {
@@ -7367,6 +7459,8 @@ fn implementationTests() type {
             try std.testing.expectEqual(10, transient.members);
             try std.testing.expect(!retryStatementDelivery(error.RaftBatchWriteOutcomeUnknown));
             try std.testing.expect(!retryStatementDelivery(error.DecisionConflict));
+            try std.testing.expectError(error.DeadlineExceeded, rediscoverFollower(.{ .err = error.LeaderUnavailable }, .{ .external_deadline_ns = 0 }));
+            try std.testing.expect(!try rediscoverFollower(.{ .err = error.LeaderUnavailable, .acknowledgement_ready = true }, .{}));
             try std.testing.expect(!retryStatementDelivery(error.UnexpectedHttpStatus));
             var busy = Recorder{ .unavailable = 1, .leader_error = error.ReadUnavailable };
             try finishStatementParticipants(busy.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
