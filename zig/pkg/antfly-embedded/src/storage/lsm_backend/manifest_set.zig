@@ -360,12 +360,17 @@ test "lsm publication snapshot rejects unreplayable records before replacing a c
             return null;
         }
     };
-    for (0..4) |i| {
+    for (0..6) |i| {
         var run = manifest.RunMeta{ .id = 2, .level = 0, .size_bytes = 1, .path = "runs/2.tbl", .smallest_namespace_name = null, .smallest_key = "a", .largest_namespace_name = null, .largest_key = "z", .entry_count = 1 };
         switch (i) {
             0 => run.id = 0,
             1 => run.visibility_id = 3,
             2 => run.tombstone_count = 2,
+            3 => run.id = 3,
+            4 => {
+                run.id = 4;
+                run.visibility_id = 1;
+            },
             else => run.path = "",
         }
         var source = Source{ .run = run };
