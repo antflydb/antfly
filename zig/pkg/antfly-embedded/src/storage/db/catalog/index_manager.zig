@@ -6132,6 +6132,8 @@ pub const IndexManager = struct {
         options: NativePostingStableTipOptions,
     ) !bool {
         if (!self.densePostingSidecarEnabledForEntry(entry)) return false;
+        if (!entry.native_physical_v2 and !entry.native_candidate_build_authorized and
+            entry.index.deferEmptyPostingCheckpointForTest()) return false;
         if (options.validate_payloads) {
             const posting_steps = try drainDensePostingMaintenanceEntry(entry, .{
                 .max_postings_per_index = std.math.maxInt(usize),

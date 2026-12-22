@@ -9234,6 +9234,7 @@ pub const HBCIndex = struct {
     } else void = if (builtin.is_test) .{} else {},
     bench_arm: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
     manual_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    defer_empty_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     test_row_promotion_limit: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
     test_row_promotions: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Serializes ownership transfer of the asynchronous checkpoint build.
@@ -15246,6 +15247,16 @@ pub const HBCIndex = struct {
         );
     }
 
+    /// Keep an empty compatibility projection on the LSM through the first
+    /// replay batch. Explicit publication and native authority always win.
+    pub fn deferEmptyPostingCheckpointForTest(self: *const HBCIndex) bool {
+        if (!builtin.is_test and builtin.mode != .debug) return false;
+        if (!(builtin.is_test and self.defer_empty_checkpoint_test) and
+            !platform.env.getenvBool("ANTFLY_TEST_DEFER_INITIAL_POSTING_CHECKPOINT")) return false;
+        return self.env_owner == .lsm and self.metadata.active_count == 0 and
+            !self.experimentalPostingWalAuthoritative() and self.experimentalPostingDurableAppliedSequence() == null;
+    }
+
     pub fn persistExperimentalPostingSidecarAtAppliedSequenceWithLease(
         self: *HBCIndex,
         applied_sequence: u64,
@@ -15268,6 +15279,7 @@ pub const HBCIndex = struct {
             self.clearExperimentalPostingMutationBase();
             self.clearExperimentalPostingCapturedValues();
             self.clearExperimentalExactVectorMutations();
+            if (self.deferEmptyPostingCheckpointForTest()) return;
             _ = try self.publishExperimentalPostingCheckpoint(applied_sequence);
             return;
         }
@@ -17811,14 +17823,13 @@ pub const HBCIndex = struct {
     // consolidation; no serving authority has changed at that boundary.
     const max_initial_posting_runs = 1024;
 
-    fn consolidateInitialPostingProjection(self: *HBCIndex) !bool {
+    fn consolidateInitialPostingProjection(self: *HBCIndex, limit: ?usize) !bool {
         return switch (self.env_owner) {
             .lsm => |handle| blk: {
-                const before = handle.backend.runs.count();
-                const changed = try handle.backend.consolidateFreshSnapshot();
+                const result = try handle.backend.consolidateFreshSnapshotAbove(limit);
                 if (comptime @hasDecl(@import("root"), "hbcBootstrapProjectionConsolidated"))
-                    @import("root").hbcBootstrapProjectionConsolidated(before, handle.backend.runs.count());
-                break :blk changed;
+                    @import("root").hbcBootstrapProjectionConsolidated(result.before, result.after);
+                break :blk result.changed;
             },
             .native, .native_catalog => false,
         };
@@ -17838,15 +17849,13 @@ pub const HBCIndex = struct {
         context: ?*anyopaque,
     ) !PostingCheckpointStats {
         const forced: ?bool = if (comptime @hasDecl(@import("root"), "hbcBootstrapConsolidateProjection")) @import("root").hbcBootstrapConsolidateProjection() else null;
-        const too_many_runs = switch (self.env_owner) {
-            .lsm => |handle| handle.backend.runs.count() == handle.backend.runs.l0Files() and handle.backend.runs.count() > max_initial_posting_runs,
-            .native, .native_catalog => false,
-        };
-        const consolidated = if (forced orelse too_many_runs) try self.consolidateInitialPostingProjection() else false;
+        const consolidated = if (forced == false) false else try self.consolidateInitialPostingProjection(
+            if (forced == true) null else max_initial_posting_runs,
+        );
         const result = self.stageInitialPostingCheckpoint(posting_store, generation, sequence, check, context) catch |err| retry: {
             if (err != error.OutOfMemory or forced == false or consolidated) return err;
             if (check) |active| try active(context.?);
-            if (!try self.consolidateInitialPostingProjection()) return err;
+            if (!try self.consolidateInitialPostingProjection(null)) return err;
             break :retry try self.stageInitialPostingCheckpoint(posting_store, generation, sequence, check, context);
         };
         // Account for completed files even if cancellation or a failed
@@ -35496,6 +35505,32 @@ test "quantized native routing serves exact complete coverage across delta and r
         try std.testing.expectEqual(@as(u64, 1), results.items.items[0].vector_id);
         try std.testing.expectEqual(@as(u64, 7), results.items.items[1].vector_id);
     }
+}
+
+test "experimental posting checkpoint delay keeps the first replay on LSM and releases the capture" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    var idx = try HBCIndex.open(allocator_state.allocator(), path, .{
+        .dims = 2,
+        .leaf_size = 8,
+        .branching_factor = 2,
+        .search_width = 8,
+        .storage_backend = .lsm,
+    });
+    defer idx.close();
+    idx.defer_empty_checkpoint_test = true;
+    try idx.beginExperimentalPostingMutationCapture();
+    try idx.persistExperimentalPostingSidecarAtAppliedSequence(0, .{});
+    try std.testing.expect(idx.env_owner == .lsm);
+    try std.testing.expect(!idx.experimentalPostingMutationCaptureActive());
+    try std.testing.expect(idx.experimentalPostingDurableAppliedSequence() == null);
+    try idx.beginExperimentalPostingMutationCapture();
+    try idx.insertWithMetadata(1, &.{ 1, 0 }, "doc:1");
+    try idx.persistExperimentalPostingSidecarAtAppliedSequence(1, .{});
+    try std.testing.expectEqual(@as(?u64, 1), idx.experimentalPostingDurableAppliedSequence());
 }
 
 test "experimental posting checkpoint reopens safely and publishes immutable generations" {

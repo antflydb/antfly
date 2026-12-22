@@ -1234,7 +1234,7 @@ fn resumeClosureValidation(backend: anytype, pending: *PendingDirectoryClosure, 
     std.debug.assert(pending.phase == .validate);
     if (pending.validation == null) {
         const current = try backend.planningDirectory();
-        if (current.tree.root == pending.directory.tree.root and current.tombstoneRunCount() == 0) {
+        if (current.samePublication(pending.directory) and current.tombstoneRunCount() == 0) {
             // Discovery already certified these identities and dependencies.
             // Without deletes there is no coverage work to repeat.
             retire = true;
@@ -1617,7 +1617,10 @@ pub const PendingGc = struct {
                 // Admit the changed paths before cloning them. The original
                 // broad intent is retained; only concurrent deltas add credit.
                 if (self.reservation) |*lease| {
-                    const height = @max(self.directory.?.tree.root.?.height, rebase.directory.tree.root.?.height);
+                    const height = @max(
+                        if (self.directory.?.tree.root) |root| root.height else 1,
+                        if (rebase.directory.tree.root) |root| root.height else 1,
+                    );
                     const names = run.smallest_key.len + run.largest_key.len +
                         (if (run.path) |path| path.len else 0) +
                         (if (run.smallest_namespace_name) |name| name.len else 0) +
@@ -1687,10 +1690,10 @@ pub const PendingGc = struct {
                 const handles = selected.plan.input_handles orelse return true;
                 if (self.refreshed == handles.len) return true;
                 const old = handles[self.refreshed];
-                const run = self.directory.?.byId(old.run.id) orelse return error.CompactionPlanningStale;
-                const rank = self.directory.?.rankOf(run).?;
+                const refreshed = self.directory.?.handleById(old.run.id) orelse return error.CompactionPlanningStale;
+                const rank = self.directory.?.resolve(refreshed) orelse return error.CompactionPlanningStale;
                 @constCast(selected.plan.run_indices.?)[self.refreshed] = rank;
-                @constCast(handles)[self.refreshed] = self.directory.?.at(rank).retain();
+                @constCast(handles)[self.refreshed] = refreshed.retain();
                 old.release(backend.allocator);
                 self.refreshed += 1;
             }
@@ -1758,14 +1761,15 @@ pub const PendingGc = struct {
                 result.reservation = progress.output_reservation;
                 progress.output_reservation = null;
             } else if (self.job.split) {
+                const anchor = self.job.anchor;
+                const rank = self.directory.resolve(anchor) orelse return error.CompactionPlanningStale;
                 if (self.job.output_manager) |manager| result.reservation = try manager.reserve(.lsm_table_builder_working_set, @sizeOf(Directory.Handle) + @sizeOf(usize));
                 errdefer if (result.reservation) |*lease| lease.release();
                 const handles = try allocator.alloc(Directory.Handle, 1);
                 errdefer allocator.free(handles);
                 const indices = try allocator.alloc(usize, 1);
-                const anchor = self.job.anchor;
                 handles[0] = anchor.retain();
-                indices[0] = self.directory.rankOf(anchor.run).?;
+                indices[0] = rank;
                 result.plan = .{ .source_level = anchor.run.level, .source_start = 0, .source_len = 1, .target_start = 1, .target_len = 0, .output_level = anchor.run.level, .run_indices = indices, .input_handles = handles, .split_gc = true };
             }
             result.gc_objective_handles = component.handles;
@@ -1926,13 +1930,15 @@ test "GC intent rebases writes between slices without restarting or dropping new
     var rebasing_writes: usize = 0;
     var original: ?*PendingGc = null;
     for (0..10000) |_| {
+        const generation = backend.run_directory_generation;
         if (try selectDirectoryGc(&backend, 0)) |selected| {
             defer selected.deinit(allocator);
+            try std.testing.expectEqual(generation + 1, backend.run_directory_generation);
             try std.testing.expect(added != 0);
             try std.testing.expectEqual(@as(usize, inputs), selected.plan.source_len);
             try std.testing.expectEqual(inputs + added, backend.runs.count());
             for (0..inputs) |i| {
-                const run = run_store.planAt(&backend, selected.plan, i);
+                const run = try run_store.planAt(&backend, selected.plan, i);
                 try std.testing.expect(run.gc_requested and run.id <= inputs);
             }
             for (0..added) |i| try std.testing.expect(backend.run_directory.?.byId(inputs + i + 1) != null);
@@ -1991,7 +1997,7 @@ fn resumeGcIntent(backend: anytype, pending: *PendingGc) !?SelectedPlan {
         turns += 1;
         if (done) {
             if (intent.rebase != null) intent.finishRebase(backend);
-            if ((try backend.planningDirectory()).tree.root == intent.base.tree.root) break;
+            if ((try backend.planningDirectory()).samePublication(intent.base)) break;
             intent.beginRebase(backend) catch |err| {
                 retire = true;
                 return err;
@@ -2002,8 +2008,7 @@ fn resumeGcIntent(backend: anytype, pending: *PendingGc) !?SelectedPlan {
     retire = true;
     // All record revisions, metadata clones and handle refreshes are prepared.
     // Publication changes two roots and the durable-metadata obligation only.
-    std.mem.swap(run_store.Store, &backend.runs, intent.store.?);
-    backend.publishRunDirectory(intent.directory);
+    try backend.publishRunVersionLocked(intent.store.?, intent.directory.?);
     intent.directory = null;
     backend.manifest_pending_mutation_bytes +|= intent.wire;
     backend.manifest_reserved_mutation_bytes -= intent.wire;
@@ -2463,13 +2468,15 @@ fn directoryClosure(allocator: std.mem.Allocator, directory: *const Directory, s
         var cursor = directory.readCursor();
         var selected: usize = 0;
         while (cursor.next()) |handle| {
-            if (handle.run.id != handles.items[selected].run.id) continue;
+            if (handle.revision != handles.items[selected].revision) continue;
             indices[selected] = cursor.rank - 1;
             selected += 1;
             if (selected == handles.items.len) break;
         }
-        std.debug.assert(selected == handles.items.len);
-    } else for (handles.items, indices) |handle, *index| index.* = directory.rankOf(handle.run).?;
+        if (selected != handles.items.len) return error.CompactionPlanningStale;
+    } else for (handles.items, indices) |handle, *index| {
+        index.* = directory.resolve(handle) orelse return error.CompactionPlanningStale;
+    }
     const owned = try handles.toOwnedSlice(allocator);
     for (owned) |handle| _ = handle.retain();
     var plan = CompactionPlan{ .source_level = anchor.run.level, .source_start = 0, .source_len = source_len, .target_start = source_len, .target_len = owned.len - source_len, .output_level = anchor.run.level +| 1, .run_indices = indices, .input_handles = owned, .partition_key = wholeKeyspace };
@@ -2482,6 +2489,45 @@ fn directoryClosure(allocator: std.mem.Allocator, directory: *const Directory, s
         plan.tombstone_gc = true;
     }
     return .{ .plan = plan };
+}
+
+test "directory closure rejects missing and replaced overlap revisions in both rank paths" {
+    const Fixture = struct {
+        allocator: std.mem.Allocator,
+        pub fn retainRunSnapshotRef(_: *@This(), _: *Run) !void {}
+        pub fn releaseRunSnapshotRef(_: *@This(), _: *Run) void {}
+        fn put(self: *@This(), directory: *Directory, id: u64, level: u32) !void {
+            try directory.put(self, .{ .id = id, .level = level, .size_bytes = 1, .path = @constCast("closure.sst"), .smallest_namespace_name = null, .smallest_key = @constCast("a"), .largest_namespace_name = null, .largest_key = @constCast("z"), .entry_count = 1, .bloom_filter = null, .state = null });
+        }
+    };
+    const allocator = std.testing.allocator;
+    var fixture = Fixture{ .allocator = allocator };
+    for ([_]usize{ 0, 8 }) |padding| {
+        for ([_]bool{ false, true }) |replace| {
+            const directory = try Directory.create(allocator);
+            defer directory.destroy(allocator);
+            try fixture.put(directory, 1, 0);
+            try fixture.put(directory, 2, 1);
+            for (0..padding) |i| try fixture.put(directory, 3 + i, 2);
+            const old = try directory.fork(allocator);
+            defer old.destroy(allocator);
+            if (replace) {
+                try fixture.put(directory, 2, 1);
+            } else {
+                try directory.remove(allocator, directory.byId(2).?);
+            }
+            // Fault injection: discovery still sees the old overlap, while
+            // the read tree either lacks it or holds a different revision.
+            std.mem.swap(@TypeOf(directory.bounds), &directory.bounds, &old.bounds);
+            const seeds = [_]Directory.Handle{directory.at(0)};
+            var budget: DirectoryPlanningBudget = .{};
+            try std.testing.expectError(error.CompactionPlanningStale, directoryClosure(allocator, directory, &seeds, 0, &budget));
+            var job = try ClosureJob.init(allocator, directory, &seeds, 0, false);
+            defer job.deinit(allocator);
+            try std.testing.expectError(error.CompactionPlanningStale, job.step(allocator, 1024));
+            try std.testing.expectEqual(@as(usize, 1), job.emitted);
+        }
+    }
 }
 
 fn selectDirectoryPlan(backend: anytype, l0_limit: usize, l0_only: bool, max_bytes: u64, allow_oversized: bool, stats: *CompactionSelectionStats) !?SelectedPlan {
@@ -2527,7 +2573,7 @@ fn selectDirectoryPlanOffLock(backend: anytype, l0_limit: usize, l0_only: bool, 
     // The pinned immutable root is an exact certificate for both dependencies
     // and positions. With no intervening publication, accepting even a broad
     // closure is O(1) under the writer mutex.
-    if ((try backend.planningDirectory()).tree.root == directory.tree.root) {
+    if ((try backend.planningDirectory()).samePublication(directory)) {
         keep = true;
         return selected;
     }
@@ -4260,7 +4306,7 @@ fn planHasCompleteCoverage(runs: anytype, plan: CompactionPlan) bool {
     return true;
 }
 
-test "lsm prepared compaction rejects replaced inputs without tombstones" {
+test "lsm publication snapshot sizes prepared compaction and rejects replaced inputs without tombstones" {
     const Backend = @import("../lsm_backend.zig").Backend;
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |split_gc| {
@@ -4287,6 +4333,8 @@ test "lsm prepared compaction rejects replaced inputs without tombstones" {
         backend.invalidateReadVersion();
         backend.publishRunDirectory(directory);
         try std.testing.expectEqual(@as(usize, 0), (try backend.planningDirectory()).tombstoneRunCount());
+        try std.testing.expectEqual(work.input_bytes, compactionInputBytes(&backend.runs, plan));
+        try std.testing.expectError(error.CompactionPlanningStale, run_store.planAt(&backend, plan, 0));
         try compactPlanAt(Backend, &backend, plan);
         try std.testing.expectEqual(@as(u64, 0), backend.compaction_stats.compactions);
         try std.testing.expectEqual(@as(u32, 1), backend.runs.at(0).level);
@@ -4312,18 +4360,22 @@ fn compactPlanAtWithForegroundPolicy(comptime BackendType: type, backend: *Backe
             }
         }
     }
-    if (!plan.tombstone_gc and !plan.split_gc and plan.partition_key != null and plan.source_len == 1 and plan.target_len == 0 and
-        ((run_store.planAt(backend, plan, 0).*.tombstone_count orelse 0) == 0 or !(plan.complete_coverage orelse planHasCompleteCoverage(&backend.runs, plan))))
+    const move_source = if (!plan.tombstone_gc and !plan.split_gc and plan.partition_key != null and plan.source_len == 1 and plan.target_len == 0)
+        try run_store.planAt(backend, plan, 0)
+    else
+        null;
+    if (move_source != null and
+        ((move_source.?.tombstone_count orelse 0) == 0 or !(plan.complete_coverage orelse planHasCompleteCoverage(&backend.runs, plan))))
     {
         // A closed, nonoverlapping domain needs only a manifest-level move.
         // SST bytes and file identity are immutable; do not decode/re-encode
         // a cold payload just to change its level.
-        var metadata_credit = if (comptime @hasDecl(BackendType, "admitCompactionMetadata")) try backend.admitCompactionMetadata(plan, &.{run_store.planAt(backend, plan, 0).*}) else {};
+        const run = move_source.?;
+        var metadata_credit = if (comptime @hasDecl(BackendType, "admitCompactionMetadata")) try backend.admitCompactionMetadata(plan, &.{run.*}) else {};
         defer if (comptime @hasDecl(BackendType, "admitCompactionMetadata")) metadata_credit.release();
-        const directory = if (comptime @hasDecl(BackendType, "prepareRunDirectoryMove")) try backend.prepareRunDirectoryMove(run_store.planAt(backend, plan, 0), plan.output_level) else null;
+        const directory = if (comptime @hasDecl(BackendType, "prepareRunDirectoryMove")) try backend.prepareRunDirectoryMove(run, plan.output_level) else null;
         errdefer if (directory) |root| root.destroy(backend.allocator);
         if (@hasDecl(BackendType, "invalidateReadVersion")) backend.invalidateReadVersion();
-        const run = run_store.planAt(backend, plan, 0);
         const bytes = run.size_bytes;
         if (comptime @TypeOf(backend.runs) == run_store.Store) {
             var moved = run.*;
@@ -4377,12 +4429,12 @@ fn compactPlanAtLockedOnly(comptime BackendType: type, backend: *BackendType, pl
     defer backend.allocator.free(selected);
     var selected_len: usize = 0;
     for (0..plan.source_len) |i| {
-        const run = run_store.planAt(backend, plan, i);
+        const run = try run_store.planAt(backend, plan, i);
         selected[selected_len] = run;
         selected_len += 1;
     }
     for (0..plan.target_len) |i| {
-        const run = run_store.planAt(backend, plan, plan.source_len + i);
+        const run = try run_store.planAt(backend, plan, plan.source_len + i);
         selected[selected_len] = run;
         selected_len += 1;
     }
@@ -4786,11 +4838,11 @@ fn appendPlanRunSnapshots(
 ) !void {
     try out.ensureUnusedCapacity(backend.allocator, plan.source_len + plan.target_len);
     for (0..plan.source_len) |i| {
-        const run = run_store.planAt(backend, plan, i).*;
+        const run = (try run_store.planAt(backend, plan, i)).*;
         try appendCompactionSnapshot(BackendType, backend, out, run);
     }
     for (0..plan.target_len) |i| {
-        const run = run_store.planAt(backend, plan, plan.source_len + i).*;
+        const run = (try run_store.planAt(backend, plan, plan.source_len + i)).*;
         try appendCompactionSnapshot(BackendType, backend, out, run);
     }
 }
@@ -7255,7 +7307,11 @@ pub fn reconcileTombstonesStep(backend: anytype) anyerror!bool {
     if (backend.pending_tombstone_reconcile == null) {
         const handle = directory.nextUnknownTombstone(backend.tombstone_reconcile_after_rank) orelse
             directory.nextUnknownTombstone(0) orelse return false;
-        backend.tombstone_reconcile_after_rank = directory.rankOf(handle.run).? + 1;
+        const rank = directory.resolve(handle) orelse {
+            zig017_return_error = error.CompactionPlanningStale;
+            return error.CompactionPlanningStale;
+        };
+        backend.tombstone_reconcile_after_rank = rank + 1;
         backend.pending_tombstone_reconcile = (PendingTombstoneReconcile.create(backend, handle) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
@@ -7300,7 +7356,7 @@ pub fn reconcileTombstonesStep(backend: anytype) anyerror!bool {
         return zig017_err;
     });
     if (current.resolve(pending.handle) == null) return true;
-    const source = backend.runs.find(pending.handle.run).?;
+    const source = backend.runs.find(pending.handle.run) orelse return error.CompactionPlanningStale;
     var metadata = run_store.Store.revision(source, source.*);
     metadata.tombstone_count = pending.tombstones;
     // The original delete timestamp is unknowable. Zero is explicitly due,
@@ -7881,7 +7937,6 @@ fn makeRunsFromStateAtLevel(comptime BackendType: type, backend: *BackendType, s
         const runs = try makePersistedRunsFromStateBorrowedAtLevel(BackendType, backend, state, level);
         state.deinit(backend.allocator);
         state.* = .{};
-        normalizeL0Publication(runs.items);
         return runs;
     }
 
@@ -8216,8 +8271,7 @@ pub fn appendOwnedRuns(dst: anytype, allocator: std.mem.Allocator, src: *std.Arr
         errdefer candidate.deinit(allocator);
         for (src.items) |run| try candidate.stage(allocator, run);
         for (src.items) |*run| {
-            candidate.adopt(run);
-            candidate.find(run).?.commitOutput();
+            candidate.adoptStaged(run).commitOutput();
             if (run.owner) |owner| owner.release(allocator);
             disarmRun(run);
         }

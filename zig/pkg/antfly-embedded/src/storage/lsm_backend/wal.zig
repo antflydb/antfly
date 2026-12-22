@@ -77,6 +77,9 @@ pub const ReplayEntry = backend_types.ReplayEntry;
 pub const AppendOptions = struct {
     protection: ?*const Protection = null,
     segment_bytes: u64 = default_wal_segment_bytes,
+    /// Admission has already measured this immutable batch. Encoding still
+    /// checks the exact length before touching storage.
+    admitted_record_bytes: ?usize = null,
     /// Set when a failed append may have left bytes that could not be cut
     /// back; the caller must repair (`repairSegmentTail`) before appending.
     unrepaired_tail: ?*?TornTail = null,
@@ -401,12 +404,14 @@ pub fn appendStateWithOptionsResult(
 ) !AppendResult {
     if (state.entryCount() == 0) return .{};
 
-    const payload_len = encodedPayloadLen(state);
     const protected = options.protection != null;
     const header_size: usize = if (protected) cipher.header_len else record_header_len;
     const overhead: usize = if (protected) cipher.overhead else record_header_len;
-    if (payload_len > std.math.maxInt(u32)) return error.Overflow;
-    const record = try allocator.alloc(u8, try std.math.add(usize, overhead, payload_len));
+    const record_len = options.admitted_record_bytes orelse encodedStateRecordLenWithProtection(state, options.protection);
+    if (record_len < overhead + @sizeOf(u32)) return error.BufferTooSmall;
+    const payload_len = record_len - overhead;
+    if (payload_len > std.math.maxInt(u32)) return error.WalRecordTooLarge;
+    const record = try allocator.alloc(u8, record_len);
     defer allocator.free(record);
     const payload = record[header_size..][0..payload_len];
     errdefer if (protected) std.crypto.secureZero(u8, payload);
@@ -2317,6 +2322,9 @@ fn writeIntToPayload(out: []u8, pos: *usize, comptime T: type, value: T) void {
 }
 
 fn encodedPayloadLen(state: anytype) usize {
+    if (comptime @TypeOf(state) == *const state_mod.ActiveMemTable or @TypeOf(state) == *state_mod.ActiveMemTable) {
+        return @sizeOf(u32) + entry_header_len * state.entryCount() + state.entryDataBytes();
+    }
     var total: usize = @sizeOf(u32);
     for (0..state.entryCount()) |entry_index| {
         const entry = state.entryAt(entry_index);
@@ -2400,6 +2408,41 @@ test "lsm wal replay pending scratch releases oversized retained capacity" {
     releaseOversizedReplayPendingBuffer(std.testing.allocator, &pending, default_replay_scratch_retained_cap_bytes);
     try std.testing.expectEqual(@as(usize, 8), pending.items.len);
     try std.testing.expect(pending.capacity <= default_replay_scratch_retained_cap_bytes);
+}
+
+test "lsm wal admitted size matches mutable overwrites and rejects stale lengths before writing" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |ordered| {
+        var storage = storage_io.MemoryStorage.init(alloc);
+        defer storage.deinit();
+        var batch: state_mod.ActiveMemTable = .{ .ordered_enabled = ordered };
+        defer batch.deinit(alloc);
+        try batch.upsert(alloc, .{ .name = "ns" }, "a", "longer", false);
+        try batch.upsert(alloc, .{}, "b", "value", false);
+        try batch.upsert(alloc, .{ .name = "ns" }, "a", "v", false);
+        try batch.upsert(alloc, .{}, "b", "", true);
+
+        const size = encodedStateRecordLen(&batch);
+        try std.testing.expectEqual(record_header_len + @sizeOf(u32) + 2 * entry_header_len + 5, size);
+        for ([_]usize{ 0, size - 1, size + 1 }) |bad| {
+            try std.testing.expectError(error.BufferTooSmall, appendStateWithOptions(
+                storage.storage(),
+                alloc,
+                "/wal-size",
+                &batch,
+                false,
+                .{ .admitted_record_bytes = bad },
+            ));
+        }
+        const bytes = try appendStateWithOptions(storage.storage(), alloc, "/wal-size", &batch, false, .{ .admitted_record_bytes = size });
+        try std.testing.expectEqual(size, bytes);
+        var out: State = .{};
+        defer out.deinit(alloc);
+        const stats = try replayIntoMutable(storage.storage(), alloc, "/wal-size", &out);
+        try std.testing.expectEqual(@as(u64, 1), stats.records);
+        try std.testing.expectEqualStrings("v", try out.get(.{ .name = "ns" }, "a"));
+        try std.testing.expectError(error.NotFound, out.get(.{}, "b"));
+    }
 }
 
 test "lsm wal encodes and replays state" {
@@ -3176,7 +3219,14 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
     defer state.deinit(a);
     const marker = "sensitive-directory-row-value";
     try state.upsert(a, .{}, "sensitive-directory-key", marker, false);
-    const options = AppendOptions{ .protection = &protection };
+    const admitted = encodedStateRecordLenWithProtection(&state, &protection);
+    for ([_]usize{ encodedStateRecordLen(&state), admitted - 1, admitted + 1 }) |bad| {
+        try std.testing.expectError(error.BufferTooSmall, appendStateWithOptions(storage, a, root, &state, true, .{
+            .protection = &protection,
+            .admitted_record_bytes = bad,
+        }));
+    }
+    const options = AppendOptions{ .protection = &protection, .admitted_record_bytes = admitted };
     const size = try appendStateWithOptions(storage, a, root, &state, true, options);
     try std.testing.expectEqual(encodedStateRecordLenWithProtection(&state, &protection), size);
     protection.write_suite = .aes256_gcm;
