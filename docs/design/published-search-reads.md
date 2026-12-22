@@ -111,6 +111,30 @@ and the actual leader path. Keep the gate open until both pass.
   remaining budget at entry to local apply, elapsed time and a
   nonblocking queue sample. Compare on a quiet host before activation.
 
+### Coordinator decision qualification
+
+- [ ] Run 1345 at `e83ccfc517` completed the seed but failed batch
+  962/1,200 with HTTP 409 transaction_outcome_unknown. Do not resubmit.
+  The coordinator could not establish its decision after two resolve
+  attempts. The final logs include a protocol preflight timeout. Of
+  batches 901–961, 46 took at least five seconds (max 24,441 ms),
+  compared with one of the first 600. Seven deferred acknowledgments
+  targeted the coordinator in the last live sample. The first deferred
+  decision subsequently retired. No final resource or histogram pass
+  can be inferred from this interrupted workload.
+- [x] Main component tests 1346 and 1347 passed (16 tests each).
+  Share one authoritative routing projection within a decision phase.
+  Dispatch at most four read-only observations at a time on the API
+  lane, with private scratch arenas and ordered validation. Keep the
+  receiver's catalog, mount, owner and quorum checks. Never fan out a
+  proposal through this reader. A transient local read may refresh
+  under the original deadline before comparing owner and participant
+  state. Neither proof mismatch nor an ambiguous append is retryable
+  through this mechanism. Exercise missing groups, epoch changes, failed
+  reads and snapshot release.
+- [ ] Repeat the entire workload. Routing and quorum amplification
+  are plausible contributors. The source of the slowdown is unproven.
+
 ### Managed isolation and testing ladder
 
 Run `scripts/ci/zig-statement-ladder.sh release` with a dedicated

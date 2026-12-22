@@ -8166,6 +8166,10 @@ pub const DataServer = struct {
         const until = catalog.budget(null).nowNs() +| (deadline - now);
         var snapshot = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, until) orelse return error.TopologyChanged;
         defer snapshot.deinit(alloc);
+        return statementGroupFenceFromSnapshot(&snapshot, table, group, deadline, timeline);
+    }
+
+    fn statementGroupFenceFromSnapshot(snapshot: *const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table: []const u8, group: u64, deadline: u64, timeline: @FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")) !antfly.metadata_api.CatalogRouteFence {
         if (!snapshot.coversKeyspace()) return error.TopologyChanged;
         return for (snapshot.ranges) |range| {
             if (range.group_id != group) continue;
@@ -8225,6 +8229,7 @@ pub const DataServer = struct {
                 .proof = proof,
                 .peers = .{ .server = server, .alloc = server.alloc, .table = job.table, .fence = fence, .deadline = deadline },
             };
+            defer driver.peers.deinit();
             const recovery = @import("statement_recovery.zig");
             if (job.decision.phase == .begun or job.decision.phase == .prepared) {
                 const limits = @import("../storage/server_transaction_recovery_contract.zig").Config{};
@@ -8419,28 +8424,50 @@ pub const DataServer = struct {
         fence: antfly.metadata_api.CatalogRouteFence,
         deadline: u64,
 
-        pub fn read(self: @This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
-            // Each authenticated observation is read-only. Contention at
-            // the final peer must not restart every earlier quorum read.
+        // One immutable routing projection per decision, never shared across
+        // proposals. Each receiver still revalidates the fence before and after
+        // reading its participant. A changed topology ends this collection.
+        routing: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.routing) |*snapshot| snapshot.deinit(self.alloc);
+            self.routing = null;
+        }
+
+        fn routeFor(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
+            if (self.routing == null) {
+                const catalog = self.server.write_source.catalog;
+                const remaining = self.deadline -| platform_time.monotonicNs();
+                if (remaining == 0) return error.Timeout;
+                const until = catalog.budget(null).nowNs() +| remaining;
+                self.routing = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(self.alloc, catalog, self.table, until) orelse return error.TopologyChanged;
+            }
+            const peer = try statementGroupFenceFromSnapshot(&self.routing.?, self.table, group, self.deadline, null);
+            if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
+                peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
+                !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline)) return error.TopologyChanged;
+            return peer;
+        }
+
+        fn select(self: *@This(), group: u64, budget: *ObservationBudget) !antfly.metadata_api.CatalogRouteFence {
+            while (true) {
+                return self.routeFor(group) catch |err| {
+                    try self.server.waitForStatementObservation(budget, err);
+                    continue;
+                };
+            }
+        }
+
+        pub fn read(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
             var budget = ObservationBudget{ .deadline = self.deadline };
-            // Keep one authoritative route for the observation. Both local
-            // and remote receivers still validate it around the actual read.
-            // Only retry discovery if no route was obtained.
-            var selected: ?antfly.metadata_api.CatalogRouteFence = null;
+            return self.readSelected(id, try self.select(group, &budget), &budget);
+        }
+
+        fn readSelected(self: *const @This(), id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence, budget: *ObservationBudget) !@import("statement_entry.zig").ParticipantProbe {
             while (true) {
                 if (platform_time.monotonicNs() >= self.deadline) return error.ReadUnavailable;
-                if (selected == null) {
-                    const peer = self.server.statementGroupFence(self.alloc, self.table, group, self.deadline) catch |err| {
-                        try self.server.waitForStatementObservation(&budget, err);
-                        continue;
-                    };
-                    if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
-                        peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
-                        !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline)) return error.TopologyChanged;
-                    selected = peer;
-                }
-                return self.observe(group, id, selected.?) catch |err| {
-                    try self.server.waitForStatementObservation(&budget, err);
+                return self.observe(peer.route.group_id, id, peer) catch |err| {
+                    try self.server.waitForStatementObservation(budget, err);
                     continue;
                 };
             }
@@ -8480,6 +8507,66 @@ pub const DataServer = struct {
                 };
             }
             return error.Timeout;
+        }
+    };
+
+    // Coordinator-only read fanout. The planner still consumes observations
+    // in roster order and applies its ordinary decision checks. No transaction
+    // command, recovery read or mutable allocator crosses the task boundary.
+    const DecisionReader = struct {
+        const Probe = @import("statement_entry.zig").ParticipantProbe;
+        const width = 4;
+        peers: *StatementPeers,
+        roster: *const Probe,
+        id: [16]u8,
+        cancellation: antfly.db.types.CancellationToken,
+        next: usize = 1,
+        end: usize = 1,
+        results: [width]anyerror!Probe = undefined,
+
+        fn observe(peers: *const StatementPeers, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, result: *anyerror!Probe) void {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const local = StatementPeers{ .server = peers.server, .table = peers.table, .alloc = scratch.allocator(), .deadline = peers.deadline, .fence = peers.fence };
+            var budget = ObservationBudget{ .deadline = peers.deadline };
+            result.* = local.readSelected(id, fence, &budget);
+        }
+
+        pub fn read(self: *@This(), group: u64, id: [16]u8) !Probe {
+            try self.cancellation.check();
+            const held = self.roster;
+            if (held.ordinal != 0 or held.count < 3) return self.peers.read(group, id);
+            if (held.count > held.groups.len or self.next >= held.count or group != held.groups[self.next] or !std.meta.eql(id, self.id))
+                return error.InvalidTimelineDecision;
+            if (self.next == self.end) {
+                const runtime = self.peers.server.backend_runtime orelse return self.serial(group);
+                const io = runtime.apiIo() orelse return self.serial(group);
+                const end = @min(self.next + width, held.count);
+                var fences: [width]antfly.metadata_api.CatalogRouteFence = undefined;
+                var budget = ObservationBudget{ .deadline = self.peers.deadline };
+                for (held.groups[self.next..end], 0..) |target, i|
+                    fences[i] = try self.peers.select(target, &budget);
+                var work: std.Io.Group = .init;
+                // Use the calling thread for one probe. Saturated API lanes
+                // fall back inline without borrowing consensus capacity.
+                for (fences[0 .. end - self.next], self.next..) |fence, ordinal| {
+                    const slot = &self.results[ordinal % width];
+                    if (ordinal + 1 < end) {
+                        work.concurrent(io, observe, .{ self.peers, fence, id, slot }) catch observe(self.peers, fence, id, slot);
+                    } else observe(self.peers, fence, id, slot);
+                }
+                try work.await(io);
+                try self.cancellation.check();
+                self.end = end;
+            }
+            defer self.next += 1;
+            return self.results[self.next % width];
+        }
+
+        fn serial(self: *@This(), group: u64) !Probe {
+            self.next += 1;
+            self.end = self.next;
+            return self.peers.read(group, self.id);
         }
     };
 
@@ -8572,15 +8659,17 @@ pub const DataServer = struct {
                 if (try @import("statement_entry.zig").terminalReplay(alloc, table_name, group_id, req, current)) return null;
                 if (!std.meta.eql(current, held)) return error.ReadUnavailable;
             }
+            var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
+            defer peers.deinit();
+            var decisions = DecisionReader{ .peers = &peers, .roster = &held, .id = id, .cancellation = route.visibility_cancellation };
             if (txn == .resolve) {
                 const resolve = txn.resolve;
                 if (resolve.status == .pending) return error.InvalidTimelineDecision;
-                const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs()) };
                 const planner = @import("statement_entry.zig").DecisionPlan;
                 sample.decision = if (held.phase == .absent and resolve.status == .aborted)
-                    try planner.recoverMissingAbort(id, resolve.commit_version, group_id, resolve.statement_abort_group, held, peers)
+                    try planner.recoverMissingAbort(id, resolve.commit_version, group_id, resolve.statement_abort_group, held, &peers)
                 else
-                    try planner.collect(id, resolve.status == .committed, resolve.commit_version, held, peers);
+                    try planner.collect(id, resolve.status == .committed, resolve.commit_version, held, &decisions);
             } else if (txn == .cleanup) {
                 // A remote participant can independently verify its retired
                 // coordinator. Only the recovery driver can purge the final
@@ -8591,19 +8680,23 @@ pub const DataServer = struct {
                 const now = limits.clock.nowRealtimeNs();
                 if (cutoff == 0 or cutoff > now -| @max(limits.retained_terminal_ns, limits.cutoff_ns))
                     return error.InvalidTimelineDecision;
-                const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
-                const purge = try @import("statement_entry.zig").Purge.collect(id, group_id, held, cutoff, peers);
+                const purge = try @import("statement_entry.zig").Purge.collect(id, group_id, held, cutoff, &peers);
                 sample.decision = .{ .id = id, .timestamp = held.timestamp, .groups = held.groups, .count = held.count, .ordinal = held.ordinal, .purge = purge };
             } else if (txn == .acknowledge or txn == .acknowledge_many) {
-                const peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
-                sample.decision = try @import("statement_entry.zig").DecisionPlan.collectCompletion(id, group_id, sample.participant.?, peers);
+                sample.decision = try @import("statement_entry.zig").DecisionPlan.collectCompletion(id, group_id, held, &decisions);
             }
             // Peer reads may span idle closes on this leader. Refresh the
             // local proof after fanout, retaining votes only for the same
             // durable participant, owner and leadership. The final append
             // still requires this exact new prefix under the Raft mutex.
             if (sample.decision != null) {
-                const refreshed = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation);
+                var budget = ObservationBudget{ .deadline = probe_deadline };
+                const refreshed = while (true) {
+                    break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation) catch |err| {
+                        try self.waitForStatementObservation(&budget, err);
+                        continue;
+                    };
+                };
                 const barrier: ?antfly.raft.ReadSafetyBarrier = if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
                     .unavailable => return error.ReadUnavailable,
                     .mounted => |mounted| mounted.readSafetyBarrier(),
@@ -61803,6 +61896,75 @@ fn consumerTests() type {
             try mounted.refreshDecision(later, 2, barrier, 99);
             try std.testing.expectEqual(12, mounted.before.applied_index);
             try std.testing.expectEqual(2, history.calls);
+        }
+
+        test "statement protocol preflight shares one authoritative route per roster" {
+            const Catalog = struct {
+                captures: usize = 0,
+                releases: usize = 0,
+                const tables = [_]antfly.metadata.table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+                const ranges = [_]antfly.metadata.table_manager.RangeRecord{
+                    .{ .group_id = 11, .range_id = 1, .table_id = 7, .start_key = "", .end_key = "m" },
+                    .{ .group_id = 22, .range_id = 2, .table_id = 7, .start_key = "m", .end_key = "z" },
+                    .{ .group_id = 33, .range_id = 3, .table_id = 7, .start_key = "z", .end_key = null },
+                };
+                fn diagnostic(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    return error.StaleDiagnosticCacheUsed;
+                }
+                fn release(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {
+                    unreachable;
+                }
+                fn read(ptr: *anyopaque, _: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+                    const state: *@This() = @ptrCast(@alignCast(ptr));
+                    state.captures += 1;
+                    return .{ .metadata_group_id = 1, .catalog_revision = state.captures, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+                }
+                fn free(ptr: *anyopaque, _: *antfly.metadata_api.CatalogRoutingSnapshot) void {
+                    const state: *@This() = @ptrCast(@alignCast(ptr));
+                    state.releases += 1;
+                }
+            };
+            const a = std.testing.allocator;
+            const server = try a.create(DataServer);
+            defer a.destroy(server);
+            var state = Catalog{};
+            server.write_source.catalog = .{ .ptr = &state, .vtable = &.{
+                .admin_snapshot = Catalog.diagnostic,
+                .free_admin_snapshot = Catalog.release,
+                .routing_snapshot = Catalog.read,
+                .linearizable_routing_snapshot = Catalog.read,
+                .free_routing_snapshot = Catalog.free,
+            } };
+            const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+            const fence = try server.statementGroupFence(a, "docs", 11, deadline);
+            var runtime = try backend_runtime_mod.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = std.testing.io } });
+            defer runtime.deinit();
+            server.backend_runtime = &runtime;
+            server.quepaxa_shards = null;
+            server.data_raft = null;
+            server.background_jobs_shutdown = .init(false);
+            for (2..4) |revision| {
+                var peers = DataServer.StatementPeers{ .server = server, .table = "docs", .alloc = a, .deadline = deadline, .fence = fence };
+                defer peers.deinit();
+                for ([_]u64{ 22, 33, 22 }) |group| {
+                    const peer = try peers.routeFor(group);
+                    try std.testing.expectEqual(group, peer.route.group_id);
+                    try std.testing.expectEqual(revision, peer.catalog_revision);
+                }
+                // No Raft owner exists in this fixture. Both failed reads must
+                // join before release, and an out-of-order consumer must fail.
+                var held = DataServer.DecisionReader.Probe{ .count = 3 };
+                @memcpy(held.groups[0..3], &[_]u64{ 11, 22, 33 });
+                var reader = DataServer.DecisionReader{ .peers = &peers, .roster = &held, .id = @splat(3), .cancellation = .none };
+                try std.testing.expectError(error.InvalidTimelineDecision, reader.read(33, reader.id));
+                try std.testing.expectError(error.UnsupportedOperation, reader.read(22, reader.id));
+                try std.testing.expectError(error.UnsupportedOperation, reader.read(33, reader.id));
+                try std.testing.expectError(error.TopologyChanged, peers.routeFor(44));
+                peers.fence.topology_epoch +%= 1;
+                try std.testing.expectError(error.TopologyChanged, peers.routeFor(22));
+                try std.testing.expectEqual(revision, state.captures);
+            }
+            try std.testing.expectEqual(state.captures, state.releases);
         }
 
         test "transaction route protocol preflight never falls back to a cached diagnostic epoch" {
