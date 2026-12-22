@@ -8264,8 +8264,13 @@ pub const DataServer = struct {
             .unavailable => return false,
             .raft => {},
         };
-        if (self.group_leadership_source) |leadership| return leadership.isLocalLeader(group);
-        return self.data_raft != null;
+        // The managed leadership callback reads the driver's group map.
+        // A scan may own a storage lease, so never wait here. On contention
+        // let the bounded job establish authority with captureFrozenReadProof.
+        if (!try statementLock(&self.data_raft_mutex, null)) return true;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return false;
+        return raft.host.http_host.host.isLocalLeader(group);
     }
 
     // The callback can run while native maintenance holds a lease. Copy a

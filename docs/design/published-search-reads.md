@@ -77,6 +77,17 @@ and the actual leader path. Keep the gate open until both pass.
 
 ### December 21 recovery and restore gates
 
+- [x] Main `863ea35f4d`, run 1160, `scripts/ci/zig-statement-ladder.sh component`
+  passed 113 tests with zero skips or leaks. The durable cursor case
+  persists a snapshot at 10 with the installed cursor at 5, reopens,
+  installs through 10, drops the completion callback and reopens again.
+  The stale hint permits a fresh proof without completing any waiter.
+  The ladder now requires this case and the mounted recovery test by name.
+- [x] Main run 1161 lost the coordinator after both groups prepared, before a decision.
+  A replacement voter scanned an expired reservation, ordered the abort,
+  rediscovered it from storage and retired both participants. Both original
+  rows stayed visible. All 18 mounted cases passed. Both coordinator-loss
+  cases use a linked scanner and a manually dispatched job queue.
 - [ ] Interrupt a two-group QuePaxa decision before participant completion.
   Isolate the original voter, invalidate its replacement's first proof by
   remounting and require a durable owner scan to wake a fresh dispatcher.

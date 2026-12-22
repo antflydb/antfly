@@ -47,6 +47,7 @@ for required in \
     "restarts every completion phase from durable state" \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
+    "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \
     "QuePaxa shard work transfers between voters after a durable statement drain" \
     "statement decision protocol preflight reuses votes only across same-owner progress"; do

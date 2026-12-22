@@ -2128,6 +2128,14 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
 }
 
 test "QuePaxa two mounted groups recover a decision after coordinator replacement" {
+    try runMountedRecovery(false);
+}
+
+test "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" {
+    try runMountedRecovery(true);
+}
+
+fn runMountedRecovery(expire: bool) !void {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -2136,7 +2144,7 @@ test "QuePaxa two mounted groups recover a decision after coordinator replacemen
     var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
     defer worker.deinit();
     const io = worker.io();
-    var scenario = try io.concurrent(QuePaxaWorkHandoff.recoverGroups, .{ io, dir.dir, root });
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.recoverGroups, .{ io, dir.dir, root, expire });
     try scenario.await(io);
 }
 
@@ -3545,16 +3553,28 @@ const QuePaxaWorkHandoff = struct {
         const source = @import("api/transaction_recovery_source.zig");
         const Hint = @import("data/statement_entry.zig").ParticipantProbe;
         ready: std.atomic.Value(bool) = .init(false),
-        claimed: std.atomic.Value(bool) = .init(false),
-        received: std.atomic.Value(bool) = .init(false),
+        pending: Delivery = .{},
+        terminal: Delivery = .{},
         legacy_calls: std.atomic.Value(u32) = .init(0),
         callbacks: source.Source.VTable = undefined,
-        decision: Hint = undefined,
-        id: [16]u8 = undefined,
-        lineage: [16]u8 = undefined,
-        domain: [16]u8 = undefined,
-        retry_cut: u64 = 0,
 
+        const Delivery = struct {
+            claimed: std.atomic.Value(bool) = .init(false),
+            received: std.atomic.Value(bool) = .init(false),
+            decision: Hint = undefined,
+            id: [16]u8 = undefined,
+            lineage: [16]u8 = undefined,
+            domain: [16]u8 = undefined,
+            retry_cut: u64 = 0,
+
+            fn wait(self: *const @This(), io: std.Io) !void {
+                const start = std.Io.Clock.now(.awake, io);
+                while (!self.received.load(.acquire)) {
+                    if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.RecoveryScanTimeout;
+                    try io.sleep(.fromMilliseconds(10), .awake);
+                }
+            }
+        };
         fn options(_: *anyopaque) source.Options {
             return .{ .enabled = true, .replicated_metadata = true, .interval_ms = 25 };
         }
@@ -3567,14 +3587,19 @@ const QuePaxaWorkHandoff = struct {
 
         fn submit(ptr: *anyopaque, table: []const u8, id: [16]u8, lineage: [16]u8, domain: [16]u8, decision: Hint, retry_cut: u64) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (!self.ready.load(.acquire) or decision.phase != .committed or !std.mem.eql(u8, table, binding.table)) return;
-            if (self.claimed.swap(true, .acq_rel)) return;
-            self.id = id;
-            self.lineage = lineage;
-            self.domain = domain;
-            self.decision = decision;
-            self.retry_cut = retry_cut;
-            self.received.store(true, .release);
+            if (!self.ready.load(.acquire) or !std.mem.eql(u8, table, binding.table)) return;
+            const slot = switch (decision.phase) {
+                .prepared => &self.pending,
+                .committed, .aborted => &self.terminal,
+                else => return,
+            };
+            if (slot.claimed.swap(true, .acq_rel)) return;
+            slot.id = id;
+            slot.lineage = lineage;
+            slot.domain = domain;
+            slot.decision = decision;
+            slot.retry_cut = retry_cut;
+            slot.received.store(true, .release);
         }
 
         fn attach(self: *@This(), voter: *Voter) void {
@@ -3588,7 +3613,7 @@ const QuePaxaWorkHandoff = struct {
         }
     };
 
-    fn recoverGroups(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+    fn recoverGroups(io: std.Io, dir: std.Io.Dir, root: []const u8, expire: bool) !void {
         var inbox = RecoveryInbox{};
         const local = @import("antfly_local_sources");
         const activation = @import("metadata/storage/statement_activation.zig");
@@ -3695,8 +3720,10 @@ const QuePaxaWorkHandoff = struct {
                 }
                 try voters[0].expectRowInGroup(io, g, keys[i], "{\"count\":1}");
             }
-            stage = "decision";
-            try writer.batchGroupRoutedWithCancellation(a, reads[0].fence, binding.table, .{ .sync_level = .write, .transaction = .{ .resolve = .{ .txn_id = txn, .status = .committed, .commit_version = now } } }, .none);
+            if (!expire) {
+                stage = "decision";
+                try writer.batchGroupRoutedWithCancellation(a, reads[0].fence, binding.table, .{ .sync_level = .write, .transaction = .{ .resolve = .{ .txn_id = txn, .status = .committed, .commit_version = now } } }, .none);
+            }
         }
         // The coordinator is gone before phase two reaches group 78.
         network.isolated.store(members[0].node_id, .release);
@@ -3710,7 +3737,7 @@ const QuePaxaWorkHandoff = struct {
             read.owner = owner;
             read.participant = txn;
             const observed = try replacement.observeStatement(read.*);
-            try std.testing.expect(if (i == 0) observed.observed.participant.?.phase == .committed else observed.observed.participant.?.phase == .prepared);
+            try std.testing.expect(if (i == 0 and !expire) observed.observed.participant.?.phase == .committed else observed.observed.participant.?.phase == .prepared);
         }
         stage = "remount";
         const stale = try replacement.observeStatement(reads[0]);
@@ -3728,40 +3755,50 @@ const QuePaxaWorkHandoff = struct {
         defer cold.server.kernel_owner_source = null;
         stage = "linked recovery scan";
         inbox.ready.store(true, .release);
-        const start = std.Io.Clock.now(.awake, io);
-        while (!inbox.received.load(.acquire)) {
-            if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.RecoveryScanTimeout;
-            try io.sleep(.fromMilliseconds(10), .awake);
-        }
-        try std.testing.expectEqual(0, inbox.legacy_calls.load(.acquire));
-        try std.testing.expectEqualDeep(txn, inbox.id);
-        try std.testing.expectEqualDeep(decision.progress.progress.owner.lineage, inbox.lineage);
-        try std.testing.expectEqualDeep(decision.progress.binding.domain().?, inbox.domain);
-        stage = "delivery";
         const port = cold.server.timelineRecoveryPort();
+        if (expire) {
+            stage = "expired prepare";
+            const pending = &inbox.pending;
+            try pending.wait(io);
+            try std.testing.expectEqualDeep(txn, pending.id);
+            try std.testing.expectEqual(0, pending.retry_cut);
+            try port.submit(port.ptr, binding.table, pending.id, pending.lineage, pending.domain, pending.decision, pending.retry_cut);
+            try cold.run();
+            stage = "abort rediscovery";
+        }
+        const terminal = &inbox.terminal;
+        try terminal.wait(io);
+        try std.testing.expectEqual(0, inbox.legacy_calls.load(.acquire));
+        try std.testing.expectEqualDeep(txn, terminal.id);
+        try std.testing.expectEqualDeep(decision.progress.progress.owner.lineage, terminal.lineage);
+        try std.testing.expectEqualDeep(decision.progress.binding.domain().?, terminal.domain);
+        stage = "delivery";
+
         // Suppress GC on the first delivery so we can interrupt it at
         // retirement and exercise the authenticated remote cleanup path.
-        try std.testing.expect(inbox.retry_cut > now);
-        try port.submit(port.ptr, binding.table, inbox.id, inbox.lineage, inbox.domain, inbox.decision, 0);
+        try std.testing.expect(terminal.retry_cut > now);
+        try port.submit(port.ptr, binding.table, terminal.id, terminal.lineage, terminal.domain, terminal.decision, 0);
         try cold.run();
         stage = "retirement";
         for (reads, 0..) |read, i| {
             const final = (try replacement.observeStatement(read)).observed.participant.?;
-            try std.testing.expect(final.phase == .committed and final.retired != 0);
-            try std.testing.expectEqualDeep(decision.participant.?.logical, final.logical);
-            try voters[1].expectRowInGroup(io, groups[i], keys[i], "{\"count\":2}");
+            try std.testing.expect(final.retired != 0);
+            try std.testing.expect(if (expire) final.phase == .aborted else final.phase == .committed);
+            try std.testing.expectEqualDeep(terminal.decision.logical, final.logical);
+            try voters[1].expectRowInGroup(io, groups[i], keys[i], if (expire) "{\"count\":1}" else "{\"count\":2}");
         }
+        if (expire) return;
         stage = "remote purge";
         const cleanup_writer = cold.server.routedRaftBatchWriter();
         const cleanup_hop = app.public_api.internal_batch_forwarding.Context{ .remaining_ms = 5000, .forwards_remaining = 0, .campaign_allowed = false };
-        const cleanup = app.db.types.BatchRequest{ .sync_level = .write, .transaction = .{ .cleanup = .{ .txn_id = txn, .cutoff_timestamp = inbox.retry_cut, .retained_cutoff_timestamp = inbox.retry_cut } } };
+        const cleanup = app.db.types.BatchRequest{ .sync_level = .write, .transaction = .{ .cleanup = .{ .txn_id = txn, .cutoff_timestamp = terminal.retry_cut, .retained_cutoff_timestamp = terminal.retry_cut } } };
         try std.testing.expectError(error.ShardWorkChanged, cleanup_writer.write(a, .transaction, groups[1], binding.table, cleanup, cleanup_hop, .{}));
         try std.testing.expectError(error.ShardWorkChanged, cleanup_writer.write(a, .{ .catalog = reads[0].fence }, groups[0], binding.table, cleanup, cleanup_hop, .{}));
         _ = (try cleanup_writer.write(a, .{ .catalog = reads[1].fence }, groups[1], binding.table, cleanup, cleanup_hop, .{})) orelse return error.MissingCleanup;
         try std.testing.expectEqual(.absent, (try replacement.observeStatement(reads[1])).observed.participant.?.phase);
         stage = "coordinator purge";
         const retired = (try replacement.observeStatement(reads[0])).observed.participant.?;
-        try port.submit(port.ptr, binding.table, inbox.id, inbox.lineage, inbox.domain, retired, inbox.retry_cut);
+        try port.submit(port.ptr, binding.table, terminal.id, terminal.lineage, terminal.domain, retired, terminal.retry_cut);
         try cold.run();
         try std.testing.expectEqual(.absent, (try replacement.observeStatement(reads[0])).observed.participant.?.phase);
     }
