@@ -3969,6 +3969,21 @@ pub fn forwardFinalHiddenWithSharedKvOutput(
     return forwardFinalHiddenWithSharedKvOutputAndFinalNorm(cb, allocator, config, hidden_input, provided_overrides, batch, seq_len, provided_decode_context, ple_vectors, pre_norm_out, trace_sink, output, true);
 }
 
+/// Layers one Metal prefill frame carries for a chunk of `rows` tokens: the
+/// whole stack up to the qualified 896-row chunk, then fewer in proportion.
+fn prefillStackFrameLayers(layers: usize, rows: usize) usize {
+    const qualified_rows: usize = 896;
+    if (rows <= qualified_rows) return layers;
+    return @max(1, layers * qualified_rows / rows);
+}
+
+test "Metal prefill stack frames shrink with chunks above the qualified rows" {
+    try std.testing.expectEqual(@as(usize, 30), prefillStackFrameLayers(30, 19));
+    try std.testing.expectEqual(@as(usize, 30), prefillStackFrameLayers(30, 896));
+    try std.testing.expectEqual(@as(usize, 15), prefillStackFrameLayers(30, 1792));
+    try std.testing.expectEqual(@as(usize, 1), prefillStackFrameLayers(30, 100_000));
+}
+
 pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -4123,11 +4138,25 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         const resident_chunk = resident_experts.resident_decode_request and
             decode_context.?.kv_batch == null and decode_context.?.selection_query_capture == null and
             (query_seq_len == 870 or query_seq_len == 896 or query_seq_len == 166);
-        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk);
+        // Every other single-sequence chunk also takes the stack in one frame:
+        // a frame per layer costs a wait and a synchronous hidden-state copy
+        // per layer with the device idle through both, which is most of a
+        // short prompt's prefill. Chunks above the qualified 896 rows take
+        // proportionally fewer layers per frame, so a frame's device time
+        // does not grow with the chunk.
+        const stack_chunk = !resident_chunk and decode_context.?.kv_batch == null and
+            decode_context.?.selection_query_capture == null and
+            !@import("../util/resident_experts.zig").scheduleOff("prefill_stack_frame");
+        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk or stack_chunk);
         const limit: usize = if (large_frames) @max(8, config.num_hidden_layers) else 8;
         const default_layers: usize = if (platform.env.getenv("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS") != null)
             if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1
-        else if (large_frames and resident_chunk) config.num_hidden_layers else 1;
+        else if (large_frames and resident_chunk)
+            config.num_hidden_layers
+        else if (large_frames and stack_chunk)
+            prefillStackFrameLayers(config.num_hidden_layers, query_seq_len)
+        else
+            1;
         break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse default_layers, 1, limit);
     } else 1;
     const group_prefill_layers = prefill_frame_layers > 1;
