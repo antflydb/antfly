@@ -583,9 +583,18 @@ Implementation and qualification are tracked separately.
   fixture-issued drain index and hash through quorum reads. Ordinary
   protocol admission still required every voter. The recovered drain
   could not advance the protocol or append work. Five isolated repeats passed.
-- [ ] Obtain quorum-confirmed drain and install receipts across owner
-  replacement before enabling automatic QuePaxa activation. A decoder
-  barrier alone gives no authority to install or serve a timeline.
+- [x] Main build 1130 passed 98 steps, 16 mounted QuePaxa cases, eight
+  ordered apply and 30 admission tests. The surviving voter held its
+  mount through a quorum observation of the durable drain and verified
+  the uninstalled native range. Its signed prefix bound the preparation,
+  voter configuration, position, hash and physical owner. An ordinary
+  observation and an altered hash both failed. The replacement preserved
+  the logical cut. Installation still required all decoder capabilities.
+  Repeated receipt recovery did not append another entry.
+- [ ] Connect that handoff to the replicated metadata preparation and
+  verify the enrolled voter and configuration under the metadata fence.
+  Exercise coordinator loss between rebind, install and activation.
+  Keep automatic QuePaxa activation disabled until these cases pass.
 - [x] Build 977 passed all 137 steps. Run 978 without verbose storage
   tracing passed all 3,289 reads (3,163 accelerated and 126 forced)
   over 600 batches. No internal waits, up to nine commits during a scan,

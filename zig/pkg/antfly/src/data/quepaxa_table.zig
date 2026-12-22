@@ -328,6 +328,34 @@ pub const TableHost = struct {
         return self.observeBaselineAt(read, logical);
     }
 
+    /// Recover the signer of a prepared, drained range after owner loss.
+    /// Re-read the quorum and local primary under this mount. Never sign
+    /// a supplied cut or use the old owner's physical binding as our own.
+    pub fn proveDrainedOwner(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+        const fence = read.fence;
+        const group = fence.route.group_id;
+        var mounted_range = try self.preparedBaselineRange(read, plan, accepted);
+        if (fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const observe = entry.work.observe_baseline orelse return error.ReadUnavailable;
+        const logical = plan.logicalDigest();
+        const cut = try observe(entry.work.ptr, &read, logical);
+        if (cut.authority != .drain or !std.meta.eql(cut.authority.drain, logical) or
+            cut.batch_protocol < protocol.statement_v1_batch_floor) return error.InvalidTimelineOwner;
+        mounted_range.placement = cut.placement;
+        mounted_range.primary_root = cut.primary_root;
+        mounted_range.quepaxa = cut.config;
+        _ = try plan.validateMountedRange(mounted_range);
+        const verifier = read.owner.statementVerifier(group, read.table, read.descriptor, read.deadline_ns);
+        try verifier.verifyUninstalledRange((try plan.timeline()).lineage, mounted_range.bounds, cut.primary_root);
+        return Activation.OwnerProof.signPrefix(accepted, plan.table, group, cut.placement, cut.primary_root, .{
+            .config = cut.config,
+            .index = cut.index,
+            .hash = cut.hash,
+        }, signer, true);
+    }
+
     fn observeBaselineAt(self: *TableHost, read: StatementRead, drain: ?[32]u8) !BaselineCut {
         if (read.fence.statement_timeline != null or read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
@@ -356,7 +384,7 @@ pub const TableHost = struct {
         });
     }
 
-    fn requireBaselinePlan(self: *TableHost, read: StatementRead, expected: BaselineCut, plan: Activation.Intent, accepted: [32]u8) !void {
+    fn preparedBaselineRange(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8) !Activation.Range {
         const fence = read.fence;
         if (plan.metadata_group != fence.metadata_group_id or plan.table != fence.table_id or
             !std.meta.eql(plan.incarnation, fence.metadata_incarnation orelse return error.InvalidTimelineOwner) or
@@ -366,8 +394,14 @@ pub const TableHost = struct {
         const route = for (plan.ranges) |r| {
             if (r.group == group) break r;
         } else return error.InvalidTimelineOwner;
-        if (route.shard != ns.shard_id or route.range != ns.range_id or
-            route.primary_root != expected.primary_root or !std.meta.eql(route.placement, expected.placement) or
+        if (route.shard != ns.shard_id or route.range != ns.range_id or route.quepaxa == null)
+            return error.InvalidTimelineOwner;
+        return route;
+    }
+
+    fn requireBaselinePlan(self: *TableHost, read: StatementRead, expected: BaselineCut, plan: Activation.Intent, accepted: [32]u8) !void {
+        const route = try self.preparedBaselineRange(read, plan, accepted);
+        if (route.primary_root != expected.primary_root or !std.meta.eql(route.placement, expected.placement) or
             !std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, expected.config))
             return error.InvalidTimelineOwner;
     }

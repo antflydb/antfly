@@ -1196,15 +1196,22 @@ pub const OwnerProof = struct {
 
     pub fn successor(self: @This(), a: std.mem.Allocator, prior: Intent, group: u64, key: [32]u8) !Intent {
         const challenge = try prior.digest(a);
-        try self.verify(challenge, prior.table, group, key);
         if (prior.placement_epoch == std.math.maxInt(u64)) return error.InvalidTableTransitionFence;
         const routes = try a.dupe(Range, prior.ranges);
         errdefer a.free(routes);
         for (routes) |*r| {
             if (r.group != group) continue;
-            if (r.quepaxa != null or std.meta.eql(self.placement, r.placement)) return error.InvalidTimelineOwner;
+            if (std.meta.eql(self.placement, r.placement)) return error.InvalidTimelineOwner;
+            if (r.quepaxa) |voter_config| {
+                // Rebinding a sealed voter is not a leader election. Only
+                // a fresh, drained proof of this exact preparation can move
+                // the signer. Installation still requires its own receipt.
+                if (!self.drained) return error.InvalidTimelineOwner;
+                try self.verifyPrefix(challenge, prior.table, group, key, voter_config);
+            } else try self.verify(challenge, prior.table, group, key);
             r.placement = self.placement;
             r.primary_root = self.primary_root;
+            if (r.quepaxa != null) _ = try prior.validateMountedRange(r.*);
             break;
         } else return error.InvalidTimelineOwner;
         var next = prior;

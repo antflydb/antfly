@@ -3616,16 +3616,26 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(members[1].node_id, recovered.placement.node);
             try std.testing.expectError(error.PrefixChanged, successor.ensureBaselineProtocol(request, recovered));
             try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
-            // Rebind to the surviving owner without changing the logical
-            // cut. The former owner's physical preparation no longer fits.
-            var replacement_route = route;
-            replacement_route.primary_root = recovered.primary_root;
-            replacement_route.placement = recovered.placement;
-            var rebound = plan;
-            rebound.placement_epoch = 1;
-            rebound.previous = digest;
-            rebound.ranges = &.{replacement_route};
+            // Require a new signed quorum observation from the surviving
+            // member before constructing a replacement preparation.
+            const keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(17));
+            const signer = local.storage_db_root_signing_identity.State{ .root_incarnation = recovered.placement.root, .seed = @splat(17), .public_key = keys.public_key.toBytes() };
+            try std.testing.expectError(error.InvalidTableTransitionFence, successor.proveDrainedOwner(request, plan, @splat(42), signer));
+            const proof = try successor.proveDrainedOwner(request, plan, digest, signer);
+            try std.testing.expectEqualDeep(recovered.hash, proof.quepaxa.?.hash);
+            try std.testing.expectEqual(committed.index, proof.quepaxa.?.index);
+            const unsealed = try activation.OwnerProof.signPrefix(digest, plan.table, group, recovered.placement, recovered.primary_root, proof.quepaxa.?, signer, false);
+            try std.testing.expectError(error.InvalidTimelineOwner, unsealed.successor(a, plan, group, signer.public_key));
+            var modified = proof;
+            modified.quepaxa.?.hash[0] ^= 1;
+            try std.testing.expectError(error.InvalidTimelineOwner, modified.successor(a, plan, group, signer.public_key));
+            const rebound = try proof.successor(a, plan, group, signer.public_key);
+            defer a.free(rebound.ranges);
+            const replacement_route = rebound.ranges[0];
+            try std.testing.expectEqualDeep(recovered.placement, replacement_route.placement);
+            try std.testing.expectEqual(recovered.primary_root, replacement_route.primary_root);
             try std.testing.expect(rebound.sameCut(plan));
+            try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
             const accepted = try rebound.digest(a);
             request.fence = try routing.preparedFence(binding.table, routing.resolveRouteForKey("doc").?, try rebound.timeline(), .{});
             try std.testing.expectError(error.InvalidTimelineOwner, successor.installBaseline(request, recovered, plan, digest));
@@ -3639,8 +3649,6 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(committed.index + 1, installed.proof.applied_index);
             try std.testing.expectEqualDeep(installed.proof, (try successor.observeStatement(request)).proof);
             try std.testing.expectEqual(recovered.primary_root, installed.observed.progress.binding.root);
-            const keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(17));
-            const signer = local.storage_db_root_signing_identity.State{ .root_incarnation = recovered.placement.root, .seed = @splat(17), .public_key = keys.public_key.toBytes() };
             const ack = try successor.recoverBaseline(request, rebound, accepted, signer);
             try ack.verifyPrefix(accepted, replacement_route, signer.public_key, .{
                 .config = recovered.config,
