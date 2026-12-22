@@ -5,6 +5,41 @@ The DB experiment checks returned documents. The separate storage replay checks
 which synthetic blocks satisfy the recorded eligibility decisions. It does not
 run ANN scoring.
 
+## Reusing filtered ordinal mappings
+
+The experimental `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1` mode needs
+snapshot ordinal ranges enabled. It shares already resolved vector IDs across
+different authorized selections of the same pinned primary snapshot and index.
+Each aligned window holds up to 1,920 IDs and 240 bytes of validity bits in
+the existing 16 KiB slot. Sparse selections spanning more than eight ordinals
+per requested ID or more than 2,048 windows use compact selection pages.
+Missing mappings still require primary proof. No page stores a permission
+decision or extends the lifetime of a snapshot.
+
+From `zig/`, run the two focused checks and the independent CPU experiment.
+
+```sh
+zig build antfly-cold-split-test -- --test-filter 'dense bulk-ingest populates primary ordinal'
+zig build antfly-cold-storage-test -- --test-filter 'projection page'
+zig test bench/ordinal_membership.zig -O ReleaseFast
+```
+
+The CPU experiment uses synthetic 64-bit vector identities, an exclusion
+set and repeated posting memberships. It requires equal ordered positions
+with the two hash sets and a hypothetical verified ordinal column. Counts
+of empty groups assume independently readable groups. The experiment omits
+column construction, bitmap-to-vector translation, I/O and scoring. It
+neither enables posting skipping nor changes the persisted format.
+
+For a retained database comparison, run the same binary with window mode
+off, on, on and off. Keep the ordered dense queries, device cap, memory
+budget, effort and starting database fixed. Compare first and repeat pass
+latencies, physical reads and memory. In a separate profile pass sum
+`ordinal_cache_hits` and `ordinal_lookups` over snapshot queries before
+dividing. Both count requested positions, including duplicates. A zero
+denominator means the probes provide no cache evidence. Record post-load
+behavior separately because reopening changes memory residency.
+
 ## DB route controls
 
 From `zig/`, run the standalone suite on the synthetic two-tenant fixture.
