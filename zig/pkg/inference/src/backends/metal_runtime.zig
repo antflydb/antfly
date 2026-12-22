@@ -50435,6 +50435,85 @@ test "metal native Nomic q8 SDPA matches the established threadgroup path" {
     }
 }
 
+test "metal native tensor-operation SDPA at head dimension 72 matches the generic path" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const heads: usize = 3;
+    const head_dim: usize = 72;
+    const hidden = heads * head_dim;
+    // 256 and 288 end on a query tile and a key block; 301 and 395 leave
+    // both a partial query tile and a partial key block; two batches check
+    // the batch offset.
+    for ([_][2]usize{ .{ 256, 1 }, .{ 288, 1 }, .{ 301, 1 }, .{ 395, 2 } }) |geometry| {
+        const seq_len = geometry[0];
+        const batch = geometry[1];
+        const rows = batch * seq_len;
+        const value_count = rows * hidden;
+        const shape = [_]i32{ @intCast(rows), @intCast(hidden) };
+        const q_values = try allocator.alloc(f32, value_count);
+        defer allocator.free(q_values);
+        const k_values = try allocator.alloc(f32, value_count);
+        defer allocator.free(k_values);
+        const v_values = try allocator.alloc(f32, value_count);
+        defer allocator.free(v_values);
+        for (q_values, k_values, v_values, 0..) |*q, *k, *v, index| {
+            q.* = @as(f32, @floatFromInt(@as(i32, @intCast((index * 17) % 97)) - 48)) * 0.03125;
+            k.* = @as(f32, @floatFromInt(@as(i32, @intCast((index * 29) % 89)) - 44)) * 0.03125;
+            v.* = @as(f32, @floatFromInt(@as(i32, @intCast((index * 11) % 83)) - 41)) * 0.0078125;
+        }
+        var q = try testDeviceTensorFromSlice(runtime, q_values, &shape);
+        defer q.deinit();
+        var k = try testDeviceTensorFromSlice(runtime, k_values, &shape);
+        defer k.deinit();
+        var v = try testDeviceTensorFromSlice(runtime, v_values, &shape);
+        defer v.deinit();
+        var outputs: [2]MetalTensor = undefined;
+        var made: usize = 0;
+        defer for (outputs[0..made]) |*output| output.deinit();
+        // The generic kernel, then the kernel selected for head dimension 72.
+        for ([_]u32{ 0, 2 }) |mode| {
+            outputs[made] = try MetalTensor.deviceAllocate(runtime, value_count * @sizeOf(f32), .private, &shape);
+            made += 1;
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_sdpa_f32_device(
+                runtime,
+                q.deviceHandle(),
+                q.deviceByteOffset(),
+                k.deviceHandle(),
+                k.deviceByteOffset(),
+                v.deviceHandle(),
+                v.deviceByteOffset(),
+                null,
+                0,
+                null,
+                0,
+                batch,
+                seq_len,
+                heads,
+                head_dim,
+                0,
+                0,
+                1,
+                mode,
+                0,
+                outputs[made - 1].deviceHandle(),
+                outputs[made - 1].deviceByteOffset(),
+            ));
+        }
+        const reference_values = try outputs[0].toHostSlice();
+        const candidate_values = try outputs[1].toHostSlice();
+        try std.testing.expectEqual(reference_values.len, candidate_values.len);
+        for (reference_values, candidate_values) |expected, actual| {
+            try std.testing.expectApproxEqAbs(expected, actual, 2e-5);
+        }
+    }
+}
+
 test "metal native Nomic gated FFN post-layer-norm matches composition across benchmark batches" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;

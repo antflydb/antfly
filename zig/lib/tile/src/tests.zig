@@ -349,6 +349,7 @@ test {
     _ = @import("row_rms_bf16.zig");
     _ = @import("q4_0_tiled_projection.zig");
     _ = @import("sdpa_f32_hd72.zig");
+    _ = @import("sdpa_f32_tensor.zig");
     _ = @import("patch_transformer_bf16.zig");
     _ = @import("gated_delta_recurrence.zig");
     _ = @import("grouped_q4_0_projection.zig");

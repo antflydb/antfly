@@ -2122,7 +2122,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_decode_chunks[4][4],lightonocr3_decode_tails[6][3];
     id<MTLComputePipelineState> lightonocr3_local_gate_tg16, lightonocr3_local_gate_tg32;
     id<MTLComputePipelineState> lightonocr3_prefill_gate8_16,lightonocr3_prefill_gate16_32;
-    id<MTLComputePipelineState> lightonocr3_vision_pack_pipeline, lightonocr3_vision_mpp_pipeline;
+    id<MTLComputePipelineState> lightonocr3_vision_pack_pipeline, lightonocr3_vision_mpp_pipeline, sdpa_f32_tensor_hd72_q16_pipeline;
     id<MTLBuffer> lightonocr3_vision_pack_buffers[ANTFLY_VISION_QKV_BANKS];
     __weak id<MTLCommandBuffer> lightonocr3_vision_pack_owners[ANTFLY_VISION_QKV_BANKS];
     uint64_t lightonocr3_vision_mpp_dispatches;
@@ -8339,6 +8339,112 @@ static NSString *antfly_metal_tensor_program_source(void) {
         " out[i]=s<p.seq_len?half(q[offset]*0.125f):half(0);out[count+i]=s<p.seq_len?half(k[offset]):half(0);out[2*count+i]=s<p.seq_len?half(v[offset]):half(0);\n"
         "}\n"
            // tile-codegen:end tensor.layout.direct.0 family
+           // tile-codegen:begin attention.sdpa_f32_tensor family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct antfly_sdpa_tensor_params {\n"
+           "    uint batch, seq_len, num_heads, head_dim, bias_mode, has_mask, layout, reserved1;\n"
+           "};\n"
+           "\n"
+           "struct antfly_sdpa_tensor_workspace {\n"
+           "    float scores[16 * 96], probs[16 * 96], peaks[16], totals[16], correction[16];\n"
+           "};\n"
+           "\n"
+           "template <uint D>\n"
+           "inline void antfly_sdpa_tensor_rows(device float *q, device float *k, device float *v, device float *out,\n"
+           "                                    constant antfly_sdpa_tensor_params &p, uint tid, ushort sg, ushort lane,\n"
+           "                                    uint3 group, threadgroup antfly_sdpa_tensor_workspace &work) {\n"
+           "    constexpr uint Rows = 16, Groups = 3, Keys = 32, Block = Groups * Keys;\n"
+           "    const uint n = p.seq_len, heads = p.num_heads, head = group.y % heads, stride = heads * D;\n"
+           "    const uint head_offset = (group.y / heads) * n * stride + head * D;\n"
+           "    q += head_offset;\n"
+           "    k += head_offset;\n"
+           "    v += head_offset;\n"
+           "    out += head_offset;\n"
+           "    const uint first = Rows * group.x, base = min(first, n - Rows);\n"
+           "    const uint key_column = sg * Keys, value_column = sg * (D / Groups);\n"
+           "    if (tid < Rows) {\n"
+           "        work.peaks[tid] = -INFINITY;\n"
+           "        work.totals[tid] = 0.f;\n"
+           "    }\n"
+           "    tensor<device float, dextents<int, 2>, tensor_inline> queries(q + base * stride, dextents<int, 2>(D, Rows),\n"
+           "                                                                  array<int, 2>{1, int(stride)});\n"
+           "    tensor<threadgroup float, dextents<int, 2>, tensor_inline> probs(work.probs, dextents<int, 2>(Block, Rows),\n"
+           "                                                                     array<int, 2>{1, int(Block)});\n"
+           "    tensor<threadgroup float, dextents<int, 2>, tensor_inline> scores(work.scores + key_column,\n"
+           "                                                                      dextents<int, 2>(Keys, Rows),\n"
+           "                                                                      array<int, 2>{1, int(Block)});\n"
+           "    constexpr auto score_product = matmul2d_descriptor(Rows, Keys, dynamic_length_v<int>, false, true, false);\n"
+           "    constexpr auto value_product = matmul2d_descriptor(Rows, D / Groups, dynamic_length_v<int>, false, false, false,\n"
+           "                                                       matmul2d_descriptor::mode::multiply_accumulate);\n"
+           "    matmul2d<score_product, execution_simdgroups<1>> score_op;\n"
+           "    matmul2d<value_product, execution_simdgroups<1>> value_op;\n"
+           "    tensor<device float, dextents<int, 2>, tensor_inline> first_values(v + value_column,\n"
+           "                                                                       dextents<int, 2>(D / Groups, Block),\n"
+           "                                                                       array<int, 2>{1, int(stride)});\n"
+           "    auto sums = value_op.template get_destination_cooperative_tensor<decltype(probs), decltype(first_values), float>();\n"
+           "    for (ushort i = 0; i < sums.get_capacity(); i++)\n"
+           "        sums[i] = 0;\n"
+           "    const float scale = rsqrt(float(D));\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint start = 0; start < n; start += Block) {\n"
+           "        const uint from = min(start, n - Block);\n"
+           "        tensor<device float, dextents<int, 2>, tensor_inline> keys(k + (from + key_column) * stride,\n"
+           "                                                                   dextents<int, 2>(D, Keys),\n"
+           "                                                                   array<int, 2>{1, int(stride)});\n"
+           "        auto dots = score_op.template get_destination_cooperative_tensor<decltype(queries), decltype(keys), float>();\n"
+           "        score_op.run(queries, keys, dots);\n"
+           "        dots.store(scores);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint row = sg; row < Rows; row += Groups) {\n"
+           "            float x[Groups], peak = -INFINITY;\n"
+           "            for (uint j = 0; j < Groups; j++) {\n"
+           "                uint column = lane + j * 32;\n"
+           "                x[j] = from + column >= start ? work.scores[row * Block + column] * scale : -INFINITY;\n"
+           "                peak = max(peak, x[j]);\n"
+           "            }\n"
+           "            peak = max(work.peaks[row], simd_max(peak));\n"
+           "            float rescale = exp(work.peaks[row] - peak), sum = 0.f;\n"
+           "            for (uint j = 0; j < Groups; j++) {\n"
+           "                float weight = exp(x[j] - peak);\n"
+           "                work.probs[row * Block + lane + j * 32] = weight;\n"
+           "                sum += weight;\n"
+           "            }\n"
+           "            sum = simd_sum(sum);\n"
+           "            if (lane == 0) {\n"
+           "                work.peaks[row] = peak;\n"
+           "                work.totals[row] = work.totals[row] * rescale + sum;\n"
+           "                work.correction[row] = rescale;\n"
+           "            }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (ushort i = 0; i < sums.get_capacity(); i++) {\n"
+           "            auto at = sums.get_multidimensional_index(i);\n"
+           "            sums[i] *= work.correction[at[1]];\n"
+           "        }\n"
+           "        tensor<device float, dextents<int, 2>, tensor_inline> values(v + from * stride + value_column,\n"
+           "                                                                     dextents<int, 2>(D / Groups, Block),\n"
+           "                                                                     array<int, 2>{1, int(stride)});\n"
+           "        value_op.run(probs, values, sums);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    for (ushort i = 0; i < sums.get_capacity(); i++) {\n"
+           "        auto at = sums.get_multidimensional_index(i);\n"
+           "        uint row = base + at[1];\n"
+           "        if (row >= first && at[0] >= 0 && at[0] < int(D / Groups) && at[1] >= 0 && at[1] < int(Rows))\n"
+           "            out[row * stride + value_column + at[0]] = sums[i] / work.totals[at[1]];\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           "kernel void antfly_sdpa_f32_tensor_hd72_q16(device float *q [[buffer(0)]], device float *k [[buffer(1)]],\n"
+           "                                            device float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
+           "                                            constant antfly_sdpa_tensor_params &p [[buffer(6)]],\n"
+           "                                            uint tid [[thread_index_in_threadgroup]],\n"
+           "                                            ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                                            ushort lane [[thread_index_in_simdgroup]],\n"
+           "                                            uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup antfly_sdpa_tensor_workspace work;\n"
+           "    antfly_sdpa_tensor_rows<72>(q, k, v, out, p, tid, sg, lane, group, work);\n"
+           "}\n"
+           // tile-codegen:end attention.sdpa_f32_tensor family
         "struct LightOnPrefillParams {\n"
         "    uint q_len, kv_tokens, num_heads, num_kv_heads, head_dim, key_row_bytes, base_key_row_bytes,\n"
         "        query_position_offset, kv_position_offset, sliding_window, v_row_stride, page_size, block_count,\n"
@@ -40871,6 +40977,7 @@ static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime 
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_mpp_float_8_16");
             runtime->lightonocr3_vision_pack_pipeline = antfly_metal_make_pipeline(device,tensor_library,@"vision_pack_half");
             runtime->lightonocr3_vision_mpp_pipeline = antfly_metal_make_pipeline(device,tensor_library,@"antfly_sdpa_f32_vision_hd64_flash_packed_mpp");
+            runtime->sdpa_f32_tensor_hd72_q16_pipeline = antfly_metal_make_pipeline(device, tensor_library, @"antfly_sdpa_f32_tensor_hd72_q16");
             runtime->lightonocr3_prefill_attention_mpp_pipeline = antfly_metal_make_pipeline(
                 device, tensor_library, @"antfly_lightonocr3_prefill_attention_mpp");
             runtime->lightonocr3_prefill_attention_mpp32_pipeline = antfly_metal_make_pipeline(
@@ -42553,7 +42660,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     for(size_t model=0;model<2;model++)for(size_t row=0;row<8;row++)runtime->lightonocr3_recurrent_gate_vectors[model][row]=nil;
     for(size_t tile=0;tile<4;tile++)for(size_t row=0;row<4;row++)runtime->lightonocr3_decode_chunks[tile][row]=nil;
     for(size_t tile=0;tile<6;tile++)for(size_t row=0;row<3;row++)runtime->lightonocr3_decode_tails[tile][row]=nil;
-    runtime->lightonocr3_vision_pack_pipeline=nil;runtime->lightonocr3_vision_mpp_pipeline=nil;
+    runtime->lightonocr3_vision_pack_pipeline=nil;runtime->lightonocr3_vision_mpp_pipeline=nil;runtime->sdpa_f32_tensor_hd72_q16_pipeline=nil;
     for(size_t i=0;i<ANTFLY_VISION_QKV_BANKS;i++){runtime->lightonocr3_vision_pack_buffers[i]=nil;runtime->lightonocr3_vision_pack_owners[i]=nil;}
     runtime->lightonocr3_prefill_gate8_16=nil;runtime->lightonocr3_prefill_gate16_32=nil;
     runtime->lightonocr3_local_gate_tg16=nil;runtime->lightonocr3_local_gate_tg32=nil;
@@ -66473,6 +66580,12 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
             runtime->sdpa_f32_florence_window_parallel_pipeline.threadExecutionWidth == 32 &&
             runtime->sdpa_f32_florence_window_parallel_pipeline.maxTotalThreadsPerThreadgroup >= 32;
         if (!use_hd72_q24 && !use_hd72_q16 && !use_hd72_q8 && !use_florence_window_hd32 && !use_bert_prefill_q8 && !use_vision_hd64_flash_q32 && !use_vision_hd64_flash_q16 && !use_vision_hd64_q32 && !use_vision_hd64_q8 && !use_nomic_q8 && !use_tg && getenv("ANTFLY_METAL_REQUIRE_SDPA_TG") != NULL) return -18;
+        // Tensor-operation tile: 16 query rows by 96 keys on three SIMD groups, rows read in place.
+        const BOOL use_hd72_tensor = use_hd72 && runtime->sdpa_f32_tensor_hd72_q16_pipeline != nil &&
+            runtime->sdpa_f32_tensor_hd72_q16_pipeline.threadExecutionWidth == 32u &&
+            runtime->sdpa_f32_tensor_hd72_q16_pipeline.maxTotalThreadsPerThreadgroup >= 96u &&
+            runtime->sdpa_f32_tensor_hd72_q16_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength &&
+            !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SDPA_TENSOR"));
         id<MTLComputePipelineState> pipeline = use_florence_window_hd32
             ? (use_florence_window_parallel ? runtime->sdpa_f32_florence_window_parallel_pipeline : runtime->sdpa_f32_florence_window_hd32_pipeline)
             : (use_bert_prefill_q8
@@ -66489,7 +66602,8 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
             ? runtime->sdpa_f32_nomic_q8_pipeline
             : (use_tg ? runtime->sdpa_f32_tg_pipeline : runtime->sdpa_f32_pipeline)))))));
         if (use_florence_window_hd32) runtime->florence_window_sdpa_dispatches += 1;
-        if (use_hd72_q24) pipeline = runtime->sdpa_f32_hd72_q24_pipeline;
+        if (use_hd72_tensor) pipeline = runtime->sdpa_f32_tensor_hd72_q16_pipeline;
+        else if (use_hd72_q24) pipeline = runtime->sdpa_f32_hd72_q24_pipeline;
         else if (use_hd72_q16) pipeline = runtime->sdpa_f32_hd72_q16_pipeline;
         else if (use_hd72_q8) pipeline = runtime->sdpa_f32_hd72_q8_pipeline;
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 1u) runtime->qwen3vl_vision_flash_q32_dispatches += 1;
@@ -66556,7 +66670,9 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
         antfly_metal_set_compute_pipeline(encoder, (pipeline));
         antfly_metal_bind_six_buffers_only(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, bias_buffer, bias_offset, mask_buffer, mask_offset, output_buffer, output_offset);
         [encoder setBytes:&params length:sizeof(params) atIndex:6];
-        if (use_hd72_q24 || use_hd72_q16 || use_hd72_q8) {
+        if (use_hd72_tensor) {
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((seq_len + 15u) / 16u, batch * num_heads, 1), MTLSizeMake(96u, 1, 1));
+        } else if (use_hd72_q24 || use_hd72_q16 || use_hd72_q8) {
             const uint32_t rows = use_hd72_q24 ? 24u : (use_hd72_q16 ? 16u : 8u);
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((seq_len + rows - 1u) / rows, batch * num_heads, 1), MTLSizeMake(rows * 16u, 1, 1));
         } else if (use_florence_window_hd32) {
