@@ -295,11 +295,11 @@ def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
         **({"drop": True} if drop else {"target_schema": target}),
     }
     response = api._request("POST", f"{path}/constraints/retire", body)
-    assert response.status_code == 202, (
-        response.text,
-        dict(response.headers),
-        (cluster or api).debug_logs()[-5000:],
-    )
+    if response.status_code != 202:
+        pytest.fail(
+            f"Retirement returned {response.status_code} {response.text} "
+            f"{dict(response.headers)}\n{(cluster or api).debug_logs()}"
+        )
     if drop:
         # Retirement prepares a durable drop proof; deletion still requires
         # the explicit DELETE authorized by the public lifecycle contract.

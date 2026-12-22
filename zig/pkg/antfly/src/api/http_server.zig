@@ -17908,9 +17908,22 @@ pub const ApiHttpServer = struct {
             }
             const normalized = try tables_api.applySchemaUpdateRecord(alloc, &table, bound_target orelse target);
             defer metadata_table_manager.freeTable(alloc, normalized);
-            var replacement = try @import("relational_retirement_worker.zig").begin(alloc, reader, snapshot.tables, snapshot.ranges, table.name, normalized.schema_json, request.relational_retirement_drop);
+            var control = try request.platformDeadline();
+            const limit = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+            control.deadline_ns = @min(control.deadline_ns orelse limit, limit);
+            control.deadline_io = null;
+            var replacement = @import("relational_retirement_worker.zig").beginControlled(alloc, reader, snapshot.tables, snapshot.ranges, table.name, normalized.schema_json, request.relational_retirement_drop, control) catch |err| {
+                if (batch_conflict_diagnostic_gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("constraint retirement preparation failed table={s} class={s}", .{ table.name, @errorName(err) });
+                return precommitIntegrityPreparationError(err);
+            };
             defer replacement.deinit();
-            try self.source.replaceTableDefinition(table, replacement.table);
+            try control.ensureActive();
+            self.source.replaceTableDefinition(table, replacement.table) catch |err| {
+                if (batch_conflict_diagnostic_gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("constraint retirement publication failed table={s} class={s}", .{ table.name, @errorName(err) });
+                return err;
+            };
             return .{ .committed = .{ .participant_count = 0 } };
         }
         if (request.relational_recovery == .retry) {
