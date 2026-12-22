@@ -742,6 +742,16 @@ test "retained read client search cohort confirms a newer pinned activation agai
     span.metadata_group_id += 1;
     try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
     try std.testing.expectEqual(2, fixture.confirmations);
+    span.metadata_group_id -= 1;
+    span.catalog_revision = 0;
+    try validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null);
+    try std.testing.expectEqual(3, fixture.confirmations);
+    fixture.live = cached;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    try std.testing.expectEqual(4, fixture.confirmations);
+    span.metadata_group_id += 1;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    try std.testing.expectEqual(4, fixture.confirmations);
 }
 
 test "retained read client search cohort invalidates the route on timeline activation" {
@@ -3525,10 +3535,10 @@ pub fn validateCatalogRouteFenceUntil(
     };
     if (routeMatchesFence(plan, fence)) return;
 
-    // A post-split fence can arrive before the owner's positive route
-    // cache advances. Only confirm an older observation from the same
-    // authority. Never substitute a new route into an existing statement.
-    if (plan.catalog_revision >= fence.catalog_revision or
+    // A compact fence may carry no revision (zero). Its relative age is
+    // unknown. Confirm the exact route against the same authority before
+    // rejecting a stale positive cache entry. Never adopt the new route.
+    if ((fence.catalog_revision != 0 and plan.catalog_revision >= fence.catalog_revision) or
         plan.metadata_group_id != fence.metadata_group_id or
         !std.meta.eql(plan.metadata_incarnation, fence.metadata_incarnation) or
         plan.table_id != fence.table_id) return error.TopologyChanged;

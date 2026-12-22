@@ -401,10 +401,14 @@ pub const Client = struct {
     }
 
     pub fn capture(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
-        return captureFor(alloc, executor, base_uri, table, route, schema_version, deadline_ns, false);
+        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, false, .ordinary);
     }
 
     pub fn captureFor(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool) !?reads.StatementReadFence {
+        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, .ranked_admission);
+    }
+
+    fn captureInPhase(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, phase: CallPhase) !?reads.StatementReadFence {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         errdefer self.destroy();
         errdefer self.cancelUnknown();
@@ -414,7 +418,11 @@ pub const Client = struct {
         const remaining = self.deadline_ns -| time.monotonicNs();
         if (remaining == 0) return error.DeadlineExceeded;
         const lease_ms = @min(5000, @max(1, remaining / std.time.ns_per_ms));
-        var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = if (ranked_only and route.statement_timeline != null) .ranked_fence else .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection }, self.fence_cancellation);
+        // A ranked statement can need a full primary fence during
+        // activation, graph evaluation or exact fallback. Its wire opcode
+        // alone does not distinguish admission from an ordinary cursor.
+        const request: rpc.Request = .{ .operation = if (ranked_only and route.statement_timeline != null) .ranked_fence else .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection };
+        var response = try self.callInPhase(self.alloc, request, self.fence_cancellation, self.rpcDeadline(request), null, phase);
         defer response.deinit(alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
@@ -554,7 +562,7 @@ pub const Client = struct {
             // Evaluation, delivery and retained cursors stay terminal.
             if (response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "TopologyChanged")) {
                 switch (request.operation) {
-                    .validate => if (phase == .ranked_admission) return error.TopologyChanged,
+                    .capture, .validate => if (phase == .ranked_admission) return error.TopologyChanged,
                     .admit, .ranked_prepare, .ranked_fence, .ranked_pin => return error.TopologyChanged,
                     else => {},
                 }
@@ -1270,6 +1278,10 @@ fn consumerTests() type {
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .ack = false },
                 .{ .operation = .ranked_pin, .status = 409, .body = "TopologyChanged" },
+                .{ .operation = .capture, .status = 503, .body = "TopologyChanged" },
+                .{ .operation = .capture, .phase = .ranked_admission, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
+                .{ .operation = .capture, .phase = .ranked_admission, .status = 503, .body = "TopologyChanged", .ack = false },
+                .{ .operation = .capture, .phase = .ranked_admission, .status = 409, .body = "TopologyChanged" },
                 .{ .operation = .validate, .status = 503, .body = "TopologyChanged" },
                 .{ .operation = .validate, .phase = .ranked_admission, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .validate, .phase = .ranked_admission, .status = 503, .body = "TopologyChanged", .ack = false },

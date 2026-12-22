@@ -3278,24 +3278,10 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 if (remaining == 0) break;
                 const index = groups.get(range.group_id) orelse continue;
                 const participant = &participants.items[index];
-                const manager = @import("../metadata/table_manager.zig");
-                const range_id = manager.rangeDocIdentityRangeId(range.*);
-                const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
-                    .metadata_group_id = routing.metadata_group_id,
-                    .statement_timeline = if (routing.compact) |cut| cut.statement_timeline else null,
-                    .metadata_incarnation = routing.metadata_incarnation,
-                    .catalog_revision = 0,
-                    .table_id = range.table_id,
-                    .topology_epoch = topology_epoch,
-                    .route = .{ .group_id = range.group_id, .range_id = range_id, .identity_namespace = .{ .table_id = range.table_id, .shard_id = manager.rangeDocIdentityShardId(range.*), .range_id = range_id } },
-                };
-                if (participant.route_fence) |observed| {
-                    if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
-                        !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
-                        !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
-                } else if (bound_incarnation != null or fence.statement_timeline != null) {
-                    participant.route_fence = fence;
-                }
+                try bindParticipantRoute(participant, .{
+                    .group_id = routing.metadata_group_id,
+                    .incarnation = routing.metadata_incarnation,
+                }, if (routing.compact) |cut| cut.snapshot.value.catalog_revision else 0, topology_epoch, range, if (routing.compact) |cut| cut.statement_timeline else null, bound_incarnation != null);
                 remaining -= 1;
             }
             if (remaining != 0) return error.TopologyChanged;
@@ -4768,14 +4754,26 @@ fn validateParticipantEpochs(alloc: std.mem.Allocator, catalog: table_catalog.Ca
     }
 }
 
-fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, timeline: @FieldType(StatementFence, "statement_timeline"), bound: bool) !void {
+test "retained read client search cohort preserves participant catalog revision and guarded observations" {
+    var participant: ParticipantTxn = .{ .table_name = "docs", .group_id = 11, .topology_epoch = 3 };
+    const range = TableRoutes.manager.RangeRecord{ .group_id = 11, .range_id = 2, .table_id = 7, .start_key = "" };
+    const incarnation: [32]u8 = @splat('a');
+    const identity: RoutingIdentity = .{ .group_id = 1, .incarnation = incarnation };
+    try bindParticipantRoute(&participant, identity, 107, 3, &range, null, true);
+    try std.testing.expectEqual(107, participant.route_fence.?.catalog_revision);
+    participant.route_fence.?.catalog_revision = 45;
+    try bindParticipantRoute(&participant, identity, 107, 3, &range, null, true);
+    try std.testing.expectEqual(45, participant.route_fence.?.catalog_revision);
+}
+
+fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, catalog_revision: u64, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, timeline: @FieldType(StatementFence, "statement_timeline"), bound: bool) !void {
     const manager = @import("../metadata/table_manager.zig");
     const range_id = manager.rangeDocIdentityRangeId(range.*);
     const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
         .metadata_group_id = identity.group_id,
         .statement_timeline = timeline,
         .metadata_incarnation = identity.incarnation,
-        .catalog_revision = 0,
+        .catalog_revision = catalog_revision,
         .table_id = range.table_id,
         .topology_epoch = topology_epoch,
         .route = .{ .group_id = range.group_id, .range_id = range_id, .identity_namespace = .{ .table_id = range.table_id, .shard_id = manager.rangeDocIdentityShardId(range.*), .range_id = range_id } },
@@ -4970,14 +4968,14 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
                     const participant = &participants.items[index];
                     const range = try generation.?.indexed.rangeForGroup(routes.ranges[0].table_id, participant.group_id, budget);
                     const participant_route = try table_catalog.generationDecisionRoute(generation.?, table.table_name, participant.group_id, budget);
-                    try bindParticipantRoute(participant, identity, topology_epoch, range, participant_route.statement_timeline, bound_incarnation != null);
+                    try bindParticipantRoute(participant, identity, participant_route.catalog_revision, topology_epoch, range, participant_route.statement_timeline, bound_incarnation != null);
                 }
             } else {
                 var remaining = groups.count();
                 for (routes.ranges) |range| {
                     if (remaining == 0) break;
                     const index = groups.get(range.group_id) orelse continue;
-                    try bindParticipantRoute(&participants.items[index], identity, topology_epoch, range, routes.descriptor.?.statement_timeline, bound_incarnation != null);
+                    try bindParticipantRoute(&participants.items[index], identity, 0, topology_epoch, range, routes.descriptor.?.statement_timeline, bound_incarnation != null);
                     remaining -= 1;
                 }
                 if (remaining != 0) return error.TopologyChanged;
