@@ -1996,6 +1996,22 @@ What changed to get here:
   launches attention once a sequence and takes at most four requests. On CUDA the same
   admission failed concurrent requests with `InvalidBatchDecodeState`, so
   CUDA keeps its cooperative path.
+
+  Three follow-ups were measured on the Q4_K_M GGUF and not kept. GPU time
+  for a step grows almost in proportion to its rows (6.6 ms for four rows,
+  12.1 ms for eight), so wider steps and fewer launches have little to give:
+
+  - A limit of eight requests a step is 8–9% slower at 8 and 16 requests
+    (1704 against 1584 ms, 3435 against 3149 ms). A step fills all eight
+    rows 39% of the time against 92% for four, and host time outside the GPU
+    is 2.8 ms a step against 0.7 ms.
+  - Reading back only the argmax ids of an all-greedy step is no faster than
+    reading the logits (1560 against 1524 ms at 8 requests).
+  - Decode attention is 14% of a step's GPU time, so one launch across
+    sequences was not built.
+
+  `ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY=1` prints each planned step's
+  wall time, GPU-busy time, rows and gap since the previous step.
 - **Requests after the first.** The pipeline keeps its plain-KV step
   across requests and matched it by sequence id. A server makes a KV manager
   per request, so ids repeat; the step is now keyed by the request's decode
