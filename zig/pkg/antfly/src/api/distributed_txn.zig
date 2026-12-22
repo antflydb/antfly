@@ -3766,7 +3766,11 @@ fn executeMultiTableCommitOnce(
                     }
                     abort_on_error = false;
                     try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
-                    return .{ .conflict = participantConflict(participant, err) };
+                    const conflict = participantConflict(participant, err);
+                    // Constraint violations are terminal. A predicate-free
+                    // intent or version conflict can start another attempt.
+                    if (conflict.reason == null) try requireStatementAbortDelivery(participants.items, fanout_slots);
+                    return .{ .conflict = conflict };
                 },
                 error.UnknownGroup,
                 error.RaftBatchWriteOutcomeUnknown,
@@ -3774,11 +3778,11 @@ fn executeMultiTableCommitOnce(
                 => {
                     // No commit decision has been attempted. An uncertain
                     // prepare can leave intents, but a confirmed coordinator
-                    // abort fences them permanently. Only after that durable
-                    // decision may an ephemeral caller start a fresh attempt.
-                    // Failure to prove abort still propagates unchanged.
+                    // abort fences them permanently. A fresh attempt also
+                    // needs proof the participants cleared their intents.
                     abort_on_error = false;
                     try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
+                    try requireStatementAbortDelivery(participants.items, fanout_slots);
                     return .{ .conflict = participantUnavailableConflict(participant, .prepare) };
                 },
                 else => {
@@ -6781,7 +6785,7 @@ fn abortParticipantsWithContactMask(
     runAbortFollowerFanout(worker, txn_id, timestamp, participants, participant_ids, null, true, slots, options);
 }
 
-// Do not hand a topology conflict to a caller that could immediately
+// Do not hand a prepare conflict to a caller that could immediately
 // start a replacement transaction while the previous intents are live.
 // Retirement alone can lag once every participant has resolved its intent.
 fn requireStatementAbortDelivery(participants: []const ParticipantTxn, slots: []const ParticipantFanoutSlot) !void {
@@ -7363,7 +7367,10 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(usize, if (unknown) 1 else 2), fixture.deliveries);
                 try std.testing.expectEqual(@as(usize, if (unknown) 0 else 3), fixture.delivered);
             }
-            for ([_]anyerror{ error.RowPolicyDenied, error.TopologyChanged }) |cause| {
+            // A confirmed coordinator abort does not remove a tardy
+            // participant's intents. No fresh stateless transaction may
+            // race that participant when abort delivery is incomplete.
+            for ([_]anyerror{ error.RowPolicyDenied, error.TopologyChanged, error.IntentConflict, error.VersionConflict, error.RaftBatchWriteOutcomeUnknown, error.UnknownGroup, error.ClientShuttingDown }) |cause| {
                 fixture = .{ .tables = fixture.tables, .abort_failure = error.LeaderUnavailable, .persistent = true, .prepare_error = cause };
                 const expected: anyerror = if (cause == error.RowPolicyDenied) error.TransactionPrepareAbortedRowPolicyDenied else error.TransactionPrepareAbortedUnavailable;
                 try std.testing.expectError(expected, executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(8), 10_000, 10_001, &.{.{

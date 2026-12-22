@@ -111,6 +111,26 @@ and the actual leader path. Keep the gate open until both pass.
   remaining budget at entry to local apply, elapsed time and a
   nonblocking queue sample. Compare on a quiet host before activation.
 
+### Abort delivery and merge qualification
+
+- [x] Main component regression. At merge `8d432fbae1` (upstream
+  `b9362b1856`), run 1339 reproduced an ordinary intent conflict while
+  a follower still had unresolved abort delivery. Run 1340 passed the
+  extended `antfly-statement-admission-test` after requiring proof of
+  follower resolution before returning a replaceable prepare conflict.
+  The fixture covers policy denial, topology change, intent and version
+  conflict, unknown vote outcome, missing group and shutdown. Participant
+  cleanup may precede retirement. Losing a decision reply still requires
+  durable readback.
+- [ ] Confirm full workload behavior. This guard prevents replacement
+  races. It does not explain the original 14-second PREPARE.
+- [ ] Reconcile dense replacement and public request envelope coverage.
+  Run 1340 passed 108 of 110 `antfly-cold-split-test` cases, including
+  pinned ordinal cancellation and two-tenant isolation. Replacement
+  returned IndexRebuilding and the single-dense envelope assertion failed.
+  Both targets used `-Dstatement-timeline=migrate`,
+  `-Dstatement-terminal-trace=true -Dstrip=true -j1`.
+
 Run 1335 at `d5335de057` passed
 `scripts/ci/zig-statement-ladder.sh isolation` with 207 component
 checks and no skips or leaks. All five recovery and contention cases
